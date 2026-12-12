@@ -1,0 +1,11 @@
+# What each mutant must give, as `line:column original -> replacement`.
+
+["price.py"]
+"10:12 amount * 2 -> None" = "not reached"
+"10:12 amount * 2 -> amount / 2" = "not reached"
+"10:21 2 -> 2 + 1" = "not reached"
+"2:12 a + b -> None" = "killed"
+"2:12 a + b -> a - b" = "killed"
+"6:12 amount > 100 -> amount >= 100" = "survived"
+"6:12 amount > 100 -> not (amount > 100)" = "killed"
+"6:21 100 -> 100 + 1" = "survived"

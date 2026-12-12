@@ -1,0 +1,17 @@
+# What each mutant must give, as `line:column original -> replacement`.
+
+["program.py"]
+"12:15 0 -> 0 + 1" = "survived"
+"12:5 if code > 0: sys.exit(code) ... -> return None" = "killed"
+"12:8 code > 0 -> False" = "survived"
+"12:8 code > 0 -> True" = "killed"
+"12:8 code > 0 -> code >= 0" = "killed"
+"13:9 sys.exit(code) -> None" = "not reached"
+"14:12 code -> None" = "killed"
+"6:15 0 -> 0 + 1" = "survived"
+"6:5 if code > 0: os._exit(code) ... -> return None" = "killed"
+"6:8 code > 0 -> False" = "survived"
+"6:8 code > 0 -> True" = "killed"
+"6:8 code > 0 -> code >= 0" = "killed"
+"7:9 os._exit(code) -> None" = "not reached"
+"8:12 code -> None" = "killed"

@@ -1,0 +1,9 @@
+# What each mutant must give, as `line:column original -> replacement`.
+
+["core.py"]
+"2:12 a * 2 -> None" = "killed"
+"2:12 a * 2 -> a / 2" = "killed"
+"2:16 2 -> 2 + 1" = "killed"
+"6:12 a * 3 -> None" = "not measured"
+"6:12 a * 3 -> a / 3" = "not measured"
+"6:16 3 -> 3 + 1" = "not measured"

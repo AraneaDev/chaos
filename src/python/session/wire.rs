@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
@@ -114,6 +115,8 @@ struct Table {
     running: HashMap<u32, Entry>,
     /// pytest is gone, so no job can start any more.
     ended: bool,
+    /// The jobs that were running when it went.
+    orphans: Vec<libc::pid_t>,
 }
 
 struct Entry {
@@ -237,6 +240,20 @@ impl Jobs {
         Ok(())
     }
 
+    /// Waits until the jobs that `pytest_gone` has killed are gone, but not for long.
+    pub async fn orphans_gone(&self) {
+        let orphans = std::mem::take(&mut self.table.lock().unwrap().orphans);
+        // They are not children of Chaos, so there is nothing to wait for but this.
+        // SAFETY: signal 0 only asks whether the group exists.
+        let alive = |&pid: &libc::pid_t| unsafe { libc::killpg(pid, 0) } == 0;
+        for _ in 0..200 {
+            if !orphans.iter().any(alive) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Whether no job can start any more.
     pub fn ended(&self) -> bool {
         self.table.lock().unwrap().ended
@@ -276,6 +293,7 @@ impl Jobs {
             // Linux has done this already, macOS does not.
             if let Some(pid) = entry.pid {
                 kill_group(pid);
+                self.table.lock().unwrap().orphans.push(pid);
             }
             let _ = entry.end.send(failed(PYTEST_GONE));
         }

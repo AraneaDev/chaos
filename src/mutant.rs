@@ -69,6 +69,23 @@ pub struct Skipped {
     pub reason: &'static str,
 }
 
+/// What testing a mutant has shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// `test` is the id of the test that failed, or the place that could not be loaded.
+    Killed { test: String },
+    /// A test, or loading the project, took far longer than without the mutant.
+    TimedOut,
+    /// Every test that reached it has passed with it active.
+    Survived { tests_run: usize },
+    /// No test that seems to load the file reached it.
+    NotReached,
+    /// Nothing can be said about it.
+    NotMeasured { reason: &'static str },
+    /// There was no time for it.
+    NotRun { reason: &'static str },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

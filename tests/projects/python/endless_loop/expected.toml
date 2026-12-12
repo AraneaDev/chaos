@@ -1,0 +1,9 @@
+# What each mutant must give, as `line:column original -> replacement`.
+
+["countdown.py"]
+"2:11 n != 0 -> False" = "killed"
+"2:11 n != 0 -> n == 0" = "killed"
+"2:16 0 -> 0 + 1" = "killed"
+"2:5 while n != 0: n = n - 1 ... -> return None" = "killed"
+"3:13 n - 1 -> n + 1" = "timed out"
+"4:12 n -> None" = "killed"

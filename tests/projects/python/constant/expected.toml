@@ -1,0 +1,9 @@
+# What each mutant must give, as `line:column original -> replacement`.
+
+["rates.py"]
+"1:8 10 * 2 -> 10 / 2" = "killed"
+"2:9 3 + 4 -> 3 - 4" = "survived"
+"6:12 amount * RATE -> amount / RATE" = "killed"
+"6:12 amount * RATE / 100 -> None" = "killed"
+"6:12 amount * RATE / 100 -> amount * RATE * 100" = "killed"
+"6:28 100 -> 100 + 1" = "killed"

@@ -1,0 +1,5 @@
+[tool.pytest.ini_options]
+pythonpath = ["."]
+# The order matters here, and pytest-randomly would change it.
+addopts = "-p no:randomly"
+testpaths = ["tests"]

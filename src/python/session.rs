@@ -36,8 +36,12 @@ const PYTHON_FILES: [(&str, &str); 5] = [
 const OUTPUT_LIMIT: usize = 64 * 1024;
 /// How long the project gets to clean up at the end of a session.
 const CLEAN_UP_TIME: Duration = Duration::from_secs(5);
+/// The same when the user has cancelled, who should not have to wait.
+const STOPPED_CLEAN_UP_TIME: Duration = Duration::from_millis(500);
 /// How long pytest gets to stop everything once its connection is closed.
 const END_TIME: Duration = Duration::from_secs(3);
+/// The same when the user has cancelled, or pytest does not react any more.
+const STOPPED_END_TIME: Duration = Duration::from_secs(1);
 
 /// Several sessions can share one sandbox, and need different file names.
 static NEXT_SESSION: AtomicU32 = AtomicU32::new(1);
@@ -224,21 +228,21 @@ impl Session {
         let (main, tests) = match answer {
             Some(Ok((main, Some(MainMessage::Ready(tests))))) => (main, tests),
             Some(Ok((main, Some(MainMessage::CollectError { text, places })))) => {
-                pytest.clean_up(CLEAN_UP_TIME).await;
+                pytest.clean_up(&stop).await;
                 drop(main);
-                pytest.end().await;
+                pytest.end(end_time(&stop)).await;
                 return Err(SessionError::Collect { text, places });
             }
             Some(Err(source)) => {
                 drop(listener);
-                pytest.end().await;
+                pytest.end(END_TIME).await;
                 let output = pytest.output().await;
                 return Err(SessionError::Unreadable { source, output });
             }
             _ => {
                 // A plugin that only connects now must not wait for an answer.
                 drop(listener);
-                let status = pytest.end().await;
+                let status = pytest.end(end_time(&stop)).await;
                 let output = pytest.output().await;
                 return Err(if stop.is_cancelled() {
                     SessionError::Stopped { output }
@@ -285,7 +289,7 @@ impl Session {
             _ = stop.cancelled() => {
                 running.cancel();
                 // A pytest that no longer reacts must not keep Chaos waiting.
-                match tokio::time::timeout(END_TIME, running.end()).await {
+                match tokio::time::timeout(STOPPED_END_TIME, running.end()).await {
                     Ok(JobEnd::Died { at, .. }) => JobEnd::Stopped { at: Some(at) },
                     // It had just ended, so there is a result after all.
                     Ok(JobEnd::Done(result)) => JobEnd::Done(result),
@@ -311,15 +315,20 @@ impl Session {
     /// Then stops what is left, and waits until pytest is gone. Dropping a session stops
     /// everything at once, but the sandbox can then be deleted too early.
     pub async fn close(self) {
-        self.close_within(CLEAN_UP_TIME).await;
+        self.close_or_stop(&CancellationToken::new()).await;
     }
 
-    /// As `close`, with another limit for the project to clean up.
-    pub async fn close_within(mut self, limit: Duration) {
-        self.jobs.close();
-        self.pytest.clean_up(limit).await;
+    /// As `close`, but once `stop` is cancelled the project gets no more than a moment.
+    /// Returns whether pytest has ended by itself, so that the project could clean up.
+    pub async fn close_or_stop(mut self, stop: &CancellationToken) -> bool {
+        let clean = !self.jobs.ended() && {
+            self.jobs.close();
+            self.pytest.clean_up(stop).await
+        };
         self.connections.shutdown().await;
-        self.pytest.end().await;
+        self.pytest.end(end_time(stop)).await;
+        self.jobs.orphans_gone().await;
+        clean
     }
 }
 
@@ -360,15 +369,23 @@ impl Pytest {
         })
     }
 
-    /// Waits while the project cleans up, but not for long.
-    async fn clean_up(&mut self, limit: Duration) {
-        let _ = tokio::time::timeout(limit, self.child.wait()).await;
+    /// Waits while the project cleans up, but not for long. False when that was too short.
+    async fn clean_up(&mut self, stop: &CancellationToken) -> bool {
+        let cut_off = async {
+            stop.cancelled().await;
+            tokio::time::sleep(STOPPED_CLEAN_UP_TIME).await;
+        };
+        tokio::select! {
+            _ = self.child.wait() => true,
+            _ = tokio::time::sleep(CLEAN_UP_TIME) => false,
+            _ = cut_off => false,
+        }
     }
 
     /// Waits until it has ended, which it does by itself when its connection is closed.
     /// A project that keeps Python from reacting is killed. Returns how it ended.
-    async fn end(&mut self) -> String {
-        if let Ok(Ok(status)) = tokio::time::timeout(END_TIME, self.child.wait()).await {
+    async fn end(&mut self, limit: Duration) -> String {
+        if let Ok(Ok(status)) = tokio::time::timeout(limit, self.child.wait()).await {
             // Its id can be given to another process now.
             self.stops_itself = true;
             return status.to_string();
@@ -394,6 +411,14 @@ impl Drop for Pytest {
         if !self.stops_itself {
             kill_group(self.group);
         }
+    }
+}
+
+fn end_time(stop: &CancellationToken) -> Duration {
+    if stop.is_cancelled() {
+        STOPPED_END_TIME
+    } else {
+        END_TIME
     }
 }
 

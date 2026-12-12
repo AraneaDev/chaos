@@ -1,0 +1,11 @@
+# What each mutant must give, as `line:column original -> replacement`.
+
+["store.py"]
+"10:12 a - 1 -> None" = "killed"
+"10:12 a - 1 -> a + 1" = "killed"
+"10:16 1 -> 1 + 1" = "killed"
+"2:12 a * 2 -> None" = "killed"
+"2:12 a * 2 -> a / 2" = "killed"
+"2:16 2 -> 2 + 1" = "killed"
+"6:12 a + b -> None" = "not measured"
+"6:12 a + b -> a - b" = "not measured"
