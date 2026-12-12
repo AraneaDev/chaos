@@ -34,11 +34,15 @@ const PYTHON_FILES: [(&str, &str); 5] = [
 ];
 /// How much of pytest's output is kept for error messages.
 const OUTPUT_LIMIT: usize = 64 * 1024;
-/// How long pytest gets to end by itself before it is killed.
+/// How long the project gets to clean up at the end of a session.
+const CLEAN_UP_TIME: Duration = Duration::from_secs(5);
+/// How long pytest gets to stop everything once its connection is closed.
 const END_TIME: Duration = Duration::from_secs(3);
 
 /// Several sessions can share one sandbox, and need different file names.
 static NEXT_SESSION: AtomicU32 = AtomicU32::new(1);
+/// Sessions can also start at the same moment. Held while one changes the sandbox.
+static PREPARING: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -50,6 +54,8 @@ pub enum SessionError {
     Start { python: PathBuf, source: io::Error },
     #[error("pytest could not load the tests:\n{0}")]
     Collect(String),
+    #[error("Cannot read the first message of pytest: {source}. Its output:\n{output}")]
+    Unreadable { source: io::Error, output: String },
     #[error("pytest ended before it had loaded the tests ({status}):\n{output}")]
     Ended { status: String, output: String },
     #[error("Stopped before pytest had loaded the tests. Its output so far:\n{output}")]
@@ -137,8 +143,8 @@ impl Session {
         active_from_start: u32,
         stop: CancellationToken,
     ) -> Result<Session, SessionError> {
-        prepare(p, s, i)?;
         let name = format!("s-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
+        prepare(p, s, i, &name)?;
         let folder = s.runtime_dir().join(&name);
         let temporary = folder.join("t");
         private_folder(&folder)?;
@@ -194,9 +200,16 @@ impl Session {
         let (main, tests) = match answer {
             Some(Ok((main, Some(MainMessage::Ready(tests))))) => (main, tests),
             Some(Ok((main, Some(MainMessage::CollectError(text))))) => {
+                pytest.clean_up().await;
                 drop(main);
                 pytest.end().await;
                 return Err(SessionError::Collect(text));
+            }
+            Some(Err(source)) => {
+                drop(listener);
+                pytest.end().await;
+                let output = pytest.output().await;
+                return Err(SessionError::Unreadable { source, output });
             }
             _ => {
                 // A plugin that only connects now must not wait for an answer.
@@ -256,9 +269,12 @@ impl Session {
         end
     }
 
-    /// Stops pytest and everything it started, and waits until it is gone. Dropping a
-    /// session stops them as well, but the sandbox can then be deleted too early.
+    /// Lets pytest end in the usual way, with at most 5 seconds for the project to clean up.
+    /// Then stops what is left, and waits until pytest is gone. Dropping a session stops
+    /// everything at once, but the sandbox can then be deleted too early.
     pub async fn close(mut self) {
+        self.jobs.close();
+        self.pytest.clean_up().await;
         self.connections.shutdown().await;
         self.pytest.end().await;
     }
@@ -299,6 +315,11 @@ impl Pytest {
             output,
             reader,
         })
+    }
+
+    /// Waits while the project cleans up, but not for long.
+    async fn clean_up(&mut self) {
+        let _ = tokio::time::timeout(CLEAN_UP_TIME, self.child.wait()).await;
     }
 
     /// Waits until it has ended, which it does by itself when its connection is closed.
@@ -371,7 +392,9 @@ struct PythonConfig<'a> {
 
 /// Puts the instrumented file and the Python files in place. A second session in the same
 /// sandbox finds them there, and they are left alone while the first one may read them.
-fn prepare(p: &Project, s: &Sandbox, i: &Instrumented) -> Result<(), SessionError> {
+fn prepare(p: &Project, s: &Sandbox, i: &Instrumented, session: &str) -> Result<(), SessionError> {
+    // Nothing is kept in the lock, so a panic elsewhere does not matter.
+    let _preparing = PREPARING.lock().unwrap_or_else(|e| e.into_inner());
     let copy_root = p.copy_root.canonicalize()?;
     let file = s.path_of(&p.file);
     if std::fs::read(&file)? != i.source.as_bytes() {
@@ -396,7 +419,7 @@ fn prepare(p: &Project, s: &Sandbox, i: &Instrumented) -> Result<(), SessionErro
             continue;
         }
         // Renamed into place, so that a process that starts now never reads half a file.
-        let unfinished = runtime.join(format!("{name}.new"));
+        let unfinished = runtime.join(format!("{name}.{session}"));
         std::fs::write(&unfinished, text)?;
         std::fs::rename(&unfinished, &path)?;
     }

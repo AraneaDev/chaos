@@ -1757,6 +1757,124 @@ async fn isolated_python_is_fine_when_the_original_cannot_be_imported() {
     assert_eq!(lost_tests(&world).await, [""; 0]);
 }
 
+#[tokio::test]
+async fn closing_lets_the_project_clean_up() {
+    let files = Files::basic();
+    files.write(
+        "conftest.py",
+        r#"
+import atexit, os, subprocess
+
+def note(text):
+    with open("log", "a") as file:
+        print(text, file=file)
+
+def pytest_sessionstart(session):
+    session.server = subprocess.Popen(["sleep", "600"], start_new_session=True)
+    left = subprocess.Popen(["sleep", "600"], start_new_session=True)
+    note(f"{session.server.pid} {left.pid}")
+    atexit.register(note, "atexit")
+
+def pytest_sessionfinish(session):
+    session.server.terminate()
+    note(f"finish {session.server.wait()}")
+
+def pytest_unconfigure():
+    note("unconfigure")
+"#,
+    );
+    let world = files.world();
+    let session = world.start().await;
+    run(&session, 0, &[]).await;
+    session.close().await;
+    let log = fs::read_to_string(world.sandboxed("log")).unwrap();
+    let (pids, rest) = log.split_once('\n').unwrap();
+    assert_eq!(rest, "finish -15\nunconfigure\natexit\n");
+    wait_until_gone(&numbers(pids)).await;
+}
+
+#[tokio::test]
+async fn clean_up_that_hangs_is_cut_off() {
+    let files = Files::basic();
+    files.write(
+        "conftest.py",
+        r#"
+import os, threading
+def pytest_sessionfinish():
+    with open("pid", "w") as file:
+        file.write(str(os.getpid()))
+    threading.Event().wait()
+"#,
+    );
+    let world = files.world();
+    let session = world.start().await;
+    let began = Instant::now();
+    session.close().await;
+    assert!(began.elapsed() >= Duration::from_secs(4), "it gets time");
+    let pid = fs::read_to_string(world.sandboxed("pid")).unwrap();
+    assert!(!alive(pid.parse().unwrap()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sessions_can_start_at_the_same_moment() {
+    for _ in 0..5 {
+        let world = std::sync::Arc::new(Files::basic().world());
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
+        let mut starts = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let (world, barrier) = (world.clone(), barrier.clone());
+            starts.spawn(async move {
+                barrier.wait().await;
+                let session = world.try_start(0, CancellationToken::new()).await;
+                let session = session.map_err(|error| error.to_string())?;
+                let result = run(&session, 0, &["test_total"]).await;
+                session.close().await;
+                Ok::<_, String>(result.tests[0].passed && result.loaded[0].token.is_some())
+            });
+        }
+        while let Some(result) = starts.join_next().await {
+            assert_eq!(result.unwrap(), Ok(true));
+        }
+    }
+}
+
+#[tokio::test]
+async fn unreadable_message_is_named_in_the_error() {
+    let files = Files::basic();
+    files.write(
+        "conftest.py",
+        "import chaos_plugin\nchaos_plugin._connection.socket.sendall(b'nonsense\\n')\n",
+    );
+    let world = files.world();
+    let Err(error) = world.try_start(0, CancellationToken::new()).await else {
+        panic!("an error is expected");
+    };
+    let text = error.to_string();
+    assert!(text.contains("line 1 column"), "{text}");
+}
+
+/// Not a check but a measurement.
+#[tokio::test]
+#[ignore = "measures the cost of a job"]
+async fn cost_of_200_small_jobs() {
+    let world = Files::basic().world();
+    let session = world.start().await;
+    for side_by_side in [1, 4] {
+        let began = Instant::now();
+        for _ in 0..200 / side_by_side {
+            let mut jobs = Vec::new();
+            for _ in 0..side_by_side {
+                jobs.push(Box::pin(run(&session, 0, &["test_add"])));
+            }
+            for result in join_all(jobs).await {
+                assert!(result.tests[0].passed);
+            }
+        }
+        println!("200 jobs, {side_by_side} at a time: {:?}", began.elapsed());
+    }
+    session.close().await;
+}
+
 /// Runs futures side by side, in the order of the list.
 async fn join_all<F: Future + Unpin>(mut running: Vec<F>) -> Vec<F::Output> {
     let mut done: Vec<Option<F::Output>> = running.iter().map(|_| None).collect();

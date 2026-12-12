@@ -209,7 +209,14 @@ def install():
 def other_copies():
     """Paths of loaded modules that are the audited module, from another file."""
     found = []
+    last = os.path.splitext(os.path.basename(_AUDITED))[0]
+    if last == "__init__":
+        last = os.path.basename(os.path.dirname(_AUDITED))
     for name, module in list(sys.modules.items()):
+        # By name first. Every job does this, and looking into hundreds of modules takes
+        # longer than a small test.
+        if not name.endswith(last):
+            continue
         path = getattr(module, "__file__", None)
         if isinstance(path, str) and os.path.basename(path) == os.path.basename(_AUDITED):
             path = os.path.abspath(path)

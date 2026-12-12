@@ -5,6 +5,7 @@ Chaos. Every job runs in a forked child, which has everything loaded already and
 switched on. Messages are lines of JSON over a Unix socket.
 """
 
+import atexit
 import contextlib
 import fcntl
 import json
@@ -92,11 +93,8 @@ def _kill(kill, pid):
         kill(pid, signal.SIGKILL)
 
 
-def _stop_everything():
-    """Ends this process and all it started. Chaos is gone, or wants the session to end.
-
-    Nothing may keep running: a later run deletes the sandbox.
-    """
+def _kill_started():
+    """Ends all that this process started. A later run deletes the sandbox."""
     below = {os.getpid()}
     with contextlib.suppress(Exception):
         parents = _parents()
@@ -108,6 +106,11 @@ def _stop_everything():
         _kill(os.killpg, pid)
     for pid in below - {os.getpid()}:
         _kill(os.kill, pid)
+
+
+def _stop_everything():
+    """Ends this process and all it started, at once. Chaos is gone or has waited enough."""
+    _kill_started()
     if os.getpgrp() == os.getpid():
         os.killpg(os.getpid(), signal.SIGKILL)
     os._exit(1)
@@ -124,8 +127,14 @@ def _on_connection_signal(*_):
         _stop_everything()
 
 
-def _watch_while_loading():
-    """Notices a lost connection while the project is being loaded.
+def _kill_started_at_exit(pid):
+    # A process that a test forks takes this along, and only may end what is its own.
+    if os.getpid() == pid:
+        _kill_started()
+
+
+def _watch_connection():
+    """Notices a lost connection while code of the project runs in this process.
 
     With a signal and not a thread: a thread would cause warnings in a project that forks.
     """
@@ -210,19 +219,20 @@ def pytest_collectreport(report):
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtestloop(session):
-    _stop_watching()
     if _collect_errors:
         text = "\n\n".join(_collect_errors)
         _connection.send({"collect_error": text[-_COLLECT_ERROR_LIMIT:]})
-        # Chaos closes the connection when it has read this.
-        _connection.receive()
-    else:
-        _serve(session)
-    _stop_everything()
+        raise session.Interrupted("errors during collection")
+    _stop_watching()
+    _serve(session)
+    # Now pytest ends in the usual way, so that the project can stop what it has started for
+    # the session. Chaos closes the connection when that takes too long.
+    _watch_connection()
+    return True
 
 
 def _serve(session):
-    """Forks a child for every job, until the connection closes."""
+    """Forks a child for every job, until Chaos asks to stop."""
     # With `-x` from the project, pytest would end the shared fixtures after every test that
     # follows a failure. When to stop is for each job to say.
     session.config.option.maxfail = 0
@@ -265,8 +275,14 @@ def _serve(session):
             except OSError:
                 messages = None
             if messages is None:
-                return
+                _stop_everything()
             for message in messages:
+                if "close" in message:
+                    for pid in _jobs:
+                        _kill(os.killpg, pid)
+                    signal.set_wakeup_fd(-1)
+                    signal.signal(signal.SIGCHLD, usual_handler)
+                    return
                 if "cancel" in message:
                     for pid, number in _jobs.items():
                         if number == message["cancel"]:
@@ -627,5 +643,7 @@ _write(os.path.join(_HERE, "chaos-jobs", str(os.getpid())), os.environ["CHAOS_JO
 if chaos_imports.original_is_importable:
     # Otherwise a start of `python -I` is harmless, and no reason to distrust a job.
     chaos_starts.watch()
+# The first one registered is the last to run, after those of the project.
+atexit.register(_kill_started_at_exit, os.getpid())
 _connection = _Connection()
-_watch_while_loading()
+_watch_connection()

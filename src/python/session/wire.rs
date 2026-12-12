@@ -52,6 +52,9 @@ enum Request<'a> {
     Cancel {
         cancel: u32,
     },
+    Close {
+        close: bool,
+    },
 }
 
 struct Connection {
@@ -193,6 +196,11 @@ impl Jobs {
             end,
             ended: false,
         }
+    }
+
+    /// Asks pytest to end in the usual way.
+    pub fn close(&self) {
+        self.send(&Request::Close { close: true });
     }
 
     fn send(&self, request: &Request) {
