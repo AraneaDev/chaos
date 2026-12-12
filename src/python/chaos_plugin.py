@@ -159,12 +159,47 @@ def _parent_death_signal():
 # --- Hooks in the waiting process -----------------------------------------------------
 
 
-@pytest.hookimpl(tryfirst=True)
-def pytest_configure(config):
-    # pytest-randomly picks a new seed for every start. Two sessions of one audit must run
-    # the same tests in the same way. A seed chosen by the project stays.
-    if getattr(config.option, "randomly_seed", None) == "default":
+# Options of pytest and its plugins that a project may have in its settings, with the value
+# that suits Chaos. They are set here and not with arguments, because an argument of a plugin
+# that the project has switched off stops pytest.
+_OPTIONS = {
+    # pytest-xdist would run the tests in processes of its own.
+    "numprocesses": 0,
+    "dist": "no",
+    "distload": False,
+    "tx": [],
+    "looponfail": False,
+    # These choose or order tests by an earlier run. Every session needs the same tests.
+    "lf": False,
+    "failedfirst": False,
+    "newfirst": False,
+    "stepwise": False,
+    "stepwise_skip": False,
+    "stepwise_reset": False,
+}
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_load_initial_conftests(early_config):
+    # pytest-cov starts measuring in this hook. A wrapper comes before every other plugin.
+    for options in (early_config.known_args_namespace, early_config.option):
+        if hasattr(options, "no_cov"):
+            options.no_cov = True
+    return (yield)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_cmdline_main(config):
+    for name, value in _OPTIONS.items():
+        if hasattr(config.option, name):
+            setattr(config.option, name, value)
+    # pytest-randomly picks a new seed for every start, or that of the last one. Two sessions
+    # of one audit must run the same tests in the same way. A number from the project stays.
+    if getattr(config.option, "randomly_seed", None) in ("default", "last"):
         config.option.randomly_seed = 1
+    # Not with `-o cache_dir=`: in strict mode that stops a project without the cache plugin.
+    config._inicache["cache_dir"] = os.path.join(_SESSION, "cache")
+    return (yield)
 
 
 def pytest_collectreport(report):
@@ -351,17 +386,29 @@ def _own_folder(config, number):
     if factory is not None:
         factory._given_basetemp = Path(basetemp)
         factory._basetemp = None
+    cache = getattr(config, "cache", None)
+    if cache is not None:
+        # What one job keeps must not change the next.
+        cache._cachedir = Path(folder, "c")
     return folder
 
 
 def _own_capture(config):
-    """Replaces the files that catch the output. Children would share the position in them."""
-    capture = config.pluginmanager.getplugin("capturemanager")
-    if capture is not None:
-        capture.stop_global_capturing()
-        capture.start_global_capturing()
-        # As pytest leaves it between tests.
-        capture.suspend_global_capture()
+    """Gives the child its own files for output. Children would share the position in them.
+
+    The objects around the files stay. Loading the project has had one as `sys.stdout`, and
+    code such as `def show(text, out=sys.stdout)` keeps it.
+    """
+    manager = config.pluginmanager.getplugin("capturemanager")
+    capture = getattr(manager, "_global_capturing", None)
+    for stream in (getattr(capture, "out", None), getattr(capture, "err", None)):
+        try:
+            file = stream.tmpfile.fileno()
+        except (AttributeError, OSError):
+            # Without capture, or with `--capture=sys`, which keeps the text in memory.
+            continue
+        with tempfile.TemporaryFile(buffering=0) as own:
+            os.dup2(own.fileno(), file, inheritable=False)
 
 
 def _register_job(me, parent, text):

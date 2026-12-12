@@ -1498,6 +1498,44 @@ class TestCase(unittest.TestCase):
 }
 
 #[tokio::test]
+async fn output_streams_held_by_the_project_stay_open() {
+    let files = Files::with_tests(
+        r#"
+import os
+from shop.cart import LOG, show
+
+def test_streams(capsys):
+    show("text")
+    LOG.warning("logged")
+    print("printed")
+    assert capsys.readouterr().out == "printed\n"
+    assert os.lseek(1, 0, os.SEEK_CUR) == len("text\nlogged\n")
+"#,
+    );
+    files.write(
+        "shop/cart.py",
+        r#"
+import logging
+import sys
+
+LOG = logging.getLogger("shop")
+LOG.addHandler(logging.StreamHandler(sys.stdout))
+logging.raiseExceptions = True
+
+def show(value, out=sys.stdout):
+    print(value, file=out)
+"#,
+    );
+    let world = files.world();
+    let session = world.start().await;
+    for _ in 0..2 {
+        let result = run(&session, 0, &[]).await;
+        assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    }
+    session.close().await;
+}
+
+#[tokio::test]
 async fn reach_of_fixtures_requested_by_fixtures_counts() {
     let world = Files::with_tests(
         r#"
@@ -1534,5 +1572,76 @@ def test_neither():
         assert!(test(&result, name).reached.contains(&total), "{name}");
     }
     assert!(test(&result, "test_neither").reached.is_empty());
+    session.close().await;
+}
+
+#[tokio::test]
+async fn settings_of_the_project_do_not_stop_pytest() {
+    let cases = [
+        ("no xdist", "addopts = '-p no:xdist'"),
+        ("no cov", "addopts = '-p no:cov -p no:pytest_cov'"),
+        ("workers", "addopts = '-n 2 --dist loadfile'"),
+        ("coverage", "addopts = '--cov=shop --cov-fail-under=100'"),
+        ("last failed", "addopts = '--lf --lfnf=none'"),
+        ("order", "addopts = '--ff --nf'"),
+        ("stepwise", "addopts = '--sw --sw-skip'"),
+        ("clear", "addopts = '--cache-clear'"),
+        ("last seed", "addopts = '--randomly-seed=last'"),
+        (
+            "strict",
+            "addopts = '--strict-config'\ncache_dir = 'own-cache'\nfilterwarnings = ['error']",
+        ),
+        ("no cache", "addopts = '-p no:cacheprovider'"),
+    ];
+    let mut problems = Vec::new();
+    for (name, settings) in cases {
+        let files = Files::basic();
+        files.write(
+            "pyproject.toml",
+            &format!(
+                "[tool.pytest.ini_options]\nasyncio_default_fixture_loop_scope = 'function'\n{settings}\n"
+            ),
+        );
+        let world = files.world();
+        match world.try_start(0, CancellationToken::new()).await {
+            Ok(session) => {
+                let result = run(&session, 0, &[]).await;
+                if result.tests.len() != 5 || !failed(&result).is_empty() {
+                    problems.push(format!("{name}: {result:#?}"));
+                }
+                session.close().await;
+            }
+            Err(error) => {
+                let text = error.to_string();
+                let last: Vec<&str> = text.lines().take(4).collect();
+                problems.push(format!("{name}: {}", last.join(" | ")));
+            }
+        }
+        for left in [".pytest_cache", "own-cache", ".coverage"] {
+            if world.sandboxed(left).exists() {
+                problems.push(format!("{name}: wrote {left}"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[tokio::test]
+async fn cache_fixture_works_and_is_not_shared_by_jobs() {
+    let world = Files::with_tests(
+        r#"
+import shop.cart
+def test_cache(cache):
+    assert cache.get("shop/value", None) is None
+    cache.set("shop/value", 1)
+    assert cache.get("shop/value", None) == 1
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    for _ in 0..2 {
+        let result = run(&session, 0, &[]).await;
+        assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    }
     session.close().await;
 }

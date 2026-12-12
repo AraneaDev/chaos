@@ -402,24 +402,10 @@ fn prepare(p: &Project, s: &Sandbox, i: &Instrumented) -> Result<(), SessionErro
 }
 
 fn pytest_arguments(p: &Project, s: &Sandbox, test_files: &[PathBuf]) -> Vec<std::ffi::OsString> {
-    let has = |plugin: &str| p.plugins.iter().any(|name| name == plugin);
-    let mut arguments: Vec<std::ffi::OsString> = [
-        "-m",
-        "pytest",
-        "-p",
-        "chaos_plugin",
-        "-q",
-        "-p",
-        "no:cacheprovider",
-    ]
-    .map(Into::into)
-    .into();
-    if has("xdist") {
-        arguments.push("-n0".into());
-    }
-    if has("pytest_cov") {
-        arguments.push("--no-cov".into());
-    }
+    // Nothing about other plugins, see `_OPTIONS` in `chaos_plugin.py`.
+    let mut arguments: Vec<std::ffi::OsString> = ["-m", "pytest", "-p", "chaos_plugin", "-q"]
+        .map(Into::into)
+        .into();
     // Without settings in the project, pytest would take the folder the test files have in
     // common, and the ids would depend on which files are given.
     let mut rootdir = std::ffi::OsString::from("--rootdir=");
