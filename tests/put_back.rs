@@ -15,11 +15,12 @@ use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 struct World {
-    _tmp: TempDir,
     original: PathBuf,
     /// A folder that has nothing to do with the project.
     outside: PathBuf,
     sandbox: Sandbox,
+    // After the sandbox, which can delete the read-only folders of the copy.
+    _tmp: TempDir,
 }
 
 impl World {
@@ -57,10 +58,10 @@ impl World {
         };
         let sandbox = Sandbox::create_in(&project, &[], &base.join("k")).unwrap();
         World {
-            _tmp: tmp,
             original,
             outside,
             sandbox,
+            _tmp: tmp,
         }
     }
 
@@ -231,7 +232,7 @@ fn copy_that_was_replaced_as_a_whole_comes_back() {
     let copy: PathBuf = world.sandbox.root().components().collect();
     let copied = seen(&copy);
     let outside = seen(&world.outside);
-    fs::rename(&copy, world.outside.join("../moved")).unwrap();
+    fs::rename(&copy, world.sandbox.runtime_dir().join("moved")).unwrap();
     symlink(&world.outside, &copy).unwrap();
     world.states().put_back_copied().unwrap();
     assert_eq!(seen(&copy), copied);
