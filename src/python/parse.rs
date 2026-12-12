@@ -8,12 +8,15 @@ use ruff_python_parser::{Parsed, parse_module};
 
 /// Python refuses more nested brackets than this ("too many nested parentheses").
 pub const MAX_BRACKETS: usize = 200;
-/// Operators, calls and `elif`s that sit inside one another without a bracket or comma
-/// between them. CPython runs out of recursion long before this.
-const MAX_LINKS: usize = 4000;
+/// Operators, calls and the like that sit inside one another without a bracket or comma
+/// between them. CPython compiles a sum of about 10,000 terms and fails at 30,000.
+const MAX_LINKS: usize = 12_000;
+/// `elif`s in one ladder. CPython compiles 5,000 and runs out of memory at 10,000.
+const MAX_ELIFS: usize = 6_000;
 /// Room for a tree of the deepest shape that `check_depth` lets through, with the parser,
-/// a walk and the drop of the tree each taking their turn.
-pub const STACK_BYTES: usize = 512 * 1024 * 1024;
+/// a walk and the drop of the tree each taking their turn. The deepest shapes need 64 MiB
+/// in a debug build (`tests/deep_nesting.rs`), so this has room to spare.
+pub const STACK_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseFailure {
@@ -39,27 +42,35 @@ pub fn parse(source: &str) -> Result<Parsed<ModModule>, ParseFailure> {
     })
 }
 
-/// Runs `work` on a thread with `STACK_BYTES` of stack and returns what it returns. Where
-/// no such thread can be made it runs on the current one.
-pub fn on_big_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-    let slot = std::sync::Mutex::new(Some(work));
-    let run = || {
-        let work = slot.lock().ok().and_then(|mut slot| slot.take());
-        work.map(|work| work())
-    };
-    let done = std::thread::scope(|scope| {
-        match std::thread::Builder::new()
-            .stack_size(STACK_BYTES)
-            .spawn_scoped(scope, run)
-        {
-            Ok(handle) => handle
-                .join()
-                .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
-            // No such thread could be made: `work` was not taken.
-            Err(_) => None,
-        }
-    });
-    done.or_else(run).expect("the work runs once")
+/// No thread with a stack large enough could be made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoStack;
+
+impl std::fmt::Display for NoStack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot start a thread with enough stack to read Python")
+    }
+}
+
+impl std::error::Error for NoStack {}
+
+/// Runs `work` on a thread with `STACK_BYTES` of stack and returns what it returns. There
+/// is no fallback to the current thread: its stack may be 2 MB, and deep source would
+/// overflow it.
+pub fn on_big_stack<R: Send>(work: impl FnOnce() -> R + Send) -> Result<R, NoStack> {
+    on_stack(STACK_BYTES, work)
+}
+
+fn on_stack<R: Send>(bytes: usize, work: impl FnOnce() -> R + Send) -> Result<R, NoStack> {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .stack_size(bytes)
+            .spawn_scoped(scope, work)
+            .map_err(|_| NoStack)?;
+        Ok(handle
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload)))
+    })
 }
 
 fn line_of(source: &str, offset: usize) -> u32 {
@@ -78,26 +89,134 @@ fn too_deep(line: usize, what: &str) -> ParseFailure {
     }
 }
 
-/// A rough scan of the tokens: brackets, and the operators that make a tree deeper. Strings
-/// and comments are skipped. It is only meant to catch what could overflow the stack, so a
-/// wrong guess on odd source costs a false refusal at worst and only when it is extreme.
+/// Where the scan is: inside a bracket, an f-string, or a field of one.
+enum Ctx {
+    /// A bracket, with the links counted before it.
+    Bracket(usize),
+    /// The `{...}` of an f-string, with the links counted before it.
+    Field(usize),
+    /// The format spec after the `:` of a field, text until the `}`.
+    Spec(usize),
+    /// The text of an f-string.
+    FString { quote: u8, triple: bool },
+}
+
+/// A rough scan of the tokens: brackets, f-strings and the operators that make a tree
+/// deeper. Plain strings and comments are skipped. It is only meant to catch what could
+/// overflow the stack, so a wrong guess on odd source costs a false refusal at worst and
+/// only when it is extreme.
 fn check_depth(source: &str) -> Result<(), ParseFailure> {
     let bytes = source.as_bytes();
     let mut line = 1;
-    let mut open: Vec<usize> = Vec::new();
+    let mut ctx: Vec<Ctx> = Vec::new();
     // Links since the last separator, and the sum of those of the brackets around.
     let mut run = 0usize;
     let mut outer = 0usize;
-    let mut elifs = 0usize;
+    // `lambda`s whose colon has not come yet, which must not end the chain.
+    let mut lambdas = 0usize;
+    // `elif` counts of the ladders open at an indent.
+    let mut ladders: Vec<(usize, usize)> = Vec::new();
+    let mut fresh = true;
+    let mut column = 0usize;
     let mut i = 0;
     let mut prev = b' ';
     while i < bytes.len() {
         let b = bytes[i];
+        if let Some(Ctx::FString { quote, triple }) = ctx.last() {
+            let (quote, triple) = (*quote, *triple);
+            match b {
+                b'\\' => i += 1,
+                b'{' if bytes.get(i + 1) == Some(&b'{') => i += 1,
+                b'{' => {
+                    outer += run;
+                    ctx.push(Ctx::Field(run));
+                    run = 0;
+                }
+                b'\n' => {
+                    line += 1;
+                    if !triple {
+                        ctx.pop();
+                    }
+                }
+                c if c == quote && (!triple || bytes[i..].starts_with(&[c, c, c])) => {
+                    if triple {
+                        i += 2;
+                    }
+                    ctx.pop();
+                    prev = b'"';
+                }
+                _ => {}
+            }
+            if ctx.len() > MAX_BRACKETS {
+                return Err(too_deep(line, "an f-string"));
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(Ctx::Spec(saved)) = ctx.last() {
+            let saved = *saved;
+            match b {
+                b'{' => {
+                    outer += run;
+                    ctx.push(Ctx::Field(run));
+                    run = 0;
+                }
+                b'}' => {
+                    ctx.pop();
+                    outer -= saved;
+                    run = saved;
+                }
+                b'\n' => line += 1,
+                _ => {}
+            }
+            if ctx.len() > MAX_BRACKETS {
+                return Err(too_deep(line, "an f-string"));
+            }
+            i += 1;
+            continue;
+        }
+        // The first token of a line decides which `elif` ladders go on.
+        if fresh && ctx.is_empty() {
+            match b {
+                b' ' | b'\t' => column += 1,
+                b'\n' | b'\r' | b'#' | b'\x0c' => {}
+                _ => {
+                    fresh = false;
+                    let word_end = bytes[i..]
+                        .iter()
+                        .position(|c| !is_name(*c))
+                        .map_or(bytes.len(), |n| i + n);
+                    match &bytes[i..word_end] {
+                        b"elif" => {
+                            while ladders.last().is_some_and(|(indent, _)| *indent > column) {
+                                ladders.pop();
+                            }
+                            match ladders.last_mut() {
+                                Some((indent, count)) if *indent == column => *count += 1,
+                                _ => ladders.push((column, 1)),
+                            }
+                            if ladders.last().is_some_and(|(_, count)| *count > MAX_ELIFS) {
+                                return Err(too_deep(line, "an if ladder"));
+                            }
+                        }
+                        b"else" => {}
+                        _ => {
+                            while ladders.last().is_some_and(|(indent, _)| *indent >= column) {
+                                ladders.pop();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         match b {
             b'\n' => {
                 line += 1;
-                if open.is_empty() && prev != b'\\' {
+                if ctx.is_empty() && prev != b'\\' {
                     run = 0;
+                    lambdas = 0;
+                    fresh = true;
+                    column = 0;
                 }
             }
             b'#' => {
@@ -108,6 +227,20 @@ fn check_depth(source: &str) -> Result<(), ParseFailure> {
             b'\'' | b'"' => {
                 let triple = bytes[i..].starts_with(&[b, b, b]);
                 let quote_len = if triple { 3 } else { 1 };
+                let letters = bytes[..i]
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .collect::<Vec<_>>();
+                if letters.iter().any(|c| matches!(c, b'f' | b'F')) {
+                    ctx.push(Ctx::FString { quote: b, triple });
+                    if ctx.len() > MAX_BRACKETS {
+                        return Err(too_deep(line, "an f-string"));
+                    }
+                    i += quote_len;
+                    continue;
+                }
                 i += quote_len;
                 while i < bytes.len() {
                     if bytes[i] == b'\\' {
@@ -129,21 +262,34 @@ fn check_depth(source: &str) -> Result<(), ParseFailure> {
                 if matches!(b, b'(' | b'[') && is_operand_end(prev) {
                     run += 1;
                 }
-                if open.len() >= MAX_BRACKETS {
+                if ctx.len() >= MAX_BRACKETS {
                     return Err(too_deep(line, "a bracket"));
                 }
                 outer += run;
-                open.push(run);
+                ctx.push(Ctx::Bracket(run));
                 run = 0;
             }
             b')' | b']' | b'}' => {
-                if let Some(before) = open.pop() {
-                    outer -= before;
-                    run = before;
+                if let Some(Ctx::Bracket(saved) | Ctx::Field(saved)) = ctx.last() {
+                    let saved = *saved;
+                    ctx.pop();
+                    outer -= saved;
+                    run = saved;
+                }
+            }
+            b':' if matches!(ctx.last(), Some(Ctx::Field(_))) => {
+                if let Some(Ctx::Field(saved)) = ctx.pop() {
+                    ctx.push(Ctx::Spec(saved));
+                }
+            }
+            b':' | b'=' if ctx.is_empty() => {
+                if b == b':' && lambdas > 0 {
+                    lambdas -= 1;
+                } else if lambdas == 0 {
+                    run = 0;
                 }
             }
             b',' | b';' => run = 0,
-            b':' | b'=' if open.is_empty() => run = 0,
             b'+' | b'-' | b'*' | b'/' | b'%' | b'|' | b'&' | b'^' | b'@' | b'~' => run += 1,
             b'.' if is_operand_end(prev) && bytes.get(i + 1).is_some_and(|c| is_name(*c)) => {
                 run += 1;
@@ -154,12 +300,17 @@ fn check_depth(source: &str) -> Result<(), ParseFailure> {
                     i += 1;
                 }
                 match &bytes[start..=i] {
-                    b"elif" => elifs += 1,
-                    b"not" | b"lambda" | b"await" | b"else" => run += 1,
+                    b"lambda" => {
+                        run += 1;
+                        if ctx.is_empty() {
+                            lambdas += 1;
+                        }
+                    }
+                    b"not" | b"await" | b"else" => run += 1,
                     _ => {}
                 }
                 prev = b'a';
-                if outer + run > MAX_LINKS || elifs > MAX_LINKS {
+                if outer + run > MAX_LINKS {
                     return Err(too_deep(line, "an expression"));
                 }
                 i += 1;
@@ -209,8 +360,14 @@ mod tests {
     }
 
     #[test]
+    fn no_thread_means_an_error_and_not_the_small_stack() {
+        // A stack of 2^50 bytes cannot be made.
+        assert_eq!(on_stack(1 << 50, || 1), Err(NoStack));
+    }
+
+    #[test]
     fn work_on_the_big_stack_returns_its_result() {
         let deep = format!("x = {}1{}\n", "[".repeat(190), "]".repeat(190));
-        assert!(on_big_stack(|| parse(&deep).is_ok()));
+        assert!(on_big_stack(|| parse(&deep).is_ok()).unwrap());
     }
 }

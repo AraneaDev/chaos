@@ -51,20 +51,21 @@ fn nesting_that_python_accepts_is_still_mutated() {
 #[test]
 fn the_deepest_shapes_that_are_let_through_do_not_overflow() {
     let mut elifs = String::from("if a:\n    pass\n");
-    for i in 0..3900 {
+    for i in 0..5900 {
         elifs.push_str(&format!("elif a == {i}:\n    x = a + 1\n"));
     }
-    let nested = format!(
-        "x = {}1 + 1{}\n",
-        "[1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+".repeat(198),
-        "]".repeat(198)
-    );
+    let link = "[1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+";
+    let nested = format!("x = {}1 + 1{}\n", link.repeat(197), "]".repeat(197));
+    let in_f_strings = format!("x = {}1{}\n", "f\"{".repeat(95), "}\"".repeat(95));
     let sources = [
-        format!("x = 1{}\n", "+1".repeat(3900)),
-        format!("x = f{}\n", "()".repeat(3900)),
-        format!("x = a{}\n", ".b".repeat(3900)),
+        format!("x = 1{}\n", "+1".repeat(11_900)),
+        format!("x = f{}\n", "()".repeat(11_900)),
+        format!("x = a{}\n", ".b".repeat(11_900)),
+        format!("x = {}1\n", "not ".repeat(3_000)),
+        format!("x = {}1\n", "-".repeat(11_900)),
         elifs,
         nested,
+        in_f_strings,
     ];
     for source in &sources {
         let found = find_mutants(source, &FindOptions::default())
@@ -77,4 +78,65 @@ fn the_deepest_shapes_that_are_let_through_do_not_overflow() {
         );
         assert!(!out.source.is_empty());
     }
+}
+
+#[test]
+fn a_million_lambdas_are_refused() {
+    refuses(&format!("x = {}1\n", "lambda:".repeat(1_000_000)));
+}
+
+#[test]
+fn a_million_brackets_inside_an_f_string_are_refused() {
+    refuses(&format!(
+        "x = f\"{{{}1{}}}\"\n",
+        "[".repeat(1_000_000),
+        "]".repeat(1_000_000)
+    ));
+}
+
+#[test]
+fn f_strings_inside_f_strings_are_refused_too() {
+    let nested = format!("x = {}1{}\n", "f\"{".repeat(1000), "}\"".repeat(1000));
+    refuses(&nested);
+}
+
+#[test]
+fn the_shapes_that_python_compiles_are_accepted_also_on_a_small_stack() {
+    let mut ladder = String::from("if a:\n    pass\n");
+    for i in 0..4000 {
+        ladder.push_str(&format!("elif a == {i}:\n    x = a + 1\n"));
+    }
+    let small: String = (0..2500)
+        .map(|i| format!("def f{i}(a):\n    if a:\n        return 1\n    elif a == 2:\n        return 2\n    elif a == 3:\n        return 3\n"))
+        .collect();
+    let sources = vec![
+        format!("x = 1{}\n", "+1".repeat(5000)),
+        format!("x = f{}\n", "()".repeat(2000)),
+        format!(
+            "x = 1{}\nmatch x:\n    case 1{}:\n        pass\n",
+            "|1".repeat(2100),
+            "|1".repeat(2100)
+        ),
+        ladder,
+        small,
+    ];
+    // The caller has 2 MB, as a thread of a test or a worker may.
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            for source in &sources {
+                let found = find_mutants(source, &FindOptions::default())
+                    .unwrap_or_else(|e| panic!("{e} in {}", &source[..20]));
+                let out = chaos::python::instrument::instrument(
+                    source,
+                    &found.mutants,
+                    "token",
+                    std::path::Path::new("/tmp/r"),
+                );
+                assert!(!out.source.is_empty());
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

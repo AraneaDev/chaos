@@ -24,6 +24,11 @@ pub(super) enum Ref {
     Script(String),
     /// A string that is the path of a Python file, such as `"scripts/run.py"`.
     Path(String),
+    /// `import_module(f"shop.plug.{name}")`: every module below the package `shop.plug`.
+    Below(String),
+    /// A module name that is computed with nothing to go by: the modules of the package of
+    /// the file itself.
+    Own,
 }
 
 /// What `__all__` is in a file, which decides what `from the_file import *` brings in.
@@ -55,6 +60,7 @@ pub(super) fn references(source: &str, known: &Known) -> Option<Parsed> {
         known,
         refs: Vec::new(),
         all: All::Missing,
+        depth: 0,
     };
     for stmt in &parsed.syntax().body {
         collector.visit_stmt(stmt);
@@ -72,7 +78,13 @@ struct Collector<'k, 'n> {
     known: &'k Known<'n>,
     refs: Vec<Ref>,
     all: All,
+    /// How many strings of code the collector is inside.
+    depth: u32,
 }
+
+/// Code in a string that holds code in a string, and so on, is read this far.
+const MAX_CODE_DEPTH: u32 = 3;
+const MAX_CODE_LEN: usize = 100_000;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -93,6 +105,9 @@ fn text_of(expr: &Expr) -> Option<&str> {
 
 /// The start of an f-string that is plain text, up to the first `{`.
 fn leading_literal(expr: &Expr) -> Option<String> {
+    if let Expr::BinOp(sum) = expr {
+        return leading_literal(&sum.left).or_else(|| text_of(&sum.left).map(str::to_string));
+    }
     let Expr::FString(f) = expr else { return None };
     let mut text = String::new();
     for part in &f.value {
@@ -224,6 +239,35 @@ impl Collector<'_, '_> {
         }
     }
 
+    /// The name given to `import_module` is not a plain string.
+    fn computed(&mut self, arg: Option<&Expr>) {
+        let start = arg.and_then(leading_literal).unwrap_or_default();
+        match start.rsplit_once('.') {
+            Some((package, _)) if !package.is_empty() && !start.starts_with('.') => {
+                self.refs.push(Ref::Below(package.to_string()));
+            }
+            _ => self.refs.push(Ref::Own),
+        }
+    }
+
+    /// A string that holds Python code: its imports count as those of the file.
+    fn code(&mut self, text: &str) {
+        if self.depth >= MAX_CODE_DEPTH || text.len() > MAX_CODE_LEN || !text.contains("import ") {
+            return;
+        }
+        let Ok(parsed) = parse(text) else { return };
+        let mut inner = Collector {
+            known: self.known,
+            refs: Vec::new(),
+            all: All::Missing,
+            depth: self.depth + 1,
+        };
+        for stmt in &parsed.syntax().body {
+            inner.visit_stmt(stmt);
+        }
+        self.refs.append(&mut inner.refs);
+    }
+
     fn set_all(&mut self, value: &Expr, add: bool) {
         match (plain_strings(value), &mut self.all) {
             (Some(names), All::List(list)) if add => list.extend(names),
@@ -295,6 +339,7 @@ impl<'a> Visitor<'a> for Collector<'_, '_> {
             Expr::StringLiteral(s) => {
                 self.name(s.value.to_str(), Mode::Plain);
                 self.path(s.value.to_str());
+                self.code(s.value.to_str());
             }
             Expr::FString(_) => {
                 if let Some(start) = leading_literal(expr) {
@@ -311,6 +356,11 @@ impl<'a> Visitor<'a> for Collector<'_, '_> {
                     _ => (None, None),
                 };
                 match name {
+                    Some("import_module" | "__import__")
+                        if call.arguments.args.first().and_then(text_of).is_none() =>
+                    {
+                        self.computed(call.arguments.args.first());
+                    }
                     Some("import_module") => {
                         let package = call.arguments.args.get(1).or_else(|| {
                             call.arguments

@@ -1218,3 +1218,227 @@ fn a_file_nested_too_deep_is_unparsable_and_not_fatal() {
         ]])
     );
 }
+
+#[test]
+fn auditing_an_init_keeps_the_test_files_inside_its_package() {
+    let f = fixture(&[
+        ("shop/__init__.py", ""),
+        ("shop/cart.py", ""),
+        ("shop/tests/__init__.py", ""),
+        ("shop/tests/test_in.py", "import os\n"),
+        ("tests/test_out.py", "import shop\n"),
+    ]);
+    assert_eq!(
+        f.select("shop/__init__.py"),
+        rings(&[&["shop/tests/test_in.py", "tests/test_out.py"]])
+    );
+}
+
+#[test]
+fn a_folder_with_the_same_name_and_no_init_does_not_block_the_wider_lookup() {
+    let f = fixture(&[
+        ("shop/src/shop/__init__.py", ""),
+        ("shop/src/shop/cart.py", ""),
+        ("shop/tests/test_a.py", "from shop import cart\n"),
+        ("shop/tests/test_b.py", "def test_b(): pass\n"),
+    ]);
+    let selection = f.selection("shop/src/shop/cart.py");
+    assert!(!selection.fallback);
+    assert_eq!(f.names(&selection), rings(&[&["shop/tests/test_a.py"]]));
+}
+
+#[test]
+fn a_computed_module_name_takes_the_modules_below_the_literal_start() {
+    let f = fixture(&[
+        ("shop/__init__.py", ""),
+        (
+            "shop/reg.py",
+            "import importlib\nfor name in ['x', 'y']:\n    importlib.import_module(f\"shop.plug.{name}\")\n",
+        ),
+        ("shop/plug/__init__.py", ""),
+        ("shop/plug/x.py", ""),
+        ("shop/plug/deep/y.py", ""),
+        ("shop/other.py", ""),
+        ("tests/test_a.py", "import shop.reg\n"),
+    ]);
+    for file in ["shop/plug/x.py", "shop/plug/deep/y.py"] {
+        let selection = f.selection(file);
+        assert!(!selection.fallback, "{file}");
+        assert_eq!(
+            f.names(&selection),
+            rings(&[&["tests/test_a.py"]]),
+            "{file}"
+        );
+    }
+    assert!(f.selection("shop/other.py").fallback);
+}
+
+#[test]
+fn a_computed_name_without_a_start_takes_the_modules_of_the_own_package() {
+    let f = fixture(&[
+        (
+            "shop/h/__init__.py",
+            "import importlib, pkgutil\nfor m in pkgutil.iter_modules(__path__):\n    importlib.import_module(f\"{__name__}.{m.name}\")\n",
+        ),
+        ("shop/h/a.py", ""),
+        ("shop/h/b.py", ""),
+        ("shop/elsewhere.py", ""),
+        ("tests/test_h.py", "import shop.h\n"),
+    ]);
+    for file in ["shop/h/a.py", "shop/h/b.py"] {
+        let selection = f.selection(file);
+        assert!(!selection.fallback, "{file}");
+        assert_eq!(
+            f.names(&selection),
+            rings(&[&["tests/test_h.py"]]),
+            "{file}"
+        );
+    }
+    assert!(f.selection("shop/elsewhere.py").fallback);
+}
+
+#[test]
+fn test_files_in_no_ring_are_the_rest() {
+    let f = fixture(&[
+        CART,
+        ("tests/test_a.py", "import shop.cart\n"),
+        ("tests/test_b.py", "import os\n"),
+        ("tests/sub/test_c.py", "import os\n"),
+    ]);
+    let selection = f.selection("shop/cart.py");
+    assert_eq!(f.names(&selection), rings(&[&["tests/test_a.py"]]));
+    let rest: Vec<String> = selection
+        .rest
+        .iter()
+        .map(|p| p.strip_prefix(&f.root).unwrap().display().to_string())
+        .collect();
+    assert_eq!(rest, vec!["tests/sub/test_c.py", "tests/test_b.py"]);
+    // Only what can load the file is counted.
+    assert_eq!(selection.total(), 1);
+}
+
+#[test]
+fn there_is_no_rest_after_a_fallback_or_with_the_tests_setting() {
+    let f = fixture(&[CART, ("tests/test_a.py", ""), ("tests/test_b.py", "")]);
+    let selection = f.selection("shop/cart.py");
+    assert!(selection.fallback);
+    assert!(selection.rest.is_empty());
+    let fixed = Settings {
+        tests: Some(vec!["tests/test_a.py".to_string()]),
+        ..Settings::default()
+    };
+    let selection = select_tests(&f.project("shop/cart.py"), &fixed).unwrap();
+    assert!(selection.rest.is_empty());
+}
+
+#[test]
+fn a_level_is_complete_before_the_next_one_starts() {
+    // `shop/a.py` sorts before `tests/__init__.py`, so a walk that follows imports first
+    // reaches test_x through the import (one step further) before the package link.
+    let f = fixture(&[
+        CART,
+        ("shop/a.py", "import shop.cart\n"),
+        ("tests/__init__.py", "import shop.cart\n"),
+        ("tests/test_x.py", "import shop.a\n"),
+        ("tests/test_direct.py", "import shop.cart\n"),
+    ]);
+    assert_eq!(
+        f.select("shop/cart.py"),
+        rings(&[&["tests/test_direct.py", "tests/test_x.py"]])
+    );
+}
+
+#[test]
+fn imports_inside_a_string_of_code_count() {
+    let f = fixture(&[
+        CART,
+        ("tests/test_a.py", "exec(\"import shop.cart\")\n"),
+        (
+            "tests/test_b.py",
+            "import sys\nCMD = [sys.executable, '-c', 'import shop.cart; print(1)']\n",
+        ),
+        (
+            "tests/test_c.py",
+            "CODE = '''\nfrom shop import cart\nx = 1\n'''\n",
+        ),
+        ("tests/test_d.py", "TEXT = 'we import shop all day'\n"),
+        (
+            "tests/test_e.py",
+            "TEXT = 'import shop.cart is not valid python here ('\n",
+        ),
+    ]);
+    assert_eq!(
+        f.select("shop/cart.py"),
+        rings(&[&["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]])
+    );
+}
+
+#[test]
+fn deep_and_wide_shapes_that_python_accepts_are_read() {
+    let mut ladder = String::from("import shop.cart\nif a:\n    pass\n");
+    for i in 0..4000 {
+        ladder.push_str(&format!("elif a == {i}:\n    pass\n"));
+    }
+    let small_functions: String = (0..2500)
+        .map(|i| format!("def f{i}(a):\n    if a:\n        return 1\n    elif a == 2:\n        return 2\n    elif a == 3:\n        return 3\n"))
+        .collect();
+    let f = fixture(&[
+        CART,
+        (
+            "tests/test_sum.py",
+            &format!("import shop.cart\nx = 1{}\n", "+1".repeat(5000)),
+        ),
+        (
+            "tests/test_calls.py",
+            &format!("import shop.cart\nx = f{}\n", "()".repeat(2000)),
+        ),
+        (
+            "tests/test_or.py",
+            &format!(
+                "import shop.cart\nx = 1{}\nmatch x:\n    case 1{}:\n        pass\n",
+                "|1".repeat(2100),
+                "|1".repeat(2100)
+            ),
+        ),
+        ("tests/test_ladder.py", &ladder),
+        (
+            "tests/test_small.py",
+            &format!("import shop.cart\n{small_functions}"),
+        ),
+        ("tests/test_plain.py", "import os\n"),
+    ]);
+    // All of them are read, so none is only in a ring for being unreadable: the plain one
+    // is in no ring at all.
+    let selection = f.selection("shop/cart.py");
+    assert!(!selection.fallback);
+    assert_eq!(
+        f.names(&selection),
+        rings(&[&[
+            "tests/test_calls.py",
+            "tests/test_ladder.py",
+            "tests/test_or.py",
+            "tests/test_small.py",
+            "tests/test_sum.py"
+        ]])
+    );
+    assert_eq!(selection.rest.len(), 1);
+}
+
+#[test]
+fn a_small_caller_stack_does_not_matter() {
+    let f = std::sync::Arc::new(fixture(&[
+        CART,
+        (
+            "tests/test_a.py",
+            &format!("import shop.cart\nx = 1{}\n", "+1".repeat(5000)),
+        ),
+    ]));
+    let again = f.clone();
+    let names = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || again.select("shop/cart.py"))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(names, rings(&[&["tests/test_a.py"]]));
+}

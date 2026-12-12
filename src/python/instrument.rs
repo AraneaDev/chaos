@@ -50,7 +50,9 @@ pub fn instrument(
     token: &str,
     runtime_dir: &Path,
 ) -> Instrumented {
+    // `find_mutants` has already run on such a thread, so another one can be made.
     crate::python::parse::on_big_stack(|| instrument_in(source, mutants, token, runtime_dir))
+        .expect("a thread with a large stack can be made")
 }
 
 fn instrument_in(

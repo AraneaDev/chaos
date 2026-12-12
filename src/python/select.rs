@@ -44,10 +44,16 @@ pub struct Selection {
     pub fixed: bool,
     /// No test file seems to load the audited file, so the one ring holds every test file.
     pub fallback: bool,
+    /// Test files under `root` that are in no ring, sorted by path: nothing seen shows that
+    /// they load the audited file, but a way of loading that is not followed could. Run
+    /// them last, and only for mutants that are still unreached. Empty after a fallback,
+    /// which has taken every test file already, and with the `tests` setting.
+    pub rest: Vec<PathBuf>,
 }
 
 impl Selection {
-    /// How many test files can load the audited file, over all rings.
+    /// How many test files can load the audited file, over all rings. `rest` is not
+    /// counted: those are only test files that might.
     pub fn total(&self) -> usize {
         self.rings.iter().map(Vec::len).sum()
     }
@@ -67,6 +73,7 @@ pub fn select_tests(project: &Project, settings: &Settings) -> Result<Selection,
             rings: Vec::new(),
             fixed: false,
             fallback: false,
+            rest: Vec::new(),
         });
     }
     let Some(&audited) = tree.index.get(&project.file) else {
@@ -74,6 +81,7 @@ pub fn select_tests(project: &Project, settings: &Settings) -> Result<Selection,
             rings: Vec::new(),
             fixed: false,
             fallback: false,
+            rest: Vec::new(),
         });
     };
     let manifest = read_manifest(&project.root);
@@ -120,15 +128,21 @@ pub fn select_tests(project: &Project, settings: &Settings) -> Result<Selection,
 
     let mut by_distance: BTreeMap<u32, Vec<PathBuf>> = BTreeMap::new();
     let mut unreadable = Vec::new();
-    for &test in &tests {
+    let mut placed: HashSet<usize> = HashSet::new();
+    for &test in tests.iter().filter(|&&t| t != audited) {
         match distance[test] {
-            // The first step is the test file loading the audited file itself: ring 0.
-            Some(steps) if steps > 0 => by_distance
-                .entry(steps - 1)
-                .or_default()
-                .push(tree.files[test].clone()),
-            _ if loads[test].is_none() => unreadable.push(tree.files[test].clone()),
-            _ => {}
+            // The first step is the test file loading the audited file itself: ring 0. A
+            // test file that is as far away as the audited file, as one inside the package
+            // when that is audited, is ring 0 too.
+            Some(steps) => {
+                placed.insert(test);
+                by_distance
+                    .entry(steps.max(1) - 1)
+                    .or_default()
+                    .push(tree.files[test].clone());
+            }
+            None if loads[test].is_none() => unreadable.push(test),
+            None => {}
         }
     }
     if by_distance.is_empty() {
@@ -140,20 +154,29 @@ pub fn select_tests(project: &Project, settings: &Settings) -> Result<Selection,
             rings: vec![everything],
             fixed: false,
             fallback: true,
+            rest: Vec::new(),
         });
     }
     let mut rings: Vec<Vec<PathBuf>> = by_distance.into_values().collect();
     // Pytest may still use a test file that cannot be parsed, so it comes last.
     if let Some(last) = rings.last_mut() {
-        last.extend(unreadable);
+        last.extend(unreadable.iter().map(|&t| tree.files[t].clone()));
+        placed.extend(&unreadable);
     }
     for ring in &mut rings {
         ring.sort();
     }
+    let mut rest: Vec<PathBuf> = tests
+        .iter()
+        .filter(|t| !placed.contains(t))
+        .map(|&t| tree.files[t].clone())
+        .collect();
+    rest.sort();
     Ok(Selection {
         rings,
         fixed: false,
         fallback: false,
+        rest,
     })
 }
 
@@ -191,6 +214,7 @@ fn fixed(
         rings: vec![files],
         fixed: true,
         fallback: false,
+        rest: Vec::new(),
     })
 }
 
@@ -326,21 +350,24 @@ fn distances(
     let mut steps = 0;
     while !level.is_empty() {
         steps += 1;
-        let mut next = Vec::new();
+        // First the whole level: the links and the files of a package are as far away as
+        // what they are tied to, and must not be reached by a longer way before this.
         let mut at = 0;
-        // The level grows while it is walked, with the links to the files in it.
         while at < level.len() {
             let file = level[at];
             at += 1;
             let same = [&links_to, &in_package]
                 .into_iter()
                 .flat_map(|map| map.get(&file).map_or(&[][..], Vec::as_slice));
-            for &link in same {
-                if distance[link].is_none() {
-                    distance[link] = Some(steps - 1);
-                    level.push(link);
+            for &tied in same {
+                if distance[tied].is_none() {
+                    distance[tied] = Some(steps - 1);
+                    level.push(tied);
                 }
             }
+        }
+        let mut next = Vec::new();
+        for &file in &level {
             let path = &tree.files[file];
             let scope: Option<&Path> = if plugins.contains(&file) {
                 Some(root)
@@ -397,9 +424,7 @@ fn par_map<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<Optio
                     .ok()
             })
             .collect();
-        if handles.is_empty() {
-            return vec![worker()];
-        }
+        // With no thread there is no safe place to read in: nothing is read.
         handles
             .into_iter()
             .map(|h| h.join().unwrap_or_default())

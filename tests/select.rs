@@ -239,6 +239,88 @@ const CASES: &[Case] = &[
         ],
         audited: &["lib/shop/cart.py", "lib/shop/other.py", "ns/pkg/mod.py"],
     },
+    Case {
+        name: "init audited, tests in its package",
+        root: "",
+        files: &[
+            ("shop/__init__.py", "X = 1\n"),
+            ("shop/cart.py", "Y = 1\n"),
+            ("shop/tests/__init__.py", ""),
+            ("shop/tests/test_in.py", "def test_i():\n    assert True\n"),
+            (
+                "tests/test_out.py",
+                "import shop\n\ndef test_o():\n    assert shop.X\n",
+            ),
+            ("tests/test_other.py", "def test_p():\n    assert True\n"),
+        ],
+        audited: &["shop/__init__.py", "shop/cart.py"],
+    },
+    Case {
+        name: "folder named like the package",
+        root: "",
+        files: &[
+            ("shop/src/shop/__init__.py", ""),
+            ("shop/src/shop/cart.py", "Y = 1\n"),
+            (
+                "shop/tests/conftest.py",
+                "import os, sys\nsys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))\n",
+            ),
+            (
+                "shop/tests/test_a.py",
+                "from shop import cart\n\ndef test_a():\n    assert cart.Y\n",
+            ),
+            ("shop/tests/test_b.py", "def test_b():\n    assert True\n"),
+        ],
+        audited: &["shop/src/shop/cart.py"],
+    },
+    Case {
+        name: "computed module names",
+        root: "",
+        files: &[
+            ("shop/__init__.py", ""),
+            (
+                "shop/h/__init__.py",
+                "import importlib, pkgutil\nfor m in pkgutil.iter_modules(__path__):\n    importlib.import_module(f\"{__name__}.{m.name}\")\n",
+            ),
+            ("shop/h/a.py", "A = 1\n"),
+            ("shop/h/b.py", "B = 1\n"),
+            (
+                "shop/reg.py",
+                "import importlib\nfor name in ['x', 'y']:\n    importlib.import_module(f\"shop.plug.{name}\")\n",
+            ),
+            ("shop/plug/__init__.py", ""),
+            ("shop/plug/x.py", "X = 1\n"),
+            ("shop/plug/y.py", "Y = 1\n"),
+            (
+                "tests/test_h.py",
+                "import shop.h\n\ndef test_h():\n    assert True\n",
+            ),
+            (
+                "tests/test_reg.py",
+                "import shop.reg\n\ndef test_r():\n    assert True\n",
+            ),
+            ("tests/test_plain.py", "def test_p():\n    assert True\n"),
+        ],
+        audited: &["shop/h/a.py", "shop/plug/x.py"],
+    },
+    Case {
+        name: "code in strings",
+        root: "",
+        files: &[
+            ("shop/__init__.py", ""),
+            ("shop/cart.py", "Y = 1\n"),
+            (
+                "tests/test_exec.py",
+                "def test_e():\n    exec(\"import shop.cart\")\n",
+            ),
+            (
+                "tests/test_c.py",
+                "import subprocess, sys\n\ndef test_c():\n    subprocess.run([sys.executable, '-c', 'import shop.cart'], check=True)\n",
+            ),
+            ("tests/test_plain.py", "def test_p():\n    assert True\n"),
+        ],
+        audited: &["shop/cart.py"],
+    },
 ];
 
 fn write_case(case: &Case) -> (TempDir, PathBuf) {
@@ -273,30 +355,34 @@ fn test_files(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Runs one test file on its own, from `root`, and says whether `audited` was loaded.
-fn loads_for_real(root: &Path, test: &Path, audited: &Path) -> bool {
+/// Runs one test file on its own, from `root`, and says for each file of `audited` whether
+/// it was loaded.
+fn loads_for_real(root: &Path, test: &Path, audited: &[PathBuf]) -> Vec<bool> {
     let script = "import os, sys, pytest\n\
         pytest.main(['-p', 'no:cacheprovider', '-q', sys.argv[1]])\n\
-        target = os.path.realpath(sys.argv[2])\n\
-        loaded = any(os.path.realpath(getattr(m, '__file__', None) or '') == target for m in list(sys.modules.values()))\n\
-        print('LOADED' if loaded else 'NOT')\n";
+        loaded = {os.path.realpath(getattr(m, '__file__', None) or '') for m in list(sys.modules.values())}\n\
+        print('LOADED', ' '.join('1' if os.path.realpath(a) in loaded else '0' for a in sys.argv[2:]))\n";
     let output = Command::new(common::python())
         .args(["-c", script])
         .arg(test)
-        .arg(audited)
+        .args(audited)
         .current_dir(root)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("LOADED") || stdout.contains("NOT"),
-        "pytest did not run for {}: {}{}",
-        test.display(),
-        stdout,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    stdout.lines().last() == Some("LOADED")
+    let line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("LOADED "))
+        .unwrap_or_else(|| {
+            panic!(
+                "pytest did not run for {}: {}{}",
+                test.display(),
+                stdout,
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    line.split(' ').map(|flag| flag == "1").collect()
 }
 
 #[test]
@@ -305,65 +391,62 @@ fn every_test_file_that_really_loads_the_file_is_in_a_ring() {
         "| project | audited file | tests | really load it | in the rings | fallback |\n|---|---|---|---|---|---|\n",
     );
     let mut problems = Vec::new();
-    // One pytest process per test file and audited file, side by side.
-    let jobs: Vec<(usize, &str)> = CASES
-        .iter()
-        .enumerate()
-        .flat_map(|(i, c)| c.audited.iter().map(move |a| (i, *a)))
-        .collect();
     let projects: Vec<(TempDir, PathBuf)> = CASES.iter().map(write_case).collect();
-    let results: Vec<String> = std::thread::scope(|scope| {
-        let handles: Vec<_> = jobs
-            .iter()
-            .map(|&(i, audited)| {
-                let case = &CASES[i];
-                let repo = &projects[i].1;
-                scope.spawn(move || {
-                    let root = repo.join(case.root);
-                    let project = Project {
-                        copy_root: repo.clone(),
-                        root: root.clone(),
-                        file: repo.join(audited),
-                        python: common::python(),
-                        python_version: (3, 14),
-                        pytest_version: (9, 2),
-                        plugins: Vec::new(),
-                    };
-                    let selection = select_tests(&project, &Settings::default()).unwrap();
-                    let chosen: Vec<&PathBuf> = selection.rings.iter().flatten().collect();
-                    let tests = test_files(&root);
-                    let real: Vec<&PathBuf> = tests
-                        .iter()
-                        .filter(|t| loads_for_real(&root, t, &repo.join(audited)))
-                        .collect();
-                    let missed: Vec<String> = real
-                        .iter()
-                        .filter(|t| !chosen.contains(t))
-                        .map(|t| t.strip_prefix(repo).unwrap().display().to_string())
-                        .collect();
-                    format!(
-                        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                        case.name,
-                        audited,
-                        tests.len(),
-                        real.len(),
-                        chosen.len(),
-                        selection.fallback,
-                        missed.join(", ")
-                    )
+    for (case, (_dir, repo)) in CASES.iter().zip(&projects) {
+        let root = repo.join(case.root);
+        let audited: Vec<PathBuf> = case.audited.iter().map(|a| repo.join(a)).collect();
+        let tests = test_files(&root);
+        // One pytest process per test file, side by side.
+        let real: Vec<Vec<bool>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = tests
+                .iter()
+                .map(|test| {
+                    let (root, audited) = (&root, &audited);
+                    scope.spawn(move || loads_for_real(root, test, audited))
                 })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    for line in results {
-        let cells: Vec<&str> = line.split('\t').collect();
-        table.push_str(&format!(
-            "| {} | `{}` | {} | {} | {} | {} |\n",
-            cells[0], cells[1], cells[2], cells[3], cells[4], cells[5]
-        ));
-        if !cells[6].is_empty() {
-            problems.push(format!("{} / {}: missed {}", cells[0], cells[1], cells[6]));
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (n, name) in case.audited.iter().enumerate() {
+            let project = Project {
+                copy_root: repo.clone(),
+                root: root.clone(),
+                file: repo.join(name),
+                python: common::python(),
+                python_version: (3, 14),
+                pytest_version: (9, 2),
+                plugins: Vec::new(),
+            };
+            let selection = select_tests(&project, &Settings::default()).unwrap();
+            let chosen: Vec<&PathBuf> = selection.rings.iter().flatten().collect();
+            let loading: Vec<&PathBuf> = tests
+                .iter()
+                .zip(&real)
+                .filter(|(_, flags)| flags[n])
+                .map(|(t, _)| t)
+                .collect();
+            let missed: Vec<String> = loading
+                .iter()
+                .filter(|t| !chosen.contains(t))
+                .map(|t| t.strip_prefix(repo).unwrap().display().to_string())
+                .collect();
+            table.push_str(&format!(
+                "| {} | `{}` | {} | {} | {} | {} |\n",
+                case.name,
+                name,
+                tests.len(),
+                loading.len(),
+                chosen.len(),
+                selection.fallback
+            ));
+            if !missed.is_empty() {
+                problems.push(format!(
+                    "{} / {}: missed {}",
+                    case.name,
+                    name,
+                    missed.join(", ")
+                ));
+            }
         }
     }
     println!("{table}");

@@ -46,7 +46,12 @@ pub struct Found {
 
 pub fn find_mutants(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> {
     // The parser and the walk recurse, so they run where the stack has room for it.
-    crate::python::parse::on_big_stack(|| find_in(source, options))
+    crate::python::parse::on_big_stack(|| find_in(source, options)).map_err(|error| {
+        SyntaxFailure {
+            line: 1,
+            message: error.to_string(),
+        }
+    })?
 }
 
 fn find_in(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> {
