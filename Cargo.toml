@@ -1,0 +1,17 @@
+[package]
+name = "chaos"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Mutation testing for Python, written in Rust"
+license = "MIT"
+publish = false
+
+[dependencies]
+ruff_python_parser = "=0.0.24"
+ruff_python_ast = "=0.0.24"
+ruff_text_size = "=0.0.24"
+serde = { version = "1.0.230", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1.0.157"

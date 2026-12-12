@@ -1,0 +1,96 @@
+//! Types shared by every step of an audit: what a mutant is and where it sits.
+
+use serde::{Deserialize, Serialize};
+
+/// The kinds of change Chaos makes. The declaration order is the tie-break
+/// order when two mutants start at the same byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mutator {
+    Arithmetic,
+    Boundary,
+    Equality,
+    Logic,
+    Condition,
+    Boolean,
+    Number,
+    Assignment,
+    Return,
+    Call,
+    Block,
+    Branch,
+    Collection,
+    String,
+}
+
+/// A byte range in the source text, end exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// What kind of insertion a mutant needs when a switch is placed in the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// The span is an expression that can be replaced in place.
+    Expression,
+    /// The span is a whole augmented assignment statement.
+    AugAssign { statement: Span },
+    /// The span is a function body. `insert_at` is where its first replaced statement starts.
+    FunctionBody { insert_at: usize },
+    /// The span is the pattern of a `match` case. `guard` is the span of its guard, if it
+    /// has one, and `colon` is the offset of the colon that ends the case header.
+    MatchCase { guard: Option<Span>, colon: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mutant {
+    pub id: u32,
+    pub mutator: Mutator,
+    /// 1-based.
+    pub line: u32,
+    /// 1-based, counted in characters.
+    pub column: u32,
+    /// Dotted path such as `Cart.total`, or `<module>`.
+    pub function: String,
+    /// The source text of the span, with runs of whitespace as one space.
+    pub original: String,
+    /// The full replacement text of the span.
+    pub replacement: String,
+    pub span: Span,
+    pub place: Place,
+}
+
+/// Something Chaos could have mutated but chose not to, so the report can say so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub line: u32,
+    pub mutator: Mutator,
+    pub reason: &'static str,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mutators_serialize_in_lowercase() {
+        assert_eq!(
+            serde_json::to_string(&Mutator::Arithmetic).unwrap(),
+            "\"arithmetic\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Mutator::String).unwrap(),
+            "\"string\""
+        );
+        let back: Mutator = serde_json::from_str("\"branch\"").unwrap();
+        assert_eq!(back, Mutator::Branch);
+    }
+
+    #[test]
+    fn declaration_order_is_the_tie_break() {
+        assert!(Mutator::Arithmetic < Mutator::Boundary);
+        assert!(Mutator::Branch < Mutator::Collection);
+    }
+}

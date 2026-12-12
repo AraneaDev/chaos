@@ -1,0 +1,1377 @@
+//! Finds the places in Python source where a mutant can be made.
+//!
+//! The walk is a pre-order walk, so a statement or expression emits its own mutants
+//! before those of its children. A stable sort by start offset then gives the order
+//! "by start position, outer before inner", and ids follow that order.
+
+use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
+use ruff_python_ast::token::{TokenKind, Tokens};
+use ruff_python_ast::visitor::{self, Visitor};
+use ruff_python_ast::{
+    self as ast, BoolOp, CmpOp, Expr, InterpolatedStringElement, Operator, Stmt, UnaryOp,
+};
+use ruff_python_parser::parse_module;
+use ruff_text_size::{Ranged, TextRange};
+use std::collections::HashSet;
+use std::ops::RangeInclusive;
+
+#[derive(Debug, Clone, Default)]
+pub struct FindOptions {
+    /// Also mutate string literals. Off by default because most string mutants are noise.
+    pub strings: bool,
+    /// Mutators that are switched off.
+    pub off: Vec<Mutator>,
+    /// Keep only mutants that start on these lines.
+    pub lines: Option<RangeInclusive<u32>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxFailure {
+    pub line: u32,
+    pub message: String,
+}
+
+impl std::fmt::Display for SyntaxFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "syntax error on line {}: {}", self.line, self.message)
+    }
+}
+
+impl std::error::Error for SyntaxFailure {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub mutants: Vec<Mutant>,
+    pub skipped: Vec<Skipped>,
+}
+
+pub fn find_mutants(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> {
+    let parsed = parse_module(source).map_err(|error| SyntaxFailure {
+        line: line_starts(source).line_of(error.location.start().to_usize()),
+        message: error.error.to_string(),
+    })?;
+    let mut finder = Finder::new(source, parsed.tokens(), options);
+    finder.visit_body(parsed.suite());
+    Ok(finder.finish())
+}
+
+const DEBUG_FIELD: &str = "f-string debug field (`{x=}`)";
+const SHARED_LINE: &str = "shares its line with other code";
+const IN_PATTERN: &str = "inside a match pattern";
+
+struct LineStarts(Vec<usize>);
+
+fn line_starts(source: &str) -> LineStarts {
+    let mut starts = vec![0];
+    starts.extend(source.match_indices('\n').map(|(i, _)| i + 1));
+    LineStarts(starts)
+}
+
+impl LineStarts {
+    /// 1-based line of a byte offset.
+    fn line_of(&self, offset: usize) -> u32 {
+        self.0.partition_point(|&start| start <= offset) as u32
+    }
+    fn start_of(&self, line: u32) -> usize {
+        self.0[line as usize - 1]
+    }
+}
+
+struct Finder<'a> {
+    source: &'a str,
+    tokens: &'a Tokens,
+    options: &'a FindOptions,
+    lines: LineStarts,
+    scope: Vec<String>,
+    /// While set, mutants are recorded as skipped instead.
+    skip: Option<&'static str>,
+    /// Above zero while inside a comparison, return value or call argument.
+    number_depth: u32,
+    /// Above zero while inside the expression of an f-string field.
+    f_string_depth: u32,
+    mutants: Vec<Mutant>,
+    skipped: Vec<Skipped>,
+}
+
+impl<'a> Finder<'a> {
+    fn new(source: &'a str, tokens: &'a Tokens, options: &'a FindOptions) -> Self {
+        Finder {
+            source,
+            tokens,
+            options,
+            lines: line_starts(source),
+            scope: Vec::new(),
+            skip: None,
+            number_depth: 0,
+            f_string_depth: 0,
+            mutants: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    fn finish(self) -> Found {
+        // Two mutants with the same span and replacement are one mutant. The first one
+        // in walk order is the outer one, so it wins.
+        let mut seen = HashSet::new();
+        let mut mutants: Vec<Mutant> = self
+            .mutants
+            .into_iter()
+            .filter(|m| seen.insert((m.span, m.replacement.clone())))
+            .collect();
+        mutants.sort_by_key(|m| m.span.start);
+        for (index, mutant) in mutants.iter_mut().enumerate() {
+            mutant.id = index as u32 + 1;
+        }
+        Found {
+            mutants,
+            skipped: self.skipped,
+        }
+    }
+
+    // Source helpers.
+
+    fn text(&self, range: TextRange) -> &'a str {
+        &self.source[range.start().to_usize()..range.end().to_usize()]
+    }
+
+    fn wanted(&self, mutator: Mutator, line: u32) -> bool {
+        !self.options.off.contains(&mutator)
+            && self
+                .options
+                .lines
+                .as_ref()
+                .is_none_or(|lines| lines.contains(&line))
+    }
+
+    /// The text of `range` with `edits` applied and comments removed. A comment would
+    /// swallow the closing parenthesis the replacement is later wrapped in.
+    fn splice(&self, range: TextRange, edits: &[(TextRange, String)]) -> String {
+        let mut changes: Vec<(TextRange, &str)> =
+            edits.iter().map(|(r, text)| (*r, text.as_str())).collect();
+        changes.extend(
+            self.tokens
+                .in_range(range)
+                .iter()
+                .filter(|t| t.kind() == TokenKind::Comment)
+                .map(|t| (t.range(), "")),
+        );
+        changes.sort_by_key(|(r, _)| r.start());
+        let mut out = String::new();
+        let mut at = range.start();
+        for (r, text) in changes {
+            out.push_str(self.text(TextRange::new(at, r.start())));
+            out.push_str(text);
+            at = r.end();
+        }
+        out.push_str(self.text(TextRange::new(at, range.end())));
+        out
+    }
+
+    /// The range of the operator made of `words` between two operands. Parentheses,
+    /// comments and line breaks may sit around and between the words.
+    fn operator_between(
+        &self,
+        from: TextRange,
+        to: TextRange,
+        words: &[&str],
+    ) -> Option<TextRange> {
+        let gap = TextRange::new(from.end(), to.start());
+        let significant: Vec<(TextRange, &str)> = self
+            .tokens
+            .in_range(gap)
+            .iter()
+            .filter(|t| !matches!(t.kind(), TokenKind::Comment | TokenKind::NonLogicalNewline))
+            .map(|t| (t.range(), self.text(t.range())))
+            .collect();
+        significant
+            .windows(words.len())
+            .find(|window| {
+                window
+                    .iter()
+                    .map(|(_, text)| *text)
+                    .eq(words.iter().copied())
+            })
+            .map(|window| TextRange::new(window[0].0.start(), window[words.len() - 1].0.end()))
+    }
+
+    // Recording.
+
+    fn emit(&mut self, mutator: Mutator, range: TextRange, replacement: String) {
+        let original = normalise(self.text(range));
+        self.emit_full(mutator, range, original, replacement, Place::Expression);
+    }
+
+    fn emit_full(
+        &mut self,
+        mutator: Mutator,
+        range: TextRange,
+        original: String,
+        replacement: String,
+        place: Place,
+    ) {
+        let start = range.start().to_usize();
+        let line = self.lines.line_of(start);
+        if !self.wanted(mutator, line) {
+            return;
+        }
+        if let Some(reason) = self.skip {
+            self.skipped.push(Skipped {
+                line,
+                mutator,
+                reason,
+            });
+            return;
+        }
+        if replacement == self.text(range) {
+            return;
+        }
+        let line_start = self.lines.start_of(line);
+        let column = self.source[line_start..start].chars().count() as u32 + 1;
+        self.mutants.push(Mutant {
+            id: 0,
+            mutator,
+            line,
+            column,
+            function: if self.scope.is_empty() {
+                "<module>".to_string()
+            } else {
+                self.scope.join(".")
+            },
+            original,
+            replacement,
+            span: Span {
+                start,
+                end: range.end().to_usize(),
+            },
+            place,
+        });
+    }
+
+    fn skip_here(&mut self, mutator: Mutator, offset: usize, reason: &'static str) {
+        let line = self.lines.line_of(offset);
+        if self.wanted(mutator, line) {
+            self.skipped.push(Skipped {
+                line,
+                mutator,
+                reason,
+            });
+        }
+    }
+
+    fn while_skipping(&mut self, reason: &'static str, walk: impl FnOnce(&mut Self)) {
+        let before = self.skip;
+        self.skip.get_or_insert(reason);
+        walk(self);
+        self.skip = before;
+    }
+
+    /// True when other code stands before `offset` on its line.
+    fn code_before(&self, offset: usize) -> bool {
+        let line_start = self.lines.start_of(self.lines.line_of(offset));
+        !self.source[line_start..offset].trim().is_empty()
+    }
+
+    /// True when code, not a comment, follows `offset` on its line.
+    fn code_after(&self, offset: usize) -> bool {
+        let rest = self.source[offset..]
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim();
+        !rest.is_empty() && !rest.starts_with('#')
+    }
+
+    // Mutators.
+
+    fn condition(&mut self, test: &Expr, only_false: bool) {
+        if !only_false {
+            self.emit(Mutator::Condition, test.range(), "True".to_string());
+        }
+        self.emit(Mutator::Condition, test.range(), "False".to_string());
+    }
+
+    fn function_body(&mut self, body: &[Stmt]) {
+        let rest = match body.first() {
+            Some(first) if is_string_statement(first) => &body[1..],
+            _ => body,
+        };
+        let (Some(first), Some(last)) = (rest.first(), rest.last()) else {
+            return;
+        };
+        if is_trivial_body(rest) {
+            return;
+        }
+        let start = first.start().to_usize();
+        if self.code_before(start) {
+            self.skip_here(Mutator::Block, start, SHARED_LINE);
+            return;
+        }
+        let original = format!("{} ...", normalise(self.text(first.range())));
+        self.emit_full(
+            Mutator::Block,
+            TextRange::new(first.start(), last.end()),
+            original,
+            "return None".to_string(),
+            Place::FunctionBody { insert_at: start },
+        );
+    }
+
+    fn aug_assign(&mut self, stmt: &ast::StmtAugAssign) {
+        let Some(swap) = (match stmt.op {
+            Operator::Add => Some("-="),
+            Operator::Sub => Some("+="),
+            Operator::Mult => Some("/="),
+            Operator::Div | Operator::FloorDiv => Some("*="),
+            Operator::BitAnd => Some("|="),
+            Operator::BitOr => Some("&="),
+            _ => None,
+        }) else {
+            return;
+        };
+        let range = stmt.range();
+        let start = range.start().to_usize();
+        if self.code_before(start) || self.code_after(range.end().to_usize()) {
+            self.skip_here(Mutator::Assignment, start, SHARED_LINE);
+            return;
+        }
+        let word = format!("{}=", stmt.op.as_str());
+        let Some(op) = self.operator_between(stmt.target.range(), stmt.value.range(), &[&word])
+        else {
+            return;
+        };
+        let replacement = self.splice(range, &[(op, swap.to_string())]);
+        let span = Span {
+            start,
+            end: range.end().to_usize(),
+        };
+        let original = normalise(self.text(range));
+        self.emit_full(
+            Mutator::Assignment,
+            range,
+            original,
+            replacement,
+            Place::AugAssign { statement: span },
+        );
+    }
+
+    fn return_value(&mut self, value: &Expr) {
+        if matches!(value, Expr::NoneLiteral(_) | Expr::BooleanLiteral(_)) {
+            return;
+        }
+        let replacement = match value {
+            Expr::Compare(_) | Expr::BoolOp(_) => {
+                format!("not ({})", self.splice(value.range(), &[]))
+            }
+            _ => "None".to_string(),
+        };
+        self.emit(Mutator::Return, value.range(), replacement);
+    }
+
+    fn bin_op(&mut self, expr: &Expr, node: &ast::ExprBinOp) {
+        let swap = match node.op {
+            Operator::Add => "-",
+            Operator::Sub => "+",
+            Operator::Mult => "/",
+            Operator::Div | Operator::FloorDiv | Operator::Mod | Operator::Pow => "*",
+            Operator::BitAnd => "|",
+            Operator::BitOr => "&",
+            Operator::LShift => ">>",
+            Operator::RShift => "<<",
+            Operator::MatMult | Operator::BitXor => return,
+        };
+        if node.op == Operator::Add && (is_string_like(&node.left) || is_string_like(&node.right)) {
+            return;
+        }
+        let Some(op) =
+            self.operator_between(node.left.range(), node.right.range(), &[node.op.as_str()])
+        else {
+            return;
+        };
+        let replacement = self.splice(expr.range(), &[(op, swap.to_string())]);
+        self.emit(Mutator::Arithmetic, expr.range(), replacement);
+    }
+
+    fn compare(&mut self, expr: &Expr, node: &ast::ExprCompare) {
+        for (index, op) in node.ops.iter().enumerate() {
+            let (mutator, swap) = match op {
+                CmpOp::Lt => (Mutator::Boundary, "<="),
+                CmpOp::LtE => (Mutator::Boundary, "<"),
+                CmpOp::Gt => (Mutator::Boundary, ">="),
+                CmpOp::GtE => (Mutator::Boundary, ">"),
+                CmpOp::Eq => (Mutator::Equality, "!="),
+                CmpOp::NotEq => (Mutator::Equality, "=="),
+                CmpOp::Is => (Mutator::Equality, "is not"),
+                CmpOp::IsNot => (Mutator::Equality, "is"),
+                CmpOp::In => (Mutator::Equality, "not in"),
+                CmpOp::NotIn => (Mutator::Equality, "in"),
+            };
+            let words: Vec<&str> = op.as_str().split(' ').collect();
+            let (left, right) = (
+                node.operands[index].range(),
+                node.operands[index + 1].range(),
+            );
+            let Some(found) = self.operator_between(left, right, &words) else {
+                continue;
+            };
+            let replacement = self.splice(expr.range(), &[(found, swap.to_string())]);
+            self.emit(mutator, expr.range(), replacement);
+        }
+    }
+
+    fn bool_op(&mut self, expr: &Expr, node: &ast::ExprBoolOp) {
+        let (word, swap) = match node.op {
+            BoolOp::And => ("and", "or"),
+            BoolOp::Or => ("or", "and"),
+        };
+        let edits: Vec<(TextRange, String)> = node
+            .values
+            .windows(2)
+            .filter_map(|pair| self.operator_between(pair[0].range(), pair[1].range(), &[word]))
+            .map(|range| (range, swap.to_string()))
+            .collect();
+        if edits.len() + 1 != node.values.len() {
+            return;
+        }
+        let replacement = self.splice(expr.range(), &edits);
+        self.emit(Mutator::Logic, expr.range(), replacement);
+    }
+
+    fn string_literal(&mut self, expr: &Expr, node: &ast::ExprStringLiteral) {
+        if !self.options.strings {
+            return;
+        }
+        let text = self.text(expr.range());
+        // Inside an f-string field the quote must differ from the f-string's own before
+        // Python 3.12, so keep the quote the literal already uses.
+        let quote = if self.f_string_depth > 0 {
+            text.chars()
+                .find(|c| matches!(c, '"' | '\''))
+                .unwrap_or('"')
+        } else {
+            '"'
+        };
+        let replacement = if node.value.to_str().is_empty() {
+            format!("{quote}chaos{quote}")
+        } else {
+            format!("{quote}{quote}")
+        };
+        self.emit(Mutator::String, expr.range(), replacement);
+    }
+
+    fn collection(&mut self, expr: &Expr) {
+        let replacement = match expr {
+            Expr::List(list) if list.ctx.is_load() && !list.elts.is_empty() => "[]",
+            Expr::Dict(dict) if !dict.items.is_empty() => "{}",
+            Expr::Set(set) if !set.elts.is_empty() => "set()",
+            _ => return,
+        };
+        self.emit(Mutator::Collection, expr.range(), replacement.to_string());
+    }
+}
+
+impl<'a> Visitor<'a> for Finder<'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::FunctionDef(function) => {
+                for decorator in &function.decorator_list {
+                    self.visit_decorator(decorator);
+                }
+                self.visit_parameters(&function.parameters);
+                self.scope.push(function.name.id.to_string());
+                self.function_body(&function.body);
+                self.visit_body(&function.body);
+                self.scope.pop();
+            }
+            Stmt::ClassDef(class) => {
+                for decorator in &class.decorator_list {
+                    self.visit_decorator(decorator);
+                }
+                if let Some(arguments) = &class.arguments {
+                    self.visit_arguments(arguments);
+                }
+                self.scope.push(class.name.id.to_string());
+                self.visit_body(&class.body);
+                self.scope.pop();
+            }
+            Stmt::If(node) => {
+                if is_main_guard(&node.test) {
+                    return;
+                }
+                if is_type_checking(&node.test) {
+                    // Only the else branches are code that runs.
+                    for clause in &node.elif_else_clauses {
+                        self.visit_elif_else_clause(clause);
+                    }
+                    return;
+                }
+                self.condition(&node.test, false);
+                visitor::walk_stmt(self, stmt);
+            }
+            Stmt::While(node) => {
+                self.condition(&node.test, true);
+                visitor::walk_stmt(self, stmt);
+            }
+            Stmt::Return(node) => {
+                if let Some(value) = &node.value {
+                    self.return_value(value);
+                    self.number_depth += 1;
+                    self.visit_expr(value);
+                    self.number_depth -= 1;
+                }
+            }
+            Stmt::Assign(node) if node.targets.iter().any(is_dunder_all) => {}
+            Stmt::AnnAssign(node) if is_dunder_all(&node.target) => {}
+            Stmt::AugAssign(node) => {
+                if is_dunder_all(&node.target) {
+                    return;
+                }
+                self.aug_assign(node);
+                visitor::walk_stmt(self, stmt);
+            }
+            Stmt::Assert(_) | Stmt::TypeAlias(_) => {}
+            Stmt::Expr(node) => {
+                if is_string_statement(stmt) {
+                    return;
+                }
+                let call = match &*node.value {
+                    Expr::Call(call) => Some(call),
+                    Expr::Await(awaited) => match &*awaited.value {
+                        Expr::Call(call) => Some(call),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(call) = call {
+                    if is_ignored_call(call) {
+                        return;
+                    }
+                    self.emit(Mutator::Call, node.value.range(), "None".to_string());
+                }
+                visitor::walk_stmt(self, stmt);
+            }
+            _ => visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Call(call) => {
+                if is_ignored_call(call) {
+                    return;
+                }
+                self.visit_expr(&call.func);
+                self.number_depth += 1;
+                self.visit_arguments(&call.arguments);
+                self.number_depth -= 1;
+            }
+            Expr::BoolOp(node) => {
+                self.bool_op(expr, node);
+                visitor::walk_expr(self, expr);
+            }
+            Expr::BinOp(node) => {
+                self.bin_op(expr, node);
+                visitor::walk_expr(self, expr);
+            }
+            Expr::UnaryOp(node) => {
+                if node.op == UnaryOp::Not {
+                    let replacement = self.splice(node.operand.range(), &[]);
+                    self.emit(Mutator::Logic, expr.range(), replacement);
+                }
+                visitor::walk_expr(self, expr);
+            }
+            Expr::Compare(node) => {
+                self.compare(expr, node);
+                self.number_depth += 1;
+                visitor::walk_expr(self, expr);
+                self.number_depth -= 1;
+            }
+            Expr::If(node) => {
+                self.condition(&node.test, false);
+                visitor::walk_expr(self, expr);
+            }
+            Expr::BooleanLiteral(node) => {
+                let replacement = if node.value { "False" } else { "True" };
+                self.emit(Mutator::Boolean, expr.range(), replacement.to_string());
+            }
+            Expr::NumberLiteral(_) => {
+                if self.number_depth > 0 {
+                    let replacement = format!("{} + 1", self.text(expr.range()));
+                    self.emit(Mutator::Number, expr.range(), replacement);
+                }
+            }
+            Expr::StringLiteral(node) => self.string_literal(expr, node),
+            Expr::List(_) | Expr::Dict(_) | Expr::Set(_) => {
+                self.collection(expr);
+                visitor::walk_expr(self, expr);
+            }
+            _ => visitor::walk_expr(self, expr),
+        }
+    }
+
+    fn visit_comprehension(&mut self, comprehension: &'a ast::Comprehension) {
+        for test in &comprehension.ifs {
+            self.condition(test, false);
+        }
+        visitor::walk_comprehension(self, comprehension);
+    }
+
+    fn visit_elif_else_clause(&mut self, clause: &'a ast::ElifElseClause) {
+        if let Some(test) = &clause.test {
+            self.condition(test, false);
+        }
+        visitor::walk_elif_else_clause(self, clause);
+    }
+
+    fn visit_match_case(&mut self, case: &'a ast::MatchCase) {
+        let after_header = case
+            .guard
+            .as_ref()
+            .map_or(case.pattern.end(), |guard| guard.end());
+        let colon = self
+            .tokens
+            .after(after_header)
+            .iter()
+            .find(|t| t.kind() == TokenKind::Colon)
+            .map_or(after_header.to_usize(), |t| t.start().to_usize());
+        let guard = case.guard.as_ref().map(|guard| Span {
+            start: guard.start().to_usize(),
+            end: guard.end().to_usize(),
+        });
+        self.emit_full(
+            Mutator::Branch,
+            case.pattern.range(),
+            normalise(self.text(case.pattern.range())),
+            "never matches".to_string(),
+            Place::MatchCase { guard, colon },
+        );
+        self.while_skipping(IN_PATTERN, |this| this.visit_pattern(&case.pattern));
+        if let Some(guard) = &case.guard {
+            self.visit_expr(guard);
+        }
+        self.visit_body(&case.body);
+    }
+
+    fn visit_interpolated_string_element(&mut self, element: &'a InterpolatedStringElement) {
+        let InterpolatedStringElement::Interpolation(field) = element else {
+            return;
+        };
+        self.f_string_depth += 1;
+        if field.debug_text.is_some() {
+            self.while_skipping(DEBUG_FIELD, |this| {
+                visitor::walk_interpolated_string_element(this, element)
+            });
+        } else {
+            visitor::walk_interpolated_string_element(self, element);
+        }
+        self.f_string_depth -= 1;
+    }
+
+    // Types are not code that runs, so they are never mutated.
+    fn visit_annotation(&mut self, _annotation: &'a Expr) {}
+    fn visit_type_params(&mut self, _type_params: &'a ast::TypeParams) {}
+}
+
+/// Runs of whitespace as one space.
+fn normalise(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_string_like(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::StringLiteral(_) | Expr::FString(_) | Expr::BytesLiteral(_)
+    )
+}
+
+fn is_string_statement(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Expr(node) if matches!(&*node.value, Expr::StringLiteral(_)))
+}
+
+fn is_dunder_all(expr: &Expr) -> bool {
+    matches!(expr, Expr::Name(name) if name.id.as_str() == "__all__")
+}
+
+fn is_type_checking(test: &Expr) -> bool {
+    match test {
+        Expr::Name(name) => name.id.as_str() == "TYPE_CHECKING",
+        Expr::Attribute(attribute) => attribute.attr.as_str() == "TYPE_CHECKING",
+        _ => false,
+    }
+}
+
+/// `__name__ == "__main__"`, in either order.
+fn is_main_guard(test: &Expr) -> bool {
+    let Expr::Compare(compare) = test else {
+        return false;
+    };
+    let [CmpOp::Eq] = &*compare.ops else {
+        return false;
+    };
+    let [left, right] = &*compare.operands else {
+        return false;
+    };
+    let is_name = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == "__name__");
+    let is_main = |e: &Expr| matches!(e, Expr::StringLiteral(s) if s.value.to_str() == "__main__");
+    (is_name(left) && is_main(right)) || (is_main(left) && is_name(right))
+}
+
+/// A body with nothing worth removing: only `pass`, `...`, one `return` or
+/// `raise NotImplementedError`.
+fn is_trivial_body(body: &[Stmt]) -> bool {
+    let [only] = body else {
+        return false;
+    };
+    match only {
+        Stmt::Pass(_) | Stmt::Return(_) => true,
+        Stmt::Expr(node) => matches!(&*node.value, Expr::EllipsisLiteral(_)),
+        Stmt::Raise(node) => node.exc.as_deref().is_some_and(|exc| {
+            let raised = match exc {
+                Expr::Call(call) => &*call.func,
+                other => other,
+            };
+            matches!(raised, Expr::Name(name) if name.id.as_str() == "NotImplementedError")
+        }),
+        _ => false,
+    }
+}
+
+/// `print`, `warnings.warn`, and calls on a logger. Their arguments are not mutated either.
+fn is_ignored_call(call: &ast::ExprCall) -> bool {
+    match &*call.func {
+        Expr::Name(name) => name.id.as_str() == "print",
+        Expr::Attribute(attribute) => {
+            if attribute.attr.as_str() == "warn"
+                && matches!(&*attribute.value, Expr::Name(n) if n.id.as_str() == "warnings")
+            {
+                return true;
+            }
+            // Every name the method is reached through, as in `self.logger.info`.
+            let mut receiver = &*attribute.value;
+            loop {
+                let name = match receiver {
+                    Expr::Name(name) => name.id.as_str(),
+                    Expr::Attribute(inner) => inner.attr.as_str(),
+                    _ => return false,
+                };
+                if name == "logging" || name.ends_with("log") || name.ends_with("logger") {
+                    return true;
+                }
+                match receiver {
+                    Expr::Attribute(inner) => receiver = &*inner.value,
+                    _ => return false,
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mutant::{Place, Span};
+    use Mutator::String as Text;
+    use Mutator::{
+        Arithmetic, Assignment, Block, Boolean, Boundary, Branch, Call, Collection, Condition,
+        Equality, Logic, Number, Return,
+    };
+
+    fn find(src: &str) -> Result<Found, SyntaxFailure> {
+        find_mutants(src, &FindOptions::default())
+    }
+    fn all(src: &str) -> Vec<Mutant> {
+        find(src).unwrap().mutants
+    }
+    fn with_strings(src: &str) -> Vec<Mutant> {
+        let options = FindOptions {
+            strings: true,
+            ..FindOptions::default()
+        };
+        find_mutants(src, &options).unwrap().mutants
+    }
+    fn in_lines(src: &str, lines: RangeInclusive<u32>) -> Vec<Mutant> {
+        let options = FindOptions {
+            lines: Some(lines),
+            ..FindOptions::default()
+        };
+        find_mutants(src, &options).unwrap().mutants
+    }
+    fn of(src: &str, mutator: Mutator) -> Vec<Mutant> {
+        all(src)
+            .into_iter()
+            .filter(|m| m.mutator == mutator)
+            .collect()
+    }
+    fn none(src: &str, mutator: Mutator) -> bool {
+        of(src, mutator).is_empty()
+    }
+    fn replacements(src: &str, mutator: Mutator) -> Vec<String> {
+        of(src, mutator)
+            .into_iter()
+            .map(|m| m.replacement)
+            .collect()
+    }
+    fn pairs(src: &str, mutator: Mutator) -> Vec<(String, String)> {
+        of(src, mutator)
+            .into_iter()
+            .map(|m| (m.original, m.replacement))
+            .collect()
+    }
+    fn pair(original: &str, replacement: &str) -> (String, String) {
+        (original.to_string(), replacement.to_string())
+    }
+    fn found(src: &str) -> Vec<(u32, Mutator, String, String)> {
+        all(src)
+            .into_iter()
+            .map(|m| (m.line, m.mutator, m.original, m.replacement))
+            .collect()
+    }
+    fn rows(expected: &[(u32, Mutator, &str, &str)]) -> Vec<(u32, Mutator, String, String)> {
+        expected
+            .iter()
+            .map(|(l, m, o, r)| (*l, *m, o.to_string(), r.to_string()))
+            .collect()
+    }
+    fn kinds_on_line(src: &str, line: u32) -> Vec<Mutator> {
+        all(src)
+            .into_iter()
+            .filter(|m| m.line == line)
+            .map(|m| m.mutator)
+            .collect()
+    }
+    fn skipped(src: &str) -> Vec<(u32, Mutator)> {
+        find(src)
+            .unwrap()
+            .skipped
+            .into_iter()
+            .map(|s| (s.line, s.mutator))
+            .collect()
+    }
+    fn function_of(src: &str, mutator: Mutator) -> String {
+        of(src, mutator).remove(0).function
+    }
+
+    // The tests from the brief.
+
+    #[test]
+    fn arithmetic_and_return() {
+        assert_eq!(
+            found("def f(a, b):\n    x = 1\n    return a + b\n"),
+            rows(&[
+                (2, Block, "x = 1 ...", "return None"),
+                (3, Return, "a + b", "None"),
+                (3, Arithmetic, "a + b", "a - b"),
+            ])
+        );
+    }
+    #[test]
+    fn comparison_in_if() {
+        // condition true, condition false, boundary, number
+        assert_eq!(
+            kinds_on_line("if a < 3:\n    b()\n", 1),
+            [Condition, Condition, Boundary, Number]
+        );
+    }
+    #[test]
+    fn while_never_becomes_endless() {
+        assert_eq!(replacements("while a:\n    b()\n", Condition), ["False"]);
+    }
+    #[test]
+    fn string_concat_is_left_alone() {
+        assert!(none("x = 'a' + b\n", Arithmetic));
+    }
+    #[test]
+    fn logger_calls_are_left_alone() {
+        assert!(none(
+            "self.logger.info('x')\naudit_log.warning('y')\nprint(1)\n",
+            Call
+        ));
+    }
+    #[test]
+    fn annotations_are_left_alone() {
+        assert!(all("def f(a: list[int] = None) -> dict[str, int]: ...\n").is_empty());
+    }
+    #[test]
+    fn strings_need_the_option() {
+        assert!(none("x = 'a'\n", Text));
+        assert_eq!(with_strings("x = 'a'\n").len(), 1);
+    }
+    #[test]
+    fn debug_fields_are_skipped() {
+        assert_eq!(skipped("f'{a + b=}'\n"), [(1, Arithmetic)]);
+    }
+    #[test]
+    fn one_line_body_is_skipped() {
+        assert_eq!(skipped("def f(x): g(x); h(x)\n"), [(1, Block)]);
+    }
+    #[test]
+    fn lines_filter() {
+        let got = in_lines("a = b + c\nd = e + f\n", 2..=2);
+        assert_eq!(got.len(), 1);
+        assert!(got.iter().all(|m| m.line == 2));
+    }
+    #[test]
+    fn nested_function_names() {
+        let src = "class A:\n    def f(self):\n        return b + c\n";
+        assert_eq!(function_of(src, Arithmetic), "A.f");
+    }
+    #[test]
+    fn syntax_error_names_the_line() {
+        assert_eq!(find("a = 1\nb = = 2\n").unwrap_err().line, 2);
+    }
+
+    // Arithmetic and assignment.
+
+    #[test]
+    fn arithmetic_operators_swap() {
+        let table = [
+            ("a + b", "a - b"),
+            ("a - b", "a + b"),
+            ("a * b", "a / b"),
+            ("a / b", "a * b"),
+            ("a // b", "a * b"),
+            ("a % b", "a * b"),
+            ("a ** b", "a * b"),
+            ("a & b", "a | b"),
+            ("a | b", "a & b"),
+            ("a << b", "a >> b"),
+            ("a >> b", "a << b"),
+        ];
+        for (src, want) in table {
+            assert_eq!(
+                pairs(&format!("x = {src}\n"), Arithmetic),
+                [pair(src, want)],
+                "for {src}"
+            );
+        }
+    }
+    #[test]
+    fn operators_without_a_rule_are_left_alone() {
+        assert!(none("x = a @ b\ny = a ^ b\nz = -a\n", Arithmetic));
+    }
+    #[test]
+    fn string_on_either_side_blocks_plus() {
+        assert!(none("x = a + 'b'\ny = f'{a}' + b\n", Arithmetic));
+        assert_eq!(replacements("x = a + 1\n", Arithmetic), ["a - 1"]);
+    }
+    #[test]
+    fn operator_between_parenthesized_operands_is_found() {
+        assert_eq!(replacements("x = (a) + (b)\n", Arithmetic), ["(a) - (b)"]);
+    }
+    #[test]
+    fn nested_arithmetic_gives_outer_then_inner() {
+        assert_eq!(
+            pairs("x = a + b * c\n", Arithmetic),
+            [pair("a + b * c", "a - b * c"), pair("b * c", "b / c")]
+        );
+    }
+    #[test]
+    fn augmented_assignment_swaps() {
+        let table = [
+            ("+=", "-="),
+            ("-=", "+="),
+            ("*=", "/="),
+            ("/=", "*="),
+            ("//=", "*="),
+            ("&=", "|="),
+            ("|=", "&="),
+        ];
+        for (op, want) in table {
+            let src = format!("x {op} y\n");
+            assert_eq!(
+                pairs(&src, Assignment),
+                [pair(&format!("x {op} y"), &format!("x {want} y"))]
+            );
+        }
+        assert!(none("x %= y\nx **= y\nx <<= y\nx @= y\n", Assignment));
+    }
+    #[test]
+    fn augmented_assignment_reports_its_statement() {
+        let src = "def f(x):\n    x += 1\n    return x\n";
+        let m = of(src, Assignment).remove(0);
+        let start = src.find("x += 1").unwrap();
+        let span = Span {
+            start,
+            end: start + 6,
+        };
+        assert_eq!(m.span, span);
+        assert_eq!(m.place, Place::AugAssign { statement: span });
+    }
+    #[test]
+    fn augmented_assignment_on_a_shared_line_is_skipped() {
+        let src = "x = 0\ny = 1; x += 1\nif y: x -= 1\n";
+        assert!(none(src, Assignment));
+        assert_eq!(skipped(src), [(2, Assignment), (3, Assignment)]);
+    }
+    #[test]
+    fn trailing_comment_does_not_share_the_line() {
+        assert_eq!(of("x = 0\nx += 1  # bump\n", Assignment).len(), 1);
+    }
+
+    // Comparisons and logic.
+
+    #[test]
+    fn boundary_operators_swap() {
+        let table = [("<", "<="), ("<=", "<"), (">", ">="), (">=", ">")];
+        for (op, want) in table {
+            let got = pairs(&format!("x = a {op} b\n"), Boundary);
+            assert_eq!(got, [pair(&format!("a {op} b"), &format!("a {want} b"))]);
+        }
+    }
+    #[test]
+    fn equality_operators_swap() {
+        let table = [
+            ("==", "!="),
+            ("!=", "=="),
+            ("is", "is not"),
+            ("is not", "is"),
+            ("in", "not in"),
+            ("not in", "in"),
+        ];
+        for (op, want) in table {
+            let got = pairs(&format!("x = a {op} b\n"), Equality);
+            assert_eq!(
+                got,
+                [pair(&format!("a {op} b"), &format!("a {want} b"))],
+                "for {op}"
+            );
+        }
+    }
+    #[test]
+    fn two_word_operators_survive_parentheses_and_line_breaks() {
+        assert_eq!(
+            replacements("x = (a) is   not (b)\n", Equality),
+            ["(a) is (b)"]
+        );
+        assert_eq!(replacements("x = (a not\n in b)\n", Equality), ["a in b"]);
+    }
+    #[test]
+    fn comparison_chain_gives_one_mutant_per_operator() {
+        assert_eq!(
+            pairs("x = a < b < c\n", Boundary),
+            [
+                pair("a < b < c", "a <= b < c"),
+                pair("a < b < c", "a < b <= c")
+            ]
+        );
+    }
+    #[test]
+    fn mixed_chain_mutates_each_family_once() {
+        assert_eq!(replacements("x = a < b == c\n", Boundary), ["a <= b == c"]);
+        assert_eq!(replacements("x = a < b == c\n", Equality), ["a < b != c"]);
+    }
+    #[test]
+    fn and_or_swap() {
+        assert_eq!(replacements("x = a and b\n", Logic), ["a or b"]);
+        assert_eq!(replacements("x = a or b\n", Logic), ["a and b"]);
+    }
+    #[test]
+    fn a_chain_of_and_swaps_every_operator() {
+        assert_eq!(replacements("x = a and b and c\n", Logic), ["a or b or c"]);
+    }
+    #[test]
+    fn not_is_dropped() {
+        assert_eq!(pairs("x = not a\n", Logic), [pair("not a", "a")]);
+        assert_eq!(
+            replacements("x = not (a or b)\n", Logic),
+            ["a or b", "a and b"]
+        );
+    }
+
+    // Conditions and booleans.
+
+    #[test]
+    fn conditions_cover_if_elif_ternary_and_comprehension() {
+        let src =
+            "if a:\n    pass\nelif b:\n    pass\nx = 1 if c else 2\ny = [i for i in z if i]\n";
+        let got = pairs(src, Condition);
+        assert_eq!(
+            got,
+            [
+                pair("a", "True"),
+                pair("a", "False"),
+                pair("b", "True"),
+                pair("b", "False"),
+                pair("c", "True"),
+                pair("c", "False"),
+                pair("i", "True"),
+                pair("i", "False"),
+            ]
+        );
+    }
+    #[test]
+    fn a_constant_condition_gets_no_noop_or_duplicate() {
+        // Condition True equals the original and Boolean False repeats Condition False.
+        let got = all("if True:\n    pass\n");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].mutator, Condition);
+        assert_eq!(got[0].replacement, "False");
+    }
+    #[test]
+    fn booleans_flip() {
+        assert_eq!(
+            pairs("x = True\ny = False\n", Boolean),
+            [pair("True", "False"), pair("False", "True")]
+        );
+    }
+
+    // Numbers.
+
+    #[test]
+    fn numbers_only_inside_comparison_return_or_call() {
+        assert!(none("x = 1\ny = 2 * 3\nz = [4]\n", Number));
+        assert_eq!(replacements("x = a == 1\n", Number), ["1 + 1"]);
+        assert_eq!(replacements("def f():\n    return 5\n", Number), ["5 + 1"]);
+        assert_eq!(replacements("f(2, k=3.5)\n", Number), ["2 + 1", "3.5 + 1"]);
+        assert_eq!(
+            replacements("return_value = f(a)\nx = 7\n", Number),
+            Vec::<String>::new()
+        );
+    }
+    #[test]
+    fn numbers_nested_in_a_return_expression_count() {
+        assert_eq!(
+            replacements("def f(a):\n    return a * 2\n", Number),
+            ["2 + 1"]
+        );
+    }
+
+    // Return, call and block.
+
+    #[test]
+    fn return_variants() {
+        let src = "def f(a, b):\n    if a:\n        return a < b\n    if b:\n        return a and b\n    return a.x\n";
+        assert_eq!(
+            replacements(src, Return),
+            ["not (a < b)", "not (a and b)", "None"]
+        );
+    }
+    #[test]
+    fn return_leaves_none_and_booleans_and_bare_returns() {
+        let src = "def f(a):\n    if a:\n        return None\n    if a > 1:\n        return True\n    if a > 2:\n        return False\n    return\n";
+        assert!(none(src, Return));
+    }
+    #[test]
+    fn calls_as_statements_and_awaits() {
+        let src =
+            "async def f(a):\n    a.save()\n    await a.send(1)\n    x = a.load()\n    return x\n";
+        assert_eq!(
+            pairs(src, Call),
+            [pair("a.save()", "None"), pair("await a.send(1)", "None")]
+        );
+    }
+    #[test]
+    fn ignored_calls() {
+        let src = "import logging, warnings\nlogging.info('a')\nwarnings.warn('b')\nlog.debug('c')\nmy_logger.error('d')\nprint('e')\nrun()\n";
+        assert_eq!(pairs(src, Call), [pair("run()", "None")]);
+    }
+    #[test]
+    fn nothing_inside_an_ignored_call_is_mutated() {
+        assert!(all("print(a + 1)\nlogger.info('x', b < 2)\n").is_empty());
+    }
+    #[test]
+    fn block_empties_a_body_and_keeps_the_docstring() {
+        let src = "def f(a):\n    \"\"\"Doc.\"\"\"\n    x = a\n    g(x)\n";
+        let m = of(src, Block).remove(0);
+        assert_eq!(m.original, "x = a ...");
+        assert_eq!(m.replacement, "return None");
+        let start = src.find("x = a").unwrap();
+        assert_eq!(
+            m.span,
+            Span {
+                start,
+                end: src.len() - 1
+            }
+        );
+        assert_eq!(m.place, Place::FunctionBody { insert_at: start });
+    }
+    #[test]
+    fn block_leaves_trivial_bodies_alone() {
+        let src = "def a(): pass\ndef b():\n    ...\ndef c(x):\n    return x\ndef d():\n    raise NotImplementedError\ndef e():\n    raise NotImplementedError('later')\ndef f():\n    \"\"\"Only a docstring.\"\"\"\ndef g():\n    return\n";
+        assert!(none(src, Block));
+        assert!(find(src).unwrap().skipped.is_empty());
+    }
+    #[test]
+    fn block_of_a_method_and_nested_function_names() {
+        let src = "class A:\n    def f(self):\n        def g():\n            h()\n            k()\n        g()\n        k()\n";
+        let names: Vec<String> = of(src, Block).into_iter().map(|m| m.function).collect();
+        assert_eq!(names, ["A.f", "A.f.g"]);
+    }
+    #[test]
+    fn module_level_code_is_in_the_module() {
+        assert_eq!(function_of("x = a + b\n", Arithmetic), "<module>");
+    }
+    #[test]
+    fn decorators_and_defaults_belong_to_the_outer_scope() {
+        let src = "class A:\n    @d(1 < 2)\n    def f(self, x=1 + 2):\n        pass\n";
+        assert_eq!(function_of(src, Boundary), "A");
+        assert_eq!(function_of(src, Arithmetic), "A");
+    }
+
+    // Match.
+
+    #[test]
+    fn match_cases_get_a_branch_mutant() {
+        let src = "match x:\n    case 1:\n        a()\n    case n if n > 2:\n        b()\n";
+        let got = of(src, Branch);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].replacement, "never matches");
+        assert_eq!(got[0].original, "1");
+        let colon = src.find("1:").unwrap() + 1;
+        assert_eq!(got[0].place, Place::MatchCase { guard: None, colon });
+        let guard_start = src.find("n > 2").unwrap();
+        let colon = src.find("2:").unwrap() + 1;
+        assert_eq!(
+            got[1].place,
+            Place::MatchCase {
+                guard: Some(Span {
+                    start: guard_start,
+                    end: guard_start + 5
+                }),
+                colon
+            }
+        );
+    }
+    #[test]
+    fn expressions_in_patterns_are_skipped() {
+        let src = "match x:\n    case 1 + 2j:\n        pass\n";
+        assert!(none(src, Arithmetic));
+        assert_eq!(skipped(src), [(2, Arithmetic)]);
+    }
+
+    // Collections and strings.
+
+    #[test]
+    fn collections_are_emptied() {
+        assert_eq!(
+            pairs("a = [1]\nb = {1: 2}\nc = {1}\n", Collection),
+            [
+                pair("[1]", "[]"),
+                pair("{1: 2}", "{}"),
+                pair("{1}", "set()")
+            ]
+        );
+    }
+    #[test]
+    fn some_collections_are_left_alone() {
+        let src = "a = []\nb = {}\nc = (1, 2)\nd = [i for i in x]\n[e, f] = x\nfor [g, h] in y:\n    pass\n";
+        assert!(none(src, Collection));
+    }
+    #[test]
+    fn strings_empty_and_fill() {
+        assert_eq!(pairs("x = 'a'\ny = ''\n", Text).len(), 0);
+        let got: Vec<_> = with_strings("x = 'a'\ny = ''\n")
+            .into_iter()
+            .map(|m| (m.original, m.replacement))
+            .collect();
+        assert_eq!(got, [pair("'a'", "\"\""), pair("''", "\"chaos\"")]);
+    }
+    #[test]
+    fn docstrings_and_bare_strings_are_never_mutated() {
+        let src = "\"\"\"Module.\"\"\"\nclass A:\n    \"\"\"Class.\"\"\"\n    def f(self):\n        \"\"\"Func.\"\"\"\n        return 1\n";
+        assert!(with_strings(src).iter().all(|m| m.mutator != Text));
+    }
+    #[test]
+    fn strings_inside_an_f_string_keep_their_quote_style() {
+        let got = with_strings("x = f\"{a['k']}\"\n");
+        let text: Vec<_> = got.iter().filter(|m| m.mutator == Text).collect();
+        assert_eq!(text.len(), 1);
+        assert_eq!(text[0].replacement, "''");
+    }
+
+    // Things that are never mutated.
+
+    #[test]
+    fn untouchable_code() {
+        let src = "from typing import TYPE_CHECKING\n__all__ = ['a', 'b'] + c\n__all__ += ['d']\nif TYPE_CHECKING:\n    x = a + b\nif __name__ == '__main__':\n    main(1 + 2)\nassert a + b == 3, 'msg'\ny: int = 1\n";
+        assert!(all(src).is_empty(), "{:?}", all(src));
+    }
+    #[test]
+    fn else_of_a_type_checking_guard_is_still_code() {
+        let src = "if TYPE_CHECKING:\n    x = a + b\nelse:\n    y = c + d\n";
+        assert_eq!(pairs(src, Arithmetic), [pair("c + d", "c - d")]);
+    }
+    #[test]
+    fn annotated_assignment_value_is_mutated_but_not_its_annotation() {
+        assert_eq!(
+            pairs("x: list[int | str] = a + b\n", Arithmetic),
+            [pair("a + b", "a - b")]
+        );
+    }
+
+    // Debug fields and the f-string rule.
+
+    #[test]
+    fn ordinary_f_string_fields_are_mutated() {
+        assert_eq!(replacements("x = f'{a + b}'\n", Arithmetic), ["a - b"]);
+    }
+
+    // Options, ordering, spans.
+
+    #[test]
+    fn switched_off_mutators_are_not_found_or_skipped() {
+        let options = FindOptions {
+            off: vec![Arithmetic],
+            ..FindOptions::default()
+        };
+        let got = find_mutants("x = a + b\nf'{a + b=}'\n", &options).unwrap();
+        assert!(got.mutants.is_empty());
+        assert!(got.skipped.is_empty());
+    }
+    #[test]
+    fn skipped_lines_follow_the_line_filter() {
+        let options = FindOptions {
+            lines: Some(2..=2),
+            ..FindOptions::default()
+        };
+        let got = find_mutants("f'{a + b=}'\nf'{a + b=}'\n", &options).unwrap();
+        assert_eq!(got.skipped.len(), 1);
+        assert_eq!(got.skipped[0].line, 2);
+    }
+    #[test]
+    fn ids_start_at_one_and_follow_source_order() {
+        let got = all("def f(a, b):\n    if a < b:\n        return a + b\n    return a - b\n");
+        let ids: Vec<u32> = got.iter().map(|m| m.id).collect();
+        assert_eq!(ids, (1..=got.len() as u32).collect::<Vec<_>>());
+        let starts: Vec<usize> = got.iter().map(|m| m.span.start).collect();
+        assert!(starts.windows(2).all(|w| w[0] <= w[1]), "{starts:?}");
+    }
+    #[test]
+    fn spans_are_exact_bytes_and_columns_count_characters() {
+        let src = "s = 'é'; t = (a  +\n     b)\n";
+        let m = of(src, Arithmetic).remove(0);
+        assert_eq!(&src[m.span.start..m.span.end], "a  +\n     b");
+        assert_eq!(m.original, "a + b");
+        assert_eq!((m.line, m.column), (1, 15));
+    }
+    #[test]
+    fn comments_inside_a_span_do_not_reach_the_replacement() {
+        let m = of("x = (a +  # why\n     b)\n", Arithmetic).remove(0);
+        assert!(!m.replacement.contains('#'), "{}", m.replacement);
+        assert_eq!(
+            m.replacement.split_whitespace().collect::<Vec<_>>(),
+            ["a", "-", "b"]
+        );
+    }
+    #[test]
+    fn every_replacement_is_valid_python_in_parentheses() {
+        let src = "def f(a, b, c):\n    if a < b <= c and not a:\n        return [a, b] if a else {1: a}\n    x = a is not b\n    return a\n";
+        for m in all(src) {
+            let wrapped = format!("({})\n", m.replacement);
+            if m.replacement == "return None" || m.replacement == "never matches" {
+                continue;
+            }
+            assert!(
+                ruff_python_parser::parse_module(&wrapped).is_ok(),
+                "{:?} does not parse",
+                m.replacement
+            );
+        }
+    }
+    #[test]
+    fn syntax_error_carries_a_message() {
+        let e = find("def f(:\n").unwrap_err();
+        assert_eq!(e.line, 1);
+        assert!(!e.message.is_empty());
+    }
+}
