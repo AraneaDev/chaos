@@ -1,6 +1,9 @@
 //! The copy goes back to how it was, whatever a test did to it, and nothing outside it is
 //! touched on the way.
 
+#[cfg(target_os = "linux")]
+mod common;
+
 use chaos::project::Project;
 use chaos::sandbox::{CopyStates, PutBackError, Sandbox};
 use std::collections::BTreeMap;
@@ -352,9 +355,10 @@ fn fifo_and_socket_made_while_loading_stay() {
     assert!(error.to_string().contains("/s back as it was"), "{error}");
 }
 
+/// Runs the test `body` of this file where it may mount, and returns what it printed.
+/// `None` when this system does not allow that.
 #[cfg(target_os = "linux")]
-#[test]
-fn mount_in_the_copy_is_not_entered() {
+fn in_namespace(body: &str) -> Option<String> {
     let alone = || {
         let mut command = Command::new("unshare");
         command.args(["--user", "--map-root-user", "--mount"]);
@@ -365,17 +369,24 @@ fn mount_in_the_copy_is_not_entered() {
         .output()
         .is_ok_and(|out| out.status.success())
     {
-        eprintln!("SKIPPED mount_in_the_copy_is_not_entered: no unprivileged user namespaces here");
-        return;
+        eprintln!("SKIPPED {body}: no unprivileged user namespaces here");
+        return None;
     }
     let out = alone()
         .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "mount_body", "--nocapture"])
+        .args(["--exact", body, "--nocapture"])
         .env("CHAOS_NS_CHILD", "1")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{text}");
+    Some(text.into_owned())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mount_in_the_copy_is_not_entered() {
+    in_namespace("mount_body");
 }
 
 /// Runs inside the namespace of the test above, where this process may mount.
@@ -533,4 +544,144 @@ fn prepared_file_never_goes_through_a_hard_link() {
     world.sandbox.replace_file(&original, "prepared").unwrap();
     assert_eq!(seen(&world.outside), before);
     assert_eq!(fs::read(world.copy("price.py")).unwrap(), b"prepared");
+}
+
+/// With real pytest.
+#[cfg(target_os = "linux")]
+mod mounts_of_tests {
+    use super::*;
+    use chaos::config::Settings;
+    use chaos::mutant::Outcome;
+    use chaos::python::find::{FindOptions, find_mutants};
+    use chaos::python::instrument::instrument;
+    use chaos::python::select::select_tests;
+    use chaos::schedule::{Context, Results, test_mutants};
+    use std::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn mount_that_a_test_leaves_behind_is_not_emptied() {
+        if let Some(text) = in_namespace("mounts_of_tests::body") {
+            assert!(
+                text.contains("cannot delete the temporary folder")
+                    && text.contains("a mount point"),
+                "{text}"
+            );
+        }
+    }
+
+    /// Runs inside the namespace of the test above.
+    #[tokio::test]
+    async fn body() {
+        if std::env::var_os("CHAOS_NS_CHILD").is_none() {
+            return;
+        }
+        // One fails before it unmounts. The other passes, and then pytest deletes its folder.
+        let fails = "assert total(1, 2) == 3\n    umount(tmp_path)";
+        let passes = "if total(1, 2) == 3:\n        umount(tmp_path)";
+        for (end, noticed) in [(fails, true), (passes, false)] {
+            let tmp = TempDir::with_prefix_in("c", "/tmp").unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let (outside, cache) = (base.join("outside"), base.join("k"));
+            for (path, text) in [
+            ("outside/deep/keep.txt", "keep".to_string()),
+            (
+                "repo/pyproject.toml",
+                "[tool.pytest.ini_options]\npythonpath = [\".\"]\naddopts = \"-p no:randomly\"\n\
+                 tmp_path_retention_policy = \"failed\"\n"
+                    .to_string(),
+            ),
+            (
+                "repo/price.py",
+                "def total(a, b):\n    return a + b\n".to_string(),
+            ),
+            (
+                "repo/tests/test_price.py",
+                format!(
+                    "import subprocess\nfrom price import total\n\n\
+                     def umount(tmp_path):\n    \
+                     subprocess.run(['umount', tmp_path / 'm'], check=True)\n\n\
+                     def test_mount(tmp_path):\n    (tmp_path / 'm').mkdir()\n    \
+                     subprocess.run(['mount', '--bind', {outside:?}, tmp_path / 'm'], check=True)\n    \
+                     {end}\n"
+                ),
+            ),
+        ] {
+            let path = base.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+            let before = seen(&outside);
+            let project = Project {
+                copy_root: base.join("repo"),
+                root: base.join("repo"),
+                file: base.join("repo/price.py"),
+                python: common::python(),
+                python_version: (3, 14),
+                pytest_version: (9, 0),
+                plugins: vec![],
+            };
+            let sandbox = Sandbox::create_in(&project, &[], &cache).unwrap();
+            let folder = sandbox.runtime_dir().parent().unwrap().to_path_buf();
+            let results = audit(&project, &sandbox).await;
+            drop(sandbox);
+            let still_there = folder.join("lock").exists();
+            let after = seen(&outside);
+
+            // Before anything can fail, or the folder of this test is not deleted either.
+            let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+            let left: Vec<&str> = (mounts.lines())
+                .filter_map(|line| line.split(' ').nth(4))
+                .filter(|place| Path::new(place).starts_with(&cache))
+                .collect();
+            for place in &left {
+                assert!(
+                    Command::new("umount")
+                        .arg(place)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+
+            assert_eq!(after, before, "noticed: {noticed}");
+            // Each mutant has left one, and none got in the way of the next.
+            assert!(left.len() >= results.outcomes.len(), "{left:?}");
+            for outcome in results.outcomes.values() {
+                let as_expected = match outcome {
+                    Outcome::Killed { .. } => noticed,
+                    Outcome::Survived { .. } => !noticed,
+                    _ => false,
+                };
+                assert!(as_expected, "{results:?}");
+            }
+            assert!(still_there);
+            // The next run tries again.
+            drop(Sandbox::create_in(&project, &[], &cache).unwrap());
+            assert!(!folder.exists());
+            assert_eq!(seen(&outside), before);
+        }
+    }
+
+    async fn audit(project: &Project, sandbox: &Sandbox) -> Results {
+        let settings = Settings::default();
+        let source = fs::read_to_string(&project.file).unwrap();
+        let found = find_mutants(&source, &FindOptions::default()).unwrap();
+        let mutants = &found.mutants;
+        let instrumented = instrument(&source, mutants, "tok", sandbox.runtime_dir()).unwrap();
+        let context = Context {
+            project,
+            sandbox,
+            source: &source,
+            instrumented: &instrumented,
+            token: "tok",
+            mutants,
+            selection: &select_tests(project, &settings).unwrap(),
+            settings: &settings,
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+        test_mutants(&context, CancellationToken::new(), |_| {})
+            .await
+            .unwrap()
+    }
 }

@@ -7,7 +7,7 @@ mod wire;
 
 use crate::project::{Project, SetupError};
 use crate::python::instrument::Instrumented;
-use crate::sandbox::Sandbox;
+use crate::sandbox::{JobFolders, Sandbox};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io;
@@ -149,8 +149,8 @@ pub struct Unfinished {
 pub struct Session {
     tests: Vec<String>,
     known: HashSet<String>,
-    /// `<runtime>/s-<n>`, with a folder per job.
-    folder: PathBuf,
+    /// `<runtime>/s-<n>`.
+    folders: JobFolders,
     jobs: Arc<Jobs>,
     /// The connections. Dropping them makes pytest stop itself and everything it started.
     connections: JoinSet<()>,
@@ -178,6 +178,7 @@ impl Session {
         let folder = s.runtime_dir().join(&name);
         let temporary = folder.join("t");
         private_folder(&folder)?;
+        let folders = JobFolders::open(&folder)?;
         private_folder(&temporary)?;
         let listener = UnixListener::bind(s.socket_path(&format!("{name}.sock"))?)?;
 
@@ -260,7 +261,7 @@ impl Session {
         Ok(Session {
             known: tests.iter().cloned().collect(),
             tests,
-            folder,
+            folders,
             jobs,
             connections,
             pytest,
@@ -303,8 +304,8 @@ impl Session {
                 }
             }
         };
-        // Tests can leave a lot of data. What cannot be deleted goes with the sandbox.
-        let _ = tokio::fs::remove_dir_all(self.folder.join(format!("j{}", running.number()))).await;
+        // Tests can leave a lot of data.
+        self.folders.remove(format!("j{}", running.number())).await;
         end
     }
 

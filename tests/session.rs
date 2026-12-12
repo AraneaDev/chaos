@@ -1339,6 +1339,27 @@ def test_own(letter, capfd, tmp_path, tmp_path_factory):
 }
 
 #[tokio::test]
+async fn folder_for_temporary_files_of_the_project_is_not_emptied() {
+    // pytest deletes everything in it when the project asks for it while loading.
+    let files = Files::basic();
+    let outside = files.write("../outside/keep.txt", "keep");
+    files.write(
+        "pyproject.toml",
+        &format!(
+            "[tool.pytest.ini_options]\naddopts = \"--basetemp={}\"\n",
+            files.repo.with_file_name("outside").display()
+        ),
+    );
+    files.write(
+        "conftest.py",
+        "def pytest_sessionstart(session):\n    session.config._tmp_path_factory.getbasetemp()\n",
+    );
+    let world = files.world();
+    world.start().await.close().await;
+    assert_eq!(fs::read_to_string(outside).unwrap(), "keep");
+}
+
+#[tokio::test]
 async fn parallel_jobs_do_not_share_the_file_that_catches_output() {
     let world = Files::with_tests(
         r#"

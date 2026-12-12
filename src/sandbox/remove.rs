@@ -1,6 +1,7 @@
 //! Deleting sandboxes: the one of this process when it is dropped, and the leftovers of
-//! earlier runs. Also single entries of a copy that is put back. Nothing here follows a link
-//! or enters another mount, and a folder that is not a sandbox of Chaos is never touched.
+//! earlier runs. Also single entries of a copy that is put back, and what tests leave in their
+//! temporary folders. Nothing here follows a link or enters another mount, and a folder that
+//! is not a sandbox of Chaos is never touched.
 
 use std::ffi::{CStr, CString, OsStr};
 use std::fs;
@@ -8,7 +9,8 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Marks a folder as a sandbox of Chaos, and is held with `flock` while it is in use.
 pub(super) const LOCK_FILE: &str = "lock";
@@ -16,14 +18,47 @@ pub(super) const LOCK_FILE: &str = "lock";
 pub(super) const DIR_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
-/// One line on stderr, when a sandbox could not be deleted. It never panics, so it is safe
-/// in `drop`.
-pub(super) fn report(path: &Path, error: &io::Error) {
+/// One line on stderr, when `what` at `path` could not be deleted. It never panics, so it is
+/// safe in `drop`.
+pub(super) fn report(what: &str, path: &Path, error: &io::Error) {
     let _ = writeln!(
         io::stderr(),
-        "chaos: cannot delete the sandbox {}: {error}",
+        "chaos: cannot delete {what} {}: {error}",
         path.display()
     );
+}
+
+/// The folder of one session, with a temporary folder for each job. Kept open, so that a
+/// test that replaces it cannot lead the deleting to another place.
+#[derive(Clone)]
+pub struct JobFolders {
+    folder: Arc<OwnedFd>,
+    path: PathBuf,
+}
+
+impl JobFolders {
+    /// `path` is a new folder that no test has been able to change.
+    pub fn open(path: &Path) -> io::Result<JobFolders> {
+        Ok(JobFolders {
+            folder: Arc::new(open_plain_dir(libc::AT_FDCWD, path)?),
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Deletes what a job has left, on a thread that may block. What cannot be deleted, such
+    /// as a folder with a mount in it, is named on stderr and stays. No other job uses it,
+    /// and it is tried again when the sandbox is deleted, now or by a later run.
+    pub async fn remove(&self, name: String) {
+        let this = self.clone();
+        let removing = tokio::task::spawn_blocking(move || {
+            let entry = c_string(OsStr::new(&name));
+            if let Err(e) = remove_entry(this.folder.as_raw_fd(), &entry) {
+                report("the temporary folder", &this.path.join(name), &e);
+            }
+        });
+        // Fails only when the runtime is shutting down.
+        let _ = removing.await;
+    }
 }
 
 pub(super) fn c_string(name: &OsStr) -> CString {
@@ -57,7 +92,7 @@ pub(super) fn remove_unused(sandboxes: &Path) {
             continue;
         };
         if let Err(e) = remove_tree(&path) {
-            report(&path, &e);
+            report("the sandbox", &path, &e);
         }
     }
 }

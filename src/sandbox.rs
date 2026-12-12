@@ -15,6 +15,7 @@ mod restore;
 
 use crate::config::{home_folder, passwd_home};
 use crate::project::{Project, SetupError};
+pub use remove::JobFolders;
 use remove::{
     DIR_FLAGS, LOCK_FILE, c_string, fchmod, fstat, lock_exclusive, open_checked, open_plain_dir,
     openat, remove_tree, remove_unused, report,
@@ -322,7 +323,7 @@ impl Drop for Sandbox {
         // Waits for a thread that is still putting the copy back.
         self.states.lock().take();
         if let Err(e) = remove_tree(&self.folder) {
-            report(&self.folder, &e);
+            report("the sandbox", &self.folder, &e);
         }
     }
 }

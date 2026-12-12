@@ -243,6 +243,11 @@ def pytest_cmdline_main(config):
         config.option.randomly_seed = 1
     # Not with `-o cache_dir=`: in strict mode that stops a project without the cache plugin.
     config._inicache["cache_dir"] = os.path.join(_SESSION, "cache")
+    # pytest deletes the folders of tests that pass, and an old `--basetemp`, and goes into
+    # mounts for that. Chaos deletes them all and does not.
+    config._inicache["tmp_path_retention_policy"] = "all"
+    if hasattr(config.option, "basetemp"):
+        config.option.basetemp = os.path.join(_SESSION, "b")
     return (yield)
 
 
