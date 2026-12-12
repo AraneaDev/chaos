@@ -767,7 +767,7 @@ fn mark_plus_chain(expr: &Expr, marked: &mut HashSet<TextRange>) {
     }
 }
 
-fn is_string_statement(stmt: &Stmt) -> bool {
+pub(super) fn is_string_statement(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Expr(node) if matches!(&*node.value, Expr::StringLiteral(_)))
 }
 

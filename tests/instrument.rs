@@ -1,0 +1,664 @@
+//! Runs instrumented source with real Python and a stub `chaos_runtime`.
+
+mod common;
+
+use chaos::mutant::{Mutant, Mutator, Place};
+use chaos::python::find::{FindOptions, find_mutants};
+use chaos::python::instrument::{DecodeError, Instrumented, decode_source, instrument};
+use std::path::Path;
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+/// The active id is the first argument of the process.
+const RUNTIME: &str = "\
+import sys
+ACTIVE = int(sys.argv[1])
+def begin(token, path):
+    assert token == 'tok'
+def on(number):
+    return number == ACTIVE
+def end(token):
+    assert token == 'tok'
+    if len(sys.argv) > 2:
+        print('ended')
+";
+
+/// Runs each mutant twice in one process, switched on and written by hand, and compares
+/// what they print and how they end.
+const COMPARE: &str = r#"
+import contextlib, io, pathlib, sys
+import chaos_runtime
+here = pathlib.Path(__file__).parent
+
+def result(name):
+    code = compile((here / name).read_text(), name, "exec")
+    out, error = io.StringIO(), None
+    with contextlib.redirect_stdout(out):
+        try:
+            exec(code, {"__name__": "__main__", "__file__": name})
+        except Exception as e:
+            error = repr(e)
+    return out.getvalue(), error
+
+count = int(sys.argv[2])
+sys.argv = sys.argv[:2]
+for number in range(1, count + 1):
+    chaos_runtime.ACTIVE = number
+    switched, by_hand = result("app.txt"), result(f"{number}.txt")
+    assert switched == by_hand, (number, switched, by_hand)
+print(count, "compared")
+"#;
+
+/// Every kind of place, several levels deep, with alternatives that span lines.
+const SRC: &str = r#""""A module."""
+from __future__ import annotations
+import asyncio
+
+TABLE = {"a": [1, 2], "b": [3]}
+
+
+def price(amount, rate=1 + 1):
+    """Doc of price."""
+    total = big = 0
+    total += (
+        amount  # the amount
+        * rate
+    )
+    if total > 10 and not amount == 3:
+        total -= 1
+    elif (big := total * 2) > 4:
+        total += big
+    else:
+        total = total ** 2 ** 1
+    return total
+
+
+def kind(value):
+    match value:
+        case int() if value > 2 or value < -2:
+            return "big"
+        case [first, *_]:
+            return f"list {first + 1:>{first + 3}} {'x' if first else 'y'}"
+        case (None):
+            return "none"
+        case _:
+            return "other"
+
+
+def gen(n):
+    while 0 < n < 9:
+        yield n
+        n -= 1
+
+
+async def agen():
+    log = []
+    log.append(1)
+    yield len(log) + 1
+
+
+async def double(x):
+    await asyncio.sleep(0)
+    return x * 2
+
+
+async def main():
+    result = [x async for x in agen()]
+    return await double(3) + await double(
+        4
+    ), result
+
+
+class Box:
+    size = 1 + 1
+
+    def __init__(self):
+        self.items = []
+        self.fill([
+            i for i in range(5)
+            if i % 2 == 0
+        ],
+            extra=True)
+
+    def fill(self, items, extra):
+        self.items.extend(items if extra else [])
+
+
+print(price(2), price(5), price(3, 7))
+print(kind(1), kind(5), kind([4]), kind(None), kind("s"))
+print(list(gen(3)), list(map(lambda v, w=2 - 1: v + w, [1, 2])))
+print(asyncio.run(main()))
+print(Box().items, Box.size, price.__doc__, __doc__)
+total = len(TABLE["a"]) \
+    + 5
+print(total, 10 - 3 - 2)
+"#;
+
+fn mutants(src: &str) -> Vec<Mutant> {
+    let options = FindOptions {
+        strings: true,
+        ..FindOptions::default()
+    };
+    find_mutants(src, &options).unwrap().mutants
+}
+
+fn id_in(src: &str, mutator: Mutator, original: &str) -> u32 {
+    mutants(src)
+        .iter()
+        .find(|m| m.mutator == mutator && m.original == original)
+        .unwrap_or_else(|| panic!("no {mutator:?} mutant of {original:?}"))
+        .id
+}
+
+fn instrument_in(src: &str, runtime_dir: &Path) -> Instrumented {
+    instrument(src, &mutants(src), "tok", runtime_dir)
+}
+
+fn instr(src: &str) -> Instrumented {
+    instrument_in(src, Path::new("/r"))
+}
+
+/// The source without the two header lines and the last line.
+fn body(src: &str) -> String {
+    let all = instr(src).source;
+    all.lines()
+        .filter(|l| !l.contains("_chaos_sys") && !l.contains("_chaos_rt.begin"))
+        .filter(|l| !l.contains("_chaos_rt.end"))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+fn python(file: &Path, args: &[&str]) -> Output {
+    Command::new(common::python())
+        .arg("-B")
+        .arg(file)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn stdout(output: Output, source: &str) -> String {
+    assert!(
+        output.status.success(),
+        "{}\n{source}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// Runs the instrumented `src`. The runtime sits in `folder`, apart from the file.
+fn output_in(src: &str, args: &[&str], folder: &str) -> (Output, Instrumented) {
+    let dir = TempDir::new().unwrap();
+    let runtime_dir = dir.path().join(folder);
+    std::fs::create_dir(&runtime_dir).unwrap();
+    std::fs::write(runtime_dir.join("chaos_runtime.py"), RUNTIME).unwrap();
+    let result = instrument_in(src, &runtime_dir);
+    let file = dir.path().join("app.py");
+    std::fs::write(&file, &result.source).unwrap();
+    (python(&file, args), result)
+}
+
+fn run(src: &str, active: u32) -> String {
+    let (output, result) = output_in(src, &[&active.to_string()], "runtime");
+    stdout(output, &result.source)
+}
+
+/// Runs `src` as it is.
+fn plain(src: &str) -> Output {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("app.py");
+    std::fs::write(&file, src).unwrap();
+    python(&file, &[])
+}
+
+fn run_plain(src: &str) -> String {
+    stdout(plain(src), src)
+}
+
+/// The original line of the last line in the traceback.
+fn traceback_line(src: &str, active: u32) -> u32 {
+    let (output, result) = output_in(src, &[&active.to_string()], "runtime");
+    let error = String::from_utf8(output.stderr).unwrap();
+    let line: usize = error
+        .lines()
+        .rfind(|l| l.contains("app.py\", line "))
+        .and_then(|l| l.split("line ").nth(1))
+        .and_then(|rest| rest.split(',').next())
+        .unwrap_or_else(|| panic!("no traceback in {error}"))
+        .parse()
+        .unwrap();
+    result.line_map[line - 1]
+}
+
+fn assert_compiles(sources: &[String]) {
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("check.py");
+    std::fs::write(
+        &script,
+        "import sys\nfor p in sys.argv[1:]:\n    compile(open(p, 'rb').read(), p, 'exec')\n",
+    )
+    .unwrap();
+    let mut paths = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        let path = dir.path().join(format!("source{index}.py"));
+        std::fs::write(&path, source).unwrap();
+        paths.push(path.to_str().unwrap().to_string());
+    }
+    let args: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let output = python(&script, &args);
+    let all = sources.join("\n=====\n");
+    stdout(output, &all);
+}
+
+/// The source with one mutant written into it directly, as a reference.
+fn by_hand(src: &str, m: &Mutant) -> String {
+    let (before, after) = (&src[..m.span.start], &src[m.span.end..]);
+    match m.place {
+        Place::Expression => format!("{before}({}){after}", m.replacement),
+        Place::AugAssign { .. } => format!("{before}{}{after}", m.replacement),
+        Place::FunctionBody { insert_at } => {
+            let line = src[..insert_at].rfind('\n').unwrap() + 1;
+            let indent = &src[line..insert_at];
+            format!("{before}return\n{indent}{}", &src[insert_at..])
+        }
+        Place::MatchCase { guard, colon } => {
+            let end = guard.map_or(colon, |g| g.start);
+            let end = if guard.is_some() {
+                src[..end].rfind("if").unwrap()
+            } else {
+                end
+            };
+            format!("{} if False{}", &src[..end], &src[colon..])
+        }
+    }
+}
+
+#[test]
+fn original_behavior_with_nothing_active() {
+    assert_eq!(run(SRC, 0), run_plain(SRC));
+}
+
+#[test]
+fn every_switch_does_what_its_mutant_says() {
+    let all = mutants(SRC);
+    for wanted in [
+        Mutator::Arithmetic,
+        Mutator::Assignment,
+        Mutator::Block,
+        Mutator::Branch,
+        Mutator::Call,
+        Mutator::Condition,
+        Mutator::String,
+    ] {
+        assert!(all.iter().any(|m| m.mutator == wanted), "{wanted:?}");
+    }
+    let dir = TempDir::new().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write("chaos_runtime.py", RUNTIME);
+    write("app.txt", &instrument_in(SRC, dir.path()).source);
+    for m in &all {
+        write(&format!("{}.txt", m.id), &by_hand(SRC, m));
+    }
+    write("compare.py", COMPARE);
+    let count = all.len().to_string();
+    let output = python(&dir.path().join("compare.py"), &["0", &count]);
+    assert_eq!(stdout(output, SRC), format!("{count} compared\n"));
+}
+
+#[test]
+fn each_switch_changes_only_itself() {
+    // `print` arguments are never mutated, so the value is computed first.
+    let src = "x = (6 + 2) * 3\nprint(x)\n";
+    assert_eq!(run(src, id_in(src, Mutator::Arithmetic, "6 + 2")), "12\n");
+    assert_eq!(run(src, 0), "24\n");
+}
+
+#[test]
+fn switches_are_written_exactly() {
+    let cases = [
+        (
+            "x = a < b\n",
+            "x = ((a <= b) if _chaos_rt.on(1) else (a < b))\n",
+        ),
+        (
+            "if a:\n    pass\n",
+            "if ((True) if _chaos_rt.on(1) else (False) if _chaos_rt.on(2) else (a)):\n    pass\n",
+        ),
+        ("run(x)\n", "(None if _chaos_rt.on(1) else (run(x)))\n"),
+        (
+            "async def f():\n    await run(x)\n",
+            "async def f():\n    if _chaos_rt.on(1): return\n    (None if _chaos_rt.on(2) else (await run(x)))\n",
+        ),
+        (
+            "if 1:\n\tt += v\n",
+            "if ((True) if _chaos_rt.on(1) else (False) if _chaos_rt.on(2) else (1)):\n\tif _chaos_rt.on(3): t -= v\n\telse: t += v\n",
+        ),
+        (
+            "match v:\n    case X:\n        pass\n    case Y if g:\n        pass\n",
+            "match v:\n    case X if not _chaos_rt.on(1):\n        pass\n    case Y if not _chaos_rt.on(2) and (g):\n        pass\n",
+        ),
+        (
+            "x = a - b - c\n",
+            "x = ((a - b + c) if _chaos_rt.on(1) else (((a + b) if _chaos_rt.on(2) else (a - b)) - c))\n",
+        ),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(body(src), expected);
+    }
+}
+
+#[test]
+fn alternatives_keep_their_grouping() {
+    let src = "x = 2 ** 3 ** 2\ny = 7 ^ 3 & 5\nprint(x, y)\n";
+    let power = id_in(src, Mutator::Arithmetic, "3 ** 2");
+    let and = id_in(src, Mutator::Arithmetic, "3 & 5");
+    assert_eq!(run(src, power), format!("{} {}\n", 2u64.pow(6), 7 ^ 1));
+    assert_eq!(run(src, and), format!("512 {}\n", 7 ^ (3 | 5)));
+}
+
+#[test]
+fn augmented_target_is_evaluated_once() {
+    let src = "d={0:1}\ndef k():\n    print('k'); return 0\nd[k()] += 1\n";
+    assert_eq!(run(src, 0), "k\n");
+    assert_eq!(
+        run(src, id_in(src, Mutator::Assignment, "d[k()] += 1")),
+        "k\n"
+    );
+}
+
+#[test]
+fn empty_body_keeps_docstring_and_generators() {
+    let src = r#"import asyncio
+def f():
+    """Doc."""
+    print("ran")
+    return 1
+def gen():
+    x = 1
+    yield x
+async def agen():
+    x = 2
+    yield x
+async def collect():
+    values = []
+    async for value in agen():
+        values.append(value)
+    return values
+print(f.__doc__, f(), list(gen()), asyncio.run(collect()))
+"#;
+    assert_eq!(run(src, 0), "ran\nDoc. 1 [1] [2]\n");
+    let block = |function: &str| {
+        mutants(src)
+            .iter()
+            .find(|m| m.mutator == Mutator::Block && m.function == function)
+            .unwrap()
+            .id
+    };
+    assert_eq!(run(src, block("f")), "Doc. None [1] [2]\n");
+    assert_eq!(run(src, block("gen")), "ran\nDoc. 1 [] [2]\n");
+    assert_eq!(run(src, block("agen")), "ran\nDoc. 1 [1] []\n");
+}
+
+#[test]
+fn errors_show_original_lines() {
+    let src = "def f(a):\n    x = 1\n    x += a\n    return x / 0\nf(1)\n";
+    assert_eq!(traceback_line(src, 0), 4);
+    // Alternatives of several lines, above and around the failing line.
+    let src = "def f(a):\n    y = (a *\n         2 -\n         1)\n    z = [\n        a < 1,\n        a / 0,\n    ]\nf(1)\n";
+    assert_eq!(traceback_line(src, 0), 7);
+    // The end of one alternative and the start of the next switch share a new line, and the
+    // failing operation starts there.
+    let nested = "a = 1\nx = (\n    a +\n    a +\n    None)\n";
+    assert_eq!(traceback_line(nested, 0), 3);
+    // Inside the alternative itself.
+    assert_eq!(
+        traceback_line(src, id_in(src, Mutator::Boundary, "a < 1")),
+        7
+    );
+    let src = "x = [1][0] + (\n    2 +\n    nope\n)\n";
+    let outer = id_in(src, Mutator::Arithmetic, "[1][0] + ( 2 + nope )");
+    assert_eq!(traceback_line(src, outer), 3);
+}
+
+#[test]
+fn original_lines_for_every_new_line() {
+    let i = instr(SRC);
+    assert_eq!(i.line_map.len(), i.source.lines().count());
+    // New lines that still end like an original line must map to that line.
+    let mut checked = 0;
+    for (number, original) in (1..).zip(SRC.lines()) {
+        if SRC.lines().filter(|l| l.ends_with(original)).count() > 1 {
+            continue;
+        }
+        for (new, line) in i.source.lines().zip(&i.line_map) {
+            if new.ends_with(original) {
+                assert_eq!(*line, number, "{new}");
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 20, "{checked}");
+    let i = instr("\"\"\"d\"\"\"\nx = (a +\n     b)\ny = 1\nz += 1\n");
+    let lines: Vec<(u32, &str)> = i.line_map.iter().copied().zip(i.source.lines()).collect();
+    assert_eq!(
+        lines[3..],
+        [
+            (2, "x = (((a -"),
+            (2, "     b) if _chaos_rt.on(1) else (a +"),
+            (3, "     b)))"),
+            (4, "y = 1"),
+            (5, "if _chaos_rt.on(2): z -= 1"),
+            (5, "else: z += 1"),
+            (5, "_chaos_rt.end(\"tok\")"),
+        ]
+    );
+}
+
+#[test]
+fn lines_ended_by_a_lone_carriage_return_count() {
+    // Python counts them, so the map must as well.
+    assert_eq!(traceback_line("a = 1\rb = 2\ra / 0\r", 0), 3);
+}
+
+#[test]
+fn header_goes_after_docstring_and_future_lines() {
+    let cases = [
+        ("", 0),
+        ("# only a comment", 1),
+        ("\u{feff}", 0),
+        ("\u{feff}# only a comment\n", 1),
+        ("x = 1", 0),
+        ("#!/usr/bin/python\n# -*- coding: utf-8 -*-\nx = 1\n", 2),
+        ("\"\"\"Doc.\"\"\"", 1),
+        ("\"\"\"Doc.\"\"\"\nx = 1", 1),
+        ("\"\"\"Doc.\"\"\"; x = 1; y = 2\n", 1),
+        ("\"\"\"Doc.\"\"\"; \\\n  x = 1\n", 2),
+        ("\"\"\"Doc.\"\"\"\nfrom __future__ import annotations\n", 2),
+        (
+            "\"\"\"Doc.\"\"\"; from __future__ import annotations; x = 1\n",
+            1,
+        ),
+        (
+            "from __future__ import annotations\nfrom __future__ import (\n  division)\nx = 1\n",
+            3,
+        ),
+        ("from __future__ import annotations;\n", 1),
+    ];
+    for (src, before) in cases {
+        let i = instr(src);
+        let lines: Vec<&str> = i.source.lines().collect();
+        assert!(
+            lines[before].starts_with("import sys as _chaos_sys; "),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[before + 1],
+            "import chaos_runtime as _chaos_rt; _chaos_rt.begin(\"tok\", __file__)"
+        );
+        assert_eq!(lines.last(), Some(&"_chaos_rt.end(\"tok\")"));
+        assert_eq!(i.line_map.len(), lines.len());
+        assert!(i.line_map.is_sorted() && i.line_map[0] == 1, "{i:?}");
+        let (output, _) = output_in(src, &["0", "show"], "runtime");
+        assert_eq!(stdout(output, &i.source), "ended\n");
+        let doc = format!("{src}\nprint(__doc__)\n");
+        assert_eq!(run(&doc, 0), run_plain(&doc));
+    }
+}
+
+#[test]
+fn runtime_folder_with_unusual_characters() {
+    let folder = "it's \"q\" \\n {x} caf\u{e9} \u{1f40d}\nend";
+    let (output, result) = output_in("print('ok')\n", &["0"], folder);
+    assert_eq!(stdout(output, &result.source), "ok\n");
+    // ASCII only, so a coding comment in the file cannot change its meaning.
+    assert!(result.source.is_ascii());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn runtime_folder_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+    let source = instrument_in("", dir).source;
+    assert!(source.contains(r#"append("/tmp/\udcff")"#), "{source}");
+}
+
+#[test]
+fn unusual_sources_stay_valid() {
+    let sources = [
+        "def f(a):\n\tif a > 1:\n\t\ta += 1\n\treturn a\n",
+        "def f(a):\r\n    x = (a +\r\n      1)\r\n    x += 1\r\n    return x\r\n",
+        "\u{feff}x = 1 + 1\n",
+        "\u{feff}x += 1\n",
+        "# -*- coding: latin-1 -*-\nx = 1 + 1\n",
+        "\"\"\"Doc.\"\"\"\nfrom __future__ import annotations\nx = 1 + 1\n",
+        "async def f(g):\n    return await g() + await g()\n",
+        "async def f(g):\n    x = 0\n    x += await g()\n    return x\n",
+        "if (y := 3) > 2:\n    pass\nif z := 1 + 1:\n    pass\n",
+        "f = lambda a=1 + 1, *b: a - 1\n",
+        "a = 1\nx = f'{a + 1:>{a + 2}} {f\"{a - 1}\"} {\"s\" if a else \"t\"}'\n",
+        "x = f'''{\n  a + 1\n} {f\"{a == 'b'}\"}'''\n",
+        "f(\n    a + 1,  # one\n    b=2,\n    *c or d,\n    **e or g,\n)\n",
+        "x = 1 + \\\n    2\nif x:\n    \\\n  x += 1\n",
+        "if a:\n    x \\\n        += 1  # more\n",
+        "def f():\n    \\\n  x = 1\n    return x\n",
+        "match a + 1, b:\n    case 1, if a:\n        pass\n    case (2) if (y := a): pass\n    case x, :\n        pass\n    case (3  # c\n    ):\n        pass\n",
+        "match -a:\n    case _: pass\n",
+        "def f(a):\n    return *a, 1\ndef g(a):\n    return 1,\n",
+        "def f():\n    @d(1)\n    def g(): pass\n    return g\n",
+        "x = 1if a>1else 2\ny = not(a)and(b)\n",
+        "x = a[1 - 1:b + 1, ::2]\na[b + 1], c = 1, 2\ndel a[b + 1]\n",
+        "def f(a):\n    x = yield a + 1\n    x += yield\n",
+        "[a for a in b if a > 1 if not a]\n",
+    ];
+    let results: Vec<String> = sources.iter().map(|src| instr(src).source).collect();
+    for (src, result) in sources.iter().zip(&results) {
+        assert!(instr(src).left_out.is_empty());
+        assert_ne!(*result, *src);
+    }
+    assert_compiles(&results);
+}
+
+#[test]
+fn f_strings_stay_valid_before_python_3_12() {
+    let src = "a = 1\nprint(f\"{a}\")\nx = f\"{a + 1!r:>{a + 3}} {'s'} {''}\" f'{\"t\"}' f'''{f\"{'q'}\"} {\n  a * 2}'''\n";
+    let i = instr(src);
+    assert!(i.left_out.is_empty());
+    let field = i.source.split("f\"{((a").nth(1).unwrap();
+    assert!(field.contains("(('') if _chaos_rt.on("));
+    assert!(!field.contains('\\'));
+    assert_compiles(&[i.source]);
+}
+
+#[test]
+fn alternatives_that_cannot_stand_in_an_f_string_are_left_out() {
+    let src = "a = 1\nx = f\"{a + 1}\"\ny = f'''{a + 2}'''\n";
+    let mut all = mutants(src);
+    let in_field: Vec<Mutant> = all.clone();
+    for bad in ["\"\"", "'\\n'", "1 # c\n", "(1\n)"] {
+        all[0].replacement = bad.to_string();
+        let i = instrument(src, &all, "tok", Path::new("/r"));
+        let ids: Vec<u32> = i.left_out.iter().map(|l| l.id).collect();
+        assert_eq!(ids, [in_field[0].id], "{bad}");
+        assert!(i.source.contains("f\"{a + 1}\""));
+        assert!(i.source.contains("f'''{((a - 2)"));
+    }
+    // Fine between triple quotes.
+    let mut all = in_field;
+    all[1].replacement = "(1\n)".to_string();
+    assert!(
+        instrument(src, &all, "tok", Path::new("/r"))
+            .left_out
+            .is_empty()
+    );
+}
+
+#[test]
+fn template_strings_show_their_source_so_they_are_left_alone() {
+    // `t"{a + 1}"` keeps the text `a + 1` as a value the program can read.
+    let src = "x = t\"{a + 1} {f'{b - 1}'}\"\ny = a + 1\n";
+    let i = instr(src);
+    assert_eq!(i.left_out.len(), 2);
+    assert!(i.source.contains("x = t\"{a + 1} {f'{b - 1}'}\"\n"));
+    assert!(
+        i.source
+            .contains("y = ((a - 1) if _chaos_rt.on(3) else (a + 1))\n")
+    );
+}
+
+#[test]
+fn nesting_deeper_than_python_allows_is_left_out() {
+    let chain = format!("a = 1\nx = [{}a]\nprint(x)\n", "a - ".repeat(150));
+    let i = instr(&chain);
+    assert!(
+        !i.left_out.is_empty() && i.left_out.len() < 100,
+        "{}",
+        i.left_out.len()
+    );
+    assert!(i.left_out.is_sorted_by_key(|l| l.id));
+    assert_eq!(run(&chain, 0), run_plain(&chain));
+    // The outermost is kept.
+    assert_eq!(run(&chain, 2), "[-147]\n");
+}
+
+#[test]
+fn decodes_utf8_and_names_other_encodings() {
+    let unsupported = |name: &str| {
+        Err(DecodeError::Unsupported {
+            encoding: name.to_string(),
+        })
+    };
+    let ok = |text: &str| Ok(text.to_string());
+    assert_eq!(decode_source("é = 1".as_bytes()), ok("é = 1"));
+    assert_eq!(decode_source(b""), ok(""));
+    for name in ["utf-8", "UTF8", "utf_8", "utf-8-unix"] {
+        let text = format!("#!/bin/sh\n# vim: set fileencoding={name} :\nx = 'é'\n");
+        assert_eq!(decode_source(text.as_bytes()), ok(&text));
+    }
+    // All ASCII means the same in both encodings.
+    let ascii = "# -*- coding: latin-1 -*-\nx = 1\n";
+    assert_eq!(decode_source(ascii.as_bytes()), ok(ascii));
+    assert_eq!(
+        decode_source(b"# -*- coding: latin-1 -*-\nx = '\xe9'\n"),
+        unsupported("latin-1")
+    );
+    // Valid UTF-8 bytes, but Python reads them as two other characters.
+    assert_eq!(
+        decode_source("\n# coding=cp1252\nx = 'é'\n".as_bytes()),
+        unsupported("cp1252")
+    );
+    // Only a comment on the first two lines counts, and the second only after a comment
+    // or an empty line.
+    let late = "x = 1\n# coding: latin-1\ny = 'é'\n";
+    assert_eq!(decode_source(late.as_bytes()), ok(late));
+    let third = "\n\n# coding: latin-1\ny = 'é'\n";
+    assert_eq!(decode_source(third.as_bytes()), ok(third));
+    assert_eq!(decode_source(b"x = '\xe9'\n"), Err(DecodeError::Invalid));
+    assert!(
+        DecodeError::Unsupported {
+            encoding: "latin-1".into()
+        }
+        .to_string()
+        .contains("latin-1")
+    );
+}
