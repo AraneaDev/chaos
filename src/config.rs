@@ -269,7 +269,7 @@ pub fn user_config_path() -> Option<PathBuf> {
     Some(base.join("chaos/config.toml"))
 }
 
-fn home_folder() -> Option<PathBuf> {
+pub(crate) fn home_folder() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
@@ -285,7 +285,7 @@ pub fn load_user_settings(working_dir: &Path) -> Result<UserSettings, SetupError
 }
 
 /// The home folder from the user database, for when `HOME` is not set or is no use.
-fn passwd_home() -> Option<PathBuf> {
+pub(crate) fn passwd_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut buffer = vec![0u8; 16 * 1024];

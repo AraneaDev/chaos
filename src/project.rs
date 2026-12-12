@@ -92,6 +92,13 @@ pub enum SetupError {
     UnsupportedPython { python: PathBuf, found: String },
     #[error("The interpreter {} answered with too much output.", .python.display())]
     TooMuchOutput { python: PathBuf },
+    #[error("Cannot copy {} to the sandbox: {source}", .path.display())]
+    CopyFailed {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("Cannot set up the sandbox: {0}")]
+    SandboxProblem(String),
 }
 
 #[derive(Debug, Clone)]
