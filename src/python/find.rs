@@ -11,7 +11,7 @@ use ruff_python_ast::{
     self as ast, BoolOp, CmpOp, Expr, InterpolatedStringElement, Operator, Stmt, UnaryOp,
 };
 use ruff_python_parser::parse_module;
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
@@ -148,14 +148,21 @@ impl<'a> Finder<'a> {
     fn splice(&self, range: TextRange, edits: &[(TextRange, String)]) -> String {
         let mut changes: Vec<(TextRange, &str)> =
             edits.iter().map(|(r, text)| (*r, text.as_str())).collect();
+        // A comment inside an edited range goes away with the edit, so removing it as
+        // well would make two changes overlap.
         changes.extend(
             self.tokens
                 .in_range(range)
                 .iter()
                 .filter(|t| t.kind() == TokenKind::Comment)
+                .filter(|t| {
+                    !edits
+                        .iter()
+                        .any(|(r, _)| t.start() < r.end() && r.start() < t.end())
+                })
                 .map(|t| (t.range(), "")),
         );
-        changes.sort_by_key(|(r, _)| r.start());
+        changes.sort_by_key(|(r, _)| (r.start(), r.end()));
         let mut out = String::new();
         let mut at = range.start();
         for (r, text) in changes {
@@ -265,20 +272,45 @@ impl<'a> Finder<'a> {
         self.skip = before;
     }
 
-    /// True when other code stands before `offset` on its line.
+    /// True when other code stands before `offset` on its logical line. Looks at the
+    /// previous token, so a backslash continuation counts as the same line.
     fn code_before(&self, offset: usize) -> bool {
-        let line_start = self.lines.start_of(self.lines.line_of(offset));
-        !self.source[line_start..offset].trim().is_empty()
+        let Some(previous) = self
+            .tokens
+            .before(TextSize::try_from(offset).unwrap())
+            .iter()
+            .rev()
+            .find(|t| !matches!(t.kind(), TokenKind::Comment | TokenKind::NonLogicalNewline))
+        else {
+            return false;
+        };
+        !matches!(
+            previous.kind(),
+            TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent
+        )
     }
 
-    /// True when code, not a comment, follows `offset` on its line.
+    /// True when code, not a comment, follows `offset` on its logical line.
     fn code_after(&self, offset: usize) -> bool {
-        let rest = self.source[offset..]
-            .split('\n')
-            .next()
-            .unwrap_or("")
-            .trim();
-        !rest.is_empty() && !rest.starts_with('#')
+        let next = self
+            .tokens
+            .after(TextSize::try_from(offset).unwrap())
+            .iter()
+            .find(|t| t.kind() != TokenKind::Comment);
+        next.is_some_and(|t| !matches!(t.kind(), TokenKind::Newline | TokenKind::EndOfFile))
+    }
+
+    /// True when `range` is wrapped in parentheses of its own.
+    fn parenthesized(&self, range: TextRange) -> bool {
+        let trivia = |t: &&ruff_python_ast::token::Token| {
+            !matches!(t.kind(), TokenKind::Comment | TokenKind::NonLogicalNewline)
+        };
+        let before = self.tokens.before(range.start()).iter().rev().find(trivia);
+        let after = self.tokens.after(range.end()).iter().find(trivia);
+        matches!(
+            (before.map(|t| t.kind()), after.map(|t| t.kind())),
+            (Some(TokenKind::Lpar), Some(TokenKind::Rpar))
+        )
     }
 
     // Mutators.
@@ -379,7 +411,7 @@ impl<'a> Finder<'a> {
             Operator::RShift => "<<",
             Operator::MatMult | Operator::BitXor => return,
         };
-        if node.op == Operator::Add && (is_string_like(&node.left) || is_string_like(&node.right)) {
+        if node.op == Operator::Add && concatenates_strings(&node.left, &node.right) {
             return;
         }
         let Some(op) =
@@ -387,11 +419,28 @@ impl<'a> Finder<'a> {
         else {
             return;
         };
-        let replacement = self.splice(expr.range(), &[(op, swap.to_string())]);
+        let mut edits = vec![(op, swap.to_string())];
+        if node.op == Operator::BitOr {
+            // `&` binds tighter than `^` and `|`, so those operands need parentheses
+            // to keep their grouping.
+            for operand in [&*node.left, &*node.right] {
+                let loose = matches!(
+                    operand,
+                    Expr::BinOp(inner) if matches!(inner.op, Operator::BitOr | Operator::BitXor)
+                );
+                if loose && !self.parenthesized(operand.range()) {
+                    let (start, end) = (operand.start(), operand.end());
+                    edits.push((TextRange::empty(start), "(".to_string()));
+                    edits.push((TextRange::empty(end), ")".to_string()));
+                }
+            }
+        }
+        let replacement = self.splice(expr.range(), &edits);
         self.emit(Mutator::Arithmetic, expr.range(), replacement);
     }
 
     fn compare(&mut self, expr: &Expr, node: &ast::ExprCompare) {
+        let mut found = Vec::new();
         for (index, op) in node.ops.iter().enumerate() {
             let (mutator, swap) = match op {
                 CmpOp::Lt => (Mutator::Boundary, "<="),
@@ -410,10 +459,16 @@ impl<'a> Finder<'a> {
                 node.operands[index].range(),
                 node.operands[index + 1].range(),
             );
-            let Some(found) = self.operator_between(left, right, &words) else {
+            let Some(at) = self.operator_between(left, right, &words) else {
                 continue;
             };
-            let replacement = self.splice(expr.range(), &[(found, swap.to_string())]);
+            let replacement = self.splice(expr.range(), &[(at, swap.to_string())]);
+            found.push((mutator, replacement));
+        }
+        // Among the mutants of one node, the Mutator order decides. The sort is stable,
+        // so operators of the same family stay left to right.
+        found.sort_by_key(|(mutator, _)| *mutator);
+        for (mutator, replacement) in found {
             self.emit(mutator, expr.range(), replacement);
         }
     }
@@ -494,11 +549,9 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 self.scope.pop();
             }
             Stmt::If(node) => {
-                if is_main_guard(&node.test) {
-                    return;
-                }
-                if is_type_checking(&node.test) {
-                    // Only the else branches are code that runs.
+                if is_main_guard(&node.test) || is_type_checking(&node.test) {
+                    // Only the else branches are code that runs: a main guard's else
+                    // runs on import.
                     for clause in &node.elif_else_clauses {
                         self.visit_elif_else_clause(clause);
                     }
@@ -679,8 +732,28 @@ fn normalise(text: &str) -> String {
 fn is_string_like(expr: &Expr) -> bool {
     matches!(
         expr,
-        Expr::StringLiteral(_) | Expr::FString(_) | Expr::BytesLiteral(_)
+        Expr::StringLiteral(_) | Expr::FString(_) | Expr::TString(_) | Expr::BytesLiteral(_)
     )
+}
+
+/// True when `left + right` is a string concatenation: a string on either side, or in the
+/// `+` chain on either side (`'a' + b + c` is `('a' + b) + c`).
+fn concatenates_strings(left: &Expr, right: &Expr) -> bool {
+    let has_string = |expr: &Expr| {
+        let mut current = expr;
+        loop {
+            match current {
+                Expr::BinOp(inner) if inner.op == Operator::Add => {
+                    if is_string_like(&inner.right) {
+                        return true;
+                    }
+                    current = &inner.left;
+                }
+                other => return is_string_like(other),
+            }
+        }
+    };
+    has_string(left) || has_string(right)
 }
 
 fn is_string_statement(stmt: &Stmt) -> bool {
@@ -735,7 +808,9 @@ fn is_trivial_body(body: &[Stmt]) -> bool {
     }
 }
 
-/// `print`, `warnings.warn`, and calls on a logger. Their arguments are not mutated either.
+/// `print`, `warnings.warn`, calls on a logger and calls on `__all__`. Their arguments are
+/// not mutated either. A logger is the direct receiver only: `self.logger.info` is one,
+/// `self.logger.child.info` is not.
 fn is_ignored_call(call: &ast::ExprCall) -> bool {
     match &*call.func {
         Expr::Name(name) => name.id.as_str() == "print",
@@ -745,22 +820,18 @@ fn is_ignored_call(call: &ast::ExprCall) -> bool {
             {
                 return true;
             }
-            // Every name the method is reached through, as in `self.logger.info`.
-            let mut receiver = &*attribute.value;
-            loop {
-                let name = match receiver {
-                    Expr::Name(name) => name.id.as_str(),
-                    Expr::Attribute(inner) => inner.attr.as_str(),
-                    _ => return false,
-                };
-                if name == "logging" || name.ends_with("log") || name.ends_with("logger") {
-                    return true;
-                }
-                match receiver {
-                    Expr::Attribute(inner) => receiver = &*inner.value,
-                    _ => return false,
-                }
+            if is_dunder_all(&attribute.value) {
+                return true;
             }
+            let receiver = match &*attribute.value {
+                Expr::Name(name) => name.id.as_str(),
+                Expr::Attribute(inner) => inner.attr.as_str(),
+                _ => return false,
+            };
+            let receiver = receiver.to_lowercase();
+            matches!(receiver.as_str(), "logging" | "log" | "logger")
+                || receiver.ends_with("_log")
+                || receiver.ends_with("_logger")
         }
         _ => false,
     }
@@ -775,6 +846,7 @@ mod tests {
         Arithmetic, Assignment, Block, Boolean, Boundary, Branch, Call, Collection, Condition,
         Equality, Logic, Number, Return,
     };
+    use ruff_python_ast::Expr;
 
     fn find(src: &str) -> Result<Found, SyntaxFailure> {
         find_mutants(src, &FindOptions::default())
@@ -1373,5 +1445,169 @@ mod tests {
         let e = find("def f(:\n").unwrap_err();
         assert_eq!(e.line, 1);
         assert!(!e.message.is_empty());
+    }
+
+    // Review round 1.
+
+    #[test]
+    fn a_comment_between_the_words_of_an_operator_is_removed() {
+        assert_eq!(
+            replacements("x = (a not  # why\n  in b)\n", Equality),
+            ["a in b"]
+        );
+        assert_eq!(
+            replacements("x = (a is  # why\n  not b)\n", Equality),
+            ["a is b"]
+        );
+        assert_eq!(
+            normalise(&replacements("x = (a and  # why\n  b)\n", Logic)[0]),
+            "a or b"
+        );
+    }
+
+    #[test]
+    fn bitwise_swaps_keep_the_grouping() {
+        assert_eq!(
+            replacements("x = a | b | c\n", Arithmetic),
+            ["(a | b) & c", "a & b"]
+        );
+        assert_eq!(replacements("x = a | b ^ c\n", Arithmetic), ["a & (b ^ c)"]);
+        assert_eq!(replacements("x = a ^ b | c\n", Arithmetic), ["(a ^ b) & c"]);
+        assert_eq!(
+            replacements("x = (a | b) | c\n", Arithmetic)[0],
+            "(a | b) & c"
+        );
+    }
+
+    fn only_the_operator_changes(expr: &str) {
+        use ruff_python_ast::comparable::ComparableExpr;
+        let m = of(&format!("x = {expr}\n"), Arithmetic).remove(0);
+        assert_eq!(m.original, normalise(expr), "outermost mutant for {expr}");
+        let original = ruff_python_parser::parse_expression(expr)
+            .unwrap()
+            .into_expr();
+        let replaced = ruff_python_parser::parse_expression(&m.replacement)
+            .unwrap_or_else(|e| panic!("{} does not parse: {e}", m.replacement))
+            .into_expr();
+        let (Expr::BinOp(before), Expr::BinOp(after)) = (&original, &replaced) else {
+            panic!("{expr} is not a binary operation");
+        };
+        assert_ne!(before.op, after.op, "for {expr}");
+        let mut expected = before.clone();
+        expected.op = after.op;
+        assert_eq!(
+            ComparableExpr::from(&Expr::BinOp(expected)),
+            ComparableExpr::from(&replaced),
+            "grouping changed for {expr}: {}",
+            m.replacement
+        );
+    }
+
+    #[test]
+    fn every_arithmetic_swap_changes_only_the_operator() {
+        for expr in [
+            "a + b",
+            "a - b",
+            "a * b",
+            "a / b",
+            "a // b",
+            "a % b",
+            "a ** b",
+            "a & b",
+            "a | b",
+            "a << b",
+            "a >> b",
+            "a | b | c",
+            "a | b ^ c",
+            "a ^ b | c",
+            "a & b | c",
+            "(a | b) | c",
+            "a + b - c",
+            "a - (b + c)",
+            "a * b / c",
+            "a ** b ** c",
+            "a % b * c",
+            "a << b >> c",
+            "a + b * c",
+            "a * b + c",
+            "a - b - c",
+            "a // b * c",
+            "a - b + c",
+            "a ** -b",
+        ] {
+            only_the_operator_changes(expr);
+        }
+    }
+
+    #[test]
+    fn only_a_direct_logger_receiver_is_ignored() {
+        let ignored = "self.logger.info(a + 1)\naudit_log.warning(a + 1)\nLOG.info(a + 1)\nlogging.info(a + 1)\nlog.info(a + 1)\nlogger.info(a + 1)\nself.app_logger.debug(a + 1)\n";
+        assert!(all(ignored).is_empty(), "{:?}", all(ignored));
+        let mutated = "catalog.price(a + b)\ndialog.open()\nself.catalog.items.append(a + b)\nblog.post(a + b)\nself.logger.child.info(a + b)\n";
+        assert_eq!(of(mutated, Call).len(), 5);
+        assert_eq!(of(mutated, Arithmetic).len(), 4);
+    }
+
+    #[test]
+    fn print_and_warn_stay_ignored() {
+        assert!(all("print(a + b)\nwarnings.warn(a + b)\n").is_empty());
+    }
+
+    #[test]
+    fn calls_on_dunder_all_are_left_alone() {
+        assert!(all("__all__.extend(['a'] + b)\n__all__.append('c')\n").is_empty());
+    }
+
+    #[test]
+    fn a_backslash_continuation_still_shares_the_logical_line() {
+        let src = "y = 1\nx = 0\nif y: \\\n    x += 1\n";
+        assert!(none(src, Assignment));
+        assert_eq!(skipped(src), [(4, Assignment)]);
+        let src = "def f(x): \\\n    g(x); h(x)\n";
+        assert!(none(src, Block));
+        assert_eq!(skipped(src), [(2, Block)]);
+    }
+
+    #[test]
+    fn statements_after_blank_lines_comments_and_dedents_have_their_own_line() {
+        let src = "def f(x):\n    if x:\n        x += 1\n\n    # note\n    x -= 1\n";
+        assert_eq!(of(src, Assignment).len(), 2);
+        assert!(find(src).unwrap().skipped.is_empty());
+    }
+
+    #[test]
+    fn a_semicolon_after_the_statement_shares_the_line() {
+        assert_eq!(skipped("x = 0\nx += 1; y = 2\n"), [(2, Assignment)]);
+    }
+
+    #[test]
+    fn same_start_orders_outer_first_then_by_mutator_within_a_node() {
+        // One comparison node gives a Boundary and an Equality mutant. The chain lists
+        // its operators left to right, but the finder orders them by mutator.
+        let order: Vec<Mutator> = all("x = a == b < c\n")
+            .into_iter()
+            .map(|m| m.mutator)
+            .collect();
+        assert_eq!(order, [Boundary, Equality]);
+        // Outer before inner wins over mutator order: Return is declared after Arithmetic.
+        let order: Vec<Mutator> = all("def f(a, b):\n    x = a\n    return a + b\n")
+            .into_iter()
+            .map(|m| m.mutator)
+            .collect();
+        assert_eq!(order, [Block, Return, Arithmetic]);
+    }
+
+    #[test]
+    fn the_else_of_a_main_guard_runs_on_import() {
+        let src = "if __name__ == '__main__':\n    x = a + b\nelse:\n    y = c + d\n";
+        assert_eq!(pairs(src, Arithmetic), [pair("c + d", "c - d")]);
+    }
+
+    #[test]
+    fn concatenation_chains_with_a_string_are_left_alone() {
+        assert!(none("x = 'a' + b + c\n", Arithmetic));
+        assert!(none("x = a + 'b' + c\n", Arithmetic));
+        assert!(none("x = t'a' + b\n", Arithmetic));
+        assert_eq!(replacements("w = a + b + 'c'\n", Arithmetic), ["a - b"]);
     }
 }

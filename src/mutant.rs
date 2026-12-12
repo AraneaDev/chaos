@@ -2,8 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The kinds of change Chaos makes. The declaration order is the tie-break
-/// order when two mutants start at the same byte.
+/// The kinds of change Chaos makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mutator {
@@ -86,11 +85,5 @@ mod tests {
         );
         let back: Mutator = serde_json::from_str("\"branch\"").unwrap();
         assert_eq!(back, Mutator::Branch);
-    }
-
-    #[test]
-    fn declaration_order_is_the_tie_break() {
-        assert!(Mutator::Arithmetic < Mutator::Boundary);
-        assert!(Mutator::Branch < Mutator::Collection);
     }
 }
