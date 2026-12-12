@@ -10,7 +10,6 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
     self as ast, BoolOp, CmpOp, Expr, InterpolatedStringElement, Operator, Stmt, UnaryOp,
 };
-use ruff_python_parser::parse_module;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
@@ -46,9 +45,14 @@ pub struct Found {
 }
 
 pub fn find_mutants(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> {
-    let parsed = parse_module(source).map_err(|error| SyntaxFailure {
-        line: line_starts(source).line_of(error.location.start().to_usize()),
-        message: error.error.to_string(),
+    // The parser and the walk recurse, so they run where the stack has room for it.
+    crate::python::parse::on_big_stack(|| find_in(source, options))
+}
+
+fn find_in(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> {
+    let parsed = crate::python::parse::parse(source).map_err(|error| SyntaxFailure {
+        line: error.line,
+        message: error.message,
     })?;
     let mut finder = Finder::new(source, parsed.tokens(), options);
     finder.visit_body(parsed.suite());

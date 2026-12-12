@@ -8,7 +8,6 @@ use crate::mutant::{Mutant, Mutator, Place, Span};
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, InterpolatedStringElement, Stmt, StringFlags};
-use ruff_python_parser::parse_module;
 use ruff_text_size::{Ranged, TextRange};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -51,7 +50,16 @@ pub fn instrument(
     token: &str,
     runtime_dir: &Path,
 ) -> Instrumented {
-    let parsed = parse_module(source).expect("find_mutants has parsed this source");
+    crate::python::parse::on_big_stack(|| instrument_in(source, mutants, token, runtime_dir))
+}
+
+fn instrument_in(
+    source: &str,
+    mutants: &[Mutant],
+    token: &str,
+    runtime_dir: &Path,
+) -> Instrumented {
+    let parsed = crate::python::parse::parse(source).expect("find_mutants has parsed this source");
     let (chains, left_out) = expression_chains(source, mutants, parsed.suite(), parsed.tokens());
 
     let header = format!(
