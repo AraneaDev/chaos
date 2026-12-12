@@ -1,0 +1,439 @@
+//! One pytest process that has collected the tests and runs every job in a forked child.
+//!
+//! Starting Python, pytest and the project takes far longer than most tests, so it happens
+//! once. `chaos_plugin.py` is the other side of the connection.
+
+mod wire;
+
+use crate::project::{Project, SetupError};
+use crate::python::instrument::Instrumented;
+use crate::sandbox::Sandbox;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::UnixListener;
+use tokio::process::{Child, Command};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+use wire::{Jobs, MainConnection, MainMessage};
+
+/// The files Python needs, under the names they get in the runtime folder.
+const PYTHON_FILES: [(&str, &str); 4] = [
+    ("chaos_runtime.py", include_str!("chaos_runtime.py")),
+    ("chaos_imports.py", include_str!("chaos_imports.py")),
+    ("chaos_plugin.py", include_str!("chaos_plugin.py")),
+    ("sitecustomize.py", include_str!("chaos_sitecustomize.py")),
+];
+/// How much of pytest's output is kept for error messages.
+const OUTPUT_LIMIT: usize = 64 * 1024;
+/// How long pytest gets to end by itself before it is killed.
+const END_TIME: Duration = Duration::from_secs(3);
+
+/// Several sessions can share one sandbox, and need different file names.
+static NEXT_SESSION: AtomicU32 = AtomicU32::new(1);
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error(transparent)]
+    Setup(#[from] SetupError),
+    #[error("Cannot prepare the pytest session: {0}")]
+    Prepare(#[from] io::Error),
+    #[error("Cannot start the interpreter {}: {source}", .python.display())]
+    Start { python: PathBuf, source: io::Error },
+    #[error("pytest could not load the tests:\n{0}")]
+    Collect(String),
+    #[error("pytest ended before it had loaded the tests ({status}):\n{output}")]
+    Ended { status: String, output: String },
+    #[error("Stopped before pytest had loaded the tests. Its output so far:\n{output}")]
+    Stopped { output: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TestResult {
+    pub id: String,
+    /// Skipped tests and expected failures count as passed, with nothing in `reached`.
+    pub passed: bool,
+    /// The end of pytest's description of the failure, empty when it passed.
+    pub message: String,
+    pub millis: u64,
+    /// Ids of the mutants the test reached, also through fixtures it shares with other
+    /// tests and through processes it started.
+    pub reached: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct JobResult {
+    pub tests: Vec<TestResult>,
+    /// Ids reached while the audited file was being loaded.
+    pub loading: Vec<u32>,
+    pub loaded: Vec<LoadedFile>,
+    pub peak_bytes: u64,
+    /// A process started by a test loaded the audited file and could not know which mutant
+    /// is active.
+    pub lost_process: bool,
+}
+
+/// A file that was loaded as the audited module.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LoadedFile {
+    pub path: PathBuf,
+    /// The token of the instrumented file. `None` is another copy, without switches.
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    pub active: u32,
+    /// Run in this order. Ids as in `Session::tests`.
+    pub tests: Vec<String>,
+    pub stop_at_first_failure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobEnd {
+    Done(JobResult),
+    Died { status: String },
+    Stopped,
+}
+
+pub struct Session {
+    tests: Vec<String>,
+    known: HashSet<String>,
+    /// `<runtime>/s-<n>`, with a folder per job.
+    folder: PathBuf,
+    jobs: Arc<Jobs>,
+    /// The connections. Dropping them makes pytest stop itself and everything it started.
+    connections: JoinSet<()>,
+    pytest: Pytest,
+}
+
+impl Session {
+    /// Puts the instrumented file in the sandbox, starts pytest and waits until it has
+    /// collected `test_files`, given as paths in the original project or relative to its
+    /// root. An empty list leaves the choice to pytest. `active_from_start` is the mutant
+    /// that is switched on while the project loads, 0 for none.
+    ///
+    /// A project can hang while it loads, so `stop` ends the wait. Must run in a tokio
+    /// runtime with IO and time enabled.
+    pub async fn start(
+        p: &Project,
+        s: &Sandbox,
+        i: &Instrumented,
+        test_files: &[PathBuf],
+        active_from_start: u32,
+        stop: CancellationToken,
+    ) -> Result<Session, SessionError> {
+        prepare(p, s, i)?;
+        let name = format!("s-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
+        let folder = s.runtime_dir().join(&name);
+        let temporary = folder.join("t");
+        private_folder(&folder)?;
+        private_folder(&temporary)?;
+        let listener = UnixListener::bind(s.socket_path(&format!("{name}.sock"))?)?;
+
+        let mut command = Command::new(&p.python);
+        command
+            .args(pytest_arguments(p, s, test_files))
+            .current_dir(s.root())
+            .env("PWD", s.root())
+            .env("PYTHONPATH", python_path(s.runtime_dir()))
+            // An environment inside the project is used from there, and nothing may be
+            // written to it.
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("TMPDIR", &temporary)
+            .env("CHAOS_SESSION", &folder)
+            .env("CHAOS_JOB", {
+                let mut job = std::ffi::OsString::from(format!("{active_from_start}:"));
+                job.push(folder.join("reached"));
+                job
+            });
+        if std::env::var_os("PYTHONHASHSEED").is_none() {
+            // The order of sets may decide names and order of tests, and those have to be
+            // the same in every session of an audit.
+            command.env("PYTHONHASHSEED", "0");
+        }
+        let mut pytest = Pytest::start(command).map_err(|source| SessionError::Start {
+            python: p.python.clone(),
+            source,
+        })?;
+
+        let answer = {
+            let first = async {
+                let (stream, _) = listener.accept().await?;
+                let mut main = MainConnection::new(stream);
+                let message = main.next().await?;
+                io::Result::Ok((main, message))
+            };
+            tokio::pin!(first);
+            tokio::select! {
+                biased;
+                answer = &mut first => Some(answer),
+                _ = stop.cancelled() => None,
+                // Its last words may still be on their way.
+                _ = pytest.child.wait() => {
+                    tokio::time::timeout(Duration::from_millis(200), &mut first).await.ok()
+                }
+            }
+        };
+        // The connection is closed here in every case but the first, which is what makes
+        // pytest stop itself and what it started.
+        let (main, tests) = match answer {
+            Some(Ok((main, Some(MainMessage::Ready(tests))))) => (main, tests),
+            Some(Ok((main, Some(MainMessage::CollectError(text))))) => {
+                drop(main);
+                pytest.end().await;
+                return Err(SessionError::Collect(text));
+            }
+            _ => {
+                // A plugin that only connects now must not wait for an answer.
+                drop(listener);
+                let status = pytest.end().await;
+                let output = pytest.output().await;
+                return Err(if stop.is_cancelled() {
+                    SessionError::Stopped { output }
+                } else {
+                    SessionError::Ended { status, output }
+                });
+            }
+        };
+
+        pytest.stops_itself = true;
+        let mut connections = JoinSet::new();
+        let jobs = Jobs::serve(main, listener, &mut connections);
+        Ok(Session {
+            known: tests.iter().cloned().collect(),
+            tests,
+            folder,
+            jobs,
+            connections,
+            pytest,
+        })
+    }
+
+    /// The ids of the collected tests, in pytest's order.
+    pub fn tests(&self) -> &[String] {
+        &self.tests
+    }
+
+    /// Runs one job. Calls may overlap, every job has its own process. When `stop` is
+    /// cancelled, or this future is dropped, the job's process group is killed.
+    pub async fn run(&self, job: Job, stop: CancellationToken) -> JobEnd {
+        // In the waiting process an unknown id would be an error in the middle of a job.
+        if let Some(unknown) = job.tests.iter().find(|id| !self.known.contains(*id)) {
+            return JobEnd::Died {
+                status: format!("this session has no test {unknown}"),
+            };
+        }
+        if stop.is_cancelled() {
+            return JobEnd::Stopped;
+        }
+        let mut running = self.jobs.start(&job);
+        let end = tokio::select! {
+            biased;
+            end = running.end() => end,
+            _ = stop.cancelled() => {
+                running.cancel();
+                running.end().await;
+                JobEnd::Stopped
+            }
+        };
+        // Tests can leave a lot of data. What cannot be deleted goes with the sandbox.
+        let _ = tokio::fs::remove_dir_all(self.folder.join(format!("j{}", running.number()))).await;
+        end
+    }
+
+    /// Stops pytest and everything it started, and waits until it is gone. Dropping a
+    /// session stops them as well, but the sandbox can then be deleted too early.
+    pub async fn close(mut self) {
+        self.connections.shutdown().await;
+        self.pytest.end().await;
+    }
+}
+
+/// The pytest process, started in a process group of its own.
+struct Pytest {
+    child: Child,
+    group: libc::pid_t,
+    /// Once it waits for jobs it ends by itself when the connection closes, and takes the
+    /// jobs with it. Killing it would leave those to run.
+    stops_itself: bool,
+    output: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
+}
+
+impl Pytest {
+    fn start(mut command: Command) -> io::Result<Pytest> {
+        // One pipe for both, so that the text stays in order. Chaos's own output can carry
+        // MCP messages, so nothing may end up there.
+        let (read, write) = io::pipe()?;
+        command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(write.try_clone()?)
+            .stderr(write);
+        let child = command.spawn()?;
+        // It holds the write end of the pipe, which would keep the reader waiting.
+        drop(command);
+        let group = child.id().map_or(0, |id| id as libc::pid_t);
+        let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(read.into())?;
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let reader = tokio::spawn(keep_end(pipe, Arc::clone(&output)));
+        Ok(Pytest {
+            child,
+            group,
+            stops_itself: false,
+            output,
+            reader,
+        })
+    }
+
+    /// Waits until it has ended, which it does by itself when its connection is closed.
+    /// A project that keeps Python from reacting is killed. Returns how it ended.
+    async fn end(&mut self) -> String {
+        if let Ok(Ok(status)) = tokio::time::timeout(END_TIME, self.child.wait()).await {
+            // Its id can be given to another process now.
+            self.stops_itself = true;
+            return status.to_string();
+        }
+        kill_group(self.group);
+        self.stops_itself = true;
+        match self.child.wait().await {
+            Ok(status) => status.to_string(),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// The end of what it printed. Call it when the process has ended.
+    async fn output(&mut self) -> String {
+        // A process that pytest left behind can keep the pipe open.
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.reader).await;
+        String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+    }
+}
+
+impl Drop for Pytest {
+    fn drop(&mut self) {
+        if !self.stops_itself {
+            kill_group(self.group);
+        }
+    }
+}
+
+fn kill_group(group: libc::pid_t) {
+    // 0 would be Chaos's own group and 1 belongs to the system.
+    if group > 1 {
+        // SAFETY: a plain system call. A group that is gone only gives an error.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+}
+
+/// Reads to the end, so that pytest never blocks on a full pipe, and keeps the last part.
+async fn keep_end(mut pipe: impl AsyncRead + Unpin, kept: Arc<Mutex<Vec<u8>>>) {
+    let mut chunk = vec![0; 8192];
+    while let Ok(count @ 1..) = pipe.read(&mut chunk).await {
+        let mut kept = kept.lock().unwrap();
+        kept.extend_from_slice(&chunk[..count]);
+        let too_many = kept.len().saturating_sub(OUTPUT_LIMIT);
+        kept.drain(..too_many);
+    }
+}
+
+fn private_folder(path: &Path) -> io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+/// What `chaos_imports.py` reads.
+#[derive(Serialize)]
+struct PythonConfig<'a> {
+    original: &'a Path,
+    copy: &'a Path,
+    root: &'a Path,
+    file: &'a Path,
+    line_map: &'a [u32],
+}
+
+/// Puts the instrumented file and the Python files in place. A second session in the same
+/// sandbox finds them there, and they are left alone while the first one may read them.
+fn prepare(p: &Project, s: &Sandbox, i: &Instrumented) -> Result<(), SessionError> {
+    let copy_root = p.copy_root.canonicalize()?;
+    let file = s.path_of(&p.file);
+    if std::fs::read(&file)? != i.source.as_bytes() {
+        s.replace_file(&p.file, &i.source)?;
+    }
+    let runtime = s.runtime_dir();
+    for folder in ["chaos-jobs", "chaos-lost"] {
+        private_folder(&runtime.join(folder))?;
+    }
+    let config = serde_json::to_string(&PythonConfig {
+        original: &copy_root,
+        copy: &s.path_of(&copy_root),
+        root: s.root(),
+        file: &file,
+        line_map: &i.line_map,
+    })
+    .map_err(io::Error::from)?;
+    let config = ("chaos-config.json", config.as_str());
+    for (name, text) in PYTHON_FILES.into_iter().chain([config]) {
+        let path = runtime.join(name);
+        if std::fs::read(&path).is_ok_and(|old| old == text.as_bytes()) {
+            continue;
+        }
+        // Renamed into place, so that a process that starts now never reads half a file.
+        let unfinished = runtime.join(format!("{name}.new"));
+        std::fs::write(&unfinished, text)?;
+        std::fs::rename(&unfinished, &path)?;
+    }
+    Ok(())
+}
+
+fn pytest_arguments(p: &Project, s: &Sandbox, test_files: &[PathBuf]) -> Vec<std::ffi::OsString> {
+    let has = |plugin: &str| p.plugins.iter().any(|name| name == plugin);
+    let mut arguments: Vec<std::ffi::OsString> = [
+        "-m",
+        "pytest",
+        "-p",
+        "chaos_plugin",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+    ]
+    .map(Into::into)
+    .into();
+    if has("xdist") {
+        arguments.push("-n0".into());
+    }
+    if has("pytest_cov") {
+        arguments.push("--no-cov".into());
+    }
+    // Without settings in the project, pytest would take the folder the test files have in
+    // common, and the ids would depend on which files are given.
+    let mut rootdir = std::ffi::OsString::from("--rootdir=");
+    rootdir.push(s.root());
+    arguments.push(rootdir);
+    arguments.extend(
+        test_files
+            .iter()
+            .map(|file| s.path_of(&p.root.join(file)).into_os_string()),
+    );
+    arguments
+}
+
+/// The runtime folder first, then what the user already had.
+fn python_path(runtime: &Path) -> std::ffi::OsString {
+    let mut path = runtime.as_os_str().to_os_string();
+    if let Some(usual) = std::env::var_os("PYTHONPATH").filter(|value| !value.is_empty()) {
+        path.push(":");
+        path.push(usual);
+    }
+    path
+}

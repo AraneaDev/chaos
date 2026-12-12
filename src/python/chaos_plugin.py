@@ -1,0 +1,513 @@
+"""The pytest plugin of Chaos.
+
+pytest starts once and collects. Instead of running the tests it then waits for jobs from
+Chaos. Every job runs in a forked child, which has everything loaded already and one mutant
+switched on. Messages are lines of JSON over a Unix socket.
+"""
+
+import contextlib
+import fcntl
+import json
+import os
+import resource
+import select
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import warnings
+from pathlib import Path
+
+import chaos_imports
+import chaos_runtime
+import pytest
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+# The folder of this session. Taken out of the environment, where tests could trip over it.
+_SESSION = os.environ.pop("CHAOS_SESSION")
+
+_MESSAGE_LIMIT = 4000
+_COLLECT_ERROR_LIMIT = 64 * 1024
+
+_collect_errors = []
+
+
+class _Connection:
+    def __init__(self):
+        # Python closes it on exec by itself, so a process started by a test never has it.
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.socket.connect(_SESSION + ".sock")
+        self._rest = b""
+
+    def send(self, message):
+        text = json.dumps(message, ensure_ascii=False)
+        self.socket.sendall(_clean(text).encode() + b"\n")
+
+    def receive(self):
+        """The messages that have arrived, or None when Chaos has closed the connection."""
+        data = self.socket.recv(65536)
+        if not data:
+            return None
+        *lines, self._rest = (self._rest + data).split(b"\n")
+        return [json.loads(line) for line in lines]
+
+
+def _clean(text):
+    """Text without the half characters Python allows in a string, which JSON refuses."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+# --- Stopping -------------------------------------------------------------------------
+
+# Process ids of the running jobs, with the number of each job.
+_jobs = {}
+
+
+def _parents():
+    """Every process on the system with its parent."""
+    found = {}
+    if os.path.isdir("/proc/self"):
+        for name in os.listdir("/proc"):
+            if name.isdigit():
+                with contextlib.suppress(OSError, ValueError, IndexError):
+                    with open(f"/proc/{name}/stat", "rb") as file:
+                        # The program name before the last bracket can hold anything.
+                        found[int(name)] = int(file.read().rpartition(b")")[2].split()[1])
+    else:
+        listing = subprocess.run(
+            ["/bin/ps", "-A", "-o", "pid=,ppid="], stdout=subprocess.PIPE, check=False
+        )
+        for line in listing.stdout.splitlines():
+            pid, parent = line.split()
+            found[int(pid)] = int(parent)
+    return found
+
+
+def _kill(kill, pid):
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        kill(pid, signal.SIGKILL)
+
+
+def _stop_everything():
+    """Ends this process and all it started. Chaos is gone, or wants the session to end.
+
+    Nothing may keep running: a later run deletes the sandbox.
+    """
+    below = {os.getpid()}
+    with contextlib.suppress(Exception):
+        parents = _parents()
+        size = 0
+        while size != len(below):
+            size = len(below)
+            below.update(pid for pid, parent in parents.items() if parent in below)
+    for pid in _jobs:
+        _kill(os.killpg, pid)
+    for pid in below - {os.getpid()}:
+        _kill(os.kill, pid)
+    if os.getpgrp() == os.getpid():
+        os.killpg(os.getpid(), signal.SIGKILL)
+    os._exit(1)
+
+
+def _on_connection_signal(*_):
+    try:
+        gone = not _connection.socket.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+    except BlockingIOError:
+        gone = False
+    except OSError:
+        gone = True
+    if gone:
+        _stop_everything()
+
+
+def _watch_while_loading():
+    """Notices a lost connection while the project is being loaded.
+
+    With a signal and not a thread: a thread would cause warnings in a project that forks.
+    """
+    signal.signal(signal.SIGIO, _on_connection_signal)
+    file = _connection.socket.fileno()
+    fcntl.fcntl(file, fcntl.F_SETOWN, os.getpid())
+    fcntl.fcntl(file, fcntl.F_SETFL, fcntl.fcntl(file, fcntl.F_GETFL) | os.O_ASYNC)
+    # For when it was lost before the signal was switched on.
+    _on_connection_signal()
+
+
+def _stop_watching():
+    file = _connection.socket.fileno()
+    fcntl.fcntl(file, fcntl.F_SETFL, fcntl.fcntl(file, fcntl.F_GETFL) & ~os.O_ASYNC)
+    signal.signal(signal.SIGIO, signal.SIG_DFL)
+
+
+def _parent_death_signal():
+    """A function that lets Linux kill the calling process when its parent ends."""
+    if not sys.platform.startswith("linux"):
+        return lambda: None
+    try:
+        import ctypes
+
+        prctl = ctypes.CDLL(None).prctl
+    except (ImportError, OSError, AttributeError):
+        return lambda: None
+    set_parent_death_signal = 1
+    return lambda: prctl(set_parent_death_signal, signal.SIGKILL, 0, 0, 0)
+
+
+# --- Hooks in the waiting process -----------------------------------------------------
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    # pytest-randomly picks a new seed for every start. Two sessions of one audit must run
+    # the same tests in the same way. A seed chosen by the project stays.
+    if getattr(config.option, "randomly_seed", None) == "default":
+        config.option.randomly_seed = 1
+
+
+def pytest_collectreport(report):
+    if report.failed:
+        _collect_errors.append(f"{report.nodeid}\n{report.longreprtext}")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtestloop(session):
+    _stop_watching()
+    if _collect_errors:
+        text = "\n\n".join(_collect_errors)
+        _connection.send({"collect_error": text[-_COLLECT_ERROR_LIMIT:]})
+        # Chaos closes the connection when it has read this.
+        _connection.receive()
+    else:
+        _serve(session)
+    _stop_everything()
+
+
+def _serve(session):
+    """Forks a child for every job, until the connection closes."""
+    # With `-x` from the project, pytest would end the shared fixtures after every test that
+    # follows a failure. When to stop is for each job to say.
+    session.config.option.maxfail = 0
+    items = {}
+    for item in session.items:
+        items.setdefault(_clean(item.nodeid), item)
+
+    # A child that ends makes `woken` readable, so one `poll` waits for everything.
+    woken, wake = os.pipe()
+    os.set_blocking(woken, False)
+    os.set_blocking(wake, False)
+    usual_handler = signal.signal(signal.SIGCHLD, lambda *_: None)
+    signal.set_wakeup_fd(wake, warn_on_full_buffer=False)
+    die_with_parent = _parent_death_signal()
+
+    def leave_parent():
+        """What a child does first: let go of everything that belongs to this process."""
+        os.setpgid(0, 0)
+        die_with_parent()
+        signal.set_wakeup_fd(-1)
+        signal.signal(signal.SIGCHLD, usual_handler)
+        os.close(woken)
+        os.close(wake)
+        _connection.socket.close()
+        _jobs.clear()
+
+    poll = select.poll()
+    poll.register(_connection.socket, select.POLLIN)
+    poll.register(woken, select.POLLIN)
+    _connection.send({"ready": list(items)})
+    while True:
+        ready = {file for file, _ in poll.poll()}
+        if woken in ready:
+            with contextlib.suppress(BlockingIOError):
+                os.read(woken, 4096)
+            _report_ended_jobs()
+        if _connection.socket.fileno() in ready:
+            try:
+                messages = _connection.receive()
+            except OSError:
+                messages = None
+            if messages is None:
+                return
+            for message in messages:
+                if "cancel" in message:
+                    for pid, number in _jobs.items():
+                        if number == message["cancel"]:
+                            _kill(os.killpg, pid)
+                else:
+                    _start_job(session, items, message, leave_parent)
+
+
+def _start_job(session, items, job, leave_parent):
+    parent = os.getpid()
+    try:
+        pid = _fork()
+    except OSError as error:
+        _send_exit(job["job"], f"could not be started: {error}")
+        return
+    if pid == 0:
+        _child(session, items, job, leave_parent, parent)
+    # Both sides do this, so that the group exists whoever comes first.
+    with contextlib.suppress(OSError):
+        os.setpgid(pid, pid)
+    _jobs[pid] = job["job"]
+
+
+def _fork():
+    for stream in (sys.stdout, sys.stderr):
+        # Text still in the buffer would be printed by the child as well.
+        with contextlib.suppress(AttributeError, ValueError, OSError):
+            stream.flush()
+    with warnings.catch_warnings():
+        # Python warns when the project has started threads while loading. The child only
+        # has this thread, and nothing the project can do about it here.
+        warnings.filterwarnings(
+            "ignore", message=".*multi-threaded.*fork", category=DeprecationWarning
+        )
+        return os.fork()
+
+
+def _report_ended_jobs():
+    for pid, number in list(_jobs.items()):
+        ended, status = os.waitpid(pid, os.WNOHANG)
+        if not ended:
+            continue
+        del _jobs[pid]
+        # What the tests left running in the background.
+        _kill(os.killpg, pid)
+        code = os.waitstatus_to_exitcode(status)
+        if code < 0:
+            with contextlib.suppress(ValueError):
+                code = signal.Signals(-code).name
+            _send_exit(number, f"stopped by signal {code}")
+        else:
+            _send_exit(number, f"ended early with exit code {code}")
+
+
+def _send_exit(number, status):
+    # A closed connection shows up in the loop, which then stops everything.
+    with contextlib.suppress(OSError):
+        _connection.send({"exit": {"job": number, "status": status}})
+
+
+# --- A job, in the forked child -------------------------------------------------------
+
+
+def _child(session, items, job, leave_parent, parent):
+    """Runs the tests of one job. Never returns."""
+    try:
+        leave_parent()
+        if os.getppid() != parent:
+            # The parent ended before this child asked to be told.
+            os._exit(1)
+        me = os.getpid()
+        connection = _Connection()
+        connection.send({"job": job["job"], "pid": me})
+        try:
+            folder = _own_folder(session.config, job["job"])
+            _own_capture(session.config)
+            lost = _register_job(me, parent)
+            answer = {"result": _run_job(session, items, job, folder, lost)}
+        except BaseException:
+            answer = {"failed": traceback.format_exc()[-_MESSAGE_LIMIT:]}
+        if os.getpid() != me:
+            # A process that a test forked has come back out of that test.
+            os._exit(1)
+        try:
+            connection.send(answer)
+        except OSError:
+            # A test can close every open file, for example to start a daemon.
+            connection = _Connection()
+            connection.send({"job": job["job"], "pid": me})
+            connection.send(answer)
+        # Chaos confirms, so that it always sees the answer before the end of this process.
+        connection.socket.recv(1)
+        os._exit(0)
+    except BaseException:
+        with contextlib.suppress(BaseException):
+            traceback.print_exc()
+    finally:
+        os._exit(70)
+
+
+def _own_folder(config, number):
+    """Gives the child temporary folders of its own."""
+    folder = os.path.join(_SESSION, f"j{number}")
+    os.mkdir(folder, 0o700)
+    temporary = os.path.join(folder, "t")
+    os.mkdir(temporary, 0o700)
+    os.environ["TMPDIR"] = temporary
+    tempfile.tempdir = None
+    basetemp = os.path.join(folder, "b")
+    config.option.basetemp = basetemp
+    # Made when pytest was configured, so the option alone comes too late.
+    factory = getattr(config, "_tmp_path_factory", None)
+    if factory is not None:
+        factory._given_basetemp = Path(basetemp)
+        factory._basetemp = None
+    return folder
+
+
+def _own_capture(config):
+    """Replaces the files that catch the output. Children would share the position in them."""
+    capture = config.pluginmanager.getplugin("capturemanager")
+    if capture is not None:
+        capture.stop_global_capturing()
+        capture.start_global_capturing()
+        # As pytest leaves it between tests.
+        capture.suspend_global_capture()
+
+
+def _register_job(me, parent):
+    """Lets `chaos_runtime` recognise this job. Returns the markers that concern it."""
+    marker = os.path.join(_HERE, "chaos-lost", str(me))
+    with contextlib.suppress(FileNotFoundError):
+        # From an earlier process that had this id.
+        os.unlink(marker)
+    _touch(os.path.join(_HERE, "chaos-jobs", str(me)))
+    while_loading = os.path.join(_HERE, "chaos-lost", str(parent))
+    unknown = os.path.join(_HERE, "chaos-lost", "unknown")
+    return [marker, while_loading, unknown]
+
+
+def _touch(path):
+    with open(path, "w"):
+        pass
+
+
+class _Reports:
+    """Reads what other processes have written that they reached."""
+
+    def __init__(self, path):
+        self._path = path
+        self._position = 0
+
+    def read(self):
+        try:
+            with open(self._path, "rb") as file:
+                file.seek(self._position)
+                data = file.read()
+        except FileNotFoundError:
+            return set()
+        self._position += len(data)
+        return {int(number) for number in data.split()}
+
+
+class _Run:
+    """What the hooks below note down about the current test."""
+
+    reports = None
+    # What fixtures of a module or session reached. Only the first test sets them up, but
+    # every test that uses them depends on it.
+    by_fixture = {}
+    failed = False
+    skipped = False
+    message = ""
+    reached = set()
+
+
+def _run_job(session, items, job, folder, lost_markers):
+    report = os.path.join(folder, "reached")
+    chaos_runtime.start_job(job["active"], report)
+    os.environ["CHAOS_JOB"] = f"{job['active']}:{report}"
+    _Run.reports = _Reports(report)
+    started_while_loading = _Reports(os.path.join(_SESSION, "reached")).read()
+
+    me = os.getpid()
+    chosen = [items[name] for name in job["tests"]]
+    results = []
+    for position, item in enumerate(chosen):
+        following = chosen[position + 1] if position + 1 < len(chosen) else None
+        results.append(_run_test(session, item, following))
+        if os.getpid() != me:
+            os._exit(1)
+        if job["stop"] and not results[-1]["passed"]:
+            break
+    _tear_down_all(session)
+
+    # Linux counts in kilobytes, macOS in bytes.
+    unit = 1 if sys.platform == "darwin" else 1024
+    copies = [{"path": path, "token": None} for path in chaos_imports.other_copies()]
+    return {
+        "tests": results,
+        "loading": sorted(chaos_runtime.loading | started_while_loading),
+        "loaded": [
+            {"path": path, "token": token}
+            for path, token in chaos_runtime.tokens.items()
+        ]
+        + copies,
+        "peak_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit,
+        "lost_process": any(os.path.exists(marker) for marker in lost_markers),
+    }
+
+
+def _run_test(session, item, following):
+    _Run.failed = _Run.skipped = False
+    _Run.message = ""
+    _Run.reached = chaos_runtime.start_test()
+    began = time.perf_counter()
+    try:
+        item.config.hook.pytest_runtest_protocol(item=item, nextitem=following)
+    except BaseException as error:
+        # `pytest.exit` and KeyboardInterrupt end a normal run. Here they fail one test.
+        _Run.failed = True
+        _Run.message = f"{type(error).__name__}: {error}"
+        _tear_down_all(session)
+    millis = int((time.perf_counter() - began) * 1000)
+    reached = _Run.reached | _Run.reports.read()
+    if _Run.skipped and not _Run.failed:
+        # It can never fail, so what it reached says nothing.
+        reached = set()
+    return {
+        "id": _clean(item.nodeid),
+        "passed": not _Run.failed,
+        "message": _Run.message[-_MESSAGE_LIMIT:],
+        "millis": millis,
+        "reached": sorted(reached),
+    }
+
+
+def _tear_down_all(session):
+    """Ends the fixtures that are still open after the last test or a broken one."""
+    with contextlib.suppress(BaseException):
+        session._setupstate.teardown_exact(None)
+
+
+def pytest_runtest_logreport(report):
+    if report.failed:
+        _Run.failed = True
+        _Run.message = _Run.message or report.longreprtext
+    elif report.skipped:
+        # Expected failures are reported as skipped too.
+        _Run.skipped = True
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_fixture_setup(fixturedef, request):
+    if _Run.reports is None or fixturedef.scope == "function":
+        return (yield)
+    during = set()
+    before = chaos_runtime.swap_reached(during)
+    before |= _Run.reports.read()
+    try:
+        return (yield)
+    finally:
+        during |= _Run.reports.read()
+        _Run.by_fixture[fixturedef] = during
+        before |= during
+        chaos_runtime.swap_reached(before)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_teardown(item):
+    request = getattr(item, "_request", None)
+    for fixturedef in getattr(request, "_fixture_defs", {}).values():
+        _Run.reached |= _Run.by_fixture.get(fixturedef, set())
+
+
+# Last, because from here on this process stops when Chaos does.
+chaos_runtime.host()
+_touch(os.path.join(_HERE, "chaos-jobs", str(os.getpid())))
+_connection = _Connection()
+_watch_while_loading()

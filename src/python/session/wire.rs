@@ -1,0 +1,294 @@
+//! The connections with pytest and its children, and which job each message belongs to.
+
+use super::{Job, JobEnd, JobResult, kill_group};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+
+/// What the waiting pytest process sends.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MainMessage {
+    Ready(Vec<String>),
+    CollectError(String),
+    /// The process of a job is gone, and so is everything in its group.
+    Exit {
+        job: u32,
+        status: String,
+    },
+}
+
+/// The first line of a child's connection.
+#[derive(Deserialize)]
+struct Hello {
+    job: u32,
+    pid: libc::pid_t,
+}
+
+/// The second line of a child's connection.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Answer {
+    Result(JobResult),
+    /// The plugin itself failed, with the traceback.
+    Failed(String),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Request<'a> {
+    Run {
+        job: u32,
+        active: u32,
+        tests: &'a [String],
+        stop: bool,
+    },
+    Cancel {
+        cancel: u32,
+    },
+}
+
+struct Connection {
+    lines: Lines<BufReader<OwnedReadHalf>>,
+    write: OwnedWriteHalf,
+}
+
+impl Connection {
+    fn new(stream: UnixStream) -> Connection {
+        let (read, write) = stream.into_split();
+        Connection {
+            lines: BufReader::new(read).lines(),
+            write,
+        }
+    }
+
+    /// The next message, `None` when the other side has closed the connection.
+    async fn next<T: for<'a> Deserialize<'a>>(&mut self) -> io::Result<Option<T>> {
+        match self.lines.next_line().await? {
+            Some(line) => Ok(Some(serde_json::from_str(&line)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// The connection of the waiting pytest process.
+pub struct MainConnection(Connection);
+
+impl MainConnection {
+    pub fn new(stream: UnixStream) -> MainConnection {
+        MainConnection(Connection::new(stream))
+    }
+
+    pub async fn next(&mut self) -> io::Result<Option<MainMessage>> {
+        self.0.next().await
+    }
+}
+
+/// The jobs that have a process, and the way to reach pytest.
+pub struct Jobs {
+    requests: mpsc::UnboundedSender<String>,
+    table: Mutex<Table>,
+}
+
+#[derive(Default)]
+struct Table {
+    last: u32,
+    running: HashMap<u32, Entry>,
+    /// pytest is gone, so no job can start any more.
+    ended: bool,
+}
+
+struct Entry {
+    pid: Option<libc::pid_t>,
+    answer: Option<Answer>,
+    end: oneshot::Sender<JobEnd>,
+}
+
+const PYTEST_GONE: &str = "the pytest process that runs the jobs has ended";
+
+impl Jobs {
+    /// Starts the tasks that read and write, in `tasks`. They own the connections.
+    pub fn serve(
+        main: MainConnection,
+        listener: UnixListener,
+        tasks: &mut JoinSet<()>,
+    ) -> Arc<Jobs> {
+        let (requests, mut to_send) = mpsc::unbounded_channel::<String>();
+        let jobs = Arc::new(Jobs {
+            requests,
+            table: Mutex::default(),
+        });
+
+        let Connection {
+            mut lines,
+            mut write,
+        } = main.0;
+        tasks.spawn(async move {
+            while let Some(line) = to_send.recv().await {
+                // When this fails the reader below sees the end of the connection too.
+                if write.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let table = Arc::clone(&jobs);
+        tasks.spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(MainMessage::Exit { job, status }) = serde_json::from_str(&line) {
+                    table.finish(job, status);
+                }
+            }
+            table.pytest_gone();
+        });
+        let table = Arc::clone(&jobs);
+        tasks.spawn(async move {
+            // A set, so that the connections of the children close together with this task.
+            let mut children = JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let table = Arc::clone(&table);
+                children.spawn(async move {
+                    // A child that breaks off has an exit status, which says more.
+                    let _ = table.talk_to_child(Connection::new(stream)).await;
+                });
+                while children.try_join_next().is_some() {}
+            }
+        });
+        jobs
+    }
+
+    /// Sends the job to pytest.
+    pub fn start(&self, job: &Job) -> Running<'_> {
+        let (sender, end) = oneshot::channel();
+        let mut table = self.table.lock().unwrap();
+        table.last += 1;
+        let number = table.last;
+        if table.ended {
+            let _ = sender.send(died(PYTEST_GONE));
+        } else {
+            table.running.insert(
+                number,
+                Entry {
+                    pid: None,
+                    answer: None,
+                    end: sender,
+                },
+            );
+            self.send(&Request::Run {
+                job: number,
+                active: job.active,
+                tests: &job.tests,
+                stop: job.stop_at_first_failure,
+            });
+        }
+        drop(table);
+        Running {
+            jobs: self,
+            number,
+            end,
+            ended: false,
+        }
+    }
+
+    fn send(&self, request: &Request) {
+        let mut line = serde_json::to_string(request).expect("a request is plain data");
+        line.push('\n');
+        // Without a receiver pytest is gone, and `pytest_gone` ends the jobs.
+        let _ = self.requests.send(line);
+    }
+
+    async fn talk_to_child(&self, mut child: Connection) -> io::Result<()> {
+        let Some(hello) = child.next::<Hello>().await? else {
+            return Ok(());
+        };
+        self.with_entry(hello.job, |entry| entry.pid = Some(hello.pid));
+        if let Some(answer) = child.next::<Answer>().await? {
+            self.with_entry(hello.job, |entry| entry.answer = Some(answer));
+            // The child waits for this before it ends, so its answer is always known when
+            // pytest reports the end.
+            child.write.write_all(b"\n").await?;
+        }
+        Ok(())
+    }
+
+    fn with_entry(&self, job: u32, change: impl FnOnce(&mut Entry)) {
+        if let Some(entry) = self.table.lock().unwrap().running.get_mut(&job) {
+            change(entry);
+        }
+    }
+
+    fn finish(&self, job: u32, status: String) {
+        let entry = self.table.lock().unwrap().running.remove(&job);
+        if let Some(entry) = entry {
+            let end = match entry.answer {
+                Some(Answer::Result(result)) => JobEnd::Done(result),
+                Some(Answer::Failed(text)) => died(&format!("the Chaos plugin failed: {text}")),
+                None => JobEnd::Died { status },
+            };
+            // Nobody listens when the future of `Session::run` was dropped.
+            let _ = entry.end.send(end);
+        }
+    }
+
+    fn pytest_gone(&self) {
+        let running = {
+            let mut table = self.table.lock().unwrap();
+            table.ended = true;
+            std::mem::take(&mut table.running)
+        };
+        for entry in running.into_values() {
+            // Linux has done this already, macOS does not.
+            if let Some(pid) = entry.pid {
+                kill_group(pid);
+            }
+            let _ = entry.end.send(died(PYTEST_GONE));
+        }
+    }
+}
+
+fn died(status: &str) -> JobEnd {
+    JobEnd::Died {
+        status: status.to_string(),
+    }
+}
+
+/// A job that was sent to pytest. Dropping it before its end cancels it.
+pub struct Running<'a> {
+    jobs: &'a Jobs,
+    number: u32,
+    end: oneshot::Receiver<JobEnd>,
+    ended: bool,
+}
+
+impl Running<'_> {
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
+    /// Waits until the job's process is gone. Can be called again after it was cancelled
+    /// while waiting, not after it has returned.
+    pub async fn end(&mut self) -> JobEnd {
+        let end = (&mut self.end).await.unwrap_or_else(|_| died(PYTEST_GONE));
+        self.ended = true;
+        end
+    }
+
+    pub fn cancel(&self) {
+        self.jobs.send(&Request::Cancel {
+            cancel: self.number,
+        });
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.cancel();
+        }
+    }
+}

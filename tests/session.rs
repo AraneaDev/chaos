@@ -1,0 +1,1303 @@
+//! Runs real pytest sessions on small projects.
+
+mod common;
+
+use chaos::mutant::Mutant;
+use chaos::project::Project;
+use chaos::python::find::{FindOptions, find_mutants};
+use chaos::python::instrument::{Instrumented, instrument};
+use chaos::python::session::{Job, JobEnd, JobResult, Session, SessionError, TestResult};
+use chaos::sandbox::Sandbox;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+const TOKEN: &str = "tok";
+const CART: &str = include_str!("projects/python/basic/shop/cart.py");
+
+/// A project in a temporary folder, with its sandbox and the mutants of one file.
+struct World {
+    // Dropped in this order: the sandbox lies in the temporary folder.
+    sandbox: Sandbox,
+    project: Project,
+    mutants: Vec<Mutant>,
+    instrumented: Instrumented,
+    repo: PathBuf,
+    _tmp: TempDir,
+}
+
+/// Files to write before the sandbox is made.
+struct Files {
+    tmp: TempDir,
+    repo: PathBuf,
+}
+
+impl Files {
+    fn new() -> Files {
+        // Short on purpose: a socket path is limited to about 100 bytes on macOS.
+        let tmp = tempfile::Builder::new()
+            .prefix("c")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let repo = tmp.path().canonicalize().unwrap().join("repo");
+        fs::create_dir(&repo).unwrap();
+        Files { tmp, repo }
+    }
+
+    /// The `basic` sample project.
+    fn basic() -> Files {
+        let files = Files::new();
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projects/python/basic");
+        for name in [
+            "pyproject.toml",
+            "shop/__init__.py",
+            "shop/cart.py",
+            "tests/test_cart.py",
+        ] {
+            files.write(name, &fs::read_to_string(sample.join(name)).unwrap());
+        }
+        files
+    }
+
+    /// `basic` with other tests.
+    fn with_tests(tests: &str) -> Files {
+        let files = Files::basic();
+        files.write("tests/test_cart.py", tests);
+        files
+    }
+
+    fn write(&self, rel: &str, text: &str) -> PathBuf {
+        let path = self.repo.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn world(self) -> World {
+        self.world_for("shop/cart.py", common::python())
+    }
+
+    fn world_for(self, file: &str, python: PathBuf) -> World {
+        let file = self.repo.join(file);
+        let project = Project {
+            copy_root: self.repo.clone(),
+            root: self.repo.clone(),
+            file: file.clone(),
+            python,
+            python_version: (3, 14),
+            pytest_version: (9, 2),
+            plugins: ["xdist", "pytest_cov", "randomly"].map(String::from).into(),
+        };
+        let cache = self.repo.with_file_name("k");
+        let sandbox = Sandbox::create_in(&project, &[], &cache).unwrap();
+        let source = fs::read_to_string(&file).unwrap();
+        let mutants = find_mutants(&source, &FindOptions::default())
+            .unwrap()
+            .mutants;
+        let instrumented = instrument(&source, &mutants, TOKEN, sandbox.runtime_dir());
+        World {
+            sandbox,
+            project,
+            mutants,
+            instrumented,
+            repo: self.repo,
+            _tmp: self.tmp,
+        }
+    }
+}
+
+impl World {
+    async fn try_start(
+        &self,
+        active: u32,
+        stop: CancellationToken,
+    ) -> Result<Session, SessionError> {
+        Session::start(
+            &self.project,
+            &self.sandbox,
+            &self.instrumented,
+            &[PathBuf::from("tests")],
+            active,
+            stop,
+        )
+        .await
+    }
+
+    async fn start(&self) -> Session {
+        self.start_with(0).await
+    }
+
+    async fn start_with(&self, active: u32) -> Session {
+        match self.try_start(active, CancellationToken::new()).await {
+            Ok(session) => session,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// The ids of all mutants inside a function, or `<module>`.
+    fn ids_in(&self, function: &str) -> Vec<u32> {
+        let ids: Vec<u32> = self
+            .mutants
+            .iter()
+            .filter(|m| m.function == function)
+            .map(|m| m.id)
+            .collect();
+        assert!(!ids.is_empty(), "no mutant in {function}");
+        ids
+    }
+
+    /// The one mutant that turns `original` into `replacement`.
+    fn id_of(&self, original: &str, replacement: &str) -> u32 {
+        let found: Vec<_> = self
+            .mutants
+            .iter()
+            .filter(|m| m.original == original && m.replacement == replacement)
+            .collect();
+        assert_eq!(found.len(), 1, "{:#?}", self.mutants);
+        found[0].id
+    }
+
+    /// `price` is subtracted from the total and no longer added.
+    fn total_mutant(&self) -> u32 {
+        self.id_of("result + price", "result - price")
+    }
+
+    fn sandboxed(&self, rel: &str) -> PathBuf {
+        self.sandbox.path_of(&self.repo.join(rel))
+    }
+}
+
+fn id(test: &str) -> String {
+    format!("tests/test_cart.py::{test}")
+}
+
+/// Runs the tests, all of them when `tests` is empty.
+async fn run(session: &Session, active: u32, tests: &[&str]) -> JobResult {
+    match end_of(session, active, tests).await {
+        JobEnd::Done(result) => result,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn end_of(session: &Session, active: u32, tests: &[&str]) -> JobEnd {
+    session
+        .run(job(session, active, tests), CancellationToken::new())
+        .await
+}
+
+fn job(session: &Session, active: u32, tests: &[&str]) -> Job {
+    Job {
+        active,
+        tests: if tests.is_empty() {
+            session.tests().to_vec()
+        } else {
+            tests.iter().map(|test| id(test)).collect()
+        },
+        stop_at_first_failure: false,
+    }
+}
+
+fn test<'a>(result: &'a JobResult, name: &str) -> &'a TestResult {
+    result
+        .tests
+        .iter()
+        .find(|t| t.id == id(name))
+        .unwrap_or_else(|| panic!("{name} is not in {result:#?}"))
+}
+
+fn failed(result: &JobResult) -> Vec<&str> {
+    result
+        .tests
+        .iter()
+        .filter(|t| !t.passed)
+        .map(|t| t.id.rsplit("::").next().unwrap())
+        .collect()
+}
+
+fn contains_all(reached: &[u32], ids: &[u32]) -> bool {
+    ids.iter().all(|id| reached.contains(id))
+}
+
+fn contains_none(reached: &[u32], ids: &[u32]) -> bool {
+    ids.iter().all(|id| !reached.contains(id))
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only asks whether the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// The system has no event for the end of a process that is not a child, so this asks.
+async fn wait_until_gone(pids: &[i32]) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pids.iter().any(|&pid| alive(pid)) {
+        assert!(Instant::now() < deadline, "still running: {pids:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Waits for a file that a test in a session writes in one go, by renaming.
+async fn wait_for_file(path: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(text) = fs::read_to_string(path) {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "{} never came", path.display());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn first_run_reports_tests_and_reach() {
+    let world = Files::basic().world();
+    let session = world.start().await;
+    let names = [
+        "test_new_cart_is_empty",
+        "test_add",
+        "test_total",
+        "test_tax",
+        "test_is_large",
+    ];
+    let mut found = session.tests().to_vec();
+    found.sort();
+    let mut expected = names.map(id).to_vec();
+    expected.sort();
+    assert_eq!(found, expected);
+
+    let result = run(&session, 0, &names).await;
+    assert_eq!(
+        result.tests.iter().map(|t| &t.id).collect::<Vec<_>>(),
+        names.map(id).iter().collect::<Vec<_>>(),
+        "the given order"
+    );
+    assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    assert!(result.tests.iter().all(|t| t.message.is_empty()));
+
+    let reached = &test(&result, "test_total").reached;
+    assert!(contains_all(reached, &world.ids_in("Cart.total")));
+    assert!(contains_none(reached, &world.ids_in("Cart.tax")));
+    assert!(contains_none(reached, &world.ids_in("Cart.is_large")));
+    let reached = &test(&result, "test_add").reached;
+    assert!(contains_none(reached, &world.ids_in("Cart.total")));
+    assert!(contains_all(
+        &test(&result, "test_tax").reached,
+        &world.ids_in("Cart.total")
+    ));
+
+    assert_eq!(result.loaded.len(), 1, "{:?}", result.loaded);
+    assert_eq!(result.loaded[0].path, world.sandboxed("shop/cart.py"));
+    assert_eq!(result.loaded[0].token.as_deref(), Some(TOKEN));
+    assert!(!result.lost_process);
+    // Any Python with pytest takes more than 10 MB, and a small project far less than 1 GB.
+    assert!((10 << 20..1 << 30).contains(&result.peak_bytes));
+    session.close().await;
+}
+
+#[tokio::test]
+async fn active_mutant_fails_the_right_test() {
+    let world = Files::basic().world();
+    let session = world.start().await;
+    let mut job = job(
+        &session,
+        world.total_mutant(),
+        &["test_add", "test_total", "test_tax"],
+    );
+    job.stop_at_first_failure = true;
+    let JobEnd::Done(result) = session.run(job, CancellationToken::new()).await else {
+        panic!("no result");
+    };
+    assert_eq!(result.tests.len(), 2, "test_tax is not run: {result:#?}");
+    assert!(test(&result, "test_add").passed);
+    let total = test(&result, "test_total");
+    assert!(!total.passed);
+    assert!(
+        total.message.contains("assert -12 == 12"),
+        "{}",
+        total.message
+    );
+
+    // The next job starts clean.
+    assert_eq!(failed(&run(&session, 0, &[]).await), [""; 0]);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn constants_count_as_loading() {
+    let world = Files::basic().world();
+    let session = world.start().await;
+    let result = run(&session, 0, &[]).await;
+    let constants = world.ids_in("<module>");
+    assert!(contains_all(&result.loading, &constants));
+    for test in &result.tests {
+        assert!(contains_none(&test.reached, &constants), "{test:?}");
+    }
+    assert!(contains_none(&result.loading, &world.ids_in("Cart.total")));
+    session.close().await;
+}
+
+#[tokio::test]
+async fn an_id_reached_while_loading_and_in_a_test_is_in_both_lists() {
+    let files =
+        Files::with_tests("from shop.cart import rate\ndef test_rate():\n    assert rate() == 3\n");
+    files.write(
+        "shop/cart.py",
+        "def rate():\n    return 1 + 2\n\nRATE = rate()\n",
+    );
+    let world = files.world();
+    let session = world.start().await;
+    let result = run(&session, 0, &[]).await;
+    let ids = world.ids_in("rate");
+    assert!(contains_all(&result.loading, &ids), "{result:#?}");
+    assert!(contains_all(&test(&result, "test_rate").reached, &ids));
+    session.close().await;
+}
+
+#[tokio::test]
+async fn loading_mutant_works_from_the_start() {
+    let world = Files::basic().world();
+    let constant = world.ids_in("<module>")[0];
+    // Two sessions in one sandbox at the same time.
+    let usual = world.start().await;
+    let session = world.start_with(constant).await;
+    assert_eq!(failed(&run(&session, constant, &[]).await), ["test_tax"]);
+    assert_eq!(failed(&run(&usual, constant, &[]).await), [""; 0]);
+    session.close().await;
+    usual.close().await;
+}
+
+#[tokio::test]
+async fn jobs_run_in_parallel() {
+    let world = Files::with_tests(
+        "import time\nimport shop.cart\ndef test_a():\n    time.sleep(1)\ndef test_b():\n    time.sleep(1)\n",
+    )
+    .world();
+    let session = world.start().await;
+    let began = Instant::now();
+    let (a, b) = tokio::join!(run(&session, 0, &["test_a"]), run(&session, 0, &["test_b"]));
+    let took = began.elapsed();
+    assert!(a.tests[0].passed && b.tests[0].passed);
+    assert!(a.tests[0].millis >= 1000);
+    assert!(took < Duration::from_millis(1700), "{took:?}");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn cleared_environment_keeps_the_mutant() {
+    let world = Files::with_tests(
+        r#"
+import os
+from unittest.mock import patch
+from shop.cart import Cart
+
+def test_total():
+    with patch.dict(os.environ, clear=True):
+        cart = Cart()
+        cart.add("pen", 2)
+        assert cart.total() == 2
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    let result = run(&session, world.total_mutant(), &[]).await;
+    assert_eq!(failed(&result), ["test_total"]);
+    assert!(!result.lost_process);
+    session.close().await;
+}
+
+const STARTS_PYTHON: &str = r#"
+import subprocess, sys
+
+CODE = "from shop.cart import Cart; c = Cart(); c.add('pen', 2); print(c.total())"
+
+def total(**options):
+    ended = subprocess.run([sys.executable, "-c", CODE], stdout=subprocess.PIPE, text=True, check=True, **options)
+    return int(ended.stdout)
+
+def test_other():
+    pass
+
+"#;
+
+#[tokio::test]
+async fn started_python_process_uses_the_mutant() {
+    let world = Files::with_tests(&format!(
+        "{STARTS_PYTHON}def test_total():\n    assert total() == 2\n"
+    ))
+    .world();
+    let session = world.start().await;
+    let result = run(&session, 0, &[]).await;
+    assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    let reached = &test(&result, "test_total").reached;
+    assert!(contains_all(reached, &world.ids_in("Cart.total")));
+    assert!(contains_none(reached, &world.ids_in("Cart.tax")));
+    // The constant is loaded inside this test, by the process it starts.
+    assert!(contains_all(reached, &world.ids_in("<module>")));
+    assert!(test(&result, "test_other").reached.is_empty());
+    assert!(!result.lost_process);
+
+    let result = run(&session, world.total_mutant(), &[]).await;
+    assert_eq!(failed(&result), ["test_total"]);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn started_process_without_environment_is_noticed() {
+    let world = Files::with_tests(&format!(
+        "{STARTS_PYTHON}
+def test_total():
+    assert total(env={{}}) == 2
+
+def test_own_group():
+    assert total(env={{}}, start_new_session=True) == 2
+"
+    ))
+    .world();
+    let session = world.start().await;
+    assert!(run(&session, 0, &["test_total"]).await.lost_process);
+    assert!(run(&session, 0, &["test_own_group"]).await.lost_process);
+    // Only the job it belongs to.
+    assert!(!run(&session, 0, &["test_other"]).await.lost_process);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn processes_forked_by_a_test_count_for_it() {
+    let world = Files::with_tests(
+        r#"
+import os
+from shop.cart import Cart
+
+def test_total():
+    pid = os.fork()
+    if pid == 0:
+        Cart().total()
+        os._exit(0)
+    os.waitpid(pid, 0)
+
+def test_fork_that_comes_back():
+    pid = os.fork()
+    if pid == 0:
+        raise RuntimeError("leaves the test in the forked process")
+    os.waitpid(pid, 0)
+
+def test_counts():
+    with open("count", "a") as file:
+        file.write("once")
+
+def test_closes_every_file():
+    os.closerange(3, 1000)
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    let result = run(
+        &session,
+        0,
+        &["test_fork_that_comes_back", "test_total", "test_counts"],
+    )
+    .await;
+    assert_eq!(result.tests.len(), 3);
+    assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    let count = fs::read_to_string(world.sandboxed("count")).unwrap();
+    assert_eq!(count, "once", "the forked process does not go on");
+    let total = world.ids_in("Cart.total")[0];
+    assert!(test(&result, "test_total").reached.contains(&total));
+    let result = run(&session, 0, &["test_closes_every_file"]).await;
+    assert_eq!(result.tests.len(), 1);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn installed_copy_is_found() {
+    let files = Files::basic();
+    let installed = files.repo.with_file_name("site-packages");
+    fs::create_dir_all(installed.join("shop")).unwrap();
+    fs::write(installed.join("shop/__init__.py"), "").unwrap();
+    fs::write(installed.join("shop/cart.py"), CART).unwrap();
+    files.write(
+        "conftest.py",
+        &format!("import sys\nsys.path.insert(0, {installed:?})\n"),
+    );
+    let world = files.world();
+    let session = world.start().await;
+    let result = run(&session, 0, &[]).await;
+    assert_eq!(result.loaded.len(), 1, "{:?}", result.loaded);
+    assert_eq!(result.loaded[0].path, installed.join("shop/cart.py"));
+    assert_eq!(result.loaded[0].token, None);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn unrelated_module_with_the_same_file_name_is_no_copy() {
+    let files = Files::with_tests("import shop.cart, cart, other.cart\ndef test_it():\n    pass\n");
+    let elsewhere = files.repo.with_file_name("site-packages");
+    fs::create_dir_all(elsewhere.join("other")).unwrap();
+    fs::write(elsewhere.join("cart.py"), "").unwrap();
+    fs::write(elsewhere.join("other/cart.py"), "").unwrap();
+    files.write(
+        "conftest.py",
+        &format!("import sys\nsys.path.append({elsewhere:?})\n"),
+    );
+    let world = files.world();
+    let session = world.start().await;
+    let result = run(&session, 0, &[]).await;
+    assert_eq!(result.loaded.len(), 1, "{:?}", result.loaded);
+    assert_eq!(result.loaded[0].token.as_deref(), Some(TOKEN));
+    session.close().await;
+}
+
+/// Every file in a folder with its content, to see that nothing was written there.
+fn snapshot(folder: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            let is_dir = entry.file_type().unwrap().is_dir();
+            if is_dir {
+                folders.push(entry.path());
+            }
+            let content = (!is_dir).then(|| fs::read(entry.path()).unwrap_or_default());
+            found.insert(entry.path(), content);
+        }
+    }
+    found
+}
+
+/// `basic` with a `src` folder and a virtual environment inside the project, which sees
+/// the packages of the test interpreter. `install` writes to its site-packages.
+fn with_environment(install: impl FnOnce(&Path, &Path)) -> (Files, PathBuf) {
+    let files = Files::with_tests(&format!(
+        r#"
+import sys
+import plain
+import shop
+from shop.cart import Cart
+{STARTS_PYTHON}
+def test_total():
+    cart = Cart()
+    cart.add("pen", 2)
+    assert cart.total() == 2
+
+def test_process(tmp_path):
+    # Elsewhere, so that only the installation can find the package.
+    assert total(cwd=tmp_path) == 2
+
+def test_places():
+    assert not shop.__file__.startswith({0:?}), "the package itself"
+    assert "/site-packages/" in plain.__file__
+    assert plain.customized, "the environment's own sitecustomize has run"
+    assert not any(path.startswith({0:?}) and "/.venv/" not in path for path in sys.path)
+"#,
+        "REPO"
+    ));
+    let tests = files.repo.join("tests/test_cart.py");
+    let text = fs::read_to_string(&tests).unwrap();
+    fs::write(&tests, text.replace("REPO", files.repo.to_str().unwrap())).unwrap();
+    fs::create_dir(files.repo.join("src")).unwrap();
+    fs::rename(files.repo.join("shop"), files.repo.join("src/shop")).unwrap();
+
+    let answer = |python: &Path, code: &str| {
+        let output = Command::new(python).args(["-c", code]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+    };
+    let environment = files.repo.join(".venv");
+    let made = Command::new(common::python())
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&environment)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let python = environment.join("bin/python");
+    let site = "import sysconfig; print(sysconfig.get_path('purelib'))";
+    let packages = answer(&python, site);
+    assert!(packages.starts_with(&environment), "{packages:?}");
+    let with_pytest = answer(
+        &common::python(),
+        "import os, pytest; print(os.path.dirname(os.path.dirname(pytest.__file__)))",
+    );
+    fs::write(
+        packages.join("a_pytest.pth"),
+        format!("{}\n", with_pytest.display()),
+    )
+    .unwrap();
+    fs::write(packages.join("plain.py"), "customized = False\n").unwrap();
+    fs::write(
+        packages.join("sitecustomize.py"),
+        "import plain\nplain.customized = True\n",
+    )
+    .unwrap();
+    install(&packages, &files.repo);
+    (files, python)
+}
+
+async fn check_editable(files: Files, python: PathBuf) {
+    let before = snapshot(&files.repo);
+    let world = files.world_for("src/shop/cart.py", python);
+    let session = world.start().await;
+    let result = run(&session, 0, &[]).await;
+    assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    assert_eq!(result.loaded.len(), 1, "{:?}", result.loaded);
+    assert_eq!(result.loaded[0].path, world.sandboxed("src/shop/cart.py"));
+    assert_eq!(result.loaded[0].token.as_deref(), Some(TOKEN));
+    assert!(!result.lost_process);
+    let result = run(&session, world.total_mutant(), &[]).await;
+    let mut names = failed(&result);
+    names.sort();
+    assert_eq!(names, ["test_process", "test_total"]);
+    session.close().await;
+    assert!(snapshot(&world.repo) == before, "the project has changed");
+}
+
+#[tokio::test]
+async fn editable_install_with_a_path_file_uses_the_sandbox() {
+    let (files, python) = with_environment(|packages, repo| {
+        let line = format!("{}\n", repo.join("src").display());
+        fs::write(packages.join("shop.pth"), line).unwrap();
+    });
+    check_editable(files, python).await;
+}
+
+#[tokio::test]
+async fn editable_install_with_a_mapping_finder_uses_the_sandbox() {
+    // The way setuptools writes it.
+    const FINDER: &str = r#"
+import sys
+from importlib.util import spec_from_file_location
+from pathlib import Path
+
+MAPPING = {"shop": "PACKAGE"}
+
+class EditableFinder:
+    @classmethod
+    def find_spec(cls, fullname, _path=None, _target=None):
+        for name, place in MAPPING.items():
+            if fullname == name or fullname.startswith(f"{name}."):
+                rest = fullname.replace(name, "", 1).strip(".").split(".")
+                base = Path(place, *rest)
+                for candidate in (base / "__init__.py", base.with_suffix(".py")):
+                    if candidate.exists():
+                        return spec_from_file_location(fullname, candidate)
+        return None
+
+def install():
+    sys.meta_path.append(EditableFinder)
+"#;
+    let (files, python) = with_environment(|packages, repo| {
+        let package = repo.join("src/shop");
+        fs::write(
+            packages.join("__editable___shop_finder.py"),
+            FINDER.replace("PACKAGE", package.to_str().unwrap()),
+        )
+        .unwrap();
+        fs::write(
+            packages.join("__editable__.shop.pth"),
+            "import __editable___shop_finder; __editable___shop_finder.install()\n",
+        )
+        .unwrap();
+    });
+    check_editable(files, python).await;
+}
+
+#[tokio::test]
+async fn strict_and_shuffled_projects_work() {
+    let files = Files::basic();
+    files.write(
+        "pyproject.toml",
+        r#"
+[tool.pytest.ini_options]
+addopts = ["-W", "error", "--strict-markers", "--strict-config", "--cov=shop", "-x"]
+filterwarnings = ["error"]
+asyncio_default_fixture_loop_scope = "function"
+"#,
+    );
+    // A thread makes Python 3.12 and newer warn about every fork.
+    files.write(
+        "conftest.py",
+        r#"
+import threading, warnings
+threading.Thread(target=threading.Event().wait, daemon=True).start()
+
+def pytest_configure():
+    # Outside the tests pytest does not look, so this keeps what comes up there.
+    def keep(message, *_):
+        with open("warned", "a") as file:
+            print(message, file=file)
+    warnings.simplefilter("always")
+    warnings.showwarning = keep
+"#,
+    );
+    files.write(
+        "tests/test_random.py",
+        "import random\ndef test_numbers():\n    assert False, random.random()\n",
+    );
+    let world = files.world();
+    let outcome = |result: JobResult| {
+        result
+            .tests
+            .into_iter()
+            .map(|t| (t.id, t.passed, t.message, t.reached))
+            .collect::<Vec<_>>()
+    };
+    let first = world.start().await;
+    let one = outcome(run(&first, 0, &[]).await);
+    assert_eq!(one.len(), 6, "goes on after a failure");
+    assert_eq!(one.iter().filter(|t| !t.1).count(), 1, "{one:#?}");
+    assert_eq!(outcome(run(&first, 0, &[]).await), one);
+    first.close().await;
+    // A new session shuffles and draws the same.
+    let second = world.start().await;
+    assert_eq!(outcome(run(&second, 0, &[]).await), one);
+    second.close().await;
+    let warned = fs::read_to_string(world.sandboxed("warned")).unwrap_or_default();
+    assert_eq!(warned, "", "the plugin adds no warnings");
+}
+
+#[tokio::test]
+async fn collect_error_carries_pytests_text() {
+    let world = Files::with_tests("import does_not_exist\n").world();
+    let Err(SessionError::Collect(text)) = world.try_start(0, CancellationToken::new()).await
+    else {
+        panic!("a collect error is expected");
+    };
+    assert!(text.contains("tests/test_cart.py"), "{text}");
+    assert!(text.contains("No module named 'does_not_exist'"), "{text}");
+}
+
+#[tokio::test]
+async fn pytest_that_ends_early_is_reported_with_the_end_of_its_output() {
+    let files = Files::basic();
+    files.write(
+        "conftest.py",
+        "raise RuntimeError('start' + 'x' * 100_000 + 'broken conftest')\n",
+    );
+    let world = files.world();
+    let Err(SessionError::Ended { status, output }) =
+        world.try_start(0, CancellationToken::new()).await
+    else {
+        panic!("an early end is expected");
+    };
+    assert!(status.contains("exit status: 4"), "{status}");
+    assert!(output.contains("broken conftest"), "{output}");
+    assert!(output.len() <= 64 * 1024 && !output.contains("start"));
+}
+
+/// A `conftest.py` that never lets pytest get to the tests.
+const HANGS: &str = r#"
+import os, subprocess, threading
+started = [subprocess.Popen(["sleep", "600"], start_new_session=new) for new in (False, True)]
+with open("pids.new", "w") as file:
+    print(os.getpid(), *(p.pid for p in started), file=file)
+os.rename("pids.new", "pids")
+threading.Event().wait()
+"#;
+
+#[tokio::test]
+async fn project_that_hangs_while_loading_can_be_stopped() {
+    let files = Files::basic();
+    files.write("conftest.py", HANGS);
+    let world = files.world();
+    let stop = CancellationToken::new();
+    let pids = world.sandboxed("pids");
+    let (ended, pids) = tokio::join!(world.try_start(0, stop.clone()), async {
+        let pids = wait_for_file(&pids).await;
+        stop.cancel();
+        pids
+    });
+    assert!(matches!(ended, Err(SessionError::Stopped { .. })));
+    wait_until_gone(&numbers(&pids)).await;
+}
+
+#[tokio::test]
+async fn jobs_end_when_the_pytest_process_is_killed() {
+    let world = Files::with_tests(ENDLESS).world();
+    let session = world.start().await;
+    let path = world.sandboxed("pids");
+    let (end, pids) = tokio::join!(end_of(&session, 0, &["test_endless"]), async {
+        let pids = numbers(&wait_for_file(&path).await);
+        // SAFETY: a plain system call on a process this test has started.
+        unsafe { libc::kill(pids[0], libc::SIGKILL) };
+        pids
+    });
+    assert!(matches!(end, JobEnd::Died { .. }), "{end:?}");
+    wait_until_gone(&pids[1..3]).await;
+    // SAFETY: as above.
+    unsafe { libc::kill(pids[3], libc::SIGKILL) };
+    let end = end_of(&session, 0, &["test_quick"]).await;
+    assert!(matches!(end, JobEnd::Died { .. }), "{end:?}");
+    session.close().await;
+}
+
+fn numbers(text: &str) -> Vec<i32> {
+    text.split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect()
+}
+
+/// A test that never ends, with one process in its own group and one outside it.
+const ENDLESS: &str = r#"
+import os, subprocess, threading
+import shop.cart
+
+def test_quick():
+    pass
+
+def test_endless():
+    os.write(1, b"NOISE")
+    started = [subprocess.Popen(["sleep", "600"], start_new_session=new) for new in (False, True)]
+    with open("pids.new", "w") as file:
+        print(os.getppid(), os.getpid(), *(p.pid for p in started), file=file)
+    os.rename("pids.new", "pids")
+    threading.Event().wait()
+"#;
+
+#[tokio::test]
+async fn cancelled_job_is_stopped_with_its_group() {
+    let world = Files::with_tests(ENDLESS).world();
+    let session = world.start().await;
+    let stop = CancellationToken::new();
+    let pids = world.sandboxed("pids");
+    let (end, pids) = tokio::join!(
+        session.run(job(&session, 0, &["test_endless"]), stop.clone()),
+        async {
+            let pids = wait_for_file(&pids).await;
+            stop.cancel();
+            pids
+        }
+    );
+    assert_eq!(end, JobEnd::Stopped);
+    let pids = numbers(&pids);
+    wait_until_gone(&pids[1..3]).await;
+    // Task 8 stops whole process trees. Until then this one is the test's to clean up.
+    // SAFETY: a plain system call on a process this test has started.
+    unsafe { libc::kill(pids[3], libc::SIGKILL) };
+    assert!(alive(pids[0]), "the session goes on");
+    assert!(run(&session, 0, &["test_quick"]).await.tests[0].passed);
+    session.close().await;
+    assert!(!alive(pids[0]));
+}
+
+#[tokio::test]
+async fn dropped_run_and_closed_session_leave_nothing_running() {
+    let world = Files::with_tests(ENDLESS).world();
+    let session = world.start().await;
+    let path = world.sandboxed("pids");
+    let first = tokio::select! {
+        end = end_of(&session, 0, &["test_endless"]) => panic!("{end:?}"),
+        pids = wait_for_file(&path) => numbers(&pids),
+    };
+    wait_until_gone(&first[1..3]).await;
+    // SAFETY: a plain system call on a process this test has started.
+    unsafe { libc::kill(first[3], libc::SIGKILL) };
+
+    // The second one is still running when the session goes, with nobody to cancel it.
+    fs::remove_file(&path).unwrap();
+    let session = std::sync::Arc::new(session);
+    let running = tokio::spawn({
+        let session = std::sync::Arc::clone(&session);
+        async move { end_of(&session, 0, &["test_endless"]).await }
+    });
+    let second = numbers(&wait_for_file(&path).await);
+    running.abort();
+    drop(session);
+    wait_until_gone(&second).await;
+}
+
+/// Set to `job` or `loading` in the process that holds a session.
+const HOLDER: &str = "CHAOS_TEST_HOLDER";
+
+/// Not a test of its own: the process that `kill_dash_nine` kills.
+#[tokio::test]
+#[ignore = "started by the kill_dash_nine tests"]
+async fn holds_a_session() {
+    let Ok(moment) = std::env::var(HOLDER) else {
+        return;
+    };
+    let files = Files::with_tests(ENDLESS);
+    if moment == "loading" {
+        files.write("conftest.py", HANGS);
+    }
+    let world = files.world();
+    println!("\nfolder {}", world.repo.parent().unwrap().display());
+    let pids = world.sandboxed("pids");
+    tokio::join!(
+        async {
+            let session = world.start().await;
+            end_of(&session, 0, &["test_endless"]).await;
+        },
+        async { println!("pids {}", wait_for_file(&pids).await.trim()) }
+    );
+}
+
+#[tokio::test]
+async fn kill_dash_nine_during_a_job_leaves_nothing_running() {
+    kill_dash_nine("job", 4).await;
+}
+
+#[tokio::test]
+async fn kill_dash_nine_while_loading_leaves_nothing_running() {
+    kill_dash_nine("loading", 3).await;
+}
+
+async fn kill_dash_nine(moment: &str, processes: usize) {
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "holds_a_session", "--ignored", "--nocapture"])
+        .env(HOLDER, moment)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut folder = None;
+    let mut seen = String::new();
+    let mut pids = Vec::new();
+    for line in BufReader::new(holder.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        seen += &line;
+        if let Some(path) = line.strip_prefix("folder ") {
+            folder = Some(PathBuf::from(path));
+        } else if let Some(list) = line.strip_prefix("pids ") {
+            pids = numbers(list);
+            break;
+        }
+    }
+    assert_eq!(pids.len(), processes, "{seen}");
+    holder.kill().unwrap();
+    assert_eq!(holder.wait().unwrap().signal(), Some(libc::SIGKILL));
+    wait_until_gone(&pids).await;
+    fs::remove_dir_all(folder.unwrap()).unwrap();
+    assert!(!seen.contains("NOISE"), "output of a test reached Chaos's");
+}
+
+#[tokio::test]
+async fn job_whose_process_dies_says_how() {
+    let world = Files::with_tests(
+        r#"
+import os, signal
+import shop.cart
+def test_exit():
+    os._exit(3)
+def test_signal():
+    os.kill(os.getpid(), signal.SIGSEGV)
+def test_fine():
+    pass
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    for (name, expected) in [("test_exit", "exit code 3"), ("test_signal", "SIGSEGV")] {
+        let JobEnd::Died { status } = end_of(&session, 0, &[name]).await else {
+            panic!("{name} ends its process");
+        };
+        assert!(status.contains(expected), "{status}");
+    }
+    let JobEnd::Died { status } = end_of(&session, 0, &["test_unknown"]).await else {
+        panic!("there is no such test");
+    };
+    assert!(status.contains("test_unknown"), "{status}");
+    assert!(run(&session, 0, &["test_fine"]).await.tests[0].passed);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn shared_fixtures_live_in_the_child() {
+    let world = Files::with_tests(
+        r#"
+import os
+import pytest
+from shop.cart import Cart
+
+def note(text):
+    with open("log", "a") as file:
+        print(text, os.getpid(), file=file)
+
+@pytest.fixture(scope="session")
+def total():
+    note("up")
+    cart = Cart()
+    cart.add("pen", 2)
+    yield cart.total()
+    note("down")
+
+def test_first(total):
+    note("first")
+
+def test_second(total):
+    assert total == 2
+
+def test_third():
+    pass
+
+@pytest.fixture(scope="module")
+def breaks_at_the_end():
+    yield
+    raise RuntimeError("teardown is broken")
+
+def test_teardown(breaks_at_the_end):
+    pass
+
+@pytest.fixture
+def broken():
+    raise RuntimeError("setup is broken")
+
+def test_setup(broken):
+    pass
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    let log = world.sandboxed("log");
+    assert!(!log.exists(), "nothing is set up in the waiting process");
+    let result = run(
+        &session,
+        0,
+        &[
+            "test_first",
+            "test_second",
+            "test_third",
+            "test_setup",
+            "test_teardown",
+        ],
+    )
+    .await;
+    assert_eq!(failed(&result), ["test_setup", "test_teardown"]);
+    assert!(
+        test(&result, "test_teardown")
+            .message
+            .contains("teardown is broken")
+    );
+    assert!(
+        test(&result, "test_setup")
+            .message
+            .contains("setup is broken")
+    );
+    // Set up once for both, so both depend on what it reached.
+    let ids = world.ids_in("Cart.total");
+    assert!(contains_all(&test(&result, "test_first").reached, &ids));
+    assert!(contains_all(&test(&result, "test_second").reached, &ids));
+    assert!(contains_none(&test(&result, "test_third").reached, &ids));
+
+    // Also torn down when the job stops early.
+    let mut job = job(
+        &session,
+        world.total_mutant(),
+        &["test_second", "test_first"],
+    );
+    job.stop_at_first_failure = true;
+    let JobEnd::Done(result) = session.run(job, CancellationToken::new()).await else {
+        panic!("no result");
+    };
+    assert_eq!(result.tests.len(), 1);
+    let text = fs::read_to_string(&log).unwrap();
+    let lines: Vec<(&str, &str)> = text.lines().map(|l| l.split_once(' ').unwrap()).collect();
+    let words: Vec<&str> = lines.iter().map(|l| l.0).collect();
+    assert_eq!(words, ["up", "first", "down", "up", "down"]);
+    assert_eq!(lines[0].1, lines[2].1);
+    assert_eq!(lines[3].1, lines[4].1);
+    assert_ne!(lines[0].1, lines[3].1);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn skipped_and_expected_failures_pass_with_nothing_learned() {
+    let world = Files::with_tests(
+        r#"
+import pytest
+from shop.cart import Cart
+
+def test_skipped():
+    Cart().total()
+    pytest.skip()
+
+@pytest.mark.xfail
+def test_expected():
+    Cart().total()
+    assert False
+
+@pytest.mark.xfail(strict=True)
+def test_strict():
+    pass
+
+def test_exit():
+    pytest.exit("enough")
+
+def test_after():
+    Cart().total()
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    let names = [
+        "test_skipped",
+        "test_expected",
+        "test_strict",
+        "test_exit",
+        "test_after",
+    ];
+    let result = run(&session, 0, &names).await;
+    assert_eq!(failed(&result), ["test_strict", "test_exit"], "{result:#?}");
+    assert!(test(&result, "test_skipped").reached.is_empty());
+    assert!(test(&result, "test_expected").reached.is_empty());
+    assert!(!test(&result, "test_after").reached.is_empty());
+    session.close().await;
+}
+
+#[tokio::test]
+async fn parallel_jobs_have_their_own_output_folders_and_working_directory() {
+    let files = Files::with_tests(
+        r#"
+import os, tempfile
+import pytest
+import shop.cart
+
+@pytest.mark.parametrize("letter", "abcd")
+def test_own(letter, capfd, tmp_path, tmp_path_factory):
+    assert os.path.exists("pyproject.toml"), "another test changed the working directory"
+    folder = tempfile.mkdtemp()
+    os.chdir(folder)
+    for _ in range(300):
+        os.write(1, letter.encode() * 1000)
+    assert capfd.readouterr().out == letter * 300_000
+    assert os.read(0, 1) == b"", "stdin is empty"
+    places = [folder, str(tmp_path_factory.getbasetemp())]
+    for place in places:
+        assert "/s-" in place and "/j" in place, place
+    assert False, "places " + " ".join(places)
+"#,
+    );
+    files.write(
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\naddopts = \"--basetemp=shared\"\n",
+    );
+    let world = files.world();
+    let session = world.start().await;
+    let (a, b, c, d) = tokio::join!(
+        run(&session, 0, &["test_own[a]"]),
+        run(&session, 0, &["test_own[b]"]),
+        run(&session, 0, &["test_own[c]"]),
+        run(&session, 0, &["test_own[d]"]),
+    );
+    let mut places = Vec::new();
+    for result in [a, b, c, d] {
+        let message = &result.tests[0].message;
+        let (_, found) = message
+            .split_once("AssertionError: places ")
+            .unwrap_or_else(|| panic!("{message}"));
+        let line = found.lines().next().unwrap();
+        places.extend(line.split(' ').map(PathBuf::from));
+    }
+    assert_eq!(places.len(), 8);
+    for place in &places {
+        assert_eq!(places.iter().filter(|p| *p == place).count(), 1);
+        assert!(!place.exists(), "deleted after the job");
+    }
+    session.close().await;
+}
+
+#[tokio::test]
+async fn parallel_jobs_do_not_share_the_file_that_catches_output() {
+    let world = Files::with_tests(
+        r#"
+import os, time
+import pytest
+import shop.cart
+
+@pytest.mark.parametrize("me, other", ["ab", "ba"])
+def test_position(me, other):
+    os.write(1, b"x" * 100)
+    open(me, "w").close()
+    # Until the other job has written too.
+    until = time.monotonic() + 20
+    while not os.path.exists(other) and time.monotonic() < until:
+        time.sleep(0.005)
+    assert os.lseek(1, 0, os.SEEK_CUR) == 100
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    let (a, b) = tokio::join!(
+        run(&session, 0, &["test_position[a-b]"]),
+        run(&session, 0, &["test_position[b-a]"]),
+    );
+    for result in [a, b] {
+        assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    }
+    session.close().await;
+}
+
+#[tokio::test]
+async fn threads_started_by_a_test_count_for_it() {
+    let world = Files::with_tests(
+        r#"
+import threading
+from shop.cart import Cart
+def test_thread():
+    thread = threading.Thread(target=Cart().total)
+    thread.start()
+    thread.join()
+def test_other():
+    pass
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    let result = run(&session, 0, &[]).await;
+    let total = world.ids_in("Cart.total")[0];
+    assert!(test(&result, "test_thread").reached.contains(&total));
+    assert!(test(&result, "test_other").reached.is_empty());
+    session.close().await;
+}
+
+#[tokio::test]
+async fn tracebacks_show_the_original_lines_and_no_bytecode_is_kept() {
+    let files = Files::with_tests(
+        r#"
+import sys, traceback
+from shop.cart import Cart
+def test_lines():
+    cart = Cart()
+    cart.add("pen", "two")
+    try:
+        cart.tax()
+    except TypeError as error:
+        lines = [f.lineno for f in traceback.extract_tb(error.__traceback__)]
+    assert lines[1:] == [LINES]
+    assert Cart.total.__code__.co_firstlineno == FIRST
+"#,
+    );
+    let line_of = |text: &str| 1 + CART.lines().position(|l| l.contains(text)).unwrap();
+    let path = files.repo.join("tests/test_cart.py");
+    let text = fs::read_to_string(&path)
+        .unwrap()
+        .replace(
+            "LINES",
+            &format!("{}, {}", line_of("self.total()"), line_of("result + price")),
+        )
+        .replace("FIRST", &line_of("def total").to_string());
+    fs::write(&path, text).unwrap();
+    let world = files.world();
+    let session = world.start().await;
+    let result = run(&session, 0, &[]).await;
+    assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    session.close().await;
+    assert!(!world.sandboxed("shop/__pycache__").exists());
+}
+
+#[tokio::test]
+async fn peak_is_that_of_the_job_itself() {
+    let world = Files::with_tests(
+        "import shop.cart\ndef test_large():\n    assert len(bytearray(b'x') * 200_000_000)\ndef test_small():\n    pass\n",
+    )
+    .world();
+    let session = world.start().await;
+    let large = run(&session, 0, &["test_large"]).await.peak_bytes;
+    let small = run(&session, 0, &["test_small"]).await.peak_bytes;
+    assert!(large > small + 150_000_000, "{large} {small}");
+    session.close().await;
+}
