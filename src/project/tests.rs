@@ -471,6 +471,14 @@ fn interpreter_that_does_not_exist_is_reported() {
 }
 
 fn short_probe(f: &Fixture, flags: &[&str]) -> (Result<Project, SetupError>, PathBuf, Duration) {
+    probe_within(f, flags, Duration::from_millis(500))
+}
+
+fn probe_within(
+    f: &Fixture,
+    flags: &[&str],
+    limit: Duration,
+) -> (Result<Project, SetupError>, PathBuf, Duration) {
     f.write("project/pyproject.toml", "");
     let python = fake_python(
         &f.base.join("project/.venv/bin"),
@@ -489,7 +497,7 @@ fn short_probe(f: &Fixture, flags: &[&str]) -> (Result<Project, SetupError>, Pat
         &Settings::default(),
         &f.allow("project"),
         &f.fallback(),
-        Duration::from_millis(500),
+        limit,
     );
     (result, python, started.elapsed())
 }
@@ -656,7 +664,8 @@ fn interpreter_that_leaves_its_process_group_is_still_stopped() {
 #[test]
 fn output_beyond_the_cap_is_an_error() {
     let f = Fixture::new();
-    let (result, _, _) = short_probe(&f, &["big"]);
+    // A generous limit: the cap must be what ends it, however busy the machine is.
+    let (result, _, _) = probe_within(&f, &["big"], Duration::from_secs(20));
     let text = result.unwrap_err().to_string();
     assert!(text.contains("too much output"), "{text}");
 }

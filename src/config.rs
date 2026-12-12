@@ -207,20 +207,29 @@ fn read_optional(file: &Path, inside: Option<&Path>) -> Result<Option<String>, S
             _ => Err(io(e)),
         };
     }
-    if let Some(inside) = inside {
-        let real = file.canonicalize().map_err(io)?;
-        if !real.starts_with(inside) {
-            return Err(bad(
-                "this link leads outside the project, so Chaos does not read it",
-            ));
+    // With `inside` set the resolved path is what gets opened, and O_NOFOLLOW refuses it if
+    // its last part has become a link since the check. A link swapped in higher up the path
+    // is not caught by that flag, but the folders are the project's own.
+    let mut flags = libc::O_NONBLOCK;
+    let target = match inside {
+        Some(inside) => {
+            let real = file.canonicalize().map_err(io)?;
+            if !real.starts_with(inside) {
+                return Err(bad(
+                    "this link leads outside the project, so Chaos does not read it",
+                ));
+            }
+            flags |= libc::O_NOFOLLOW;
+            real
         }
-    }
-    // Non-blocking, so that opening a FIFO returns at once. The check is on the opened
-    // file, which leaves no gap for the path to change in between.
+        None => file.to_path_buf(),
+    };
+    // Non-blocking, so that opening a FIFO returns at once. The regular-file check is on
+    // the opened file, so it cannot be a different one than the one that is read.
     let mut opened = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(file)
+        .custom_flags(flags)
+        .open(&target)
         .map_err(io)?;
     let meta = opened.metadata().map_err(io)?;
     if !meta.is_file() {
@@ -251,7 +260,12 @@ pub fn user_config_path() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
-    let base = xdg.or_else(|| home_folder().map(|h| h.join(".config")))?;
+    // The same lookup as the home check, so an unset HOME does not hide the user's file.
+    let base = xdg.or_else(|| {
+        home_folder()
+            .or_else(passwd_home)
+            .map(|h| h.join(".config"))
+    })?;
     Some(base.join("chaos/config.toml"))
 }
 
