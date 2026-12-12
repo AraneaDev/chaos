@@ -10,23 +10,28 @@
 //!     r/   runtime files, outside the copy so no test that lists project files sees them
 //! ```
 
+mod remove;
+
 use crate::config::{home_folder, passwd_home};
 use crate::project::{Project, SetupError};
-use std::collections::HashSet;
-use std::ffi::{CStr, CString, OsStr, OsString};
+use remove::{
+    LOCK_FILE, c_string, fchmod, fstat, lock_exclusive, open_plain_dir, openat, remove_tree,
+    remove_unused, report,
+};
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
-/// Never copied, wherever they are in the project.
-const NOT_COPIED: [&str; 12] = [
+/// Never copied, wherever they are in the project. A virtual environment (a folder with
+/// `pyvenv.cfg`, whatever its name) and a build folder (`target` with a `CACHEDIR.TAG`) are
+/// left out too, but by what they hold, since `venv` and `target` are also package names.
+const NOT_COPIED: [&str; 9] = [
     ".git",
     ".hg",
-    "venv",
-    ".venv",
     "node_modules",
     "__pycache__",
     ".pytest_cache",
@@ -34,7 +39,6 @@ const NOT_COPIED: [&str; 12] = [
     ".ruff_cache",
     ".tox",
     ".nox",
-    "target",
 ];
 /// The longest socket path macOS takes is 103 bytes, and Linux 107. 100 leaves room.
 const SOCKET_LIMIT: usize = 100;
@@ -51,22 +55,25 @@ pub struct Sandbox {
     original_copy_root: PathBuf,
     root: PathBuf,
     runtime: PathBuf,
+    /// Held while the sandbox exists. Whoever can take it knows nobody uses this sandbox.
+    _lock: fs::File,
 }
 
 impl Sandbox {
     /// Copies the project below `$XDG_CACHE_HOME`, else `~/.cache`. Blocking: the caller
     /// decides which thread it runs on.
     pub fn create(project: &Project, exclude: &[String]) -> Result<Sandbox, SetupError> {
-        let cache = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| home_folder().or_else(passwd_home).map(|h| h.join(".cache")))
-            .ok_or_else(|| {
-                SetupError::SandboxProblem(
-                    "there is no cache folder: neither XDG_CACHE_HOME nor a home folder is known"
-                        .to_string(),
-                )
-            })?;
+        let cache = cache_base_from(
+            std::env::var_os("XDG_CACHE_HOME"),
+            home_folder(),
+            passwd_home,
+        )
+        .ok_or_else(|| {
+            SetupError::SandboxProblem(
+                "there is no cache folder: neither XDG_CACHE_HOME nor a home folder is known"
+                    .to_string(),
+            )
+        })?;
         Sandbox::create_in(project, exclude, &cache)
     }
 
@@ -100,7 +107,7 @@ impl Sandbox {
             ))
         })?;
         let rules = Rules::new(exclude);
-        if rules.excludes(&file_rel) {
+        if rules.excludes_path(&copy_root, &file_rel) {
             return Err(problem(format!(
                 "{} is the file to audit, but it would not be copied: it lies in a folder Chaos always leaves out ({}), or it matches `exclude` [{}]. Change `exclude` or audit another file.",
                 project.file.display(),
@@ -110,9 +117,10 @@ impl Sandbox {
         }
 
         let sandboxes = prepare_sandboxes_dir(cache)?;
-        remove_dead(&sandboxes);
-        let folder = make_unique_folder(&sandboxes)?;
+        remove_unused(&sandboxes);
+        let (folder, lock) = make_unique_folder(&sandboxes)?;
         let sandbox = Sandbox {
+            _lock: lock,
             copy: folder.join(COPY_DIR),
             runtime: folder.join(RUNTIME_DIR),
             root: folder.join(COPY_DIR).join(&root_rel),
@@ -123,7 +131,7 @@ impl Sandbox {
         let longest = sandbox.runtime.as_os_str().len() + 1 + SOCKET_NAME_ROOM;
         if longest > SOCKET_LIMIT {
             return Err(problem(format!(
-                "the runtime folder {} is too long for a Unix socket ({longest} bytes with a file name, at most {SOCKET_LIMIT} are allowed). Set XDG_CACHE_HOME to a shorter folder, for example /tmp/chaos-cache.",
+                "the runtime folder {} is too long for a Unix socket ({longest} bytes with a file name, at most {SOCKET_LIMIT} are allowed). Set XDG_CACHE_HOME to a folder with a shorter path.",
                 sandbox.runtime.display()
             )));
         }
@@ -168,7 +176,7 @@ impl Sandbox {
         let path = self.runtime.join(name);
         if path.as_os_str().len() > SOCKET_LIMIT {
             return Err(SetupError::SandboxProblem(format!(
-                "the socket path {} is longer than {SOCKET_LIMIT} bytes. Set XDG_CACHE_HOME to a shorter folder.",
+                "the socket path {} is longer than {SOCKET_LIMIT} bytes. Set XDG_CACHE_HOME to a folder with a shorter path.",
                 path.display()
             )));
         }
@@ -208,15 +216,13 @@ impl Sandbox {
         let Some((name, dirs)) = parts.split_last() else {
             return Err(outside());
         };
-        let mode = fs::metadata(original)
-            .map(|m| m.permissions().mode() & 0o777)
-            .unwrap_or(0o644);
+        let mode = fs::metadata(original)?.permissions().mode() & 0o777;
 
         // Every folder is opened without following links, so a link in the copy that leads
         // to the original, such as one to `.venv`, can never be written through.
-        let mut dir = open_dir(libc::AT_FDCWD, &self.copy)?;
+        let mut dir = open_plain_dir(libc::AT_FDCWD, &self.copy)?;
         for part in dirs {
-            dir = open_dir(dir.as_raw_fd(), Path::new(part))?;
+            dir = open_plain_dir(dir.as_raw_fd(), Path::new(part))?;
         }
         let name = c_string(name);
         // A folder without write permission has to take the new entry anyway.
@@ -253,7 +259,9 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        let _ = remove_tree(&self.folder);
+        if let Err(e) = remove_tree(&self.folder) {
+            report(&self.folder, &e);
+        }
     }
 }
 
@@ -288,10 +296,9 @@ impl Rules {
         Rules { exclude }
     }
 
-    /// True when the path, relative to the copied folder, has a fixed name among its parts
-    /// or has all parts of an `exclude` entry next to each other. Whole parts only, so
-    /// `log` does not match `logic.py`.
-    fn excludes(&self, rel: &Path) -> bool {
+    /// True when a part of the path is one of the fixed names, or the parts of an `exclude`
+    /// entry stand next to each other. Whole parts only, so `log` does not match `logic.py`.
+    fn excludes_names(&self, rel: &Path) -> bool {
         let parts: Vec<&OsStr> = rel.iter().collect();
         if parts
             .iter()
@@ -305,6 +312,41 @@ impl Rules {
                 .any(|w| w.iter().zip(entry).all(|(a, b)| *a == b.as_os_str()))
         })
     }
+
+    /// As `excludes_names`, and also true when a folder on the way is a virtual environment
+    /// or a build folder. `root` is where `rel` starts.
+    fn excludes_path(&self, root: &Path, rel: &Path) -> bool {
+        if self.excludes_names(rel) {
+            return true;
+        }
+        let mut folder = root.to_path_buf();
+        rel.iter().any(|part| {
+            folder.push(part);
+            is_environment_folder(&folder)
+        })
+    }
+}
+
+/// A virtual environment holds `pyvenv.cfg`, whatever its name. `target` holds a
+/// `CACHEDIR.TAG` when cargo built it, and is a package otherwise.
+fn is_environment_folder(folder: &Path) -> bool {
+    let has = |name: &str| fs::symlink_metadata(folder.join(name)).is_ok();
+    has("pyvenv.cfg") || (folder.file_name() == Some(OsStr::new("target")) && has("CACHEDIR.TAG"))
+}
+
+/// Where the cache lives: `XDG_CACHE_HOME`, else `.cache` in the home folder. A relative
+/// path from either is ignored, since it would depend on where Chaos was started.
+fn cache_base_from(
+    xdg: Option<OsString>,
+    home: Option<PathBuf>,
+    lookup: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let xdg = xdg.map(PathBuf::from).filter(|p| p.is_absolute());
+    xdg.or_else(|| {
+        home.filter(|h| h.is_absolute())
+            .or_else(lookup)
+            .map(|h| h.join(".cache"))
+    })
 }
 
 struct Copier<'a> {
@@ -323,10 +365,7 @@ impl Copier<'_> {
     }
 
     fn failed(&self, path: &Path, source: io::Error) -> SetupError {
-        SetupError::CopyFailed {
-            path: path.to_path_buf(),
-            source,
-        }
+        copy_error(path, self.sandboxes, source)
     }
 
     fn copy_dir(
@@ -348,10 +387,13 @@ impl Copier<'_> {
             let path = entry.path();
             let rel = rel.join(entry.file_name());
             let target = dst.join(entry.file_name());
-            if self.rules.excludes(&rel) || path == self.sandboxes {
+            let kind = entry.file_type().map_err(|e| self.failed(&path, e))?;
+            if self.rules.excludes_names(&rel)
+                || path == self.sandboxes
+                || (kind.is_dir() && is_environment_folder(&path))
+            {
                 continue;
             }
-            let kind = entry.file_type().map_err(|e| self.failed(&path, e))?;
             if kind.is_symlink() {
                 self.copy_link(&path, &target, &rel)?;
             } else if kind.is_dir() {
@@ -373,22 +415,94 @@ impl Copier<'_> {
         symlink(&new_text, dst).map_err(|e| self.failed(src, e))
     }
 
-    /// What the copy of a link points to. A link to a place that is copied points to its
-    /// copy. Anything else keeps pointing to the same real place, which for a relative link
-    /// means an absolute path, since the relative one would not resolve after the move.
+    /// What the copy of a link points to. A link to a place in the project points to the
+    /// matching place in the copy, also when nothing is there, so a write through it cannot
+    /// reach the original. Only a virtual environment and `node_modules` are used from where
+    /// they are. A link to somewhere else keeps pointing to the same real place, which for a
+    /// relative link means an absolute path, since the relative one would not resolve after
+    /// the move.
     fn link_text(&self, src: &Path, text: &Path, parent_rel: &Path) -> PathBuf {
-        // Broken links and loops cannot be resolved, and are copied as they are.
-        let Ok(real) = src.canonicalize() else {
+        // Loops and unreadable links cannot be resolved, and are copied as they are.
+        let Some(real) = resolve_loose(src) else {
             return text.to_path_buf();
         };
         let inside = relative_to(&real, self.copy_root)
-            .filter(|rel| !self.rules.excludes(rel) && !real.starts_with(self.sandboxes));
+            .filter(|rel| !self.is_environment(rel) && !real.starts_with(self.sandboxes));
         match inside {
             Some(target_rel) if text.is_relative() => relative_path(parent_rel, &target_rel),
             Some(target_rel) => self.dest_root.join(target_rel),
             None if text.is_relative() => src.parent().unwrap_or(Path::new("/")).join(text),
             None => text.to_path_buf(),
         }
+    }
+
+    /// True when the place is in a virtual environment or in `node_modules`.
+    fn is_environment(&self, rel: &Path) -> bool {
+        let mut folder = self.copy_root.to_path_buf();
+        rel.iter().any(|part| {
+            folder.push(part);
+            part == "node_modules" || is_environment_folder(&folder)
+        })
+    }
+}
+
+/// Follows a link as far as it leads, also over parts that do not exist yet and through
+/// chains of broken links, which `canonicalize` cannot do. `None` for a loop.
+fn resolve_loose(link: &Path) -> Option<PathBuf> {
+    let mut resolved = PathBuf::from("/");
+    let mut pending: VecDeque<OsString> = link
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_os_string()),
+            Component::ParentDir => Some("..".into()),
+            _ => None,
+        })
+        .collect();
+    let mut hops = 0;
+    while let Some(part) = pending.pop_front() {
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        let next = resolved.join(&part);
+        match fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > 40 {
+                    return None;
+                }
+                let text = fs::read_link(&next).ok()?;
+                if text.is_absolute() {
+                    resolved = PathBuf::from("/");
+                }
+                for c in text.components().rev() {
+                    match c {
+                        Component::Normal(n) => pending.push_front(n.to_os_string()),
+                        Component::ParentDir => pending.push_front("..".into()),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(_) => resolved = next,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => resolved = next,
+            Err(_) => return None,
+        }
+    }
+    Some(resolved)
+}
+
+/// A failed copy. A full disk is the one cause the person can do something about.
+fn copy_error(path: &Path, sandboxes: &Path, source: io::Error) -> SetupError {
+    if matches!(source.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+        return SetupError::SandboxProblem(format!(
+            "the disk is full: there was no room to copy {} into {}. Free space there, add large folders to `exclude`, or set XDG_CACHE_HOME to a folder on a bigger disk.",
+            path.display(),
+            sandboxes.display()
+        ));
+    }
+    SetupError::CopyFailed {
+        path: path.to_path_buf(),
+        source,
     }
 }
 
@@ -426,8 +540,8 @@ fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
     let mode = meta.mode() & 0o777;
     #[cfg(target_os = "macos")]
     {
-        let from = CString::new(src.as_os_str().as_bytes())?;
-        let to = CString::new(dst.as_os_str().as_bytes())?;
+        let from = remove::c_string(src.as_os_str());
+        let to = remove::c_string(dst.as_os_str());
         // CLONE_NOFOLLOW is 1. The clone keeps the mode of the source.
         // SAFETY: both are valid C strings that live through the call.
         if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 1) } == 0 {
@@ -478,33 +592,86 @@ fn clone_range(_input: &fs::File, _output: &fs::File) -> bool {
     false
 }
 
-/// `<cache>/chaos/sandboxes`, made owner-only and resolved to its real path.
+/// `<cache>/chaos/sandboxes`, made owner-only and resolved to its real path. The two
+/// folders Chaos owns must be real folders of this user that nobody else can write to,
+/// since everything below them is deleted later. Links higher up are the user's own choice.
 fn prepare_sandboxes_dir(cache: &Path) -> Result<PathBuf, SetupError> {
-    let dir = cache.join("chaos").join("sandboxes");
+    let problem = |text: String| SetupError::SandboxProblem(text);
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&dir)
-        .map_err(|e| SetupError::SandboxProblem(format!("cannot create {}: {e}", dir.display())))?;
+        .create(cache)
+        .map_err(|e| problem(format!("cannot create {}: {e}", cache.display())))?;
+    let mut dir = cache.to_path_buf();
+    for name in ["chaos", "sandboxes"] {
+        dir.push(name);
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(problem(format!("cannot create {}: {e}", dir.display()))),
+        }
+        let meta = fs::symlink_metadata(&dir)
+            .map_err(|e| problem(format!("cannot use {}: {e}", dir.display())))?;
+        // SAFETY: no arguments, no failure.
+        let me = unsafe { libc::getuid() };
+        let reason = if meta.file_type().is_symlink() {
+            Some("is a link")
+        } else if !meta.is_dir() {
+            Some("is not a folder")
+        } else if meta.uid() != me {
+            Some("belongs to another user")
+        } else if meta.mode() & 0o022 != 0 {
+            Some("can be written to by others")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(problem(format!(
+                "{} {reason}, so Chaos does not keep sandboxes in it. Fix it, or set XDG_CACHE_HOME to another folder.",
+                dir.display()
+            )));
+        }
+    }
     dir.canonicalize()
-        .map_err(|e| SetupError::SandboxProblem(format!("cannot use {}: {e}", dir.display())))
+        .map_err(|e| problem(format!("cannot use {}: {e}", dir.display())))
 }
 
-fn make_unique_folder(sandboxes: &Path) -> Result<PathBuf, SetupError> {
+/// A new sandbox folder with its lock file, locked. The lock is taken before anyone else
+/// can, and checked to still be the file in the folder, since a cleaner that was faster may
+/// have deleted it.
+fn make_unique_folder(sandboxes: &Path) -> Result<(PathBuf, fs::File), SetupError> {
+    let problem = |text: String| SetupError::SandboxProblem(text);
     for _ in 0..50 {
         let folder = sandboxes.join(format!("{}-{:08x}", std::process::id(), random_u32()));
         match fs::DirBuilder::new().mode(0o700).create(&folder) {
-            Ok(()) => return Ok(folder),
+            Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                return Err(SetupError::SandboxProblem(format!(
-                    "cannot create {}: {e}",
+                return Err(problem(format!("cannot create {}: {e}", folder.display())));
+            }
+        }
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(folder.join(LOCK_FILE));
+        let lock = match lock {
+            Ok(lock) => lock,
+            Err(e) => {
+                let _ = fs::remove_dir(&folder);
+                return Err(problem(format!(
+                    "cannot create the lock file in {}: {e}",
                     folder.display()
                 )));
             }
+        };
+        let still_there = lock.metadata().is_ok_and(|m| m.nlink() > 0);
+        if lock_exclusive(&lock) && still_there {
+            return Ok((folder, lock));
         }
     }
-    Err(SetupError::SandboxProblem(format!(
+    Err(problem(format!(
         "no free sandbox name in {}",
         sandboxes.display()
     )))
@@ -526,192 +693,5 @@ fn random_u32() -> u32 {
     nanos ^ std::process::id().rotate_left(16)
 }
 
-/// Deletes the sandboxes of processes that are gone. Only a folder, not a link, directly
-/// inside `sandboxes`, owned by this user and named `<pid>-<8 hex digits>`. Two processes
-/// may run this at once, so a folder that vanishes meanwhile is no error.
-fn remove_dead(sandboxes: &Path) {
-    let Ok(entries) = fs::read_dir(sandboxes) else {
-        return;
-    };
-    // SAFETY: no arguments, no failure.
-    let me = unsafe { libc::getuid() };
-    let own_pid = std::process::id();
-    let mut seen = HashSet::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(owner_pid) else {
-            continue;
-        };
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if !meta.is_dir() || meta.uid() != me || pid == own_pid || !seen.insert(name) {
-            continue;
-        }
-        if process_is_gone(pid) {
-            let _ = remove_tree(&entry.path());
-        }
-    }
-}
-
-/// The pid in a name of the form `<pid>-<8 lowercase hex digits>`.
-fn owner_pid(name: &str) -> Option<u32> {
-    let (pid, random) = name.split_once('-')?;
-    let hex = random.len() == 8
-        && random
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    let digits = !pid.is_empty() && pid.len() <= 10 && pid.bytes().all(|b| b.is_ascii_digit());
-    let pid: u32 = pid.parse().ok().filter(|_| hex && digits)?;
-    // 0 and negative values would signal whole groups.
-    (1..=i32::MAX as u32).contains(&pid).then_some(pid)
-}
-
-fn process_is_gone(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    let status = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    // EPERM means it exists but belongs to someone else, which is alive.
-    status != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-}
-
-fn c_string(name: &OsStr) -> CString {
-    // A file name from the file system has no NUL byte.
-    CString::new(name.as_bytes()).unwrap_or_default()
-}
-
-fn open_dir(parent: libc::c_int, path: &Path) -> io::Result<OwnedFd> {
-    openat(
-        parent,
-        &c_string(path.as_os_str()),
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        0,
-    )
-}
-
-fn openat(parent: libc::c_int, name: &CStr, flags: libc::c_int, mode: u32) -> io::Result<OwnedFd> {
-    // SAFETY: `name` is a valid C string. The descriptor is wrapped at once.
-    let fd = unsafe { libc::openat(parent, name.as_ptr(), flags, mode as libc::c_uint) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` is new and owned by nobody else.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn fstat(fd: libc::c_int) -> io::Result<libc::stat> {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `st` is big enough, and is read only after the call succeeded.
-    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { st.assume_init() })
-}
-
-fn fchmod(fd: libc::c_int, mode: u32) -> io::Result<()> {
-    // SAFETY: plain call on an open descriptor.
-    if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Deletes a folder with everything in it without ever following a link, and makes
-/// folders writable on the way, since tests may leave read-only ones behind.
-fn remove_tree(path: &Path) -> io::Result<()> {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no parent folder",
-        ));
-    };
-    let parent = open_dir(libc::AT_FDCWD, parent)?;
-    remove_at(parent.as_raw_fd(), &c_string(name))
-}
-
-fn remove_at(parent: libc::c_int, name: &CStr) -> io::Result<()> {
-    let gone = |e: io::Error| {
-        if e.kind() == io::ErrorKind::NotFound {
-            Ok(())
-        } else {
-            Err(e)
-        }
-    };
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: valid pointers; the status is read only after the call succeeded.
-    if unsafe {
-        libc::fstatat(
-            parent,
-            name.as_ptr(),
-            st.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        return gone(io::Error::last_os_error());
-    }
-    let is_dir = unsafe { st.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFDIR;
-    if !is_dir {
-        // SAFETY: valid descriptor and C string.
-        return if unsafe { libc::unlinkat(parent, name.as_ptr(), 0) } == 0 {
-            Ok(())
-        } else {
-            gone(io::Error::last_os_error())
-        };
-    }
-    let dir = match openat(
-        parent,
-        name,
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        0,
-    ) {
-        Ok(dir) => dir,
-        Err(e) => return gone(e),
-    };
-    // Needed to list and to empty it. Fails on a folder that is not ours, and then the
-    // listing below reports the real problem.
-    let _ = fchmod(dir.as_raw_fd(), 0o700);
-    let mut first_error = None;
-    for child in list(&dir)? {
-        if let Err(e) = remove_at(dir.as_raw_fd(), &child) {
-            first_error.get_or_insert(e);
-        }
-    }
-    drop(dir);
-    if let Some(e) = first_error {
-        return Err(e);
-    }
-    // SAFETY: valid descriptor and C string.
-    if unsafe { libc::unlinkat(parent, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
-        return gone(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn list(dir: &OwnedFd) -> io::Result<Vec<CString>> {
-    // SAFETY: the duplicate is handed to `fdopendir`, which owns it from then on and
-    // closes it with `closedir`.
-    let copy = unsafe { libc::dup(dir.as_raw_fd()) };
-    if copy < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let stream = unsafe { libc::fdopendir(copy) };
-    if stream.is_null() {
-        let error = io::Error::last_os_error();
-        unsafe { libc::close(copy) };
-        return Err(error);
-    }
-    let mut names = Vec::new();
-    loop {
-        // SAFETY: `stream` is open. The entry is valid until the next call and is copied.
-        let entry = unsafe { libc::readdir(stream) };
-        if entry.is_null() {
-            break;
-        }
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        if name.to_bytes() != b"." && name.to_bytes() != b".." {
-            names.push(name.to_owned());
-        }
-    }
-    unsafe { libc::closedir(stream) };
-    Ok(names)
-}
+#[cfg(test)]
+mod tests;

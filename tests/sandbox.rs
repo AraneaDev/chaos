@@ -18,9 +18,14 @@ struct World {
 
 impl World {
     fn new() -> World {
-        let tmp = TempDir::new().unwrap();
+        // Short on purpose: a socket path in the runtime folder is limited to about 100
+        // bytes on macOS, and the default temporary folder there is far longer.
+        let tmp = tempfile::Builder::new()
+            .prefix("c")
+            .tempdir_in("/tmp")
+            .unwrap();
         let base = tmp.path().canonicalize().unwrap();
-        let cache = base.join("cache");
+        let cache = base.join("k");
         fs::create_dir_all(base.join("repo")).unwrap();
         World {
             _tmp: tmp,
@@ -127,50 +132,67 @@ fn copies_files_and_modes() {
     assert_eq!(fingerprint(&w.repo()), before);
 }
 
+const ALWAYS_LEFT_OUT: [&str; 9] = [
+    ".git",
+    ".hg",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+];
+
 #[test]
 fn leaves_out_the_listed_folders() {
     let w = World::new();
     let project = w.default_project();
-    for dir in [
-        ".git",
-        ".hg",
-        "venv",
-        ".venv",
-        "node_modules",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        ".tox",
-        ".nox",
-        "target",
-        "pkg/__pycache__",
-        "deep/er/node_modules",
-        "mine",
-    ] {
+    for dir in ALWAYS_LEFT_OUT {
         w.write(&format!("repo/{dir}/f.txt"), "x");
     }
+    w.write("repo/pkg/__pycache__/f.txt", "x");
+    w.write("repo/deep/er/node_modules/f.txt", "x");
+    w.write("repo/mine/f.txt", "x");
     let sandbox = w.create(&project, &["mine"]);
-    for gone in [
-        ".git",
-        ".hg",
-        "venv",
-        ".venv",
-        "node_modules",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        ".tox",
-        ".nox",
-        "target",
-        "pkg/__pycache__",
-        "deep/er/node_modules",
-        "mine",
-    ] {
+    for dir in ALWAYS_LEFT_OUT {
+        assert!(!sandbox.root().join(dir).exists(), "{dir}");
+    }
+    for gone in ["pkg/__pycache__", "deep/er/node_modules", "mine"] {
         assert!(!sandbox.root().join(gone).exists(), "{gone}");
     }
     assert!(sandbox.root().join("deep/er").is_dir());
+}
+
+#[test]
+fn environments_and_build_folders_are_recognised_by_what_they_hold() {
+    let w = World::new();
+    let project = w.default_project();
+    // Left out: a folder with pyvenv.cfg whatever its name, and a target with a cache tag.
+    w.write("repo/.venv/pyvenv.cfg", "home = /usr\n");
+    w.write("repo/envs/py314/pyvenv.cfg", "home = /usr\n");
+    w.write("repo/envs/py314/lib/x.py", "x");
+    w.write(
+        "repo/target/CACHEDIR.TAG",
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    );
+    w.write("repo/target/debug/out", "x");
+    // Copied: the same names as packages.
+    w.write("repo/myapp/target/__init__.py", "t = 1\n");
+    w.write("repo/myapp/venv/__init__.py", "v = 1\n");
+    w.write("repo/myapp/.venv/__init__.py", "v = 1\n");
+    let sandbox = w.create(&project, &[]);
+    for gone in [".venv", "envs/py314", "target"] {
+        assert!(!sandbox.root().join(gone).exists(), "{gone}");
+    }
+    assert!(sandbox.root().join("envs").is_dir());
+    for kept in [
+        "myapp/target/__init__.py",
+        "myapp/venv/__init__.py",
+        "myapp/.venv/__init__.py",
+    ] {
+        assert!(sandbox.root().join(kept).exists(), "{kept}");
+    }
 }
 
 #[test]
@@ -322,7 +344,10 @@ fn links_to_their_own_parents_are_not_followed() {
 fn links_to_folders_that_are_not_copied_point_to_the_original() {
     let w = World::new();
     let project = w.default_project();
+    w.write("repo/.venv/pyvenv.cfg", "home = /usr\n");
     w.write("repo/.venv/lib/site.py", "s");
+    w.write("repo/node_modules/dep/index.js", "j");
+    symlink("node_modules/dep", w.repo().join("dep")).unwrap();
     symlink(".venv/lib", w.repo().join("libs_rel")).unwrap();
     symlink(w.repo().join(".venv"), w.repo().join("libs_abs")).unwrap();
     let sandbox = w.create(&project, &[]);
@@ -334,6 +359,10 @@ fn links_to_folders_that_are_not_copied_point_to_the_original() {
     assert_eq!(
         sandbox.root().join("libs_abs").canonicalize().unwrap(),
         original
+    );
+    assert_eq!(
+        sandbox.root().join("dep").canonicalize().unwrap(),
+        w.repo().join("node_modules/dep").canonicalize().unwrap()
     );
 }
 
@@ -347,6 +376,7 @@ fn replacing_a_file_never_changes_the_original() {
     symlink(w.base.join("shared.py"), w.repo().join("out.py")).unwrap();
     w.write("shared.py", "outside\n");
     symlink(".venv/lib", w.repo().join("viaenv")).unwrap();
+    w.write("repo/.venv/pyvenv.cfg", "home = /usr\n");
     w.write("repo/.venv/lib/e.py", "env\n");
     let before_repo = fingerprint(&w.repo());
     let before_shared = fs::read(w.base.join("shared.py")).unwrap();
@@ -478,6 +508,10 @@ fn a_runtime_path_too_long_for_a_socket_is_refused_with_a_clear_message() {
     let text = error.to_string();
     assert!(text.contains("socket"), "{text}");
     assert!(text.contains("XDG_CACHE_HOME"), "{text}");
+    assert!(
+        !text.contains("chaos-cache"),
+        "no fixed folder is recommended: {text}"
+    );
     // Nothing is left behind.
     let leftovers = fs::read_dir(long.join("chaos/sandboxes"))
         .map(|d| d.count())
@@ -490,8 +524,15 @@ fn a_socket_path_stays_within_the_limit() {
     let w = World::new();
     let project = w.default_project();
     let sandbox = w.create(&project, &[]);
-    let socket = sandbox.runtime_dir().join("w00.sock");
-    assert!(socket.as_os_str().len() < 100, "{socket:?}");
+    let socket = sandbox.socket_path("w00.sock").unwrap();
+    assert!(socket.as_os_str().len() <= 100, "{socket:?}");
+    assert!(socket.starts_with(sandbox.runtime_dir()));
+    let text = sandbox
+        .socket_path(&"n".repeat(200))
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains("socket"), "{text}");
+    assert!(!text.contains("chaos-cache"), "{text}");
 }
 
 #[test]
@@ -500,7 +541,7 @@ fn skips_sockets_fifos_and_reports_unreadable_files() {
     let project = w.default_project();
     let _listener = std::os::unix::net::UnixListener::bind(w.repo().join("s.sock")).unwrap();
     let fifo = std::ffi::CString::new(w.repo().join("pipe").to_str().unwrap()).unwrap();
-    assert_eq!(unsafe { libc_mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
     w.write("repo/ok.txt", "fine");
     let sandbox = w.create(&project, &[]);
     assert!(!sandbox.root().join("s.sock").exists());
@@ -509,14 +550,9 @@ fn skips_sockets_fifos_and_reports_unreadable_files() {
     assert!(sandbox.root().join("ok.txt").exists());
 }
 
-unsafe extern "C" {
-    #[link_name = "mkfifo"]
-    fn libc_mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
-}
-
 #[test]
 fn an_unreadable_file_is_an_error_that_names_it() {
-    if unsafe { geteuid() } == 0 {
+    if unsafe { libc::geteuid() } == 0 {
         return;
     }
     let w = World::new();
@@ -530,10 +566,6 @@ fn an_unreadable_file_is_an_error_that_names_it() {
     assert_eq!(leftovers, 0);
 }
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
-
 #[test]
 fn the_audited_file_must_be_in_the_copy() {
     let w = World::new();
@@ -542,6 +574,7 @@ fn the_audited_file_must_be_in_the_copy() {
     let text = error.to_string();
     assert!(text.contains("mod.py"), "{text}");
     assert!(text.contains("exclude"), "{text}");
+    w.write("repo/.venv/pyvenv.cfg", "home = /usr\n");
     w.write("repo/.venv/x.py", "a");
     let in_venv = w.project("repo", "repo/.venv/x.py");
     let text = w.try_create(&in_venv, &[]).err().unwrap().to_string();
@@ -567,34 +600,95 @@ fn spawn_and_finish() -> u32 {
     pid
 }
 
+/// A leftover sandbox: the folder, and the lock file that marks it as one of Chaos.
+fn leftover(w: &World, name: &str) -> PathBuf {
+    let folder = sandbox_dir(w).join(name);
+    fs::create_dir_all(folder.join("p/sub")).unwrap();
+    fs::write(folder.join("p/sub/f"), "x").unwrap();
+    fs::write(folder.join("lock"), "").unwrap();
+    folder
+}
+
+/// Holds the lock a running sandbox holds, until the file is dropped.
+fn hold_lock(folder: &Path) -> fs::File {
+    let file = fs::File::open(folder.join("lock")).unwrap();
+    use std::os::fd::AsRawFd;
+    assert_eq!(
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    file
+}
+
 #[test]
-fn deletes_sandboxes_of_dead_processes() {
+fn deletes_sandboxes_nobody_holds_the_lock_of() {
     let w = World::new();
     let project = w.default_project();
     let dead = spawn_and_finish();
-    let stale = sandbox_dir(&w).join(format!("{dead}-0a1b2c3d"));
-    fs::create_dir_all(stale.join("p/sub")).unwrap();
-    fs::write(stale.join("p/sub/f"), "x").unwrap();
+    let stale = leftover(&w, &format!("{dead}-0a1b2c3d"));
     fs::set_permissions(stale.join("p/sub"), fs::Permissions::from_mode(0o500)).unwrap();
     let _sandbox = w.create(&project, &[]);
     assert!(!stale.exists());
 }
 
 #[test]
-fn keeps_sandboxes_of_living_processes() {
+fn keeps_sandboxes_that_are_in_use_whatever_their_pid() {
     let w = World::new();
     let project = w.default_project();
-    let mut alive = std::process::Command::new("sleep")
+    let dead = spawn_and_finish();
+    // The pid is gone, but somebody holds the lock: it is in use.
+    let theirs = leftover(&w, &format!("{dead}-0a1b2c3d"));
+    let lock = hold_lock(&theirs);
+    let _sandbox = w.create(&project, &[]);
+    let survived = theirs.join("p/sub/f").exists();
+    drop(lock);
+    assert!(survived);
+}
+
+#[test]
+fn a_running_process_cleans_its_own_leftovers_but_not_its_live_sandboxes() {
+    let w = World::new();
+    let project = w.default_project();
+    let first = w.create(&project, &[]);
+    let mine = leftover(&w, &format!("{}-0badcafe", std::process::id()));
+    let second = w.create(&project, &[]);
+    assert!(!mine.exists());
+    assert!(first.root().join("pkg/mod.py").exists());
+    assert!(second.root().join("pkg/mod.py").exists());
+}
+
+#[test]
+fn the_lock_is_not_inherited_by_child_processes() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let w = World::new();
+    let project = w.default_project();
+    let sandbox = w.create(&project, &[]);
+    let mut child = std::process::Command::new("sleep")
         .arg("30")
         .spawn()
         .unwrap();
-    let theirs = sandbox_dir(&w).join(format!("{}-0a1b2c3d", alive.id()));
-    fs::create_dir_all(theirs.join("p")).unwrap();
+    let held = fs::read_dir(format!("/proc/{}/fd", child.id()))
+        .unwrap()
+        .filter_map(|e| fs::read_link(e.unwrap().path()).ok())
+        .any(|target| target.starts_with(sandbox.runtime_dir().parent().unwrap()));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!held, "the child holds a file of the sandbox");
+}
+
+#[test]
+fn a_folder_without_the_marker_is_never_deleted() {
+    let w = World::new();
+    let project = w.default_project();
+    let dead = spawn_and_finish();
+    // Matches the name pattern, but is somebody's backup, not a sandbox.
+    let backup = sandbox_dir(&w).join(format!("{dead}-12345678"));
+    fs::create_dir_all(&backup).unwrap();
+    fs::write(backup.join("important"), "x").unwrap();
     let _sandbox = w.create(&project, &[]);
-    let survived = theirs.exists();
-    alive.kill().unwrap();
-    alive.wait().unwrap();
-    assert!(survived);
+    assert!(backup.join("important").exists());
 }
 
 #[test]
@@ -611,27 +705,31 @@ fn cleanup_only_touches_matching_folders_and_never_follows_links() {
         folder.join(format!("{dead}-deadbeef")),
     )
     .unwrap();
-    // A folder with a name that does not match, and one that holds a link inside.
-    fs::create_dir_all(folder.join("notes")).unwrap();
-    fs::create_dir_all(folder.join(format!("{dead}-cafef00d/p"))).unwrap();
-    symlink(
-        w.base.join("precious"),
-        folder.join(format!("{dead}-cafef00d/p/l")),
-    )
-    .unwrap();
-    fs::create_dir_all(folder.join(format!("{dead}-ZZZZ"))).unwrap();
-    fs::create_dir_all(folder.join(format!("{dead}"))).unwrap();
-    fs::create_dir_all(folder.join("0-12345678")).unwrap();
+    // Folders with names that do not match, and one that holds a link inside.
+    for odd in [
+        "notes".to_string(),
+        format!("{dead}-ZZZZ"),
+        format!("{dead}"),
+        // Matches the pattern, but holds no lock file: somebody's backup.
+        "20251212-12345678".into(),
+    ] {
+        let dir = leftover(&w, &odd);
+        if odd == "20251212-12345678" {
+            fs::remove_file(dir.join("lock")).unwrap();
+        }
+    }
+    let stale = leftover(&w, &format!("{dead}-cafef00d"));
+    symlink(w.base.join("precious"), stale.join("p/l")).unwrap();
     let _sandbox = w.create(&project, &[]);
     assert!(precious.exists());
-    assert!(folder.join("notes").exists());
-    assert!(folder.join(format!("{dead}-ZZZZ")).exists());
-    assert!(folder.join(format!("{dead}")).exists());
-    assert!(folder.join("0-12345678").exists());
+    assert!(folder.join("notes/lock").exists());
+    assert!(folder.join("20251212-12345678/p/sub/f").exists());
+    assert!(folder.join(format!("{dead}-ZZZZ/lock")).exists());
+    assert!(folder.join(format!("{dead}/lock")).exists());
     // The matching link is not a folder, so it is left alone.
     assert!(fs::symlink_metadata(folder.join(format!("{dead}-deadbeef"))).is_ok());
     // The matching folder is deleted, and the link inside went without its target.
-    assert!(!folder.join(format!("{dead}-cafef00d")).exists());
+    assert!(!stale.exists());
 }
 
 #[test]
@@ -639,20 +737,255 @@ fn two_processes_may_clean_at_the_same_time() {
     let w = World::new();
     let project = w.default_project();
     let dead = spawn_and_finish();
-    let folder = sandbox_dir(&w);
     for i in 0..40 {
-        let stale = folder.join(format!("{dead}-{i:08x}"));
-        fs::create_dir_all(stale.join("p/a/b")).unwrap();
-        fs::write(stale.join("p/a/b/f"), "x").unwrap();
+        leftover(&w, &format!("{dead}-{i:08x}"));
     }
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 let sandbox = Sandbox::create_in(&project, &[], &w.cache).unwrap();
                 assert!(sandbox.root().join("pkg/mod.py").exists());
+                // Hold on, so the others see it in use and cannot take it.
+                std::thread::sleep(std::time::Duration::from_millis(200));
             });
         }
     });
-    let left: Vec<_> = fs::read_dir(&folder).unwrap().collect();
+    let left: Vec<_> = fs::read_dir(sandbox_dir(&w)).unwrap().collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_sandboxes_folder_that_is_a_link_is_refused() {
+    let w = World::new();
+    let project = w.default_project();
+    let backup = w.base.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    let dead = spawn_and_finish();
+    fs::create_dir_all(backup.join(format!("{dead}-12345678"))).unwrap();
+    fs::write(backup.join(format!("{dead}-12345678/lock")), "").unwrap();
+    fs::create_dir_all(w.cache.join("chaos")).unwrap();
+    symlink(&backup, w.cache.join("chaos/sandboxes")).unwrap();
+    let text = w.try_create(&project, &[]).err().unwrap().to_string();
+    assert!(text.contains("sandboxes"), "{text}");
+    assert!(text.contains("link"), "{text}");
+    assert!(backup.join(format!("{dead}-12345678/lock")).exists());
+    // The same for the folder above it.
+    fs::remove_file(w.cache.join("chaos/sandboxes")).unwrap();
+    fs::remove_dir(w.cache.join("chaos")).unwrap();
+    symlink(&backup, w.cache.join("chaos")).unwrap();
+    let text = w.try_create(&project, &[]).err().unwrap().to_string();
+    assert!(text.contains("chaos"), "{text}");
+    assert!(!text.contains("/tmp/chaos-cache"), "{text}");
+}
+
+#[test]
+fn a_sandboxes_folder_others_can_write_to_is_refused() {
+    let w = World::new();
+    let project = w.default_project();
+    fs::create_dir_all(sandbox_dir(&w)).unwrap();
+    fs::set_permissions(sandbox_dir(&w), fs::Permissions::from_mode(0o777)).unwrap();
+    let text = w.try_create(&project, &[]).err().unwrap().to_string();
+    assert!(text.contains("others"), "{text}");
+    fs::set_permissions(sandbox_dir(&w), fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(w.try_create(&project, &[]).is_err());
+    fs::set_permissions(sandbox_dir(&w), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(w.try_create(&project, &[]).is_ok());
+}
+
+#[test]
+fn links_to_files_that_do_not_exist_yet_point_into_the_copy() {
+    let w = World::new();
+    let project = w.default_project();
+    symlink(w.repo().join("out.log"), w.repo().join("abs_log")).unwrap();
+    symlink("out2.log", w.repo().join("rel_log")).unwrap();
+    // A chain of dangling links: first -> second -> a file that does not exist yet.
+    symlink(w.repo().join("out3.log"), w.repo().join("second")).unwrap();
+    symlink("second", w.repo().join("first")).unwrap();
+    // Through a folder that does not exist yet.
+    symlink("later/dir/out4.log", w.repo().join("deep_log")).unwrap();
+    let before = fingerprint(&w.repo());
+    let sandbox = w.create(&project, &[]);
+    fs::write(sandbox.root().join("abs_log"), "a").unwrap();
+    fs::write(sandbox.root().join("rel_log"), "b").unwrap();
+    fs::write(sandbox.root().join("first"), "c").unwrap();
+    assert!(fs::write(sandbox.root().join("deep_log"), "d").is_err());
+    assert_eq!(fingerprint(&w.repo()), before);
+    for name in ["out.log", "out2.log", "out3.log"] {
+        assert!(sandbox.root().join(name).is_file(), "{name}");
+        assert!(!w.repo().join(name).exists(), "{name}");
+    }
+}
+
+#[test]
+fn links_to_project_folders_that_are_not_copied_cannot_reach_the_original() {
+    let w = World::new();
+    let project = w.default_project();
+    w.write("repo/mine/data.txt", "d");
+    w.write("repo/.git/HEAD", "ref");
+    w.write("repo/.pytest_cache/v/x", "c");
+    symlink("mine/data.txt", w.repo().join("to_excluded")).unwrap();
+    symlink(".git/HEAD", w.repo().join("to_git")).unwrap();
+    symlink(
+        w.repo().join(".pytest_cache/v/x"),
+        w.repo().join("to_cache"),
+    )
+    .unwrap();
+    let before = fingerprint(&w.repo());
+    let sandbox = w.create(&project, &["mine"]);
+    for link in ["to_excluded", "to_git", "to_cache"] {
+        let path = sandbox.root().join(link);
+        let target = fs::read_link(&path).unwrap();
+        let resolved = path.parent().unwrap().join(target);
+        assert!(
+            resolved.starts_with(sandbox.root()),
+            "{link} -> {resolved:?}"
+        );
+        assert!(fs::write(&path, "overwritten").is_err(), "{link}");
+    }
+    assert_eq!(fingerprint(&w.repo()), before);
+}
+
+#[test]
+fn a_folder_without_any_permission_is_deleted() {
+    let w = World::new();
+    let project = w.default_project();
+    let sandbox = w.create(&project, &[]);
+    let folder = sandbox.runtime_dir().parent().unwrap().to_path_buf();
+    fs::create_dir_all(sandbox.root().join("sealed/inner")).unwrap();
+    fs::write(sandbox.root().join("sealed/inner/f"), "x").unwrap();
+    fs::set_permissions(
+        sandbox.root().join("sealed/inner"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    fs::set_permissions(
+        sandbox.root().join("sealed"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    drop(sandbox);
+    assert!(!folder.exists());
+}
+
+/// Runs the deep tree in a process that may hold only 200 descriptors, so a deletion that
+/// keeps one open per level fails however high the limit of the test process is.
+#[test]
+fn a_very_deep_tree_is_deleted() {
+    if std::env::var_os("CHAOS_DEEP_CHILD").is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "ulimit -n 200 && exec \"$0\" --exact deep_body --nocapture",
+        ])
+        .arg(exe)
+        .env("CHAOS_DEEP_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn deep_body() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    if std::env::var_os("CHAOS_DEEP_CHILD").is_none() {
+        return;
+    }
+    let w = World::new();
+    let project = w.default_project();
+    let sandbox = w.create(&project, &[]);
+    let folder = sandbox.runtime_dir().parent().unwrap().to_path_buf();
+    let top = std::ffi::CString::new(sandbox.root().join("deep").to_str().unwrap()).unwrap();
+    unsafe { libc::mkdir(top.as_ptr(), 0o755) };
+    let start = unsafe { libc::open(top.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+    let mut fd = unsafe { OwnedFd::from_raw_fd(start) };
+    let name = std::ffi::CString::new("d").unwrap();
+    for _ in 0..1100 {
+        assert_eq!(
+            unsafe { libc::mkdirat(fd.as_raw_fd(), name.as_ptr(), 0o755) },
+            0
+        );
+        let next = unsafe {
+            libc::openat(
+                fd.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY,
+            )
+        };
+        assert!(next >= 0);
+        fd = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+    drop(fd);
+    drop(sandbox);
+    assert!(!folder.exists());
+}
+
+#[test]
+fn deleting_never_enters_a_mount() {
+    if std::env::var_os("CHAOS_NS_CHILD").is_some() {
+        return;
+    }
+    let probe = std::process::Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "true"])
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !probe.is_ok_and(|s| s.success()) {
+        eprintln!("SKIPPED deleting_never_enters_a_mount: no unprivileged user namespaces here");
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount"])
+        .arg(exe)
+        .args(["--exact", "mount_body", "--nocapture", "--test-threads=1"])
+        .env("CHAOS_NS_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Runs inside the namespace of `deleting_never_enters_a_mount`, where this process may
+/// bind mount. A bind mount shares the file system and the device number of its
+/// surroundings, so only the mount itself tells it apart.
+#[test]
+fn mount_body() {
+    if std::env::var_os("CHAOS_NS_CHILD").is_none() {
+        return;
+    }
+    let w = World::new();
+    let project = w.default_project();
+    let precious = w.write("precious/keep.txt", "keep");
+    let sandbox = w.create(&project, &[]);
+    let folder = sandbox.runtime_dir().parent().unwrap().to_path_buf();
+    let mount_point = sandbox.root().join("mnt");
+    fs::create_dir(&mount_point).unwrap();
+    let from = std::ffi::CString::new(w.base.join("precious").to_str().unwrap()).unwrap();
+    let to = std::ffi::CString::new(mount_point.to_str().unwrap()).unwrap();
+    let status = unsafe {
+        libc::mount(
+            from.as_ptr(),
+            to.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+    drop(sandbox);
+    assert!(precious.exists(), "the mounted folder was emptied");
+    // Left in place, for somebody to look at.
+    assert!(folder.exists());
+    let _ = unsafe { libc::umount2(to.as_ptr(), libc::MNT_DETACH) };
 }
