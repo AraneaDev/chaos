@@ -4,6 +4,7 @@
 //! with text inserted, so formatting, comments and unusual syntax survive.
 
 use super::find::is_string_statement;
+use super::parse::{NoStack, on_big_stack};
 use crate::mutant::{Mutant, Mutator, Place, Span};
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
@@ -41,6 +42,8 @@ const SWITCH_BRACKETS: usize = 2;
 
 /// Puts `mutants` into `source`. Both must come from the same `find_mutants` call.
 ///
+/// Gives an error when no thread with enough stack for the work can be made.
+///
 /// # Panics
 ///
 /// When `source` is not valid Python, which `find_mutants` would have refused.
@@ -49,10 +52,8 @@ pub fn instrument(
     mutants: &[Mutant],
     token: &str,
     runtime_dir: &Path,
-) -> Instrumented {
-    // `find_mutants` has already run on such a thread, so another one can be made.
-    crate::python::parse::on_big_stack(|| instrument_in(source, mutants, token, runtime_dir))
-        .expect("a thread with a large stack can be made")
+) -> Result<Instrumented, NoStack> {
+    on_big_stack(|| instrument_in(source, mutants, token, runtime_dir))
 }
 
 fn instrument_in(

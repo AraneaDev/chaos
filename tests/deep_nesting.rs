@@ -63,6 +63,7 @@ fn the_deepest_shapes_that_are_let_through_do_not_overflow() {
         format!("x = a{}\n", ".b".repeat(11_900)),
         format!("x = {}1\n", "not ".repeat(3_000)),
         format!("x = {}1\n", "-".repeat(11_900)),
+        format!("x = {}1\n", "lambda a,b:".repeat(11_900)),
         elifs,
         nested,
         in_f_strings,
@@ -75,7 +76,8 @@ fn the_deepest_shapes_that_are_let_through_do_not_overflow() {
             &found.mutants,
             "token",
             std::path::Path::new("/tmp/r"),
-        );
+        )
+        .unwrap();
         assert!(!out.source.is_empty());
     }
 }
@@ -83,6 +85,59 @@ fn the_deepest_shapes_that_are_let_through_do_not_overflow() {
 #[test]
 fn a_million_lambdas_are_refused() {
     refuses(&format!("x = {}1\n", "lambda:".repeat(1_000_000)));
+}
+
+#[test]
+fn lambdas_with_parameters_are_refused_too() {
+    refuses(&format!("x = {}1\n", "lambda a,b:".repeat(600_000)));
+    refuses(&format!("x = [{}1]\n", "lambda a,b:".repeat(600_000)));
+}
+
+#[test]
+fn long_chains_of_shifts_are_refused() {
+    refuses(&format!("x = 1{}\n", "<<1".repeat(600_000)));
+    refuses(&format!("x = 1{}\n", ">>1".repeat(600_000)));
+}
+
+#[test]
+fn brackets_inside_a_template_string_are_refused() {
+    for prefix in ["t", "T", "rt", "tR"] {
+        refuses(&format!(
+            "x = {prefix}\"{{{}1{}}}\"\n",
+            "[".repeat(600_000),
+            "]".repeat(600_000)
+        ));
+    }
+}
+
+#[test]
+fn a_backslash_does_not_hide_a_field_of_an_f_string() {
+    for prefix in ["f", "rf"] {
+        refuses(&format!(
+            "x = {prefix}\"\\{{{}1{}}}\"\n",
+            "[".repeat(600_000),
+            "]".repeat(600_000)
+        ));
+    }
+}
+
+#[test]
+fn usual_code_with_the_same_parts_is_accepted() {
+    let lambdas: String = (0..20_000)
+        .map(|i| format!("    lambda a, b={i}: a << b >> 1,\n"))
+        .collect();
+    let keys: String = (0..20_000)
+        .map(|i| format!("    'k{i}': lambda a, b: a + b,\n"))
+        .collect();
+    for source in [
+        format!("F = [\n{lambdas}]\n"),
+        format!("F = {{\n{keys}}}\n"),
+        "x = 1\ny = f\"\\{x}\" + rf\"\\{x}\\\"\" + f\"\\\\{x}\\N{EM DASH}\"\n".to_string(),
+        "z = 1 if\"{\" else 2\n".to_string(),
+    ] {
+        let found = find_mutants(&source, &FindOptions::default());
+        assert!(found.is_ok(), "{found:?}");
+    }
 }
 
 #[test]
@@ -132,7 +187,8 @@ fn the_shapes_that_python_compiles_are_accepted_also_on_a_small_stack() {
                     &found.mutants,
                     "token",
                     std::path::Path::new("/tmp/r"),
-                );
+                )
+                .unwrap();
                 assert!(!out.source.is_empty());
             }
         })

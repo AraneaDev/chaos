@@ -4,6 +4,7 @@
 //! before those of its children. A stable sort by start offset then gives the order
 //! "by start position, outer before inner", and ids follow that order.
 
+use super::parse::{NoStack, STACK_BYTES, on_stack};
 use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
@@ -38,20 +39,40 @@ impl std::fmt::Display for SyntaxFailure {
 
 impl std::error::Error for SyntaxFailure {}
 
+/// Why there are no mutants for a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FindError {
+    Syntax(SyntaxFailure),
+    /// Says nothing about the file: this machine has no room for the thread that reads it.
+    NoStack(NoStack),
+}
+
+impl std::fmt::Display for FindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FindError::Syntax(error) => error.fmt(f),
+            FindError::NoStack(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for FindError {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
     pub mutants: Vec<Mutant>,
     pub skipped: Vec<Skipped>,
 }
 
-pub fn find_mutants(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> {
-    // The parser and the walk recurse, so they run where the stack has room for it.
-    crate::python::parse::on_big_stack(|| find_in(source, options)).map_err(|error| {
-        SyntaxFailure {
-            line: 1,
-            message: error.to_string(),
-        }
-    })?
+pub fn find_mutants(source: &str, options: &FindOptions) -> Result<Found, FindError> {
+    find_on_stack(STACK_BYTES, source, options)
+}
+
+/// The parser and the walk recurse, so they run where the stack has room for it.
+fn find_on_stack(bytes: usize, source: &str, options: &FindOptions) -> Result<Found, FindError> {
+    on_stack(bytes, || find_in(source, options))
+        .map_err(FindError::NoStack)?
+        .map_err(FindError::Syntax)
 }
 
 fn find_in(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> {
@@ -868,7 +889,23 @@ mod tests {
     };
     use ruff_python_ast::Expr;
 
-    fn find(src: &str) -> Result<Found, SyntaxFailure> {
+    #[test]
+    fn no_room_for_a_thread_is_not_a_syntax_error() {
+        // A stack of 2^50 bytes cannot be made.
+        let error = find_on_stack(1 << 50, "a = 1 + 1\n", &FindOptions::default()).unwrap_err();
+        assert_eq!(error, FindError::NoStack(NoStack));
+        assert!(!error.to_string().contains("syntax"), "{error}");
+    }
+
+    /// The line of the syntax error in `src`.
+    fn error_line(src: &str) -> u32 {
+        match find(src) {
+            Err(FindError::Syntax(error)) => error.line,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn find(src: &str) -> Result<Found, FindError> {
         find_mutants(src, &FindOptions::default())
     }
     fn all(src: &str) -> Vec<Mutant> {
@@ -1009,7 +1046,7 @@ mod tests {
     }
     #[test]
     fn syntax_error_names_the_line() {
-        assert_eq!(find("a = 1\nb = = 2\n").unwrap_err().line, 2);
+        assert_eq!(error_line("a = 1\nb = = 2\n"), 2);
     }
 
     // Arithmetic and assignment.
@@ -1462,7 +1499,9 @@ mod tests {
     }
     #[test]
     fn syntax_error_carries_a_message() {
-        let e = find("def f(:\n").unwrap_err();
+        let Err(FindError::Syntax(e)) = find("def f(:\n") else {
+            panic!("accepted");
+        };
         assert_eq!(e.line, 1);
         assert!(!e.message.is_empty());
     }

@@ -61,7 +61,11 @@ pub fn on_big_stack<R: Send>(work: impl FnOnce() -> R + Send) -> Result<R, NoSta
     on_stack(STACK_BYTES, work)
 }
 
-fn on_stack<R: Send>(bytes: usize, work: impl FnOnce() -> R + Send) -> Result<R, NoStack> {
+/// `on_big_stack` with another size, so that a failure can be tested.
+pub(super) fn on_stack<R: Send>(
+    bytes: usize,
+    work: impl FnOnce() -> R + Send,
+) -> Result<R, NoStack> {
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .stack_size(bytes)
@@ -89,15 +93,23 @@ fn too_deep(line: usize, what: &str) -> ParseFailure {
     }
 }
 
+/// What has been counted at one level of brackets since the last separator.
+#[derive(Clone, Copy, Default)]
+struct Chain {
+    links: usize,
+    /// `lambda`s whose colon has not come yet. Their commas and colons do not end the chain.
+    lambdas: usize,
+}
+
 /// Where the scan is: inside a bracket, an f-string, or a field of one.
 enum Ctx {
-    /// A bracket, with the links counted before it.
-    Bracket(usize),
-    /// The `{...}` of an f-string, with the links counted before it.
-    Field(usize),
+    /// A bracket, with the chain before it.
+    Bracket(Chain),
+    /// The `{...}` of an f-string, with the chain before it.
+    Field(Chain),
     /// The format spec after the `:` of a field, text until the `}`.
-    Spec(usize),
-    /// The text of an f-string.
+    Spec(Chain),
+    /// The text of an f-string or a t-string.
     FString { quote: u8, triple: bool },
 }
 
@@ -109,11 +121,9 @@ fn check_depth(source: &str) -> Result<(), ParseFailure> {
     let bytes = source.as_bytes();
     let mut line = 1;
     let mut ctx: Vec<Ctx> = Vec::new();
-    // Links since the last separator, and the sum of those of the brackets around.
-    let mut run = 0usize;
+    // The chain here, and the sum of the links of the brackets around.
+    let mut run = Chain::default();
     let mut outer = 0usize;
-    // `lambda`s whose colon has not come yet, which must not end the chain.
-    let mut lambdas = 0usize;
     // `elif` counts of the ladders open at an indent.
     let mut ladders: Vec<(usize, usize)> = Vec::new();
     let mut fresh = true;
@@ -125,12 +135,13 @@ fn check_depth(source: &str) -> Result<(), ParseFailure> {
         if let Some(Ctx::FString { quote, triple }) = ctx.last() {
             let (quote, triple) = (*quote, *triple);
             match b {
-                b'\\' => i += 1,
+                // Never before a brace: `\{` is a backslash and then a field.
+                b'\\' if !matches!(bytes.get(i + 1), Some(b'{' | b'}')) => i += 1,
                 b'{' if bytes.get(i + 1) == Some(&b'{') => i += 1,
                 b'{' => {
-                    outer += run;
+                    outer += run.links;
                     ctx.push(Ctx::Field(run));
-                    run = 0;
+                    run = Chain::default();
                 }
                 b'\n' => {
                     line += 1;
@@ -157,13 +168,13 @@ fn check_depth(source: &str) -> Result<(), ParseFailure> {
             let saved = *saved;
             match b {
                 b'{' => {
-                    outer += run;
+                    outer += run.links;
                     ctx.push(Ctx::Field(run));
-                    run = 0;
+                    run = Chain::default();
                 }
                 b'}' => {
                     ctx.pop();
-                    outer -= saved;
+                    outer -= saved.links;
                     run = saved;
                 }
                 b'\n' => line += 1,
@@ -213,8 +224,7 @@ fn check_depth(source: &str) -> Result<(), ParseFailure> {
             b'\n' => {
                 line += 1;
                 if ctx.is_empty() && prev != b'\\' {
-                    run = 0;
-                    lambdas = 0;
+                    run = Chain::default();
                     fresh = true;
                     column = 0;
                 }
@@ -227,13 +237,7 @@ fn check_depth(source: &str) -> Result<(), ParseFailure> {
             b'\'' | b'"' => {
                 let triple = bytes[i..].starts_with(&[b, b, b]);
                 let quote_len = if triple { 3 } else { 1 };
-                let letters = bytes[..i]
-                    .iter()
-                    .rev()
-                    .take(2)
-                    .take_while(|c| c.is_ascii_alphabetic())
-                    .collect::<Vec<_>>();
-                if letters.iter().any(|c| matches!(c, b'f' | b'F')) {
+                if has_fields(&bytes[..i]) {
                     ctx.push(Ctx::FString { quote: b, triple });
                     if ctx.len() > MAX_BRACKETS {
                         return Err(too_deep(line, "an f-string"));
@@ -260,20 +264,20 @@ fn check_depth(source: &str) -> Result<(), ParseFailure> {
             }
             b'(' | b'[' | b'{' => {
                 if matches!(b, b'(' | b'[') && is_operand_end(prev) {
-                    run += 1;
+                    run.links += 1;
                 }
                 if ctx.len() >= MAX_BRACKETS {
                     return Err(too_deep(line, "a bracket"));
                 }
-                outer += run;
+                outer += run.links;
                 ctx.push(Ctx::Bracket(run));
-                run = 0;
+                run = Chain::default();
             }
             b')' | b']' | b'}' => {
                 if let Some(Ctx::Bracket(saved) | Ctx::Field(saved)) = ctx.last() {
                     let saved = *saved;
                     ctx.pop();
-                    outer -= saved;
+                    outer -= saved.links;
                     run = saved;
                 }
             }
@@ -282,17 +286,19 @@ fn check_depth(source: &str) -> Result<(), ParseFailure> {
                     ctx.push(Ctx::Spec(saved));
                 }
             }
-            b':' | b'=' if ctx.is_empty() => {
-                if b == b':' && lambdas > 0 {
-                    lambdas -= 1;
-                } else if lambdas == 0 {
-                    run = 0;
-                }
+            b':' if run.lambdas > 0 => run.lambdas -= 1,
+            b':' | b'=' if ctx.is_empty() && run.lambdas == 0 => run.links = 0,
+            b',' if run.lambdas > 0 => {}
+            b',' | b';' => run.links = 0,
+            b'<' | b'>' if bytes.get(i + 1) == Some(&b) => {
+                run.links += 1;
+                i += 1;
             }
-            b',' | b';' => run = 0,
-            b'+' | b'-' | b'*' | b'/' | b'%' | b'|' | b'&' | b'^' | b'@' | b'~' => run += 1,
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'|' | b'&' | b'^' | b'@' | b'~' => {
+                run.links += 1;
+            }
             b'.' if is_operand_end(prev) && bytes.get(i + 1).is_some_and(|c| is_name(*c)) => {
-                run += 1;
+                run.links += 1;
             }
             c if is_name(c) => {
                 let start = i;
@@ -301,16 +307,14 @@ fn check_depth(source: &str) -> Result<(), ParseFailure> {
                 }
                 match &bytes[start..=i] {
                     b"lambda" => {
-                        run += 1;
-                        if ctx.is_empty() {
-                            lambdas += 1;
-                        }
+                        run.links += 1;
+                        run.lambdas += 1;
                     }
-                    b"not" | b"await" | b"else" => run += 1,
+                    b"not" | b"await" | b"else" => run.links += 1,
                     _ => {}
                 }
                 prev = b'a';
-                if outer + run > MAX_LINKS {
+                if outer + run.links > MAX_LINKS {
                     return Err(too_deep(line, "an expression"));
                 }
                 i += 1;
@@ -318,7 +322,7 @@ fn check_depth(source: &str) -> Result<(), ParseFailure> {
             }
             _ => {}
         }
-        if outer + run > MAX_LINKS {
+        if outer + run.links > MAX_LINKS {
             return Err(too_deep(line, "an expression"));
         }
         if !b.is_ascii_whitespace() {
@@ -327,6 +331,13 @@ fn check_depth(source: &str) -> Result<(), ParseFailure> {
         i += 1;
     }
     Ok(())
+}
+
+/// Whether the quote after `before` starts an f-string or a t-string.
+fn has_fields(before: &[u8]) -> bool {
+    let letters = before.iter().rev().take_while(|c| is_name(**c)).count();
+    let prefix = before[before.len() - letters..].to_ascii_lowercase();
+    matches!(&prefix[..], b"f" | b"rf" | b"fr" | b"t" | b"rt" | b"tr")
 }
 
 fn is_name(b: u8) -> bool {

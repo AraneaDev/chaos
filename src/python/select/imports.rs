@@ -4,6 +4,7 @@
 use crate::python::parse::parse;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, FStringPartRef, InterpolatedStringElement, Stmt};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -255,7 +256,9 @@ impl Collector<'_, '_> {
         if self.depth >= MAX_CODE_DEPTH || text.len() > MAX_CODE_LEN || !text.contains("import ") {
             return;
         }
-        let Ok(parsed) = parse(text) else { return };
+        let Ok(parsed) = parse(&without_indent(text)) else {
+            return;
+        };
         let mut inner = Collector {
             known: self.known,
             refs: Vec::new(),
@@ -276,6 +279,28 @@ impl Collector<'_, '_> {
             _ => self.all = All::Unreadable,
         }
     }
+}
+
+/// `text` without the spaces and tabs that all its lines start with, as `textwrap.dedent`
+/// and `inspect.cleandoc` leave it. Lines with nothing else on them do not count.
+fn without_indent(text: &str) -> Cow<'_, str> {
+    let indent = |line: &str| line.len() - line.trim_start_matches([' ', '\t']).len();
+    let mut written = text.lines().filter(|line| !line.trim().is_empty());
+    let Some(first) = written.next() else {
+        return Cow::Borrowed(text);
+    };
+    let mut common = &first[..indent(first)];
+    for line in written {
+        let same = common.bytes().zip(line.bytes()).take_while(|(a, b)| a == b);
+        common = &common[..same.count()];
+    }
+    if common.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let lines = text
+        .lines()
+        .map(|line| line.strip_prefix(common).unwrap_or(""));
+    Cow::Owned(lines.collect::<Vec<_>>().join("\n"))
 }
 
 fn is_name(target: &Expr, wanted: &str) -> bool {

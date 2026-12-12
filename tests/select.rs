@@ -317,6 +317,10 @@ const CASES: &[Case] = &[
                 "tests/test_c.py",
                 "import subprocess, sys\n\ndef test_c():\n    subprocess.run([sys.executable, '-c', 'import shop.cart'], check=True)\n",
             ),
+            (
+                "tests/test_indented.py",
+                "import subprocess, sys, textwrap\n\ndef test_i():\n    code = textwrap.dedent(\"\"\"\n        import shop.cart\n\n        if True:\n            print(shop.cart.Y)\n    \"\"\")\n    subprocess.run([sys.executable, '-c', code], check=True)\n",
+            ),
             ("tests/test_plain.py", "def test_p():\n    assert True\n"),
         ],
         audited: &["shop/cart.py"],

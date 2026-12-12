@@ -151,7 +151,7 @@ fn id_in(src: &str, mutator: Mutator, original: &str) -> u32 {
 }
 
 fn instrument_in(src: &str, runtime_dir: &Path) -> Instrumented {
-    instrument(src, &mutants(src), "tok", runtime_dir)
+    instrument(src, &mutants(src), "tok", runtime_dir).unwrap()
 }
 
 fn instr(src: &str) -> Instrumented {
@@ -577,7 +577,7 @@ fn alternatives_that_cannot_stand_in_an_f_string_are_left_out() {
     let in_field: Vec<Mutant> = all.clone();
     for bad in ["\"\"", "'\\n'", "1 # c\n", "(1\n)"] {
         all[0].replacement = bad.to_string();
-        let i = instrument(src, &all, "tok", Path::new("/r"));
+        let i = instrument(src, &all, "tok", Path::new("/r")).unwrap();
         let ids: Vec<u32> = i.left_out.iter().map(|l| l.id).collect();
         assert_eq!(ids, [in_field[0].id], "{bad}");
         assert!(i.source.contains("f\"{a + 1}\""));
@@ -588,6 +588,7 @@ fn alternatives_that_cannot_stand_in_an_f_string_are_left_out() {
     all[1].replacement = "(1\n)".to_string();
     assert!(
         instrument(src, &all, "tok", Path::new("/r"))
+            .unwrap()
             .left_out
             .is_empty()
     );

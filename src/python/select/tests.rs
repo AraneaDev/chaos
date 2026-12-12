@@ -152,6 +152,30 @@ fn relative_imports() {
 }
 
 #[test]
+fn indented_code_in_a_string_counts() {
+    let f = fixture(&[
+        CART,
+        (
+            "tests/test_a.py",
+            "import textwrap\nC = textwrap.dedent('''\n    import shop.cart\n''')\n",
+        ),
+        (
+            "tests/test_b.py",
+            "C = '''\n\t\tif 1:\n\t\t\tfrom shop.cart import total\n\n  \n\t\tx = 1\n\t'''\n",
+        ),
+        // No indent in common, so this is not code that Python can run.
+        (
+            "tests/test_c.py",
+            "C = '''\n\timport shop.cart\n    x = 1\n'''\n",
+        ),
+    ]);
+    assert_eq!(
+        f.select("shop/cart.py"),
+        rings(&[&["tests/test_a.py", "tests/test_b.py"]])
+    );
+}
+
+#[test]
 fn import_inside_a_function_counts() {
     let f = fixture(&[
         CART,

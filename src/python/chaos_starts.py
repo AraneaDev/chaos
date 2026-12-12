@@ -21,7 +21,7 @@ _EVENTS = frozenset(("subprocess.Popen", "os.exec", "os.posix_spawn", "os.system
 _PYTHON = re.compile(r"python[\d.]*t?$")
 _SHELL = re.compile(r"(ba|da|a|z|k|fi|c|tc)?sh$")
 # Programs that start the program in their arguments.
-_WRAPPERS = frozenset(("env", "nice", "nohup", "timeout"))
+_WRAPPERS = frozenset(("env", "nice", "nohup", "timeout", "xargs"))
 # Programs that often start Python without naming it.
 _RUNNERS = frozenset(("make", "just", "uv"))
 
@@ -61,7 +61,7 @@ def _program_escapes(program, words, variables):
     name = os.path.basename(program)
     if _PYTHON.match(name):
         return _is_cut_off(variables) or _ignores_path(words)
-    if name in _WRAPPERS:
+    if name in _WRAPPERS or name in _RUNNERS:
         return _command_escapes(" ".join([name, *words]), variables)
     if not _SHELL.match(name):
         interpreter, options = _interpreter(program, variables)

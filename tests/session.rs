@@ -100,7 +100,7 @@ impl Files {
         let mutants = find_mutants(&source, &FindOptions::default())
             .unwrap()
             .mutants;
-        let instrumented = instrument(&source, &mutants, TOKEN, sandbox.runtime_dir());
+        let instrumented = instrument(&source, &mutants, TOKEN, sandbox.runtime_dir()).unwrap();
         World {
             sandbox,
             project,
@@ -1696,7 +1696,7 @@ def test_cache(cache):
 
 /// Ways to start Python that leave out what Chaos needs to send it to the sandbox.
 const ESCAPES: &str = r##"
-import os, pathlib, subprocess, sys
+import os, pathlib, shutil, subprocess, sys
 import pytest
 import shop.cart
 
@@ -1764,6 +1764,24 @@ def test_shell_script(tmp_path):
 
 def test_env_program():
     subprocess.run(["env", "-i", sys.executable, "-c", "pass"], check=True)
+
+@pytest.mark.parametrize("runner", ["make", "just", "uv"])
+def test_runner(runner, tmp_path):
+    # Any program with this name, since not all of them are on every machine.
+    program = tmp_path / runner
+    shutil.copy(shutil.which("true"), program)
+    subprocess.run([program, "run", "test"], env={"PATH": os.environ["PATH"]}, check=True)
+
+def test_xargs():
+    command = ["xargs", sys.executable, "-c", "pass"]
+    subprocess.run(command, env={"PATH": os.environ["PATH"]}, stdin=subprocess.DEVNULL, check=True)
+
+def test_usual_runners(tmp_path):
+    program = tmp_path / "make"
+    shutil.copy(shutil.which("true"), program)
+    subprocess.run([program, "test"], check=True)
+    subprocess.run(["xargs", sys.executable, "-c", "pass"], stdin=subprocess.DEVNULL, check=True)
+    subprocess.run(["xargs", "true"], env={"PATH": os.environ["PATH"]}, stdin=subprocess.DEVNULL, check=True)
 
 def test_system():
     assert os.system(f"{sys.executable} -I -c pass") == 0
@@ -1837,6 +1855,9 @@ async fn python_that_can_load_the_original_file_is_noticed() {
                 "test_option[-S]",
                 "test_option[-bE]",
                 "test_replaced",
+                "test_runner[just]",
+                "test_runner[make]",
+                "test_runner[uv]",
                 "test_script",
                 "test_shell_command",
                 "test_shell_empty",
@@ -1847,6 +1868,7 @@ async fn python_that_can_load_the_original_file_is_noticed() {
                 "test_shell_variables",
                 "test_spawn",
                 "test_system",
+                "test_xargs",
             ]
         );
     }
