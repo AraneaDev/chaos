@@ -52,8 +52,13 @@ pub enum SessionError {
     Prepare(#[from] io::Error),
     #[error("Cannot start the interpreter {}: {source}", .python.display())]
     Start { python: PathBuf, source: io::Error },
-    #[error("pytest could not load the tests:\n{0}")]
-    Collect(String),
+    #[error("pytest could not load the tests:\n{text}")]
+    Collect {
+        text: String,
+        /// What could not be loaded, as the start of a test id: `tests/test_a.py`, or a
+        /// folder or class.
+        places: Vec<String>,
+    },
     #[error("Cannot read the first message of pytest: {source}. Its output:\n{output}")]
     Unreadable { source: io::Error, output: String },
     #[error("pytest ended before it had loaded the tests ({status}):\n{output}")]
@@ -112,8 +117,27 @@ pub struct Job {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobEnd {
     Done(JobResult),
-    Died { status: String },
-    Stopped,
+    /// The process of the job ended by itself while a test was running.
+    Died {
+        status: String,
+        at: Unfinished,
+    },
+    /// It was cancelled. `at` is `None` when its first test had not started yet.
+    Stopped {
+        at: Option<Unfinished>,
+    },
+    /// The job could not be run, which says nothing about its tests.
+    Failed {
+        reason: String,
+    },
+}
+
+/// How far a job came. The test that was running is the one after `finished`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unfinished {
+    pub finished: Vec<TestResult>,
+    /// As in `JobResult`, for the finished tests.
+    pub lost_process: bool,
 }
 
 pub struct Session {
@@ -199,11 +223,11 @@ impl Session {
         // pytest stop itself and what it started.
         let (main, tests) = match answer {
             Some(Ok((main, Some(MainMessage::Ready(tests))))) => (main, tests),
-            Some(Ok((main, Some(MainMessage::CollectError(text))))) => {
-                pytest.clean_up().await;
+            Some(Ok((main, Some(MainMessage::CollectError { text, places })))) => {
+                pytest.clean_up(CLEAN_UP_TIME).await;
                 drop(main);
                 pytest.end().await;
-                return Err(SessionError::Collect(text));
+                return Err(SessionError::Collect { text, places });
             }
             Some(Err(source)) => {
                 drop(listener);
@@ -247,12 +271,12 @@ impl Session {
     pub async fn run(&self, job: Job, stop: CancellationToken) -> JobEnd {
         // In the waiting process an unknown id would be an error in the middle of a job.
         if let Some(unknown) = job.tests.iter().find(|id| !self.known.contains(*id)) {
-            return JobEnd::Died {
-                status: format!("this session has no test {unknown}"),
+            return JobEnd::Failed {
+                reason: format!("this session has no test {unknown}"),
             };
         }
         if stop.is_cancelled() {
-            return JobEnd::Stopped;
+            return JobEnd::Stopped { at: None };
         }
         let mut running = self.jobs.start(&job);
         let end = tokio::select! {
@@ -260,8 +284,17 @@ impl Session {
             end = running.end() => end,
             _ = stop.cancelled() => {
                 running.cancel();
-                running.end().await;
-                JobEnd::Stopped
+                // A pytest that no longer reacts must not keep Chaos waiting.
+                match tokio::time::timeout(END_TIME, running.end()).await {
+                    Ok(JobEnd::Died { at, .. }) => JobEnd::Stopped { at: Some(at) },
+                    // It had just ended, so there is a result after all.
+                    Ok(JobEnd::Done(result)) => JobEnd::Done(result),
+                    Ok(_) => JobEnd::Stopped { at: None },
+                    Err(_) => {
+                        self.jobs.give_up();
+                        JobEnd::Stopped { at: None }
+                    }
+                }
             }
         };
         // Tests can leave a lot of data. What cannot be deleted goes with the sandbox.
@@ -269,12 +302,22 @@ impl Session {
         end
     }
 
+    /// Whether pytest is gone or no longer reacts, so that no job can run any more.
+    pub fn ended(&self) -> bool {
+        self.jobs.ended()
+    }
+
     /// Lets pytest end in the usual way, with at most 5 seconds for the project to clean up.
     /// Then stops what is left, and waits until pytest is gone. Dropping a session stops
     /// everything at once, but the sandbox can then be deleted too early.
-    pub async fn close(mut self) {
+    pub async fn close(self) {
+        self.close_within(CLEAN_UP_TIME).await;
+    }
+
+    /// As `close`, with another limit for the project to clean up.
+    pub async fn close_within(mut self, limit: Duration) {
         self.jobs.close();
-        self.pytest.clean_up().await;
+        self.pytest.clean_up(limit).await;
         self.connections.shutdown().await;
         self.pytest.end().await;
     }
@@ -318,8 +361,8 @@ impl Pytest {
     }
 
     /// Waits while the project cleans up, but not for long.
-    async fn clean_up(&mut self) {
-        let _ = tokio::time::timeout(CLEAN_UP_TIME, self.child.wait()).await;
+    async fn clean_up(&mut self, limit: Duration) {
+        let _ = tokio::time::timeout(limit, self.child.wait()).await;
     }
 
     /// Waits until it has ended, which it does by itself when its connection is closed.

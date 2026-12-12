@@ -213,14 +213,17 @@ def pytest_cmdline_main(config):
 
 def pytest_collectreport(report):
     if report.failed:
-        _collect_errors.append(f"{report.nodeid}\n{report.longreprtext}")
+        _collect_errors.append((_clean(report.nodeid), report.longreprtext))
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtestloop(session):
     if _collect_errors:
-        text = "\n\n".join(_collect_errors)
-        _connection.send({"collect_error": text[-_COLLECT_ERROR_LIMIT:]})
+        text = "\n\n".join(f"{place}\n{error}" for place, error in _collect_errors)
+        places = [place for place, _ in _collect_errors]
+        _connection.send(
+            {"collect_error": {"text": text[-_COLLECT_ERROR_LIMIT:], "places": places}}
+        )
         raise session.Interrupted("errors during collection")
     _stop_watching()
     _serve(session)
@@ -356,8 +359,7 @@ def _child(session, items, job, leave_parent, parent):
             # The parent ended before this child asked to be told.
             os._exit(1)
         me = os.getpid()
-        connection = _Connection()
-        connection.send({"job": job["job"], "pid": me})
+        chaos = _Chaos(job["job"])
         try:
             report = os.path.join(_own_folder(session.config, job["job"]), "reached")
             _own_capture(session.config)
@@ -365,27 +367,43 @@ def _child(session, items, job, leave_parent, parent):
             os.environ["CHAOS_JOB"] = text
             # Where `chaos_runtime` looks for the job in a process that a test starts.
             _write(os.path.join(_HERE, "chaos-jobs", str(me)), text)
-            answer = {"result": _run_job(session, items, job, report)}
+            answer = {"result": _run_job(session, items, job, report, chaos)}
         except BaseException:
             answer = {"failed": traceback.format_exc()[-_MESSAGE_LIMIT:]}
         if os.getpid() != me:
             # A process that a test forked has come back out of that test.
             os._exit(1)
-        try:
-            connection.send(answer)
-        except OSError:
-            # A test can close every open file, for example to start a daemon.
-            connection = _Connection()
-            connection.send({"job": job["job"], "pid": me})
-            connection.send(answer)
-        # Chaos confirms, so that it always sees the answer before the end of this process.
-        connection.socket.recv(1)
+        chaos.tell(answer)
         os._exit(0)
     except BaseException:
         with contextlib.suppress(BaseException):
             traceback.print_exc()
     finally:
         os._exit(70)
+
+
+class _Chaos:
+    """The connection of a job with Chaos."""
+
+    def __init__(self, number):
+        self._number = number
+        self._connect()
+
+    def _connect(self):
+        self._connection = _Connection()
+        self._connection.send({"job": self._number, "pid": os.getpid()})
+
+    def tell(self, message):
+        """Returns when Chaos has it, so that it is known however this process ends."""
+        try:
+            self._connection.send(message)
+        except OSError:
+            # A test can close every open file, for example to start a daemon. The number of
+            # this one may belong to another file by now, so it is not closed again.
+            self._connection.socket.detach()
+            self._connect()
+            self._connection.send(message)
+        self._connection.socket.recv(1)
 
 
 def _own_folder(config, number):
@@ -499,7 +517,7 @@ class _Run:
     reached = set()
 
 
-def _run_job(session, items, job, report):
+def _run_job(session, items, job, report, chaos):
     chaos_runtime.start_job(job["active"], report)
     _Run.reports = _Reports(report)
     helpers = _Helpers(job["active"])
@@ -507,7 +525,20 @@ def _run_job(session, items, job, report):
     me = os.getpid()
     chosen = [items[name] for name in job["tests"]]
     results = []
+
+    # Of this job, of the session while it loaded, and of a process that found no job.
+    lost_markers = (
+        os.path.join(os.path.dirname(report), "lost"),
+        os.path.join(_SESSION, "lost"),
+        os.path.join(_HERE, "chaos-lost"),
+    )
+
+    def lost_process():
+        return helpers.used_another_mutant() or any(map(os.path.exists, lost_markers))
+
     for position, item in enumerate(chosen):
+        previous = results[-1] if results else None
+        chaos.tell({"test": {"previous": previous, "lost_process": lost_process()}})
         following = chosen[position + 1] if position + 1 < len(chosen) else None
         results.append(_run_test(session, item, following))
         if os.getpid() != me:
@@ -518,12 +549,6 @@ def _run_job(session, items, job, report):
 
     # Read at the end, because such a process can still be running.
     started_while_loading = _Reports(os.path.join(_SESSION, "reached")).read()
-    # Of this job, of the session while it loaded, and of a process that found no job.
-    lost_markers = (
-        os.path.join(os.path.dirname(report), "lost"),
-        os.path.join(_SESSION, "lost"),
-        os.path.join(_HERE, "chaos-lost"),
-    )
     # Linux counts in kilobytes, macOS in bytes.
     unit = 1 if sys.platform == "darwin" else 1024
     copies = [{"path": path, "token": None} for path in chaos_imports.other_copies()]
@@ -536,8 +561,7 @@ def _run_job(session, items, job, report):
         ]
         + copies,
         "peak_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit,
-        "lost_process": helpers.used_another_mutant()
-        or any(os.path.exists(marker) for marker in lost_markers),
+        "lost_process": lost_process(),
     }
 
 

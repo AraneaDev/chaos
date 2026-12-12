@@ -6,7 +6,9 @@ use chaos::mutant::Mutant;
 use chaos::project::Project;
 use chaos::python::find::{FindOptions, find_mutants};
 use chaos::python::instrument::{Instrumented, instrument};
-use chaos::python::session::{Job, JobEnd, JobResult, Session, SessionError, TestResult};
+use chaos::python::session::{
+    Job, JobEnd, JobResult, Session, SessionError, TestResult, Unfinished,
+};
 use chaos::sandbox::Sandbox;
 use std::collections::BTreeMap;
 use std::fs;
@@ -804,10 +806,12 @@ def pytest_configure():
 #[tokio::test]
 async fn collect_error_carries_pytests_text() {
     let world = Files::with_tests("import does_not_exist\n").world();
-    let Err(SessionError::Collect(text)) = world.try_start(0, CancellationToken::new()).await
+    let Err(SessionError::Collect { text, places }) =
+        world.try_start(0, CancellationToken::new()).await
     else {
         panic!("a collect error is expected");
     };
+    assert_eq!(places, ["tests/test_cart.py"]);
     assert!(text.contains("tests/test_cart.py"), "{text}");
     assert!(text.contains("No module named 'does_not_exist'"), "{text}");
 }
@@ -867,12 +871,12 @@ async fn jobs_end_when_the_pytest_process_is_killed() {
         unsafe { libc::kill(pids[0], libc::SIGKILL) };
         pids
     });
-    assert!(matches!(end, JobEnd::Died { .. }), "{end:?}");
+    assert!(matches!(end, JobEnd::Failed { .. }), "{end:?}");
     wait_until_gone(&pids[1..3]).await;
     // SAFETY: as above.
     unsafe { libc::kill(pids[3], libc::SIGKILL) };
     let end = end_of(&session, 0, &["test_quick"]).await;
-    assert!(matches!(end, JobEnd::Died { .. }), "{end:?}");
+    assert!(matches!(end, JobEnd::Failed { .. }), "{end:?}");
     session.close().await;
 }
 
@@ -913,7 +917,13 @@ async fn cancelled_job_is_stopped_with_its_group() {
             pids
         }
     );
-    assert_eq!(end, JobEnd::Stopped);
+    let JobEnd::Stopped {
+        at: Some(Unfinished { finished, .. }),
+    } = end
+    else {
+        panic!("{end:?}");
+    };
+    assert_eq!(finished, []);
     let pids = numbers(&pids);
     wait_until_gone(&pids[1..3]).await;
     // Task 8 stops whole process trees. Until then this one is the test's to clean up.
@@ -1032,16 +1042,66 @@ def test_fine():
     .world();
     let session = world.start().await;
     for (name, expected) in [("test_exit", "exit code 3"), ("test_signal", "SIGSEGV")] {
-        let JobEnd::Died { status } = end_of(&session, 0, &[name]).await else {
+        let end = end_of(&session, 0, &["test_fine", name, "test_fine"]).await;
+        let JobEnd::Died { status, at } = end else {
             panic!("{name} ends its process");
         };
         assert!(status.contains(expected), "{status}");
+        // It tells which test was running: the one after those that had ended.
+        assert_eq!(at.finished.len(), 1);
+        assert_eq!(at.finished[0].id, id("test_fine"));
+        assert!(at.finished[0].passed && !at.lost_process, "{at:?}");
     }
-    let JobEnd::Died { status } = end_of(&session, 0, &["test_unknown"]).await else {
+    let JobEnd::Failed { reason } = end_of(&session, 0, &["test_unknown"]).await else {
         panic!("there is no such test");
     };
-    assert!(status.contains("test_unknown"), "{status}");
+    assert!(reason.contains("test_unknown"), "{reason}");
     assert!(run(&session, 0, &["test_fine"]).await.tests[0].passed);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn job_that_is_stopped_halfway_keeps_what_it_knew() {
+    let world = Files::with_tests(
+        r#"
+import contextlib, os, stat, threading
+from shop.cart import Cart
+def test_total():
+    Cart().total()
+def test_close_sockets():
+    for file in range(3, 1000):
+        with contextlib.suppress(OSError):
+            if stat.S_ISSOCK(os.fstat(file).st_mode):
+                os.close(file)
+def test_endless():
+    threading.Event().wait()
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    let stop = CancellationToken::new();
+    let (end, ()) = tokio::join!(
+        session.run(
+            job(
+                &session,
+                0,
+                &["test_total", "test_close_sockets", "test_endless"]
+            ),
+            stop.clone()
+        ),
+        async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            stop.cancel();
+        }
+    );
+    let JobEnd::Stopped { at: Some(at) } = end else {
+        panic!("{end:?}");
+    };
+    let ids: Vec<&str> = at.finished.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, [id("test_total"), id("test_close_sockets")]);
+    let total = world.ids_in("Cart.total")[0];
+    assert!(at.finished[0].reached.contains(&total), "{at:?}");
+    assert!(!session.ended());
     session.close().await;
 }
 

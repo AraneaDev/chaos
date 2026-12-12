@@ -1,6 +1,6 @@
 //! The connections with pytest and its children, and which job each message belongs to.
 
-use super::{Job, JobEnd, JobResult, kill_group};
+use super::{Job, JobEnd, JobResult, TestResult, Unfinished, kill_group};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
@@ -16,7 +16,10 @@ use tokio::task::JoinSet;
 #[serde(rename_all = "snake_case")]
 pub enum MainMessage {
     Ready(Vec<String>),
-    CollectError(String),
+    CollectError {
+        text: String,
+        places: Vec<String>,
+    },
     /// The process of a job is gone, and so is everything in its group.
     Exit {
         job: u32,
@@ -31,10 +34,16 @@ struct Hello {
     pid: libc::pid_t,
 }
 
-/// The second line of a child's connection.
+/// The lines after that on a child's connection.
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Answer {
+enum ChildMessage {
+    /// The next test starts. A child that ends halfway has told everything but the last.
+    Test {
+        /// The result of the test before it.
+        previous: Option<TestResult>,
+        lost_process: bool,
+    },
     Result(JobResult),
     /// The plugin itself failed, with the traceback.
     Failed(String),
@@ -109,7 +118,10 @@ struct Table {
 
 struct Entry {
     pid: Option<libc::pid_t>,
-    answer: Option<Answer>,
+    /// `None` before the first test.
+    at: Option<Unfinished>,
+    /// `Done` or `Failed`, when the child has said so.
+    answer: Option<JobEnd>,
     end: oneshot::Sender<JobEnd>,
 }
 
@@ -172,12 +184,13 @@ impl Jobs {
         table.last += 1;
         let number = table.last;
         if table.ended {
-            let _ = sender.send(died(PYTEST_GONE));
+            let _ = sender.send(failed(PYTEST_GONE));
         } else {
             table.running.insert(
                 number,
                 Entry {
                     pid: None,
+                    at: None,
                     answer: None,
                     end: sender,
                 },
@@ -215,13 +228,23 @@ impl Jobs {
             return Ok(());
         };
         self.with_entry(hello.job, |entry| entry.pid = Some(hello.pid));
-        if let Some(answer) = child.next::<Answer>().await? {
-            self.with_entry(hello.job, |entry| entry.answer = Some(answer));
-            // The child waits for this before it ends, so its answer is always known when
-            // pytest reports the end.
+        while let Some(message) = child.next::<ChildMessage>().await? {
+            self.with_entry(hello.job, |entry| entry.note(message));
+            // The child waits for this before it goes on, so what it has said is always
+            // known when pytest reports its end.
             child.write.write_all(b"\n").await?;
         }
         Ok(())
+    }
+
+    /// Whether no job can start any more.
+    pub fn ended(&self) -> bool {
+        self.table.lock().unwrap().ended
+    }
+
+    /// From now on every job fails, because pytest no longer reacts.
+    pub fn give_up(&self) {
+        self.pytest_gone();
     }
 
     fn with_entry(&self, job: u32, change: impl FnOnce(&mut Entry)) {
@@ -233,10 +256,10 @@ impl Jobs {
     fn finish(&self, job: u32, status: String) {
         let entry = self.table.lock().unwrap().running.remove(&job);
         if let Some(entry) = entry {
-            let end = match entry.answer {
-                Some(Answer::Result(result)) => JobEnd::Done(result),
-                Some(Answer::Failed(text)) => died(&format!("the Chaos plugin failed: {text}")),
-                None => JobEnd::Died { status },
+            let end = match (entry.answer, entry.at) {
+                (Some(answer), _) => answer,
+                (None, Some(at)) => JobEnd::Died { status, at },
+                (None, None) => failed(&format!("the process of the job {status}")),
             };
             // Nobody listens when the future of `Session::run` was dropped.
             let _ = entry.end.send(end);
@@ -254,14 +277,33 @@ impl Jobs {
             if let Some(pid) = entry.pid {
                 kill_group(pid);
             }
-            let _ = entry.end.send(died(PYTEST_GONE));
+            let _ = entry.end.send(failed(PYTEST_GONE));
         }
     }
 }
 
-fn died(status: &str) -> JobEnd {
-    JobEnd::Died {
-        status: status.to_string(),
+impl Entry {
+    fn note(&mut self, message: ChildMessage) {
+        match message {
+            ChildMessage::Test {
+                previous,
+                lost_process,
+            } => {
+                let at = self.at.get_or_insert_default();
+                at.finished.extend(previous);
+                at.lost_process = lost_process;
+            }
+            ChildMessage::Result(result) => self.answer = Some(JobEnd::Done(result)),
+            ChildMessage::Failed(text) => {
+                self.answer = Some(failed(&format!("the Chaos plugin failed: {text}")));
+            }
+        }
+    }
+}
+
+fn failed(reason: &str) -> JobEnd {
+    JobEnd::Failed {
+        reason: reason.to_string(),
     }
 }
 
@@ -281,7 +323,9 @@ impl Running<'_> {
     /// Waits until the job's process is gone. Can be called again after it was cancelled
     /// while waiting, not after it has returned.
     pub async fn end(&mut self) -> JobEnd {
-        let end = (&mut self.end).await.unwrap_or_else(|_| died(PYTEST_GONE));
+        let end = (&mut self.end)
+            .await
+            .unwrap_or_else(|_| failed(PYTEST_GONE));
         self.ended = true;
         end
     }
