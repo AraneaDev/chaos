@@ -40,8 +40,11 @@ const CLEAN_UP_TIME: Duration = Duration::from_secs(5);
 const STOPPED_CLEAN_UP_TIME: Duration = Duration::from_millis(500);
 /// How long pytest gets to stop everything once its connection is closed.
 const END_TIME: Duration = Duration::from_secs(3);
-/// The same when the user has cancelled, or pytest does not react any more.
+/// The same when the user has cancelled.
 const STOPPED_END_TIME: Duration = Duration::from_secs(1);
+/// How long pytest gets to end a job that was cancelled. Longer than the 2 seconds that
+/// `_end_group` in `chaos_plugin.py` may take, or what the job has reported gets lost.
+const JOB_END_TIME: Duration = Duration::from_secs(3);
 
 /// Several sessions can share one sandbox, and need different file names.
 static NEXT_SESSION: AtomicU32 = AtomicU32::new(1);
@@ -292,7 +295,7 @@ impl Session {
             _ = stop.cancelled() => {
                 running.cancel();
                 // A pytest that no longer reacts must not keep Chaos waiting.
-                match tokio::time::timeout(STOPPED_END_TIME, running.end()).await {
+                match tokio::time::timeout(JOB_END_TIME, running.end()).await {
                     Ok(JobEnd::Died { at, .. }) => JobEnd::Stopped { at: Some(at) },
                     // It had just ended, so there is a result after all.
                     Ok(JobEnd::Done(result)) => JobEnd::Done(result),

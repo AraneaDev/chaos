@@ -96,7 +96,7 @@ def _end_group(group):
     """Kills a process group and tells whether it is gone, after at most 2 seconds."""
     _kill(os.killpg, group)
     # Chaos puts the project back after this, and a process that is being killed can still
-    # finish a write.
+    # finish a write. Chaos waits longer than this, see `JOB_END_TIME` in `session.rs`.
     end = time.monotonic() + 2
     while True:
         try:

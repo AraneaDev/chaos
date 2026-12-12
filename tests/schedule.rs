@@ -550,6 +550,24 @@ async fn process_that_cannot_be_ended_costs_the_session_and_not_the_outcome() {
 }
 
 #[tokio::test]
+async fn job_that_is_slow_to_end_is_still_timed_out() {
+    // As when the kernel needs a while to end a process.
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        "import time\nfrom price import total\n\n\
+         def test_total():\n    if total(1, 2) != 3:\n        time.sleep(600)\n",
+    );
+    sample.write(
+        "conftest.py",
+        "import chaos_plugin, time\nend_group = chaos_plugin._end_group\n\n\
+         def slowly(group):\n    gone = end_group(group)\n    time.sleep(1.8)\n    \
+         return gone\n\nchaos_plugin._end_group = slowly\n",
+    );
+    let audit = sample.audit("price.py").await;
+    assert!(audit.all_are("timed out"), "{:#?}", audit.words());
+}
+
+#[tokio::test]
 async fn test_that_never_reached_the_mutant_only_has_to_pass() {
     // The tests disturb each other, so in the end each runs alone, and then the first one
     // never loads the file.
