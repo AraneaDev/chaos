@@ -119,8 +119,13 @@ fn without_a_user_file_only_the_git_root_is_allowed() {
     let base = tmp.path().canonicalize().unwrap();
     fs::create_dir_all(base.join("repo/.git")).unwrap();
     fs::create_dir_all(base.join("repo/sub")).unwrap();
-    let user =
-        load_user_settings_at(&base.join("repo/sub"), &base.join("absent.toml"), None).unwrap();
+    fs::create_dir_all(base.join("home")).unwrap();
+    let user = load_user_settings_at(
+        &base.join("repo/sub"),
+        &base.join("absent.toml"),
+        Some(&base.join("home")),
+    )
+    .unwrap();
     assert_eq!(user.allowed_folders, [base.join("repo")]);
     assert!(!user.allow_project_commands);
 }
@@ -347,4 +352,65 @@ fn an_explicit_home_entry_stays_valid() {
     );
     let user = load_user_settings_at(&home, &file, Some(&home)).unwrap();
     assert_eq!(user.allowed_folders, [home]);
+}
+
+#[test]
+fn a_fifo_named_chaos_toml_does_not_hang() {
+    let dir = TempDir::new().unwrap();
+    let fifo = dir.path().join("chaos.toml");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let root = dir.path().to_path_buf();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(load_settings(&root)).ok());
+    let result = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("load_settings hangs on a FIFO");
+    assert!(result.unwrap_err().to_string().contains("regular file"));
+}
+
+#[test]
+fn tests_entries_must_not_read_arguments_from_a_file() {
+    let message = error_of("tests = [\"@args.txt\"]\n");
+    assert!(message.contains("tests"), "{message}");
+    assert!(message.contains("@"), "{message}");
+}
+
+fn no_lookup() -> Option<PathBuf> {
+    None
+}
+
+#[test]
+fn an_unknown_home_folder_allows_nothing_by_default() {
+    let (_tmp, base, home) = home_layout();
+    let file = base.join("absent.toml");
+    for given in [None, Some(base.join("gone"))] {
+        let user = load_user_settings_with(&home.join("notes"), &file, given.as_deref(), no_lookup)
+            .unwrap();
+        assert!(user.allowed_folders.is_empty(), "{given:?}");
+    }
+}
+
+#[test]
+fn an_unknown_home_folder_is_looked_up_elsewhere() {
+    let (_tmp, base, home) = home_layout();
+    let file = base.join("absent.toml");
+    let found = || Some(home.clone());
+    let user = load_user_settings_with(&base, &file, None, found).unwrap();
+    assert!(
+        user.allowed_folders.is_empty(),
+        "the lookup says base is a parent of home"
+    );
+    let user = load_user_settings_with(&home.join("notes"), &file, None, found).unwrap();
+    assert_eq!(user.allowed_folders, [home.join("notes")]);
+}
+
+#[test]
+fn the_user_database_knows_a_home_folder() {
+    assert!(passwd_home().is_some_and(|home| home.is_absolute()));
 }

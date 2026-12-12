@@ -642,3 +642,32 @@ fn locate_checks_before_any_interpreter_runs() {
     let text = locate(&file, &f.allow("project")).unwrap_err().to_string();
     assert!(text.contains("is a test file"), "{text}");
 }
+
+#[test]
+fn interpreter_that_leaves_its_process_group_is_still_stopped() {
+    let f = Fixture::new();
+    let (result, _, took) = short_probe(&f, &["regroup"]);
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("did not answer"), "{text}");
+    // The limit is 500 ms.
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+}
+
+#[test]
+fn output_beyond_the_cap_is_an_error() {
+    let f = Fixture::new();
+    let (result, _, _) = short_probe(&f, &["big"]);
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("too much output"), "{text}");
+}
+
+#[test]
+fn a_stray_project_file_above_the_git_root_is_not_used() {
+    let f = Fixture::new();
+    f.write("code/pyproject.toml", "");
+    fs::create_dir_all(f.base.join("code/repo/.git")).unwrap();
+    let file = f.write("code/repo/pkg/a.py", "");
+    let project = f.open(&file, &f.allow("code")).unwrap();
+    assert_eq!(project.root, f.base.join("code/repo"));
+    assert_eq!(project.copy_root, f.base.join("code/repo"));
+}

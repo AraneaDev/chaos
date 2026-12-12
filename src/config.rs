@@ -4,6 +4,7 @@ use crate::mutant::Mutator;
 use crate::project::{SetupError, git_root};
 use serde::Deserialize;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -80,8 +81,10 @@ fn invalid(file: &Path, key: &'static str, allowed: impl Into<String>) -> SetupE
 /// Nothing may reach outside the project or look like an option.
 fn check_relative(file: &Path, key: &'static str, entries: &[String]) -> Result<(), SetupError> {
     for entry in entries {
+        // pytest reads arguments from a file named after an `@`.
         let bad = entry.is_empty()
             || entry.starts_with('-')
+            || (key == "tests" && entry.starts_with('@'))
             || Path::new(entry).is_absolute()
             || entry.split(['/', '\\']).any(|part| part == "..");
         if bad {
@@ -89,7 +92,7 @@ fn check_relative(file: &Path, key: &'static str, entries: &[String]) -> Result<
                 file,
                 key,
                 format!(
-                    "a list of relative paths that are not empty, do not start with `-` and have no `..` part (got `{entry}`)"
+                    "a list of relative paths that are not empty, do not start with `-` (or `@` for tests) and have no `..` part (got `{entry}`)"
                 ),
             ));
         }
@@ -212,7 +215,13 @@ fn read_optional(file: &Path, inside: Option<&Path>) -> Result<Option<String>, S
             ));
         }
     }
-    let mut opened = std::fs::File::open(file).map_err(io)?;
+    // Non-blocking, so that opening a FIFO returns at once. The check is on the opened
+    // file, which leaves no gap for the path to change in between.
+    let mut opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(file)
+        .map_err(io)?;
     let meta = opened.metadata().map_err(io)?;
     if !meta.is_file() {
         return Err(bad("this is not a regular file"));
@@ -254,10 +263,35 @@ fn home_folder() -> Option<PathBuf> {
 
 /// Reads the user's own settings from `user_config_path()`.
 pub fn load_user_settings(working_dir: &Path) -> Result<UserSettings, SetupError> {
-    let home = home_folder();
+    let home = home_folder().or_else(passwd_home);
     match user_config_path() {
         Some(file) => load_user_settings_at(working_dir, &file, home.as_deref()),
-        None => default_user_settings(working_dir, home.as_deref()),
+        None => default_user_settings(working_dir, home.as_deref(), passwd_home),
+    }
+}
+
+/// The home folder from the user database, for when `HOME` is not set or is no use.
+fn passwd_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: the buffer and the entry outlive the call and the sizes are the real ones.
+    // The strings in the entry point into the buffer, and are copied before it is dropped.
+    unsafe {
+        let status = libc::getpwuid_r(
+            libc::getuid(),
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut found,
+        );
+        if status != 0 || found.is_null() || (*found).pw_dir.is_null() {
+            return None;
+        }
+        let dir = std::ffi::CStr::from_ptr((*found).pw_dir);
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
+        path.is_absolute().then_some(path)
     }
 }
 
@@ -268,12 +302,22 @@ pub fn load_user_settings_at(
     file: &Path,
     home: Option<&Path>,
 ) -> Result<UserSettings, SetupError> {
+    load_user_settings_with(working_dir, file, home, passwd_home)
+}
+
+/// As `load_user_settings_at`, with the second source for the home folder replaceable.
+fn load_user_settings_with(
+    working_dir: &Path,
+    file: &Path,
+    home: Option<&Path>,
+    lookup: impl FnOnce() -> Option<PathBuf>,
+) -> Result<UserSettings, SetupError> {
     let Some(text) = read_optional(file, None)? else {
-        return default_user_settings(working_dir, home);
+        return default_user_settings(working_dir, home, lookup);
     };
     let raw: RawUserSettings = toml::from_str(&text).map_err(|e| bad_file(file, &e))?;
     let allowed_folders = match raw.allowed_folders {
-        None => default_user_settings(working_dir, home)?.allowed_folders,
+        None => default_user_settings(working_dir, home, lookup)?.allowed_folders,
         Some(entries) => entries
             .iter()
             .map(|entry| resolve_allowed(file, entry, home))
@@ -291,6 +335,7 @@ pub fn load_user_settings_at(
 fn default_user_settings(
     working_dir: &Path,
     home: Option<&Path>,
+    lookup: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<UserSettings, SetupError> {
     let real = working_dir
         .canonicalize()
@@ -299,8 +344,11 @@ fn default_user_settings(
             source,
         })?;
     let folder = git_root(&real).unwrap_or(real);
-    let home = home.and_then(|h| h.canonicalize().ok());
-    let too_wide = folder.parent().is_none() || home.is_some_and(|h| h.starts_with(&folder));
+    // With no home folder to compare against, nothing can be called safe.
+    let home = home
+        .and_then(|h| h.canonicalize().ok())
+        .or_else(|| lookup().and_then(|h| h.canonicalize().ok()));
+    let too_wide = folder.parent().is_none() || home.is_none_or(|h| h.starts_with(&folder));
     Ok(UserSettings {
         allowed_folders: if too_wide { vec![] } else { vec![folder] },
         allow_project_commands: false,

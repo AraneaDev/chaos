@@ -8,6 +8,10 @@ if [ -f "$me.oldpython" ]; then
     echo "Unknown option: -I" >&2
     exit 2
 fi
+if [ -f "$me.regroup" ]; then
+    # Leaves the group it was started in, by joining the group of its parent.
+    exec python3 -c 'import os, time; os.setpgid(0, os.getpgid(os.getppid())); time.sleep(30)'
+fi
 if [ -f "$me.sleep" ]; then
     exec sleep 30
 fi
@@ -16,6 +20,10 @@ if [ -f "$me.background" ]; then
     echo $! > "$me.pid"
 fi
 cat "$me.answer"
+if [ -f "$me.big" ]; then
+    head -c 100000 /dev/zero | tr '\0' 'x'
+    echo
+fi
 if [ -f "$me.flood" ]; then
     exec yes x
 fi

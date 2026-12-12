@@ -176,10 +176,12 @@ pub fn locate(file: &Path, user: &UserSettings) -> Result<Location, SetupError> 
         })?;
     let file_dir = real.parent().unwrap_or(&real);
     let git = git_root(file_dir);
-    let found = project_file_dir(file_dir, boundary);
     let git_usable = git
         .as_ref()
         .filter(|g| allowed.iter().any(|a| g.starts_with(a)));
+    // A project file above the repository belongs to something else, and would pull every
+    // sibling project into the copy.
+    let found = project_file_dir(file_dir, git_usable.map_or(boundary, |g| g.as_path()));
     let (root, copy_root) = match (found, git_usable) {
         (Some(found), Some(git)) if found.starts_with(git) => (found, git.clone()),
         (Some(found), _) => (found.clone(), found),
@@ -396,6 +398,31 @@ fn kill_group(group: u32) {
     }
 }
 
+/// True once the child has ended, without collecting it: until it is collected its
+/// process number stays reserved, so the group can still be killed safely.
+fn has_exited(pid: u32) -> std::io::Result<bool> {
+    // SAFETY: siginfo_t is plain data that zeroed memory is a valid value of.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid place to write to for the length of the call.
+    let status = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: waitid has filled in the structure.
+    #[cfg(target_os = "linux")]
+    let ended = unsafe { info.si_pid() } != 0;
+    #[cfg(not(target_os = "linux"))]
+    let ended = info.si_pid != 0;
+    Ok(ended)
+}
+
 /// Asks the interpreter once. `-I` ignores the environment and the current folder, and the
 /// working directory is outside the project, so nothing of the project can load. The
 /// interpreter gets its own process group and one deadline covers running and reading.
@@ -420,26 +447,42 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
         python: python.to_path_buf(),
         seconds: timeout.as_secs().max(1),
     };
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            Ok(None) => {
-                kill_group(group);
+    // The group is killed while the child is still waiting to be collected, so its
+    // number cannot belong to anyone else yet. The child itself is killed too, because an
+    // interpreter can move itself to another group.
+    let stop = |child: &mut std::process::Child| {
+        kill_group(group);
+        let _ = child.kill();
+    };
+    loop {
+        match has_exited(group) {
+            Ok(true) => break,
+            Ok(false) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(false) => {
+                stop(&mut child);
                 let _ = child.wait();
                 return Err(timed_out());
             }
             Err(source) => {
-                kill_group(group);
+                stop(&mut child);
+                let _ = child.wait();
                 return Err(SetupError::InterpreterStart {
                     python: python.to_path_buf(),
                     source,
                 });
             }
         }
-    };
+    }
     // Something left behind may still hold the pipes open.
-    kill_group(group);
+    stop(&mut child);
+    let status = child
+        .wait()
+        .map_err(|source| SetupError::InterpreterStart {
+            python: python.to_path_buf(),
+            source,
+        })?;
     for reader in [&out, &err] {
         let left = deadline.saturating_duration_since(Instant::now());
         if reader.done.recv_timeout(left).is_err() {
