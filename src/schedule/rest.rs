@@ -1,9 +1,10 @@
 //! Uses the time that is left on the test files that do not seem to load the audited file,
 //! for the mutants that nothing has reached. Nothing that goes wrong here is an error.
 
+use super::confirm::confirm;
 use super::first_run::{Alone, Measured, Seen, plain_job, reaching, run_alone};
 use super::lane::{Env, Halt, Lane, Open};
-use super::mutants::{in_own_session, in_shared_session};
+use super::mutants::{Tested, in_own_session, in_shared_session};
 use super::trial::{Ended, Trial};
 use super::{Board, Failure, Progress, reason};
 use crate::mutant::Outcome;
@@ -56,7 +57,7 @@ pub async fn try_rest<P: Fn(Progress)>(
         // Half of the time, so that one file that hangs leaves some for the others.
         match lane.open(&group, env.left() / 2, true).await {
             Ok(Open::Ready { skipped }) => rest.files_not_tried += skipped.len(),
-            Err(Halt::Cancelled) => return Err(Failure::Cancelled),
+            Err(Halt::Failed(failure)) => return Err(failure),
             Ok(Open::Broken { .. } | Open::TimedOut) | Err(Halt::Deadline) => {
                 // pytest did not say which file it is, so look for it in each half.
                 if group.len() == 1 {
@@ -81,29 +82,40 @@ pub async fn try_rest<P: Fn(Progress)>(
                     rest.out_of_time |= !seen.unreliably_reached.is_disjoint(&rest.unreached);
                     None
                 }
-                Err(Halt::Cancelled) => return Err(Failure::Cancelled),
+                Err(Halt::Failed(failure)) => return Err(failure),
             };
             let Some(tried) = tried else {
                 rest.files_not_tried += 1;
                 continue;
             };
-            for id in tried.reached {
-                let outcome = if tried.loading.contains(&id) {
-                    let all = tried.tests.iter().map(|m| m.test.clone()).collect();
-                    let trial = Trial::new(all, None, seen.lost);
-                    in_own_session(env, lane, id, trial, seen.start_time).await
+            // Those with a session of their own last, as each closes the shared one.
+            let (own, shared): (Vec<u32>, Vec<u32>) = tried
+                .reached
+                .iter()
+                .partition(|id| tried.loading.contains(id));
+            for id in shared.into_iter().chain(own) {
+                let while_loading = tried.loading.contains(&id);
+                let tests = if while_loading {
+                    tried.tests.iter().map(|m| m.test.clone()).collect()
                 } else {
-                    let trial = Trial::new(reaching(&tried.tests, id), Some(id), seen.lost);
+                    reaching(&tried.tests, id)
+                };
+                let trial = Trial::new(tests, id, while_loading, seen.lost);
+                env.keep_free(board.time_needed(lane, &trial));
+                let tested = if while_loading {
+                    in_own_session(lane, id, trial).await
+                } else {
                     in_shared_session(lane, id, trial).await
                 };
-                let outcome = match outcome {
-                    Ok(outcome) => outcome,
-                    Err(Halt::Cancelled) => return Err(Failure::Cancelled),
+                let Tested { outcome, noticed } = match tested {
+                    Ok(tested) => tested,
+                    Err(Halt::Failed(failure)) => return Err(failure),
                     Err(Halt::Deadline) => {
                         rest.out_of_time = true;
-                        Outcome::NotMeasured {
-                            reason: reason::TIME_UP,
-                        }
+                        let reason = reason::TIME_UP;
+                        let outcome = Outcome::NotMeasured { reason };
+                        let noticed = None;
+                        Tested { outcome, noticed }
                     }
                 };
                 rest.unreached.remove(&id);
@@ -113,9 +125,10 @@ pub async fn try_rest<P: Fn(Progress)>(
                 } else {
                     survived.remove(&id);
                 }
-                board.set(id, outcome);
+                board.take(id, Tested { outcome, noticed });
             }
         }
+        rest.out_of_time |= !confirm(env, lane, board).await?;
     }
     Ok(rest)
 }
@@ -142,11 +155,11 @@ async fn try_file(
     file: &Path,
     targets: &BTreeSet<u32>,
 ) -> Result<Option<Tried>, Halt> {
-    let path = env.in_sandbox(file);
+    let path = lane.in_sandbox(file);
     let ids: Vec<String> = lane
         .tests()
         .iter()
-        .filter(|id| env.file_of(id) == path)
+        .filter(|id| lane.file_of(id) == path)
         .cloned()
         .collect();
     let mut tried = Tried::default();
@@ -154,21 +167,26 @@ async fn try_file(
         return Ok(Some(tried));
     }
     let end = lane.run(plain_job(ids.clone()), env.left() / 2).await?;
-    let Ended::Done(result) = end else {
-        return Ok(None);
+    let (usable, loading) = match &end {
+        Ended::Done(result) => {
+            seen.note(result, env.ctx.token);
+            let all_passed = result.tests.iter().all(|test| test.passed);
+            let usable = all_passed && result.tests.len() == ids.len();
+            (usable, result.loading.clone())
+        }
+        _ => (false, Vec::new()),
     };
-    if result.tests.len() != ids.len() || result.tests.iter().any(|test| !test.passed) {
+    let by_tests = end.results().into_iter().flat_map(|test| test.reached);
+    let reached: BTreeSet<u32> = by_tests.chain(loading).collect();
+    // Whatever happens now, these are not mutants that nothing reaches.
+    seen.unreliably_reached.extend(&reached);
+    if !usable {
         return Ok(None);
     }
-    seen.note(&result, env.ctx.token);
-    let by_tests = result.tests.iter().flat_map(|test| &test.reached);
-    let reached = by_tests.chain(&result.loading).copied().collect();
     tried.reached = targets.intersection(&reached).copied().collect();
     if tried.reached.is_empty() {
         return Ok(Some(tried));
     }
-    // Whatever happens now, these are not mutants that nothing reaches.
-    seen.unreliably_reached.extend(&tried.reached);
     for id in &ids {
         match run_alone(env, lane, seen, id, env.left() / 2).await? {
             Alone::Passed { measured, loading } => {

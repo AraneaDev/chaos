@@ -74,8 +74,10 @@ pub enum SessionError {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TestResult {
     pub id: String,
-    /// Skipped tests and expected failures count as passed, with nothing in `reached`.
+    /// Also for skipped tests and expected failures, as pytest counts them.
     pub passed: bool,
+    /// It was skipped or failed as expected. With another mutant active it may do neither.
+    pub skipped: bool,
     /// The end of pytest's description of the failure, empty when it passed.
     pub message: String,
     pub millis: u64,

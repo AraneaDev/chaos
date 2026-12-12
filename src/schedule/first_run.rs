@@ -6,7 +6,7 @@ use super::trial::{self, Ended, KnownTest};
 use super::{Failure, reason};
 use crate::mutant::Outcome;
 use crate::python::instrument::Instrumented;
-use crate::python::session::{Job, JobResult, TestResult};
+use crate::python::session::{Job, JobResult};
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -32,8 +32,8 @@ pub struct Seen {
     pub other_copy: Option<PathBuf>,
     /// A process could not be measured, so there may be more that was reached.
     pub lost: bool,
-    /// How long the first session took to start.
-    pub start_time: Duration,
+    /// A test of a later ring that was running when its time was up.
+    pub still_running: Option<String>,
     pub files_used: usize,
     /// Files that pytest cannot load, after a fallback.
     pub files_skipped: usize,
@@ -197,29 +197,40 @@ pub async fn first_run(
             return Ok(seen);
         }
         let files = [lane.files(), ring].concat();
-        let began = Instant::now();
         let open = lane.open(&files, left(), selection.fallback).await;
         let skipped = match or_at_limit(open, Open::TimedOut)? {
-            Open::Ready { skipped } => skipped.len(),
-            Open::Broken { text } => return Err(Failure::CannotCollect { text }),
+            Open::Ready { skipped } => skipped,
+            Open::Broken { text, places } => {
+                let names = if places.is_empty() {
+                    names_of(env, &files)
+                } else {
+                    places
+                };
+                return Err(blame_loading(env, lane, &files, names, text).await);
+            }
             // A later ring that takes too long is one there was no time for.
             Open::TimedOut if number > 0 => return Ok(seen),
             Open::TimedOut => {
-                return Err(Failure::CannotCollect {
-                    text: format!("it was still loading them after {} seconds", half.as_secs()),
+                return Err(Failure::TooSlow {
+                    running: None,
+                    finished: 0,
+                    total: 0,
                 });
             }
         };
-        if number == 0 {
-            seen.start_time = began.elapsed();
+        if !skipped.is_empty() {
+            let names = load_unchanged(env, lane, &skipped).await?;
+            if !names.is_empty() {
+                return Err(Failure::BrokenByChaos { names });
+            }
         }
 
         let complete = run_ring(env, lane, &mut seen, number == 0, end).await?;
         if !complete {
             return Ok(seen);
         }
-        seen.files_used += ring.len() - skipped;
-        seen.files_skipped += skipped;
+        seen.files_used += ring.len() - skipped.len();
+        seen.files_skipped += skipped.len();
     }
     seen.all_rings_ran = true;
     Ok(seen)
@@ -250,7 +261,8 @@ async fn run_ring(
 
     let mut failing: Vec<(String, Vec<u32>)> = Vec::new();
     let mut complete = true;
-    for id in new {
+    let total = new.len();
+    for (finished, id) in new.into_iter().enumerate() {
         let alone = run_alone(env, lane, seen, &id, left()).await;
         match or_at_limit(alone, Alone::TimedOut)? {
             Alone::Passed { measured, loading } => {
@@ -259,11 +271,14 @@ async fn run_ring(
             }
             Alone::Failed { reached } => failing.push((id, reached)),
             Alone::TimedOut if first => {
-                let mut names: Vec<String> = failing.into_iter().map(|(id, _)| id).collect();
-                names.push(id);
-                return Err(Failure::TestsFail { names });
+                return Err(Failure::TooSlow {
+                    running: Some(id),
+                    finished,
+                    total,
+                });
             }
             Alone::TimedOut => {
+                seen.still_running = Some(id);
                 complete = false;
                 break;
             }
@@ -291,20 +306,20 @@ async fn settle(
         .chain(&seen.unreliable)
         .chain(failing.iter().map(|(id, _)| id))
         .collect();
-    let all = lane
+    let all: Vec<String> = lane
         .tests()
         .iter()
         .filter(|id| have_run.contains(id))
         .cloned()
         .collect();
     let usual = trial::limit(seen.tests.iter().map(|m| m.test.millis).sum());
-    let together = lane.run(plain_job(all), left.max(usual)).await;
+    let together = lane.run(plain_job(all.clone()), left.max(usual)).await;
     let together = or_at_limit(together, Ended::TimedOut(None))?;
     if let Ended::Done(result) = &together {
         seen.note(result, env.ctx.token);
         seen.unreliably_reached.extend(&result.loading);
     }
-    let results = results_of(together);
+    let results = together.results();
 
     let mut still_failing = Vec::new();
     for (id, reached) in failing {
@@ -320,65 +335,120 @@ async fn settle(
     if still_failing.is_empty() {
         return Ok(());
     }
-    let files = lane.files().to_vec();
+    Err(blame(env, lane, still_failing, &all).await)
+}
+
+/// Pytest cannot load `files`. Loads them with the file as it was, to know whether they or
+/// Chaos is wrong.
+async fn blame_loading(
+    env: &Env<'_>,
+    lane: &mut Lane<'_>,
+    files: &[PathBuf],
+    names: Vec<String>,
+    text: String,
+) -> Failure {
+    lane.close().await;
+    let source = unchanged(env.ctx.source);
+    let mut lane = Lane::new(env, env.ctx.sandbox, &source);
+    let open = lane.open(files, env.left(), false).await;
+    lane.close().await;
+    match open {
+        Ok(Open::Ready { .. }) => Failure::BrokenByChaos { names },
+        Ok(Open::Broken { text, .. }) => Failure::CannotCollect { text },
+        Ok(Open::TimedOut) | Err(Halt::Deadline) => Failure::CannotCollect { text },
+        Err(Halt::Failed(failure)) => failure,
+    }
+}
+
+/// Those of `files` that pytest can load when the audited file is as it was.
+async fn load_unchanged(
+    env: &Env<'_>,
+    lane: &mut Lane<'_>,
+    files: &[PathBuf],
+) -> Result<Vec<String>, Failure> {
+    lane.close().await;
+    let source = unchanged(env.ctx.source);
+    let mut lane = Lane::new(env, env.ctx.sandbox, &source);
+    let open = lane.open(files, env.left() / 2, true).await;
+    lane.close().await;
+    match or_at_limit(open, Open::TimedOut)? {
+        Open::Ready { .. } => Ok(names_of(env, lane.files())),
+        Open::Broken { .. } | Open::TimedOut => Ok(Vec::new()),
+    }
+}
+
+/// Below the root of the project, as pytest names them.
+fn names_of(env: &Env<'_>, files: &[PathBuf]) -> Vec<String> {
+    let root = &env.ctx.project.root;
+    let name = |file: &PathBuf| {
+        file.strip_prefix(root)
+            .unwrap_or(file)
+            .display()
+            .to_string()
+    };
+    files.iter().map(name).collect()
+}
+
+/// Runs the tests on the file as it was, to know whether they or Chaos is wrong. `failing`
+/// fail alone, and also when `all` run together.
+async fn blame(
+    env: &Env<'_>,
+    lane: &mut Lane<'_>,
+    failing: Vec<String>,
+    all: &[String],
+) -> Failure {
     // The unchanged file takes the place of the one this session reads.
     lane.close().await;
-    Err(blame(env, &files, still_failing).await)
-}
-
-fn results_of(end: Ended) -> Vec<TestResult> {
-    match end {
-        Ended::Done(result) => result.tests,
-        Ended::Died(at) | Ended::TimedOut(Some(at)) => at.finished,
-        Ended::TimedOut(None) | Ended::Failed => Vec::new(),
-    }
-}
-
-/// Runs `failing` on the file as it was, to know whether the tests or Chaos is wrong.
-async fn blame(env: &Env<'_>, files: &[PathBuf], failing: Vec<String>) -> Failure {
+    let files = lane.files().to_vec();
     let source = unchanged(env.ctx.source);
-    let mut lane = Lane::new(env, &source);
-    let result = failing_in(env, &mut lane, files, &failing).await;
+    let mut lane = Lane::new(env, env.ctx.sandbox, &source);
+    let result = failing_in(env, &mut lane, &files, &failing, all).await;
     lane.close().await;
     match result {
-        Err(Halt::Cancelled) => Failure::Cancelled,
         // What is known is that they fail. Nothing points to Chaos.
         Err(Halt::Deadline) => Failure::TestsFail { names: failing },
-        Ok(Err(failure)) => failure,
-        Ok(Ok(names)) if names.is_empty() => Failure::BrokenByChaos { names: failing },
-        Ok(Ok(names)) => Failure::TestsFail { names },
+        Err(Halt::Failed(failure)) => failure,
+        Ok(names) if names.is_empty() => Failure::BrokenByChaos { names: failing },
+        Ok(names) => Failure::TestsFail { names },
     }
 }
 
-/// Those of `tests` that fail in this lane, both alone and together.
+/// Those of `failing` that fail in this lane too, both alone and when `all` run together.
 async fn failing_in(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
     files: &[PathBuf],
-    tests: &[String],
-) -> Result<Result<Vec<String>, Failure>, Halt> {
+    failing: &[String],
+    all: &[String],
+) -> Result<Vec<String>, Halt> {
     match lane.open(files, env.left(), false).await? {
         Open::Ready { .. } => {}
-        Open::Broken { text } => return Ok(Err(Failure::CannotCollect { text })),
+        Open::Broken { text, .. } => return Err(Halt::Failed(Failure::CannotCollect { text })),
         Open::TimedOut => return Err(Halt::Deadline),
     }
-    let mut failing = tests.to_vec();
-    failing.retain(|id| lane.tests().contains(id));
+    let there = |ids: &[String]| -> Vec<String> {
+        let there = lane.tests();
+        ids.iter()
+            .filter(|id| there.contains(id))
+            .cloned()
+            .collect()
+    };
+    let (failing, all) = (there(failing), there(all));
     let mut alone = Vec::new();
     for id in failing {
         let end = lane
             .run(plain_job(vec![id.clone()]), env.left() / 2)
             .await?;
-        if !results_of(end).iter().any(|test| test.passed) {
+        if !end.results().iter().any(|test| test.passed) {
             alone.push(id);
         }
     }
     if !alone.is_empty() {
-        let end = lane.run(plain_job(alone.clone()), env.left() / 2).await?;
-        let results = results_of(end);
+        let end = lane.run(plain_job(all), env.left() / 2).await?;
+        let results = end.results();
         alone.retain(|id| !results.iter().any(|test| test.passed && test.id == *id));
     }
-    Ok(Ok(alone))
+    Ok(alone)
 }
 
 /// The audited file without switches, in the form a session takes.
@@ -396,6 +466,6 @@ fn or_at_limit<T>(result: Result<T, Halt>, at_limit: T) -> Result<T, Failure> {
     match result {
         Ok(result) => Ok(result),
         Err(Halt::Deadline) => Ok(at_limit),
-        Err(Halt::Cancelled) => Err(Failure::Cancelled),
+        Err(Halt::Failed(failure)) => Err(failure),
     }
 }

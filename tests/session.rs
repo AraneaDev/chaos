@@ -1205,7 +1205,7 @@ def test_setup(broken):
 }
 
 #[tokio::test]
-async fn skipped_and_expected_failures_pass_with_nothing_learned() {
+async fn skipped_tests_and_expected_failures_pass_and_tell_what_they_reached() {
     let world = Files::with_tests(
         r#"
 import pytest
@@ -1242,9 +1242,47 @@ def test_after():
     ];
     let result = run(&session, 0, &names).await;
     assert_eq!(failed(&result), ["test_strict", "test_exit"], "{result:#?}");
-    assert!(test(&result, "test_skipped").reached.is_empty());
-    assert!(test(&result, "test_expected").reached.is_empty());
-    assert!(!test(&result, "test_after").reached.is_empty());
+    for (name, skipped) in [
+        ("test_skipped", true),
+        ("test_expected", true),
+        ("test_strict", false),
+        ("test_after", false),
+    ] {
+        assert_eq!(test(&result, name).skipped, skipped, "{name}");
+    }
+    let reached = &test(&result, "test_after").reached;
+    assert!(!reached.is_empty());
+    assert_eq!(&test(&result, "test_skipped").reached, reached);
+    assert_eq!(&test(&result, "test_expected").reached, reached);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn what_a_test_leaves_running_is_gone_when_its_job_has_ended() {
+    // The project is put back right after the job, so nothing may write to it any more.
+    let world = Files::with_tests(
+        r#"
+import subprocess
+import shop.cart
+
+def test_writers():
+    for number in range(8):
+        subprocess.Popen(["sh", "-c", f"while :; do echo {number} > written-{number}; done"])
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    for _ in 0..10 {
+        assert!(failed(&run(&session, 0, &["test_writers"]).await).is_empty());
+        for number in 0..8 {
+            let _ = fs::remove_file(world.sandbox.root().join(format!("written-{number}")));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for number in 0..8 {
+            let file = world.sandbox.root().join(format!("written-{number}"));
+            assert!(!file.exists(), "{} is still written", file.display());
+        }
+    }
     session.close().await;
 }
 

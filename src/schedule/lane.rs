@@ -1,56 +1,67 @@
 //! Runs jobs: one pytest session at a time, with a limit on everything that can take long.
 
-use super::Context;
-use super::trial::Ended;
+use super::trial::{self, Ended, KnownTest};
+use super::{Context, Failure};
 use crate::python::instrument::Instrumented;
 use crate::python::session::{Job, JobEnd, Session, SessionError};
-use std::path::PathBuf;
+use crate::sandbox::{CopyStates, PutBackError, Sandbox};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Why something was stopped before its own limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Halt {
-    Cancelled,
     /// The time of the whole audit is up.
     Deadline,
+    /// The audit cannot go on.
+    Failed(Failure),
 }
 
 /// What every part of the schedule needs.
 pub struct Env<'a> {
     pub ctx: &'a Context<'a>,
     pub stop: CancellationToken,
+    /// Milliseconds at the end that are kept for `confirm`.
+    kept_free: AtomicU64,
 }
 
-/// How starting a session went.
-pub enum Start {
-    Ready(Box<Session>),
-    /// The project could not be loaded, or ended the process. `places` as in `SessionError`,
-    /// empty when pytest did not say.
-    Broken {
-        text: String,
-        places: Vec<String>,
-    },
-    TimedOut,
-    /// Not the fault of the project.
-    Failed(String),
-}
-
-impl Env<'_> {
-    /// The time until the deadline.
-    pub fn left(&self) -> Duration {
-        self.ctx.deadline.saturating_duration_since(Instant::now())
+impl<'a> Env<'a> {
+    pub fn new(ctx: &'a Context<'a>, stop: CancellationToken) -> Env<'a> {
+        Env {
+            ctx,
+            stop,
+            kept_free: AtomicU64::new(0),
+        }
     }
 
-    /// Runs `work`, which must end soon after its token is cancelled. Also tells what to
-    /// call it when it was cancelled: `None` for its own limit.
+    /// From now on the time is up this long before the deadline.
+    pub fn keep_free(&self, time: Duration) {
+        let millis = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        self.kept_free.store(millis, Ordering::Relaxed);
+    }
+
+    /// The time until the deadline, without what is kept free.
+    pub fn left(&self) -> Duration {
+        self.ctx
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(Duration::from_millis(
+                self.kept_free.load(Ordering::Relaxed),
+            ))
+    }
+
+    /// Runs `work`, which must end soon after its token is cancelled. `None` in the result
+    /// when it was cancelled at its own limit.
     async fn limited<T>(
         &self,
         limit: Duration,
         work: impl AsyncFnOnce(CancellationToken) -> T,
     ) -> Result<(T, Option<Halt>), Halt> {
+        let cancelled = || Halt::Failed(Failure::Cancelled);
         if self.stop.is_cancelled() {
-            return Err(Halt::Cancelled);
+            return Err(cancelled());
         }
         let left = self.left();
         if left.is_zero() {
@@ -68,7 +79,7 @@ impl Env<'_> {
             }
         };
         let halt = if self.stop.is_cancelled() {
-            Some(Halt::Cancelled)
+            Some(cancelled())
         } else if limit >= left {
             Some(Halt::Deadline)
         } else {
@@ -76,70 +87,20 @@ impl Env<'_> {
         };
         Ok((result, halt))
     }
-
-    pub async fn start(
-        &self,
-        source: &Instrumented,
-        test_files: &[PathBuf],
-        active: u32,
-        limit: Duration,
-    ) -> Result<Start, Halt> {
-        let (project, sandbox) = (self.ctx.project, self.ctx.sandbox);
-        let (result, halt) = self
-            .limited(limit, async |token| {
-                Session::start(project, sandbox, source, test_files, active, token).await
-            })
-            .await?;
-        Ok(match result {
-            Ok(session) => Start::Ready(Box::new(session)),
-            Err(SessionError::Stopped { .. }) => match halt {
-                Some(halt) => return Err(halt),
-                None => Start::TimedOut,
-            },
-            Err(SessionError::Collect { text, places }) => Start::Broken { text, places },
-            Err(error @ SessionError::Ended { .. }) => Start::Broken {
-                text: error.to_string(),
-                places: Vec::new(),
-            },
-            Err(error) => Start::Failed(error.to_string()),
-        })
-    }
-
-    pub async fn run(&self, session: &Session, job: Job, limit: Duration) -> Result<Ended, Halt> {
-        let (end, halt) = self
-            .limited(limit, async |token| session.run(job, token).await)
-            .await?;
-        Ok(match end {
-            JobEnd::Done(result) => Ended::Done(result),
-            JobEnd::Died { at, .. } => Ended::Died(at),
-            JobEnd::Failed { .. } => Ended::Failed,
-            JobEnd::Stopped { at } => match halt {
-                Some(halt) => return Err(halt),
-                None => Ended::TimedOut(at),
-            },
-        })
-    }
 }
 
-/// A place where jobs run one after the other, with the session they share. Opening a new
-/// session closes the last one, because each takes the memory of the whole project.
-pub struct Lane<'a> {
-    env: &'a Env<'a>,
-    /// What the audited file is in the sandbox: with switches, or as it was.
-    source: &'a Instrumented,
-    session: Option<Box<Session>>,
-    /// What the session was started with, to start it again when pytest is gone.
-    files: Vec<PathBuf>,
-    /// The tests pytest collected from `files`, in its order.
-    tests: Vec<String>,
-    /// A session has ended without cleaning up, most often while it started, and no other
-    /// one has started since. It can have left something behind, such as a lock, that stops
-    /// the next one.
-    after_broken_session: bool,
-    /// The same for a job of which the process was ended halfway: a test that did not clean
-    /// up can make the next one fail. The second is how it was before the last job.
-    after_broken_job: bool,
-    last_job_was_after_one: bool,
+/// How starting a session went.
+pub enum Start {
+    Ready,
+    /// The project could not be loaded, or ended the process. `places` as in `SessionError`,
+    /// empty when pytest did not say.
+    Broken {
+        text: String,
+        places: Vec<String>,
+    },
+    TimedOut,
+    /// Not the fault of the project.
+    Failed(String),
 }
 
 /// How opening a session for a group of files went.
@@ -148,23 +109,52 @@ pub enum Open {
     Ready {
         skipped: Vec<PathBuf>,
     },
+    /// `places` as in `Start`.
     Broken {
         text: String,
+        places: Vec<String>,
     },
     TimedOut,
 }
 
+/// A sandbox and the one session that is open in it. Jobs run one after the other, and each
+/// finds the project as it was when the session had loaded it. A second session at the same
+/// time would see files change under it, and takes the memory of the whole project again.
+pub struct Lane<'a> {
+    env: &'a Env<'a>,
+    sandbox: &'a Sandbox,
+    /// What the audited file is in the sandbox: with switches, or as it was.
+    source: &'a Instrumented,
+    session: Option<Opened>,
+    /// The files that `open` was given, without those it skipped.
+    files: Vec<PathBuf>,
+    /// The tests pytest collected from `files`, in its order.
+    tests: Vec<String>,
+    /// How long it took to load `files` with nothing active.
+    start_time: Duration,
+    /// For lists of tests that ran in this order with nothing active, how many passed
+    /// before the first that did not.
+    orders: Vec<(Vec<String>, usize)>,
+}
+
+struct Opened {
+    /// The mutant that was active from the start, 0 for none.
+    active: u32,
+    session: Box<Session>,
+}
+
 impl<'a> Lane<'a> {
-    pub fn new(env: &'a Env<'a>, source: &'a Instrumented) -> Lane<'a> {
+    /// No other lane may have a session open in the same sandbox.
+    pub fn new(env: &'a Env<'a>, sandbox: &'a Sandbox, source: &'a Instrumented) -> Lane<'a> {
         Lane {
             env,
+            sandbox,
             source,
             session: None,
             files: Vec::new(),
             tests: Vec::new(),
-            after_broken_session: false,
-            after_broken_job: false,
-            last_job_was_after_one: false,
+            start_time: Duration::ZERO,
+            orders: Vec::new(),
         }
     }
 
@@ -176,6 +166,75 @@ impl<'a> Lane<'a> {
         &self.tests
     }
 
+    pub fn start_time(&self) -> Duration {
+        self.start_time
+    }
+
+    /// How long loading the files of this lane may take.
+    pub fn start_limit(&self) -> Duration {
+        trial::limit(0) + 3 * self.start_time
+    }
+
+    pub fn in_sandbox(&self, file: &Path) -> PathBuf {
+        self.sandbox.path_of(&self.env.ctx.project.root.join(file))
+    }
+
+    /// The file of a test id or of a place in `Start::Broken`, in the sandbox.
+    pub fn file_of(&self, id: &str) -> PathBuf {
+        let file = id.split("::").next().unwrap_or(id);
+        self.sandbox.root().join(file)
+    }
+
+    /// Starts a session in the project as it was copied, in place of the one that is open.
+    async fn start(
+        &mut self,
+        files: &[PathBuf],
+        active: u32,
+        limit: Duration,
+    ) -> Result<(Start, Duration), Halt> {
+        self.close().await;
+        self.copy_states(CopyStates::put_back_copied).await?;
+        let (project, sandbox, source) = (self.env.ctx.project, self.sandbox, self.source);
+        let began = Instant::now();
+        let (result, halt) = self
+            .env
+            .limited(limit, async |token| {
+                Session::start(project, sandbox, source, files, active, token).await
+            })
+            .await?;
+        let took = began.elapsed();
+        let start = match result {
+            Ok(session) => {
+                let session = Box::new(session);
+                self.session = Some(Opened { active, session });
+                self.copy_states(CopyStates::note_loaded).await?;
+                Start::Ready
+            }
+            Err(SessionError::Stopped { .. }) => match halt {
+                Some(halt) => return Err(halt),
+                None => Start::TimedOut,
+            },
+            Err(SessionError::Collect { text, places }) => Start::Broken { text, places },
+            Err(error @ SessionError::Ended { .. }) => Start::Broken {
+                text: error.to_string(),
+                places: Vec::new(),
+            },
+            Err(error) => Start::Failed(error.to_string()),
+        };
+        Ok((start, took))
+    }
+
+    async fn copy_states(
+        &self,
+        change: fn(&CopyStates) -> Result<(), PutBackError>,
+    ) -> Result<(), Halt> {
+        let states = self.sandbox.states();
+        match tokio::task::spawn_blocking(move || change(&states)).await {
+            Ok(result) => result.map_err(|error| Halt::Failed(error.into())),
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        }
+    }
+
     /// Starts a session with nothing active, all attempts together within `limit`. With
     /// `skip_broken` it tries again without the files pytest names as broken. Unless it is
     /// `Ready`, the lane keeps the files it had.
@@ -185,134 +244,195 @@ impl<'a> Lane<'a> {
         limit: Duration,
         skip_broken: bool,
     ) -> Result<Open, Halt> {
-        self.close().await;
         let began = Instant::now();
         let mut kept = files.to_vec();
         let mut skipped = Vec::new();
         loop {
             let limit = limit.saturating_sub(began.elapsed());
-            let (text, places) = match self.env.start(self.source, &kept, 0, limit).await? {
-                Start::Ready(session) => {
-                    self.tests = session.tests().to_vec();
-                    self.session = Some(session);
+            let (start, took) = self.start(&kept, 0, limit).await?;
+            let (text, places) = match start {
+                Start::Ready => {
+                    if let Some(opened) = &self.session {
+                        self.tests = opened.session.tests().to_vec();
+                    }
+                    // Starts of the same files differ, and the longest is the safest limit.
+                    let same_files = self.files == kept;
+                    self.start_time = if same_files {
+                        self.start_time.max(took)
+                    } else {
+                        took
+                    };
                     self.files = kept;
-                    self.after_broken_session = false;
                     return Ok(Open::Ready { skipped });
                 }
                 Start::TimedOut => return Ok(Open::TimedOut),
-                Start::Failed(text) => return Ok(Open::Broken { text }),
+                Start::Failed(text) => (text, Vec::new()),
                 Start::Broken { text, places } => (text, places),
             };
-            let (broken, rest): (Vec<_>, Vec<_>) = kept.into_iter().partition(|file| {
-                places.iter().any(|place| {
-                    self.env
-                        .in_sandbox(file)
-                        .starts_with(self.env.file_of(place))
-                })
-            });
+            let is_broken = |file: &PathBuf| {
+                let path = self.in_sandbox(file);
+                places.iter().any(|at| path.starts_with(self.file_of(at)))
+            };
+            let (broken, rest): (Vec<_>, Vec<_>) = kept.into_iter().partition(is_broken);
             // Without any file pytest would choose for itself.
             if !skip_broken || broken.is_empty() || rest.is_empty() {
-                return Ok(Open::Broken { text });
+                return Ok(Open::Broken { text, places });
             }
             skipped.extend(broken);
             kept = rest;
         }
     }
 
-    /// The session, started again when pytest is gone. `None` when that does not work.
-    async fn session(&mut self) -> Result<Option<&Session>, Halt> {
-        if self.session.as_ref().is_none_or(|session| session.ended()) {
+    /// Runs a job in the session with nothing active from the start, which is started again
+    /// when it is not open.
+    pub async fn run(&mut self, job: Job, limit: Duration) -> Result<Ended, Halt> {
+        if !self.has_shared_open() {
             let files = self.files.clone();
             match self.open(&files, self.env.left(), false).await? {
                 Open::Ready { .. } => {}
-                Open::Broken { .. } | Open::TimedOut => return Ok(None),
+                Open::Broken { .. } | Open::TimedOut => return Ok(Ended::Failed),
             }
         }
-        Ok(self.session.as_deref())
+        self.run_in_open(job, limit).await
     }
 
     /// Starts a session of its own for a mutant, on the files of this lane. These have
-    /// loaded with nothing active, so when they now do not, that is the work of the mutant.
-    /// `None` when it can also be what an earlier mutant has left behind.
-    pub async fn start_with(
-        &mut self,
-        mutant: u32,
-        limit: Duration,
-    ) -> Result<Option<Start>, Halt> {
-        // Two sessions can be in each other's way, such as with a fixed port.
-        self.close().await;
-        let start = self
-            .env
-            .start(self.source, &self.files, mutant, limit)
-            .await?;
-        match start {
-            Start::Ready(_) => self.after_broken_session = false,
-            Start::Failed(_) => {}
-            Start::Broken { .. } | Start::TimedOut if self.after_broken_session => {
-                if self.session().await?.is_none() {
-                    return Ok(None);
-                }
-                self.close().await;
+    /// loaded with nothing active.
+    pub async fn start_own(&mut self, mutant: u32, limit: Duration) -> Result<Start, Halt> {
+        let files = self.files.clone();
+        Ok(self.start(&files, mutant, limit).await?.0)
+    }
+
+    /// The tests in the session that is open, which a mutant can change.
+    pub fn own_tests(&self) -> &[String] {
+        self.session
+            .as_ref()
+            .map_or(&[], |opened| opened.session.tests())
+    }
+
+    /// Runs a job in the own session of its mutant, which is started again when it is not
+    /// open.
+    pub async fn run_in_own(&mut self, job: Job, limit: Duration) -> Result<Ended, Halt> {
+        if !self.has_open(job.active) {
+            let start = self.start_own(job.active, self.start_limit()).await?;
+            if !matches!(start, Start::Ready) {
+                return Ok(Ended::Failed);
             }
-            Start::Broken { .. } | Start::TimedOut => self.after_broken_session = true,
         }
-        Ok(Some(start))
+        self.run_in_open(job, limit).await
     }
 
-    /// Runs one job in the shared session.
-    pub async fn run(&mut self, job: Job, limit: Duration) -> Result<Ended, Halt> {
-        let env = self.env;
-        let end = match self.session().await? {
-            Some(session) => env.run(session, job, limit).await?,
-            None => Ended::Failed,
+    /// Whether the session with nothing active is open.
+    pub fn has_shared_open(&self) -> bool {
+        self.has_open(0)
+    }
+
+    fn has_open(&self, active: u32) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|opened| opened.active == active && !opened.session.ended())
+    }
+
+    async fn run_in_open(&mut self, job: Job, limit: Duration) -> Result<Ended, Halt> {
+        // The session has ended everything that the job before this one had started.
+        self.copy_states(CopyStates::put_back_loaded).await?;
+        let Some(opened) = &self.session else {
+            return Ok(Ended::Failed);
         };
-        self.note_end(&end);
-        Ok(end)
+        let (end, halt) = self
+            .env
+            .limited(limit, async |token| opened.session.run(job, token).await)
+            .await?;
+        Ok(match end {
+            JobEnd::Done(result) => Ended::Done(result),
+            JobEnd::Died { at, .. } => Ended::Died(at),
+            JobEnd::Failed { .. } => Ended::Failed,
+            JobEnd::Stopped { at } => match halt {
+                Some(halt) => return Err(halt),
+                None => Ended::TimedOut(at),
+            },
+        })
     }
 
-    /// For every job that has run, also when that was in another session than this lane's.
-    pub fn note_end(&mut self, end: &Ended) {
-        self.last_job_was_after_one = self.after_broken_job;
-        self.after_broken_job |= matches!(end, Ended::Died(_) | Ended::TimedOut(_));
-    }
-
-    /// Whether it was the mutant that made `test` go wrong in the last job. After a job that
-    /// ended halfway the test has to show first that it still passes with nothing active.
-    pub async fn is_sure_of(&mut self, test: &str, limit: Duration) -> Result<bool, Halt> {
-        if !self.last_job_was_after_one {
-            return Ok(true);
+    /// Whether the first `upto` of `tests` pass in this order with nothing active, each in
+    /// the time that these normally take. With `run_all` it runs all of `tests` when it does
+    /// not know yet, which also answers the question for every other `upto`.
+    pub async fn pass_in_order(
+        &mut self,
+        tests: &[KnownTest],
+        upto: usize,
+        run_all: bool,
+    ) -> Result<bool, Halt> {
+        let ids: Vec<String> = tests.iter().map(|test| test.id.clone()).collect();
+        if let Some(answer) = known_order(&self.orders, &ids[..upto]) {
+            return Ok(answer);
         }
+        let count = if run_all { ids.len() } else { upto };
+        let (tests, ids) = (&tests[..count], &ids[..count]);
         let job = Job {
             active: 0,
-            tests: vec![test.to_string()],
+            tests: ids.to_vec(),
             stop_at_first_failure: true,
         };
-        let end = self.run(job, limit).await?;
-        let passes = matches!(&end, Ended::Done(result) if result.tests.iter().all(|t| t.passed));
-        self.after_broken_job = !passes;
-        Ok(passes)
+        let usual = tests.iter().map(|test| test.millis).sum();
+        let end = self.run(job, trial::limit(usual)).await?;
+        if matches!(end, Ended::Failed | Ended::TimedOut(None)) {
+            return Ok(false);
+        }
+        let (mut usual, mut took, mut good) = (0, 0, 0);
+        for (test, result) in tests.iter().zip(end.results()) {
+            usual += test.millis;
+            took += result.millis;
+            if !result.passed || Duration::from_millis(took) > trial::limit(usual) {
+                break;
+            }
+            good += 1;
+        }
+        self.orders.push((ids.to_vec(), good));
+        Ok(good >= upto)
     }
 
     pub async fn close(&mut self) {
-        if let Some(session) = self.session.take() {
-            self.close_own(session).await;
+        if let Some(opened) = self.session.take() {
+            opened.session.close_or_stop(&self.env.stop).await;
         }
-    }
-
-    /// Closes a session that `start_with` gave.
-    pub async fn close_own(&mut self, session: Box<Session>) {
-        self.after_broken_session |= !session.close_or_stop(&self.env.stop).await;
     }
 }
 
-impl Env<'_> {
-    pub fn in_sandbox(&self, file: &std::path::Path) -> PathBuf {
-        self.ctx.sandbox.path_of(&self.ctx.project.root.join(file))
-    }
+/// What earlier runs say about whether `tests` pass in this order.
+fn known_order(orders: &[(Vec<String>, usize)], tests: &[String]) -> Option<bool> {
+    orders.iter().find_map(|(ids, good)| {
+        if tests.len() <= *good {
+            ids.starts_with(tests).then_some(true)
+        } else {
+            // The same tests up to and including the one that went wrong.
+            let wrong = ids.get(..=*good)?;
+            tests.starts_with(wrong).then_some(false)
+        }
+    })
+}
 
-    /// The file or folder in the sandbox that a test id starts with.
-    pub fn file_of(&self, test: &str) -> PathBuf {
-        let place = test.split("::").next().unwrap_or(test);
-        self.ctx.sandbox.root().join(place)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_run_answers_for_every_shorter_list() {
+        let ids = |text: &str| -> Vec<String> { text.chars().map(String::from).collect() };
+        let orders = [(ids("abcd"), 2), (ids("xy"), 2)];
+        for (tests, answer) in [
+            ("a", Some(true)),
+            ("ab", Some(true)),
+            ("abc", Some(false)),
+            ("abcd", Some(false)),
+            ("abcz", Some(false)),
+            ("abd", None),
+            ("b", None),
+            ("ac", None),
+            ("xy", Some(true)),
+            ("xyz", None),
+        ] {
+            assert_eq!(known_order(&orders, &ids(tests)), answer, "{tests}");
+        }
     }
 }

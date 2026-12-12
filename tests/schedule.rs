@@ -358,7 +358,7 @@ def pytest_configure(config):
 "#;
 
 #[tokio::test]
-async fn what_a_broken_start_leaves_behind_does_not_kill_the_next_mutant() {
+async fn what_a_broken_start_leaves_behind_does_not_matter() {
     let sample = Sample::with(
         "import os\nif 1 > 2:\n    os._exit(0)\nA = 5 + 6\n",
         "import price\n\ndef test_it():\n    pass\n",
@@ -366,30 +366,168 @@ async fn what_a_broken_start_leaves_behind_does_not_kill_the_next_mutant() {
     sample.write("conftest.py", LOCKS);
     let audit = sample.audit("price.py").await;
     assert_eq!(word(audit.of("1 > 2", "True")), "killed");
+    assert_eq!(
+        audit.of("5 + 6", "5 - 6"),
+        &Outcome::Survived { tests_run: 1 }
+    );
+}
+
+/// Where a test can keep something that Chaos does not put back.
+const OUTSIDE: &str = "import os, sqlite3\nfrom pathlib import Path\n\
+                       OUTSIDE = Path(__file__).resolve().parents[2]\n";
+const TWO_CHECKED: &str =
+    "def total(a, b):\n    return a + b\n\ndef large(a):\n    return a > 100\n";
+
+#[tokio::test]
+async fn test_that_fails_ever_after_by_something_outside_the_project_kills_nothing() {
+    let sample = Sample::with(
+        TWO_CHECKED,
+        &format!(
+            "{OUTSIDE}from price import large, total\n\n\
+             def test_db():\n    assert total(1, 2) == 3\n    large(500)\n    \
+             db = sqlite3.connect(OUTSIDE / 'shop.db')\n    db.execute('create table orders (n)')\n"
+        ),
+    );
+    let audit = sample.audit("price.py").await;
+    assert!(audit.all_are("not measured"), "{:#?}", audit.words());
+}
+
+#[tokio::test]
+async fn files_that_fail_to_load_ever_after_kill_nothing() {
+    // The first mutant ends pytest, which leaves a lock outside the project.
+    let sample = Sample::with(
+        "import os\nif 1 > 2:\n    os._exit(0)\nA = 5 + 6\n",
+        "import price\n\ndef test_it():\n    pass\n",
+    );
+    sample.write(
+        "conftest.py",
+        &LOCKS.replace(
+            "\"lock\"",
+            "os.path.dirname(os.path.dirname(__file__)) + \"/outside\"",
+        ),
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(word(audit.of("1 > 2", "True")), "not measured");
     assert_eq!(word(audit.of("5 + 6", "5 - 6")), "not measured");
 }
 
 #[tokio::test]
-async fn what_a_dead_test_leaves_behind_does_not_kill_the_next_mutant() {
+async fn every_job_finds_what_was_made_while_loading() {
     let sample = Sample::with(
-        "import os\n\ndef leave(a):\n    if a > 5:\n        os._exit(1)\n    return a\n\n\
-         def total(a, b):\n    return a + b\n",
-        "import os, pytest\nfrom price import leave, total\n\n\
-         @pytest.fixture(autouse=True)\ndef folder():\n    \
-         os.mkdir('busy')\n    yield\n    os.rmdir('busy')\n\n\
-         def test_leave():\n    leave(5)\n\ndef test_total():\n    total(1, 2)\n",
+        TWO_CHECKED,
+        "import os\nfrom price import large, total\n\n\
+         def test_total():\n    assert total(1, 2) == 3\n    assert large(101)\n    \
+         assert open('made').read() == 'while loading'\n    os.remove('made')\n    \
+         open('pyproject.toml', 'w').close()\n",
+    );
+    sample.write(
+        "conftest.py",
+        "with open('made', 'w') as file:\n    file.write('while loading')\n",
     );
     let audit = sample.audit("price.py").await;
-    // The first one that dies is sure. After it no test passes any more.
-    let outcomes: Vec<&str> = (audit.mutants.iter())
-        .filter(|m| m.original == "a > 5" || m.original == "a + b")
-        .map(|m| word(&audit.results().outcomes[&m.id]))
-        .collect();
-    assert_eq!(outcomes[0], "killed", "{:#?}", audit.words());
-    assert!(
-        outcomes[1..].iter().all(|word| *word == "not measured"),
-        "{:#?}",
-        audit.words()
+    assert_eq!(word(audit.of("a + b", "a - b")), "killed");
+    assert_eq!(
+        audit.of("a > 100", "a >= 100"),
+        &Outcome::Survived { tests_run: 1 }
+    );
+}
+
+#[tokio::test]
+async fn project_that_changes_during_the_audit_is_an_error_when_it_matters() {
+    for (used, text) in [(true, "new"), (false, "old")] {
+        let sample = Sample::with(
+            TWO_CHECKED,
+            &format!(
+                "from price import total\n\ndef test_total():\n    \
+                 if {}:\n        open('data.txt', 'w').close()\n    \
+                 assert total(1, 2) == 3\n",
+                if used { "True" } else { "False" }
+            ),
+        );
+        let data = sample.repo.join("data.txt");
+        fs::write(&data, "old").unwrap();
+        let (stop, change) = (CancellationToken::new(), |p: Progress| {
+            if p.done == 1 {
+                fs::write(&data, "new").unwrap();
+            }
+        });
+        let audit = sample
+            .audit_with("price.py", 60, stop, |_| {}, |_| {}, change)
+            .await;
+        if used {
+            let path = data.clone();
+            assert_eq!(audit.failure(), &Failure::ProjectChanged { path });
+        } else {
+            assert_eq!(word(audit.of("a + b", "a - b")), "killed", "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mutants_with_their_own_session_share_the_other_starts() {
+    let sample = Sample::with(
+        "A = 1 + 2\nB = 3 + 4\nC = 5 + 6\n",
+        "import price\n\ndef test_first():\n    pass\n\ndef test_a():\n    \
+         assert price.A == 3\n\ndef test_b():\n    assert price.B == 7\n",
+    );
+    sample.write(
+        "conftest.py",
+        "import os\n\ndef pytest_configure():\n    \
+         folder = os.path.dirname(os.path.dirname(__file__))\n    \
+         with open(folder + '/starts', 'a') as file:\n        file.write('x')\n",
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(
+        audit.of("1 + 2", "1 - 2"),
+        &killed("tests/test_price.py::test_a")
+    );
+    assert_eq!(
+        audit.of("3 + 4", "3 - 4"),
+        &killed("tests/test_price.py::test_b")
+    );
+    assert_eq!(
+        audit.of("5 + 6", "5 - 6"),
+        &Outcome::Survived { tests_run: 3 }
+    );
+    // The first run, one for each mutant, one to see whether the tests pass in this order
+    // and one for the final check.
+    let starts = fs::read_to_string(audit.sandbox.root().with_file_name("starts")).unwrap();
+    assert_eq!(starts.len(), 3 + audit.mutants.len());
+}
+
+#[tokio::test]
+async fn mutant_that_its_own_jobs_do_not_reach_again_is_not_measured() {
+    let sample = Sample::with(
+        TWO_CHECKED,
+        &format!(
+            "{OUTSIDE}from price import total\n\n\
+             def test_cached():\n    cache = OUTSIDE / 'cache.txt'\n    \
+             if not cache.exists():\n        cache.write_text(str(total(1, 2)))\n    \
+             assert cache.read_text() == '3'\n"
+        ),
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(word(audit.of("a + b", "a - b")), "not measured");
+    assert_eq!(word(audit.of("a > 100", "a >= 100")), "not reached");
+}
+
+#[tokio::test]
+async fn test_that_skips_itself_counts_as_pytest_counts_it() {
+    let sample = Sample::with(
+        TWO_CHECKED,
+        "import pytest\nfrom price import large, total\n\n\
+         def test_skips_with_the_mutant():\n    if total(1, 2) != 3:\n        pytest.skip()\n\n\
+         def test_skips_without_it():\n    if not large(100):\n        pytest.skip()\n    \
+         assert False\n",
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(
+        audit.of("a + b", "a - b"),
+        &Outcome::Survived { tests_run: 1 }
+    );
+    assert_eq!(
+        audit.of("a > 100", "a >= 100"),
+        &killed("tests/test_price.py::test_skips_without_it")
     );
 }
 
@@ -440,7 +578,7 @@ async fn background_process_is_gone_afterwards() {
         audit.of("port + 1", "port - 1"),
         &killed("tests/test_server.py::test_start")
     );
-    let pids = fs::read_to_string(audit.sandbox.root().join("pids")).unwrap();
+    let pids = fs::read_to_string(audit.sandbox.root().with_file_name("pids")).unwrap();
     assert!(pids.lines().count() >= 2, "{pids}");
     for pid in pids.lines() {
         // SAFETY: signal 0 only asks whether the process exists.
@@ -467,8 +605,9 @@ async fn cache_that_one_test_fills_does_not_hide_a_mutant_from_the_next() {
 }
 
 #[tokio::test]
-async fn earlier_test_that_breaks_a_later_one_is_not_a_kill() {
-    // With the mutant, `test_a` leaves something behind that makes `test_b` fail.
+async fn mutant_that_makes_one_test_break_the_next_is_killed() {
+    // With the mutant, `test_a` leaves something behind that makes `test_b` fail. Alone
+    // `test_b` passes, but plain pytest runs them together and fails.
     let sample = Sample::with(
         "seen = []\n\ndef note(a):\n    if a > 5:\n        seen.append(a)\n    return True\n",
         "import price\n\ndef test_a():\n    price.note(5)\n\n\
@@ -478,7 +617,23 @@ async fn earlier_test_that_breaks_a_later_one_is_not_a_kill() {
     let audit = sample.audit("price.py").await;
     assert_eq!(
         audit.of("a > 5", "a >= 5"),
-        &Outcome::Survived { tests_run: 3 }
+        &killed("tests/test_price.py::test_b")
+    );
+}
+
+#[tokio::test]
+async fn tests_that_disturb_each_other_without_the_mutant_do_not_kill_it() {
+    // The slow test runs last here and first in the file, and breaks when it comes last.
+    let sample = Sample::with(
+        "def note(a):\n    return a > 5\n",
+        "import time, price\nstate = []\n\n\
+         def test_slow():\n    time.sleep(0.15)\n    price.note(1)\n    assert state == []\n\n\
+         def test_quick():\n    price.note(1)\n    state.append(1)\n",
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(
+        audit.of("a > 5", "a >= 5"),
+        &Outcome::Survived { tests_run: 2 }
     );
 }
 
@@ -615,8 +770,10 @@ async fn test_that_hangs_in_the_first_run_is_named() {
     let audit = sample.audit_within("price.py", 4).await;
     assert_eq!(
         audit.failure(),
-        &Failure::TestsFail {
-            names: names(&["test_hangs"])
+        &Failure::TooSlow {
+            running: names(&["test_hangs"]).pop(),
+            finished: 1,
+            total: 3,
         }
     );
     assert!(audit.took < Duration::from_secs(4), "{:?}", audit.took);
@@ -661,10 +818,13 @@ async fn tests_that_never_finish_loading_are_an_error() {
         "import price, threading\nthreading.Event().wait()\n",
     );
     let audit = sample.audit_within("price.py", 4).await;
-    assert!(
-        matches!(audit.failure(), Failure::CannotCollect { .. }),
-        "{:?}",
-        audit.result
+    assert_eq!(
+        audit.failure(),
+        &Failure::TooSlow {
+            running: None,
+            finished: 0,
+            total: 0,
+        }
     );
     assert!(audit.took < Duration::from_secs(4), "{:?}", audit.took);
 }
@@ -697,6 +857,25 @@ async fn after_a_fallback_files_that_cannot_be_loaded_are_skipped() {
 }
 
 #[tokio::test]
+async fn after_a_fallback_a_file_that_chaos_breaks_is_not_skipped_in_silence() {
+    let sample = Sample::copy_of("untested");
+    sample.write("tests/test_broken.py", "import does_not_exist\n");
+    sample.write(
+        "tests/test_names.py",
+        "price = getattr(__import__('importlib'), 'import_module')('pri' + 'ce')\n\
+         assert not [n for n in vars(price) if n.startswith('_chaos')]\n\n\
+         def test_it():\n    pass\n",
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(
+        audit.failure(),
+        &Failure::BrokenByChaos {
+            names: vec!["tests/test_names.py".to_string()]
+        }
+    );
+}
+
+#[tokio::test]
 async fn other_copy_is_an_error() {
     let audit = Sample::copy_of("other_copy").audit("shop/cart.py").await;
     let Failure::OtherCopyLoaded { path } = audit.failure() else {
@@ -722,15 +901,51 @@ async fn nothing_is_called_not_reached_when_every_test_is_unreliable() {
     // Passes only when an earlier process has run it before, as the second run does.
     let sample = Sample::with(
         TWO,
-        "import pathlib\nfrom price import total\n\ndef test_total():\n    \
-         assert total(1, 2) == 3\n    mark = pathlib.Path('mark')\n    \
-         before = mark.exists()\n    mark.touch()\n    assert before\n",
+        &format!(
+            "{OUTSIDE}from price import total\n\ndef test_total():\n    \
+             assert total(1, 2) == 3\n    mark = OUTSIDE / 'mark'\n    \
+             before = mark.exists()\n    mark.touch()\n    assert before\n"
+        ),
     );
     let audit = sample.audit("price.py").await;
     assert!(audit.all_are("not measured"), "{:#?}", audit.words());
     let results = audit.results();
     assert_eq!(results.unreliable_tests, names(&["test_total"]));
     assert!(!results.no_test_loads_file);
+}
+
+#[tokio::test]
+async fn test_files_that_only_load_with_the_unchanged_file_are_blamed_on_chaos() {
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        "import price\nassert not [n for n in vars(price) if n.startswith('_chaos')]\n\n\
+         def test_total():\n    assert price.total(1, 2) == 3\n",
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(
+        audit.failure(),
+        &Failure::BrokenByChaos {
+            names: vec!["tests/test_price.py".to_string()]
+        }
+    );
+}
+
+#[tokio::test]
+async fn unchanged_file_is_tried_with_the_same_tests() {
+    // It needs the test before it, and it looks at the names in the module.
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        "import price\nstate = []\n\ndef test_a():\n    state.append(1)\n\n\
+         def test_b():\n    assert state\n    \
+         assert not [n for n in vars(price) if n.startswith('_chaos')]\n",
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(
+        audit.failure(),
+        &Failure::BrokenByChaos {
+            names: names(&["test_b"])
+        }
+    );
 }
 
 // --- Rings and other files ------------------------------------------------------------
@@ -760,6 +975,10 @@ async fn left_out_rings_give_not_measured() {
     audit.assert_expected("slow_ring", "core.py");
     let results = audit.results();
     assert_eq!((results.files_used, results.files_left_out), (1, 1));
+    assert_eq!(
+        results.still_running.as_deref(),
+        Some("tests/test_service.py::test_run")
+    );
     assert!(audit.took < Duration::from_secs(6), "{:?}", audit.took);
 }
 
@@ -887,6 +1106,18 @@ async fn broken_other_test_files_change_nothing() {
 }
 
 #[tokio::test]
+async fn mutant_that_only_a_broken_other_file_reaches_is_not_measured() {
+    let sample = Sample::with(TWO, TOTAL);
+    sample.write(
+        "tests/test_hidden.py",
+        &HIDDEN.replace("half(4) == 2", "half(4) == 3"),
+    );
+    let audit = audit_rest(&sample, 60).await;
+    assert_eq!(word(audit.of("a / 2", "a * 2")), "not measured");
+    assert_eq!(audit.results().other_files_not_tried, 1);
+}
+
+#[tokio::test]
 async fn other_test_file_that_hangs_leaves_time_for_the_next() {
     let sample = Sample::with(TWO, TOTAL);
     sample.write(
@@ -921,12 +1152,30 @@ async fn deadline_gives_partial_results() {
 async fn deadline_during_a_job_is_not_a_timeout() {
     let sample = Sample::with(
         "def wait(a):\n    while a > 1:\n        pass\n    return a\n",
-        "from price import wait\n\ndef test_wait():\n    wait(1)\n",
+        "import time\nfrom price import wait\n\n\
+         def test_wait():\n    time.sleep(1)\n    wait(1)\n",
     );
-    // The endless mutant gets at least 2 seconds, and there are not that many.
-    let audit = sample.audit_within("price.py", 2).await;
+    // The endless mutant gets at least 5 seconds, and there are not that many.
+    let audit = sample.audit_within("price.py", 5).await;
     assert_eq!(word(audit.of("a > 1", "a >= 1")), "not run");
     assert!(audit.results().partial);
+}
+
+#[tokio::test]
+async fn time_is_kept_to_confirm_what_was_killed() {
+    // After the first mutants only endless ones are left.
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b\n\n\
+         def wait(a):\n    while a > 1:\n        pass\n    return a\n",
+        "import time\nfrom price import total, wait\n\n\
+         def test_total():\n    assert total(1, 2) == 3\n\n\
+         def test_wait():\n    time.sleep(1.5)\n    wait(1)\n",
+    );
+    let audit = sample.audit_within("price.py", 7).await;
+    assert_eq!(word(audit.of("a + b", "a - b")), "killed");
+    assert_eq!(word(audit.of("a > 1", "a >= 1")), "not run");
+    assert!(audit.results().partial);
+    assert!(audit.took < Duration::from_secs(7), "{:?}", audit.took);
 }
 
 #[tokio::test]
@@ -1039,7 +1288,8 @@ fn plain_pytest_fails(name: &str, file: &str, source: &str) -> bool {
     }
 }
 
-async fn compare_with_plain_pytest(name: &str, file: &str) {
+/// `unknown` are the labels of the mutants that cannot be measured in an honest way.
+async fn compare_with_plain_pytest(name: &str, file: &str, unknown: &[&str]) {
     let audit = Sample::copy_of(name).audit(file).await;
     let source = fs::read_to_string(folder_of(name).join(file)).unwrap();
     assert!(!plain_pytest_fails(name, file, &source), "the tests pass");
@@ -1068,10 +1318,11 @@ async fn compare_with_plain_pytest(name: &str, file: &str) {
         let same = match outcome {
             Outcome::Killed { .. } | Outcome::TimedOut => fails[&m.id],
             Outcome::Survived { .. } | Outcome::NotReached => !fails[&m.id],
-            Outcome::NotMeasured { .. } | Outcome::NotRun { .. } => false,
+            Outcome::NotMeasured { .. } => unknown.contains(&label(m).as_str()),
+            Outcome::NotRun { .. } => false,
         };
         if !same {
-            different.push(label(m));
+            different.push(format!("{}: {outcome:?}, plain pytest {plain}", label(m)));
         }
     }
     assert_eq!(different, [""; 0]);
@@ -1079,10 +1330,40 @@ async fn compare_with_plain_pytest(name: &str, file: &str) {
 
 #[tokio::test]
 async fn basic_project_gives_what_plain_pytest_gives() {
-    compare_with_plain_pytest("basic", "shop/cart.py").await;
+    compare_with_plain_pytest("basic", "shop/cart.py", &[]).await;
 }
 
 #[tokio::test]
 async fn made_up_project_gives_what_plain_pytest_gives() {
-    compare_with_plain_pytest("ledger", "ledger.py").await;
+    compare_with_plain_pytest("ledger", "ledger.py", &[]).await;
+}
+
+#[tokio::test]
+async fn folder_that_a_killed_test_leaves_gives_what_plain_pytest_gives() {
+    compare_with_plain_pytest("leftover_folder", "price.py", &[]).await;
+}
+
+#[tokio::test]
+async fn result_kept_in_a_file_gives_what_plain_pytest_gives() {
+    compare_with_plain_pytest("file_cache", "price.py", &[]).await;
+}
+
+#[tokio::test]
+async fn fixture_that_tests_share_gives_what_plain_pytest_gives() {
+    compare_with_plain_pytest("shared_fixture", "price.py", &[]).await;
+}
+
+#[tokio::test]
+async fn test_that_dies_halfway_gives_what_plain_pytest_gives() {
+    compare_with_plain_pytest("dies_halfway", "price.py", &[]).await;
+}
+
+#[tokio::test]
+async fn second_ring_that_starts_slowly_gives_what_plain_pytest_gives() {
+    compare_with_plain_pytest("slow_second_ring", "price.py", &[]).await;
+}
+
+#[tokio::test]
+async fn database_in_the_project_gives_what_plain_pytest_gives() {
+    compare_with_plain_pytest("database", "price.py", &[]).await;
 }

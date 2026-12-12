@@ -92,6 +92,20 @@ def _kill(kill, pid):
         kill(pid, signal.SIGKILL)
 
 
+def _end_group(group):
+    """Kills a process group and waits until it is gone, though not for long."""
+    _kill(os.killpg, group)
+    # Chaos puts the project back after this, and a process that is being killed can still
+    # finish a write.
+    for _ in range(100):
+        try:
+            os.killpg(group, 0)
+        except (ProcessLookupError, PermissionError):
+            # macOS gives the second one when only ended processes are left.
+            return
+        time.sleep(0.002)
+
+
 def _kill_started():
     """Ends all that this process started. A later run deletes the sandbox."""
     below = {os.getpid()}
@@ -332,7 +346,7 @@ def _report_ended_jobs():
         with contextlib.suppress(FileNotFoundError):
             os.unlink(os.path.join(_HERE, "chaos-jobs", str(pid)))
         # What the tests left running in the background.
-        _kill(os.killpg, pid)
+        _end_group(pid)
         code = os.waitstatus_to_exitcode(status)
         if code < 0:
             with contextlib.suppress(ValueError):
@@ -579,12 +593,10 @@ def _run_test(session, item, following):
         _tear_down_all(session)
     millis = int((time.perf_counter() - began) * 1000)
     reached = _Run.reached | _Run.reports.read()
-    if _Run.skipped and not _Run.failed:
-        # It can never fail, so what it reached says nothing.
-        reached = set()
     return {
         "id": _clean(item.nodeid),
         "passed": not _Run.failed,
+        "skipped": _Run.skipped and not _Run.failed,
         "message": _Run.message[-_MESSAGE_LIMIT:],
         "millis": millis,
         "reached": sorted(reached),

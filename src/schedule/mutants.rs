@@ -1,132 +1,120 @@
 //! Runs the steps of a `Trial`, in the shared session or in one of its own.
 
-use super::lane::{Env, Halt, Lane, Start};
+use super::confirm::Noticed;
+use super::lane::{Halt, Lane, Start};
 use super::reason;
 use super::trial::{Step, Trial};
 use crate::mutant::Outcome;
-use crate::python::session::{Job, Session};
+use crate::python::session::Job;
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// What a mutant is killed by when pytest does not say which file could not be loaded.
 const LOADING: &str = "loading the test files";
+
+/// What came of testing a mutant. With `noticed` the outcome is not final before `confirm`.
+pub struct Tested {
+    pub outcome: Outcome,
+    pub noticed: Option<Noticed>,
+}
+
+impl Tested {
+    fn by(trial: &Trial, outcome: Outcome) -> Tested {
+        Tested {
+            outcome,
+            noticed: trial.decided_by().cloned().map(Noticed::By),
+        }
+    }
+
+    fn not_measured(reason: &'static str) -> Tested {
+        Tested {
+            outcome: Outcome::NotMeasured { reason },
+            noticed: None,
+        }
+    }
+}
 
 /// Tests a mutant that only tests reach.
 pub async fn in_shared_session(
     lane: &mut Lane<'_>,
     mutant: u32,
     mut trial: Trial,
-) -> Result<Outcome, Halt> {
-    let mut last = None;
+) -> Result<Tested, Halt> {
     loop {
         match trial.next() {
-            Step::Finished(outcome) => return if_sure(lane, outcome, last).await,
+            Step::Finished(outcome) => return Ok(Tested::by(&trial, outcome)),
+            Step::Check { tests, upto } => {
+                trial.record_check(lane.pass_in_order(&tests, upto, false).await?);
+            }
             Step::Run { tests, limit } => {
-                last = Some((tests[0].clone(), limit));
                 trial.record(lane.run(job(mutant, tests), limit).await?);
             }
         }
     }
 }
 
-/// The first test of a job, and the limit of that job. Only that test decides about a
-/// mutant, see `Trial`.
-type Last = Option<(String, Duration)>;
-
-/// `outcome`, unless what an earlier mutant has left behind can be the cause of it.
-async fn if_sure(lane: &mut Lane<'_>, outcome: Outcome, last: Last) -> Result<Outcome, Halt> {
-    if let (Outcome::Killed { .. } | Outcome::TimedOut, Some((test, limit))) = (&outcome, last)
-        && !lane.is_sure_of(&test, limit).await?
-    {
-        return Ok(Outcome::NotMeasured {
-            reason: reason::LEFT_BEHIND,
-        });
-    }
-    Ok(outcome)
-}
-
 /// Tests a mutant that is reached while the project loads, so it has to be active from the
 /// start of a session.
 pub async fn in_own_session(
-    env: &Env<'_>,
     lane: &mut Lane<'_>,
-    mutant: u32,
-    trial: Trial,
-    start_time: Duration,
-) -> Result<Outcome, Halt> {
-    let normal = match trial.next() {
-        Step::Run { limit, .. } => limit,
-        Step::Finished(_) => super::trial::limit(0),
-    };
-    let limit = normal + 3 * start_time;
-    let end = Instant::now() + limit;
-    let session = match lane.start_with(mutant, limit).await? {
-        Some(Start::Ready(session)) => session,
-        Some(Start::Broken { places, .. }) => {
-            let test = places.into_iter().next();
-            return Ok(Outcome::Killed {
-                test: test.unwrap_or_else(|| LOADING.to_string()),
-            });
-        }
-        Some(Start::TimedOut) => return Ok(Outcome::TimedOut),
-        None => {
-            return Ok(Outcome::NotMeasured {
-                reason: reason::LEFT_BEHIND,
-            });
-        }
-        Some(Start::Failed(_)) => {
-            return Ok(Outcome::NotMeasured {
-                reason: reason::NO_SESSION,
-            });
-        }
-    };
-    let result = in_session(env, lane, &session, mutant, trial, end).await;
-    lane.close_own(session).await;
-    let (outcome, last) = result?;
-    if_sure(lane, outcome, last).await
-}
-
-/// The first job may take until `end`.
-async fn in_session(
-    env: &Env<'_>,
-    lane: &mut Lane<'_>,
-    session: &Session,
     mutant: u32,
     mut trial: Trial,
-    end: Instant,
-) -> Result<(Outcome, Last), Halt> {
-    let there: HashSet<&String> = session.tests().iter().collect();
+) -> Result<Tested, Halt> {
+    let normal = match trial.next() {
+        Step::Run { limit, .. } => limit,
+        _ => super::trial::limit(0),
+    };
+    // The start and the first job together.
+    let limit = normal + 3 * lane.start_time();
+    let end = Instant::now() + limit;
+    let outcome = match lane.start_own(mutant, limit).await? {
+        Start::Ready => None,
+        Start::Broken { places, .. } => {
+            let test = places.into_iter().next();
+            Some(Outcome::Killed {
+                test: test.unwrap_or_else(|| LOADING.to_string()),
+            })
+        }
+        Start::TimedOut => Some(Outcome::TimedOut),
+        Start::Failed(_) => return Ok(Tested::not_measured(reason::NO_SESSION)),
+    };
+    if let Some(outcome) = outcome {
+        return Ok(Tested {
+            outcome,
+            noticed: Some(Noticed::WhileLoading),
+        });
+    }
+
+    let there: HashSet<&String> = lane.own_tests().iter().collect();
     let same_tests = there == lane.tests().iter().collect();
     if !same_tests {
         // A test that is gone gives no result, and nobody knows whether a new one passes
         // without the mutant. A test that was there before can still fail.
         trial.keep_only(|id| there.iter().any(|test| *test == id));
     }
-    let mut last = None;
+    let mut first = true;
     loop {
         match trial.next() {
             Step::Finished(outcome) => {
-                let kill = matches!(outcome, Outcome::Killed { .. } | Outcome::TimedOut);
-                let outcome = if same_tests || kill {
-                    outcome
+                let tested = Tested::by(&trial, outcome);
+                return Ok(if same_tests || tested.noticed.is_some() {
+                    tested
                 } else {
-                    Outcome::NotMeasured {
-                        reason: reason::OTHER_TESTS,
-                    }
-                };
-                return Ok((outcome, last));
+                    Tested::not_measured(reason::OTHER_TESTS)
+                });
+            }
+            Step::Check { tests, upto } => {
+                // This closes the own session, so the answer should do for other mutants
+                // too. They run the same tests.
+                trial.record_check(lane.pass_in_order(&tests, upto, true).await?);
             }
             Step::Run { tests, limit } => {
-                let left = end.saturating_duration_since(Instant::now());
-                let limit = if last.is_none() {
-                    limit.max(left)
+                let limit = if std::mem::take(&mut first) {
+                    limit.max(end.saturating_duration_since(Instant::now()))
                 } else {
                     limit
                 };
-                last = Some((tests[0].clone(), limit));
-                let end = env.run(session, job(mutant, tests), limit).await?;
-                lane.note_end(&end);
-                trial.record(end);
+                trial.record(lane.run_in_own(job(mutant, tests), limit).await?);
             }
         }
     }

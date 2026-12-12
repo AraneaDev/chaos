@@ -15,7 +15,7 @@ pub struct KnownTest {
     pub millis: u64,
 }
 
-/// How a job with the mutant active ended.
+/// How a job ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
     Done(JobResult),
@@ -27,6 +27,17 @@ pub enum Ended {
     Failed,
 }
 
+impl Ended {
+    /// Of the tests that have finished.
+    pub fn results(self) -> Vec<TestResult> {
+        match self {
+            Ended::Done(result) => result.tests,
+            Ended::Died(at) | Ended::TimedOut(Some(at)) => at.finished,
+            Ended::TimedOut(None) | Ended::Failed => Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// Run these tests in one new child, up to the first that fails.
@@ -34,27 +45,45 @@ pub enum Step {
         tests: Vec<String>,
         limit: Duration,
     },
+    /// Find out whether the first `upto` of `tests` pass in this order with nothing active.
+    Check {
+        tests: Vec<KnownTest>,
+        upto: usize,
+    },
     Finished(Outcome),
 }
 
-/// The test of one mutant. First all its tests share one child. From the first moment that
-/// a result can be the fault of an earlier test in that child, every test gets its own.
+/// The test of one mutant. First all its tests share one child. When one of them goes wrong
+/// after others, the same tests have to pass without the mutant before it gets the blame.
+/// If they do not, they disturb each other, and every test gets a child of its own.
 pub struct Trial {
     tests: Vec<KnownTest>,
-    /// The mutant, when a pass in a shared child only counts if the test reached it there.
-    reaches: Option<u32>,
+    mutant: u32,
+    /// The mutant is reached while the project loads, and not by each test.
+    while_loading: bool,
     passed: Vec<bool>,
     /// Positions in `tests`. The first job is the next or the running one.
     jobs: VecDeque<Vec<usize>>,
+    /// Waits for `record_check`.
+    check: Option<Check>,
     lost: bool,
+    /// One of the jobs has reached the mutant, or ended before it could tell.
+    reached: bool,
     outcome: Option<Outcome>,
+    decided_by: Option<usize>,
+}
+
+/// The test at `position` of `job` went wrong, after others in the same child.
+struct Check {
+    job: Vec<usize>,
+    position: usize,
+    hung: bool,
 }
 
 impl Trial {
-    /// `reaches` is `None` for a mutant that is reached while the project loads. `lost` is
-    /// set when a process could not be measured in the first run, so that there may be more
-    /// tests that reach the mutant.
-    pub fn new(mut tests: Vec<KnownTest>, reaches: Option<u32>, lost: bool) -> Trial {
+    /// `lost` is set when a process could not be measured in the first run, so that there
+    /// may be more tests that reach the mutant.
+    pub fn new(mut tests: Vec<KnownTest>, mutant: u32, while_loading: bool, lost: bool) -> Trial {
         tests.sort_by_key(|test| speed(test.millis));
         Trial {
             passed: vec![false; tests.len()],
@@ -63,21 +92,45 @@ impl Trial {
                 reason: reason::NO_TEST,
             }),
             tests,
-            reaches,
+            mutant,
+            while_loading,
+            check: None,
             lost,
+            reached: false,
+            decided_by: None,
         }
     }
 
     /// Leaves tests out. Only before the first job.
     pub fn keep_only(&mut self, keep: impl Fn(&str) -> bool) {
         let kept = self.tests.drain(..).filter(|test| keep(&test.id)).collect();
-        *self = Trial::new(kept, self.reaches, self.lost);
+        *self = Trial::new(kept, self.mutant, self.while_loading, self.lost);
     }
 
-    /// The next step, the same one until `record` is called.
+    pub fn is_while_loading(&self) -> bool {
+        self.while_loading
+    }
+
+    /// How long the slowest of its tests took with nothing active.
+    pub fn slowest(&self) -> u64 {
+        self.tests.iter().map(|test| test.millis).max().unwrap_or(0)
+    }
+
+    /// The test that went wrong, when the outcome is that of a mutant that was noticed.
+    pub fn decided_by(&self) -> Option<&KnownTest> {
+        self.decided_by.map(|test| &self.tests[test])
+    }
+
+    /// The next step, the same one until `record` or `record_check` is called.
     pub fn next(&self) -> Step {
         if let Some(outcome) = &self.outcome {
             return Step::Finished(outcome.clone());
+        }
+        if let Some(check) = &self.check {
+            return Step::Check {
+                tests: check.job.iter().map(|&t| self.tests[t].clone()).collect(),
+                upto: check.position + 1,
+            };
         }
         match self.jobs.front() {
             Some(job) => Step::Run {
@@ -93,6 +146,8 @@ impl Trial {
             reason::NO_RESULT
         } else if self.lost {
             reason::LOST_PROCESS
+        } else if !self.reached {
+            reason::NOT_REACHED_AGAIN
         } else {
             return Outcome::Survived {
                 tests_run: self.tests.len(),
@@ -109,26 +164,40 @@ impl Trial {
         match end {
             Ended::Done(result) => {
                 self.lost |= result.lost_process;
+                self.reached |= self.while_loading && result.loading.contains(&self.mutant);
                 if let Some(failed) = self.note_passes(&job, &result.tests) {
-                    self.blame(&job, failed, false);
+                    self.went_wrong(job, failed, false);
                 }
             }
-            Ended::Died(at) => {
-                self.lost |= at.lost_process;
-                self.note_passes(&job, &at.finished);
-                self.blame(&job, at.finished.len(), false);
-            }
-            Ended::TimedOut(Some(at)) => {
-                self.lost |= at.lost_process;
-                self.note_passes(&job, &at.finished);
-                self.blame(&job, at.finished.len(), true);
-            }
+            Ended::Died(at) => self.ended_halfway(job, &at, false),
+            Ended::TimedOut(Some(at)) => self.ended_halfway(job, &at, true),
             Ended::TimedOut(None) | Ended::Failed => {
                 self.outcome = Some(Outcome::NotMeasured {
                     reason: reason::NO_JOB,
                 });
             }
         }
+    }
+
+    fn ended_halfway(&mut self, job: Vec<usize>, at: &Unfinished, hung: bool) {
+        self.lost |= at.lost_process;
+        // Nobody knows what the last test had reached.
+        self.reached = true;
+        self.note_passes(&job, &at.finished);
+        self.went_wrong(job, at.finished.len(), hung);
+    }
+
+    /// Takes the answer to the question that `next` gave.
+    pub fn record_check(&mut self, they_pass: bool) {
+        let Some(check) = self.check.take() else {
+            return;
+        };
+        if they_pass {
+            self.decide(check.job[check.position], check.hung);
+            return;
+        }
+        let alone = check.job[check.position..].iter().map(|&test| vec![test]);
+        self.jobs.extend(alone);
     }
 
     /// Notes the tests that passed and returns the position in `job` of one that failed.
@@ -138,16 +207,14 @@ impl Trial {
                 // Stays without a result, which ends as `NO_RESULT`.
                 break;
             }
+            let reached = result.reached.contains(&self.mutant);
+            self.reached |= reached;
             if !result.passed {
                 return Some(position);
             }
             // An earlier test in the child can have filled a cache, and then this one no
             // longer runs the mutant. Its pass says something only when it did, or alone.
-            let counts = job.len() == 1
-                || self
-                    .reaches
-                    .is_none_or(|mutant| result.reached.contains(&mutant));
-            if counts {
+            if job.len() == 1 || self.while_loading || reached {
                 self.passed[test] = true;
             } else {
                 self.jobs.push_back(vec![test]);
@@ -157,24 +224,38 @@ impl Trial {
     }
 
     /// The test at `position` in `job` failed, or the child ended or hung while it ran.
-    fn blame(&mut self, job: &[usize], position: usize, hung: bool) {
-        let Some(&test) = job.get(position) else {
-            return;
-        };
-        if position == 0 {
-            // Nothing ran before it, so it was the mutant: without it this test passes.
-            self.outcome = Some(if hung {
-                Outcome::TimedOut
-            } else {
-                Outcome::Killed {
-                    test: self.tests[test].id.clone(),
-                }
+    fn went_wrong(&mut self, job: Vec<usize>, position: usize, hung: bool) {
+        match job.get(position) {
+            // Nothing ran before it, and without the mutant this test passes.
+            Some(&test) if position == 0 => self.decide(test, hung),
+            Some(_) => {
+                self.check = Some(Check {
+                    job,
+                    position,
+                    hung,
+                });
+            }
+            None => {}
+        }
+    }
+
+    /// The mutant made this test go wrong.
+    fn decide(&mut self, test: usize, hung: bool) {
+        if !self.reached && !self.lost {
+            // The mutant has not run, so it cannot have done it.
+            self.outcome = Some(Outcome::NotMeasured {
+                reason: reason::NOT_REACHED_AGAIN,
             });
             return;
         }
-        self.jobs.push_front(vec![test]);
-        self.jobs
-            .extend(job[position + 1..].iter().map(|&test| vec![test]));
+        self.decided_by = Some(test);
+        self.outcome = Some(if hung {
+            Outcome::TimedOut
+        } else {
+            Outcome::Killed {
+                test: self.tests[test].id.clone(),
+            }
+        });
     }
 }
 
@@ -197,7 +278,7 @@ mod tests {
 
     fn trial(ids: &[&str]) -> Trial {
         let tests = ids.iter().map(|id| known(id, 10)).collect();
-        Trial::new(tests, Some(MUTANT), false)
+        Trial::new(tests, MUTANT, false, false)
     }
 
     fn known(id: &str, millis: u64) -> KnownTest {
@@ -211,6 +292,7 @@ mod tests {
         TestResult {
             id: id.to_string(),
             passed,
+            skipped: false,
             message: String::new(),
             millis: 1,
             reached: reached.to_vec(),
@@ -246,14 +328,14 @@ mod tests {
     fn tests_of(trial: &Trial) -> Vec<String> {
         match trial.next() {
             Step::Run { tests, .. } => tests,
-            Step::Finished(outcome) => panic!("finished: {outcome:?}"),
+            other => panic!("no job but {other:?}"),
         }
     }
 
     fn outcome_of(trial: &Trial) -> Outcome {
         match trial.next() {
             Step::Finished(outcome) => outcome,
-            Step::Run { tests, .. } => panic!("still runs {tests:?}"),
+            other => panic!("not finished but {other:?}"),
         }
     }
 
@@ -283,7 +365,7 @@ mod tests {
             known("a", 2),
             known("c", 400),
         ];
-        let trial = Trial::new(tests, Some(MUTANT), false);
+        let trial = Trial::new(tests, MUTANT, false, false);
         assert_eq!(tests_of(&trial), ["b", "a", "c", "slow"]);
         let Step::Run { limit, .. } = trial.next() else {
             panic!("nothing has run yet");
@@ -312,27 +394,41 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn later_test_that_goes_wrong_is_confirmed_alone() {
-        for end in second_goes_wrong() {
-            let mut trial = trial(&["a", "b", "c", "d"]);
-            trial.record(end);
-            assert_eq!(tests_of(&trial), ["b"]);
-            trial.record(done(vec![fail("b")]));
-            assert_eq!(outcome_of(&trial), killed("b"));
+    /// The tests that have to pass without the mutant.
+    fn check_of(trial: &Trial) -> Vec<String> {
+        match trial.next() {
+            Step::Check { tests, upto } => {
+                tests[..upto].iter().map(|test| test.id.clone()).collect()
+            }
+            other => panic!("no check but {other:?}"),
         }
     }
 
     #[test]
-    fn earlier_test_at_fault_means_the_rest_runs_one_by_one() {
+    fn later_test_that_goes_wrong_is_a_kill_when_the_same_tests_pass_without_the_mutant() {
+        let outcomes = [killed("b"), killed("b"), Outcome::TimedOut];
+        for (end, outcome) in second_goes_wrong().into_iter().zip(outcomes) {
+            let mut trial = trial(&["a", "b", "c", "d"]);
+            trial.record(end);
+            assert_eq!(check_of(&trial), ["a", "b"]);
+            trial.record_check(true);
+            assert_eq!(outcome_of(&trial), outcome);
+            assert_eq!(trial.decided_by().unwrap().id, "b");
+        }
+    }
+
+    #[test]
+    fn tests_that_disturb_each_other_run_one_by_one() {
         for end in second_goes_wrong() {
             let mut trial = trial(&["a", "b", "c", "d"]);
             trial.record(end);
+            trial.record_check(false);
             for id in ["b", "c", "d"] {
                 assert_eq!(tests_of(&trial), [id]);
                 trial.record(done(vec![pass(id)]));
             }
             assert_eq!(outcome_of(&trial), Outcome::Survived { tests_run: 4 });
+            assert_eq!(trial.decided_by(), None);
         }
     }
 
@@ -340,6 +436,7 @@ mod tests {
     fn one_by_one_a_failure_is_a_kill() {
         let mut trial = trial(&["a", "b", "c"]);
         trial.record(done(vec![pass("a"), fail("b")]));
+        trial.record_check(false);
         trial.record(done(vec![pass("b")]));
         trial.record(Ended::Died(after(vec![])));
         assert_eq!(outcome_of(&trial), killed("c"));
@@ -355,11 +452,43 @@ mod tests {
     }
 
     #[test]
-    fn pass_alone_counts_also_for_a_test_that_skips_itself() {
-        let mut trial = trial(&["a", "b"]);
-        trial.record(done(vec![pass("a"), result("b", true, &[])]));
-        trial.record(done(vec![result("b", true, &[])]));
-        assert_eq!(outcome_of(&trial), Outcome::Survived { tests_run: 2 });
+    fn mutant_that_no_job_reaches_is_not_measured() {
+        let unreached = |id, passed| result(id, passed, &[]);
+        let mut passes = trial(&["a", "b"]);
+        passes.record(done(vec![unreached("a", true), unreached("b", true)]));
+        for id in ["a", "b"] {
+            assert_eq!(tests_of(&passes), [id]);
+            passes.record(done(vec![unreached(id, true)]));
+        }
+        assert_eq!(outcome_of(&passes), not_measured(reason::NOT_REACHED_AGAIN));
+
+        // Nor can it be what makes a test fail.
+        let mut fails = trial(&["a"]);
+        fails.record(done(vec![unreached("a", false)]));
+        assert_eq!(outcome_of(&fails), not_measured(reason::NOT_REACHED_AGAIN));
+
+        // One test that reaches it is enough, and alone another may do without.
+        let mut one = trial(&["a", "b"]);
+        one.record(done(vec![pass("a"), unreached("b", true)]));
+        assert_eq!(tests_of(&one), ["b"]);
+        one.record(done(vec![unreached("b", true)]));
+        assert_eq!(outcome_of(&one), Outcome::Survived { tests_run: 2 });
+    }
+
+    #[test]
+    fn mutant_in_loading_code_has_to_be_reached_while_loading() {
+        let end = |loading| match done(vec![result("a", true, &[])]) {
+            Ended::Done(result) => Ended::Done(JobResult { loading, ..result }),
+            other => other,
+        };
+        for (loading, outcome) in [
+            (vec![MUTANT], Outcome::Survived { tests_run: 1 }),
+            (vec![], not_measured(reason::NOT_REACHED_AGAIN)),
+        ] {
+            let mut trial = Trial::new(vec![known("a", 1)], MUTANT, true, false);
+            trial.record(end(loading));
+            assert_eq!(outcome_of(&trial), outcome);
+        }
     }
 
     #[test]
@@ -377,7 +506,7 @@ mod tests {
             trial.record(end);
             assert_eq!(outcome_of(&trial), not_measured(reason::NO_JOB));
         }
-        let none = Trial::new(Vec::new(), None, false);
+        let none = Trial::new(Vec::new(), MUTANT, true, false);
         assert_eq!(outcome_of(&none), not_measured(reason::NO_TEST));
     }
 
@@ -399,7 +528,7 @@ mod tests {
         assert_eq!(outcome_of(&kill), killed("a"));
 
         // Known from the first run, or from a job that ended halfway.
-        let mut before = Trial::new(vec![known("a", 1)], Some(MUTANT), true);
+        let mut before = Trial::new(vec![known("a", 1)], MUTANT, false, true);
         before.record(done(vec![pass("a")]));
         assert_eq!(outcome_of(&before), not_measured(reason::LOST_PROCESS));
         let mut halfway = trial(&["a", "b"]);
@@ -407,6 +536,7 @@ mod tests {
             finished: vec![pass("a")],
             lost_process: true,
         }));
+        halfway.record_check(false);
         halfway.record(done(vec![pass("b")]));
         assert_eq!(outcome_of(&halfway), not_measured(reason::LOST_PROCESS));
     }

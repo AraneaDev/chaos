@@ -1,5 +1,6 @@
 //! Decides which tests run for which mutant, and what the results mean.
 
+mod confirm;
 mod first_run;
 mod lane;
 mod mutants;
@@ -11,14 +12,15 @@ use crate::mutant::{Mutant, Outcome};
 use crate::project::Project;
 use crate::python::instrument::Instrumented;
 use crate::python::select::Selection;
-use crate::sandbox::Sandbox;
+use crate::sandbox::{PutBackError, Sandbox};
+use confirm::{ToConfirm, confirm};
 use first_run::first_run;
 use lane::{Env, Halt, Lane};
-use mutants::{in_own_session, in_shared_session};
+use mutants::{Tested, in_own_session, in_shared_session};
 use rest::try_rest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use trial::Trial;
 
@@ -54,6 +56,8 @@ pub struct Results {
     /// Tests that fail alone and pass together with the others, so they depend on those.
     pub unreliable_tests: Vec<String>,
     pub no_test_loads_file: bool,
+    /// The test that was running when there was no more time for the other test files.
+    pub still_running: Option<String>,
     /// The time was up before every mutant was tested.
     pub partial: bool,
 }
@@ -73,8 +77,40 @@ pub enum Failure {
     OtherCopyLoaded { path: PathBuf },
     #[error("pytest cannot load the tests:\n{text}")]
     CannotCollect { text: String },
+    /// Half of the time limit was not enough to run the closest tests once. `total` is 0
+    /// when pytest had not even loaded them.
+    #[error("{}", too_slow(.running.as_deref(), *.finished, *.total))]
+    TooSlow {
+        running: Option<String>,
+        finished: usize,
+        total: usize,
+    },
+    #[error("{} has changed since the audit started. Start it again", .path.display())]
+    ProjectChanged { path: PathBuf },
+    /// The next result could be the work of the mutant before it.
+    #[error("The copy of the project cannot be used any more: {text}")]
+    CannotPutBack { text: String },
     #[error("The audit was cancelled")]
     Cancelled,
+}
+
+fn too_slow(running: Option<&str>, finished: usize, total: usize) -> String {
+    let begin = "The tests take too long for the time limit: after half of it";
+    match running {
+        Some(test) => format!("{begin}, {finished} of {total} had run and {test} was running"),
+        None => format!("{begin}, pytest was still loading them"),
+    }
+}
+
+impl From<PutBackError> for Failure {
+    fn from(error: PutBackError) -> Failure {
+        match error {
+            PutBackError::Changed { path } => Failure::ProjectChanged { path },
+            PutBackError::Failed { .. } => Failure::CannotPutBack {
+                text: error.to_string(),
+            },
+        }
+    }
 }
 
 /// How many of the mutants have an outcome.
@@ -91,8 +127,8 @@ pub async fn test_mutants(
     stop: CancellationToken,
     progress: impl Fn(Progress),
 ) -> Result<Results, Failure> {
-    let env = Env { ctx, stop };
-    let mut lane = Lane::new(&env, ctx.instrumented);
+    let env = Env::new(ctx, stop);
+    let mut lane = Lane::new(&env, ctx.sandbox, ctx.instrumented);
     let mut board = Board::new(ctx.mutants.len(), progress);
     let results = audit(&env, &mut lane, &mut board).await;
     lane.close().await;
@@ -131,6 +167,7 @@ async fn audit<P: Fn(Progress)>(
             other_files_not_tried: env.ctx.selection.rest.len(),
             unreliable_tests: Vec::new(),
             no_test_loads_file: false,
+            still_running: None,
             partial: !written.is_empty(),
         });
     }
@@ -147,15 +184,20 @@ async fn audit<P: Fn(Progress)>(
         .intersection(&reached)
         .partition(|id| seen.loading.contains(id));
     for id in shared {
-        let trial = Trial::new(seen.tests_for(id), Some(id), seen.lost);
-        let outcome = in_shared_session(lane, id, trial).await;
-        board.set(id, or_not_run(outcome)?);
+        let trial = Trial::new(seen.tests_for(id), id, false, seen.lost);
+        env.keep_free(board.time_needed(lane, &trial));
+        let tested = in_shared_session(lane, id, trial).await;
+        board.take(id, or_not_run(tested)?);
     }
+    // While the session for it is still open.
+    let shared_confirmed = confirm(env, lane, board).await?;
     for id in own {
-        let trial = Trial::new(seen.all_tests(), None, seen.lost);
-        let outcome = in_own_session(env, lane, id, trial, seen.start_time).await;
-        board.set(id, or_not_run(outcome)?);
+        let trial = Trial::new(seen.all_tests(), id, true, seen.lost);
+        env.keep_free(board.time_needed(lane, &trial));
+        let tested = in_own_session(lane, id, trial).await;
+        board.take(id, or_not_run(tested)?);
     }
+    let all_confirmed = confirm(env, lane, board).await? && shared_confirmed;
 
     let unreached: BTreeSet<u32> = written.difference(&reached).copied().collect();
     let rest = try_rest(env, lane, &mut seen, board, unreached).await?;
@@ -164,6 +206,7 @@ async fn audit<P: Fn(Progress)>(
     }
     let no_test_loads_file = !seen.loaded && seen.knows_all();
     let partial = rest.out_of_time
+        || !all_confirmed
         || (board.outcomes.values()).any(|outcome| matches!(outcome, Outcome::NotRun { .. }));
     Ok(Results {
         outcomes: std::mem::take(&mut board.outcomes),
@@ -173,24 +216,29 @@ async fn audit<P: Fn(Progress)>(
         other_files_not_tried: seen.files_skipped + rest.files_not_tried,
         unreliable_tests: seen.unreliable,
         no_test_loads_file,
+        still_running: seen.still_running,
         partial,
     })
 }
 
 /// A mutant without an outcome because the time is up.
-fn or_not_run(outcome: Result<Outcome, Halt>) -> Result<Outcome, Failure> {
-    match outcome {
-        Ok(outcome) => Ok(outcome),
-        Err(Halt::Deadline) => Ok(Outcome::NotRun {
-            reason: reason::TIME_UP,
+fn or_not_run(tested: Result<Tested, Halt>) -> Result<Tested, Failure> {
+    match tested {
+        Ok(tested) => Ok(tested),
+        Err(Halt::Deadline) => Ok(Tested {
+            outcome: Outcome::NotRun {
+                reason: reason::TIME_UP,
+            },
+            noticed: None,
         }),
-        Err(Halt::Cancelled) => Err(Failure::Cancelled),
+        Err(Halt::Failed(failure)) => Err(failure),
     }
 }
 
 /// The outcomes so far. Tells how far it is after every new one.
 struct Board<P> {
     outcomes: BTreeMap<u32, Outcome>,
+    to_confirm: ToConfirm,
     total: usize,
     progress: P,
 }
@@ -199,6 +247,7 @@ impl<P: Fn(Progress)> Board<P> {
     fn new(total: usize, progress: P) -> Board<P> {
         let board = Board {
             outcomes: BTreeMap::new(),
+            to_confirm: ToConfirm::default(),
             total,
             progress,
         };
@@ -209,6 +258,24 @@ impl<P: Fn(Progress)> Board<P> {
     fn set(&mut self, id: u32, outcome: Outcome) {
         self.outcomes.insert(id, outcome);
         self.tell();
+    }
+
+    fn take(&mut self, id: u32, tested: Tested) {
+        if let Some(noticed) = tested.noticed {
+            self.to_confirm.add(id, noticed);
+        }
+        self.set(id, tested.outcome);
+    }
+
+    /// The time that `confirm` needs when the mutant of `trial` is noticed as well.
+    fn time_needed(&self, lane: &Lane<'_>, trial: &Trial) -> Duration {
+        let session_stays = !trial.is_while_loading() && lane.has_shared_open();
+        let start = if session_stays && !self.to_confirm.needs_start() {
+            Duration::ZERO
+        } else {
+            lane.start_time()
+        };
+        self.to_confirm.time_needed(start, trial.slowest())
     }
 
     fn tell(&self) {
@@ -224,8 +291,11 @@ mod reason {
     pub const NO_TEST: &str = "no test that works by itself";
     pub const NO_RESULT: &str = "a test gave no result";
     pub const NO_JOB: &str = "its tests could not be started";
-    pub const LEFT_BEHIND: &str =
-        "its tests also fail without it, after what an earlier mutant has left behind";
+    pub const NOT_REACHED_AGAIN: &str =
+        "its tests reached it in the first run, and no longer when it was active";
+    pub const NOT_CONFIRMED: &str = "the test that noticed it now also fails without it";
+    pub const NO_TIME_TO_CONFIRM: &str =
+        "there was no time to see whether the test that noticed it still passes without it";
     pub const NO_SESSION: &str = "pytest could not be started";
     pub const LOST_PROCESS: &str =
         "the tests start a process in which Chaos cannot switch mutants on";
