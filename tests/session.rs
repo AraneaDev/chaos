@@ -671,19 +671,13 @@ async fn check_editable(files: Files, python: PathBuf) {
     assert!(snapshot(&world.repo) == before, "the project has changed");
 }
 
-#[tokio::test]
-async fn editable_install_with_a_path_file_uses_the_sandbox() {
-    let (files, python) = with_environment(|packages, repo| {
-        let line = format!("{}\n", repo.join("src").display());
-        fs::write(packages.join("shop.pth"), line).unwrap();
-    });
-    check_editable(files, python).await;
+fn install_path_file(packages: &Path, repo: &Path) {
+    let line = format!("{}\n", repo.join("src").display());
+    fs::write(packages.join("shop.pth"), line).unwrap();
 }
 
-#[tokio::test]
-async fn editable_install_with_a_mapping_finder_uses_the_sandbox() {
-    // The way setuptools writes it.
-    const FINDER: &str = r#"
+/// The way setuptools writes it.
+const FINDER: &str = r#"
 import sys
 from importlib.util import spec_from_file_location
 from pathlib import Path
@@ -705,19 +699,30 @@ class EditableFinder:
 def install():
     sys.meta_path.append(EditableFinder)
 "#;
-    let (files, python) = with_environment(|packages, repo| {
-        let package = repo.join("src/shop");
-        fs::write(
-            packages.join("__editable___shop_finder.py"),
-            FINDER.replace("PACKAGE", package.to_str().unwrap()),
-        )
-        .unwrap();
-        fs::write(
-            packages.join("__editable__.shop.pth"),
-            "import __editable___shop_finder; __editable___shop_finder.install()\n",
-        )
-        .unwrap();
-    });
+
+fn install_mapping_finder(packages: &Path, repo: &Path) {
+    let package = repo.join("src/shop");
+    fs::write(
+        packages.join("__editable___shop_finder.py"),
+        FINDER.replace("PACKAGE", package.to_str().unwrap()),
+    )
+    .unwrap();
+    fs::write(
+        packages.join("__editable__.shop.pth"),
+        "import __editable___shop_finder; __editable___shop_finder.install()\n",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn editable_install_with_a_path_file_uses_the_sandbox() {
+    let (files, python) = with_environment(install_path_file);
+    check_editable(files, python).await;
+}
+
+#[tokio::test]
+async fn editable_install_with_a_mapping_finder_uses_the_sandbox() {
+    let (files, python) = with_environment(install_mapping_finder);
     check_editable(files, python).await;
 }
 
@@ -1593,37 +1598,41 @@ async fn settings_of_the_project_do_not_stop_pytest() {
         ),
         ("no cache", "addopts = '-p no:cacheprovider'"),
     ];
+    let checks = cases.map(|(name, settings)| Box::pin(check_settings(name, settings)));
+    let problems = join_all(checks.into()).await.concat();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+async fn check_settings(name: &str, settings: &str) -> Vec<String> {
+    let files = Files::basic();
+    files.write(
+        "pyproject.toml",
+        &format!(
+            "[tool.pytest.ini_options]\nasyncio_default_fixture_loop_scope = 'function'\n{settings}\n"
+        ),
+    );
+    let world = files.world();
     let mut problems = Vec::new();
-    for (name, settings) in cases {
-        let files = Files::basic();
-        files.write(
-            "pyproject.toml",
-            &format!(
-                "[tool.pytest.ini_options]\nasyncio_default_fixture_loop_scope = 'function'\n{settings}\n"
-            ),
-        );
-        let world = files.world();
-        match world.try_start(0, CancellationToken::new()).await {
-            Ok(session) => {
-                let result = run(&session, 0, &[]).await;
-                if result.tests.len() != 5 || !failed(&result).is_empty() {
-                    problems.push(format!("{name}: {result:#?}"));
-                }
-                session.close().await;
+    match world.try_start(0, CancellationToken::new()).await {
+        Ok(session) => {
+            let result = run(&session, 0, &[]).await;
+            if result.tests.len() != 5 || !failed(&result).is_empty() {
+                problems.push(format!("{name}: {result:#?}"));
             }
-            Err(error) => {
-                let text = error.to_string();
-                let last: Vec<&str> = text.lines().take(4).collect();
-                problems.push(format!("{name}: {}", last.join(" | ")));
-            }
+            session.close().await;
         }
-        for left in [".pytest_cache", "own-cache", ".coverage"] {
-            if world.sandboxed(left).exists() {
-                problems.push(format!("{name}: wrote {left}"));
-            }
+        Err(error) => {
+            let text = error.to_string();
+            let start: Vec<&str> = text.lines().take(4).collect();
+            problems.push(format!("{name}: {}", start.join(" | ")));
         }
     }
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    for left in [".pytest_cache", "own-cache", ".coverage"] {
+        if world.sandboxed(left).exists() {
+            problems.push(format!("{name}: wrote {left}"));
+        }
+    }
+    problems
 }
 
 #[tokio::test]
@@ -1644,4 +1653,126 @@ def test_cache(cache):
         assert_eq!(failed(&result), [""; 0], "{result:#?}");
     }
     session.close().await;
+}
+
+/// Ways to start Python that leave out what Chaos needs to send it to the sandbox.
+const ESCAPES: &str = r##"
+import os, pathlib, subprocess, sys
+import pytest
+import shop.cart
+
+def start(*arguments, **options):
+    subprocess.run([sys.executable, *arguments], check=True, **options)
+
+def test_empty():
+    start("-c", "pass", env={})
+
+def test_replaced():
+    start("-c", "pass", env={**os.environ, "PYTHONPATH": "/nowhere"})
+
+def test_cleared(monkeypatch):
+    monkeypatch.delenv("PYTHONPATH")
+    start("-c", "pass")
+
+@pytest.mark.parametrize("option", ["-I", "-E", "-S", "-bE", "-Wdefault"])
+def test_option(option):
+    start("-X", "utf8", option, "-c", "pass")
+
+def test_spawn():
+    pid = os.posix_spawn(sys.executable, [sys.executable, "-c", "pass"], {})
+    os.waitpid(pid, 0)
+
+def test_exec():
+    pid = os.fork()
+    if pid == 0:
+        os.execve(sys.executable, [sys.executable, "-c", "pass"], {})
+    os.waitpid(pid, 0)
+
+def test_script(tmp_path):
+    script = tmp_path / "tool"
+    script.write_text(f"#!{sys.executable}\npass\n")
+    script.chmod(0o755)
+    subprocess.run([script], env={}, check=True)
+
+def test_usual():
+    start("-c", "pass")
+    start("-c", "pass", "-I", env={**os.environ, "EXTRA": "1"})
+    subprocess.run(["true"], env={}, check=True)
+    subprocess.run([pathlib.Path("/bin/sh"), b"-c", "true"], env={b"A": b"1"}, check=True)
+    with pytest.raises(OSError):
+        subprocess.run(["does-not-exist"], env={})
+    with pytest.raises(TypeError):
+        subprocess.run([1, 2], env={})
+"##;
+
+async fn lost_tests(world: &World) -> Vec<String> {
+    let session = world.start().await;
+    let mut lost = Vec::new();
+    for id in session.tests() {
+        let job = Job {
+            active: 0,
+            tests: vec![id.clone()],
+            stop_at_first_failure: false,
+        };
+        let JobEnd::Done(result) = session.run(job, CancellationToken::new()).await else {
+            panic!("{id} has no result");
+        };
+        assert!(result.tests[0].passed, "{result:#?}");
+        if result.lost_process {
+            lost.push(id.rsplit("::").next().unwrap().to_string());
+        }
+    }
+    session.close().await;
+    lost.sort();
+    lost
+}
+
+#[tokio::test]
+async fn python_that_can_load_the_original_file_is_noticed() {
+    for install in [install_path_file, install_mapping_finder] {
+        let (files, python) = with_environment(install);
+        files.write("tests/test_cart.py", ESCAPES);
+        let world = files.world_for("src/shop/cart.py", python);
+        assert_eq!(
+            lost_tests(&world).await,
+            [
+                "test_cleared",
+                "test_empty",
+                "test_exec",
+                "test_option[-E]",
+                "test_option[-I]",
+                "test_option[-S]",
+                "test_option[-bE]",
+                "test_replaced",
+                "test_script",
+                "test_spawn",
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn isolated_python_is_fine_when_the_original_cannot_be_imported() {
+    let world = Files::with_tests(ESCAPES).world();
+    assert_eq!(lost_tests(&world).await, [""; 0]);
+}
+
+/// Runs futures side by side, in the order of the list.
+async fn join_all<F: Future + Unpin>(mut running: Vec<F>) -> Vec<F::Output> {
+    let mut done: Vec<Option<F::Output>> = running.iter().map(|_| None).collect();
+    std::future::poll_fn(move |context| {
+        for (future, slot) in running.iter_mut().zip(&mut done) {
+            if slot.is_none()
+                && let std::task::Poll::Ready(value) = std::pin::Pin::new(future).poll(context)
+            {
+                *slot = Some(value);
+            }
+        }
+        if done.iter().all(Option::is_some) {
+            std::task::Poll::Ready(done.iter_mut().filter_map(Option::take).collect())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
 }

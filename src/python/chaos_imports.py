@@ -157,8 +157,37 @@ def _compile_audited(source, path):
             return compile(source, path, "exec", dont_inherit=True)
 
 
+# Whether a Python without this module would load the audited file from its original place.
+# Only looked up in pytest itself.
+original_is_importable = False
+
+
+def _finds_original():
+    """Asks the finders as they are before `install` changes anything. Imports nothing."""
+    names = os.path.splitext(os.path.relpath(_AUDITED, _COPY))[0].split(os.sep)
+    for name in filter(str.isidentifier, names):
+        for finder in list(sys.meta_path):
+            try:
+                spec = finder.find_spec(name, None, None)
+            except Exception:
+                continue
+            if spec is None:
+                continue
+            places = list(spec.submodule_search_locations or ())
+            if spec.has_location:
+                places.append(spec.origin)
+            for place in places:
+                if moved(place) != place and _inside(_AUDITED, moved(place)):
+                    return True
+    return False
+
+
 def install():
     """Starts the redirection. Called once, before the project's first import."""
+    global original_is_importable
+    if "CHAOS_SESSION" in os.environ:
+        original_is_importable = _finds_original()
+
     sys.path[:] = [moved(entry) for entry in sys.path]
     sys.path_hooks.insert(0, _path_hook)
     sys.path_importer_cache.clear()

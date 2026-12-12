@@ -25,10 +25,11 @@ use tokio_util::sync::CancellationToken;
 use wire::{Jobs, MainConnection, MainMessage};
 
 /// The files Python needs, under the names they get in the runtime folder.
-const PYTHON_FILES: [(&str, &str); 4] = [
+const PYTHON_FILES: [(&str, &str); 5] = [
     ("chaos_runtime.py", include_str!("chaos_runtime.py")),
     ("chaos_imports.py", include_str!("chaos_imports.py")),
     ("chaos_plugin.py", include_str!("chaos_plugin.py")),
+    ("chaos_starts.py", include_str!("chaos_starts.py")),
     ("sitecustomize.py", include_str!("chaos_sitecustomize.py")),
 ];
 /// How much of pytest's output is kept for error messages.
@@ -81,7 +82,8 @@ pub struct JobResult {
     pub loaded: Vec<LoadedFile>,
     pub peak_bytes: u64,
     /// A process loaded the audited file and could not know which mutant is active, or kept
-    /// the one from the start of the session.
+    /// the one from the start of the session. Also set when a test starts a Python that could
+    /// load the project from its original place.
     pub lost_process: bool,
 }
 

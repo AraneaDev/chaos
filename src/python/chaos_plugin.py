@@ -23,6 +23,7 @@ from pathlib import Path
 
 import chaos_imports
 import chaos_runtime
+import chaos_starts
 import pytest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -623,5 +624,8 @@ def pytest_runtest_teardown(item):
 chaos_runtime.host()
 os.mkdir(_Helpers._folder, 0o700)
 _write(os.path.join(_HERE, "chaos-jobs", str(os.getpid())), os.environ["CHAOS_JOB"])
+if chaos_imports.original_is_importable:
+    # Otherwise a start of `python -I` is harmless, and no reason to distrust a job.
+    chaos_starts.watch()
 _connection = _Connection()
 _watch_while_loading()
