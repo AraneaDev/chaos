@@ -24,7 +24,6 @@ from pathlib import Path
 
 import chaos_imports
 import chaos_runtime
-import chaos_starts
 import pytest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -364,8 +363,9 @@ def _child(session, items, job, leave_parent, parent):
             _own_capture(session.config)
             text = f"{job['active']}:{report}"
             os.environ["CHAOS_JOB"] = text
-            lost = _register_job(me, parent, text)
-            answer = {"result": _run_job(session, items, job, report, lost)}
+            # Where `chaos_runtime` looks for the job in a process that a test starts.
+            _write(os.path.join(_HERE, "chaos-jobs", str(me)), text)
+            answer = {"result": _run_job(session, items, job, report)}
         except BaseException:
             answer = {"failed": traceback.format_exc()[-_MESSAGE_LIMIT:]}
         if os.getpid() != me:
@@ -428,18 +428,6 @@ def _own_capture(config):
             os.dup2(own.fileno(), file, inheritable=False)
 
 
-def _register_job(me, parent, text):
-    """Lets `chaos_runtime` find this job. Returns the markers that concern it."""
-    marker = os.path.join(_HERE, "chaos-lost", str(me))
-    with contextlib.suppress(FileNotFoundError):
-        # From an earlier process that had this id.
-        os.unlink(marker)
-    _write(os.path.join(_HERE, "chaos-jobs", str(me)), text)
-    while_loading = os.path.join(_HERE, "chaos-lost", str(parent))
-    unknown = os.path.join(_HERE, "chaos-lost", "unknown")
-    return [marker, while_loading, unknown]
-
-
 def _write(path, text):
     with open(path, "w", encoding="utf-8") as file:
         file.write(text)
@@ -448,17 +436,21 @@ def _write(path, text):
 class _Helpers:
     """Processes that were started while loading, or could not find their job.
 
-    They use the mutant of the session. When one runs during a job, the job cannot know
-    what it would have done with the right one.
+    They use the mutant of the session. When one runs during a job with another mutant, the
+    job cannot know what it would have done with the right one.
     """
 
     _folder = os.path.join(_SESSION, "helpers")
+    _active = int(os.environ["CHAOS_JOB"].partition(":")[0])
 
-    def __init__(self):
+    def __init__(self, active):
+        self._matter = active != self._active
         self._known = set(os.listdir(self._folder))
         self._running = any(_is_running(int(pid)) for pid in self._known)
 
-    def were_there(self):
+    def used_another_mutant(self):
+        if not self._matter:
+            return False
         return self._running or bool(set(os.listdir(self._folder)) - self._known)
 
 
@@ -507,10 +499,10 @@ class _Run:
     reached = set()
 
 
-def _run_job(session, items, job, report, lost_markers):
+def _run_job(session, items, job, report):
     chaos_runtime.start_job(job["active"], report)
     _Run.reports = _Reports(report)
-    helpers = _Helpers()
+    helpers = _Helpers(job["active"])
 
     me = os.getpid()
     chosen = [items[name] for name in job["tests"]]
@@ -526,6 +518,12 @@ def _run_job(session, items, job, report, lost_markers):
 
     # Read at the end, because such a process can still be running.
     started_while_loading = _Reports(os.path.join(_SESSION, "reached")).read()
+    # Of this job, of the session while it loaded, and of a process that found no job.
+    lost_markers = (
+        os.path.join(os.path.dirname(report), "lost"),
+        os.path.join(_SESSION, "lost"),
+        os.path.join(_HERE, "chaos-lost"),
+    )
     # Linux counts in kilobytes, macOS in bytes.
     unit = 1 if sys.platform == "darwin" else 1024
     copies = [{"path": path, "token": None} for path in chaos_imports.other_copies()]
@@ -538,7 +536,7 @@ def _run_job(session, items, job, report, lost_markers):
         ]
         + copies,
         "peak_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit,
-        "lost_process": helpers.were_there()
+        "lost_process": helpers.used_another_mutant()
         or any(os.path.exists(marker) for marker in lost_markers),
     }
 
@@ -640,9 +638,6 @@ def pytest_runtest_teardown(item):
 chaos_runtime.host()
 os.mkdir(_Helpers._folder, 0o700)
 _write(os.path.join(_HERE, "chaos-jobs", str(os.getpid())), os.environ["CHAOS_JOB"])
-if chaos_imports.original_is_importable:
-    # Otherwise a start of `python -I` is harmless, and no reason to distrust a job.
-    chaos_starts.watch()
 # The first one registered is the last to run, after those of the project.
 atexit.register(_kill_started_at_exit, os.getpid())
 _connection = _Connection()

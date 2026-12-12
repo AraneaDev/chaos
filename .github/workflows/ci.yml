@@ -13,13 +13,19 @@ env:
 
 jobs:
   check:
-    name: ${{ matrix.os }} / python ${{ matrix.python }}
+    name: ${{ matrix.os }} / python ${{ matrix.python }} / pytest ${{ matrix.pytest }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         python: ["3.11", "3.14", "3.15"]
+        pytest: ["9.2.0"]
+        include:
+          # The oldest pytest that Chaos supports.
+          - os: ubuntu-latest
+            python: "3.14"
+            pytest: "9.0.3"
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -33,7 +39,7 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/chaos-py"
           "$RUNNER_TEMP/chaos-py/bin/python" -m pip install \
-            pytest==9.2.0 pytest-asyncio==1.5.0 pytest-cov==7.1.0 \
+            pytest==${{ matrix.pytest }} pytest-asyncio==1.5.0 pytest-cov==7.1.0 \
             pytest-randomly==5.1.0 pytest-xdist==3.9.0
           echo "CHAOS_TEST_PYTHON=$RUNNER_TEMP/chaos-py/bin/python" >> "$GITHUB_ENV"
 

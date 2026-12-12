@@ -28,8 +28,6 @@ _job_report = None
 # The same path in a process that has to write there, None in pytest itself.
 _report = None
 _reported = set()
-# Whether this process was not told about its job by its environment.
-_untold = False
 # Whether it only knows the job of the session: no mutant, or the one that is active while
 # the project loads.
 _tied_to_loading = False
@@ -43,10 +41,9 @@ def _read_job():
     starts in another group. That goes before the environment, which a test can have saved
     while pytest was still loading.
     """
-    global _active, _job_report, _report, _untold, _tied_to_loading
-    told = os.environ.get("CHAOS_JOB", "")
-    active, _, report = (_job_above() or told).partition(":")
-    _untold = not told
+    global _active, _job_report, _report, _tied_to_loading
+    text = _job_above() or os.environ.get("CHAOS_JOB", "")
+    active, _, report = text.partition(":")
     if report:
         _active = int(active)
         _job_report = _report = report
@@ -77,7 +74,7 @@ def begin(token, path):
     global _loading_depth
     tokens[path] = token
     _loading_depth += 1
-    if _untold:
+    if _job_report is None:
         mark_lost()
     if _report is not None:
         _register()
@@ -159,14 +156,14 @@ def _register():
 
 
 def mark_lost():
-    """Tells the job that a process may not know which mutant is active."""
-    owner = "unknown"
-    for pid in (os.getpgrp(), os.getppid()):
-        if os.path.exists(os.path.join(_JOBS, str(pid))):
-            owner = str(pid)
-            break
+    """Tells the job that a process may not have used its mutant."""
+    if _job_report is None:
+        # It can belong to any job, so all of them get to know.
+        marker = os.path.join(_HERE, "chaos-lost")
+    else:
+        marker = os.path.join(os.path.dirname(_job_report), "lost")
     try:
-        with open(os.path.join(_HERE, "chaos-lost", owner), "w"):
+        with open(marker, "w"):
             pass
     except OSError:
         pass

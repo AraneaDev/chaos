@@ -470,14 +470,27 @@ def test_total():
 
 def test_own_group():
     assert total(env={{}}, start_new_session=True) == 2
+
+def test_out_of_sight():
+    # Python in a group of its own, started by a process in another one.
+    code = f'import subprocess, sys; subprocess.run([sys.executable, \"-c\", {{CODE!r}}], start_new_session=True)'
+    subprocess.run([sys.executable, '-c', code], env={{}}, start_new_session=True, check=True)
 "
     ))
     .world();
     let session = world.start().await;
-    assert!(run(&session, 0, &["test_total"]).await.lost_process);
-    assert!(run(&session, 0, &["test_own_group"]).await.lost_process);
-    // Only the job it belongs to.
-    assert!(!run(&session, 0, &["test_other"]).await.lost_process);
+    for name in ["test_total", "test_own_group"] {
+        // Found by its process group or its parent, so it is measured like any other.
+        let result = run(&session, 0, &[name]).await;
+        assert!(result.tests[0].passed, "{result:#?}");
+        assert!(!result.lost_process, "{name}");
+        let reached = &result.tests[0].reached;
+        assert!(contains_all(reached, &world.ids_in("Cart.total")), "{name}");
+        let result = run(&session, world.total_mutant(), &[name]).await;
+        assert_eq!(failed(&result), [name]);
+        assert!(!result.lost_process, "{name}");
+    }
+    assert!(run(&session, 0, &["test_out_of_sight"]).await.lost_process);
     session.close().await;
 }
 
@@ -590,6 +603,7 @@ fn snapshot(folder: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 fn with_environment(install: impl FnOnce(&Path, &Path)) -> (Files, PathBuf) {
     let files = Files::with_tests(&format!(
         r#"
+import os
 import sys
 import plain
 import shop
@@ -603,6 +617,12 @@ def test_total():
 def test_process(tmp_path):
     # Elsewhere, so that only the installation can find the package.
     assert total(cwd=tmp_path) == 2
+
+def test_system(tmp_path):
+    program = tmp_path / "program.py"
+    program.write_text(CODE)
+    assert os.system(f"cd {{tmp_path}} && {{sys.executable}} program.py > out") == 0
+    assert (tmp_path / "out").read_text() == "2\n"
 
 def test_places():
     assert not shop.__file__.startswith({0:?}), "the package itself"
@@ -666,7 +686,8 @@ async fn check_editable(files: Files, python: PathBuf) {
     let result = run(&session, world.total_mutant(), &[]).await;
     let mut names = failed(&result);
     names.sort();
-    assert_eq!(names, ["test_process", "test_total"]);
+    assert_eq!(names, ["test_process", "test_system", "test_total"]);
+    assert!(!result.lost_process);
     session.close().await;
     assert!(snapshot(&world.repo) == before, "the project has changed");
 }
@@ -1391,7 +1412,11 @@ def test_out_of_sight():
         let result = run(&session, world.total_mutant(), &[name]).await;
         assert_eq!(failed(&result), [name]);
     }
-    assert!(run(&session, 0, &["test_out_of_sight"]).await.lost_process);
+    let out_of_sight = &["test_out_of_sight"];
+    let result = run(&session, world.total_mutant(), out_of_sight).await;
+    assert!(result.lost_process);
+    // Without a mutant there is nothing that it could have missed.
+    assert!(!run(&session, 0, out_of_sight).await.lost_process);
     assert!(!run(&session, 0, &["test_other"]).await.lost_process);
     session.close().await;
 }
@@ -1424,11 +1449,25 @@ def test_helper():
     let session = world.start().await;
     let result = run(&session, 0, &[]).await;
     assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    assert!(contains_all(&result.loading, &world.ids_in("Cart.total")));
+    assert!(
+        !result.lost_process,
+        "the helper has no mutant and needs none"
+    );
+    let total = world.total_mutant();
+    let result = run(&session, total, &[]).await;
     assert!(
         result.lost_process,
         "the helper does not know the mutant of the job"
     );
-    assert!(contains_all(&result.loading, &world.ids_in("Cart.total")));
+    session.close().await;
+
+    // A session that starts with the mutant gives it to the helper too.
+    let session = world.start_with(total).await;
+    let result = run(&session, total, &[]).await;
+    assert_eq!(failed(&result), ["test_helper"]);
+    assert!(!result.lost_process, "the helper has the right mutant");
+    assert!(run(&session, 0, &[]).await.lost_process);
     session.close().await;
 }
 
@@ -1694,6 +1733,53 @@ def test_script(tmp_path):
     script.chmod(0o755)
     subprocess.run([script], env={}, check=True)
 
+def shell(command, **options):
+    subprocess.run(command, shell=True, check=True, **options)
+
+def test_shell_variables():
+    shell(f"{sys.executable} -c pass", env={"PATH": os.environ["PATH"]})
+
+def test_shell_path():
+    shell(f"PYTHONPATH=lib {sys.executable} -c pass")
+
+def test_shell_option():
+    shell(f"cd / && {sys.executable} -X utf8 -I -c pass")
+
+def test_shell_in_shell():
+    shell(f'sh -c "{sys.executable} -I -c pass"')
+
+def test_shell_empty():
+    shell(f"env -i {sys.executable} -c pass")
+
+def test_shell_command(tmp_path):
+    script = tmp_path / "tool"
+    script.write_text(f"#!{sys.executable} -I\npass\n")
+    script.chmod(0o755)
+    shell(f"{script} --version")
+
+def test_shell_script(tmp_path):
+    script = tmp_path / "run.sh"
+    script.write_text(f"{sys.executable} -c pass\n")
+    subprocess.run(["sh", script], env={}, check=True)
+
+def test_env_program():
+    subprocess.run(["env", "-i", sys.executable, "-c", "pass"], check=True)
+
+def test_system():
+    assert os.system(f"{sys.executable} -I -c pass") == 0
+
+def test_nested():
+    start("-c", "import subprocess, sys; subprocess.run([sys.executable, '-I', '-c', 'pass'])")
+
+def test_usual_shell(tmp_path):
+    shell(f"{sys.executable} -c pass")
+    assert os.system(f"{sys.executable} -c pass") == 0
+    assert os.system(b"true") == 0
+    for options in ({}, {"env": {"PATH": os.environ["PATH"]}}):
+        shell("git --version && echo $PYTHONPATH", **options)
+    shell("PYTHONPATH=lib git --version; env -i true")
+    start("-c", "import os, subprocess, sys; subprocess.run([sys.executable, '-c', 'pass'])")
+
 def test_usual():
     start("-c", "pass")
     start("-c", "pass", "-I", env={**os.environ, "EXTRA": "1"})
@@ -1708,18 +1794,23 @@ def test_usual():
 async fn lost_tests(world: &World) -> Vec<String> {
     let session = world.start().await;
     let mut lost = Vec::new();
-    for id in session.tests() {
-        let job = Job {
-            active: 0,
-            tests: vec![id.clone()],
-            stop_at_first_failure: false,
-        };
-        let JobEnd::Done(result) = session.run(job, CancellationToken::new()).await else {
-            panic!("{id} has no result");
-        };
-        assert!(result.tests[0].passed, "{result:#?}");
-        if result.lost_process {
-            lost.push(id.rsplit("::").next().unwrap().to_string());
+    for ids in session.tests().chunks(4) {
+        let jobs = ids.iter().map(|id| {
+            let job = Job {
+                active: 0,
+                tests: vec![id.clone()],
+                stop_at_first_failure: false,
+            };
+            Box::pin(session.run(job, CancellationToken::new()))
+        });
+        for (id, end) in ids.iter().zip(join_all(jobs.collect()).await) {
+            let JobEnd::Done(result) = end else {
+                panic!("{id} has no result: {end:?}");
+            };
+            assert!(result.tests[0].passed, "{result:#?}");
+            if result.lost_process {
+                lost.push(id.rsplit("::").next().unwrap().to_string());
+            }
         }
     }
     session.close().await;
@@ -1738,14 +1829,24 @@ async fn python_that_can_load_the_original_file_is_noticed() {
             [
                 "test_cleared",
                 "test_empty",
+                "test_env_program",
                 "test_exec",
+                "test_nested",
                 "test_option[-E]",
                 "test_option[-I]",
                 "test_option[-S]",
                 "test_option[-bE]",
                 "test_replaced",
                 "test_script",
+                "test_shell_command",
+                "test_shell_empty",
+                "test_shell_in_shell",
+                "test_shell_option",
+                "test_shell_path",
+                "test_shell_script",
+                "test_shell_variables",
                 "test_spawn",
+                "test_system",
             ]
         );
     }

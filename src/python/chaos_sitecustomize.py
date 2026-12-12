@@ -12,6 +12,12 @@ import chaos_imports
 import chaos_runtime
 
 chaos_imports.install()
+if chaos_imports.original_is_importable():
+    # Otherwise a start of `python -I` is harmless, and no reason to distrust a job. Also in
+    # the processes that tests start, because those can start others.
+    import chaos_starts
+
+    chaos_starts.watch()
 
 # The environment may have a `sitecustomize` of its own, which this one hides. Afterwards
 # the folder goes to the end of the path, where it cannot hide anything else.

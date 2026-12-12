@@ -157,9 +157,13 @@ def _compile_audited(source, path):
             return compile(source, path, "exec", dont_inherit=True)
 
 
-# Whether a Python without this module would load the audited file from its original place.
-# Only looked up in pytest itself.
-original_is_importable = False
+# Exists when a Python without this module would load the audited file from its original
+# place. pytest looks it up, and the processes that tests start read it here.
+_IMPORTABLE = os.path.join(_HERE, "chaos-original")
+
+
+def original_is_importable():
+    return os.path.exists(_IMPORTABLE)
 
 
 def _finds_original():
@@ -184,9 +188,9 @@ def _finds_original():
 
 def install():
     """Starts the redirection. Called once, before the project's first import."""
-    global original_is_importable
-    if "CHAOS_SESSION" in os.environ:
-        original_is_importable = _finds_original()
+    if "CHAOS_SESSION" in os.environ and _finds_original():
+        with open(_IMPORTABLE, "w"):
+            pass
 
     sys.path[:] = [moved(entry) for entry in sys.path]
     sys.path_hooks.insert(0, _path_hook)

@@ -87,9 +87,9 @@ pub struct JobResult {
     pub loading: Vec<u32>,
     pub loaded: Vec<LoadedFile>,
     pub peak_bytes: u64,
-    /// A process loaded the audited file and could not know which mutant is active, or kept
-    /// the one from the start of the session. Also set when a test starts a Python that could
-    /// load the project from its original place.
+    /// Something could not be measured: a process loaded the audited file without finding
+    /// its job, or kept the mutant from the start of the session while this job has another.
+    /// Also set when a Python was started that may have loaded the original project.
     pub lost_process: bool,
 }
 
@@ -401,9 +401,7 @@ fn prepare(p: &Project, s: &Sandbox, i: &Instrumented, session: &str) -> Result<
         s.replace_file(&p.file, &i.source)?;
     }
     let runtime = s.runtime_dir();
-    for folder in ["chaos-jobs", "chaos-lost"] {
-        private_folder(&runtime.join(folder))?;
-    }
+    private_folder(&runtime.join("chaos-jobs"))?;
     let config = serde_json::to_string(&PythonConfig {
         original: &copy_root,
         copy: &s.path_of(&copy_root),
