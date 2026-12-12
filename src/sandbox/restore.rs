@@ -6,12 +6,14 @@
 //! that but `ctime`, which the kernel sets. Contents come from the original project, as long
 //! as that has not changed, or from a file kept in the runtime folder.
 //!
-//! As when deleting, nothing here follows a link or enters another mount.
+//! As when deleting, nothing here follows a link or enters another mount. A file can also
+//! have a second name outside the copy, a hard link. So a file that has more than one name is
+//! never written to and keeps its permissions and times: it is removed and made again.
 
 use super::clone_range;
 use super::remove::{
-    DIR_FLAGS, Open, c_string, fchmod, fstat, list, make_accessible, open_checked, open_plain_dir,
-    openat, remove_entry, stat_at,
+    DIR_FLAGS, Open, c_string, chmod_entry, fchmod, fstat, list, make_accessible, open_checked,
+    open_plain_dir, openat, remove_entry, stat_at, unlink_at,
 };
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -124,7 +126,8 @@ pub(super) struct States {
     name: CString,
     original: PathBuf,
     /// In the runtime folder. Holds the contents that the original project does not have.
-    kept: PathBuf,
+    /// Held open, so that nothing else can come in its place.
+    kept: OwnedFd,
     last_kept: u32,
     copied: Node,
     loaded: Option<Node>,
@@ -142,6 +145,7 @@ impl States {
     ) -> io::Result<States> {
         let kept = runtime.join("kept");
         fs::create_dir(&kept)?;
+        let kept = open_plain_dir(libc::AT_FDCWD, &kept)?;
         let clock = Clock::new(&runtime.join("clock"))?;
         clock.note_all(&copied);
         clock.settle()?;
@@ -165,7 +169,7 @@ impl States {
         self.copied = state;
         result?;
         for number in 1..=self.last_kept {
-            let _ = fs::remove_file(self.kept.join(number.to_string()));
+            let _ = unlink_at(self.kept.as_raw_fd(), &kept_name(number), 0);
         }
         Ok(())
     }
@@ -301,18 +305,14 @@ impl Folder {
     /// Opens a folder in this one, also when its permissions keep its owner out.
     fn open(&self, name: &CStr) -> io::Result<Folder> {
         let open = || open_checked(self.raw(), name, DIR_FLAGS).map(Folder::new);
-        let error = |e| match e {
-            Open::Gone => io::ErrorKind::NotFound.into(),
-            Open::Refuse(e) | Open::Failed(e) => e,
-        };
         let folder = match open() {
             Err(Open::Failed(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
-                make_accessible(self.raw(), name).map_err(error)?;
-                let folder = open().map_err(error)?;
+                make_accessible(self.raw(), name)?;
+                let folder = open()?;
                 folder.touched.set(true);
                 folder
             }
-            other => other.map_err(error)?,
+            other => other?,
         };
         if Stamp::of_file(&folder.fd)?.mode & 0o500 != 0o500 {
             folder.make_writable()?;
@@ -370,6 +370,7 @@ impl Folder {
     }
 }
 
+/// Only for a folder, or a file without another name: see `has_one_name`.
 fn finish(file: &impl AsRawFd, as_it_was: &Stamp) -> io::Result<Stamp> {
     fchmod(file.as_raw_fd(), as_it_was.permissions())?;
     let times = times(as_it_was.modified);
@@ -400,12 +401,21 @@ fn check(status: libc::c_int) -> io::Result<()> {
     }
 }
 
+/// Whether changing a file changes nothing outside the copy.
+fn has_one_name(st: &libc::stat) -> bool {
+    st.st_nlink == 1
+}
+
+fn kept_name(number: u32) -> CString {
+    c_string(OsStr::new(&number.to_string()))
+}
+
 /// Opens a file without following a link, and without waiting when it is a FIFO by now.
 const FILE_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
 
 /// Notes the state of the copy.
 struct Look<'a> {
-    kept: &'a Path,
+    kept: &'a OwnedFd,
     last_kept: &'a mut u32,
     clock: &'a Clock,
     /// The entry it is at.
@@ -444,7 +454,11 @@ impl Look<'_> {
         } else if stamp.is(libc::S_IFREG) {
             match copied {
                 Some(node) if node.stamp == stamp => node.holds.clone(),
-                _ => Holds::File(self.keep(parent, name)?),
+                _ => {
+                    let (contents, now) = self.keep(parent, name, &stamp)?;
+                    stamp = now;
+                    Holds::File(contents)
+                }
             }
         } else if stamp.is(libc::S_IFLNK) {
             Holds::Link(parent.read_link(name)?)
@@ -455,19 +469,44 @@ impl Look<'_> {
         Ok(Node { stamp, holds })
     }
 
-    fn keep(&mut self, parent: &Folder, name: &CStr) -> io::Result<Contents> {
-        let mut input: fs::File =
-            openat(parent.raw(), name, libc::O_RDONLY | FILE_FLAGS, 0)?.into();
+    /// Keeps the contents of a file that is now as `stamp` says. Also returns its stamp
+    /// after that, which is another one when it had to be made readable.
+    fn keep(
+        &mut self,
+        parent: &Folder,
+        name: &CStr,
+        stamp: &Stamp,
+    ) -> io::Result<(Contents, Stamp)> {
+        let open = || openat(parent.raw(), name, libc::O_RDONLY | FILE_FLAGS, 0);
+        let mut now = *stamp;
+        let input = match open() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                chmod_entry(parent.raw(), name, 0o600, |st| {
+                    if Stamp::of(st).is(libc::S_IFREG) && has_one_name(st) {
+                        return Ok(());
+                    }
+                    Err(io::Error::other(
+                        "it cannot be read, and its permissions are not changed because it is \
+                         a hard link: the same file has another name",
+                    ))
+                })?;
+                let input = open()?;
+                fchmod(input.as_raw_fd(), stamp.permissions())?;
+                now = Stamp::of_file(&input)?;
+                input
+            }
+            other => other?,
+        };
+        let mut input = fs::File::from(input);
         *self.last_kept += 1;
-        let path = self.kept.join(self.last_kept.to_string());
-        let mut output = fs::File::create_new(&path)?;
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | FILE_FLAGS;
+        let name = kept_name(*self.last_kept);
+        let mut output = fs::File::from(openat(self.kept.as_raw_fd(), &name, flags, 0o600)?);
         copy_contents(&mut input, &mut output)?;
         let stamp = Stamp::of_file(&output)?;
         self.clock.note(&stamp);
-        Ok(Contents {
-            kept: Some(*self.last_kept),
-            stamp,
-        })
+        let kept = Some(*self.last_kept);
+        Ok((Contents { kept, stamp }, now))
     }
 }
 
@@ -482,7 +521,7 @@ fn copy_contents(input: &mut fs::File, output: &mut fs::File) -> io::Result<()> 
 struct PutBack<'a> {
     copy: PathBuf,
     original: &'a Path,
-    kept: &'a Path,
+    kept: &'a OwnedFd,
     clock: &'a Clock,
     /// The entry it is at, below the copy.
     place: PathBuf,
@@ -566,14 +605,19 @@ impl PutBack<'_> {
         as_it_was: &Stamp,
         now: Option<Stamp>,
     ) -> Result<Stamp, PutBackError> {
+        // A kept file is named after the file it belongs to.
         let source = match contents.kept {
-            Some(number) => self.kept.join(number.to_string()),
+            Some(_) => self.copy.join(&self.place),
             None => self.original.join(&self.place),
+        };
+        let opened = match contents.kept {
+            Some(number) => open_file(self.kept.as_raw_fd(), &kept_name(number)),
+            None => open_file(libc::AT_FDCWD, &c_string(source.as_os_str())),
         };
         let changed = || PutBackError::Changed {
             path: source.clone(),
         };
-        let mut input = match open_file(&source) {
+        let mut input = match opened {
             Ok(input) => input,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(changed()),
             Err(source_error) => {
@@ -594,7 +638,8 @@ impl PutBack<'_> {
         let written = (|| {
             let mut output = match now {
                 // The process that loaded the project can have it open, and the next job
-                // gets that open file too. So when it is still the same file it stays so.
+                // gets that open file too. So when it is still the same file it stays so,
+                // unless it has another name.
                 Some(now) if now.same_entry(as_it_was) => open_same(parent, name, &now)?,
                 _ => None,
             };
@@ -619,20 +664,19 @@ impl PutBack<'_> {
     }
 }
 
-fn open_file(path: &Path) -> io::Result<fs::File> {
-    let name = c_string(path.as_os_str());
-    let flags = libc::O_RDONLY | FILE_FLAGS;
-    openat(libc::AT_FDCWD, &name, flags, 0).map(fs::File::from)
+fn open_file(folder: libc::c_int, name: &CStr) -> io::Result<fs::File> {
+    openat(folder, name, libc::O_RDONLY | FILE_FLAGS, 0).map(fs::File::from)
 }
 
-/// Opens the file of `stamp` and empties it. `None` when that is not possible, such as
-/// without permission, so that a new file has to take its place.
+/// Opens the file of `stamp` and empties it. `None` when that is not possible or not safe,
+/// such as without permission or with another name, so that a new file has to take its place.
 fn open_same(parent: &Folder, name: &CStr, stamp: &Stamp) -> io::Result<Option<fs::File>> {
     let Ok(fd) = openat(parent.raw(), name, libc::O_WRONLY | FILE_FLAGS, 0) else {
         return Ok(None);
     };
     let mut file = fs::File::from(fd);
-    if !Stamp::of_file(&file)?.same_entry(stamp) {
+    let st = fstat(file.as_raw_fd())?;
+    if !Stamp::of(&st).same_entry(stamp) || !has_one_name(&st) {
         return Ok(None);
     }
     file.set_len(0)?;
@@ -674,14 +718,7 @@ fn other(parent: &Folder, name: &CStr, as_it_was: &Stamp, now: Option<Stamp>) ->
     parent.remove(name)?;
     // SAFETY: a valid descriptor and C string.
     check(unsafe { libc::mkfifoat(parent.raw(), name.as_ptr(), 0o600) })?;
-    // SAFETY: as above.
-    check(unsafe {
-        libc::fchmodat(
-            parent.raw(),
-            name.as_ptr(),
-            as_it_was.permissions() as libc::mode_t,
-            0,
-        )
-    })?;
-    Ok(Stamp::of(&stat_at(parent.raw(), name)?))
+    let fifo = open_file(parent.raw(), name)?;
+    fchmod(fifo.as_raw_fd(), as_it_was.permissions())?;
+    Stamp::of_file(&fifo)
 }

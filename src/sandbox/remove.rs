@@ -1,6 +1,6 @@
 //! Deleting sandboxes: the one of this process when it is dropped, and the leftovers of
-//! earlier runs. Also single entries of a copy that is put back. Nothing here follows a link or enters another mount, and a folder that is
-//! not a sandbox of Chaos is never touched.
+//! earlier runs. Also single entries of a copy that is put back. Nothing here follows a link
+//! or enters another mount, and a folder that is not a sandbox of Chaos is never touched.
 
 use std::ffi::{CStr, CString, OsStr};
 use std::fs;
@@ -107,6 +107,15 @@ pub(super) fn lock_exclusive(file: &fs::File) -> io::Result<bool> {
         Ok(false)
     } else {
         Err(error)
+    }
+}
+
+impl From<Open> for io::Error {
+    fn from(open: Open) -> io::Error {
+        match open {
+            Open::Gone => io::ErrorKind::NotFound.into(),
+            Open::Refuse(error) | Open::Failed(error) => error,
+        }
     }
 }
 
@@ -279,7 +288,7 @@ pub(super) fn stat_at(parent: libc::c_int, name: &CStr) -> io::Result<libc::stat
     Ok(unsafe { st.assume_init() })
 }
 
-fn unlink_at(parent: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+pub(super) fn unlink_at(parent: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<()> {
     // SAFETY: a valid descriptor and a valid C string.
     if unsafe { libc::unlinkat(parent, name.as_ptr(), flags) } == 0 {
         return Ok(());
@@ -481,29 +490,55 @@ fn same_mount(parent: libc::c_int, child: libc::c_int) -> io::Result<bool> {
     Ok(on(parent)? == on(child)?)
 }
 
-/// Gives a folder with no permission for its owner the mode 0700, reaching it through the
-/// folder above and never through a link.
-#[cfg(target_os = "linux")]
+/// Gives a folder with no permission for its owner the mode 0700.
 pub(super) fn make_accessible(parent: libc::c_int, name: &CStr) -> Result<(), Open> {
-    // A descriptor that only names the folder. It needs no permission on it, and a link in
-    // the last part is refused.
+    chmod_entry(parent, name, 0o700, |st| {
+        if is_dir(st) {
+            return Ok(());
+        }
+        Err(io::Error::other("it is not a folder"))
+    })
+}
+
+/// Changes the permissions of an entry that cannot be opened, when `may_change` has nothing
+/// against it. Reaches it through the folder above and never through a link.
+#[cfg(target_os = "linux")]
+pub(super) fn chmod_entry(
+    parent: libc::c_int,
+    name: &CStr,
+    mode: u32,
+    may_change: impl FnOnce(&libc::stat) -> io::Result<()>,
+) -> Result<(), Open> {
+    // A descriptor that only names the entry. It needs no permission on it.
     let fd = open_checked(
         parent,
         name,
-        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
     )?;
+    fstat(fd.as_raw_fd())
+        .and_then(|st| may_change(&st))
+        .map_err(Open::Failed)?;
     let through = CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap_or_default();
-    // SAFETY: a valid C string. The path leads to the folder the descriptor names.
-    if unsafe { libc::chmod(through.as_ptr(), 0o700) } != 0 {
+    // SAFETY: a valid C string. The path leads to the entry the descriptor names.
+    if unsafe { libc::chmod(through.as_ptr(), mode as libc::mode_t) } != 0 {
         return Err(Open::Failed(io::Error::last_os_error()));
     }
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn make_accessible(parent: libc::c_int, name: &CStr) -> Result<(), Open> {
+pub(super) fn chmod_entry(
+    parent: libc::c_int,
+    name: &CStr,
+    mode: u32,
+    may_change: impl FnOnce(&libc::stat) -> io::Result<()>,
+) -> Result<(), Open> {
+    stat_at(parent, name)
+        .and_then(|st| may_change(&st))
+        .map_err(Open::Failed)?;
+    let flags = libc::AT_SYMLINK_NOFOLLOW;
     // SAFETY: a valid descriptor and C string. The flag keeps it from following a link.
-    let status = unsafe { libc::fchmodat(parent, name.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) };
+    let status = unsafe { libc::fchmodat(parent, name.as_ptr(), mode as libc::mode_t, flags) };
     if status != 0 {
         return Err(Open::Failed(io::Error::last_os_error()));
     }

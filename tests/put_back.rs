@@ -396,9 +396,141 @@ fn mount_body() {
         mount(&[Path::new("--bind"), &world.outside, &world.copy(place)]);
         let error = world.states().put_back_copied().unwrap_err();
         assert!(error.to_string().contains("mount point"), "{error}");
+        if place == "data" {
+            let file = world.original.join("data/one.txt");
+            let error = world.sandbox.replace_file(&file, "x").unwrap_err();
+            assert!(error.to_string().contains("mount point"), "{error}");
+        }
         let status = Command::new("umount").arg(world.copy(place)).status();
         assert!(status.unwrap().success());
         assert_eq!(seen(&world.outside), outside, "{place}");
         world.states().put_back_copied().unwrap();
     }
+}
+
+type Edit = (&'static str, fn(&Path));
+
+/// What somebody does to a file that is also in the copy, through its name elsewhere.
+const ELSEWHERE: [Edit; 3] = [
+    ("contents", |path| {
+        fs::write(path, "written by somebody else").unwrap();
+    }),
+    ("permissions", |path| chmod(path, 0o640)),
+    ("time", |path| set_modified(path, SystemTime::UNIX_EPOCH)),
+];
+
+#[test]
+fn file_that_is_also_outside_the_copy_is_never_changed() {
+    for (what, change) in ELSEWHERE {
+        for before_loaded in [true, false] {
+            let world = World::new();
+            let outside = world.outside.join("keep.txt");
+            let original = world.original.join("price.py");
+            // A file of the copy that a test gives a second name outside it.
+            let given = world.outside.join("given.txt");
+            let link = || {
+                fs::hard_link(&outside, world.copy("linked")).unwrap();
+                fs::hard_link(&original, world.copy("linked-original")).unwrap();
+                fs::remove_file(world.copy("data/one.txt")).unwrap();
+                fs::hard_link(&original, world.copy("data/one.txt")).unwrap();
+                fs::hard_link(world.copy("pkg/a.py"), &given).unwrap();
+            };
+            if before_loaded {
+                link();
+            }
+            world.states().note_loaded().unwrap();
+            let loaded = seen(world.sandbox.root());
+            if !before_loaded {
+                link();
+            }
+            for path in [&outside, &original, &given] {
+                change(path);
+            }
+            let elsewhere = (seen(&world.outside), seen(&world.original));
+            let name = format!("{what}, linked before loading: {before_loaded}");
+            world.states().put_back_loaded().unwrap();
+            assert_eq!(seen(world.sandbox.root()), loaded, "{name}");
+            assert_eq!(
+                (seen(&world.outside), seen(&world.original)),
+                elsewhere,
+                "{name}"
+            );
+            // price.py in the copy is untouched, so the changed original is not needed.
+            world.states().put_back_copied().unwrap();
+            assert_eq!(
+                (seen(&world.outside), seen(&world.original)),
+                elsewhere,
+                "{name}, as copied"
+            );
+        }
+    }
+}
+
+#[test]
+fn file_that_cannot_be_read_is_kept_all_the_same() {
+    let world = World::new();
+    let path = world.copy("secret");
+    fs::write(&path, "made while loading").unwrap();
+    chmod(&path, 0o200);
+    world.states().note_loaded().unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+    assert_eq!(mode(&path), 0o200);
+    for _ in 0..2 {
+        let before = fs::metadata(&path).unwrap().ctime_nsec();
+        world.states().put_back_loaded().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ctime_nsec(), before);
+    }
+    fs::remove_file(&path).unwrap();
+    world.states().put_back_loaded().unwrap();
+    assert_eq!(mode(&path), 0o200);
+    chmod(&path, 0o600);
+    assert_eq!(fs::read(&path).unwrap(), b"made while loading");
+}
+
+#[test]
+fn hard_link_that_cannot_be_read_is_an_error_and_keeps_its_permissions() {
+    let world = World::new();
+    let outside = world.outside.join("keep.txt");
+    chmod(&outside, 0o200);
+    fs::hard_link(&outside, world.copy("linked")).unwrap();
+    let error = world.states().note_loaded().unwrap_err().to_string();
+    assert!(
+        error.contains("/linked") && error.contains("hard link"),
+        "{error}"
+    );
+    assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o200);
+}
+
+#[test]
+fn kept_files_never_go_through_a_link() {
+    let world = World::new();
+    fs::write(world.copy("new"), "one").unwrap();
+    world.states().note_loaded().unwrap();
+    let kept = world.sandbox.runtime_dir().join("kept");
+    fs::rename(&kept, world.sandbox.runtime_dir().join("moved")).unwrap();
+    symlink(&world.outside, &kept).unwrap();
+    for name in ["1", "2"] {
+        fs::write(world.outside.join(name), "not ours").unwrap();
+    }
+    let outside = seen(&world.outside);
+    fs::remove_file(world.copy("new")).unwrap();
+    world.states().put_back_loaded().unwrap();
+    assert_eq!(fs::read(world.copy("new")).unwrap(), b"one");
+    world.states().put_back_copied().unwrap();
+    fs::write(world.copy("new"), "two").unwrap();
+    world.states().note_loaded().unwrap();
+    assert_eq!(seen(&world.outside), outside);
+}
+
+#[test]
+fn prepared_file_never_goes_through_a_hard_link() {
+    let world = World::new();
+    let outside = world.outside.join("keep.txt");
+    let before = seen(&world.outside);
+    fs::remove_file(world.copy("price.py")).unwrap();
+    fs::hard_link(&outside, world.copy("price.py")).unwrap();
+    let original = world.original.join("price.py");
+    world.sandbox.replace_file(&original, "prepared").unwrap();
+    assert_eq!(seen(&world.outside), before);
+    assert_eq!(fs::read(world.copy("price.py")).unwrap(), b"prepared");
 }

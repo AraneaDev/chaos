@@ -16,8 +16,8 @@ mod restore;
 use crate::config::{home_folder, passwd_home};
 use crate::project::{Project, SetupError};
 use remove::{
-    LOCK_FILE, c_string, fchmod, fstat, lock_exclusive, open_plain_dir, openat, remove_tree,
-    remove_unused, report,
+    DIR_FLAGS, LOCK_FILE, c_string, fchmod, fstat, lock_exclusive, open_checked, open_plain_dir,
+    openat, remove_tree, remove_unused, report,
 };
 pub use restore::PutBackError;
 use restore::{Contents, Holds, Node, Stamp, States};
@@ -278,10 +278,11 @@ impl Sandbox {
         let mode = fs::metadata(original)?.permissions().mode() & 0o777;
 
         // Every folder is opened without following links, so a link in the copy that leads
-        // to the original, such as one to `.venv`, can never be written through.
-        let mut dir = open_plain_dir(libc::AT_FDCWD, &self.copy)?;
-        for part in dirs {
-            dir = open_plain_dir(dir.as_raw_fd(), Path::new(part))?;
+        // to the original, such as one to `.venv`, can never be written through. Nor can a
+        // mount.
+        let mut dir = open_plain_dir(libc::AT_FDCWD, &self.folder)?;
+        for part in [OsStr::new(COPY_DIR)].iter().chain(dirs) {
+            dir = open_checked(dir.as_raw_fd(), &c_string(part), DIR_FLAGS)?;
         }
         let name = c_string(name);
         // A folder without write permission has to take the new entry anyway.
