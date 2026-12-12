@@ -15,6 +15,15 @@ pub struct KnownTest {
     pub millis: u64,
 }
 
+/// One of the tests that a mutant is tried with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub test: KnownTest,
+    /// Whether it reached the mutant in the first run, while it ran or by loading the file.
+    /// The mutant changes nothing for a test that did not, so that one only has to pass.
+    pub reached: bool,
+}
+
 /// How a job ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
@@ -57,7 +66,7 @@ pub enum Step {
 /// after others, the same tests have to pass without the mutant before it gets the blame.
 /// If they do not, they disturb each other, and every test gets a child of its own.
 pub struct Trial {
-    tests: Vec<KnownTest>,
+    tests: Vec<Candidate>,
     mutant: u32,
     /// The mutant is reached while the project loads, and not by each test.
     while_loading: bool,
@@ -67,7 +76,8 @@ pub struct Trial {
     /// Waits for `record_check`.
     check: Option<Check>,
     lost: bool,
-    /// A test no longer reaches the mutant, so it has no valid result.
+    /// A test that reached the mutant in the first run no longer does, so it has no valid
+    /// result.
     no_longer_reached: bool,
     outcome: Option<Outcome>,
     decided_by: Option<usize>,
@@ -84,8 +94,8 @@ struct Check {
 impl Trial {
     /// `lost` is set when a process could not be measured in the first run, so that there
     /// may be more tests that reach the mutant.
-    pub fn new(mut tests: Vec<KnownTest>, mutant: u32, while_loading: bool, lost: bool) -> Trial {
-        tests.sort_by_key(|test| speed(test.millis));
+    pub fn new(mut tests: Vec<Candidate>, mutant: u32, while_loading: bool, lost: bool) -> Trial {
+        tests.sort_by_key(|t| speed(t.test.millis));
         Trial {
             passed: vec![false; tests.len()],
             jobs: VecDeque::from([(0..tests.len()).collect()]),
@@ -104,7 +114,7 @@ impl Trial {
 
     /// Leaves tests out. Only before the first job.
     pub fn keep_only(&mut self, keep: impl Fn(&str) -> bool) {
-        let kept = self.tests.drain(..).filter(|test| keep(&test.id)).collect();
+        let kept = self.tests.drain(..).filter(|t| keep(&t.test.id)).collect();
         *self = Trial::new(kept, self.mutant, self.while_loading, self.lost);
     }
 
@@ -114,12 +124,12 @@ impl Trial {
 
     /// How long the slowest of its tests took with nothing active.
     pub fn slowest(&self) -> u64 {
-        self.tests.iter().map(|test| test.millis).max().unwrap_or(0)
+        self.tests.iter().map(|t| t.test.millis).max().unwrap_or(0)
     }
 
     /// The test that went wrong, when the outcome is that of a mutant that was noticed.
     pub fn decided_by(&self) -> Option<&KnownTest> {
-        self.decided_by.map(|test| &self.tests[test])
+        self.decided_by.map(|test| &self.tests[test].test)
     }
 
     /// The next step, the same one until `record` or `record_check` is called.
@@ -129,14 +139,18 @@ impl Trial {
         }
         if let Some(check) = &self.check {
             return Step::Check {
-                tests: check.job.iter().map(|&t| self.tests[t].clone()).collect(),
+                tests: check
+                    .job
+                    .iter()
+                    .map(|&t| self.tests[t].test.clone())
+                    .collect(),
                 upto: check.position + 1,
             };
         }
         match self.jobs.front() {
             Some(job) => Step::Run {
-                tests: job.iter().map(|&t| self.tests[t].id.clone()).collect(),
-                limit: limit(job.iter().map(|&t| self.tests[t].millis).sum()),
+                tests: job.iter().map(|&t| self.tests[t].test.id.clone()).collect(),
+                limit: limit(job.iter().map(|&t| self.tests[t].test.millis).sum()),
             },
             None => Step::Finished(self.all_passed()),
         }
@@ -147,7 +161,7 @@ impl Trial {
             reason::LOST_PROCESS
         } else if self.no_longer_reached {
             reason::NOT_REACHED_AGAIN
-        } else if self.passed.contains(&false) {
+        } else if self.passed.contains(&false) || !self.tests.iter().any(|t| t.reached) {
             reason::NO_RESULT
         } else {
             return Outcome::Survived {
@@ -174,7 +188,7 @@ impl Trial {
                     } else {
                         // The mutant has not run, so it cannot have done it. Alone this
                         // test may still reach it.
-                        self.no_longer_reached |= failed == 0;
+                        self.no_longer_reached |= failed == 0 && self.tests[job[0]].reached;
                         self.one_by_one(&job[failed.max(1)..]);
                     }
                 }
@@ -221,7 +235,7 @@ impl Trial {
         loading: bool,
     ) -> Option<usize> {
         for (position, (&test, result)) in job.iter().zip(results).enumerate() {
-            if result.id != self.tests[test].id {
+            if result.id != self.tests[test].test.id {
                 // Stays without a result, which ends as `NO_RESULT`.
                 break;
             }
@@ -230,13 +244,16 @@ impl Trial {
             }
             // An earlier test in the child can have filled a cache, and then this one no
             // longer runs the mutant. Its pass only says something when it did. If it does
-            // not even do so alone, something outside the project hides the mutant from it.
+            // not even do so alone, something outside the project hides the mutant from it,
+            // unless it has never reached it.
             if loading || result.reached.contains(&self.mutant) {
                 self.passed[test] = true;
-            } else if job.len() == 1 {
+            } else if job.len() > 1 {
+                self.jobs.push_back(vec![test]);
+            } else if self.tests[test].reached {
                 self.no_longer_reached = true;
             } else {
-                self.jobs.push_back(vec![test]);
+                self.passed[test] = true;
             }
         }
         None
@@ -265,7 +282,7 @@ impl Trial {
             Outcome::TimedOut
         } else {
             Outcome::Killed {
-                test: self.tests[test].id.clone(),
+                test: self.tests[test].test.id.clone(),
             }
         });
     }
@@ -289,8 +306,36 @@ mod tests {
     const MUTANT: u32 = 7;
 
     fn trial(ids: &[&str]) -> Trial {
-        let tests = ids.iter().map(|id| known(id, 10)).collect();
+        let tests = ids.iter().map(|id| reaching(id, 10)).collect();
         Trial::new(tests, MUTANT, false, false)
+    }
+
+    fn reaching(id: &str, millis: u64) -> Candidate {
+        let test = known(id, millis);
+        Candidate {
+            test,
+            reached: true,
+        }
+    }
+
+    /// Only the tests in `reached` reach the mutant, by loading the file themselves.
+    fn loading_trial(ids: &[&str], reached: &[&str]) -> Trial {
+        let tests = ids.iter().map(|id| Candidate {
+            test: known(id, 10),
+            reached: reached.contains(id),
+        });
+        Trial::new(tests.collect(), MUTANT, true, false)
+    }
+
+    /// As `done`, for a job that loaded the file.
+    fn done_loading(tests: Vec<TestResult>) -> Ended {
+        match done(tests) {
+            Ended::Done(result) => Ended::Done(JobResult {
+                loading: vec![MUTANT],
+                ..result
+            }),
+            other => other,
+        }
     }
 
     fn known(id: &str, millis: u64) -> KnownTest {
@@ -372,10 +417,10 @@ mod tests {
     #[test]
     fn slow_tests_come_last_and_small_differences_do_not_matter() {
         let tests = vec![
-            known("slow", 5000),
-            known("b", 30),
-            known("a", 2),
-            known("c", 400),
+            reaching("slow", 5000),
+            reaching("b", 30),
+            reaching("a", 2),
+            reaching("c", 400),
         ];
         let trial = Trial::new(tests, MUTANT, false, false);
         assert_eq!(tests_of(&trial), ["b", "a", "c", "slow"]);
@@ -534,10 +579,63 @@ mod tests {
             (vec![MUTANT], Outcome::Survived { tests_run: 1 }),
             (vec![], not_measured(reason::NOT_REACHED_AGAIN)),
         ] {
-            let mut trial = Trial::new(vec![known("a", 1)], MUTANT, true, false);
+            let mut trial = Trial::new(vec![reaching("a", 1)], MUTANT, true, false);
             trial.record(end(loading));
             assert_eq!(outcome_of(&trial), outcome);
         }
+    }
+
+    #[test]
+    fn test_that_never_reached_the_mutant_only_has_to_pass_alone() {
+        let survived = Outcome::Survived { tests_run: 2 };
+        let quiet = |id| result(id, true, &[]);
+
+        // The tests disturb each other.
+        let mut trial = loading_trial(&["lazy", "clean"], &["lazy"]);
+        trial.record(done_loading(vec![
+            quiet("lazy"),
+            result("clean", false, &[]),
+        ]));
+        trial.record_check(false);
+        assert_eq!(tests_of(&trial), ["clean"]);
+        trial.record(done(vec![quiet("clean")]));
+        assert_eq!(outcome_of(&trial), survived);
+
+        // Their process ended, and then nobody knows what the first ones had loaded.
+        let mut trial = loading_trial(&["clean", "lazy"], &["lazy"]);
+        trial.record(Ended::Died(after(vec![quiet("clean")])));
+        trial.record_check(false);
+        assert_eq!(tests_of(&trial), ["clean"]);
+        trial.record(done(vec![quiet("clean")]));
+        assert_eq!(tests_of(&trial), ["lazy"]);
+        trial.record(done_loading(vec![quiet("lazy")]));
+        assert_eq!(outcome_of(&trial), survived);
+    }
+
+    #[test]
+    fn test_that_never_reached_the_mutant_does_not_vouch_for_the_others() {
+        let quiet = |id, passed| done(vec![result(id, passed, &[])]);
+        let halfway = || {
+            let mut trial = loading_trial(&["clean", "lazy"], &["lazy"]);
+            trial.record(Ended::Died(after(vec![result("clean", true, &[])])));
+            trial.record_check(false);
+            trial
+        };
+        let mut gone = halfway();
+        gone.record(quiet("clean", true));
+        gone.record(quiet("lazy", true));
+        assert_eq!(outcome_of(&gone), not_measured(reason::NOT_REACHED_AGAIN));
+
+        // It fails without the mutant, so that is not what made it fail.
+        let mut fails = halfway();
+        fails.record(quiet("clean", false));
+        fails.record(done_loading(vec![result("lazy", true, &[])]));
+        assert_eq!(outcome_of(&fails), not_measured(reason::NO_RESULT));
+
+        // No test that reached it is left.
+        let mut nobody = loading_trial(&["clean"], &[]);
+        nobody.record(quiet("clean", true));
+        assert_eq!(outcome_of(&nobody), not_measured(reason::NO_RESULT));
     }
 
     #[test]
@@ -577,7 +675,7 @@ mod tests {
         assert_eq!(outcome_of(&kill), killed("a"));
 
         // Known from the first run, or from a job that ended halfway.
-        let mut before = Trial::new(vec![known("a", 1)], MUTANT, false, true);
+        let mut before = Trial::new(vec![reaching("a", 1)], MUTANT, false, true);
         before.record(done(vec![pass("a")]));
         assert_eq!(outcome_of(&before), not_measured(reason::LOST_PROCESS));
         let mut halfway = trial(&["a", "b"]);

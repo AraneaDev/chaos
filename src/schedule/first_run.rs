@@ -2,7 +2,7 @@
 //! each of them reach.
 
 use super::lane::{Env, Halt, Lane, Open};
-use super::trial::{self, Ended, KnownTest};
+use super::trial::{self, Candidate, Ended, KnownTest};
 use super::{Failure, reason};
 use crate::mutant::Outcome;
 use crate::python::instrument::Instrumented;
@@ -15,6 +15,17 @@ use std::time::{Duration, Instant};
 pub struct Measured {
     pub test: KnownTest,
     pub reached: Vec<u32>,
+    /// Reached while the file was loaded, by the session or by this test.
+    pub loading: Vec<u32>,
+}
+
+impl Measured {
+    pub fn candidate(&self, mutant: u32) -> Candidate {
+        Candidate {
+            test: self.test.clone(),
+            reached: self.reached.contains(&mutant) || self.loading.contains(&mutant),
+        }
+    }
 }
 
 /// What the runs with nothing active have shown.
@@ -62,11 +73,11 @@ impl Seen {
         by_tests.chain(&self.loading).copied().collect()
     }
 
-    pub fn all_tests(&self) -> Vec<KnownTest> {
-        self.tests.iter().map(|m| m.test.clone()).collect()
+    pub fn all_tests(&self, mutant: u32) -> Vec<Candidate> {
+        self.tests.iter().map(|m| m.candidate(mutant)).collect()
     }
 
-    pub fn tests_for(&self, mutant: u32) -> Vec<KnownTest> {
+    pub fn tests_for(&self, mutant: u32) -> Vec<Candidate> {
         reaching(&self.tests, mutant)
     }
 
@@ -100,20 +111,17 @@ impl Seen {
     }
 }
 
-pub fn reaching(tests: &[Measured], mutant: u32) -> Vec<KnownTest> {
+pub fn reaching(tests: &[Measured], mutant: u32) -> Vec<Candidate> {
     tests
         .iter()
         .filter(|test| test.reached.contains(&mutant))
-        .map(|test| test.test.clone())
+        .map(|test| test.candidate(mutant))
         .collect()
 }
 
 /// How one test alone ended.
 pub enum Alone {
-    Passed {
-        measured: Measured,
-        loading: Vec<u32>,
-    },
+    Passed(Measured),
     /// With what it reached before that, as far as known.
     Failed {
         reached: Vec<u32>,
@@ -149,16 +157,14 @@ pub async fn run_alone(
     seen.note(&result, env.ctx.token);
     let loading = result.loading;
     Ok(match result.tests.pop() {
-        Some(test) if test.passed && test.id == id => Alone::Passed {
-            measured: Measured {
-                test: KnownTest {
-                    id: test.id,
-                    millis: test.millis,
-                },
-                reached: test.reached,
+        Some(test) if test.passed && test.id == id => Alone::Passed(Measured {
+            test: KnownTest {
+                id: test.id,
+                millis: test.millis,
             },
+            reached: test.reached,
             loading,
-        },
+        }),
         test => Alone::Failed {
             reached: test
                 .into_iter()
@@ -265,8 +271,8 @@ async fn run_ring(
     for (finished, id) in new.into_iter().enumerate() {
         let alone = run_alone(env, lane, seen, &id, left()).await;
         match or_at_limit(alone, Alone::TimedOut)? {
-            Alone::Passed { measured, loading } => {
-                seen.loading.extend(loading);
+            Alone::Passed(measured) => {
+                seen.loading.extend(&measured.loading);
                 seen.tests.push(measured);
             }
             Alone::Failed { reached } => failing.push((id, reached)),

@@ -550,6 +550,28 @@ async fn process_that_cannot_be_ended_costs_the_session_and_not_the_outcome() {
 }
 
 #[tokio::test]
+async fn test_that_never_reached_the_mutant_only_has_to_pass() {
+    // The tests disturb each other, so in the end each runs alone, and then the first one
+    // never loads the file.
+    let sample = Sample::with(
+        "RATE = 2 + 3\nUNUSED = 7 * 8\n\ndef total(a, b):\n    return a + b\n",
+        "import time\n\nseen = []\n\n\
+         def test_clean():\n    time.sleep(0.2)\n    assert seen == []\n\n\
+         def test_lazy():\n    import price\n    seen.append(1)\n    \
+         assert price.RATE == 5\n    assert price.total(1, 2) == 3\n",
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(
+        audit.of("7 * 8", "7 / 8"),
+        &Outcome::Survived { tests_run: 2 }
+    );
+    assert_eq!(
+        audit.of("2 + 3", "2 - 3"),
+        &killed("tests/test_price.py::test_lazy")
+    );
+}
+
+#[tokio::test]
 async fn test_that_skips_itself_counts_as_pytest_counts_it() {
     let sample = Sample::with(
         TWO_CHECKED,

@@ -192,7 +192,7 @@ async fn audit<P: Fn(Progress)>(
     // While the session for it is still open.
     let shared_confirmed = confirm(env, lane, board).await?;
     for id in own {
-        let trial = Trial::new(seen.all_tests(), id, true, seen.lost);
+        let trial = Trial::new(seen.all_tests(id), id, true, seen.lost);
         env.keep_free(board.time_needed(lane, &trial));
         let tested = in_own_session(lane, id, trial).await;
         board.take(id, or_not_run(tested)?);

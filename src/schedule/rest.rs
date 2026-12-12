@@ -96,7 +96,7 @@ pub async fn try_rest<P: Fn(Progress)>(
             for id in shared.into_iter().chain(own) {
                 let while_loading = tried.loading.contains(&id);
                 let tests = if while_loading {
-                    tried.tests.iter().map(|m| m.test.clone()).collect()
+                    tried.tests.iter().map(|m| m.candidate(id)).collect()
                 } else {
                     reaching(&tried.tests, id)
                 };
@@ -189,9 +189,9 @@ async fn try_file(
     }
     for id in &ids {
         match run_alone(env, lane, seen, id, env.left() / 2).await? {
-            Alone::Passed { measured, loading } => {
+            Alone::Passed(measured) => {
+                tried.loading.extend(&measured.loading);
                 tried.tests.push(measured);
-                tried.loading.extend(loading);
             }
             Alone::Failed { .. } | Alone::TimedOut => return Ok(None),
         }
