@@ -11,6 +11,7 @@
 //! ```
 
 mod remove;
+mod restore;
 
 use crate::config::{home_folder, passwd_home};
 use crate::project::{Project, SetupError};
@@ -18,13 +19,16 @@ use remove::{
     LOCK_FILE, c_string, fchmod, fstat, lock_exclusive, open_plain_dir, openat, remove_tree,
     remove_unused, report,
 };
-use std::collections::VecDeque;
+pub use restore::PutBackError;
+use restore::{Contents, Holds, Node, Stamp, States};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Never copied, wherever they are in the project. A virtual environment (a folder with
 /// `pyvenv.cfg`, whatever its name) and a build folder (`target` with a `CACHEDIR.TAG`) are
@@ -55,8 +59,44 @@ pub struct Sandbox {
     original_copy_root: PathBuf,
     root: PathBuf,
     runtime: PathBuf,
+    states: CopyStates,
     /// Held while the sandbox exists. Whoever can take it knows nobody uses this sandbox.
     _lock: fs::File,
+}
+
+/// Puts the copy back in an earlier state. Separate from `Sandbox`, so that it can be done
+/// on a thread that may block. The entries are compared one by one, so no test and no
+/// pytest session that is starting may use the copy meanwhile.
+#[derive(Clone)]
+pub struct CopyStates(Arc<Mutex<Option<States>>>);
+
+impl CopyStates {
+    /// As it was right after copying, before any session.
+    pub fn put_back_copied(&self) -> Result<(), PutBackError> {
+        self.with(States::put_back_copied)
+    }
+
+    /// Notes that a session has loaded the project, for `put_back_loaded`.
+    pub fn note_loaded(&self) -> Result<(), PutBackError> {
+        self.with(States::note_loaded)
+    }
+
+    /// As it was when a session had loaded the project.
+    pub fn put_back_loaded(&self) -> Result<(), PutBackError> {
+        self.with(States::put_back_loaded)
+    }
+
+    fn with(
+        &self,
+        change: impl FnOnce(&mut States) -> Result<(), PutBackError>,
+    ) -> Result<(), PutBackError> {
+        // Without states the sandbox is being deleted, and nobody waits for the answer.
+        self.lock().as_mut().map_or(Ok(()), change)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<States>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Sandbox {
@@ -120,6 +160,7 @@ impl Sandbox {
         remove_unused(&sandboxes);
         let (folder, lock) = make_unique_folder(&sandboxes)?;
         let sandbox = Sandbox {
+            states: CopyStates(Arc::default()),
             _lock: lock,
             copy: folder.join(COPY_DIR),
             runtime: folder.join(RUNTIME_DIR),
@@ -142,7 +183,7 @@ impl Sandbox {
                 .map_err(|e| problem(format!("cannot create {}: {e}", path.display())))
         };
         private(&sandbox.runtime)?;
-        Copier {
+        let copied = Copier {
             copy_root: &copy_root,
             dest_root: &sandbox.copy,
             rules: &rules,
@@ -158,7 +199,25 @@ impl Sandbox {
                 )));
             }
         }
+        let states = States::new(
+            &sandbox.folder,
+            COPY_DIR,
+            &copy_root,
+            &sandbox.runtime,
+            copied,
+        );
+        let states = states.map_err(|e| {
+            let runtime = sandbox.runtime.display();
+            problem(format!(
+                "cannot keep the state of the copy in {runtime}: {e}"
+            ))
+        })?;
+        *sandbox.states.lock() = Some(states);
         Ok(sandbox)
+    }
+
+    pub fn states(&self) -> CopyStates {
+        self.states.clone()
     }
 
     /// The place in the copy that matches `Project::root`.
@@ -259,6 +318,8 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        // Waits for a thread that is still putting the copy back.
+        self.states.lock().take();
         if let Err(e) = remove_tree(&self.folder) {
             report(&self.folder, &e);
         }
@@ -367,7 +428,7 @@ struct Copier<'a> {
 }
 
 impl Copier<'_> {
-    fn copy_tree(&self) -> Result<(), SetupError> {
+    fn copy_tree(&self) -> Result<Node, SetupError> {
         let meta = fs::metadata(self.copy_root).map_err(|e| self.failed(self.copy_root, e))?;
         self.copy_dir(self.copy_root, self.dest_root, Path::new(""), &meta)
     }
@@ -382,7 +443,7 @@ impl Copier<'_> {
         dst: &Path,
         rel: &Path,
         meta: &fs::Metadata,
-    ) -> Result<(), SetupError> {
+    ) -> Result<Node, SetupError> {
         // Created owner-only and opened up to the original's mode at the end, so a folder
         // without write permission still takes its content.
         fs::DirBuilder::new()
@@ -390,6 +451,7 @@ impl Copier<'_> {
             .create(dst)
             .map_err(|e| self.failed(dst, e))?;
         let entries = fs::read_dir(src).map_err(|e| self.failed(src, e))?;
+        let mut children = BTreeMap::new();
         for entry in entries {
             let entry = entry.map_err(|e| self.failed(src, e))?;
             let path = entry.path();
@@ -399,25 +461,35 @@ impl Copier<'_> {
             if self.rules.skips(&rel, &path, kind.is_dir()) || path == self.sandboxes {
                 continue;
             }
-            if kind.is_symlink() {
-                self.copy_link(&path, &target, &rel)?;
+            let node = if kind.is_symlink() {
+                Some(self.copy_link(&path, &target, &rel)?)
             } else if kind.is_dir() {
                 let meta = entry.metadata().map_err(|e| self.failed(&path, e))?;
-                self.copy_dir(&path, &target, &rel, &meta)?;
+                Some(self.copy_dir(&path, &target, &rel, &meta)?)
             } else if kind.is_file() {
-                copy_file(&path, &target).map_err(|e| self.failed(&path, e))?;
-            }
-            // Sockets, FIFOs and devices have no content to copy.
+                copy_file(&path, &target).map_err(|e| self.failed(&path, e))?
+            } else {
+                // Sockets, FIFOs and devices have no content to copy.
+                None
+            };
+            children.extend(node.map(|node| (c_string(&entry.file_name()), node)));
         }
-        fs::set_permissions(dst, fs::Permissions::from_mode(meta.mode() & 0o777))
-            .map_err(|e| self.failed(dst, e))
+        let stamp = fs::set_permissions(dst, fs::Permissions::from_mode(meta.mode() & 0o777))
+            .and_then(|()| Stamp::of_path(dst))
+            .map_err(|e| self.failed(dst, e))?;
+        let holds = Holds::Folder(children);
+        Ok(Node { stamp, holds })
     }
 
-    fn copy_link(&self, src: &Path, dst: &Path, rel: &Path) -> Result<(), SetupError> {
+    fn copy_link(&self, src: &Path, dst: &Path, rel: &Path) -> Result<Node, SetupError> {
         let text = fs::read_link(src).map_err(|e| self.failed(src, e))?;
         let parent_rel = rel.parent().unwrap_or(Path::new(""));
         let new_text = self.link_text(src, &text, parent_rel);
-        symlink(&new_text, dst).map_err(|e| self.failed(src, e))
+        let stamp = symlink(&new_text, dst)
+            .and_then(|()| Stamp::of_path(dst))
+            .map_err(|e| self.failed(src, e))?;
+        let holds = Holds::Link(c_string(new_text.as_os_str()));
+        Ok(Node { stamp, holds })
     }
 
     /// What the copy of a link points to. A link to a place in the project points to the
@@ -534,7 +606,8 @@ fn relative_path(from: &Path, to: &Path) -> PathBuf {
 
 /// Copies one regular file with its mode, as a copy-on-write clone where the file system
 /// has them, else by reading and writing. Opened without following links.
-fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
+/// `None` when it is not a regular file after all.
+fn copy_file(src: &Path, dst: &Path) -> io::Result<Option<Node>> {
     // Non-blocking, so a FIFO that took the place of the file since the listing is no trap.
     let mut input = fs::OpenOptions::new()
         .read(true)
@@ -542,8 +615,17 @@ fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
         .open(src)?;
     let meta = input.metadata()?;
     if !meta.is_file() {
-        return Ok(());
+        return Ok(None);
     }
+    // From before reading, so that a change while it is read shows too.
+    let contents = Contents {
+        kept: None,
+        stamp: Stamp::of_file(&input)?,
+    };
+    let copied = |stamp| {
+        let holds = Holds::File(contents);
+        Some(Node { stamp, holds })
+    };
     let mode = meta.mode() & 0o777;
     #[cfg(target_os = "macos")]
     {
@@ -552,7 +634,7 @@ fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
         // CLONE_NOFOLLOW is 1. The clone keeps the mode of the source.
         // SAFETY: both are valid C strings that live through the call.
         if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 1) } == 0 {
-            return Ok(());
+            return Stamp::of_path(dst).map(copied);
         }
     }
     let mut output = fs::OpenOptions::new()
@@ -564,7 +646,8 @@ fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
     if !clone_range(&input, &output) {
         io::copy(&mut input, &mut output)?;
     }
-    output.set_permissions(fs::Permissions::from_mode(mode))
+    output.set_permissions(fs::Permissions::from_mode(mode))?;
+    Stamp::of_file(&output).map(copied)
 }
 
 /// FICLONE exists on btrfs, XFS and others. Where the request number differs by

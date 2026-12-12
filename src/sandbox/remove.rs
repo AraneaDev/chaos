@@ -1,5 +1,5 @@
 //! Deleting sandboxes: the one of this process when it is dropped, and the leftovers of
-//! earlier runs. Nothing here follows a link or enters another mount, and a folder that is
+//! earlier runs. Also single entries of a copy that is put back. Nothing here follows a link or enters another mount, and a folder that is
 //! not a sandbox of Chaos is never touched.
 
 use std::ffi::{CStr, CString, OsStr};
@@ -13,7 +13,7 @@ use std::path::Path;
 /// Marks a folder as a sandbox of Chaos, and is held with `flock` while it is in use.
 pub(super) const LOCK_FILE: &str = "lock";
 
-const DIR_FLAGS: libc::c_int =
+pub(super) const DIR_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 /// One line on stderr, when a sandbox could not be deleted. It never panics, so it is safe
@@ -110,8 +110,8 @@ pub(super) fn lock_exclusive(file: &fs::File) -> io::Result<bool> {
     }
 }
 
-/// What went wrong while opening a folder to delete it.
-enum Open {
+/// What went wrong while opening a folder to delete it or to put it back.
+pub(super) enum Open {
     Gone,
     /// Another mount, or it cannot be told. Deleting stops and the sandbox stays.
     Refuse(io::Error),
@@ -141,10 +141,16 @@ pub(super) fn remove_tree(path: &Path) -> io::Result<()> {
         ));
     };
     let parent = open_plain_dir(libc::AT_FDCWD, parent)?;
-    remove_below(parent.as_raw_fd(), &c_string(name))
+    remove_below(parent.as_raw_fd(), &c_string(name), Some(LOCK_FILE))
 }
 
-fn remove_below(parent: libc::c_int, name: &CStr) -> io::Result<()> {
+/// Deletes one entry of an open folder, with everything in it when it is a folder.
+pub(super) fn remove_entry(parent: libc::c_int, name: &CStr) -> io::Result<()> {
+    remove_below(parent, name, None)
+}
+
+/// `last` is a file directly in the folder that goes after everything else.
+fn remove_below(parent: libc::c_int, name: &CStr, last: Option<&str>) -> io::Result<()> {
     match stat_at(parent, name) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
@@ -160,7 +166,7 @@ fn remove_below(parent: libc::c_int, name: &CStr) -> io::Result<()> {
     let note = |e: io::Error, first: &mut Option<io::Error>| {
         first.get_or_insert(e);
     };
-    let mut frames = vec![new_frame(&current, name, Some(LOCK_FILE), &mut |e| {
+    let mut frames = vec![new_frame(&current, name, last, &mut |e| {
         note(e, &mut first_error)
     })?];
     loop {
@@ -195,9 +201,12 @@ fn remove_below(parent: libc::c_int, name: &CStr) -> io::Result<()> {
             }
             Some(fd)
         };
-        if above.is_none() && first_error.is_none() {
+        if let Some(last) = last
+            && above.is_none()
+            && first_error.is_none()
+        {
             // Everything else is gone: the marker goes now, then the folder itself.
-            unlink_at(current.as_raw_fd(), &c_string(OsStr::new(LOCK_FILE)), 0)?;
+            unlink_at(current.as_raw_fd(), &c_string(OsStr::new(last)), 0)?;
         }
         let above_fd = above.as_ref().map_or(parent, |fd| fd.as_raw_fd());
         if let Err(e) = unlink_at(above_fd, &done.name, libc::AT_REMOVEDIR) {
@@ -248,11 +257,11 @@ fn new_frame(
     })
 }
 
-fn is_dir(st: &libc::stat) -> bool {
+pub(super) fn is_dir(st: &libc::stat) -> bool {
     st.st_mode & libc::S_IFMT == libc::S_IFDIR
 }
 
-fn stat_at(parent: libc::c_int, name: &CStr) -> io::Result<libc::stat> {
+pub(super) fn stat_at(parent: libc::c_int, name: &CStr) -> io::Result<libc::stat> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: the pointers are valid, and the status is read only after the call succeeded.
     let status = unsafe {
@@ -346,7 +355,11 @@ fn classify(error: io::Error) -> Open {
 }
 
 #[cfg(target_os = "linux")]
-fn open_checked(parent: libc::c_int, name: &CStr, flags: libc::c_int) -> Result<OwnedFd, Open> {
+pub(super) fn open_checked(
+    parent: libc::c_int,
+    name: &CStr,
+    flags: libc::c_int,
+) -> Result<OwnedFd, Open> {
     /// Resolution must not cross a mount point, a bind mount included, nor follow a link.
     const NO_XDEV_NO_SYMLINKS: u64 = 0x01 | 0x04;
     #[repr(C)]
@@ -431,7 +444,11 @@ fn mount_id(fd: libc::c_int) -> io::Result<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_checked(parent: libc::c_int, name: &CStr, flags: libc::c_int) -> Result<OwnedFd, Open> {
+pub(super) fn open_checked(
+    parent: libc::c_int,
+    name: &CStr,
+    flags: libc::c_int,
+) -> Result<OwnedFd, Open> {
     let fd = openat(parent, name, flags, 0).map_err(classify)?;
     match same_mount(parent, fd.as_raw_fd()) {
         Ok(true) => Ok(fd),
@@ -467,7 +484,7 @@ fn same_mount(parent: libc::c_int, child: libc::c_int) -> io::Result<bool> {
 /// Gives a folder with no permission for its owner the mode 0700, reaching it through the
 /// folder above and never through a link.
 #[cfg(target_os = "linux")]
-fn make_accessible(parent: libc::c_int, name: &CStr) -> Result<(), Open> {
+pub(super) fn make_accessible(parent: libc::c_int, name: &CStr) -> Result<(), Open> {
     // A descriptor that only names the folder. It needs no permission on it, and a link in
     // the last part is refused.
     let fd = open_checked(
@@ -484,7 +501,7 @@ fn make_accessible(parent: libc::c_int, name: &CStr) -> Result<(), Open> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn make_accessible(parent: libc::c_int, name: &CStr) -> Result<(), Open> {
+pub(super) fn make_accessible(parent: libc::c_int, name: &CStr) -> Result<(), Open> {
     // SAFETY: a valid descriptor and C string. The flag keeps it from following a link.
     let status = unsafe { libc::fchmodat(parent, name.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) };
     if status != 0 {
@@ -493,7 +510,7 @@ fn make_accessible(parent: libc::c_int, name: &CStr) -> Result<(), Open> {
     Ok(())
 }
 
-fn list(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+pub(super) fn list(dir: &OwnedFd) -> io::Result<Vec<CString>> {
     // SAFETY: a plain call on an open descriptor.
     let copy = unsafe { libc::dup(dir.as_raw_fd()) };
     if copy < 0 {
