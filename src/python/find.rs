@@ -87,6 +87,8 @@ struct Finder<'a> {
     skip: Option<&'static str>,
     /// Above zero while inside a comparison, return value or call argument.
     number_depth: u32,
+    /// `+` operations that belong to a chain containing a string.
+    concatenations: HashSet<TextRange>,
     /// Above zero while inside the expression of an f-string field.
     f_string_depth: u32,
     mutants: Vec<Mutant>,
@@ -103,6 +105,7 @@ impl<'a> Finder<'a> {
             scope: Vec::new(),
             skip: None,
             number_depth: 0,
+            concatenations: HashSet::new(),
             f_string_depth: 0,
             mutants: Vec::new(),
             skipped: Vec::new(),
@@ -411,8 +414,14 @@ impl<'a> Finder<'a> {
             Operator::RShift => "<<",
             Operator::MatMult | Operator::BitXor => return,
         };
-        if node.op == Operator::Add && concatenates_strings(&node.left, &node.right) {
-            return;
+        if node.op == Operator::Add {
+            // The first `+` of a chain is visited before the rest, so it marks them all.
+            if concatenates_strings(expr) {
+                mark_plus_chain(expr, &mut self.concatenations);
+            }
+            if self.concatenations.contains(&expr.range()) {
+                return;
+            }
         }
         let Some(op) =
             self.operator_between(node.left.range(), node.right.range(), &[node.op.as_str()])
@@ -736,24 +745,26 @@ fn is_string_like(expr: &Expr) -> bool {
     )
 }
 
-/// True when `left + right` is a string concatenation: a string on either side, or in the
-/// `+` chain on either side (`'a' + b + c` is `('a' + b) + c`).
-fn concatenates_strings(left: &Expr, right: &Expr) -> bool {
-    let has_string = |expr: &Expr| {
-        let mut current = expr;
-        loop {
-            match current {
-                Expr::BinOp(inner) if inner.op == Operator::Add => {
-                    if is_string_like(&inner.right) {
-                        return true;
-                    }
-                    current = &inner.left;
-                }
-                other => return is_string_like(other),
-            }
+/// True when the `+` chain that `expr` heads has a string or template literal anywhere in
+/// it, on either side of any of its `+`.
+fn concatenates_strings(expr: &Expr) -> bool {
+    match expr {
+        Expr::BinOp(node) if node.op == Operator::Add => {
+            concatenates_strings(&node.left) || concatenates_strings(&node.right)
         }
-    };
-    has_string(left) || has_string(right)
+        other => is_string_like(other),
+    }
+}
+
+/// Records every `+` operation of the chain that `expr` heads.
+fn mark_plus_chain(expr: &Expr, marked: &mut HashSet<TextRange>) {
+    if let Expr::BinOp(node) = expr
+        && node.op == Operator::Add
+    {
+        marked.insert(expr.range());
+        mark_plus_chain(&node.left, marked);
+        mark_plus_chain(&node.right, marked);
+    }
 }
 
 fn is_string_statement(stmt: &Stmt) -> bool {
@@ -1479,33 +1490,87 @@ mod tests {
         );
     }
 
+    struct Nodes(Vec<Expr>);
+    impl<'a> ruff_python_ast::visitor::Visitor<'a> for Nodes {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            self.0.push(expr.clone());
+            ruff_python_ast::visitor::walk_expr(self, expr);
+        }
+    }
+
+    /// Every arithmetic, logic, boundary and equality mutant of `expr` parses to the
+    /// original node with only its operator changed.
     fn only_the_operator_changes(expr: &str) {
         use ruff_python_ast::comparable::ComparableExpr;
-        let m = of(&format!("x = {expr}\n"), Arithmetic).remove(0);
-        assert_eq!(m.original, normalise(expr), "outermost mutant for {expr}");
-        let original = ruff_python_parser::parse_expression(expr)
-            .unwrap()
-            .into_expr();
-        let replaced = ruff_python_parser::parse_expression(&m.replacement)
-            .unwrap_or_else(|e| panic!("{} does not parse: {e}", m.replacement))
-            .into_expr();
-        let (Expr::BinOp(before), Expr::BinOp(after)) = (&original, &replaced) else {
-            panic!("{expr} is not a binary operation");
-        };
-        assert_ne!(before.op, after.op, "for {expr}");
-        let mut expected = before.clone();
-        expected.op = after.op;
-        assert_eq!(
-            ComparableExpr::from(&Expr::BinOp(expected)),
-            ComparableExpr::from(&replaced),
-            "grouping changed for {expr}: {}",
-            m.replacement
-        );
+        use ruff_python_ast::visitor::Visitor;
+        let src = format!("x = {expr}\n");
+        let module = ruff_python_parser::parse_module(&src).unwrap();
+        let mut nodes = Nodes(Vec::new());
+        nodes.visit_body(module.suite());
+        let mutants: Vec<Mutant> = all(&src)
+            .into_iter()
+            .filter(|m| matches!(m.mutator, Arithmetic | Logic | Boundary | Equality))
+            .collect();
+        assert!(!mutants.is_empty(), "no mutants for {expr}");
+        for m in mutants {
+            let node = nodes
+                .0
+                .iter()
+                .find(|n| n.start().to_usize() == m.span.start && n.end().to_usize() == m.span.end)
+                .unwrap_or_else(|| panic!("no node at {:?} for {expr}", m.span));
+            if matches!(node, Expr::UnaryOp(_)) {
+                continue; // `not x` to `x` is not an operator swap
+            }
+            let replaced = ruff_python_parser::parse_expression(&m.replacement)
+                .unwrap_or_else(|e| panic!("{} does not parse: {e}", m.replacement))
+                .into_expr();
+            let expected = match (node, &replaced) {
+                (Expr::BinOp(before), Expr::BinOp(after)) => {
+                    assert_ne!(before.op, after.op, "for {expr}");
+                    let mut changed = before.clone();
+                    changed.op = after.op;
+                    Expr::BinOp(changed)
+                }
+                (Expr::Compare(before), Expr::Compare(after)) => {
+                    assert_eq!(before.ops.len(), after.ops.len());
+                    let differing = before
+                        .ops
+                        .iter()
+                        .zip(&after.ops)
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    assert_eq!(differing, 1, "for {expr}: {}", m.replacement);
+                    let mut changed = before.clone();
+                    changed.ops = after.ops.clone();
+                    Expr::Compare(changed)
+                }
+                (Expr::BoolOp(before), Expr::BoolOp(after)) => {
+                    // `or` to `and` may regroup, the result is the same.
+                    assert_ne!(before.op, after.op, "for {expr}");
+                    continue;
+                }
+                _ => panic!("{expr}: {:?} became {}", m.mutator, m.replacement),
+            };
+            assert_eq!(
+                ComparableExpr::from(&expected),
+                ComparableExpr::from(&replaced),
+                "grouping changed for {expr}: {}",
+                m.replacement
+            );
+        }
     }
 
     #[test]
     fn every_arithmetic_swap_changes_only_the_operator() {
         for expr in [
+            "a < b < c",
+            "a == b < c",
+            "(a not in b) == c",
+            "a is not b",
+            "a and b or c",
+            "not a == b",
+            "a | b | c | d",
+            "(a | b) ^ c | d",
             "a + b",
             "a - b",
             "a * b",
@@ -1608,6 +1673,15 @@ mod tests {
         assert!(none("x = 'a' + b + c\n", Arithmetic));
         assert!(none("x = a + 'b' + c\n", Arithmetic));
         assert!(none("x = t'a' + b\n", Arithmetic));
-        assert_eq!(replacements("w = a + b + 'c'\n", Arithmetic), ["a - b"]);
+        assert!(none("w = a + b + 'c'\n", Arithmetic));
+        assert!(none("w = a + (b + 'c')\n", Arithmetic));
+        assert!(none("w = (a + b) + c + 'd'\n", Arithmetic));
+        // Operations outside the chain are still mutated.
+        assert_eq!(replacements("w = f(a + b) + 'c'\n", Arithmetic), ["a - b"]);
+        assert_eq!(replacements("w = x * y + 'c'\n", Arithmetic), ["x / y"]);
+        assert_eq!(
+            replacements("w = a + b\nv = a + 'c' + b * d\n", Arithmetic),
+            ["a - b", "b / d"]
+        );
     }
 }
