@@ -65,18 +65,23 @@ pub struct TestResult {
     pub millis: u64,
     /// Ids of the mutants the test reached, also through fixtures it shares with other
     /// tests and through processes it started.
+    ///
+    /// This depends on the tests that ran before it in the same job. When one of those has
+    /// filled a cache, such as `functools.lru_cache`, this test no longer reaches what is
+    /// behind it. Only a job with this test alone tells what it reaches by itself.
     pub reached: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct JobResult {
     pub tests: Vec<TestResult>,
-    /// Ids reached while the audited file was being loaded.
+    /// Ids reached while the audited file was being loaded, and everything reached before
+    /// the first job, such as by the top of a test file or a list of parameters.
     pub loading: Vec<u32>,
     pub loaded: Vec<LoadedFile>,
     pub peak_bytes: u64,
-    /// A process started by a test loaded the audited file and could not know which mutant
-    /// is active.
+    /// A process loaded the audited file and could not know which mutant is active, or kept
+    /// the one from the start of the session.
     pub lost_process: bool,
 }
 

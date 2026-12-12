@@ -274,6 +274,9 @@ def _report_ended_jobs():
         if not ended:
             continue
         del _jobs[pid]
+        # Its id can be given to a process that has nothing to do with it.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(_HERE, "chaos-jobs", str(pid)))
         # What the tests left running in the background.
         _kill(os.killpg, pid)
         code = os.waitstatus_to_exitcode(status)
@@ -305,10 +308,12 @@ def _child(session, items, job, leave_parent, parent):
         connection = _Connection()
         connection.send({"job": job["job"], "pid": me})
         try:
-            folder = _own_folder(session.config, job["job"])
+            report = os.path.join(_own_folder(session.config, job["job"]), "reached")
             _own_capture(session.config)
-            lost = _register_job(me, parent)
-            answer = {"result": _run_job(session, items, job, folder, lost)}
+            text = f"{job['active']}:{report}"
+            os.environ["CHAOS_JOB"] = text
+            lost = _register_job(me, parent, text)
+            answer = {"result": _run_job(session, items, job, report, lost)}
         except BaseException:
             answer = {"failed": traceback.format_exc()[-_MESSAGE_LIMIT:]}
         if os.getpid() != me:
@@ -359,21 +364,51 @@ def _own_capture(config):
         capture.suspend_global_capture()
 
 
-def _register_job(me, parent):
-    """Lets `chaos_runtime` recognise this job. Returns the markers that concern it."""
+def _register_job(me, parent, text):
+    """Lets `chaos_runtime` find this job. Returns the markers that concern it."""
     marker = os.path.join(_HERE, "chaos-lost", str(me))
     with contextlib.suppress(FileNotFoundError):
         # From an earlier process that had this id.
         os.unlink(marker)
-    _touch(os.path.join(_HERE, "chaos-jobs", str(me)))
+    _write(os.path.join(_HERE, "chaos-jobs", str(me)), text)
     while_loading = os.path.join(_HERE, "chaos-lost", str(parent))
     unknown = os.path.join(_HERE, "chaos-lost", "unknown")
     return [marker, while_loading, unknown]
 
 
-def _touch(path):
-    with open(path, "w"):
-        pass
+def _write(path, text):
+    with open(path, "w", encoding="utf-8") as file:
+        file.write(text)
+
+
+class _Helpers:
+    """Processes that were started while loading, or could not find their job.
+
+    They use the mutant of the session. When one runs during a job, the job cannot know
+    what it would have done with the right one.
+    """
+
+    _folder = os.path.join(_SESSION, "helpers")
+
+    def __init__(self):
+        self._known = set(os.listdir(self._folder))
+        self._running = any(_is_running(int(pid)) for pid in self._known)
+
+    def were_there(self):
+        return self._running or bool(set(os.listdir(self._folder)) - self._known)
+
+
+def _is_running(pid):
+    try:
+        os.kill(pid, 0)
+        with open(f"/proc/{pid}/stat", "rb") as file:
+            # Ended, but its parent has not asked for the exit code.
+            return file.read().rpartition(b")")[2].split()[0] != b"Z"
+    except (FileNotFoundError, PermissionError):
+        # No /proc on macOS, or the process of another user.
+        return True
+    except ProcessLookupError:
+        return False
 
 
 class _Reports:
@@ -398,21 +433,20 @@ class _Run:
     """What the hooks below note down about the current test."""
 
     reports = None
-    # What fixtures of a module or session reached. Only the first test sets them up, but
-    # every test that uses them depends on it.
+    # What fixtures of a module or session reached, and which fixtures they asked for. Only
+    # the first test sets them up, but every test that uses them depends on it.
     by_fixture = {}
+    asked_by_fixture = {}
     failed = False
     skipped = False
     message = ""
     reached = set()
 
 
-def _run_job(session, items, job, folder, lost_markers):
-    report = os.path.join(folder, "reached")
+def _run_job(session, items, job, report, lost_markers):
     chaos_runtime.start_job(job["active"], report)
-    os.environ["CHAOS_JOB"] = f"{job['active']}:{report}"
     _Run.reports = _Reports(report)
-    started_while_loading = _Reports(os.path.join(_SESSION, "reached")).read()
+    helpers = _Helpers()
 
     me = os.getpid()
     chosen = [items[name] for name in job["tests"]]
@@ -426,6 +460,8 @@ def _run_job(session, items, job, folder, lost_markers):
             break
     _tear_down_all(session)
 
+    # Read at the end, because such a process can still be running.
+    started_while_loading = _Reports(os.path.join(_SESSION, "reached")).read()
     # Linux counts in kilobytes, macOS in bytes.
     unit = 1 if sys.platform == "darwin" else 1024
     copies = [{"path": path, "token": None} for path in chaos_imports.other_copies()]
@@ -438,7 +474,8 @@ def _run_job(session, items, job, folder, lost_markers):
         ]
         + copies,
         "peak_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit,
-        "lost_process": any(os.path.exists(marker) for marker in lost_markers),
+        "lost_process": helpers.were_there()
+        or any(os.path.exists(marker) for marker in lost_markers),
     }
 
 
@@ -475,6 +512,9 @@ def _tear_down_all(session):
 
 
 def pytest_runtest_logreport(report):
+    if report.skipped and getattr(report, "context", None) is not None:
+        # Only a subtest was skipped, the test itself goes on.
+        return
     if report.failed:
         _Run.failed = True
         _Run.message = _Run.message or report.longreprtext
@@ -487,6 +527,7 @@ def pytest_runtest_logreport(report):
 def pytest_fixture_setup(fixturedef, request):
     if _Run.reports is None or fixturedef.scope == "function":
         return (yield)
+    _note_asked(fixturedef, request)
     during = set()
     before = chaos_runtime.swap_reached(during)
     before |= _Run.reports.read()
@@ -499,15 +540,41 @@ def pytest_fixture_setup(fixturedef, request):
         chaos_runtime.swap_reached(before)
 
 
+def _note_asked(fixturedef, request):
+    """Keeps which fixtures this one asks for with `getfixturevalue`, now or later.
+
+    pytest does not know that for the next tests, which only see the outer fixture.
+    """
+    asked = _Run.asked_by_fixture[fixturedef] = set()
+    usual = request.getfixturevalue
+
+    def getfixturevalue(argname):
+        try:
+            return usual(argname)
+        finally:
+            inner = request._fixture_defs.get(argname)
+            if inner is not None:
+                asked.add(inner)
+
+    request.getfixturevalue = getfixturevalue
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_teardown(item):
     request = getattr(item, "_request", None)
-    for fixturedef in getattr(request, "_fixture_defs", {}).values():
-        _Run.reached |= _Run.by_fixture.get(fixturedef, set())
+    to_add = list(getattr(request, "_fixture_defs", {}).values())
+    added = set()
+    while to_add:
+        fixturedef = to_add.pop()
+        if fixturedef not in added:
+            added.add(fixturedef)
+            _Run.reached |= _Run.by_fixture.get(fixturedef, set())
+            to_add.extend(_Run.asked_by_fixture.get(fixturedef, ()))
 
 
 # Last, because from here on this process stops when Chaos does.
 chaos_runtime.host()
-_touch(os.path.join(_HERE, "chaos-jobs", str(os.getpid())))
+os.mkdir(_Helpers._folder, 0o700)
+_write(os.path.join(_HERE, "chaos-jobs", str(os.getpid())), os.environ["CHAOS_JOB"])
 _connection = _Connection()
 _watch_while_loading()

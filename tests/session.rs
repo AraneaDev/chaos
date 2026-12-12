@@ -375,16 +375,30 @@ async fn loading_mutant_works_from_the_start() {
 #[tokio::test]
 async fn jobs_run_in_parallel() {
     let world = Files::with_tests(
-        "import time\nimport shop.cart\ndef test_a():\n    time.sleep(1)\ndef test_b():\n    time.sleep(1)\n",
+        r#"
+import os, time
+import pytest
+import shop.cart
+
+@pytest.mark.parametrize("me, other", ["ab", "ba"])
+def test_meet(me, other):
+    # Each job waits for the other, so one after the other would never end well.
+    open(me, "w").close()
+    until = time.monotonic() + 20
+    while not os.path.exists(other):
+        assert time.monotonic() < until, "the other job does not run"
+        time.sleep(0.005)
+"#,
     )
     .world();
     let session = world.start().await;
-    let began = Instant::now();
-    let (a, b) = tokio::join!(run(&session, 0, &["test_a"]), run(&session, 0, &["test_b"]));
-    let took = began.elapsed();
-    assert!(a.tests[0].passed && b.tests[0].passed);
-    assert!(a.tests[0].millis >= 1000);
-    assert!(took < Duration::from_millis(1700), "{took:?}");
+    let (a, b) = tokio::join!(
+        run(&session, 0, &["test_meet[a-b]"]),
+        run(&session, 0, &["test_meet[b-a]"])
+    );
+    for result in [a, b] {
+        assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    }
     session.close().await;
 }
 
@@ -1299,5 +1313,226 @@ async fn peak_is_that_of_the_job_itself() {
     let large = run(&session, 0, &["test_large"]).await.peak_bytes;
     let small = run(&session, 0, &["test_small"]).await.peak_bytes;
     assert!(large > small + 150_000_000, "{large} {small}");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn ids_reached_during_collection_count_as_loading() {
+    let files = Files::with_tests(
+        r#"
+import pytest
+from shop.cart import one, two
+
+VALUE = one()
+
+def test_value():
+    assert VALUE == 3
+
+@pytest.mark.parametrize("value", [two()])
+def test_parameter(value):
+    assert value == 7
+"#,
+    );
+    files.write(
+        "shop/cart.py",
+        "def one():\n    return 1 + 2\n\n\ndef two():\n    return 3 + 4\n",
+    );
+    let world = files.world();
+    let session = world.start().await;
+    let result = run(&session, 0, &[]).await;
+    assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    for function in ["one", "two"] {
+        let ids = world.ids_in(function);
+        assert!(
+            contains_all(&result.loading, &ids),
+            "{function} {result:#?}"
+        );
+        for test in &result.tests {
+            assert!(contains_none(&test.reached, &ids), "{test:?}");
+        }
+    }
+    session.close().await;
+}
+
+#[tokio::test]
+async fn process_with_an_environment_from_loading_uses_the_mutant_of_the_job() {
+    let world = Files::with_tests(&format!(
+        "{STARTS_PYTHON}
+import os
+ENV = {{**os.environ, 'EXTRA': '1'}}
+
+def test_total():
+    assert total(env=ENV) == 2
+
+def test_own_group():
+    assert total(env=ENV, start_new_session=True) == 2
+
+def test_out_of_sight():
+    # The shell that starts it has a group of its own, and Python gets one more.
+    code = f'import subprocess, sys; subprocess.run([sys.executable, \"-c\", {{CODE!r}}], start_new_session=True)'
+    subprocess.run([sys.executable, '-c', code], env=ENV, start_new_session=True, check=True)
+"
+    ))
+    .world();
+    let session = world.start().await;
+    for name in ["test_total", "test_own_group"] {
+        let result = run(&session, 0, &[name]).await;
+        assert!(
+            result.tests[0].passed && !result.lost_process,
+            "{result:#?}"
+        );
+        let reached = &result.tests[0].reached;
+        assert!(contains_all(reached, &world.ids_in("Cart.total")), "{name}");
+        let result = run(&session, world.total_mutant(), &[name]).await;
+        assert_eq!(failed(&result), [name]);
+    }
+    assert!(run(&session, 0, &["test_out_of_sight"]).await.lost_process);
+    assert!(!run(&session, 0, &["test_other"]).await.lost_process);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn helper_process_from_loading_is_noticed() {
+    let world = Files::with_tests(
+        r#"
+import subprocess, sys
+
+CODE = """
+import sys
+from shop.cart import Cart
+for line in sys.stdin:
+    cart = Cart()
+    cart.add("pen", 2)
+    print(cart.total(), flush=True)
+"""
+HELPER = subprocess.Popen(
+    [sys.executable, "-c", CODE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+)
+
+def test_helper():
+    HELPER.stdin.write("go\n")
+    HELPER.stdin.flush()
+    assert HELPER.stdout.readline() == "2\n"
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    let result = run(&session, 0, &[]).await;
+    assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    assert!(
+        result.lost_process,
+        "the helper does not know the mutant of the job"
+    );
+    assert!(contains_all(&result.loading, &world.ids_in("Cart.total")));
+    session.close().await;
+}
+
+#[tokio::test]
+async fn process_that_ended_while_loading_is_not_lost() {
+    let world = Files::with_tests(&format!(
+        "{STARTS_PYTHON}
+VALUE = total()
+LEFT = subprocess.Popen([sys.executable, '-c', CODE], stdout=subprocess.DEVNULL)
+# Ended, but nobody has asked for its exit code.
+import os
+os.waitid(os.P_PID, LEFT.pid, os.WEXITED | os.WNOWAIT)
+"
+    ))
+    .world();
+    let session = world.start().await;
+    let result = run(&session, 0, &["test_other"]).await;
+    assert!(!result.lost_process);
+    assert!(contains_all(&result.loading, &world.ids_in("Cart.total")));
+    session.close().await;
+}
+
+#[tokio::test]
+async fn subtests_do_not_decide_for_the_whole_test() {
+    let world = Files::with_tests(
+        r#"
+import unittest
+import pytest
+from shop.cart import Cart
+
+def test_skips_one(subtests):
+    Cart().total()
+    with subtests.test("skipped"):
+        pytest.skip()
+    with subtests.test("fine"):
+        pass
+
+def test_fails_one(subtests):
+    Cart().total()
+    with subtests.test("skipped"):
+        pytest.skip()
+    with subtests.test("broken"):
+        assert False, "subtest is broken"
+
+class TestCase(unittest.TestCase):
+    def test_skips(self):
+        Cart().total()
+        for number in range(2):
+            with self.subTest(number=number):
+                if number == 0:
+                    self.skipTest("not this one")
+
+    def test_fails(self):
+        Cart().total()
+        for number in range(2):
+            with self.subTest(number=number):
+                self.assertEqual(number, 0, "subtest is broken")
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    let result = run(&session, 0, &[]).await;
+    let mut names = failed(&result);
+    names.sort();
+    assert_eq!(names, ["test_fails", "test_fails_one"], "{result:#?}");
+    let total = world.ids_in("Cart.total")[0];
+    for test in &result.tests {
+        assert!(test.reached.contains(&total), "{test:?}");
+        assert_eq!(test.passed, !test.message.contains("subtest is broken"));
+    }
+    session.close().await;
+}
+
+#[tokio::test]
+async fn reach_of_fixtures_requested_by_fixtures_counts() {
+    let world = Files::with_tests(
+        r#"
+import pytest
+from shop.cart import Cart
+
+@pytest.fixture(scope="session")
+def inner():
+    return Cart().total()
+
+@pytest.fixture(scope="session")
+def outer(request):
+    return request.getfixturevalue("inner")
+
+def test_inner(inner):
+    pass
+
+def test_both(inner, outer):
+    pass
+
+def test_outer(outer):
+    pass
+
+def test_neither():
+    pass
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    let names = ["test_inner", "test_both", "test_outer", "test_neither"];
+    let result = run(&session, 0, &names).await;
+    let total = world.ids_in("Cart.total")[0];
+    for name in &names[..3] {
+        assert!(test(&result, name).reached.contains(&total), "{name}");
+    }
+    assert!(test(&result, "test_neither").reached.is_empty());
     session.close().await;
 }
