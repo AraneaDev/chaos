@@ -257,15 +257,22 @@ fn bad_file(file: &Path, error: &toml::de::Error) -> SetupError {
 
 /// `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`.
 pub fn user_config_path() -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
-    // The same lookup as the home check, so an unset HOME does not hide the user's file.
-    let base = xdg.or_else(|| {
-        home_folder()
-            .or_else(passwd_home)
-            .map(|h| h.join(".config"))
-    })?;
+    config_path_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        home_folder(),
+        passwd_home,
+    )
+}
+
+/// The path from its sources, so tests can leave out `HOME` without touching the process
+/// environment. The user database is asked when `HOME` is not set, as the home check does.
+fn config_path_from(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    lookup: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let xdg = xdg.map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = xdg.or_else(|| home.or_else(lookup).map(|h| h.join(".config")))?;
     Some(base.join("chaos/config.toml"))
 }
 

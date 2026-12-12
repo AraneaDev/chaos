@@ -414,3 +414,23 @@ fn an_unknown_home_folder_is_looked_up_elsewhere() {
 fn the_user_database_knows_a_home_folder() {
     assert!(passwd_home().is_some_and(|home| home.is_absolute()));
 }
+
+#[test]
+fn the_user_file_is_found_when_home_is_not_set() {
+    let from_database = || Some(PathBuf::from("/home/someone"));
+    assert_eq!(
+        config_path_from(None, None, from_database),
+        Some(PathBuf::from("/home/someone/.config/chaos/config.toml"))
+    );
+    // HOME wins over the database, and XDG_CONFIG_HOME over both.
+    let unused = || panic!("not asked");
+    assert_eq!(
+        config_path_from(None, Some("/h".into()), unused),
+        Some(PathBuf::from("/h/.config/chaos/config.toml"))
+    );
+    assert_eq!(
+        config_path_from(Some("/x".into()), Some("/h".into()), unused),
+        Some(PathBuf::from("/x/chaos/config.toml"))
+    );
+    assert_eq!(config_path_from(None, None, || None), None);
+}
