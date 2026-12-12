@@ -529,6 +529,27 @@ async fn test_that_only_calls_the_code_does_not_vouch_for_one_that_no_longer_doe
 }
 
 #[tokio::test]
+async fn process_that_cannot_be_ended_costs_the_session_and_not_the_outcome() {
+    // Each session ignores the first kill of a group, as if the process were stuck.
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        "import subprocess\nfrom price import total\n\n\
+         def test_total():\n    subprocess.Popen(['sleep', '600'])\n    \
+         assert total(1, 2) == 3\n",
+    );
+    sample.write(
+        "conftest.py",
+        "import os\nstarts = os.path.dirname(os.path.dirname(__file__)) + '/starts'\n\
+         with open(starts, 'a') as file:\n    file.write('x')\n\
+         if os.path.getsize(starts) == 1:\n    os.killpg = lambda group, signal: None\n",
+    );
+    let audit = sample.audit("price.py").await;
+    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+    let starts = fs::read_to_string(audit.sandbox.root().with_file_name("starts")).unwrap();
+    assert_eq!(starts, "xx");
+}
+
+#[tokio::test]
 async fn test_that_skips_itself_counts_as_pytest_counts_it() {
     let sample = Sample::with(
         TWO_CHECKED,

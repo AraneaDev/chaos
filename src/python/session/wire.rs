@@ -21,10 +21,12 @@ pub enum MainMessage {
         text: String,
         places: Vec<String>,
     },
-    /// The process of a job is gone, and so is everything in its group.
+    /// The process of a job is gone.
     Exit {
         job: u32,
         status: String,
+        /// So is everything in its group.
+        gone: bool,
     },
 }
 
@@ -158,8 +160,8 @@ impl Jobs {
         let table = Arc::clone(&jobs);
         tasks.spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
-                if let Ok(MainMessage::Exit { job, status }) = serde_json::from_str(&line) {
-                    table.finish(job, status);
+                if let Ok(MainMessage::Exit { job, status, gone }) = serde_json::from_str(&line) {
+                    table.finish(job, status, gone);
                 }
             }
             table.pytest_gone();
@@ -240,7 +242,7 @@ impl Jobs {
         Ok(())
     }
 
-    /// Waits until the jobs that `pytest_gone` has killed are gone, but not for long.
+    /// Waits until the jobs that outlived this session are gone, but not for long.
     pub async fn orphans_gone(&self) {
         let orphans = std::mem::take(&mut self.table.lock().unwrap().orphans);
         // They are not children of Chaos, so there is nothing to wait for but this.
@@ -270,8 +272,18 @@ impl Jobs {
         }
     }
 
-    fn finish(&self, job: u32, status: String) {
+    /// A process that cannot be ended can still write to the project, so then this session
+    /// ends as well. The result of the job was there before that and stays.
+    fn finish(&self, job: u32, status: String, gone: bool) {
         let entry = self.table.lock().unwrap().running.remove(&job);
+        if !gone {
+            if let Some(pid) = entry.as_ref().and_then(|entry| entry.pid) {
+                kill_group(pid);
+                self.table.lock().unwrap().orphans.push(pid);
+            }
+            // Before the answer, so that whoever gets that knows it.
+            self.give_up();
+        }
         if let Some(entry) = entry {
             let end = match (entry.answer, entry.at) {
                 (Some(answer), _) => answer,

@@ -93,17 +93,38 @@ def _kill(kill, pid):
 
 
 def _end_group(group):
-    """Kills a process group and waits until it is gone, though not for long."""
+    """Kills a process group and tells whether it is gone, after at most 2 seconds."""
     _kill(os.killpg, group)
     # Chaos puts the project back after this, and a process that is being killed can still
     # finish a write.
-    for _ in range(100):
+    end = time.monotonic() + 2
+    while True:
         try:
             os.killpg(group, 0)
         except (ProcessLookupError, PermissionError):
             # macOS gives the second one when only ended processes are left.
-            return
+            return True
+        if time.monotonic() > end:
+            return not _has_running(group)
         time.sleep(0.002)
+
+
+def _has_running(group):
+    """Whether a group has more than ended processes that nobody has asked the exit code of.
+
+    Those stay for ever in a container without an init process, and write nothing.
+    """
+    if not os.path.isdir("/proc/self/task"):
+        return True
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        with contextlib.suppress(OSError, ValueError):
+            with open(f"/proc/{pid}/stat", "rb") as file:
+                state, _, member_of = file.read().rpartition(b")")[2].split()[:3]
+            # The first thread of a process can have ended before the others.
+            ended = state in b"ZX" and len(os.listdir(f"/proc/{pid}/task")) <= 1
+            if int(member_of) == group and not ended:
+                return True
+    return False
 
 
 def _kill_started():
@@ -312,7 +333,7 @@ def _start_job(session, items, job, leave_parent):
     try:
         pid = _fork()
     except OSError as error:
-        _send_exit(job["job"], f"could not be started: {error}")
+        _send_exit(job["job"], f"could not be started: {error}", True)
         return
     if pid == 0:
         _child(session, items, job, leave_parent, parent)
@@ -346,20 +367,21 @@ def _report_ended_jobs():
         with contextlib.suppress(FileNotFoundError):
             os.unlink(os.path.join(_HERE, "chaos-jobs", str(pid)))
         # What the tests left running in the background.
-        _end_group(pid)
+        gone = _end_group(pid)
         code = os.waitstatus_to_exitcode(status)
         if code < 0:
             with contextlib.suppress(ValueError):
                 code = signal.Signals(-code).name
-            _send_exit(number, f"stopped by signal {code}")
+            _send_exit(number, f"stopped by signal {code}", gone)
         else:
-            _send_exit(number, f"ended early with exit code {code}")
+            _send_exit(number, f"ended early with exit code {code}", gone)
 
 
-def _send_exit(number, status):
+def _send_exit(number, status, gone):
+    """`gone` is false when something that the job started still runs."""
     # A closed connection shows up in the loop, which then stops everything.
     with contextlib.suppress(OSError):
-        _connection.send({"exit": {"job": number, "status": status}})
+        _connection.send({"exit": {"job": number, "status": status, "gone": gone}})
 
 
 # --- A job, in the forked child -------------------------------------------------------
