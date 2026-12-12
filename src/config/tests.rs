@@ -434,3 +434,12 @@ fn the_user_file_is_found_when_home_is_not_set() {
     );
     assert_eq!(config_path_from(None, None, || None), None);
 }
+
+#[test]
+fn a_relative_home_is_not_used_for_the_user_file() {
+    let from_database = || Some(PathBuf::from("/home/someone"));
+    assert_eq!(
+        config_path_from(None, Some("relative/home".into()), from_database),
+        Some(PathBuf::from("/home/someone/.config/chaos/config.toml"))
+    );
+}

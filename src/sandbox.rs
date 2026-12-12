@@ -436,12 +436,14 @@ impl Copier<'_> {
         }
     }
 
-    /// True when the place is in a virtual environment or in `node_modules`.
+    /// True when the place is in a virtual environment or in `node_modules`, the two that
+    /// are used from where they are. A build folder is left out of the copy like them, but
+    /// tests may write there, so a link into it must not reach the original.
     fn is_environment(&self, rel: &Path) -> bool {
         let mut folder = self.copy_root.to_path_buf();
         rel.iter().any(|part| {
             folder.push(part);
-            part == "node_modules" || is_environment_folder(&folder)
+            part == "node_modules" || fs::symlink_metadata(folder.join("pyvenv.cfg")).is_ok()
         })
     }
 }
@@ -666,9 +668,22 @@ fn make_unique_folder(sandboxes: &Path) -> Result<(PathBuf, fs::File), SetupErro
                 )));
             }
         };
-        let still_there = lock.metadata().is_ok_and(|m| m.nlink() > 0);
-        if lock_exclusive(&lock) && still_there {
-            return Ok((folder, lock));
+        match lock_exclusive(&lock) {
+            // Checked after the lock is taken: a cleaner that was faster may have deleted
+            // the file, and then the lock is on a file nobody can find.
+            Ok(true) if lock.metadata().is_ok_and(|m| m.nlink() > 0) => {
+                return Ok((folder, lock));
+            }
+            // Somebody else got there first: try another name.
+            Ok(_) => {}
+            Err(e) => {
+                let _ = fs::remove_file(folder.join(LOCK_FILE));
+                let _ = fs::remove_dir(&folder);
+                return Err(problem(format!(
+                    "cannot lock {}: {e}. The file system may not support file locks, so set XDG_CACHE_HOME to a folder on a local disk.",
+                    folder.display()
+                )));
+            }
         }
     }
     Err(problem(format!(

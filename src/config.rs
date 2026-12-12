@@ -272,7 +272,11 @@ fn config_path_from(
     lookup: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     let xdg = xdg.map(PathBuf::from).filter(|p| p.is_absolute());
-    let base = xdg.or_else(|| home.or_else(lookup).map(|h| h.join(".config")))?;
+    let base = xdg.or_else(|| {
+        home.filter(|h| h.is_absolute())
+            .or_else(lookup)
+            .map(|h| h.join(".config"))
+    })?;
     Some(base.join("chaos/config.toml"))
 }
 

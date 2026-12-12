@@ -107,6 +107,16 @@ fn walk(dir: &Path, rel: &Path, hasher: &mut DefaultHasher) {
     }
 }
 
+/// Folders the way Chaos makes its own: owner only, whatever the umask of the test run.
+fn make_private_dirs(path: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
 fn sandbox_dir(world: &World) -> PathBuf {
     world.cache.join("chaos/sandboxes")
 }
@@ -603,7 +613,7 @@ fn spawn_and_finish() -> u32 {
 /// A leftover sandbox: the folder, and the lock file that marks it as one of Chaos.
 fn leftover(w: &World, name: &str) -> PathBuf {
     let folder = sandbox_dir(w).join(name);
-    fs::create_dir_all(folder.join("p/sub")).unwrap();
+    make_private_dirs(&folder.join("p/sub"));
     fs::write(folder.join("p/sub/f"), "x").unwrap();
     fs::write(folder.join("lock"), "").unwrap();
     folder
@@ -679,13 +689,26 @@ fn the_lock_is_not_inherited_by_child_processes() {
 }
 
 #[test]
+fn a_partly_deleted_sandbox_is_removed_by_a_later_run() {
+    let w = World::new();
+    let project = w.default_project();
+    let dead = spawn_and_finish();
+    // What an interrupted deletion leaves: the copy is gone, the marker is not.
+    let half = sandbox_dir(&w).join(format!("{dead}-0a0a0a0a"));
+    make_private_dirs(&half.join("r"));
+    fs::write(half.join("lock"), "").unwrap();
+    let _sandbox = w.create(&project, &[]);
+    assert!(!half.exists());
+}
+
+#[test]
 fn a_folder_without_the_marker_is_never_deleted() {
     let w = World::new();
     let project = w.default_project();
     let dead = spawn_and_finish();
     // Matches the name pattern, but is somebody's backup, not a sandbox.
     let backup = sandbox_dir(&w).join(format!("{dead}-12345678"));
-    fs::create_dir_all(&backup).unwrap();
+    make_private_dirs(&backup);
     fs::write(backup.join("important"), "x").unwrap();
     let _sandbox = w.create(&project, &[]);
     assert!(backup.join("important").exists());
@@ -698,7 +721,7 @@ fn cleanup_only_touches_matching_folders_and_never_follows_links() {
     let dead = spawn_and_finish();
     let precious = w.write("precious/keep.txt", "keep");
     let folder = sandbox_dir(&w);
-    fs::create_dir_all(&folder).unwrap();
+    make_private_dirs(&folder);
     // A link with a matching name that leads to a folder outside.
     symlink(
         w.base.join("precious"),
@@ -763,7 +786,7 @@ fn a_sandboxes_folder_that_is_a_link_is_refused() {
     let dead = spawn_and_finish();
     fs::create_dir_all(backup.join(format!("{dead}-12345678"))).unwrap();
     fs::write(backup.join(format!("{dead}-12345678/lock")), "").unwrap();
-    fs::create_dir_all(w.cache.join("chaos")).unwrap();
+    make_private_dirs(&w.cache.join("chaos"));
     symlink(&backup, w.cache.join("chaos/sandboxes")).unwrap();
     let text = w.try_create(&project, &[]).err().unwrap().to_string();
     assert!(text.contains("sandboxes"), "{text}");
@@ -782,7 +805,7 @@ fn a_sandboxes_folder_that_is_a_link_is_refused() {
 fn a_sandboxes_folder_others_can_write_to_is_refused() {
     let w = World::new();
     let project = w.default_project();
-    fs::create_dir_all(sandbox_dir(&w)).unwrap();
+    make_private_dirs(&sandbox_dir(&w));
     fs::set_permissions(sandbox_dir(&w), fs::Permissions::from_mode(0o777)).unwrap();
     let text = w.try_create(&project, &[]).err().unwrap().to_string();
     assert!(text.contains("others"), "{text}");
@@ -830,9 +853,16 @@ fn links_to_project_folders_that_are_not_copied_cannot_reach_the_original() {
         w.repo().join("to_cache"),
     )
     .unwrap();
+    // A build folder is not an environment: its tag leaves it out of the copy, nothing more.
+    w.write(
+        "repo/target/CACHEDIR.TAG",
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    );
+    w.write("repo/target/out", "built");
+    symlink("target/out", w.repo().join("build")).unwrap();
     let before = fingerprint(&w.repo());
     let sandbox = w.create(&project, &["mine"]);
-    for link in ["to_excluded", "to_git", "to_cache"] {
+    for link in ["to_excluded", "to_git", "to_cache", "build"] {
         let path = sandbox.root().join(link);
         let target = fs::read_link(&path).unwrap();
         let resolved = path.parent().unwrap().join(target);
@@ -927,6 +957,7 @@ fn deep_body() {
     assert!(!folder.exists());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn deleting_never_enters_a_mount() {
     if std::env::var_os("CHAOS_NS_CHILD").is_some() {
@@ -959,6 +990,7 @@ fn deleting_never_enters_a_mount() {
 /// Runs inside the namespace of `deleting_never_enters_a_mount`, where this process may
 /// bind mount. A bind mount shares the file system and the device number of its
 /// surroundings, so only the mount itself tells it apart.
+#[cfg(target_os = "linux")]
 #[test]
 fn mount_body() {
     if std::env::var_os("CHAOS_NS_CHILD").is_none() {
@@ -987,5 +1019,10 @@ fn mount_body() {
     assert!(precious.exists(), "the mounted folder was emptied");
     // Left in place, for somebody to look at.
     assert!(folder.exists());
-    let _ = unsafe { libc::umount2(to.as_ptr(), libc::MNT_DETACH) };
+    // The marker stays too, or no later run would ever clean this sandbox up.
+    assert!(folder.join("lock").exists());
+    // Once the mount is gone, the next run finishes the job.
+    assert_eq!(unsafe { libc::umount2(to.as_ptr(), libc::MNT_DETACH) }, 0);
+    let _next = w.create(&project, &[]);
+    assert!(!folder.exists(), "the sandbox was not cleaned up later");
 }

@@ -91,14 +91,23 @@ fn take_lock(folder: &Path, me: u32) -> Option<fs::File> {
     if !meta.is_file() || meta.uid() != me || meta.nlink() == 0 {
         return None;
     }
-    lock_exclusive(&file).then_some(file)
+    lock_exclusive(&file).ok()?.then_some(file)
 }
 
 /// Takes the lock without waiting. The descriptors of this crate are close-on-exec, so a
 /// test process that pytest starts does not inherit it.
-pub(super) fn lock_exclusive(file: &fs::File) -> bool {
+/// `Ok(false)` when somebody else holds it, an error when the file system cannot lock.
+pub(super) fn lock_exclusive(file: &fs::File) -> io::Result<bool> {
     // SAFETY: the descriptor is open for the whole call.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        Err(error)
+    }
 }
 
 /// What went wrong while opening a folder to delete it.
@@ -121,6 +130,9 @@ struct Frame {
 /// time besides the one of the folder above, however deep the tree is: going up opens `..`
 /// and checks that it is the folder that was left. Folders are made writable on the way,
 /// since tests may leave read-only ones behind.
+///
+/// The lock file goes last, so a deletion that is interrupted or refused leaves the marker
+/// that a later run needs to find the folder again.
 pub(super) fn remove_tree(path: &Path) -> io::Result<()> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::new(
@@ -148,7 +160,7 @@ fn remove_below(parent: libc::c_int, name: &CStr) -> io::Result<()> {
     let note = |e: io::Error, first: &mut Option<io::Error>| {
         first.get_or_insert(e);
     };
-    let mut frames = vec![new_frame(&current, name, &mut |e| {
+    let mut frames = vec![new_frame(&current, name, Some(LOCK_FILE), &mut |e| {
         note(e, &mut first_error)
     })?];
     loop {
@@ -156,7 +168,7 @@ fn remove_below(parent: libc::c_int, name: &CStr) -> io::Result<()> {
         if let Some(child) = next {
             match open_dir_below(current.as_raw_fd(), &child) {
                 Ok(fd) => {
-                    let frame = new_frame(&fd, &child, &mut |e| note(e, &mut first_error))?;
+                    let frame = new_frame(&fd, &child, None, &mut |e| note(e, &mut first_error))?;
                     current = fd;
                     frames.push(frame);
                 }
@@ -183,6 +195,10 @@ fn remove_below(parent: libc::c_int, name: &CStr) -> io::Result<()> {
             }
             Some(fd)
         };
+        if above.is_none() && first_error.is_none() {
+            // Everything else is gone: the marker goes now, then the folder itself.
+            unlink_at(current.as_raw_fd(), &c_string(OsStr::new(LOCK_FILE)), 0)?;
+        }
         let above_fd = above.as_ref().map_or(parent, |fd| fd.as_raw_fd());
         if let Err(e) = unlink_at(above_fd, &done.name, libc::AT_REMOVEDIR) {
             note(e, &mut first_error);
@@ -196,12 +212,20 @@ fn remove_below(parent: libc::c_int, name: &CStr) -> io::Result<()> {
 }
 
 /// Lists the folder, deletes the files in it at once and returns what is left to do.
-fn new_frame(fd: &OwnedFd, name: &CStr, note: &mut dyn FnMut(io::Error)) -> io::Result<Frame> {
+fn new_frame(
+    fd: &OwnedFd,
+    name: &CStr,
+    keep: Option<&str>,
+    note: &mut dyn FnMut(io::Error),
+) -> io::Result<Frame> {
     let st = fstat(fd.as_raw_fd())?;
     let mut pending = Vec::new();
     match list(fd) {
         Ok(names) => {
             for child in names {
+                if keep.is_some_and(|k| child.to_bytes() == k.as_bytes()) {
+                    continue;
+                }
                 match stat_at(fd.as_raw_fd(), &child) {
                     Ok(st) if is_dir(&st) => pending.push(child),
                     Ok(_) => {
