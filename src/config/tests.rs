@@ -210,3 +210,141 @@ fn unknown_key_in_the_user_file_is_an_error() {
         .to_string();
     assert!(message.contains("allow_everything"), "{message}");
 }
+
+#[test]
+fn limits_have_an_upper_bound() {
+    for (toml, key) in [
+        ("time_limit = 86401", "time_limit"),
+        ("workers = 1025", "workers"),
+        ("memory_limit = 16777217", "memory_limit"),
+    ] {
+        assert!(error_of(toml).contains(key), "{toml}");
+    }
+    let ok = project_with("time_limit = 86400\nworkers = 1024\nmemory_limit = 16777216\n");
+    assert!(load_settings(ok.path()).is_ok());
+}
+
+#[test]
+fn tests_and_exclude_entries_must_stay_inside_the_project() {
+    for key in ["tests", "exclude"] {
+        for bad in ["", "/etc", "../x", "a/../../x", "-k", "--rootdir=/"] {
+            let message = error_of(&format!("{key} = [\"ok\", \"{bad}\"]\n"));
+            assert!(message.contains(key), "{key} {bad}: {message}");
+            assert!(message.contains("chaos.toml"), "{key} {bad}: {message}");
+        }
+        let dir = project_with(&format!("{key} = [\"tests/unit\", \"a*.py\", \"..x\"]\n"));
+        assert!(load_settings(dir.path()).is_ok(), "{key}");
+    }
+}
+
+#[test]
+fn project_file_that_links_outside_does_not_leak_its_content() {
+    let outside = TempDir::new().unwrap();
+    fs::write(outside.path().join("secret.toml"), "token = \"hunter2\"\n").unwrap();
+    let project = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.toml"),
+        project.path().join("chaos.toml"),
+    )
+    .unwrap();
+    let message = load_settings(project.path()).unwrap_err().to_string();
+    assert!(!message.contains("hunter2"), "{message}");
+    assert!(!message.contains("token"), "{message}");
+    assert!(message.contains("chaos.toml"), "{message}");
+}
+
+#[test]
+fn project_file_may_link_to_a_file_inside_the_project() {
+    let project = TempDir::new().unwrap();
+    fs::write(project.path().join("real.toml"), "workers = 2\n").unwrap();
+    std::os::unix::fs::symlink(
+        project.path().join("real.toml"),
+        project.path().join("chaos.toml"),
+    )
+    .unwrap();
+    assert_eq!(load_settings(project.path()).unwrap().workers, Some(2));
+}
+
+#[test]
+fn project_file_must_be_a_small_regular_file() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join("chaos.toml")).unwrap();
+    assert!(load_settings(dir.path()).is_err());
+    let big = project_with(&format!("# {}\n", "x".repeat(70_000)));
+    let message = load_settings(big.path()).unwrap_err().to_string();
+    assert!(message.contains("64"), "{message}");
+}
+
+#[test]
+fn user_file_may_be_a_link() {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    fs::create_dir_all(base.join("work")).unwrap();
+    fs::write(
+        base.join("real.toml"),
+        "allow_project_commands = true\nallowed_folders = []\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(base.join("real.toml"), base.join("config.toml")).unwrap();
+    let user = load_user_settings_at(&base.join("work"), &base.join("config.toml"), None).unwrap();
+    assert!(user.allow_project_commands);
+}
+
+/// A home folder with a work folder beside it, all real paths.
+fn home_layout() -> (TempDir, PathBuf, PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let home = base.join("home");
+    fs::create_dir_all(home.join("notes")).unwrap();
+    (tmp, base, home)
+}
+
+#[test]
+fn the_default_is_never_the_root_folder() {
+    let (_tmp, base, home) = home_layout();
+    let user =
+        load_user_settings_at(Path::new("/"), &base.join("absent.toml"), Some(&home)).unwrap();
+    assert!(user.allowed_folders.is_empty());
+}
+
+#[test]
+fn the_default_is_never_the_home_folder() {
+    let (_tmp, base, home) = home_layout();
+    let user = load_user_settings_at(&home, &base.join("absent.toml"), Some(&home)).unwrap();
+    assert!(user.allowed_folders.is_empty());
+}
+
+#[test]
+fn a_git_root_that_is_the_home_folder_is_not_the_default() {
+    let (_tmp, base, home) = home_layout();
+    fs::create_dir(home.join(".git")).unwrap();
+    let user =
+        load_user_settings_at(&home.join("notes"), &base.join("absent.toml"), Some(&home)).unwrap();
+    assert!(user.allowed_folders.is_empty());
+}
+
+#[test]
+fn the_default_is_never_a_parent_of_the_home_folder() {
+    let (_tmp, base, home) = home_layout();
+    let user = load_user_settings_at(&base, &base.join("absent.toml"), Some(&home)).unwrap();
+    assert!(user.allowed_folders.is_empty());
+}
+
+#[test]
+fn a_folder_inside_home_is_still_the_default() {
+    let (_tmp, base, home) = home_layout();
+    let user =
+        load_user_settings_at(&home.join("notes"), &base.join("absent.toml"), Some(&home)).unwrap();
+    assert_eq!(user.allowed_folders, [home.join("notes")]);
+}
+
+#[test]
+fn an_explicit_home_entry_stays_valid() {
+    let (_tmp, base, home) = home_layout();
+    let file = user_file(
+        &base,
+        &format!("allowed_folders = [\"{}\"]\n", home.display()),
+    );
+    let user = load_user_settings_at(&home, &file, Some(&home)).unwrap();
+    assert_eq!(user.allowed_folders, [home]);
+}

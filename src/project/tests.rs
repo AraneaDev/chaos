@@ -1,19 +1,34 @@
 use super::*;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
+use std::process::Command;
 use tempfile::TempDir;
 
-/// A shell script that answers the probe like an interpreter would.
+/// The committed script every fake interpreter links to.
+fn script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_python.sh")
+}
+
+/// A link to the fixed script, with its answers in a file beside the link.
 fn fake_python(dir: &Path, name: &str, python: &str, pytest: &str, plugins: &[&str]) -> PathBuf {
     fs::create_dir_all(dir).unwrap();
-    let mut body = format!("#!/bin/sh\necho {python}\necho '{pytest}'\n");
-    for plugin in plugins {
-        body.push_str(&format!("echo 'plugin {plugin}'\n"));
+    let link = dir.join(name);
+    if !link.exists() {
+        symlink(script(), &link).unwrap();
     }
-    let path = dir.join(name);
-    fs::write(&path, body).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    path
+    let mut answer = format!("{python}\n{pytest}\n");
+    for plugin in plugins {
+        answer.push_str(&format!("plugin {plugin}\n"));
+    }
+    fs::write(flag(&link, "answer"), answer).unwrap();
+    link
+}
+
+/// A marker file beside the link that changes what the script does.
+fn flag(link: &Path, name: &str) -> PathBuf {
+    let mut path = link.as_os_str().to_owned();
+    path.push(format!(".{name}"));
+    PathBuf::from(path)
 }
 
 struct Fixture {
@@ -56,13 +71,24 @@ impl Fixture {
     }
 
     fn open(&self, file: &Path, user: &UserSettings) -> Result<Project, SetupError> {
-        open_project_with(
+        self.open_with(
             file,
             &Settings::default(),
             user,
             &self.fallback(),
             Duration::from_secs(20),
         )
+    }
+
+    fn open_with(
+        &self,
+        file: &Path,
+        settings: &Settings,
+        user: &UserSettings,
+        env: &Environment,
+        timeout: Duration,
+    ) -> Result<Project, SetupError> {
+        open_project_with(locate(file, user)?, settings, user, env, timeout)
     }
 }
 
@@ -96,7 +122,7 @@ fn git_file_in_a_worktree_counts_as_a_git_root() {
 }
 
 #[test]
-fn nearest_project_file_wins_and_every_kind_counts() {
+fn every_kind_of_project_file_alone_makes_a_root() {
     for name in [
         "pyproject.toml",
         "pytest.ini",
@@ -104,13 +130,19 @@ fn nearest_project_file_wins_and_every_kind_counts() {
         "setup.py",
         "tox.ini",
     ] {
+        // Without the file the answer would be the git root, so only the file explains it.
         let f = Fixture::new();
-        f.write(&format!("p/{name}"), "");
-        f.write("p/pyproject.toml", "");
-        let file = f.write("p/deep/er/a.py", "");
-        let project = f.open(&file, &f.allow("p")).unwrap();
-        assert_eq!(project.root, f.base.join("p"), "{name}");
+        fs::create_dir_all(f.base.join("repo/.git")).unwrap();
+        f.write(&format!("repo/svc/{name}"), "");
+        let file = f.write("repo/svc/deep/er/a.py", "");
+        let project = f.open(&file, &f.allow("repo")).unwrap();
+        assert_eq!(project.root, f.base.join("repo/svc"), "{name}");
+        assert_eq!(project.copy_root, f.base.join("repo"), "{name}");
     }
+}
+
+#[test]
+fn nearest_project_file_wins() {
     let f = Fixture::new();
     f.write("p/pyproject.toml", "");
     f.write("p/inner/tox.ini", "");
@@ -119,6 +151,23 @@ fn nearest_project_file_wins_and_every_kind_counts() {
         f.open(&file, &f.allow("p")).unwrap().root,
         f.base.join("p/inner")
     );
+}
+
+#[test]
+fn a_narrower_allowed_folder_does_not_change_the_root() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.base.join("repo/.git")).unwrap();
+    f.write("repo/service/pyproject.toml", "");
+    let file = f.write("repo/service/pkg/a.py", "");
+    let wide = f.open(&file, &f.allow("repo")).unwrap();
+    let both = UserSettings {
+        allowed_folders: vec![f.base.join("repo/service/pkg"), f.base.join("repo")],
+        allow_project_commands: false,
+    };
+    let with_narrow = f.open(&file, &both).unwrap();
+    assert_eq!(wide.root, f.base.join("repo/service"));
+    assert_eq!(with_narrow.root, wide.root);
+    assert_eq!(with_narrow.copy_root, wide.copy_root);
 }
 
 #[test]
@@ -287,7 +336,7 @@ fn virtual_env_variable_comes_after_the_project_venvs() {
         fallback_python: None,
     };
     let run = |env: &Environment| {
-        open_project_with(
+        f.open_with(
             &file,
             &Settings::default(),
             &f.allow("project"),
@@ -296,6 +345,11 @@ fn virtual_env_variable_comes_after_the_project_venvs() {
         )
     };
     assert_eq!(run(&env).unwrap().python, active);
+    let relative = Environment {
+        virtual_env: Some(PathBuf::from("active")),
+        fallback_python: Some(active.clone()),
+    };
+    assert_eq!(run(&relative).unwrap().python, active);
     let own = fake_python(
         &f.base.join("project/.venv/bin"),
         "python",
@@ -310,12 +364,17 @@ fn virtual_env_variable_comes_after_the_project_venvs() {
 fn interpreter_path_keeps_its_links() {
     let f = Fixture::new();
     f.write("project/pyproject.toml", "");
-    let real = fake_python(&f.base.join("real"), "python3.14", "3 14", "9.0.0", &[]);
-    fs::create_dir_all(f.base.join("project/.venv/bin")).unwrap();
-    let link = f.base.join("project/.venv/bin/python");
-    symlink(&real, &link).unwrap();
+    let link = fake_python(
+        &f.base.join("project/.venv/bin"),
+        "python",
+        "3 14",
+        "9.0.0",
+        &[],
+    );
     let file = f.write("project/a.py", "");
-    assert_eq!(f.open(&file, &f.allow("project")).unwrap().python, link);
+    let found = f.open(&file, &f.allow("project")).unwrap().python;
+    assert_eq!(found, link);
+    assert_ne!(found, script());
 }
 
 #[test]
@@ -330,7 +389,7 @@ fn project_python_needs_permission() {
     };
     let mut user = f.allow("project");
     let run = |user: &UserSettings| {
-        open_project_with(
+        f.open_with(
             &file,
             &settings,
             user,
@@ -401,7 +460,7 @@ fn interpreter_that_does_not_exist_is_reported() {
         virtual_env: None,
         fallback_python: Some(f.base.join("no/such/python")),
     };
-    let text = message(open_project_with(
+    let text = message(f.open_with(
         &file,
         &Settings::default(),
         &f.allow("project"),
@@ -411,47 +470,175 @@ fn interpreter_that_does_not_exist_is_reported() {
     assert!(text.contains("no/such/python"), "{text}");
 }
 
-#[test]
-fn slow_interpreter_is_stopped_after_the_time_limit() {
-    let f = Fixture::new();
+fn short_probe(f: &Fixture, flags: &[&str]) -> (Result<Project, SetupError>, PathBuf, Duration) {
     f.write("project/pyproject.toml", "");
-    let slow = f.base.join("project/.venv/bin/python");
-    fs::create_dir_all(slow.parent().unwrap()).unwrap();
-    fs::write(&slow, "#!/bin/sh\nexec sleep 30\n").unwrap();
-    fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+    let python = fake_python(
+        &f.base.join("project/.venv/bin"),
+        "python",
+        "3 14",
+        "9.0.0",
+        &[],
+    );
+    for name in flags {
+        fs::write(flag(&python, name), "").unwrap();
+    }
     let file = f.write("project/a.py", "");
     let started = std::time::Instant::now();
-    let text = message(open_project_with(
+    let result = f.open_with(
         &file,
         &Settings::default(),
         &f.allow("project"),
         &f.fallback(),
-        Duration::from_millis(300),
-    ));
+        Duration::from_millis(500),
+    );
+    (result, python, started.elapsed())
+}
+
+/// True once the process is gone or only a zombie that nobody has collected yet.
+fn is_gone(pid: &str) -> bool {
+    for _ in 0..50 {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&out.stdout);
+        if state.trim().is_empty() || state.trim().starts_with('Z') {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+#[test]
+fn slow_interpreter_is_stopped_after_the_time_limit() {
+    let f = Fixture::new();
+    let (result, _, took) = short_probe(&f, &["sleep"]);
+    let text = result.unwrap_err().to_string();
     assert!(text.contains("did not answer"), "{text}");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+#[test]
+fn endless_output_is_stopped_after_the_time_limit() {
+    let f = Fixture::new();
+    let (result, _, took) = short_probe(&f, &["flood"]);
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("did not answer"), "{text}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+#[test]
+fn background_child_holding_the_pipe_is_stopped_and_gone() {
+    let f = Fixture::new();
+    let (result, python, took) = short_probe(&f, &["background"]);
+    // The interpreter itself answered, so the setup works.
+    result.unwrap();
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    let pid = fs::read_to_string(flag(&python, "pid")).unwrap();
+    assert!(is_gone(pid.trim()), "child {pid} still runs");
+}
+
+#[test]
+fn interpreter_too_old_to_read_its_packages_is_unsupported() {
+    let f = Fixture::new();
+    f.write("project/pyproject.toml", "");
+    let python = fake_python(&f.base.join("project/.venv/bin"), "python", "3 7", "", &[]);
+    fs::write(flag(&python, "fail"), "").unwrap();
+    let file = f.write("project/a.py", "");
+    let text = message(f.open(&file, &f.allow("project")));
+    assert!(text.contains("3.7"), "{text}");
+    assert!(text.contains("not supported"), "{text}");
+    assert!(text.contains("3.11") && text.contains("3.15"), "{text}");
+}
+
+#[test]
+fn interpreter_that_does_not_know_the_isolated_flag_is_unsupported() {
+    let f = Fixture::new();
+    f.write("project/pyproject.toml", "");
+    let python = fake_python(&f.base.join("project/.venv/bin"), "python", "", "", &[]);
+    fs::write(flag(&python, "oldpython"), "").unwrap();
+    let file = f.write("project/a.py", "");
+    let text = message(f.open(&file, &f.allow("project")));
+    assert!(text.contains("not supported"), "{text}");
+    assert!(text.contains("3.11") && text.contains("3.15"), "{text}");
 }
 
 #[test]
 fn interpreter_runs_isolated_and_outside_the_project() {
     let f = Fixture::new();
     f.write("project/pyproject.toml", "");
-    let spy = f.base.join("project/.venv/bin/python");
-    fs::create_dir_all(spy.parent().unwrap()).unwrap();
-    let record = f.base.join("record.txt");
-    fs::write(
-        &spy,
-        format!(
-            "#!/bin/sh\necho \"$1 $PWD\" > {}\necho 3 14\necho 9.0.0\n",
-            record.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&spy, fs::Permissions::from_mode(0o755)).unwrap();
+    let spy = fake_python(
+        &f.base.join("project/.venv/bin"),
+        "python",
+        "3 14",
+        "9.0.0",
+        &[],
+    );
     let file = f.write("project/a.py", "");
     f.open(&file, &f.allow("project")).unwrap();
-    let seen = fs::read_to_string(record).unwrap();
-    let (flag, cwd) = seen.trim().split_once(' ').unwrap();
-    assert_eq!(flag, "-I");
+    let seen = fs::read_to_string(flag(&spy, "args")).unwrap();
+    let (first, cwd) = seen.trim().split_once(' ').unwrap();
+    assert_eq!(first, "-I");
     assert!(!Path::new(cwd).starts_with(&f.base), "{cwd}");
+}
+
+#[test]
+fn allowed_folders_that_cannot_be_resolved_never_match() {
+    let f = Fixture::new();
+    let file = f.write("project/a.py", "");
+    for entry in [
+        PathBuf::new(),
+        PathBuf::from("project"),
+        f.base.join("gone"),
+    ] {
+        let user = UserSettings {
+            allowed_folders: vec![entry.clone()],
+            allow_project_commands: false,
+        };
+        assert!(f.open(&file, &user).is_err(), "{entry:?}");
+    }
+}
+
+#[test]
+fn no_allowed_folder_says_why_and_where_to_set_it() {
+    let f = Fixture::new();
+    let file = f.write("project/a.py", "");
+    let user = UserSettings {
+        allowed_folders: vec![],
+        allow_project_commands: false,
+    };
+    let text = message(f.open(&file, &user));
+    assert!(text.contains("allowed_folders"), "{text}");
+    assert!(text.contains("config.toml"), "{text}");
+    assert!(text.contains("home"), "{text}");
+}
+
+#[test]
+fn a_fifo_named_like_python_is_refused() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.base.join("project")).unwrap();
+    let fifo = f.base.join("project/x.py");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let text = message(f.open(&fifo, &f.allow("project")));
+    assert!(text.contains("regular file"), "{text}");
+}
+
+#[test]
+fn locate_checks_before_any_interpreter_runs() {
+    let f = Fixture::new();
+    f.write("project/pyproject.toml", "");
+    let file = f.write("project/tests/test_a.py", "");
+    let location = locate(&f.write("project/a.py", ""), &f.allow("project")).unwrap();
+    assert_eq!(location.root, f.base.join("project"));
+    assert_eq!(location.copy_root, f.base.join("project"));
+    assert_eq!(location.file, f.base.join("project/a.py"));
+    let text = locate(&file, &f.allow("project")).unwrap_err().to_string();
+    assert!(text.contains("is a test file"), "{text}");
 }

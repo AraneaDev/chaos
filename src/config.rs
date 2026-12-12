@@ -3,6 +3,7 @@
 use crate::mutant::Mutator;
 use crate::project::{SetupError, git_root};
 use serde::Deserialize;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -67,18 +68,45 @@ struct RawUserSettings {
     allow_project_commands: Option<bool>,
 }
 
-fn invalid(file: &Path, key: &'static str, allowed: &'static str) -> SetupError {
+fn invalid(file: &Path, key: &'static str, allowed: impl Into<String>) -> SetupError {
     SetupError::InvalidValue {
         file: file.to_path_buf(),
         key,
-        allowed,
+        allowed: allowed.into(),
     }
+}
+
+/// Paths and patterns that `tests` and `exclude` hand on to pytest and the file walker.
+/// Nothing may reach outside the project or look like an option.
+fn check_relative(file: &Path, key: &'static str, entries: &[String]) -> Result<(), SetupError> {
+    for entry in entries {
+        let bad = entry.is_empty()
+            || entry.starts_with('-')
+            || Path::new(entry).is_absolute()
+            || entry.split(['/', '\\']).any(|part| part == "..");
+        if bad {
+            return Err(invalid(
+                file,
+                key,
+                format!(
+                    "a list of relative paths that are not empty, do not start with `-` and have no `..` part (got `{entry}`)"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Reads `chaos.toml` in the project root. No file means the defaults.
 pub fn load_settings(project_root: &Path) -> Result<Settings, SetupError> {
     let file = project_root.join("chaos.toml");
-    let Some(text) = read_optional(&file)? else {
+    let root = project_root
+        .canonicalize()
+        .map_err(|source| SetupError::ReadFile {
+            file: project_root.to_path_buf(),
+            source,
+        })?;
+    let Some(text) = read_optional(&file, Some(&root))? else {
         return Ok(Settings::default());
     };
     let table: toml::Table = text
@@ -100,30 +128,52 @@ pub fn load_settings(project_root: &Path) -> Result<Settings, SetupError> {
         return Err(invalid(&file, "runner", "only \"pytest\""));
     }
     settings.exclude = raw.exclude.unwrap_or_default();
+    check_relative(&file, "exclude", &settings.exclude)?;
+    if let Some(tests) = &raw.tests {
+        check_relative(&file, "tests", tests)?;
+    }
     settings.tests = raw.tests;
     settings.strings = raw.strings.unwrap_or(false);
     settings.mutations_off = raw.mutations_off.unwrap_or_default();
     if let Some(seconds) = raw.time_limit {
         let seconds = u64::try_from(seconds)
             .ok()
-            .filter(|s| *s > 0)
-            .ok_or_else(|| invalid(&file, "time_limit", "a number of seconds above 0"))?;
+            .filter(|s| (1..=86_400).contains(s))
+            .ok_or_else(|| {
+                invalid(
+                    &file,
+                    "time_limit",
+                    "a number of seconds above 0, at most 86400",
+                )
+            })?;
         settings.time_limit = Duration::from_secs(seconds);
     }
     if let Some(workers) = raw.workers {
         settings.workers = Some(
             usize::try_from(workers)
                 .ok()
-                .filter(|w| *w >= 1)
-                .ok_or_else(|| invalid(&file, "workers", "a whole number of at least 1"))?,
+                .filter(|w| (1..=1024).contains(w))
+                .ok_or_else(|| {
+                    invalid(
+                        &file,
+                        "workers",
+                        "a whole number of at least 1, at most 1024",
+                    )
+                })?,
         );
     }
     if let Some(limit) = raw.memory_limit {
         settings.memory_limit_mb = Some(
             u64::try_from(limit)
                 .ok()
-                .filter(|m| *m > 0)
-                .ok_or_else(|| invalid(&file, "memory_limit", "a number of megabytes above 0"))?,
+                .filter(|m| (1..=16_777_216).contains(m))
+                .ok_or_else(|| {
+                    invalid(
+                        &file,
+                        "memory_limit",
+                        "a number of megabytes above 0, at most 16777216",
+                    )
+                })?,
         );
     }
     if let Some(max) = raw.max_survivors {
@@ -134,15 +184,50 @@ pub fn load_settings(project_root: &Path) -> Result<Settings, SetupError> {
     Ok(settings)
 }
 
-fn read_optional(file: &Path) -> Result<Option<String>, SetupError> {
-    match std::fs::read_to_string(file) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(SetupError::ReadFile {
-            file: file.to_path_buf(),
-            source,
-        }),
+const FILE_CAP: u64 = 64 * 1024;
+
+/// Reads a settings file, `None` when it is absent. With `inside` set, as for the project's
+/// own file, it must be a regular file whose real path is inside that folder: parse errors
+/// quote the line, so a link to a file elsewhere would leak its content.
+fn read_optional(file: &Path, inside: Option<&Path>) -> Result<Option<String>, SetupError> {
+    let bad = |detail: &str| SetupError::BadFile {
+        file: file.to_path_buf(),
+        detail: detail.to_string(),
+    };
+    let io = |source| SetupError::ReadFile {
+        file: file.to_path_buf(),
+        source,
+    };
+    if let Err(e) = std::fs::symlink_metadata(file) {
+        return match e.kind() {
+            std::io::ErrorKind::NotFound => Ok(None),
+            _ => Err(io(e)),
+        };
     }
+    if let Some(inside) = inside {
+        let real = file.canonicalize().map_err(io)?;
+        if !real.starts_with(inside) {
+            return Err(bad(
+                "this link leads outside the project, so Chaos does not read it",
+            ));
+        }
+    }
+    let mut opened = std::fs::File::open(file).map_err(io)?;
+    let meta = opened.metadata().map_err(io)?;
+    if !meta.is_file() {
+        return Err(bad("this is not a regular file"));
+    }
+    let mut text = String::new();
+    Read::take(&mut opened, FILE_CAP + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidData => bad("this is not text"),
+            _ => io(e),
+        })?;
+    if text.len() as u64 > FILE_CAP {
+        return Err(bad("this file is larger than 64 KB"));
+    }
+    Ok(Some(text))
 }
 
 fn bad_file(file: &Path, error: &toml::de::Error) -> SetupError {
@@ -152,23 +237,27 @@ fn bad_file(file: &Path, error: &toml::de::Error) -> SetupError {
     }
 }
 
-/// Reads the user's own settings from `$XDG_CONFIG_HOME/chaos/config.toml`, else
-/// `~/.config/chaos/config.toml`.
-pub fn load_user_settings(working_dir: &Path) -> Result<UserSettings, SetupError> {
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
+/// `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`.
+pub fn user_config_path() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
-    let base = xdg.or_else(|| home.as_ref().map(|h| h.join(".config")));
-    match base {
-        Some(base) => load_user_settings_at(
-            working_dir,
-            &base.join("chaos/config.toml"),
-            home.as_deref(),
-        ),
-        None => default_user_settings(working_dir),
+    let base = xdg.or_else(|| home_folder().map(|h| h.join(".config")))?;
+    Some(base.join("chaos/config.toml"))
+}
+
+fn home_folder() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Reads the user's own settings from `user_config_path()`.
+pub fn load_user_settings(working_dir: &Path) -> Result<UserSettings, SetupError> {
+    let home = home_folder();
+    match user_config_path() {
+        Some(file) => load_user_settings_at(working_dir, &file, home.as_deref()),
+        None => default_user_settings(working_dir, home.as_deref()),
     }
 }
 
@@ -179,12 +268,12 @@ pub fn load_user_settings_at(
     file: &Path,
     home: Option<&Path>,
 ) -> Result<UserSettings, SetupError> {
-    let Some(text) = read_optional(file)? else {
-        return default_user_settings(working_dir);
+    let Some(text) = read_optional(file, None)? else {
+        return default_user_settings(working_dir, home);
     };
     let raw: RawUserSettings = toml::from_str(&text).map_err(|e| bad_file(file, &e))?;
     let allowed_folders = match raw.allowed_folders {
-        None => default_user_settings(working_dir)?.allowed_folders,
+        None => default_user_settings(working_dir, home)?.allowed_folders,
         Some(entries) => entries
             .iter()
             .map(|entry| resolve_allowed(file, entry, home))
@@ -196,8 +285,13 @@ pub fn load_user_settings_at(
     })
 }
 
-/// Without a setting only the repository the user works in is open to Chaos.
-fn default_user_settings(working_dir: &Path) -> Result<UserSettings, SetupError> {
+/// Without a setting only the repository the user works in is open to Chaos. A folder
+/// that is `/`, the home folder or a parent of it would open far more than a repository,
+/// so then nothing is allowed until the user's file says what is.
+fn default_user_settings(
+    working_dir: &Path,
+    home: Option<&Path>,
+) -> Result<UserSettings, SetupError> {
     let real = working_dir
         .canonicalize()
         .map_err(|source| SetupError::ReadFile {
@@ -205,8 +299,10 @@ fn default_user_settings(working_dir: &Path) -> Result<UserSettings, SetupError>
             source,
         })?;
     let folder = git_root(&real).unwrap_or(real);
+    let home = home.and_then(|h| h.canonicalize().ok());
+    let too_wide = folder.parent().is_none() || home.is_some_and(|h| h.starts_with(&folder));
     Ok(UserSettings {
-        allowed_folders: vec![folder],
+        allowed_folders: if too_wide { vec![] } else { vec![folder] },
         allow_project_commands: false,
     })
 }

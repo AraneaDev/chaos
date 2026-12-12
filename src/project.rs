@@ -4,8 +4,10 @@
 use crate::config::{Settings, UserSettings};
 use std::fs;
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const USER_FILE: &str = "$XDG_CONFIG_HOME/chaos/config.toml, else ~/.config/chaos/config.toml";
@@ -38,7 +40,7 @@ pub enum SetupError {
     InvalidValue {
         file: PathBuf,
         key: &'static str,
-        allowed: &'static str,
+        allowed: String,
     },
     #[error("{}: allowed_folders entry `{entry}`: {problem}.", .file.display())]
     BadAllowedFolder {
@@ -50,6 +52,13 @@ pub enum SetupError {
     FileMissing(PathBuf),
     #[error("{} is a folder. Give one Python file.", .0.display())]
     FileIsFolder(PathBuf),
+    #[error("{} is not a regular file, so Chaos will not read it.", .0.display())]
+    NotRegularFile(PathBuf),
+    #[error(
+        "{} cannot be audited because no folder is allowed. By default Chaos allows only the git root of the folder you start it in, and never your home folder, a parent of it, or /. Set `allowed_folders` in your own settings file ({config}), for example allowed_folders = [\"~/code\"].",
+        .file.display()
+    )]
+    NoAllowedFolder { file: PathBuf, config: String },
     #[error("{} is a broken link: what it points to does not exist.", .0.display())]
     BrokenLink(PathBuf),
     #[error("{} is not a Python file. Chaos audits files that end in .py.", .0.display())]
@@ -81,6 +90,8 @@ pub enum SetupError {
     UnsupportedPytest { python: PathBuf, found: String },
     #[error("The interpreter {} is Python {found}, which is not supported. {SUPPORTED}.", .python.display())]
     UnsupportedPython { python: PathBuf, found: String },
+    #[error("The interpreter {} answered with too much output.", .python.display())]
+    TooMuchOutput { python: PathBuf },
 }
 
 #[derive(Debug, Clone)]
@@ -115,45 +126,53 @@ pub(crate) fn git_root(start: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub fn open_project(
-    file: &Path,
-    settings: &Settings,
-    user: &UserSettings,
-) -> Result<Project, SetupError> {
-    let env = Environment {
-        virtual_env: std::env::var_os("VIRTUAL_ENV")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from),
-        fallback_python: None,
-    };
-    open_project_with(file, settings, user, &env, Duration::from_secs(20))
+/// Where a file sits: checked against the allowed folders, nothing of the project read.
+#[derive(Debug, Clone)]
+pub struct Location {
+    /// The real path of the file to audit.
+    pub file: PathBuf,
+    /// Where pytest runs from, inside `copy_root`.
+    pub root: PathBuf,
+    /// Everything below this folder is copied to the sandbox.
+    pub copy_root: PathBuf,
 }
 
-pub fn open_project_with(
-    file: &Path,
-    settings: &Settings,
-    user: &UserSettings,
-    env: &Environment,
-    probe_timeout: Duration,
-) -> Result<Project, SetupError> {
+/// Checks the file against the allowed folders and finds the project folders. Only paths
+/// are looked at here, so nothing from the project is read before this has said yes.
+pub fn locate(file: &Path, user: &UserSettings) -> Result<Location, SetupError> {
     let real = real_python_file(file)?;
+    // Entries that cannot be resolved are dropped, so an empty or relative path can
+    // never match anything.
     let allowed: Vec<PathBuf> = user
         .allowed_folders
         .iter()
-        .map(|folder| folder.canonicalize().unwrap_or_else(|_| folder.clone()))
+        .filter(|folder| folder.is_absolute())
+        .filter_map(|folder| folder.canonicalize().ok())
+        .filter(|folder| folder.is_dir())
         .collect();
-    // Whole path parts, never text prefixes: /a/project-2 is not inside /a/project.
+    // Whole path parts, never text prefixes: /a/project-2 is not inside /a/project. The
+    // widest folder bounds the search, so adding a narrower one changes nothing.
     let boundary = allowed
         .iter()
         .filter(|folder| real.starts_with(folder))
-        .max_by_key(|folder| folder.components().count())
-        .ok_or_else(|| SetupError::OutsideAllowed {
-            file: real.clone(),
-            allowed: allowed
-                .iter()
-                .map(|f| f.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
+        .min_by_key(|folder| folder.components().count())
+        .ok_or_else(|| {
+            if user.allowed_folders.is_empty() {
+                SetupError::NoAllowedFolder {
+                    file: real.clone(),
+                    config: crate::config::user_config_path()
+                        .map_or_else(|| USER_FILE.to_string(), |p| p.display().to_string()),
+                }
+            } else {
+                SetupError::OutsideAllowed {
+                    file: real.clone(),
+                    allowed: allowed
+                        .iter()
+                        .map(|f| f.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                }
+            }
         })?;
     let file_dir = real.parent().unwrap_or(&real);
     let git = git_root(file_dir);
@@ -171,12 +190,40 @@ pub fn open_project_with(
         let shown = real.strip_prefix(&root).unwrap_or(&real);
         return Err(SetupError::TestFile(shown.display().to_string()));
     }
-    let python = choose_python(settings, user, env, &root, &copy_root)?;
+    Ok(Location {
+        file: real,
+        root,
+        copy_root,
+    })
+}
+
+pub fn open_project(
+    location: Location,
+    settings: &Settings,
+    user: &UserSettings,
+) -> Result<Project, SetupError> {
+    let env = Environment {
+        virtual_env: std::env::var_os("VIRTUAL_ENV")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        fallback_python: None,
+    };
+    open_project_with(location, settings, user, &env, Duration::from_secs(20))
+}
+
+pub fn open_project_with(
+    location: Location,
+    settings: &Settings,
+    user: &UserSettings,
+    env: &Environment,
+    probe_timeout: Duration,
+) -> Result<Project, SetupError> {
+    let python = choose_python(settings, user, env, &location.root, &location.copy_root)?;
     let info = probe(&python, probe_timeout)?;
     Ok(Project {
-        copy_root,
-        root,
-        file: real,
+        copy_root: location.copy_root,
+        root: location.root,
+        file: location.file,
         python,
         python_version: info.python,
         pytest_version: info.pytest,
@@ -205,6 +252,9 @@ fn real_python_file(file: &Path) -> Result<PathBuf, SetupError> {
     })?;
     if real.is_dir() {
         return Err(SetupError::FileIsFolder(file.to_path_buf()));
+    }
+    if !real.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(SetupError::NotRegularFile(file.to_path_buf()));
     }
     if real.extension().is_none_or(|ext| ext != "py") {
         return Err(SetupError::NotPython(file.to_path_buf()));
@@ -265,6 +315,7 @@ fn choose_python(
     if let Some(active) = env
         .virtual_env
         .as_ref()
+        .filter(|venv| venv.is_absolute())
         .map(|venv| venv.join("bin/python"))
         .filter(|python| python.is_file())
     {
@@ -282,10 +333,13 @@ struct Probe {
     plugins: Vec<String>,
 }
 
-/// Installed package data, not imports: importing a plugin can run its code.
+/// Installed package data, not imports: importing a plugin can run its code. The version
+/// is printed before anything that only newer Pythons have, so an old one can still be
+/// named in the refusal.
 const PROBE_SCRIPT: &str = "\
 import sys
 print(sys.version_info[0], sys.version_info[1])
+sys.stdout.flush()
 from importlib import metadata
 def version(name):
     try:
@@ -298,8 +352,53 @@ for package, name in (('pytest-xdist', 'xdist'), ('pytest-cov', 'pytest_cov'), (
         print('plugin', name)
 ";
 
+const OUTPUT_CAP: usize = 64 * 1024;
+
+/// Output of one pipe, capped. It keeps reading past the cap so the child never blocks on
+/// a full pipe, and tells through `done` when the pipe is closed.
+struct Reader {
+    text: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+fn read_capped<R: Read + Send + 'static>(pipe: Option<R>) -> Reader {
+    let text = Arc::new(Mutex::new(Vec::new()));
+    let (sender, done) = mpsc::channel();
+    let kept = Arc::clone(&text);
+    std::thread::spawn(move || {
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let mut kept = kept.lock().unwrap();
+                let room = OUTPUT_CAP.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
+        let _ = sender.send(());
+    });
+    Reader { text, done }
+}
+
+impl Reader {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.text.lock().unwrap()).into_owned()
+    }
+}
+
+/// Stops every process the probe started, including ones it left running in the background.
+fn kill_group(group: u32) {
+    // SAFETY: plain system call with numbers only. The group was created for this probe.
+    unsafe {
+        libc::kill(-(group as i32), libc::SIGKILL);
+    }
+}
+
 /// Asks the interpreter once. `-I` ignores the environment and the current folder, and the
-/// working directory is outside the project, so nothing of the project can load.
+/// working directory is outside the project, so nothing of the project can load. The
+/// interpreter gets its own process group and one deadline covers running and reading.
 fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
     let mut child = Command::new(python)
         .args(["-I", "-c", PROBE_SCRIPT])
@@ -307,27 +406,31 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|source| SetupError::InterpreterStart {
             python: python.to_path_buf(),
             source,
         })?;
-    let out = drain(child.stdout.take());
-    let err = drain(child.stderr.take());
+    let group = child.id();
+    let out = read_capped(child.stdout.take());
+    let err = read_capped(child.stderr.take());
     let deadline = Instant::now() + timeout;
+    let timed_out = || SetupError::InterpreterTimeout {
+        python: python.to_path_buf(),
+        seconds: timeout.as_secs().max(1),
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
-                let _ = child.kill();
+                kill_group(group);
                 let _ = child.wait();
-                return Err(SetupError::InterpreterTimeout {
-                    python: python.to_path_buf(),
-                    seconds: timeout.as_secs().max(1),
-                });
+                return Err(timed_out());
             }
             Err(source) => {
+                kill_group(group);
                 return Err(SetupError::InterpreterStart {
                     python: python.to_path_buf(),
                     source,
@@ -335,27 +438,45 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
             }
         }
     };
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
+    // Something left behind may still hold the pipes open.
+    kill_group(group);
+    for reader in [&out, &err] {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if reader.done.recv_timeout(left).is_err() {
+            return Err(timed_out());
+        }
+    }
+    let (stdout, stderr) = (out.text(), err.text());
     let failed = |detail: String| SetupError::InterpreterFailed {
         python: python.to_path_buf(),
         detail,
     };
-    if !status.success() {
-        return Err(failed(stderr.trim().to_string()));
-    }
+    let unsupported = |found: String| SetupError::UnsupportedPython {
+        python: python.to_path_buf(),
+        found,
+    };
     let mut lines = stdout.lines();
     let version = lines
         .next()
         .and_then(|line| line.split_once(' '))
-        .and_then(|(major, minor)| Some((major.parse::<u8>().ok()?, minor.parse::<u8>().ok()?)))
-        .ok_or_else(|| failed(format!("unexpected answer: {}", stdout.trim())))?;
-    if version.0 != 3 || !(11..=15).contains(&version.1) {
-        return Err(SetupError::UnsupportedPython {
+        .and_then(|(major, minor)| Some((major.parse::<u8>().ok()?, minor.parse::<u8>().ok()?)));
+    if let Some((major, minor)) = version
+        && (major != 3 || !(11..=15).contains(&minor))
+    {
+        return Err(unsupported(format!("{major}.{minor}")));
+    }
+    if !status.success() {
+        if stderr.contains("Unknown option") {
+            return Err(unsupported("older than 3.4".to_string()));
+        }
+        return Err(failed(stderr.trim().to_string()));
+    }
+    if stdout.len() >= OUTPUT_CAP {
+        return Err(SetupError::TooMuchOutput {
             python: python.to_path_buf(),
-            found: format!("{}.{}", version.0, version.1),
         });
     }
+    let version = version.ok_or_else(|| failed(format!("unexpected answer: {}", stdout.trim())))?;
     let pytest_text = lines.next().unwrap_or("").trim();
     if pytest_text.is_empty() {
         return Err(SetupError::NoPytest {
@@ -376,18 +497,6 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
         python: version,
         pytest,
         plugins,
-    })
-}
-
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(mut pipe) = pipe {
-            let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
-            text = String::from_utf8_lossy(&bytes).into_owned();
-        }
-        text
     })
 }
 

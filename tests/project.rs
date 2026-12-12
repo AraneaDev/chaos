@@ -3,7 +3,7 @@
 mod common;
 
 use chaos::config::{Settings, UserSettings};
-use chaos::project::open_project;
+use chaos::project::{locate, open_project};
 use std::fs;
 use tempfile::TempDir;
 
@@ -23,7 +23,8 @@ fn real_interpreter_reports_versions_and_plugins() {
         allowed_folders: vec![base.join("repo")],
         allow_project_commands: true,
     };
-    let project = open_project(&base.join("repo/mod.py"), &settings, &user).unwrap();
+    let location = locate(&base.join("repo/mod.py"), &user).unwrap();
+    let project = open_project(location, &settings, &user).unwrap();
     assert_eq!(project.python, common::python());
     assert!((11..=15).contains(&project.python_version.1));
     assert_eq!(project.python_version.0, 3);
