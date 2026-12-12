@@ -274,14 +274,15 @@ fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
         .then(|| rel.to_path_buf())
 }
 
-/// Which entries are left out of the copy.
-struct Rules {
+/// Which entries are left out of the copy. The test selection walks the project with the
+/// same rules, so it never reads a file that the sandbox does not have.
+pub(crate) struct Rules {
     /// `exclude` entries, each split into its path parts.
     exclude: Vec<Vec<OsString>>,
 }
 
 impl Rules {
-    fn new(exclude: &[String]) -> Rules {
+    pub(crate) fn new(exclude: &[String]) -> Rules {
         let exclude = exclude
             .iter()
             .map(|entry| {
@@ -294,6 +295,13 @@ impl Rules {
             .filter(|parts| !parts.is_empty())
             .collect();
         Rules { exclude }
+    }
+
+    /// True when the copy leaves this entry out: `rel` is its path below the copied folder
+    /// and `path` the real one. A virtual environment or build folder is recognised by what
+    /// it holds, so that check needs the real path.
+    pub(crate) fn skips(&self, rel: &Path, path: &Path, is_dir: bool) -> bool {
+        self.excludes_names(rel) || (is_dir && is_environment_folder(path))
     }
 
     /// True when a part of the path is one of the fixed names, or the parts of an `exclude`
@@ -388,10 +396,7 @@ impl Copier<'_> {
             let rel = rel.join(entry.file_name());
             let target = dst.join(entry.file_name());
             let kind = entry.file_type().map_err(|e| self.failed(&path, e))?;
-            if self.rules.excludes_names(&rel)
-                || path == self.sandboxes
-                || (kind.is_dir() && is_environment_folder(&path))
-            {
+            if self.rules.skips(&rel, &path, kind.is_dir()) || path == self.sandboxes {
                 continue;
             }
             if kind.is_symlink() {
