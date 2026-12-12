@@ -512,6 +512,23 @@ async fn mutant_that_its_own_jobs_do_not_reach_again_is_not_measured() {
 }
 
 #[tokio::test]
+async fn test_that_only_calls_the_code_does_not_vouch_for_one_that_no_longer_does() {
+    let sample = Sample::with(
+        TWO_CHECKED,
+        &format!(
+            "{OUTSIDE}from price import total\n\n\
+             def test_cached():\n    cache = OUTSIDE / 'cache.txt'\n    \
+             if not cache.exists():\n        cache.write_text(str(total(1, 2)))\n    \
+             assert cache.read_text() == '3'\n\n\
+             def test_smoke():\n    total(5, 6)\n"
+        ),
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(word(audit.of("a + b", "a - b")), "not measured");
+    assert_eq!(word(audit.of("a + b", "None")), "not measured");
+}
+
+#[tokio::test]
 async fn test_that_skips_itself_counts_as_pytest_counts_it() {
     let sample = Sample::with(
         TWO_CHECKED,
