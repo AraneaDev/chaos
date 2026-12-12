@@ -28,6 +28,10 @@ pub(super) struct PytestSettings {
     pub python_files: Vec<String>,
     /// Absolute: relative entries are relative to `dir`.
     pub pythonpath: Vec<PathBuf>,
+    /// Folders that are not entered when test files are collected.
+    pub norecursedirs: Vec<String>,
+    /// The words of `addopts`, where `-p name` loads a plugin.
+    pub addopts: Vec<String>,
 }
 
 impl Default for PytestSettings {
@@ -37,7 +41,42 @@ impl Default for PytestSettings {
             testpaths: Vec::new(),
             python_files: vec!["test_*.py".to_string(), "*_test.py".to_string()],
             pythonpath: Vec::new(),
+            norecursedirs: [
+                "*.egg",
+                ".*",
+                "_darcs",
+                "build",
+                "CVS",
+                "dist",
+                "node_modules",
+                "venv",
+                "{arch}",
+            ]
+            .map(String::from)
+            .to_vec(),
+            addopts: Vec::new(),
         }
+    }
+}
+
+impl PytestSettings {
+    /// The plugins that `addopts` loads with `-p name` or `-pname`.
+    pub(super) fn plugins(&self) -> Vec<String> {
+        let mut plugins = Vec::new();
+        let mut words = self.addopts.iter();
+        while let Some(word) = words.next() {
+            let name = match word.as_str() {
+                "-p" => words.next().map(String::as_str),
+                other => other
+                    .strip_prefix("-p")
+                    .filter(|rest| !rest.starts_with('-')),
+            };
+            // `no:name` switches a plugin off.
+            if let Some(name) = name.filter(|n| !n.starts_with("no:")) {
+                plugins.push(name.to_string());
+            }
+        }
+        plugins
     }
 }
 
@@ -102,6 +141,12 @@ fn settings_from(dir: &Path, table: &Table) -> PytestSettings {
     }
     if let Some(value) = table.get("python_files") {
         settings.python_files = value.words();
+    }
+    if let Some(value) = table.get("norecursedirs") {
+        settings.norecursedirs = value.words();
+    }
+    if let Some(value) = table.get("addopts") {
+        settings.addopts = value.words();
     }
     if let Some(value) = table.get("pythonpath") {
         settings.pythonpath = value.words().iter().map(|p| dir.join(p)).collect();

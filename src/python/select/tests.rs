@@ -35,6 +35,18 @@ impl Fixture {
         }
     }
 
+    /// The project as Chaos opens it when the settings file sits below the repository root.
+    fn project_in(&self, root: &str, file: &str) -> Project {
+        Project {
+            root: self.root.join(root),
+            ..self.project(file)
+        }
+    }
+
+    fn selection(&self, file: &str) -> Selection {
+        select_tests(&self.project(file), &Settings::default()).unwrap()
+    }
+
     fn select(&self, file: &str) -> Vec<Vec<String>> {
         self.select_with(file, &Settings::default())
     }
@@ -303,14 +315,16 @@ fn a_name_is_looked_up_next_to_a_file_that_is_not_in_a_package() {
         ("a/util.py", ""),
         ("a/tests/helper.py", "import util\n"),
         ("a/tests/test_a.py", "import helper\n"),
+        ("a/tests/util.py", ""),
         ("b/tests/test_b.py", "import util\n"),
     ]);
-    // Only a/tests is on the path for test_a, and `util` is not in it. test_b finds nothing.
-    assert!(f.select("a/util.py").is_empty());
-    write(&f.root, "a/tests/util.py", "");
+    // `helper` is found next to test_a, and `util` next to helper: a/tests/util.py.
+    // For test_b the name is found nowhere on its path, and every `util.py` fits.
+    let selection = f.selection("a/tests/util.py");
+    assert!(!selection.fallback);
     assert_eq!(
-        f.select("a/tests/util.py"),
-        rings(&[&["a/tests/test_a.py"]])
+        f.names(&selection),
+        rings(&[&["b/tests/test_b.py"], &["a/tests/test_a.py"]])
     );
 }
 
@@ -319,12 +333,20 @@ fn pythonpath_from_pytest_settings() {
     let f = fixture(&[
         ("lib/shop/__init__.py", ""),
         ("lib/shop/cart.py", ""),
+        ("old/shop/__init__.py", ""),
+        ("old/shop/cart.py", ""),
         ("tests/test_a.py", "import shop.cart\n"),
         ("pytest.ini", "[pytest]\npythonpath = lib\n"),
     ]);
-    assert_eq!(f.select("lib/shop/cart.py"), rings(&[&["tests/test_a.py"]]));
+    // The name is found in `lib` only, so the copy in `old` is not what the test loads.
+    let lib = f.selection("lib/shop/cart.py");
+    assert!(!lib.fallback);
+    assert_eq!(f.names(&lib), rings(&[&["tests/test_a.py"]]));
+    let old = f.selection("old/shop/cart.py");
+    assert!(old.fallback);
+    // Without the setting the name is found nowhere, and every copy fits.
     fs::remove_file(f.root.join("pytest.ini")).unwrap();
-    assert!(f.select("lib/shop/cart.py").is_empty());
+    assert!(!f.selection("old/shop/cart.py").fallback);
 }
 
 #[test]
@@ -412,12 +434,39 @@ fn import_loops_end() {
 }
 
 #[test]
-fn no_test_imports_it_gives_no_rings() {
-    let f = fixture(&[CART, ("tests/test_a.py", "import os\n")]);
-    let selection = select_tests(&f.project("shop/cart.py"), &Settings::default()).unwrap();
-    assert!(selection.rings.is_empty());
+fn no_test_imports_it_falls_back_to_all_test_files() {
+    let f = fixture(&[
+        CART,
+        ("tests/test_a.py", "import os\n"),
+        ("tests/test_b.py", "import sys\n"),
+        ("tests/test_broken.py", "def broken(:\n"),
+    ]);
+    let selection = f.selection("shop/cart.py");
+    assert!(selection.fallback);
     assert!(!selection.fixed);
-    assert_eq!(selection.total(), 0);
+    assert_eq!(
+        f.names(&selection),
+        rings(&[&["tests/test_a.py", "tests/test_b.py", "tests/test_broken.py"]])
+    );
+    assert_eq!(selection.total(), 3);
+}
+
+#[test]
+fn no_test_files_at_all_gives_no_rings() {
+    let f = fixture(&[CART, ("shop/other.py", "import os\n")]);
+    let selection = f.selection("shop/cart.py");
+    assert!(selection.rings.is_empty());
+    assert!(!selection.fallback);
+}
+
+#[test]
+fn a_found_test_means_no_fallback() {
+    let f = fixture(&[
+        CART,
+        ("tests/test_a.py", "import shop.cart\n"),
+        ("tests/test_b.py", ""),
+    ]);
+    assert!(!f.selection("shop/cart.py").fallback);
 }
 
 #[test]
@@ -609,23 +658,33 @@ fn a_test_file_that_cannot_be_parsed_goes_in_the_last_ring() {
 #[test]
 fn only_unparsable_tests_make_a_ring_of_their_own() {
     let f = fixture(&[CART, ("tests/test_broken.py", "def broken(:\n")]);
-    assert_eq!(
-        f.select("shop/cart.py"),
-        rings(&[&["tests/test_broken.py"]])
-    );
+    let selection = f.selection("shop/cart.py");
+    assert!(selection.fallback);
+    assert_eq!(f.names(&selection), rings(&[&["tests/test_broken.py"]]));
 }
 
 #[test]
 fn unparsable_tests_behind_a_conftest_keep_their_ring() {
     let f = fixture(&[
         CART,
+        ("shop/a.py", "import shop.cart\n"),
+        ("shop/b.py", "import shop.a\n"),
+        ("tests/test_direct.py", "import shop.cart\n"),
         ("tests/conftest.py", "import shop.cart\n"),
         ("tests/test_broken.py", "def broken(:\n"),
+        ("far/test_far.py", "import shop.b\n"),
         ("elsewhere/test_broken2.py", "def broken(:\n"),
     ]);
+    // The conftest is one step away, so what it serves is ring 1, also when the file
+    // cannot be read. test_far is ring 2, and the file that no conftest serves and that
+    // cannot be read joins the last ring.
     assert_eq!(
         f.select("shop/cart.py"),
-        rings(&[&["elsewhere/test_broken2.py", "tests/test_broken.py"]])
+        rings(&[
+            &["tests/test_direct.py"],
+            &["tests/test_broken.py"],
+            &["elsewhere/test_broken2.py", "far/test_far.py"]
+        ])
     );
 }
 
@@ -684,14 +743,17 @@ fn the_test_files_of_a_package_with_an_init_that_imports_are_loaded_with_it() {
 }
 
 #[test]
-fn the_audited_file_is_never_a_test_and_a_test_file_is_never_ring_member_twice() {
+fn import_cycles_between_test_files_give_each_file_one_ring() {
     let f = fixture(&[
-        ("tests/test_a.py", "import tests.test_b\n"),
-        ("tests/test_b.py", "import tests.test_a\n"),
         ("tests/__init__.py", ""),
+        ("tests/test_a.py", "import tests.test_b\nimport shop.cart\n"),
+        ("tests/test_b.py", "import tests.test_a\n"),
         CART,
     ]);
-    assert!(f.select("shop/cart.py").is_empty());
+    assert_eq!(
+        f.select("shop/cart.py"),
+        rings(&[&["tests/test_a.py"], &["tests/test_b.py"]])
+    );
 }
 
 #[test]
@@ -713,5 +775,446 @@ fn fnmatch_and_glob_follow_python() {
     assert_eq!(
         pattern::shlex_split("a 'b c' \"d\\\"e\" f\\ g\nh"),
         vec!["a", "b c", "d\"e", "f g", "h"]
+    );
+}
+
+#[test]
+fn a_string_with_a_call_after_the_name_counts() {
+    let f = fixture(&[
+        CART,
+        ("tests/test_a.py", "ENTRY = 'shop.cart:make()'\n"),
+        ("tests/test_b.py", "ENTRY = 'shop.cart.make()'\n"),
+        ("tests/test_c.py", "TEXT = 'shop is a word'\n"),
+    ]);
+    assert_eq!(
+        f.select("shop/cart.py"),
+        rings(&[&["tests/test_a.py", "tests/test_b.py"]])
+    );
+}
+
+#[test]
+fn import_module_with_a_package_counts() {
+    let f = fixture(&[
+        ("shop/__init__.py", ""),
+        ("shop/cart.py", ""),
+        ("tests/__init__.py", ""),
+        ("tests/helper.py", ""),
+        (
+            "tests/test_a.py",
+            "import importlib\nm = importlib.import_module('.cart', 'shop')\n",
+        ),
+        (
+            "tests/test_b.py",
+            "from importlib import import_module\nm = import_module('.cart', package='shop')\n",
+        ),
+        (
+            "tests/test_c.py",
+            "from importlib import import_module\nm = import_module('.helper', __package__)\n",
+        ),
+        (
+            "tests/test_d.py",
+            "from importlib import import_module\nm = import_module('.helper', __name__)\n",
+        ),
+    ]);
+    assert_eq!(
+        f.select("shop/cart.py"),
+        rings(&[&["tests/test_a.py", "tests/test_b.py"]])
+    );
+    assert_eq!(
+        f.select("tests/helper.py"),
+        rings(&[&["tests/test_c.py", "tests/test_d.py"]])
+    );
+}
+
+#[test]
+fn importorskip_counts_also_for_a_top_level_name() {
+    let f = fixture(&[
+        ("cart.py", ""),
+        (
+            "tests/test_a.py",
+            "import pytest\ncart = pytest.importorskip('cart')\n",
+        ),
+        (
+            "tests/test_b.py",
+            "from pytest import importorskip\nimportorskip('cart')\n",
+        ),
+        ("tests/test_c.py", "X = 'cart'\n"),
+    ]);
+    assert_eq!(
+        f.select("cart.py"),
+        rings(&[&["tests/test_a.py", "tests/test_b.py"]])
+    );
+}
+
+#[test]
+fn the_start_of_an_f_string_counts() {
+    let f = fixture(&[
+        CART,
+        (
+            "tests/test_a.py",
+            "from unittest.mock import patch\nn = 'now'\npatch(f\"shop.cart.{n}\")\n",
+        ),
+        ("tests/test_b.py", "n = 'x'\nT = f\"{n}shop.cart\"\n"),
+    ]);
+    assert_eq!(f.select("shop/cart.py"), rings(&[&["tests/test_a.py"]]));
+}
+
+#[test]
+fn star_import_follows_all_of_the_package() {
+    let f = fixture(&[
+        ("shop/__init__.py", "__all__ = ['cart']\n"),
+        ("shop/cart.py", ""),
+        ("shop/other.py", ""),
+        ("tests/test_a.py", "from shop import *\n"),
+    ]);
+    let cart = f.selection("shop/cart.py");
+    assert!(!cart.fallback);
+    assert_eq!(f.names(&cart), rings(&[&["tests/test_a.py"]]));
+    // `other` is not in `__all__`, so nothing loads it.
+    assert!(f.selection("shop/other.py").fallback);
+}
+
+#[test]
+fn star_import_without_a_plain_list_follows_every_module() {
+    let f = fixture(&[
+        (
+            "shop/__init__.py",
+            "from . import cart\n__all__ = cart.__all__ + ['x']\n",
+        ),
+        ("shop/cart.py", "__all__ = []\n"),
+        ("shop/other.py", ""),
+        ("shop/sub/__init__.py", ""),
+        ("tests/test_a.py", "from shop import *\n"),
+    ]);
+    for file in ["shop/cart.py", "shop/other.py", "shop/sub/__init__.py"] {
+        let selection = f.selection(file);
+        assert!(!selection.fallback, "{file}");
+        assert_eq!(f.names(&selection)[0], vec!["tests/test_a.py"], "{file}");
+    }
+}
+
+#[test]
+fn a_star_import_without_all_follows_nothing_extra() {
+    let f = fixture(&[
+        ("shop/__init__.py", "X = 1\n"),
+        ("shop/other.py", ""),
+        ("tests/test_a.py", "from shop import *\n"),
+    ]);
+    assert!(f.selection("shop/other.py").fallback);
+}
+
+#[test]
+fn names_are_also_looked_up_from_a_conftest_folder() {
+    let f = fixture(&[
+        ("tests/conftest.py", ""),
+        ("tests/helpers.py", ""),
+        ("tests/unit/test_a.py", "import helpers\n"),
+        ("other/helpers.py", ""),
+    ]);
+    let found = f.selection("tests/helpers.py");
+    assert!(!found.fallback);
+    assert_eq!(f.names(&found), rings(&[&["tests/unit/test_a.py"]]));
+    // The copy elsewhere is not on the path of the test, and the name resolves, so no fit.
+    assert!(f.selection("other/helpers.py").fallback);
+}
+
+#[test]
+fn a_name_found_nowhere_fits_every_file_with_that_path() {
+    let f = fixture(&[
+        ("tools/scripts/util.py", ""),
+        (
+            "tests/test_a.py",
+            "import sys\nsys.path.insert(0, 'tools/scripts')\nimport util\n",
+        ),
+        ("a/pkg/mod.py", ""),
+        ("b/pkg/mod.py", ""),
+        ("tests/test_b.py", "from pkg import mod\n"),
+    ]);
+    assert_eq!(
+        f.select("tools/scripts/util.py"),
+        rings(&[&["tests/test_a.py"]])
+    );
+    assert_eq!(f.select("a/pkg/mod.py"), rings(&[&["tests/test_b.py"]]));
+    assert_eq!(f.select("b/pkg/mod.py"), rings(&[&["tests/test_b.py"]]));
+}
+
+#[test]
+fn files_outside_root_take_part_but_tests_come_from_root() {
+    let f = fixture(&[
+        ("service/app.py", ""),
+        ("service/tests/test_a.py", "import bridge\n"),
+        ("service/tests/test_b.py", "import service.app\n"),
+        ("libs/bridge.py", "import service.app\n"),
+        ("other/test_c.py", "import service.app\n"),
+    ]);
+    let selection = select_tests(
+        &f.project_in("service", "service/app.py"),
+        &Settings::default(),
+    )
+    .unwrap();
+    assert!(!selection.fallback);
+    assert_eq!(
+        f.names(&selection),
+        rings(&[&["service/tests/test_b.py"], &["service/tests/test_a.py"]])
+    );
+}
+
+#[test]
+fn a_conftest_above_root_counts() {
+    let f = fixture(&[
+        ("service/app.py", ""),
+        ("service/tests/test_a.py", ""),
+        ("conftest.py", "import service.app\n"),
+        ("other/test_c.py", ""),
+    ]);
+    let selection = select_tests(
+        &f.project_in("service", "service/app.py"),
+        &Settings::default(),
+    )
+    .unwrap();
+    assert!(!selection.fallback);
+    assert_eq!(f.names(&selection), rings(&[&["service/tests/test_a.py"]]));
+}
+
+#[test]
+fn pytest_settings_are_read_between_root_and_the_copy_root() {
+    let f = fixture(&[
+        ("service/app.py", ""),
+        ("service/tests/test_a.py", "import app\n"),
+        ("service/check/check_b.py", "import app\n"),
+        ("pytest.ini", "[pytest]\npython_files = check_*.py\n"),
+    ]);
+    let selection = select_tests(
+        &f.project_in("service", "service/app.py"),
+        &Settings::default(),
+    )
+    .unwrap();
+    assert_eq!(f.names(&selection), rings(&[&["service/check/check_b.py"]]));
+}
+
+#[test]
+fn plugins_from_addopts_count_like_a_conftest_at_root() {
+    for addopts in ["-p myplug", "-pmyplug", "-q -p myplug -x"] {
+        let f = fixture(&[
+            CART,
+            ("myplug.py", "import shop.cart\n"),
+            ("tests/test_a.py", ""),
+            ("pytest.ini", &format!("[pytest]\naddopts = {addopts}\n")),
+        ]);
+        let selection = f.selection("shop/cart.py");
+        assert!(!selection.fallback, "{addopts}");
+        assert_eq!(
+            f.names(&selection),
+            rings(&[&["tests/test_a.py"]]),
+            "{addopts}"
+        );
+    }
+}
+
+#[test]
+fn entry_point_plugins_count_like_a_conftest_at_root() {
+    let f = fixture(&[
+        CART,
+        ("plugs/__init__.py", ""),
+        ("plugs/mine.py", "import shop.cart\n"),
+        ("tests/test_a.py", ""),
+        (
+            "pyproject.toml",
+            "[project]\nname = 'x'\n[project.entry-points.pytest11]\nmine = 'plugs.mine'\nother = 'plugs.nothing:attr'\n",
+        ),
+    ]);
+    let selection = f.selection("shop/cart.py");
+    assert!(!selection.fallback);
+    assert_eq!(f.names(&selection), rings(&[&["tests/test_a.py"]]));
+}
+
+#[test]
+fn a_link_to_a_file_is_the_same_file() {
+    let f = fixture(&[
+        ("real/cart.py", ""),
+        ("shop/__init__.py", ""),
+        ("tests/test_a.py", "import shop.cart\n"),
+        ("tests/test_b.py", "import shop.helper\n"),
+        ("shop/helper.py", "import shop.cart\n"),
+    ]);
+    std::os::unix::fs::symlink(f.root.join("real/cart.py"), f.root.join("shop/cart.py")).unwrap();
+    // Ring 0 as for a direct import, not one step further for the link in between.
+    assert_eq!(
+        f.select("real/cart.py"),
+        rings(&[&["tests/test_a.py"], &["tests/test_b.py"]])
+    );
+}
+
+#[test]
+fn norecursedirs_default_leaves_out_build_copies() {
+    let f = fixture(&[
+        CART,
+        ("tests/test_a.py", "import shop.cart\n"),
+        ("build/lib/tests/test_b.py", "import shop.cart\n"),
+        ("dist/test_c.py", "import shop.cart\n"),
+        (".hidden/test_d.py", "import shop.cart\n"),
+        ("pkg.egg/test_e.py", "import shop.cart\n"),
+    ]);
+    assert_eq!(f.select("shop/cart.py"), rings(&[&["tests/test_a.py"]]));
+}
+
+#[test]
+fn norecursedirs_setting_replaces_the_default() {
+    let f = fixture(&[
+        CART,
+        ("tests/test_a.py", "import shop.cart\n"),
+        ("build/test_b.py", "import shop.cart\n"),
+        ("docs/test_c.py", "import shop.cart\n"),
+        ("pytest.ini", "[pytest]\nnorecursedirs = docs\n"),
+    ]);
+    assert_eq!(
+        f.select("shop/cart.py"),
+        rings(&[&["build/test_b.py", "tests/test_a.py"]])
+    );
+}
+
+#[test]
+fn a_folder_that_is_named_directly_is_entered_whatever_it_is_called() {
+    let f = fixture(&[
+        CART,
+        ("build/test_b.py", "import shop.cart\n"),
+        ("pytest.ini", "[pytest]\ntestpaths = build\n"),
+    ]);
+    assert_eq!(f.select("shop/cart.py"), rings(&[&["build/test_b.py"]]));
+}
+
+#[test]
+fn dash_m_with_a_package_counts_its_main_file() {
+    let f = fixture(&[
+        ("shop/__init__.py", ""),
+        ("shop/__main__.py", ""),
+        ("tests/test_a.py", "ARGS = ['python', '-m', 'shop']\n"),
+        ("tests/test_b.py", "X = ['shop']\n"),
+    ]);
+    assert_eq!(f.select("shop/__main__.py"), rings(&[&["tests/test_a.py"]]));
+    assert_eq!(f.select("shop/__init__.py"), rings(&[&["tests/test_a.py"]]));
+}
+
+#[test]
+fn an_init_file_is_a_test_file_when_a_pattern_matches_it() {
+    let f = fixture(&[
+        CART,
+        ("tests/__init__.py", "import shop.cart\n"),
+        ("tests/test_a.py", ""),
+        (
+            "pytest.ini",
+            "[pytest]\npython_files = __init__.py test_*.py\n",
+        ),
+    ]);
+    assert_eq!(
+        f.select("shop/cart.py"),
+        rings(&[&["tests/__init__.py", "tests/test_a.py"]])
+    );
+}
+
+#[test]
+fn a_file_is_decoded_by_its_coding_line_and_otherwise_read_lossily() {
+    let f = fixture(&[
+        CART,
+        ("shop/other.py", "import shop.cart\n"),
+        ("tests/test_b.py", "import shop.other\n"),
+        ("tests/test_binary.py", ""),
+    ]);
+    let mut latin = b"# -*- coding: latin-1 -*-\nNAME = '".to_vec();
+    latin.push(0xe9);
+    latin.extend_from_slice(b"'\nimport shop.cart\n");
+    fs::write(f.root.join("tests/test_latin.py"), latin).unwrap();
+    let mut bad = b"NAME = '".to_vec();
+    bad.push(0xff);
+    bad.extend_from_slice(b"'\nimport shop.cart\n");
+    fs::write(f.root.join("tests/test_bad_utf8.py"), bad).unwrap();
+    fs::write(f.root.join("tests/test_binary.py"), [0xff, 0xfe, 0x00]).unwrap();
+    assert_eq!(
+        f.select("shop/cart.py"),
+        rings(&[
+            &["tests/test_bad_utf8.py", "tests/test_latin.py"],
+            &["tests/test_b.py", "tests/test_binary.py"]
+        ])
+    );
+}
+
+#[test]
+fn a_string_with_the_path_of_a_python_file_counts() {
+    let f = fixture(&[
+        ("scripts/run.py", ""),
+        ("tests/data/loader.py", ""),
+        (
+            "tests/test_a.py",
+            "import sys\nCMD = [sys.executable, 'scripts/run.py']\n",
+        ),
+        ("tests/test_b.py", "PATH = 'data/loader.py'\n"),
+        ("tests/test_c.py", "PATH = 'scripts/missing.py'\n"),
+    ]);
+    assert_eq!(f.select("scripts/run.py"), rings(&[&["tests/test_a.py"]]));
+    assert_eq!(
+        f.select("tests/data/loader.py"),
+        rings(&[&["tests/test_b.py"]])
+    );
+}
+
+#[test]
+fn a_glob_in_tests_selects_only_test_files_and_a_named_file_always() {
+    let f = fixture(&[
+        CART,
+        ("a/test_1.py", ""),
+        ("a/helper.py", ""),
+        ("b/conftest.py", ""),
+    ]);
+    let glob = Settings {
+        tests: Some(vec!["a/*.py".to_string()]),
+        ..Settings::default()
+    };
+    assert_eq!(
+        f.select_with("shop/cart.py", &glob),
+        rings(&[&["a/test_1.py"]])
+    );
+    let named = Settings {
+        tests: Some(vec!["a/*.py".to_string(), "a/helper.py".to_string()]),
+        ..Settings::default()
+    };
+    assert_eq!(
+        f.select_with("shop/cart.py", &named),
+        rings(&[&["a/helper.py", "a/test_1.py"]])
+    );
+    // A pattern that only matches files that are not test files matches nothing.
+    let none = Settings {
+        tests: Some(vec!["b/*".to_string()]),
+        ..Settings::default()
+    };
+    assert!(select_tests(&f.project("shop/cart.py"), &none).is_err());
+}
+
+#[test]
+fn a_file_nested_too_deep_is_unparsable_and_not_fatal() {
+    let f = fixture(&[
+        CART,
+        ("tests/test_a.py", "import shop.cart\n"),
+        (
+            "tests/test_deep.py",
+            &format!("x = {}1{}\n", "[".repeat(1200), "]".repeat(1200)),
+        ),
+        (
+            "tests/test_chain.py",
+            &format!("import shop.cart\nx = 1{}\n", "+1".repeat(30_000)),
+        ),
+        (
+            "tests/test_calls.py",
+            &format!("x = f{}\n", "()".repeat(30_000)),
+        ),
+    ]);
+    // Unreadable files share the last ring, which here is ring 0.
+    assert_eq!(
+        f.select("shop/cart.py"),
+        rings(&[&[
+            "tests/test_a.py",
+            "tests/test_calls.py",
+            "tests/test_chain.py",
+            "tests/test_deep.py"
+        ]])
     );
 }
