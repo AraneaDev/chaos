@@ -1,8 +1,13 @@
 """Tests for the pure parts of compare_python.py. Run by `cargo test` through tests/bench.rs."""
 
+import argparse
+import ast
+import contextlib
+import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -193,6 +198,251 @@ class Numbers(unittest.TestCase):
         fast = cp.per_mutant(2.0, 20)
         self.assertAlmostEqual(cp.ratio(slow, fast), 5.0)
         self.assertIsNone(cp.ratio(slow, cp.per_mutant(2.0, 0)))
+
+
+def slurp(path, mode="r"):
+    with open(path, mode) as f:
+        return f.read()
+
+
+def test_names(source):
+    """The test functions of a source as the rewriting counts them, for the checks below."""
+    return [name for name, _ in cp.find_tests(ast.parse(source))]
+
+
+SAMPLE = """\
+import pytest
+
+HELPER = 1; OTHER = 2
+
+
+@pytest.fixture
+def thing():
+    return 1
+
+
+def helper_not_a_test():
+    return 2
+
+
+def test_one():
+    assert 1
+
+
+@pytest.mark.parametrize(
+    "x",
+    [1, 2, 3],
+)
+def test_two(x):
+    assert x
+
+
+async def test_three():
+    assert 3
+
+
+class TestBox:
+    value = 5
+
+    def test_four(self):
+        assert 4
+
+    @staticmethod
+    def test_five():
+        assert 5
+
+
+def test_six(): return 6; x = 1
+
+
+if HELPER:
+    def test_seven():
+        assert 7
+"""
+
+
+class KeepEvery(unittest.TestCase):
+    def thin(self, source, n):
+        data = source.encode() if isinstance(source, str) else source
+        new, kept, left = cp.thin_source(data, n)
+        # The result must parse and hold exactly the tests that stay.
+        self.assertEqual(test_names(new.decode("utf-8-sig")), kept)
+        return new.decode("utf-8-sig"), kept, left
+
+    def test_all_seven_are_found_in_file_order_and_nested_helpers_are_not(self):
+        self.assertEqual(
+            test_names(SAMPLE),
+            ["test_one", "test_two", "test_three", "TestBox.test_four", "TestBox.test_five", "test_six", "test_seven"],
+        )
+        nested = "def test_a():\n    def test_inner():\n        pass\n"
+        self.assertEqual(test_names(nested), ["test_a"])
+
+    def test_one_keeps_everything_byte_for_byte(self):
+        new, kept, left = cp.thin_source(SAMPLE.encode(), 1)
+        self.assertEqual(new, SAMPLE.encode())
+        self.assertEqual(len(kept), 7)
+        self.assertEqual(left, [])
+
+    def test_two_keeps_the_first_third_fifth_and_so_on(self):
+        text, kept, left = self.thin(SAMPLE, 2)
+        self.assertEqual(kept, ["test_one", "test_three", "TestBox.test_five", "test_seven"])
+        self.assertEqual(left, ["test_two", "TestBox.test_four", "test_six"])
+        # Everything that is not a test function stays, also the line with two statements.
+        for keep in ("import pytest", "HELPER = 1; OTHER = 2", "def thing():", "def helper_not_a_test():", "value = 5"):
+            self.assertIn(keep, text)
+        # A removed function takes its decorators, also over several lines.
+        self.assertNotIn("parametrize", text)
+        self.assertNotIn("[1, 2, 3]", text)
+        self.assertNotIn("test_six", text)
+
+    def test_three_keeps_the_first_fourth_and_seventh(self):
+        _, kept, left = self.thin(SAMPLE, 3)
+        self.assertEqual(kept, ["test_one", "TestBox.test_four", "test_seven"])
+        self.assertEqual(len(left), 4)
+
+    def test_a_parametrized_function_counts_as_one(self):
+        source = "import pytest\n@pytest.mark.parametrize('x', range(50))\ndef test_a(x): pass\ndef test_b(): pass\n"
+        self.assertEqual(self.thin(source, 2)[1:], (["test_a"], ["test_b"]))
+
+    def test_a_class_without_a_body_gets_pass(self):
+        source = "def test_a():\n    pass\n\nclass TestC:\n    @staticmethod\n    def test_b():\n        pass\n"
+        text, kept, _ = self.thin(source, 2)
+        self.assertEqual(kept, ["test_a"])
+        self.assertIn("class TestC:\n    pass\n", text)
+
+    def test_a_block_under_if_that_loses_all_its_tests_gets_pass(self):
+        source = "def test_a(): pass\nif True:\n    def test_b(): pass\n    def test_c(): pass\nelse:\n    def test_d(): pass\n"
+        text, kept, _ = self.thin(source, 4)
+        self.assertEqual(kept, ["test_a"])
+        self.assertEqual(text.count("pass"), 3)
+        self.assertEqual(text, "def test_a(): pass\nif True:\n    pass\nelse:\n    pass\n")
+
+    def test_a_whole_file_without_tests_left_still_parses(self):
+        text, kept, left = self.thin("def test_a(): pass\ndef test_b(): pass\nX = 1\n", 2)
+        self.assertEqual((kept, left), (["test_a"], ["test_b"]))
+        self.assertIn("X = 1", text)
+
+    def test_byte_order_mark_and_crlf_are_kept(self):
+        raw = SAMPLE.replace("\n", "\r\n").encode()
+        new, kept, left = cp.thin_source(b"\xef\xbb\xbf" + raw, 2)
+        self.assertTrue(new.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(b"\n", new.replace(b"\r\n", b""))
+        self.assertEqual(len(kept), 4)
+        self.assertEqual(len(left), 3)
+        self.assertEqual(test_names(new.decode("utf-8-sig")), kept)
+
+    def test_a_form_feed_and_a_lone_carriage_return_do_not_shift_the_lines(self):
+        source = "def test_a(): pass\n\x0c\ndef test_b():\r    pass\rdef test_c(): pass\n"
+        _, kept, left = self.thin(source, 2)
+        self.assertEqual((kept, left), (["test_a", "test_c"], ["test_b"]))
+
+    def test_a_file_without_a_final_newline_works(self):
+        text, kept, _ = self.thin("def test_a(): pass\ndef test_b():\n    assert 1", 2)
+        self.assertEqual((kept, text), (["test_a"], "def test_a(): pass\n"))
+
+    def test_a_file_that_cannot_be_rewritten_safely_stops(self):
+        for bad in (
+            b"def test_a(:\n",
+            b"# -*- coding: latin-1 -*-\ndef test_a(): pass\ndef test_b(): pass\n",
+            b"def test_a(): pass  # \xff\n",
+        ):
+            with self.assertRaises(cp.SetupError, msg=bad):
+                cp.thin_source(bad, 2)
+
+    def test_per_file_counting_and_nothing_is_written_without_asking(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("a.py", "b.py"):
+                with open(os.path.join(root, name), "w") as f:
+                    f.write("def test_x(): pass\ndef test_y(): pass\ndef test_z(): pass\n")
+            chosen = cp.thin_tests(root, ["a.py", "b.py"], 2, write=False)
+            self.assertEqual(chosen["a.py"]["kept"], ["test_x", "test_z"])
+            self.assertEqual(chosen["b.py"]["kept"], ["test_x", "test_z"])
+            self.assertEqual(chosen["b.py"]["total"], 3)
+            self.assertIn("test_y", slurp(os.path.join(root, "a.py")))
+            cp.thin_tests(root, ["a.py"], 2, write=True)
+            self.assertNotIn("test_y", slurp(os.path.join(root, "a.py")))
+            self.assertIn("test_y", slurp(os.path.join(root, "b.py")))
+
+    def test_a_folder_is_refused_together_with_n_above_one(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.mkdir(os.path.join(root, "tests"))
+            with self.assertRaises(cp.SetupError) as caught:
+                cp.thin_tests(root, ["tests"], 2, write=False)
+            self.assertIn("folder", str(caught.exception))
+
+    def test_a_symlink_is_never_written_through(self):
+        with tempfile.TemporaryDirectory() as root:
+            real = os.path.join(root, "real.py")
+            with open(real, "w") as f:
+                f.write("def test_a(): pass\ndef test_b(): pass\n")
+            os.symlink(real, os.path.join(root, "link.py"))
+            with self.assertRaises(cp.SetupError):
+                cp.thin_tests(root, ["link.py"], 2, write=True)
+            self.assertIn("test_b", slurp(real))
+
+    def test_the_option_is_checked_on_the_command_line(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.mkdir(os.path.join(root, "tests"))
+            for name in ("m.py", "tests/test_a.py"):
+                open(os.path.join(root, name), "w").close()
+            base = [root, "m.py", "--chaos", "c", "--python", "p", "--out", "o"]
+            self.assertEqual(cp.parse_args([*base, "--tests", "tests/test_a.py"]).keep_every, 1)
+            self.assertEqual(cp.parse_args([*base, "--tests", "tests/test_a.py", "--keep-every", "3"]).keep_every, 3)
+            for extra in (["--keep-every", "0", "--tests", "tests/test_a.py"], ["--keep-every", "2", "--tests", "tests"]):
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
+                    cp.parse_args([*base, *extra])
+                self.assertIn("--keep-every", err.getvalue())
+            # A folder is fine while all tests are kept.
+            cp.parse_args([*base, "--tests", "tests"])
+
+    def test_both_tools_get_the_same_file_and_the_project_is_untouched(self):
+        with tempfile.TemporaryDirectory() as root:
+            project = os.path.join(root, "project")
+            os.makedirs(os.path.join(project, "tests"))
+            with open(os.path.join(project, "m.py"), "w") as f:
+                f.write("X = 1\n")
+            original = SAMPLE.replace("\n", "\r\n").encode()
+            with open(os.path.join(project, "tests", "test_m.py"), "wb") as f:
+                f.write(original)
+            args = argparse.Namespace(project=project, file="m.py", tests=["tests/test_m.py"], keep_every=2)
+            work = os.path.join(root, "work")
+            os.mkdir(work)
+            one = cp.new_copy(args, work, "k", False)
+            two = cp.new_copy(args, work, "r", False)
+            read = lambda d: slurp(os.path.join(d, "tests", "test_m.py"), "rb")  # noqa: E731
+            self.assertEqual(read(one), read(two))
+            self.assertNotEqual(read(one), original)
+            self.assertEqual(slurp(os.path.join(project, "tests", "test_m.py"), "rb"), original)
+
+    def test_header_banner_and_file_name(self):
+        selection = {"tests/a.py": {"total": 5, "kept": ["test_a", "T.test_c"], "left_out": ["test_b", "T.test_d", "test_e"]}}
+        lines = cp.selection_header(2, selection)
+        self.assertEqual(lines["keep every"], 2)
+        self.assertEqual(lines["test functions kept"], "tests/a.py 2 of 5")
+        self.assertEqual(lines["test functions left out"], "tests/a.py: test_b, T.test_d, test_e")
+        self.assertEqual(cp.selection_header(1, selection), {})
+
+        result = cp.compare([], [])
+        result.update(cp.keep_fields(2, selection))
+        self.assertTrue(result["counts"])
+        self.assertFalse(result["speed_counts"])
+        text = cp.render_text(lines, result, [], [])
+        self.assertIn("tests were left out on purpose", text)
+        self.assertIn("do not count for the speed target", text)
+        self.assertIn("lines still count", text)
+        self.assertNotIn("DOES NOT COUNT", text)
+        plain = cp.compare([], [])
+        plain.update(cp.keep_fields(1, {}))
+        self.assertTrue(plain["speed_counts"])
+        self.assertNotIn("left out on purpose", cp.render_text({}, plain, [], []))
+
+        data = cp.json_ready(result, lines, [], [])
+        self.assertEqual(data["header"]["test functions kept"], "tests/a.py 2 of 5")
+        self.assertEqual(data["keep_every"], 2)
+        self.assertEqual(data["test_selection"]["tests/a.py"]["left_out"], ["test_b", "T.test_d", "test_e"])
+
+        self.assertEqual(cp.result_base("/o", "pkg/mod.py", "S", 1), "/o/compare-mod-S")
+        self.assertEqual(cp.result_base("/o", "pkg/mod.py", "S", 2), "/o/compare-mod-keep2-S")
 
 
 if __name__ == "__main__":

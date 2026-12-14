@@ -11,9 +11,12 @@ short temporary folder, which is removed afterwards, also on Ctrl-C and on error
 """
 
 import argparse
+import ast
 import datetime
+import io
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -21,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 from collections import Counter
 
 # Chaos keeps its socket path in its sandbox, which has to stay under 100 bytes.
@@ -308,6 +312,187 @@ def chaos_differences(runs):
 
 
 # ---------------------------------------------------------------------------------------
+# Leaving out tests (--keep-every). Both tools get the same rewritten file.
+# ---------------------------------------------------------------------------------------
+
+BOM = b"\xef\xbb\xbf"
+# Lines as Python counts them: \r\n, \r and \n end a line. `str.splitlines` would also split on
+# form feeds and other characters, and shift every line number after them.
+LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+CASE_TYPES = tuple(t for t in (ast.ExceptHandler, getattr(ast, "match_case", None)) if t)
+
+
+def blocks_in(node):
+    """The statement lists directly inside a node: bodies, else branches, handlers, cases."""
+    for _, value in ast.iter_fields(node):
+        if not isinstance(value, list):
+            continue
+        if value and all(isinstance(v, ast.stmt) for v in value):
+            yield value
+        else:
+            for item in value:
+                if isinstance(item, CASE_TYPES):
+                    yield from blocks_in(item)
+
+
+def scan_tests(stmts, prefix, tests, blocks, nested):
+    if nested:
+        blocks.append(stmts)
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # What is inside a function is never a test, whatever it is called.
+            if stmt.name.startswith("test"):
+                tests.append((prefix + stmt.name, stmt))
+        elif isinstance(stmt, ast.ClassDef):
+            scan_tests(stmt.body, f"{prefix}{stmt.name}.", tests, blocks, True)
+        else:
+            for inner in blocks_in(stmt):
+                scan_tests(inner, prefix, tests, blocks, True)
+
+
+def find_tests(tree):
+    """`[(name, node)]` of the test functions in file order: `test*` functions and methods,
+    sync and async, also under `if` or `try` and inside classes."""
+    tests = []
+    scan_tests(tree.body, "", tests, [], False)
+    return sorted(tests, key=lambda t: t[1].lineno)
+
+
+def kept_indexes(count, keep_every):
+    """Positions of the tests that stay: the 1st, then every N after that."""
+    return set(range(0, count, keep_every))
+
+
+def function_span(node, lines):
+    """First and last line (1-based) of a function with its decorators, after checking that
+    nothing else shares those lines."""
+    first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+    last = node.end_lineno
+    head, tail = lines[first - 1], lines[last - 1]
+    start_col = (node.decorator_list[0].col_offset - 1) if node.decorator_list else node.col_offset
+    before = head.encode()[:start_col].decode(errors="replace")
+    after = tail.encode()[node.end_col_offset:].decode(errors="replace")
+    rest = after.strip()
+    if before.strip(" \t") or (rest and not rest.startswith("#")):
+        raise SetupError(f"line {first}: another statement shares the lines of `{node.name}`")
+    if node.decorator_list and not head.lstrip(" \t").startswith("@"):
+        raise SetupError(f"line {first}: the decorator of `{node.name}` does not start its line")
+    return first, last
+
+
+def thin_source(data, keep_every):
+    """`(new bytes, kept names, left out names)`: the file without the test functions that
+    do not stay. Raises SetupError instead of guessing when the file cannot be rewritten
+    safely. Everything but the removed lines stays byte for byte."""
+    bom = data.startswith(BOM)
+    body = data[len(BOM):] if bom else data
+    try:
+        encoding = tokenize.detect_encoding(io.BytesIO(body).readline)[0]
+        text = body.decode("utf-8")
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, UnicodeDecodeError) as error:
+        raise SetupError(f"a test file cannot be read as UTF-8 Python: {type(error).__name__}: {error}")
+    if encoding != "utf-8":
+        raise SetupError(f"a test file declares the encoding {encoding}, only UTF-8 is rewritten")
+    lines = LINE.findall(text)
+    tests = find_tests(tree)
+    keep = kept_indexes(len(tests), keep_every)
+    kept = [name for i, (name, _) in enumerate(tests) if i in keep]
+    left = [name for i, (name, _) in enumerate(tests) if i not in keep]
+    if keep_every == 1 or not left:
+        return data, kept, left
+    removed = {id(node): function_span(node, lines) for i, (_, node) in enumerate(tests) if i not in keep}
+    # A block that loses every statement needs `pass` where its first removed function was.
+    blocks = []
+    scan_tests(tree.body, "", [], blocks, False)
+    pass_at = {}
+    for block in blocks:
+        if all(id(stmt) in removed for stmt in block):
+            first, last = removed[id(block[0])]
+            indent = re.match(r"[ \t]*", lines[first - 1]).group()
+            ending = re.search(r"(\r\n|\r|\n)?$", lines[last - 1]).group()
+            pass_at[first] = f"{indent}pass{ending or chr(10)}"
+    skip = set()
+    for first, last in removed.values():
+        skip.update(range(first, last + 1))
+    out = []
+    for number, line in enumerate(lines, 1):
+        if number in pass_at:
+            out.append(pass_at[number])
+        if number not in skip:
+            out.append(line)
+    new_text = "".join(out)
+    try:
+        again = [name for name, _ in find_tests(ast.parse(new_text))]
+    except (SyntaxError, ValueError) as error:
+        raise SetupError(f"the rewritten test file does not parse: {error}")
+    if again != kept:
+        raise SetupError("the rewritten test file does not hold exactly the tests that should stay")
+    return (BOM if bom else b"") + new_text.encode("utf-8"), kept, left
+
+
+def thin_tests(root, tests, keep_every, write):
+    """Per file given in `tests`: `{total, kept, left_out}`, counted per file. With `write`
+    the files under `root` are rewritten (never the given project: only copies)."""
+    selection = {}
+    real_root = os.path.realpath(root)
+    for entry in tests:
+        path = os.path.join(root, entry)
+        if os.path.isdir(path):
+            raise SetupError(
+                f"`{entry}` is a folder: --keep-every above 1 needs the test files named one by one"
+            )
+        if not os.path.isfile(path):
+            raise SetupError(f"test entry `{entry}` is not a file in {root}")
+        if entry in selection:
+            continue
+        with open(path, "rb") as f:
+            data = f.read()
+        try:
+            new, kept, left = thin_source(data, keep_every)
+        except SetupError as error:
+            raise SetupError(f"{entry}: {error}")
+        selection[entry] = {"total": len(kept) + len(left), "kept": kept, "left_out": left}
+        if write and new != data:
+            # A link would lead out of the copy, into the project.
+            if os.path.islink(path) or not os.path.realpath(path).startswith(real_root + os.sep):
+                raise SetupError(f"`{entry}` is a link, it is not rewritten")
+            mode = os.stat(path).st_mode
+            os.unlink(path)
+            with open(path, "wb") as f:
+                f.write(new)
+            os.chmod(path, mode)
+    return selection
+
+
+def selection_header(keep_every, selection):
+    """The header lines that say how many tests were kept, empty when all of them are."""
+    if keep_every <= 1:
+        return {}
+    return {
+        "keep every": keep_every,
+        "test functions kept": "; ".join(f"{f} {len(s['kept'])} of {s['total']}" for f, s in selection.items()),
+        "test functions left out": "; ".join(
+            f"{f}: {', '.join(s['left_out']) or 'none'}" for f, s in selection.items()
+        ),
+    }
+
+
+def keep_fields(keep_every, selection):
+    """What the result carries about left out tests. The line groups still count, only the
+    speed ratio does not."""
+    fields = {"keep_every": keep_every, "speed_counts": keep_every == 1}
+    if keep_every > 1:
+        fields["test_selection"] = selection
+    return fields
+
+
+def result_base(out, file, stamp, keep_every):
+    keep = f"-keep{keep_every}" if keep_every > 1 else ""
+    return os.path.join(out, f"compare-{os.path.basename(file)[:-3]}{keep}-{stamp}")
+
+
+# ---------------------------------------------------------------------------------------
 # Copies and processes.
 # ---------------------------------------------------------------------------------------
 
@@ -430,6 +615,9 @@ def new_copy(args, work, name, use_git):
     for needed in [args.file, *args.tests]:
         if not os.path.exists(os.path.join(dest, needed)):
             raise SetupError(f"`{needed}` is not in the copy of the project (is it tracked in git?)")
+    if getattr(args, "keep_every", 1) > 1:
+        # One place for both tools, and for the extra per-line runs: the same file everywhere.
+        thin_tests(dest, args.tests, args.keep_every, write=True)
     return dest
 
 
@@ -778,6 +966,15 @@ def render_text(header, result, chaos_runs, cosmic_runs):
             for number, run in enumerate(runs, 1):
                 problems += [f"{name} run {number}: {p}" for p in run["problems"]]
         banner(out, ["THIS RESULT DOES NOT COUNT. Problems:", *[f"  {p}" for p in problems]])
+    if result.get("keep_every", 1) > 1:
+        banner(
+            out,
+            [
+                f"tests were left out on purpose (--keep-every {result['keep_every']}).",
+                "The times do not count for the speed target, the groups of lines do.",
+                "The lines still count as a valid result.",
+            ],
+        )
     if result.get("incomplete"):
         banner(out, [f"INCOMPLETE: {result['incomplete']}. Only the finished runs are shown."])
     failed = probe_failures(result.get("line_probes"))
@@ -949,6 +1146,7 @@ def parse_args(argv):
     parser.add_argument("project", help="the project folder, never written to")
     parser.add_argument("file", help="the audited file, relative to the project folder")
     parser.add_argument("--tests", nargs="+", required=True, help="test files, relative to the project folder")
+    parser.add_argument("--keep-every", type=int, default=1, metavar="N", help="keep test functions 1, N+1, 2N+1 and so on in each test file, in the copies only (default 1, all)")
     parser.add_argument("--runs", type=int, default=3, help="runs per tool (default 3)")
     parser.add_argument("--chaos", required=True, help="the Chaos binary (a release build)")
     parser.add_argument("--python", required=True, help="the interpreter that has the project's packages")
@@ -958,6 +1156,8 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.runs < 1:
         parser.error("--runs must be 1 or more")
+    if args.keep_every < 1:
+        parser.error("--keep-every must be 1 or more")
     args.project = os.path.realpath(args.project)
     args.chaos = os.path.abspath(args.chaos)
     args.python = os.path.abspath(args.python)
@@ -970,6 +1170,10 @@ def parse_args(argv):
         os.path.isabs(t) or ".." in t.split("/") for t in args.tests
     ):
         parser.error("the file and the tests must be inside the project folder")
+    if args.keep_every > 1:
+        folders = [t for t in args.tests if os.path.isdir(os.path.join(args.project, t))]
+        if folders:
+            parser.error(f"--keep-every above 1 needs test files, not folders: {', '.join(folders)}")
     if len(os.path.realpath(args.tmp_base)) > MAX_TMP_BASE:
         parser.error(f"--tmp-base is longer than {MAX_TMP_BASE} characters, Chaos's socket path would be too long")
     return args
@@ -1006,6 +1210,8 @@ def main(argv=None):
 
 
 def run_all(args, work, use_git, randomly, cosmic_version):
+    # Read from the project, which is not written to: the same choice the copies get.
+    selection = thin_tests(args.project, args.tests, args.keep_every, write=False) if args.keep_every > 1 else {}
     pytest_info = probe_pytest(args, work, use_git)
     plugins = ", ".join(f"{n} {'yes' if v else 'no'}" for n, v in pytest_info["plugins"].items())
     header = {
@@ -1021,6 +1227,7 @@ def run_all(args, work, use_git, randomly, cosmic_version):
         "chaos": tool_version(args.chaos),
         "cosmic-ray": cosmic_version,
         "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        **selection_header(args.keep_every, selection),
     }  # fmt: skip
     problems = [f"the times do not compare: {w}" for w in pytest_info["warnings"]]
     if pytest_info["error"]:
@@ -1029,11 +1236,12 @@ def run_all(args, work, use_git, randomly, cosmic_version):
         problems.append(f"cosmic-ray is `{cosmic_version}`, 8.9.0 was meant")
     os.makedirs(args.out, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    base = os.path.join(args.out, f"compare-{os.path.basename(args.file)[:-3]}-{stamp}")
+    base = result_base(args.out, args.file, stamp, args.keep_every)
     chaos_runs, cosmic_runs = [], []
 
     def finish(incomplete=None):
         result = compare(chaos_runs, cosmic_runs)
+        result.update(keep_fields(args.keep_every, selection))
         if problems:
             result["counts"] = False
             result["setup_problems"] = problems
