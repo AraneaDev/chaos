@@ -190,6 +190,7 @@ async fn lists_one_tool_with_its_schema() {
         ["file", "lines", "maxSurvivors", "strings", "timeLimit"]
     );
     assert!(tool["outputSchema"]["properties"]["survivors"].is_object());
+    assert!(tool["outputSchema"]["properties"]["not_reached_mutants"].is_object());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

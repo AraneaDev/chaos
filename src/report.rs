@@ -129,6 +129,9 @@ pub struct Report {
     pub survivors: Vec<Survivor>,
     /// Survivors that are not in `survivors`, because of `max_survivors`.
     pub survivors_hidden: usize,
+    /// The mutants no test reaches, by line. One entry for each of `not_reached`. They are
+    /// not in the text, which only counts them.
+    pub not_reached_mutants: Vec<Unreached>,
     /// Set when the copy of the project could not be deleted: where it is still.
     pub sandbox_left_behind: Option<String>,
 }
@@ -168,6 +171,15 @@ pub struct Survivor {
     pub hint: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Unreached {
+    pub line: u32,
+    pub function: String,
+    pub mutator: Mutator,
+    pub original: String,
+    pub replacement: String,
+}
+
 /// What an audit knew when it ended.
 pub struct Facts<'a> {
     pub file: String,
@@ -199,12 +211,16 @@ impl Report {
         }
         let (mut killed, mut timed_out, mut survived, mut not_reached) = (0, 0, 0, 0);
         let mut missed: Vec<(&Mutant, usize)> = Vec::new();
+        let mut unreached: Vec<&Mutant> = Vec::new();
         let by_id: BTreeMap<u32, &Mutant> = facts.mutants.iter().map(|m| (m.id, m)).collect();
         for (id, outcome) in outcomes {
             match outcome {
                 Outcome::Killed { .. } => killed += 1,
                 Outcome::TimedOut => timed_out += 1,
-                Outcome::NotReached => not_reached += 1,
+                Outcome::NotReached => {
+                    not_reached += 1;
+                    unreached.extend(by_id.get(id));
+                }
                 Outcome::Survived { tests_run } => {
                     survived += 1;
                     if let Some(m) = by_id.get(id) {
@@ -253,6 +269,17 @@ impl Report {
                 hint: hint(m.mutator).to_string(),
             })
             .collect();
+        unreached.sort_by_key(|m| (m.line, m.column, m.id));
+        let not_reached_mutants = unreached
+            .iter()
+            .map(|m| Unreached {
+                line: m.line,
+                function: m.function.clone(),
+                mutator: m.mutator,
+                original: m.original.clone(),
+                replacement: m.replacement.clone(),
+            })
+            .collect();
         let results = facts.results;
         let stopped_at_time_limit = outcomes
             .values()
@@ -282,6 +309,7 @@ impl Report {
             one_worker_reason: results.and_then(|r| r.one_worker_reason.map(str::to_string)),
             survivors,
             survivors_hidden: survived - shown,
+            not_reached_mutants,
             sandbox_left_behind: None,
         }
     }
@@ -516,6 +544,7 @@ mod tests {
                 "total >= 100",
             )],
             survivors_hidden: 9,
+            not_reached_mutants: Vec::new(),
             sandbox_left_behind: None,
         }
     }
@@ -706,5 +735,51 @@ Survived, worst first (10 of 10):
         let lines: Vec<u32> = report.survivors.iter().map(|s| s.line).collect();
         assert_eq!(lines, [3, 9]);
         assert_eq!(report.survivors_hidden, 1);
+    }
+
+    #[test]
+    fn not_reached_mutants_are_listed_by_line_and_not_in_the_text() {
+        let mutants = [
+            mutant(0, Mutator::Number, 9),
+            mutant(1, Mutator::Condition, 3),
+            mutant(2, Mutator::Call, 5),
+        ];
+        let outcomes = BTreeMap::from([
+            (0, Outcome::NotReached),
+            (1, Outcome::NotReached),
+            (2, Outcome::Survived { tests_run: 1 }),
+        ]);
+        let results = Results {
+            outcomes,
+            tests_used: 1,
+            files_used: 1,
+            files_left_out: 0,
+            other_files_not_tried: 0,
+            unreliable_tests: Vec::new(),
+            no_test_loads_file: false,
+            still_running: None,
+            partial: false,
+            workers: 1,
+            one_worker_reason: None,
+        };
+        let report = Report::build(&Facts {
+            file: "a.py".into(),
+            seconds: 1,
+            strings: true,
+            lines: None,
+            max_survivors: 5,
+            mutants: &mutants,
+            skipped: &[],
+            left_out: &[],
+            results: Some(&results),
+        });
+        assert_eq!(report.not_reached, 2);
+        let lines: Vec<u32> = report.not_reached_mutants.iter().map(|m| m.line).collect();
+        assert_eq!(lines, [3, 9]);
+        assert_eq!(report.not_reached_mutants[0].mutator, Mutator::Condition);
+        assert_eq!(report.survivors.len(), 1);
+        let mut without = report.clone();
+        without.not_reached_mutants.clear();
+        assert_eq!(report.text(), without.text());
     }
 }

@@ -55,6 +55,21 @@ fn counts_of(text: &str) -> Vec<u64> {
 }
 
 #[test]
+fn json_lists_the_mutants_that_no_test_reaches() {
+    let project = Project::priced();
+    // No test imports this file, so every mutant in it is not reached.
+    project.write("lonely.py", "def twice(a):\n    return a * 2\n");
+    let (code, json, err) = run(&project, &["audit", "lonely.py", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let listed = json["not_reached_mutants"].as_array().unwrap();
+    assert!(!listed.is_empty(), "{json}");
+    assert_eq!(listed.len() as u64, json["not_reached"].as_u64().unwrap());
+    assert_eq!(listed[0]["line"], 2);
+    assert!(listed[0]["original"].is_string() && listed[0]["replacement"].is_string());
+}
+
+#[test]
 fn json_has_the_same_numbers() {
     let project = Project::priced();
     let (_, text, err) = run(&project, &["audit", "price.py", "--max-survivors", "1"]);

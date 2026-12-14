@@ -26,7 +26,7 @@ chaos audit <file> [--lines 10-40] [--strings] [--max-survivors N] [--time-limit
 - `--strings` also changes string literals. They are left alone by default, because most of those changes are noise.
 - `--max-survivors N` shows at most N survivors. The rest are counted.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
-- `--json` prints the same numbers as structured output.
+- `--json` prints the same numbers as structured output. It also lists the mutants that no test reaches (`not_reached_mutants`, with line, function, mutator and the change), which the text only counts.
 
 Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C and SIGTERM stop the audit and delete the copy.
 
