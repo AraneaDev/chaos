@@ -247,18 +247,28 @@ def side_by_side(left, right, width=None):
     return rows
 
 
+def numprocesses_values(words):
+    """The values given to `-n` / `--numprocesses`, in any spelling: `-n 4`, `-n4`, `-n=4`,
+    `--numprocesses 4`, `--numprocesses=4`. A value is `0` when xdist is switched off."""
+    values = []
+    for i, w in enumerate(words):
+        nxt = words[i + 1] if i + 1 < len(words) else ""
+        if w in ("-n", "--numprocesses"):
+            values.append(nxt or "?")
+        elif w.startswith("--numprocesses="):
+            values.append(w.split("=", 1)[1] or "?")
+        elif w.startswith("-n") and not w.startswith("--") and len(w) > 2:
+            values.append(w[2:].lstrip("=") or "?")
+    return values
+
+
 def pytest_option_warnings(tokens, env_addopts=""):
     """What in the pytest options makes the times of the two tools not comparable."""
     words = list(tokens) + shlex.split(env_addopts or "")
     found = []
     if any(w.startswith("--cov") for w in words):
         found.append("the pytest options turn on coverage (--cov)")
-    parallel = any(
-        w in ("-n", "--numprocesses", "--dist") or w.startswith(("-n=", "--numprocesses", "--dist="))
-        or (w.startswith("-n") and w[2:].isalnum())
-        for w in words
-    )  # fmt: skip
-    if parallel:
+    if any(value not in ("0", "") for value in numprocesses_values(words)):
         found.append("the pytest options run tests in parallel (xdist)")
     return found
 
@@ -429,6 +439,9 @@ def child_env(**extra):
     env = dict(os.environ)
     env.pop("VIRTUAL_ENV", None)
     env["PYTHONHASHSEED"] = "0"
+    # cosmic-ray sets this itself for its test runs, Chaos too. Set for every child so
+    # that the header is true.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.update(extra)
     return env
 
@@ -477,36 +490,59 @@ def run_chaos(args, work, use_git):
         shutil.rmtree(os.path.join(work, "c"), ignore_errors=True)
 
 
+def summarize_probe(report):
+    """What one `--lines N-N` audit says. A report that is partial or lacks a key is an error."""
+    if report["partial"] or report["stopped_at_time_limit"]:
+        raise ValueError("Chaos reported the audit as partial")
+    return {
+        "mutants": report["mutants"],
+        "killed": report["killed"],
+        "timed_out": report["timed_out"],
+        "survived": report["survived"],
+        "not_reached": report["not_reached"],
+        "skipped": report["not_scored"]["total"],
+        "skipped_reasons": report["not_scored"]["reasons"],
+        "survivors": report["survivors"],
+        "not_reached_mutants": report.get("not_reached_mutants", []),
+    }
+
+
+def guarded_probe(probe):
+    """Runs `probe()`. Whatever goes wrong becomes an error for that line and never costs
+    the result of the timed runs. Ctrl-C is not swallowed."""
+    try:
+        return probe()
+    except Exception as error:  # noqa: BLE001
+        return {"error": f"{type(error).__name__}: {error}"}
+
+
+def probe_failures(probes):
+    return sorted(int(line) for line, probe in (probes or {}).items() if "error" in probe)
+
+
+def one_probe(args, dest, env, line):
+    code, out, err, _ = run_process(
+        [args.chaos, "audit", args.file, "--lines", f"{line}-{line}", "--json"], dest, env
+    )
+    if code != 0:
+        raise RuntimeError(f"chaos exited with {code}: {err.strip()[-300:]}")
+    return summarize_probe(json.loads(out))
+
+
 def probe_lines(args, work, use_git, lines):
     """Chaos once per line with `--lines N-N`, outside the timed runs: how many mutants it
     made on that line and what became of them."""
     if not lines:
         return {}
-    dest, env = prepare_chaos(args, work, use_git)
     found = {}
+    dest = None
+    try:
+        dest, env = prepare_chaos(args, work, use_git)
+    except Exception as error:  # noqa: BLE001
+        return {line: {"error": f"{type(error).__name__}: {error}"} for line in lines}
     try:
         for line in lines:
-            code, out, err, _ = run_process(
-                [args.chaos, "audit", args.file, "--lines", f"{line}-{line}", "--json"], dest, env
-            )
-            try:
-                report = json.loads(out) if code == 0 else None
-            except ValueError:
-                report = None
-            if report is None:
-                found[line] = {"error": f"chaos exited with {code}: {err.strip()[-300:]}"}
-                continue
-            found[line] = {
-                "mutants": report["mutants"],
-                "killed": report["killed"],
-                "timed_out": report["timed_out"],
-                "survived": report["survived"],
-                "not_reached": report["not_reached"],
-                "skipped": report["not_scored"]["total"],
-                "skipped_reasons": report["not_scored"]["reasons"],
-                "survivors": report["survivors"],
-                "not_reached_mutants": report.get("not_reached_mutants", []),
-            }
+            found[line] = guarded_probe(lambda line=line: one_probe(args, dest, env, line))
         return found
     finally:
         shutil.rmtree(dest, ignore_errors=True)
@@ -526,7 +562,7 @@ def probe_pytest(args, work, use_git):
         " 'env_addopts': os.environ.get('PYTEST_ADDOPTS', '')}))\n"
     )
     try:
-        env = child_env(PYTHONDONTWRITEBYTECODE="1")
+        env = child_env()
         done, out, err, _ = run_process([args.python, "-c", code], dest, env)
         info = {"addopts": [], "inifile": None, "env_addopts": "", "error": None}
         if done != 0:
@@ -700,6 +736,16 @@ def banner(out, lines):
     out.append("")
 
 
+def write_results(base, header, result, chaos_runs, cosmic_runs):
+    text = render_text(header, result, chaos_runs, cosmic_runs)
+    with open(base + ".txt", "w") as f:
+        f.write(text)
+    with open(base + ".json", "w") as f:
+        json.dump(json_ready(result, header, chaos_runs, cosmic_runs), f, indent=1)
+        f.write("\n")
+    return text
+
+
 def render_probe(add, probe):
     if probe is None:
         return
@@ -732,6 +778,18 @@ def render_text(header, result, chaos_runs, cosmic_runs):
             for number, run in enumerate(runs, 1):
                 problems += [f"{name} run {number}: {p}" for p in run["problems"]]
         banner(out, ["THIS RESULT DOES NOT COUNT. Problems:", *[f"  {p}" for p in problems]])
+    if result.get("incomplete"):
+        banner(out, [f"INCOMPLETE: {result['incomplete']}. Only the finished runs are shown."])
+    failed = probe_failures(result.get("line_probes"))
+    if failed:
+        banner(
+            out,
+            [
+                f"line {n} could not be judged: the extra Chaos run on it failed (see the line below)."
+                for n in failed
+            ]
+            + ["The timed runs above are not affected by this."],
+        )
     if result.get("skipped_over_limit"):
         share = result["chaos"]["middle"]["counts"]["skipped_share"]
         banner(
@@ -970,28 +1028,43 @@ def run_all(args, work, use_git, randomly, cosmic_version):
     if "8.9.0" not in cosmic_version:
         problems.append(f"cosmic-ray is `{cosmic_version}`, 8.9.0 was meant")
     os.makedirs(args.out, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = os.path.join(args.out, f"compare-{os.path.basename(args.file)[:-3]}-{stamp}")
     chaos_runs, cosmic_runs = [], []
-    for number in range(1, args.runs + 1):
-        print(f"run {number} of {args.runs}: Chaos", file=sys.stderr, flush=True)
-        chaos_runs.append(run_chaos(args, work, use_git))
-        print(f"run {number} of {args.runs}: cosmic-ray", file=sys.stderr, flush=True)
-        cosmic_runs.append(run_cosmic(args, work, use_git, randomly))
-    result = compare(chaos_runs, cosmic_runs)
+
+    def finish(incomplete=None):
+        result = compare(chaos_runs, cosmic_runs)
+        if problems:
+            result["counts"] = False
+            result["setup_problems"] = problems
+        if incomplete:
+            result["counts"] = False
+            result["incomplete"] = incomplete
+        return result
+
+    try:
+        for number in range(1, args.runs + 1):
+            print(f"run {number} of {args.runs}: Chaos", file=sys.stderr, flush=True)
+            chaos_runs.append(run_chaos(args, work, use_git))
+            print(f"run {number} of {args.runs}: cosmic-ray", file=sys.stderr, flush=True)
+            cosmic_runs.append(run_cosmic(args, work, use_git, randomly))
+    except BaseException as error:
+        # Keep the runs that are finished, marked as incomplete, then go on failing.
+        why = "interrupted" if isinstance(error, KeyboardInterrupt) else f"{type(error).__name__}: {error}"
+        result = finish(f"{why} after {len(chaos_runs)} Chaos and {len(cosmic_runs)} cosmic-ray runs")
+        try:
+            write_results(base, header, result, chaos_runs, cosmic_runs)
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    result = finish()
+    # The timed result is on disk before the extra runs start, so a failing probe cannot cost it.
+    write_results(base, header, result, chaos_runs, cosmic_runs)
     targets = probe_targets(result)
     if targets:
         print(f"Chaos on {len(targets)} single lines (not timed)", file=sys.stderr, flush=True)
         result["line_probes"] = probe_lines(args, work, use_git, targets)
-    if problems:
-        result["counts"] = False
-        result["setup_problems"] = problems
-    text = render_text(header, result, chaos_runs, cosmic_runs)
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    base = os.path.join(args.out, f"compare-{os.path.basename(args.file)[:-3]}-{stamp}")
-    with open(base + ".txt", "w") as f:
-        f.write(text)
-    with open(base + ".json", "w") as f:
-        json.dump(json_ready(result, header, chaos_runs, cosmic_runs), f, indent=1)
-        f.write("\n")
+    text = write_results(base, header, result, chaos_runs, cosmic_runs)
     sys.stdout.write(text)
     print(f"written: {base}.txt and {base}.json", file=sys.stderr)
     return 0 if result["counts"] else 2

@@ -141,6 +141,32 @@ class Matching(unittest.TestCase):
         self.assertIn("coverage", found)
         self.assertIn("parallel", found)
         self.assertIn("parallel", " ".join(cp.pytest_option_warnings([], "-nauto")))
+
+    def test_zero_processes_is_not_parallel(self):
+        for words in (["-n0"], ["-n", "0"], ["--numprocesses=0"], ["-n=0"], ["--numprocesses", "0"]):
+            self.assertEqual(cp.pytest_option_warnings(words), [], words)
+        for words in (["-n4"], ["-n", "2"], ["--numprocesses=auto"], ["-nauto"]):
+            self.assertTrue(cp.pytest_option_warnings(words), words)
+
+    def test_a_failing_probe_is_an_error_for_that_line_only(self):
+        def boom():
+            raise OSError("no folder")
+
+        self.assertIn("OSError", cp.guarded_probe(boom)["error"])
+        # A report without a key, and a partial one, are errors too.
+        self.assertIn("KeyError", cp.guarded_probe(lambda: cp.summarize_probe({"partial": False, "stopped_at_time_limit": False}))["error"])
+        partial = {"partial": True, "stopped_at_time_limit": False}
+        self.assertIn("partial", cp.guarded_probe(lambda: cp.summarize_probe(partial))["error"])
+        self.assertEqual(cp.guarded_probe(lambda: {"mutants": 1}), {"mutants": 1})
+        self.assertEqual(cp.probe_failures({12: {"error": "x"}, 8: {"mutants": 3}, "20": {"error": "y"}}), [12, 20])
+
+    def test_an_incomplete_result_still_renders_and_names_a_failed_probe(self):
+        result = cp.compare([], [])
+        result["incomplete"] = "interrupted after 0 Chaos and 0 cosmic-ray runs"
+        result["line_probes"] = {7: {"error": "RuntimeError: boom"}}
+        text = cp.render_text({}, result, [], [])
+        self.assertIn("INCOMPLETE", text)
+        self.assertIn("line 7 could not be judged", text)
     def test_verdicts_that_differ_between_runs_are_listed(self):
         def run(verdict):
             return [
