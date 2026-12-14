@@ -147,11 +147,11 @@ impl Chaos {
 
         // A call that is cancelled while it waits never starts. Cancelling comes first when
         // both are ready.
-        let _turn = tokio::select! {
+        let turn = tokio::select! {
             biased;
             () = context.ct.cancelled() => return failure(cancelled()),
             () = self.shutdown.cancelled() => return failure(cancelled()),
-            turn = self.turn.lock() => turn,
+            turn = Arc::clone(&self.turn).lock_owned() => turn,
         };
         if context.ct.is_cancelled() || self.shutdown.is_cancelled() {
             return failure(cancelled());
@@ -170,7 +170,7 @@ impl Chaos {
         };
         // Its own task: a panic in the audit ends only that task, and this call can still
         // answer. The turn is released when this function returns.
-        let mut task = tokio::spawn({
+        let mut task = run_owning_turn(turn, {
             let (user, stop) = (Arc::clone(&self.user), stop.clone());
             async move {
                 audit(request, &user, stop, move |progress| {
@@ -211,6 +211,20 @@ impl Chaos {
             )),
         }
     }
+}
+
+/// Runs `work` in a task that owns the turn. The turn is freed when the work has ended,
+/// also by a panic, and not when the caller stops waiting for it: a dropped call leaves the
+/// audit still ending its tests and deleting its copy, and no other audit, and not the
+/// shutdown, may go on before that is done.
+fn run_owning_turn<T: Send + 'static>(
+    turn: tokio::sync::OwnedMutexGuard<()>,
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::spawn(async move {
+        let _turn = turn;
+        work.await
+    })
 }
 
 fn panic_message(error: tokio::task::JoinError) -> String {
@@ -413,5 +427,38 @@ pub async fn serve(user: UserSettings) -> Result<(), ServeError> {
             () = &mut cleanup => return Ok(()),
             () = signals.next() => eprintln!("chaos: still cleaning up, please wait"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn the_turn_stays_taken_until_the_work_has_ended() {
+        let turn = Arc::new(Mutex::new(()));
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let work = run_owning_turn(Arc::clone(&turn).lock_owned().await, async move {
+            let _ = finished.await;
+        });
+        // The call goes away, as when its handler is dropped.
+        drop(work);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(turn.try_lock().is_err(), "the turn was free during cleanup");
+        finish.send(()).unwrap();
+        let _free = tokio::time::timeout(Duration::from_secs(5), turn.lock())
+            .await
+            .expect("the turn was never freed");
+    }
+
+    #[tokio::test]
+    async fn a_panic_frees_the_turn() {
+        let turn = Arc::new(Mutex::new(()));
+        let work = run_owning_turn(Arc::clone(&turn).lock_owned().await, async {
+            panic!("on purpose");
+        });
+        assert!(work.await.unwrap_err().is_panic());
+        assert!(turn.try_lock().is_ok());
     }
 }
