@@ -2,7 +2,7 @@
 
 use super::trial::{self, Ended, KnownTest};
 use super::{Context, Failure};
-use crate::limits::{Process, Slot, Watch};
+use crate::limits::{Process, Slot, Waiting, Watch};
 use crate::python::instrument::Instrumented;
 use crate::python::session::{Job, JobEnd, Session, SessionError};
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
@@ -87,8 +87,9 @@ impl<'a> Env<'a> {
             return Err(Halt::Deadline);
         }
         let token = self.stop.child_token();
-        let (pytest, before) = session.map_or((None, 0), |s| (Some(s.pytest()), s.memory()));
-        let slot = self.watch.enter(pytest, before, token.clone());
+        let pytest = session.map(Session::pytest);
+        let waiting = session.map_or_else(Waiting::default, |s| s.waiting().clone());
+        let slot = self.watch.enter(pytest, waiting, token.clone());
         let mut halt = None;
         let result = {
             let work = work(token.clone(), &slot);
@@ -251,7 +252,7 @@ impl<'a> Lane<'a> {
 
     /// What the open session uses while it waits.
     pub fn memory(&self) -> u64 {
-        (self.session.as_ref()).map_or(0, |opened| opened.session.memory())
+        (self.session.as_ref()).map_or(0, |opened| opened.session.waiting().memory())
     }
 
     pub fn number(&self) -> usize {
@@ -309,6 +310,11 @@ impl<'a> Lane<'a> {
         let (result, halt) = (run.result, run.halt);
         let took = began.elapsed();
         let start = match result {
+            Err(SessionError::StillRunning { processes }) => {
+                return Err(Halt::Failed(Failure::StillRunning { processes }));
+            }
+            // Also when it seems to have ended in another way, because it was killed.
+            _ if halt == Some(Halt::Memory) => return Err(Halt::Memory),
             Ok(session) => {
                 let session = Box::new(session);
                 self.session = Some(Opened { active, session });
@@ -324,9 +330,6 @@ impl<'a> Lane<'a> {
                 text: error.to_string(),
                 places: Vec::new(),
             },
-            Err(SessionError::StillRunning { processes }) => {
-                return Err(Halt::Failed(Failure::StillRunning { processes }));
-            }
             Err(error) => Start::Failed(error.to_string()),
         };
         Ok((start, took))
@@ -455,6 +458,10 @@ impl<'a> Lane<'a> {
             })
             .await?;
         self.under_load.others_ran |= run.others_ran;
+        if run.halt == Some(Halt::Memory) {
+            // The job was killed, and any other result comes from that.
+            return Err(Halt::Memory);
+        }
         Ok(match run.result {
             JobEnd::Done(result) => {
                 if active == 0 {

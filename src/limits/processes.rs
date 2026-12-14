@@ -21,6 +21,10 @@ impl Process {
         Some(Process { pid, start })
     }
 
+    pub(super) fn kill(self) {
+        self.signal(libc::SIGKILL);
+    }
+
     fn signal(self, number: libc::c_int) {
         // 0 and below would be whole groups, and 1 belongs to the system.
         if self.pid > 1 && self.pid != own_id() {
@@ -62,6 +66,11 @@ pub(super) struct Lister {
 }
 
 impl Lister {
+    /// As `list` gave it the last time.
+    pub fn known(&self) -> &Processes {
+        &self.known
+    }
+
     /// How long an id that was given to another process can go unnoticed.
     const COMPLETE_EVERY: Duration = Duration::from_millis(500);
 
@@ -91,6 +100,15 @@ impl Lister {
 
 /// All descendants of `root`, without itself.
 pub(super) fn below(processes: &Processes, root: libc::pid_t) -> HashSet<libc::pid_t> {
+    below_without(processes, root, &HashSet::new())
+}
+
+/// As `below`, but not those in `without` and below them.
+pub(super) fn below_without(
+    processes: &Processes,
+    root: libc::pid_t,
+    without: &HashSet<libc::pid_t>,
+) -> HashSet<libc::pid_t> {
     let mut children: HashMap<libc::pid_t, Vec<libc::pid_t>> = HashMap::new();
     for (&pid, info) in processes {
         children.entry(info.parent).or_default().push(pid);
@@ -99,7 +117,7 @@ pub(super) fn below(processes: &Processes, root: libc::pid_t) -> HashSet<libc::p
     let mut to_visit = vec![root];
     while let Some(pid) = to_visit.pop() {
         for &child in children.get(&pid).into_iter().flatten() {
-            if child != root && found.insert(child) {
+            if child != root && !without.contains(&child) && found.insert(child) {
                 to_visit.push(child);
             }
         }

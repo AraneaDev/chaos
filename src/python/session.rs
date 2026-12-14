@@ -5,7 +5,7 @@
 
 mod wire;
 
-use crate::limits::{Process, end_strays, end_tree, memory_of};
+use crate::limits::{Process, Waiting, end_strays, end_tree};
 use crate::project::{Project, SetupError};
 use crate::python::instrument::Instrumented;
 use crate::sandbox::{JobFolders, Sandbox};
@@ -166,8 +166,8 @@ pub struct Session {
     known: HashSet<String>,
     /// `<runtime>/s-<n>`.
     folders: JobFolders,
-    /// What pytest used when it had loaded the project.
-    memory: u64,
+    /// As it was when it had loaded the project.
+    waiting: Waiting,
     jobs: Arc<Jobs>,
     /// The connections. Dropping them makes pytest stop itself and everything it started.
     connections: JoinSet<()>,
@@ -290,14 +290,14 @@ impl Session {
         };
 
         let id = pytest.id;
-        let memory = tokio::task::spawn_blocking(move || memory_of(id)).await;
+        let waiting = tokio::task::spawn_blocking(move || Waiting::look(id)).await;
         let mut connections = JoinSet::new();
         let jobs = Jobs::serve(main, listener, &mut connections);
         Ok(Session {
             known: tests.iter().cloned().collect(),
             tests,
             folders,
-            memory: memory.unwrap_or(0),
+            waiting: waiting.unwrap_or_default(),
             jobs,
             connections,
             pytest,
@@ -314,9 +314,9 @@ impl Session {
         self.pytest.id
     }
 
-    /// What pytest and everything it started used when it had loaded the project.
-    pub fn memory(&self) -> u64 {
-        self.memory
+    /// What pytest and everything it started were like when it had loaded the project.
+    pub fn waiting(&self) -> &Waiting {
+        &self.waiting
     }
 
     /// Runs one job. Calls may overlap, every job has its own process. When `stop` is

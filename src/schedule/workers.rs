@@ -2,7 +2,7 @@
 //! load can change is done once more with nothing else running.
 
 use super::first_run::{Seen, plain_job};
-use super::lane::{Env, Halt, Lane, Open};
+use super::lane::{Env, Halt, Lane, Open, UnderLoad};
 use super::mutants::{Tested, in_own_session, in_shared_session};
 use super::trial::{self, Ended, Trial};
 use super::{Board, Failure, Progress, reason};
@@ -220,8 +220,8 @@ pub async fn test_all<'a, P: Fn(Progress)>(
     let work = async |lane: &mut Lane<'a>| -> Result<(), Failure> {
         loop {
             let number = lane.number();
-            // Every time the machine was in danger one worker less goes on.
-            if number > 0 && number + env.watch.in_danger() >= lanes {
+            // Every time there were too many for the memory one worker less goes on.
+            if number > 0 && number + env.watch.too_many() >= lanes {
                 lane.close().await;
                 return Ok(());
             }
@@ -268,9 +268,7 @@ async fn test<P: Fn(Progress)>(
         noticed: None,
     };
     let tested = match tested {
-        Ok(tested) if load.others_ran && (load.too_slow || depends_on_time(&tested.outcome)) => {
-            return Ok(Some(task));
-        }
+        Ok(tested) if can_differ(&tested.outcome, lane.number(), load) => return Ok(Some(task)),
         Err(Halt::Memory) if load.others_ran => return Ok(Some(task)),
         Ok(tested) => tested,
         Err(Halt::Memory) => not_run(reason::NO_MEMORY),
@@ -281,11 +279,15 @@ async fn test<P: Fn(Progress)>(
     Ok(None)
 }
 
-fn depends_on_time(outcome: &Outcome) -> bool {
+/// Whether the first lane can come to another outcome when it runs alone.
+fn can_differ(outcome: &Outcome, lane: usize, load: UnderLoad) -> bool {
     match outcome {
-        Outcome::TimedOut => true,
-        Outcome::NotMeasured { reason } => [reason::NO_JOB, reason::NO_SESSION].contains(reason),
-        _ => false,
+        // Its session may be broken in a way that the one of the first lane is not.
+        Outcome::NotMeasured {
+            reason: reason::NO_JOB | reason::NO_SESSION,
+        } => load.others_ran || lane > 0,
+        Outcome::TimedOut => load.others_ran,
+        _ => load.others_ran && load.too_slow,
     }
 }
 
@@ -348,5 +350,35 @@ mod tests {
         assert_eq!(fitting_copies(0, 1), 0);
         // Where the file system can copy without using space.
         assert_eq!(fitting_copies(0, 0), usize::MAX);
+    }
+
+    #[test]
+    fn failed_session_of_another_lane_is_not_final() {
+        let alone = UnderLoad::default();
+        let others_ran = UnderLoad {
+            others_ran: true,
+            ..alone
+        };
+        let not_measured = |reason| Outcome::NotMeasured { reason };
+        for reason in [reason::NO_JOB, reason::NO_SESSION] {
+            assert!(can_differ(&not_measured(reason), 1, alone), "{reason}");
+            assert!(can_differ(&not_measured(reason), 0, others_ran));
+            assert!(!can_differ(&not_measured(reason), 0, alone));
+        }
+        let test = String::new();
+        assert!(!can_differ(&Outcome::Killed { test }, 1, others_ran));
+        assert!(!can_differ(
+            &not_measured(reason::OTHER_TESTS),
+            1,
+            others_ran
+        ));
+        assert!(can_differ(&Outcome::TimedOut, 1, others_ran));
+        assert!(!can_differ(&Outcome::TimedOut, 1, alone));
+        let too_slow = true;
+        let slow = UnderLoad {
+            too_slow,
+            ..others_ran
+        };
+        assert!(can_differ(&Outcome::Survived { tests_run: 1 }, 1, slow));
     }
 }

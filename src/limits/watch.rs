@@ -1,17 +1,30 @@
 //! Watches the memory of everything that runs, and stops a job before the machine runs out.
 
-use super::processes::{Info, Lister, Processes, below, exact_memory};
-use super::{Machine, ceiling, must_stop_one};
-use std::collections::BTreeMap;
+use super::processes::{Info, Lister, Process, Processes, below, below_without, exact_memory};
+use super::{Machine, end_tree, least_ceiling, must_stop_one};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-/// How often the jobs are looked at. One that fills memory can take several GB per second.
-const JOBS_EVERY: Duration = Duration::from_millis(50);
-/// How often the machine is looked at, which also has other programs.
-const MACHINE_EVERY: Duration = Duration::from_millis(500);
+/// How often the jobs and the machine are looked at. Four jobs that each take 3 GB per
+/// second get 600 MB in this time, more than what has to stay free.
+const USUAL_PAUSE: Duration = Duration::from_millis(50);
+/// The same once there is less than `NEAR` left to give away. Then they get 120 MB.
+const SHORT_PAUSE: Duration = Duration::from_millis(10);
+const NEAR: u64 = 2 * 1024 * 1024 * 1024;
+
+/// How long to wait before another job is stopped that needs no more than usual.
+const STOP_USUAL_EVERY: Duration = Duration::from_millis(500);
+
+fn pause(machine: &Machine) -> Duration {
+    if machine.to_give_away() < NEAR {
+        SHORT_PAUSE
+    } else {
+        USUAL_PAUSE
+    }
+}
 
 /// Knows what runs now, over all workers.
 pub struct Watch<'a> {
@@ -25,22 +38,54 @@ pub struct Watch<'a> {
 struct Running {
     last: u64,
     jobs: BTreeMap<u64, Watched>,
-    /// How many times the machine was in danger while several jobs ran.
-    in_danger: usize,
+    /// How many times there was too little memory for jobs that need no more than usual, or
+    /// for the whole machine, while several ran.
+    too_many: usize,
+    /// When a job was last stopped that needed no more than usual.
+    usual_stopped: Option<Instant>,
 }
 
 struct Watched {
     /// The pytest process, `None` while it has not been started.
     pytest: Option<libc::pid_t>,
-    /// What pytest used before this job.
-    before: u64,
-    ceiling: u64,
-    /// There was already too little memory when it started.
-    began_low: bool,
+    /// The same, for when its id can have been given to another one.
+    loading: Option<Process>,
+    waiting: Waiting,
     used: u64,
+    /// `used` was measured in the exact way.
+    exact: bool,
+    /// What is below pytest and did not wait there before this job.
+    processes: Vec<Process>,
     stop: CancellationToken,
     stopped: bool,
     others_ran: bool,
+}
+
+/// A session that waits for a job.
+#[derive(Debug, Clone, Default)]
+pub struct Waiting {
+    /// What pytest and everything it started use.
+    memory: u64,
+    /// What it started while loading, which a job must leave alone. `None` while it still
+    /// loads.
+    helpers: Option<HashSet<libc::pid_t>>,
+}
+
+impl Waiting {
+    /// Blocking.
+    pub fn look(pytest: libc::pid_t) -> Waiting {
+        let mut lister = Lister::default();
+        let processes = lister.list(&[pytest]);
+        let helpers = below(processes, pytest);
+        Waiting {
+            memory: resident(processes, helpers.iter().chain([&pytest])),
+            helpers: Some(helpers),
+        }
+    }
+
+    pub fn memory(&self) -> u64 {
+        self.memory
+    }
 }
 
 /// A place among what runs, until it is dropped.
@@ -71,14 +116,13 @@ impl<'a> Watch<'a> {
         self.peak.load(Ordering::Relaxed)
     }
 
-    /// Something starts now that `stop` ends. `before` is what `pytest` uses without it.
+    /// Something starts now that `stop` ends, in a session that was `waiting`.
     pub fn enter(
         &self,
         pytest: Option<libc::pid_t>,
-        before: u64,
+        waiting: Waiting,
         stop: CancellationToken,
     ) -> Slot<'_> {
-        let machine = self.machine();
         let mut running = lock(&self.running);
         for other in running.jobs.values_mut() {
             other.others_ran = true;
@@ -90,10 +134,11 @@ impl<'a> Watch<'a> {
             number,
             Watched {
                 pytest,
-                before,
-                ceiling: ceiling(&machine, others + 1, self.peak()),
-                began_low: must_stop_one(&machine),
+                loading: None,
+                waiting,
                 used: 0,
+                exact: false,
+                processes: Vec::new(),
                 stop,
                 stopped: false,
                 others_ran: others > 0,
@@ -105,26 +150,28 @@ impl<'a> Watch<'a> {
         }
     }
 
-    /// How many workers should have stopped because the machine was in danger.
-    pub fn in_danger(&self) -> usize {
-        lock(&self.running).in_danger
+    /// How many workers should have stopped because there is no memory for so many.
+    pub fn too_many(&self) -> usize {
+        lock(&self.running).too_many
     }
 
     /// Watches until it is dropped.
     pub async fn run(&self) {
         let mut lister = Lister::default();
-        let mut looked_at_machine = Instant::now();
+        let mut measured = Instant::now();
         loop {
-            tokio::time::sleep(JOBS_EVERY).await;
-            self.look_at_jobs(&mut lister);
-            if looked_at_machine.elapsed() >= MACHINE_EVERY {
-                looked_at_machine = Instant::now();
-                self.look_at_machine();
+            let machine = self.machine();
+            // Asking for the memory of the machine is cheap, listing the processes less so.
+            if measured.elapsed() >= USUAL_PAUSE || must_stop_one(&machine) {
+                measured = Instant::now();
+                self.measure(&mut lister);
             }
+            self.decide(&machine, |job| job.measure_exactly(&mut lister));
+            tokio::time::sleep(pause(&machine)).await;
         }
     }
 
-    fn look_at_jobs(&self, lister: &mut Lister) {
+    fn measure(&self, lister: &mut Lister) {
         let mut running = lock(&self.running);
         let roots: Vec<_> = running.jobs.values().filter_map(|job| job.pytest).collect();
         if roots.is_empty() {
@@ -132,50 +179,134 @@ impl<'a> Watch<'a> {
         }
         let processes = lister.list(&roots);
         for job in running.jobs.values_mut() {
-            let Some(pytest) = job.pytest else { continue };
-            let pids = tree(processes, pytest);
-            job.used = resident(processes, &pids).saturating_sub(job.before);
-            if job.used > job.ceiling && !job.stopped {
-                // Processes that a test has forked share most of their memory, and were
-                // counted as if they did not.
-                job.used = exact_memory(processes, &pids).saturating_sub(job.before);
-                if job.used > job.ceiling {
-                    job.end();
-                }
-            }
+            job.measure(processes);
         }
     }
 
-    fn look_at_machine(&self) {
-        let machine = self.machine();
+    /// Stops jobs, with what is known about them now. All together they may use what they
+    /// have and what the machine can still give away, and each an equal part of that. The
+    /// parts follow what the other jobs and other programs do.
+    fn decide(&self, machine: &Machine, mut measure_exactly: impl FnMut(&mut Watched)) {
+        let usual = least_ceiling(self.peak());
         let mut running = lock(&self.running);
-        // What was stopped has to be gone before the memory says anything.
-        if !must_stop_one(&machine) || running.jobs.values().any(|job| job.stopped) {
-            return;
+        let Running {
+            jobs,
+            usual_stopped,
+            too_many,
+            ..
+        } = &mut *running;
+        let used: u64 = jobs.values().map(|job| job.used).sum();
+        // Below what has to stay free this is less than they use now.
+        let budget = (machine.available.saturating_add(used)).saturating_sub(machine.threshold());
+        // Nobody knows how soon the memory of stopped jobs comes back. When half of what has
+        // to stay free is gone, waiting for that takes too long. Then everything stops that
+        // does not run alone.
+        let critical = machine.available < machine.threshold() / 2;
+
+        // Also when the others are still ending.
+        let together = jobs.len() > 1;
+        let mut some_stopped = jobs.values().any(|job| job.stopped);
+        let mut one_less = false;
+        let mut left: Vec<&mut Watched> = jobs.values_mut().filter(|job| !job.stopped).collect();
+        left.sort_by_key(|job| job.used);
+        while let Some(largest) = left.pop() {
+            let count = left.len() + 1;
+            let part = budget / count as u64;
+            if critical && together {
+                // Also those that still use little: four of them together can take what is
+                // left before any of them looks suspicious.
+                largest.end();
+                some_stopped = true;
+                one_less = true;
+                continue;
+            }
+            if largest.used <= usual {
+                // Stopping a job that needs no more than the tests do hardly helps, and it
+                // can be another program that takes the memory for a moment. So only one at
+                // a time, and never the last one, because one job may always run.
+                let wait = usual_stopped.is_some_and(|at| at.elapsed() < STOP_USUAL_EVERY);
+                if largest.used > part && count > 1 && !some_stopped && !wait {
+                    *usual_stopped = Some(Instant::now());
+                    largest.end();
+                    one_less = true;
+                }
+                break;
+            }
+            let ceiling = match count {
+                1 if critical => usual,
+                1 => part.max(usual),
+                _ => part,
+            };
+            if largest.used <= ceiling {
+                break;
+            }
+            if !critical && !largest.exact {
+                measure_exactly(largest);
+                if largest.used <= ceiling {
+                    continue;
+                }
+            }
+            largest.end();
+            some_stopped = true;
+            one_less |= count > 1 && must_stop_one(machine);
         }
-        let alone = running.jobs.len() == 1;
-        let largest = running.jobs.values_mut().max_by_key(|job| job.used);
-        // One job may always start. Its ceiling holds in any case.
-        let Some(job) = largest.filter(|job| !(alone && job.began_low)) else {
-            return;
-        };
-        job.end();
-        if !alone {
-            running.in_danger += 1;
-        }
+        *too_many += usize::from(one_less);
     }
 }
 
 impl Watched {
+    fn measure(&mut self, processes: &Processes) {
+        let Some(pytest) = self.pytest else { return };
+        let all = below(processes, pytest);
+        let used = resident(processes, all.iter().chain([&pytest]));
+        self.used = used.saturating_sub(self.waiting.memory);
+        self.exact = false;
+        if let Some(helpers) = &self.waiting.helpers {
+            let own = below_without(processes, pytest, helpers).into_iter();
+            let process = |pid| {
+                let start = processes[&pid].start;
+                Process { pid, start }
+            };
+            self.processes = own.map(process).collect();
+        }
+    }
+
+    /// Processes that a test has forked share most of their memory, and are first counted as
+    /// if they did not.
+    fn measure_exactly(&mut self, lister: &mut Lister) {
+        let Some(pytest) = self.pytest else { return };
+        let processes = lister.known();
+        let mut pids: Vec<_> = below(processes, pytest).into_iter().collect();
+        pids.push(pytest);
+        self.used = exact_memory(processes, &pids).saturating_sub(self.waiting.memory);
+        self.exact = true;
+    }
+
     fn end(&mut self) {
         self.stopped = true;
         self.stop.cancel();
+        // pytest ends the rest of the job, but it may take a while before it gets to that.
+        for process in &self.processes {
+            process.kill();
+        }
+        if let Some(pytest) = self.loading {
+            // It may not react for seconds. This can take a moment.
+            std::thread::spawn(move || {
+                if Process::with_id(pytest.pid) == Some(pytest) {
+                    end_tree(pytest.pid);
+                }
+            });
+        }
     }
 }
 
 impl Slot<'_> {
+    /// A session that is loading has got its process.
     pub fn set_pytest(&self, pid: libc::pid_t) {
-        self.with(|job| job.pytest = Some(pid));
+        self.with(|job| {
+            job.pytest = Some(pid);
+            job.loading = Process::with_id(pid);
+        });
     }
 
     /// Whether it was stopped for its memory.
@@ -209,21 +340,8 @@ fn lock(running: &Mutex<Running>) -> MutexGuard<'_, Running> {
     running.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What `pytest` and everything below it use now. Blocking.
-pub fn memory_of(pytest: libc::pid_t) -> u64 {
-    let mut lister = Lister::default();
-    let processes = lister.list(&[pytest]);
-    resident(processes, &tree(processes, pytest))
-}
-
-fn tree(processes: &Processes, pytest: libc::pid_t) -> Vec<libc::pid_t> {
-    let mut pids: Vec<_> = below(processes, pytest).into_iter().collect();
-    pids.push(pytest);
-    pids
-}
-
-fn resident(processes: &Processes, pids: &[libc::pid_t]) -> u64 {
-    let infos = pids.iter().filter_map(|pid| processes.get(pid));
+fn resident<'a>(processes: &Processes, pids: impl Iterator<Item = &'a libc::pid_t>) -> u64 {
+    let infos = pids.filter_map(|pid| processes.get(pid));
     infos
         .filter(|info: &&Info| !info.ended)
         .map(|info| info.resident)
@@ -254,39 +372,160 @@ mod tests {
         let available = AtomicU64::new(4000 * MB);
         let now = || machine(available.load(Ordering::Relaxed));
         let watch = Watch::new(&now);
-        let small = watch.enter(None, 0, CancellationToken::new());
+        let small = watch.enter(None, Waiting::default(), CancellationToken::new());
         assert!(!small.others_ran());
         let token = CancellationToken::new();
-        let large = watch.enter(None, 0, token.clone());
+        let large = watch.enter(None, Waiting::default(), token.clone());
         assert!(small.others_ran() && large.others_ran());
         set_used(&small, 10 * MB);
-        set_used(&large, 20 * MB);
-        watch.look_at_machine();
+        set_used(&large, 900 * MB);
+        watch.decide(&watch.machine(), |_| {});
         assert!(!large.stopped());
 
-        available.store(100 * MB, Ordering::Relaxed);
-        watch.look_at_machine();
+        available.store(400 * MB, Ordering::Relaxed);
+        watch.decide(&watch.machine(), |_| {});
         assert!(large.stopped() && token.is_cancelled());
-        watch.look_at_machine();
+        watch.decide(&watch.machine(), |_| {});
         assert!(!small.stopped(), "the other one is still ending");
-        assert_eq!(watch.in_danger(), 1);
+        assert_eq!(watch.too_many(), 1);
 
-        // The memory did not come back, so the last one goes as well.
+        // The memory did not come back. The last one goes on while it needs no more than the
+        // tests themselves, because stopping it would not help.
         drop(large);
-        watch.look_at_machine();
+        watch.decide(&watch.machine(), |_| {});
+        assert!(!small.stopped());
+        set_used(&small, 300 * MB);
+        watch.decide(&watch.machine(), |_| {});
         assert!(small.stopped());
-        assert_eq!(watch.in_danger(), 1, "there is no worker to give up");
+        assert_eq!(watch.too_many(), 1, "there is no worker to give up");
     }
 
     #[test]
     fn one_job_may_always_start() {
         let now = || machine(0);
         let watch = Watch::new(&now);
-        let only = watch.enter(None, 0, CancellationToken::new());
-        watch.look_at_machine();
+        let only = watch.enter(None, Waiting::default(), CancellationToken::new());
+        watch.decide(&watch.machine(), |_| {});
         assert!(!only.stopped());
-        let second = watch.enter(None, 0, CancellationToken::new());
-        watch.look_at_machine();
-        assert!(only.stopped() || second.stopped());
+        let second = watch.enter(None, Waiting::default(), CancellationToken::new());
+        set_used(&only, MB);
+        set_used(&second, MB);
+        watch.decide(&machine(400 * MB), |_| {});
+        assert!(only.stopped() != second.stopped());
+    }
+
+    #[test]
+    fn ceilings_follow_what_is_available() {
+        let now = || machine(0);
+        let watch = Watch::new(&now);
+        watch.note_peak(100 * MB);
+        let enter = || watch.enter(None, Waiting::default(), CancellationToken::new());
+        let (one, two) = (enter(), enter());
+        set_used(&one, 900 * MB);
+        set_used(&two, 100 * MB);
+        // 1000 MB to give away and 1000 MB in use: 1000 MB for each.
+        watch.decide(&machine(1512 * MB), |_| {});
+        assert!(!one.stopped());
+        // Another program has taken 900 MB. Nothing was stopped for using too much before.
+        watch.decide(&machine(612 * MB), |_| {});
+        assert!(one.stopped() && !two.stopped());
+        assert_eq!(watch.too_many(), 0, "it used more than the tests need");
+    }
+
+    #[test]
+    fn four_jobs_never_get_more_than_there_is_together() {
+        let now = || machine(0);
+        let watch = Watch::new(&now);
+        // Twice the peak for each would be 800 MB, and there are 500 MB.
+        watch.note_peak(100 * MB);
+        let slots: Vec<Slot> = (0..4)
+            .map(|_| watch.enter(None, Waiting::default(), CancellationToken::new()))
+            .collect();
+        for slot in &slots {
+            set_used(slot, 90 * MB);
+        }
+        set_used(&slots[0], 130 * MB);
+        watch.decide(&machine(612 * MB), |_| {});
+        let stopped: Vec<bool> = slots.iter().map(Slot::stopped).collect();
+        assert_eq!(stopped, [true, false, false, false]);
+        assert_eq!(watch.too_many(), 1, "there is no room for so many");
+    }
+
+    #[test]
+    fn single_job_that_grows_is_stopped() {
+        let now = || machine(0);
+        let watch = Watch::new(&now);
+        watch.note_peak(100 * MB);
+        let only = watch.enter(None, Waiting::default(), CancellationToken::new());
+        for (used, stopped) in [(1000, false), (1500, false), (1501, true)] {
+            set_used(&only, used * MB);
+            watch.decide(&machine((2012 - used) * MB), |_| {});
+            assert_eq!(only.stopped(), stopped, "{used}");
+        }
+    }
+
+    #[test]
+    fn memory_that_processes_share_does_not_stop_a_job() {
+        let now = || machine(0);
+        let watch = Watch::new(&now);
+        watch.note_peak(100 * MB);
+        let only = watch.enter(None, Waiting::default(), CancellationToken::new());
+        set_used(&only, 900 * MB);
+        watch.decide(&machine(500 * MB), |job| job.used = 300 * MB);
+        assert!(!only.stopped());
+    }
+
+    /// What is left at the lowest point when four jobs take 3 GB per second each, from the
+    /// moment that `free` bytes are available. What stopped jobs had never comes back.
+    fn lowest_with_four_fast_jobs(free: u64) -> u64 {
+        /// How long it takes to look and to kill.
+        const DELAY: Duration = Duration::from_millis(3);
+        let now = || machine(free);
+        let watch = Watch::new(&now);
+        watch.note_peak(100 * MB);
+        let slots: Vec<Slot> = (0..4)
+            .map(|_| watch.enter(None, Waiting::default(), CancellationToken::new()))
+            .collect();
+        let per_ms = 3 * 1024 * MB / 1000;
+        let mut used = [0; 4];
+        let mut left = free;
+        let mut time = Duration::ZERO;
+        let mut next = pause(&machine(free));
+        // Half a second after the last one was stopped nothing changes any more.
+        while !slots.iter().all(Slot::stopped) && left > 0 {
+            time += Duration::from_millis(1);
+            let takes = |slot: &Slot| !slot.stopped();
+            for (slot, used) in slots.iter().zip(&mut used) {
+                if takes(slot) {
+                    let more = per_ms.min(left);
+                    left -= more;
+                    *used += more;
+                    set_used(slot, *used);
+                }
+            }
+            if time >= next {
+                let before: Vec<bool> = slots.iter().map(Slot::stopped).collect();
+                let machine = machine(left);
+                watch.decide(&machine, |_| {});
+                next = time + pause(&machine) + DELAY;
+                for (slot, before) in slots.iter().zip(before) {
+                    if slot.stopped() && !before {
+                        left = left.saturating_sub(per_ms * DELAY.as_millis() as u64);
+                    }
+                }
+            }
+        }
+        left
+    }
+
+    #[test]
+    fn four_fast_jobs_never_take_everything() {
+        let lowest = (0..8192)
+            .step_by(64)
+            .map(|more| lowest_with_four_fast_jobs((512 + more) * MB))
+            .min();
+        let lowest = lowest.unwrap() / MB;
+        println!("{lowest} MB left at the lowest");
+        assert!(lowest > 64, "{lowest}");
     }
 }

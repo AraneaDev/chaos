@@ -5,7 +5,7 @@ mod watch;
 
 pub use processes::{Process, stop_tree};
 pub(crate) use processes::{end_strays, end_tree};
-pub use watch::{Slot, Watch, memory_of};
+pub use watch::{Slot, Waiting, Watch};
 
 use crate::config::Settings;
 
@@ -36,6 +36,11 @@ impl Machine {
     fn threshold(&self) -> u64 {
         (512 * MB).max(self.total / 20)
     }
+
+    /// What jobs can still get before one has to stop.
+    fn to_give_away(self) -> u64 {
+        self.available.saturating_sub(self.threshold())
+    }
 }
 
 /// How many jobs can run at once when each needs `peak_per_job`.
@@ -56,15 +61,14 @@ pub fn must_stop_one(m: &Machine) -> bool {
     m.available < m.threshold()
 }
 
-/// How much one job may use when `running` jobs share what there is. `peak` is the most that
-/// a job without a mutant has used, 0 when that is not known yet.
-fn ceiling(m: &Machine, running: usize, peak: u64) -> u64 {
-    /// One job may always start, also when there is hardly any memory left.
-    const LEAST: u64 = 256 * MB;
-    let share = m.available.saturating_sub(m.threshold()) / running.max(1) as u64;
-    share
-        .max(peak.saturating_mul(2))
-        .max(if peak == 0 { LEAST } else { 0 })
+/// How much a job that runs alone may always use. `peak` is the most that a job without a
+/// mutant has used, 0 when that is not known yet.
+fn least_ceiling(peak: u64) -> u64 {
+    if peak == 0 {
+        256 * MB
+    } else {
+        peak.saturating_mul(2)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -290,18 +294,5 @@ mod tests {
         };
         assert!(must_stop_one(&small(511 * MB)));
         assert!(!must_stop_one(&small(512 * MB)));
-    }
-
-    #[test]
-    fn ceiling_shares_what_is_left() {
-        let small = |available| Machine {
-            total: 4 * GB,
-            ..machine(available)
-        };
-        assert_eq!(ceiling(&small(1512 * MB), 2, 100 * MB), 500 * MB);
-        // A job may always use twice what it needs without a mutant.
-        assert_eq!(ceiling(&small(1512 * MB), 2, 400 * MB), 800 * MB);
-        assert_eq!(ceiling(&small(0), 1, 100 * MB), 200 * MB);
-        assert_eq!(ceiling(&small(0), 1, 0), 256 * MB);
     }
 }

@@ -1421,6 +1421,7 @@ async fn results_are_equal_with_one_and_four_workers() {
         let four = sample.audit_by(file, 4).await.without_sandbox();
         assert_eq!(one.results().workers, 1);
         assert!(four.results().workers > 1, "{name}: {:?}", four.result);
+        // Also the names of the tests that killed.
         assert_eq!(without_workers(&one), without_workers(&four), "{name}");
     }
 }
@@ -1538,27 +1539,48 @@ async fn timeout_under_load_is_checked_alone() {
 }
 
 /// A mistake that takes this much memory, never more than 300 MB, and then stays a while.
+/// It tells `SmallMachine` about it.
 fn fills(megabytes: usize, seconds: &str) -> String {
     assert!(megabytes <= 300);
     format!(
         "        blocks = []\n        for _ in range({megabytes} // 10):\n            \
-         blocks.append(b'x' * 10_000_000)\n            time.sleep(0.005)\n        \
+         blocks.append(b'x' * 10_000_000)\n            \
+         open(os.path.join(os.environ['TAKEN'], str(os.getpid())), 'w')\
+         .write(str(len(blocks) * 10))\n            time.sleep(0.005)\n        \
          time.sleep({seconds})\n        assert False"
     )
 }
 
-/// 250 MB more than must stay free.
-fn small_machine() -> Machine {
-    Machine {
-        cores: 8,
-        total: 8 << 30,
-        available: (512 + 250) << 20,
+/// A machine with 250 MB more than must stay free, less what `fills` has taken.
+fn small_machine(sample: &Sample) -> impl Fn() -> Machine + Sync + use<> {
+    let taken = sample.tmp.path().join("taken");
+    fs::create_dir(&taken).unwrap();
+    sample.write(
+        "conftest.py",
+        &format!(
+            "import os\nos.environ['TAKEN'] = {taken:?}\nos.environ['RUNS'] = {:?}\n",
+            sample.tmp.path().join("runs")
+        ),
+    );
+    move || {
+        let files = fs::read_dir(&taken).unwrap().map(|file| file.unwrap());
+        let running = files.filter(|file| Path::new("/proc").join(file.file_name()).exists());
+        let megabytes = running.map(|file| -> u64 {
+            let text = fs::read_to_string(file.path()).unwrap_or_default();
+            text.parse().unwrap_or(0)
+        });
+        Machine {
+            cores: 8,
+            total: 8 << 30,
+            available: (512 + 250_u64).saturating_sub(megabytes.sum()) << 20,
+        }
     }
 }
 
 #[tokio::test]
 async fn job_that_fills_memory_is_stopped() {
     let sample = three_functions(&fills(290, "30"));
+    let small_machine = small_machine(&sample);
     for workers in [1, 2] {
         let run = Run {
             workers: Some(workers),
@@ -1582,10 +1604,7 @@ async fn job_that_takes_more_than_its_share_runs_again_alone() {
                  os.O_WRONLY | os.O_CREAT | os.O_APPEND), b'x')\n";
     let sample = three_functions(&format!("{count}{}", fills(150, "0.4")));
     let runs = sample.tmp.path().join("runs");
-    sample.write(
-        "conftest.py",
-        &format!("import os\nos.environ['RUNS'] = {runs:?}\n"),
-    );
+    let small_machine = small_machine(&sample);
     let run = Run {
         workers: Some(3),
         machine: &small_machine,
@@ -1603,11 +1622,12 @@ async fn first_run_that_fills_memory_is_an_error() {
     let sample = Sample::with(
         "def total(a, b):\n    return a + b\n",
         &format!(
-            "import time\nfrom price import total\n\n\
+            "import os, time\nfrom price import total\n\n\
              def test_total():\n    if total(1, 2):\n{}\n",
             fills(290, "30")
         ),
     );
+    let small_machine = small_machine(&sample);
     let run = Run {
         machine: &small_machine,
         ..Run::default()
@@ -1615,6 +1635,25 @@ async fn first_run_that_fills_memory_is_an_error() {
     let audit = sample.audit_as("price.py", run).await;
     let running = Some("tests/test_price.py::test_total".to_string());
     assert_eq!(audit.failure(), &Failure::NotEnoughMemory { running });
+}
+
+#[tokio::test]
+async fn project_that_fills_memory_while_loading_is_stopped() {
+    let sample = three_functions("        assert False");
+    let small_machine = small_machine(&sample);
+    let test = fs::read_to_string(sample.repo.join("tests/test_price.py")).unwrap();
+    sample.write(
+        "tests/test_price.py",
+        &format!("{test}\nif True:\n{}\n", fills(290, "30")),
+    );
+    let run = Run {
+        machine: &small_machine,
+        ..Run::default()
+    };
+    let audit = sample.audit_as("price.py", run).await;
+    let running = None;
+    assert_eq!(audit.failure(), &Failure::NotEnoughMemory { running });
+    assert!(audit.took < Duration::from_secs(10), "{:?}", audit.took);
 }
 
 #[tokio::test]
@@ -1636,7 +1675,7 @@ async fn machine_in_danger_stops_a_job_that_is_tested_again() {
         Machine {
             cores: 8,
             total: 8 << 30,
-            available: if low { 0 } else { 4 << 30 },
+            available: if low { 400 << 20 } else { 4 << 30 },
         }
     };
     let run = Run {
@@ -1695,7 +1734,7 @@ async fn time_with_one_and_four_workers() {
 // --- Compared with plain pytest -------------------------------------------------------
 
 /// What the tests below audit.
-const COMPARED: [(&str, &str); 8] = [
+const COMPARED: [(&str, &str); 9] = [
     ("basic", "shop/cart.py"),
     ("ledger", "ledger.py"),
     ("leftover_folder", "price.py"),
@@ -1704,6 +1743,7 @@ const COMPARED: [(&str, &str); 8] = [
     ("dies_halfway", "price.py"),
     ("slow_second_ring", "price.py"),
     ("database", "price.py"),
+    ("mixed", "price.py"),
 ];
 
 /// The source with one mutant written straight into it, without switches.
@@ -1829,4 +1869,9 @@ async fn second_ring_that_starts_slowly_gives_what_plain_pytest_gives() {
 #[tokio::test]
 async fn database_in_the_project_gives_what_plain_pytest_gives() {
     compare_with_plain_pytest("database", "price.py", &[]).await;
+}
+
+#[tokio::test]
+async fn many_kinds_of_tests_give_what_plain_pytest_gives() {
+    compare_with_plain_pytest("mixed", "price.py", &[]).await;
 }

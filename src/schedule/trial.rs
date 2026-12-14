@@ -294,9 +294,10 @@ pub fn limit(millis: u64) -> Duration {
 }
 
 /// Tests run by order of size only, and within that in file order. Sorting by the exact time
-/// would give another order, and so another failing test, on every run.
+/// would give another order, and so another failing test, on every run. Up to a second counts
+/// as the same: a test that starts Python takes 50 ms, or 150 when the machine is busy.
 fn speed(millis: u64) -> u32 {
-    millis.max(10).ilog10()
+    millis.max(1000).ilog10()
 }
 
 #[cfg(test)]
@@ -417,17 +418,27 @@ mod tests {
     #[test]
     fn slow_tests_come_last_and_small_differences_do_not_matter() {
         let tests = vec![
-            reaching("slow", 5000),
+            reaching("slow", 15_000),
             reaching("b", 30),
             reaching("a", 2),
-            reaching("c", 400),
+            reaching("c", 1500),
         ];
         let trial = Trial::new(tests, MUTANT, false, false);
         assert_eq!(tests_of(&trial), ["b", "a", "c", "slow"]);
         let Step::Run { limit, .. } = trial.next() else {
             panic!("nothing has run yet");
         };
-        assert_eq!(limit, Duration::from_millis(3 * 5432 + 2000));
+        assert_eq!(limit, Duration::from_millis(3 * 16_532 + 2000));
+    }
+
+    #[test]
+    fn load_during_the_first_run_does_not_change_the_order() {
+        // The first one starts Python. Measured with the machine at rest and busy.
+        for (starts, quick) in [(52, 2), (144, 8), (167, 3)] {
+            let tests = vec![reaching("starts", starts), reaching("quick", quick)];
+            let trial = Trial::new(tests, MUTANT, false, false);
+            assert_eq!(tests_of(&trial), ["starts", "quick"], "{starts} ms");
+        }
     }
 
     #[test]
