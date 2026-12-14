@@ -1,0 +1,194 @@
+//! Runs the steps of an audit in order: locate, settings, project, find, sandbox,
+//! instrument, select, test, report. It prints nothing, so a command and a tool can both
+//! use it.
+
+use crate::config::{UserSettings, load_settings};
+use crate::project::{SetupError, locate, open_project};
+use crate::python::find::{FindError, FindOptions, find_mutants};
+use crate::python::instrument::{DecodeError, decode_source, instrument};
+use crate::python::parse::NoStack;
+use crate::python::select::select_tests;
+use crate::report::{Facts, LineRange, Report};
+use crate::sandbox::Sandbox;
+use crate::schedule::{Context, Failure, Progress, test_mutants};
+use std::ops::RangeInclusive;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// What to audit. Anything that is `None` comes from `chaos.toml`, else the defaults.
+#[derive(Debug, Clone)]
+pub struct AuditRequest {
+    pub file: PathBuf,
+    pub lines: Option<RangeInclusive<u32>>,
+    pub strings: Option<bool>,
+    pub max_survivors: Option<usize>,
+    /// For the whole audit, from its start.
+    pub time_limit: Option<Duration>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AuditError {
+    #[error("{0}")]
+    Setup(#[from] SetupError),
+    #[error("cannot read {}: {source}", .file.display())]
+    Read {
+        file: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{}: {error}", .file.display())]
+    Decode { file: PathBuf, error: DecodeError },
+    #[error("{}: {error}", .file.display())]
+    Find { file: PathBuf, error: FindError },
+    #[error("{0}")]
+    NoStack(#[from] NoStack),
+    #[error("{0}")]
+    Failed(#[from] Failure),
+    #[error("a step of the audit stopped unexpectedly: {0}")]
+    Internal(String),
+}
+
+pub async fn audit(
+    request: AuditRequest,
+    user: &UserSettings,
+    stop: CancellationToken,
+    progress: impl Fn(Progress),
+) -> Result<Report, AuditError> {
+    // The limit covers everything, so the clock starts here.
+    let began = Instant::now();
+    let location = locate(&request.file, user)?;
+    let mut settings = load_settings(&location.root)?;
+    if let Some(strings) = request.strings {
+        settings.strings = strings;
+    }
+    if let Some(max) = request.max_survivors {
+        settings.max_survivors = max;
+    }
+    if let Some(limit) = request.time_limit {
+        settings.time_limit = limit;
+    }
+    let deadline = began + settings.time_limit;
+    let project = blocking({
+        let settings = settings.clone();
+        let user = user.clone();
+        move || open_project(location, &settings, &user)
+    })
+    .await??;
+    let bytes = std::fs::read(&project.file).map_err(|source| AuditError::Read {
+        file: project.file.clone(),
+        source,
+    })?;
+    let source = decode_source(&bytes).map_err(|error| AuditError::Decode {
+        file: project.file.clone(),
+        error,
+    })?;
+    let options = FindOptions {
+        strings: settings.strings,
+        off: settings.mutations_off.clone(),
+        lines: request.lines.clone(),
+    };
+    let found = find_mutants(&source, &options).map_err(|error| AuditError::Find {
+        file: project.file.clone(),
+        error,
+    })?;
+    check(&stop)?;
+
+    let shown = project
+        .file
+        .strip_prefix(&project.root)
+        .unwrap_or(&project.file)
+        .display()
+        .to_string();
+    let lines = request.lines.as_ref().map(|r| LineRange {
+        from: *r.start(),
+        to: *r.end(),
+    });
+    let facts = |results, left_out, seconds| Facts {
+        file: shown.clone(),
+        seconds,
+        strings: settings.strings,
+        lines,
+        max_survivors: settings.max_survivors,
+        mutants: &found.mutants,
+        skipped: &found.skipped,
+        left_out,
+        results,
+    };
+    if found.mutants.is_empty() {
+        // Nothing to switch, so there is nothing to copy or run.
+        progress(Progress { done: 0, total: 0 });
+        return Ok(Report::build(&facts(None, &[], began.elapsed().as_secs())));
+    }
+
+    let sandbox = blocking({
+        let project = project.clone();
+        let exclude = settings.exclude.clone();
+        move || Sandbox::create(&project, &exclude)
+    })
+    .await??;
+    check(&stop)?;
+    let token = random_token();
+    let instrumented = instrument(&source, &found.mutants, &token, sandbox.runtime_dir())?;
+    let selection = blocking({
+        let project = project.clone();
+        let settings = settings.clone();
+        move || select_tests(&project, &settings)
+    })
+    .await??;
+    check(&stop)?;
+
+    let context = Context {
+        project: &project,
+        sandbox: &sandbox,
+        source: &source,
+        instrumented: &instrumented,
+        token: &token,
+        mutants: &found.mutants,
+        selection: &selection,
+        settings: &settings,
+        deadline,
+        machine: &crate::limits::Machine::now,
+    };
+    let results = test_mutants(&context, stop, progress).await?;
+    let report = Report::build(&facts(
+        Some(&results),
+        &instrumented.left_out,
+        began.elapsed().as_secs(),
+    ));
+    // The copy of the project is deleted here, before the caller prints anything.
+    drop(sandbox);
+    Ok(report)
+}
+
+fn check(stop: &CancellationToken) -> Result<(), AuditError> {
+    if stop.is_cancelled() {
+        return Err(Failure::Cancelled.into());
+    }
+    Ok(())
+}
+
+/// Runs `work` where it may block. It is always waited for, so what it makes is dropped
+/// here and never left behind when the audit is cancelled.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, AuditError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| AuditError::Internal(e.to_string()))
+}
+
+/// Tells the changed file's code apart from anything a project could print by chance.
+fn random_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 8];
+    let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
+    if read.is_err() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        bytes = (now ^ u128::from(std::process::id())).to_le_bytes()[..8]
+            .try_into()
+            .unwrap_or([7; 8]);
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}

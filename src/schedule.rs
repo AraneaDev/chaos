@@ -349,7 +349,7 @@ impl<P: Fn(Progress)> Board<P> {
 }
 
 /// Why a mutant has no outcome.
-mod reason {
+pub(crate) mod reason {
     pub const NO_TEST: &str = "no test that works by itself";
     pub const NO_RESULT: &str = "a test gave no result";
     pub const NO_JOB: &str = "its tests could not be started";

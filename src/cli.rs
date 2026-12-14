@@ -1,0 +1,151 @@
+//! `chaos audit`: reads the arguments, shows progress and prints the report. The audit
+//! itself is in `audit.rs`.
+
+use crate::audit::{AuditRequest, audit};
+use crate::config::load_user_settings;
+use crate::schedule::Progress;
+use clap::{Parser, Subcommand};
+use std::ffi::OsString;
+use std::io::{IsTerminal, Write};
+use std::ops::RangeInclusive;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Parser)]
+#[command(name = "chaos", version, about = "Mutation testing for Python")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Change one Python file in small ways and see whether the tests notice
+    Audit(AuditArgs),
+}
+
+#[derive(clap::Args)]
+struct AuditArgs {
+    /// The Python file to audit
+    file: PathBuf,
+    /// Only mutate these lines, as 10-40 or 12
+    #[arg(long, value_parser = parse_lines)]
+    lines: Option<RangeInclusive<u32>>,
+    /// Also mutate string literals
+    #[arg(long)]
+    strings: bool,
+    /// Show at most this many survivors
+    #[arg(long, value_name = "N")]
+    max_survivors: Option<usize>,
+    /// Stop after this many seconds, for the whole audit
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    time_limit: Option<u64>,
+    /// Print the report as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+fn parse_lines(text: &str) -> Result<RangeInclusive<u32>, String> {
+    let number = |part: &str| match part.trim().parse::<u32>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!("`{part}` is not a line number of 1 or more")),
+    };
+    let (from, to) = match text.split_once('-') {
+        Some((from, to)) => (number(from)?, number(to)?),
+        None => (number(text)?, number(text)?),
+    };
+    if from > to {
+        return Err(format!("{from} is after {to}"));
+    }
+    Ok(from..=to)
+}
+
+pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            // Help and version go to stdout with 0. Wrong arguments mean the audit could not
+            // run, which is 1 like every other reason.
+            let _ = error.print();
+            return ExitCode::from(u8::from(error.use_stderr()));
+        }
+    };
+    let Command::Audit(args) = cli.command;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    match runtime {
+        Ok(runtime) => runtime.block_on(run_audit(args)),
+        Err(error) => fail(&format!("cannot start the runtime: {error}")),
+    }
+}
+
+fn fail(message: &str) -> ExitCode {
+    eprintln!("chaos: {message}");
+    ExitCode::from(1)
+}
+
+async fn run_audit(args: AuditArgs) -> ExitCode {
+    let working_dir = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(error) => return fail(&format!("cannot find the current folder: {error}")),
+    };
+    let user = match load_user_settings(&working_dir) {
+        Ok(user) => user,
+        Err(error) => return fail(&error.to_string()),
+    };
+    // Ctrl-C and SIGTERM end the audit the same way, so the copy is deleted either way.
+    let stop = CancellationToken::new();
+    let (Ok(mut interrupt), Ok(mut terminate)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
+        return fail("cannot listen for Ctrl-C");
+    };
+    let on_signal = stop.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        on_signal.cancel();
+    });
+
+    let request = AuditRequest {
+        file: args.file,
+        lines: args.lines,
+        strings: args.strings.then_some(true),
+        max_survivors: args.max_survivors,
+        time_limit: args.time_limit.map(Duration::from_secs),
+    };
+    let show = std::io::stderr().is_terminal();
+    let result = audit(request, &user, stop, |progress: Progress| {
+        if show {
+            eprint!("\r{} of {} mutants done", progress.done, progress.total);
+            let _ = std::io::stderr().flush();
+        }
+    })
+    .await;
+    if show {
+        eprint!("\r\x1b[K");
+    }
+    match result {
+        Ok(report) => {
+            let text = if args.json {
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            } else {
+                report.text()
+            };
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(text.as_bytes());
+            if args.json {
+                let _ = out.write_all(b"\n");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(&error.to_string()),
+    }
+}

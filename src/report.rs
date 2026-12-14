@@ -1,0 +1,684 @@
+//! Turns the outcomes of an audit into a score, a text and structured output.
+//!
+//! Both forms come from the same `Report`, so they never disagree about a number.
+
+use crate::mutant::{Mutant, Mutator, Outcome, Skipped};
+use crate::python::instrument::LeftOut;
+use crate::schedule::{Results, reason};
+use schemars::JsonSchema;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+/// Worst first: the mutators whose survival says most about the tests come first.
+const ORDER: [Mutator; 14] = [
+    Mutator::Condition,
+    Mutator::Equality,
+    Mutator::Boundary,
+    Mutator::Logic,
+    Mutator::Return,
+    Mutator::Block,
+    Mutator::Arithmetic,
+    Mutator::Call,
+    Mutator::Assignment,
+    Mutator::Branch,
+    Mutator::Boolean,
+    Mutator::Number,
+    Mutator::Collection,
+    Mutator::String,
+];
+
+/// The one hint for each mutator. Fixed text: nothing here is guessed from the code.
+fn hint(mutator: Mutator) -> &'static str {
+    match mutator {
+        Mutator::Condition => "No test depends on this condition being true or false.",
+        Mutator::Equality => "No test tells equal values from different ones here.",
+        Mutator::Boundary => "No test uses a value exactly on this limit.",
+        Mutator::Logic => "No test needs both sides of this and/or.",
+        Mutator::Return => "No test checks the value this returns.",
+        Mutator::Block => "No test notices when this code does not run.",
+        Mutator::Arithmetic => "No test checks the result of this calculation.",
+        Mutator::Call => "No test notices when this call is left out.",
+        Mutator::Assignment => "No test checks the value stored here.",
+        Mutator::Branch => "No test takes this branch and checks what follows.",
+        Mutator::Boolean => "No test depends on this being True or False.",
+        Mutator::Number => "No test depends on this exact number.",
+        Mutator::Collection => "No test depends on what this collection holds.",
+        Mutator::String => "No test checks this text.",
+    }
+}
+
+fn name(mutator: Mutator) -> &'static str {
+    match mutator {
+        Mutator::Arithmetic => "arithmetic",
+        Mutator::Boundary => "boundary",
+        Mutator::Equality => "equality",
+        Mutator::Logic => "logic",
+        Mutator::Condition => "condition",
+        Mutator::Boolean => "boolean",
+        Mutator::Number => "number",
+        Mutator::Assignment => "assignment",
+        Mutator::Return => "return",
+        Mutator::Call => "call",
+        Mutator::Block => "block",
+        Mutator::Branch => "branch",
+        Mutator::Collection => "collection",
+        Mutator::String => "string",
+    }
+}
+
+fn rank(mutator: Mutator) -> usize {
+    ORDER
+        .iter()
+        .position(|m| *m == mutator)
+        .unwrap_or(ORDER.len())
+}
+
+/// Caught divided by caught plus missed, rounded down, so that 100 means nothing was
+/// missed. `None` when no outcome counts, which is not the same as 0 or 100.
+pub fn score(outcomes: &[Outcome]) -> Option<u8> {
+    let mut caught = 0u64;
+    let mut missed = 0u64;
+    for outcome in outcomes {
+        match outcome {
+            Outcome::Killed { .. } | Outcome::TimedOut => caught += 1,
+            Outcome::Survived { .. } | Outcome::NotReached => missed += 1,
+            Outcome::NotMeasured { .. } | Outcome::NotRun { .. } => {}
+        }
+    }
+    let scored = caught + missed;
+    (scored > 0).then(|| u8::try_from(caught * 100 / scored).unwrap_or(100))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Report {
+    /// Relative to the project folder.
+    pub file: String,
+    /// Absent when nothing could be scored.
+    pub score: Option<u8>,
+    /// Every mutant that was found, scored or not.
+    pub mutants: usize,
+    /// The whole audit, from the start.
+    pub seconds: u64,
+    pub killed: usize,
+    pub timed_out: usize,
+    pub survived: usize,
+    pub not_reached: usize,
+    pub not_scored: NotScored,
+    /// Whether string literals were mutated.
+    pub strings: bool,
+    /// Set when only these lines were audited.
+    pub lines: Option<LineRange>,
+    /// Test files that were run for the mutants.
+    pub test_files_used: usize,
+    /// Test files that can load the file and were not used.
+    pub test_files_left_out: usize,
+    /// Test files that do not seem to load the file and were not tried.
+    pub test_files_not_tried: usize,
+    pub no_test_loads_file: bool,
+    /// The audit stopped before every result was in.
+    pub partial: bool,
+    /// The partial result is because of the time limit, not of something else.
+    pub stopped_at_time_limit: bool,
+    pub unreliable_tests: Vec<String>,
+    /// The test that was running when there was no more time for other test files.
+    pub still_running: Option<String>,
+    pub workers: usize,
+    pub one_worker_reason: Option<String>,
+    /// The survivors that are shown, worst first.
+    pub survivors: Vec<Survivor>,
+    /// Survivors that are not in `survivors`, because of `max_survivors`.
+    pub survivors_hidden: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct LineRange {
+    pub from: u32,
+    pub to: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct NotScored {
+    pub total: usize,
+    /// Places Chaos found and could not write a switch for.
+    pub could_not_be_switched: usize,
+    pub not_measured: usize,
+    pub not_run: usize,
+    /// Why, for each kind and reason.
+    pub reasons: Vec<ReasonCount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ReasonCount {
+    /// `could not be switched`, `not measured` or `not run`.
+    pub kind: String,
+    pub reason: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Survivor {
+    pub line: u32,
+    pub function: String,
+    pub mutator: Mutator,
+    pub original: String,
+    pub replacement: String,
+    pub hint: String,
+}
+
+/// What an audit knew when it ended.
+pub struct Facts<'a> {
+    pub file: String,
+    pub seconds: u64,
+    pub strings: bool,
+    pub lines: Option<LineRange>,
+    pub max_survivors: usize,
+    pub mutants: &'a [Mutant],
+    pub skipped: &'a [Skipped],
+    pub left_out: &'a [LeftOut],
+    /// `None` when there was nothing to test, so no test ran.
+    pub results: Option<&'a Results>,
+}
+
+impl Report {
+    pub fn build(facts: &Facts<'_>) -> Report {
+        let empty = BTreeMap::new();
+        let outcomes = facts.results.map_or(&empty, |r| &r.outcomes);
+        let left_out: BTreeSet<u32> = facts.left_out.iter().map(|l| l.id).collect();
+        let mut reasons: BTreeMap<(&str, String), usize> = BTreeMap::new();
+        let mut count = |kind: &'static str, reason: &str| {
+            *reasons.entry((kind, reason.to_string())).or_default() += 1;
+        };
+        for skipped in facts.skipped {
+            count(SWITCH, skipped.reason);
+        }
+        for l in facts.left_out {
+            count(SWITCH, l.reason);
+        }
+        let (mut killed, mut timed_out, mut survived, mut not_reached) = (0, 0, 0, 0);
+        let mut missed: Vec<(&Mutant, usize)> = Vec::new();
+        let by_id: BTreeMap<u32, &Mutant> = facts.mutants.iter().map(|m| (m.id, m)).collect();
+        for (id, outcome) in outcomes {
+            match outcome {
+                Outcome::Killed { .. } => killed += 1,
+                Outcome::TimedOut => timed_out += 1,
+                Outcome::NotReached => not_reached += 1,
+                Outcome::Survived { tests_run } => {
+                    survived += 1;
+                    if let Some(m) = by_id.get(id) {
+                        missed.push((m, *tests_run));
+                    }
+                }
+                // Already counted from `left_out`, with its own reason.
+                Outcome::NotMeasured { .. } if left_out.contains(id) => {}
+                Outcome::NotMeasured { reason } => count(NOT_MEASURED, reason),
+                Outcome::NotRun { reason } => count(NOT_RUN, reason),
+            }
+        }
+        let all: Vec<Outcome> = outcomes.values().cloned().collect();
+        let reasons: Vec<ReasonCount> = reasons
+            .into_iter()
+            .map(|((kind, reason), count)| ReasonCount {
+                kind: kind.to_string(),
+                reason,
+                count,
+            })
+            .collect();
+        let of_kind = |kind: &str| {
+            reasons
+                .iter()
+                .filter(|r| r.kind == kind)
+                .map(|r| r.count)
+                .sum()
+        };
+        let not_scored = NotScored {
+            total: reasons.iter().map(|r| r.count).sum(),
+            could_not_be_switched: of_kind(SWITCH),
+            not_measured: of_kind(NOT_MEASURED),
+            not_run: of_kind(NOT_RUN),
+            reasons,
+        };
+        missed.sort_by_key(|(m, _)| (rank(m.mutator), m.line, m.column, m.id));
+        let shown = missed.len().min(facts.max_survivors);
+        let survivors = missed[..shown]
+            .iter()
+            .map(|(m, _)| Survivor {
+                line: m.line,
+                function: m.function.clone(),
+                mutator: m.mutator,
+                original: m.original.clone(),
+                replacement: m.replacement.clone(),
+                hint: hint(m.mutator).to_string(),
+            })
+            .collect();
+        let results = facts.results;
+        let stopped_at_time_limit = outcomes
+            .values()
+            .any(|o| matches!(o, Outcome::NotRun { reason } if *reason == reason::TIME_UP))
+            || results.is_some_and(|r| r.partial && not_scored.not_run == 0);
+        Report {
+            file: facts.file.clone(),
+            score: score(&all),
+            mutants: outcomes.len() + facts.skipped.len(),
+            seconds: facts.seconds,
+            killed,
+            timed_out,
+            survived,
+            not_reached,
+            not_scored,
+            strings: facts.strings,
+            lines: facts.lines,
+            test_files_used: results.map_or(0, |r| r.files_used),
+            test_files_left_out: results.map_or(0, |r| r.files_left_out),
+            test_files_not_tried: results.map_or(0, |r| r.other_files_not_tried),
+            no_test_loads_file: results.is_some_and(|r| r.no_test_loads_file),
+            partial: results.is_some_and(|r| r.partial),
+            stopped_at_time_limit,
+            unreliable_tests: results.map_or_else(Vec::new, |r| r.unreliable_tests.clone()),
+            still_running: results.and_then(|r| r.still_running.clone()),
+            workers: results.map_or(0, |r| r.workers),
+            one_worker_reason: results.and_then(|r| r.one_worker_reason.map(str::to_string)),
+            survivors,
+            survivors_hidden: survived - shown,
+        }
+    }
+
+    /// The text for a person or an agent. Every number in it is in the structured output too.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        let score = self
+            .score
+            .map_or_else(|| "no score".to_string(), |s| format!("score {s}"));
+        let _ = writeln!(
+            out,
+            "{}   {score}   {} mutants   {}s",
+            self.file, self.mutants, self.seconds
+        );
+        let reached = if self.test_files_not_tried > 0 {
+            "the tests that ran"
+        } else {
+            "any test"
+        };
+        let _ = writeln!(
+            out,
+            "{} caught, {} timed out, {} survived, {} not reached by {reached}",
+            self.killed, self.timed_out, self.survived, self.not_reached
+        );
+        self.not_scored_lines(&mut out);
+        if self.test_files_used > 0 || self.test_files_left_out > 0 {
+            let _ = write!(out, "Used {}.", files(self.test_files_used));
+            if self.test_files_left_out > 0 {
+                let more = self.test_files_left_out;
+                let _ = write!(out, " {more} more can load this file and were not used.");
+            }
+            out.push('\n');
+        }
+        self.extra_lines(&mut out);
+        self.survivor_lines(&mut out);
+        out
+    }
+
+    fn not_scored_lines(&self, out: &mut String) {
+        let n = &self.not_scored;
+        let off = if self.strings {
+            ""
+        } else {
+            "String mutations are off."
+        };
+        if n.total == 0 {
+            if !off.is_empty() {
+                let _ = writeln!(out, "{off}");
+            }
+            return;
+        }
+        let parts: Vec<String> = [
+            (n.could_not_be_switched, SWITCH),
+            (n.not_measured, NOT_MEASURED),
+            (n.not_run, NOT_RUN),
+        ]
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, kind)| format!("{count} {kind}"))
+        .collect();
+        let _ = write!(out, "{} not scored: {}.", n.total, parts.join(", "));
+        if !off.is_empty() {
+            let _ = write!(out, " {off}");
+        }
+        out.push('\n');
+        // The unexpected kinds say why. Places that cannot be switched are routine.
+        for r in n.reasons.iter().filter(|r| r.kind != SWITCH) {
+            let _ = writeln!(out, "  {} {}: {}", r.count, r.kind, r.reason);
+        }
+    }
+
+    fn extra_lines(&self, out: &mut String) {
+        if let Some(lines) = self.lines {
+            let _ = writeln!(out, "Only lines {}-{} were audited.", lines.from, lines.to);
+        }
+        if self.partial {
+            let why = if self.stopped_at_time_limit {
+                "stopped at the time limit"
+            } else {
+                "stopped early"
+            };
+            let not_run = self.not_scored.not_run;
+            if not_run > 0 {
+                let _ = writeln!(out, "Partial: {why}, {not_run} mutants not run.");
+            } else {
+                let _ = writeln!(out, "Partial: {why}, so some results are not checked.");
+            }
+        }
+        if let Some(test) = &self.still_running {
+            let _ = writeln!(
+                out,
+                "No time for the other test files: {test} was still running."
+            );
+        }
+        if self.test_files_not_tried > 0 {
+            let _ = writeln!(
+                out,
+                "{} that do not seem to load this file were not tried.",
+                files(self.test_files_not_tried)
+            );
+        }
+        if self.no_test_loads_file {
+            out.push_str("No test loads this file.\n");
+        } else if self.killed + self.timed_out == 0 && self.score.is_some() {
+            out.push_str("Nothing was caught. Check that the tests assert something.\n");
+        }
+        if !self.unreliable_tests.is_empty() {
+            let n = self.unreliable_tests.len();
+            let word = if n == 1 { "test" } else { "tests" };
+            let _ = writeln!(
+                out,
+                "Left out {n} unreliable {word}: {}",
+                self.unreliable_tests.join(", ")
+            );
+        }
+        if let Some(why) = &self.one_worker_reason {
+            let _ = writeln!(out, "Ran on 1 worker: {why}.");
+        }
+        if self.score.is_none() {
+            out.push_str("No score: there was nothing to test.\n");
+        }
+    }
+
+    fn survivor_lines(&self, out: &mut String) {
+        if self.survived == 0 {
+            return;
+        }
+        let shown = self.survivors.len();
+        let _ = write!(
+            out,
+            "\nSurvived, worst first ({shown} of {}):\n",
+            self.survived
+        );
+        let lines: Vec<String> = self
+            .survivors
+            .iter()
+            .map(|s| format!("line {}", s.line))
+            .collect();
+        let width = |f: fn(&Survivor) -> usize| self.survivors.iter().map(f).max().unwrap_or(0);
+        let (w_line, w_fn) = (
+            lines.iter().map(String::len).max().unwrap_or(0),
+            width(|s| s.function.chars().count()),
+        );
+        let w_kind = width(|s| name(s.mutator).len());
+        for (s, line) in self.survivors.iter().zip(&lines) {
+            let _ = writeln!(
+                out,
+                " {line:<w_line$}  {:<w_fn$}   {:<w_kind$}   {}  ->  {}",
+                s.function,
+                name(s.mutator),
+                s.original,
+                s.replacement
+            );
+            let _ = writeln!(out, "          {}", s.hint);
+        }
+    }
+}
+
+const SWITCH: &str = "could not be switched";
+const NOT_MEASURED: &str = "not measured";
+const NOT_RUN: &str = "not run";
+
+fn files(n: usize) -> String {
+    let word = if n == 1 { "test file" } else { "test files" };
+    format!("{n} {word}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mutant::{Place, Span};
+
+    fn killed() -> Outcome {
+        Outcome::Killed { test: "t".into() }
+    }
+
+    fn survivor(line: u32, mutator: Mutator, original: &str, replacement: &str) -> Survivor {
+        Survivor {
+            line,
+            function: "apply_discount".into(),
+            mutator,
+            original: original.into(),
+            replacement: replacement.into(),
+            hint: hint(mutator).into(),
+        }
+    }
+
+    fn full() -> Report {
+        Report {
+            file: "src/pricing.py".into(),
+            score: Some(78),
+            mutants: 62,
+            seconds: 21,
+            killed: 41,
+            timed_out: 2,
+            survived: 10,
+            not_reached: 2,
+            not_scored: NotScored {
+                total: 7,
+                could_not_be_switched: 7,
+                not_measured: 0,
+                not_run: 0,
+                reasons: vec![ReasonCount {
+                    kind: SWITCH.into(),
+                    reason: "x".into(),
+                    count: 7,
+                }],
+            },
+            strings: false,
+            lines: None,
+            test_files_used: 3,
+            test_files_left_out: 12,
+            test_files_not_tried: 0,
+            no_test_loads_file: false,
+            partial: false,
+            stopped_at_time_limit: false,
+            unreliable_tests: Vec::new(),
+            still_running: None,
+            workers: 1,
+            one_worker_reason: None,
+            survivors: vec![survivor(
+                42,
+                Mutator::Boundary,
+                "total > 100",
+                "total >= 100",
+            )],
+            survivors_hidden: 9,
+        }
+    }
+
+    #[test]
+    fn score_rounds_down() {
+        let mut outcomes = vec![killed(); 199];
+        outcomes.push(Outcome::Survived { tests_run: 1 });
+        assert_eq!(score(&outcomes), Some(99));
+        outcomes.pop();
+        assert_eq!(score(&outcomes), Some(100));
+    }
+
+    #[test]
+    fn no_score_without_results() {
+        assert_eq!(score(&[]), None);
+    }
+
+    #[test]
+    fn not_measured_is_not_scored() {
+        let outcomes = [
+            Outcome::NotMeasured { reason: "r" },
+            Outcome::NotRun { reason: "r" },
+        ];
+        assert_eq!(score(&outcomes), None);
+        let with_one = [outcomes[0].clone(), killed(), Outcome::NotReached];
+        assert_eq!(score(&with_one), Some(50));
+        assert_eq!(score(&[Outcome::TimedOut, Outcome::NotReached]), Some(50));
+    }
+
+    #[test]
+    fn full_layout() {
+        let mut report = full();
+        for line in 50..59 {
+            report
+                .survivors
+                .push(survivor(line, Mutator::Number, "1", "2"));
+        }
+        report.survivors_hidden = 0;
+        let mut expected = String::from(
+            "\
+src/pricing.py   score 78   62 mutants   21s
+41 caught, 2 timed out, 10 survived, 2 not reached by any test
+7 not scored: 7 could not be switched. String mutations are off.
+Used 3 test files. 12 more can load this file and were not used.
+
+Survived, worst first (10 of 10):
+ line 42  apply_discount   boundary   total > 100  ->  total >= 100
+          No test uses a value exactly on this limit.
+",
+        );
+        for line in 50..59 {
+            expected.push_str(&format!(
+                " line {line}  apply_discount   number     1  ->  2\n          {}\n",
+                hint(Mutator::Number)
+            ));
+        }
+        assert_eq!(report.text(), expected);
+    }
+
+    #[test]
+    fn partial_line() {
+        let mut report = full();
+        report.partial = true;
+        report.stopped_at_time_limit = true;
+        report.not_scored.not_run = 14;
+        report.not_scored.total = 21;
+        let text = report.text();
+        assert!(text.contains("Partial: stopped at the time limit, 14 mutants not run.\n"));
+    }
+
+    #[test]
+    fn hidden_survivors_are_counted() {
+        let mut report = full();
+        report.survived = 34;
+        report.survivors = vec![survivor(1, Mutator::Number, "1", "2"); 20];
+        report.survivors_hidden = 14;
+        assert!(report.text().contains("Survived, worst first (20 of 34):"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["survivors_hidden"], 14);
+        assert_eq!(json["survived"], 34);
+    }
+
+    #[test]
+    fn claims_no_more_than_was_run() {
+        let mut report = full();
+        report.test_files_not_tried = 4;
+        let text = report.text();
+        assert!(text.contains("2 not reached by the tests that ran"));
+        assert!(text.contains("4 test files that do not seem to load this file were not tried."));
+        assert!(!text.contains("any test"));
+    }
+
+    #[test]
+    fn nothing_to_test_has_no_score() {
+        let mut report = full();
+        report.score = None;
+        report.survived = 0;
+        report.survivors.clear();
+        let text = report.text();
+        assert!(text.starts_with("src/pricing.py   no score   "));
+        assert!(text.contains("No score: there was nothing to test."));
+        assert!(!text.contains("Survived, worst first"));
+    }
+
+    fn mutant(id: u32, mutator: Mutator, line: u32) -> Mutant {
+        Mutant {
+            id,
+            mutator,
+            line,
+            column: 1,
+            function: "f".into(),
+            original: "a".into(),
+            replacement: "b".into(),
+            span: Span { start: 0, end: 1 },
+            place: Place::Expression,
+        }
+    }
+
+    #[test]
+    fn build_counts_every_kind_and_orders_survivors() {
+        let mutants = [
+            mutant(0, Mutator::Number, 1),
+            mutant(1, Mutator::Condition, 9),
+            mutant(2, Mutator::Condition, 3),
+            mutant(3, Mutator::Call, 4),
+        ];
+        let skipped = [Skipped {
+            line: 5,
+            mutator: Mutator::Block,
+            reason: "shared line",
+        }];
+        let left_out = [LeftOut {
+            id: 3,
+            reason: "too deep",
+        }];
+        let outcomes = BTreeMap::from([
+            (0, Outcome::Survived { tests_run: 1 }),
+            (1, Outcome::Survived { tests_run: 1 }),
+            (2, Outcome::Survived { tests_run: 1 }),
+            (3, Outcome::NotMeasured { reason: "too deep" }),
+        ]);
+        let results = Results {
+            outcomes,
+            tests_used: 1,
+            files_used: 1,
+            files_left_out: 0,
+            other_files_not_tried: 0,
+            unreliable_tests: Vec::new(),
+            no_test_loads_file: false,
+            still_running: None,
+            partial: false,
+            workers: 1,
+            one_worker_reason: None,
+        };
+        let report = Report::build(&Facts {
+            file: "a.py".into(),
+            seconds: 1,
+            strings: true,
+            lines: None,
+            max_survivors: 2,
+            mutants: &mutants,
+            skipped: &skipped,
+            left_out: &left_out,
+            results: Some(&results),
+        });
+        assert_eq!(report.mutants, 5);
+        assert_eq!(report.not_scored.total, 2);
+        assert_eq!(report.not_scored.could_not_be_switched, 2);
+        assert_eq!(report.not_scored.not_measured, 0);
+        assert_eq!(report.score, Some(0));
+        let lines: Vec<u32> = report.survivors.iter().map(|s| s.line).collect();
+        assert_eq!(lines, [3, 9]);
+        assert_eq!(report.survivors_hidden, 1);
+    }
+}
