@@ -52,7 +52,13 @@ def _read_job():
 
 
 def _job_above():
-    for pid in (os.getpgrp(), os.getppid()):
+    places = [os.getpgrp()]
+    parent = os.getppid()
+    # The waiting pytest process is also the parent of what has lost its own, and then says
+    # nothing about the job.
+    if not os.path.exists(os.path.join(_JOBS, f"{parent}-adopts")):
+        places.append(parent)
+    for pid in places:
         try:
             with open(os.path.join(_JOBS, str(pid)), encoding="utf-8") as file:
                 return file.read()

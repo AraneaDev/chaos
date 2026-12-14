@@ -872,12 +872,12 @@ async fn jobs_end_when_the_pytest_process_is_killed() {
         pids
     });
     assert!(matches!(end, JobEnd::Failed { .. }), "{end:?}");
-    wait_until_gone(&pids[1..3]).await;
-    // SAFETY: as above.
-    unsafe { libc::kill(pids[3], libc::SIGKILL) };
     let end = end_of(&session, 0, &["test_quick"]).await;
     assert!(matches!(end, JobEnd::Failed { .. }), "{end:?}");
     session.close().await;
+    // Nobody else can end the one in a session of its own.
+    assert!(!pids[2..].iter().any(|&pid| alive(pid)));
+    wait_until_gone(&pids).await;
 }
 
 fn numbers(text: &str) -> Vec<i32> {
@@ -925,10 +925,8 @@ async fn cancelled_job_is_stopped_with_its_group() {
     };
     assert_eq!(finished, []);
     let pids = numbers(&pids);
-    wait_until_gone(&pids[1..3]).await;
-    // Task 8 stops whole process trees. Until then this one is the test's to clean up.
-    // SAFETY: a plain system call on a process this test has started.
-    unsafe { libc::kill(pids[3], libc::SIGKILL) };
+    // Also the one in a session of its own.
+    wait_until_gone(&pids[1..]).await;
     assert!(alive(pids[0]), "the session goes on");
     assert!(run(&session, 0, &["test_quick"]).await.tests[0].passed);
     session.close().await;
@@ -944,9 +942,7 @@ async fn dropped_run_and_closed_session_leave_nothing_running() {
         end = end_of(&session, 0, &["test_endless"]) => panic!("{end:?}"),
         pids = wait_for_file(&path) => numbers(&pids),
     };
-    wait_until_gone(&first[1..3]).await;
-    // SAFETY: a plain system call on a process this test has started.
-    unsafe { libc::kill(first[3], libc::SIGKILL) };
+    wait_until_gone(&first[1..]).await;
 
     // The second one is still running when the session goes, with nobody to cancel it.
     fs::remove_file(&path).unwrap();
@@ -961,6 +957,182 @@ async fn dropped_run_and_closed_session_leave_nothing_running() {
     wait_until_gone(&second).await;
 }
 
+/// Starts a process the way a daemon does: in its own session, and its parent has ended.
+/// Without its environment nothing but its place in the system shows where it came from.
+#[cfg(target_os = "linux")]
+const DETACH: &str = r#"
+import os, time
+
+def detach(command=("sleep", "600")):
+    read, write = os.pipe()
+    if os.fork() == 0:
+        os.setsid()
+        if os.fork() == 0:
+            os.write(write, str(os.getpid()).encode())
+            os.execvpe(command[0], command, {"PATH": os.environ["PATH"]})
+        os._exit(0)
+    os.wait()
+    return int(os.read(read, 20))
+"#;
+#[cfg(not(target_os = "linux"))]
+const DETACH: &str = "";
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_in_its_own_session_is_gone_after_the_job() {
+    let world = Files::with_tests(&format!(
+        "{DETACH}{}",
+        r#"
+import shop.cart
+
+def test_detach():
+    with open("pids.new", "w") as file:
+        print(detach(), detach(), file=file)
+    os.rename("pids.new", "pids")
+
+def test_detached_process_that_ends_leaves_no_trace():
+    pid = detach(("true",))
+    end = time.monotonic() + 5
+    while os.path.exists(f"/proc/{pid}"):
+        assert time.monotonic() < end, "nobody asks for its exit code"
+        time.sleep(0.01)
+
+def test_dies_after_detaching():
+    test_detach()
+    os._exit(1)
+"#
+    ))
+    .world();
+    let session = world.start().await;
+    let path = world.sandboxed("pids");
+    for test in ["test_detach", "test_dies_after_detaching"] {
+        end_of(&session, 0, &[test]).await;
+        let pids = numbers(&fs::read_to_string(&path).unwrap());
+        assert_eq!(pids.len(), 2);
+        assert!(!pids.iter().any(|&pid| alive(pid)), "after {test}");
+        fs::remove_file(&path).unwrap();
+    }
+    let result = run(
+        &session,
+        0,
+        &["test_detached_process_that_ends_leaves_no_trace"],
+    )
+    .await;
+    assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    session.close().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn detached_python_keeps_the_mutant_of_its_job() {
+    let world = Files::with_tests(&format!(
+        "{DETACH}{}",
+        r#"
+import sys
+import shop.cart
+
+CODE = "from shop.cart import Cart; c = Cart(); c.add('pen', 2); open('told', 'w').write(str(c.total()))"
+
+def test_detached():
+    command = (sys.executable, "-c", CODE)
+    if os.fork() == 0:
+        os.setsid()
+        if os.fork() == 0:
+            time.sleep(0.1)
+            os.execv(sys.executable, command)
+        os._exit(0)
+    os.wait()
+    end = time.monotonic() + 10
+    while not os.path.exists("told") or not open("told").read():
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    told = open("told").read()
+    os.remove("told")
+    assert told == "2"
+"#
+    ))
+    .world();
+    let session = world.start().await;
+    let result = run(&session, 0, &[]).await;
+    assert_eq!(failed(&result), [""; 0], "{result:#?}");
+    assert!(!contains_all(&result.loading, &world.ids_in("Cart.total")));
+    assert!(contains_all(
+        &test(&result, "test_detached").reached,
+        &world.ids_in("Cart.total")
+    ));
+    let result = run(&session, world.total_mutant(), &[]).await;
+    assert_eq!(failed(&result), ["test_detached"]);
+    assert!(!result.lost_process);
+    session.close().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn processes_from_loading_survive_a_job_and_end_with_the_session() {
+    let world = Files::with_tests(&format!(
+        "{DETACH}{}",
+        r#"
+import subprocess
+import shop.cart
+
+# One with its parent, and one like a server that puts itself in the background.
+PIDS = [subprocess.Popen(["sleep", "600"]).pid, detach()]
+
+def test_they_are_there():
+    with open("pids", "w") as file:
+        print(*PIDS, detach(), file=file)
+    for pid in PIDS:
+        os.kill(pid, 0)
+"#
+    ))
+    .world();
+    let session = world.start().await;
+    let mut pids = Vec::new();
+    for _ in 0..3 {
+        assert_eq!(failed(&run(&session, 0, &[]).await), [""; 0]);
+        pids = numbers(&fs::read_to_string(world.sandboxed("pids")).unwrap());
+        assert!(alive(pids[0]) && alive(pids[1]), "they are of the session");
+        assert!(!alive(pids[2]), "this one is of the job");
+    }
+    session.close().await;
+    assert!(!pids.iter().any(|&pid| alive(pid)));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_that_forks_while_it_is_killed_leaves_none() {
+    // Each generation starts the next one in a session of its own and ends, 400 at most.
+    let world = Files::with_tests(
+        r#"
+import os, time
+import shop.cart
+
+def test_chain():
+    log = os.open("pids", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+    if os.fork() == 0:
+        for _ in range(400):
+            os.setsid()
+            os.write(log, f"{os.getpid()} ".encode())
+            time.sleep(0.005)
+            if os.fork():
+                os._exit(0)
+        time.sleep(20)
+        os._exit(0)
+    time.sleep(0.05)
+"#,
+    )
+    .world();
+    let session = world.start().await;
+    assert_eq!(failed(&run(&session, 0, &[]).await), [""; 0]);
+    let path = world.sandboxed("pids");
+    let pids = numbers(&fs::read_to_string(&path).unwrap());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(numbers(&fs::read_to_string(&path).unwrap()), pids);
+    assert!(pids.len() > 1 && pids.len() < 400, "{}", pids.len());
+    assert!(!pids.iter().any(|&pid| alive(pid)));
+    session.close().await;
+}
+
 /// Set to `job` or `loading` in the process that holds a session.
 const HOLDER: &str = "CHAOS_TEST_HOLDER";
 
@@ -971,7 +1143,14 @@ async fn holds_a_session() {
     let Ok(moment) = std::env::var(HOLDER) else {
         return;
     };
-    let files = Files::with_tests(ENDLESS);
+    let files = Files::with_tests(&if moment == "orphan" {
+        format!(
+            "{DETACH}{}",
+            ENDLESS.replace("*(p.pid", "detach(), *(p.pid")
+        )
+    } else {
+        ENDLESS.to_string()
+    });
     if moment == "loading" {
         files.write("conftest.py", HANGS);
     }
@@ -990,6 +1169,12 @@ async fn holds_a_session() {
 #[tokio::test]
 async fn kill_dash_nine_during_a_job_leaves_nothing_running() {
     kill_dash_nine("job", 4).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn kill_dash_nine_ends_a_process_whose_parent_is_gone() {
+    kill_dash_nine("orphan", 5).await;
 }
 
 #[tokio::test]

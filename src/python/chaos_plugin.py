@@ -7,6 +7,7 @@ switched on. Messages are lines of JSON over a Unix socket.
 
 import atexit
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -21,6 +22,7 @@ import time
 import traceback
 import warnings
 from pathlib import Path
+from typing import NamedTuple
 
 import chaos_imports
 import chaos_runtime
@@ -65,81 +67,247 @@ def _clean(text):
 
 # Process ids of the running jobs, with the number of each job.
 _jobs = {}
+# What was started while loading, and what that has started since: ids, with the start time
+# of each. A job must leave these alone.
+_own = {}
+# Whether processes whose parent has ended come to this one. See `_adopt_processes`.
+_adopts = False
+
+# How long processes that were killed get to disappear. Chaos puts the project back after
+# that, and one that is being killed can still finish a write. Chaos waits longer than this,
+# see `JOB_END_TIME` in `session.rs`.
+_END_TIME = 2
 
 
-def _parents():
-    """Every process on the system with its parent."""
+class _Process(NamedTuple):
+    parent: int
+    group: int
+    start: object
+    # It does nothing any more, but nobody has asked for its exit code. Those stay for ever
+    # in a container without an init process.
+    ended: bool
+
+
+def _processes():
+    """Every process on the system, by its id."""
     found = {}
     if os.path.isdir("/proc/self"):
         for name in os.listdir("/proc"):
             if name.isdigit():
                 with contextlib.suppress(OSError, ValueError, IndexError):
-                    with open(f"/proc/{name}/stat", "rb") as file:
-                        # The program name before the last bracket can hold anything.
-                        found[int(name)] = int(file.read().rpartition(b")")[2].split()[1])
-    else:
-        listing = subprocess.run(
-            ["/bin/ps", "-A", "-o", "pid=,ppid="], stdout=subprocess.PIPE, check=False
-        )
-        for line in listing.stdout.splitlines():
-            pid, parent = line.split()
-            found[int(pid)] = int(parent)
+                    found[int(name)] = _read_process(name)
+        return found
+    listing = subprocess.Popen(
+        ["/bin/ps", "-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="], stdout=subprocess.PIPE
+    )
+    for line in listing.communicate()[0].splitlines():
+        pid, parent, group, state, start = line.split(None, 4)
+        if int(pid) != listing.pid:
+            ended = state.startswith(b"Z")
+            found[int(pid)] = _Process(int(parent), int(group), start, ended)
     return found
 
 
-def _kill(kill, pid):
+def _read_process(pid):
+    with open(f"/proc/{pid}/stat", "rb") as file:
+        # The program name before the last bracket can hold anything.
+        fields = file.read().rpartition(b")")[2].split()
+    # The first thread of a process can have ended before the others.
+    ended = fields[0] in (b"Z", b"X") and int(fields[17]) <= 1
+    return _Process(int(fields[1]), int(fields[2]), int(fields[19]), ended)
+
+
+def _below(processes, root, without=()):
+    """The ids of all descendants of `root`, but not those in `without` and below them."""
+    children = {}
+    for pid, process in processes.items():
+        children.setdefault(process.parent, []).append(pid)
+    found = set()
+    to_visit = [root]
+    while to_visit:
+        for child in children.get(to_visit.pop(), ()):
+            if child != root and child not in found and child not in without:
+                found.add(child)
+                to_visit.append(child)
+    return found
+
+
+def _kill(kill, pid, number=signal.SIGKILL):
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        kill(pid, signal.SIGKILL)
+        kill(pid, number)
 
 
-def _end_group(group):
-    """Kills a process group and tells whether it is gone, after at most 2 seconds."""
-    _kill(os.killpg, group)
-    # Chaos puts the project back after this, and a process that is being killed can still
-    # finish a write. Chaos waits longer than this, see `JOB_END_TIME` in `session.rs`.
-    end = time.monotonic() + 2
-    while True:
-        try:
-            os.killpg(group, 0)
-        except (ProcessLookupError, PermissionError):
-            # macOS gives the second one when only ended processes are left.
-            return True
-        if time.monotonic() > end:
-            return not _has_running(group)
-        time.sleep(0.002)
+def _signal(pid, process, number=signal.SIGKILL):
+    """Signals this process, and never one that has got the same id since."""
+    if not hasattr(os, "pidfd_open"):
+        _kill(os.kill, pid, number)
+        return
+    try:
+        handle = os.pidfd_open(pid)
+    except OSError as error:
+        if error.errno != errno.ESRCH:
+            _kill(os.kill, pid, number)
+        return
+    try:
+        with contextlib.suppress(OSError):
+            if _read_process(pid).start == process.start:
+                signal.pidfd_send_signal(handle, number)
+    finally:
+        os.close(handle)
 
 
-def _has_running(group):
-    """Whether a group has more than ended processes that nobody has asked the exit code of.
+def _adopt_processes():
+    """Makes Linux give this process every descendant whose own parent has ended.
 
-    Those stay for ever in a container without an init process, and write nothing.
+    Without this they go to process 1, and nothing tells where they came from.
     """
-    if not os.path.isdir("/proc/self/task"):
-        return True
-    for pid in filter(str.isdigit, os.listdir("/proc")):
-        with contextlib.suppress(OSError, ValueError):
-            with open(f"/proc/{pid}/stat", "rb") as file:
-                state, _, member_of = file.read().rpartition(b")")[2].split()[:3]
-            # The first thread of a process can have ended before the others.
-            ended = state in b"ZX" and len(os.listdir(f"/proc/{pid}/task")) <= 1
-            if int(member_of) == group and not ended:
-                return True
+    global _adopts
+    become_subreaper = 36
+    _adopts = _prctl(become_subreaper, 1, 0, 0, 0) == 0
+
+
+def _find_prctl():
+    """The system call `prctl` of Linux, or something that fails where it is missing."""
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(ImportError, OSError, AttributeError):
+            import ctypes
+
+            return ctypes.CDLL(None).prctl
+    return lambda *_: -1
+
+
+# Looked up once, because a forked child may not be able to load a library.
+_prctl = _find_prctl()
+
+
+def _collect_ended(processes, spared=()):
+    """Asks for the exit codes of child processes, as process 1 would. Tells whether any
+    had ended.
+
+    Then a new look is needed: such a process can have started another one just before its
+    end, after the list was made.
+    """
+    me = os.getpid()
+    found = False
+    for pid, process in processes.items():
+        if process.parent == me and process.ended and pid not in spared:
+            with contextlib.suppress(ChildProcessError):
+                found |= os.waitpid(pid, os.WNOHANG)[0] == pid
+    return found
+
+
+def _has_ended_child():
+    with contextlib.suppress(ChildProcessError):
+        return os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
     return False
+
+
+def _note_own(processes):
+    """Notes everything below this process as its own. Only while no job runs."""
+    _own.clear()
+    _own.update((pid, processes[pid].start) for pid in _below(processes, os.getpid()))
+
+
+def _left_by(group, number, processes):
+    """The processes of a job that has ended."""
+    spared = {
+        pid for pid, start in _own.items() if pid in processes and processes[pid].start == start
+    }
+    spared.update(_jobs)
+    if _jobs:
+        # Those of another job can be here as well. What does not tell whose it is goes with
+        # the last job.
+        for pid, process in processes.items():
+            if process.parent == os.getpid() and process.group != group:
+                if not _is_started_by(pid, number):
+                    spared.add(pid)
+    found = _below(processes, os.getpid(), spared)
+    # Where this process does not adopt, they are no longer below it.
+    found.update(
+        pid for pid, process in processes.items() if process.group == group and pid not in spared
+    )
+    return {pid: processes[pid] for pid in found if not processes[pid].ended}
+
+
+def _is_started_by(pid, number):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as file:
+            return os.fsencode(os.path.join(_SESSION, f"j{number}", "")) in file.read()
+    except OSError:
+        return False
+
+
+def _end_group(group, number):
+    """Ends what a job has left, also outside its group, after the job itself has ended.
+
+    Returns the ids of what is still there after some time.
+    """
+    end = time.monotonic() + _END_TIME
+    while True:
+        processes = _processes()
+        unsure = _adopts and _collect_ended(processes, {*_own, *_jobs})
+        left = _left_by(group, number, processes)
+        if not left and not unsure:
+            if not _jobs:
+                _note_own(processes)
+            return []
+        if time.monotonic() > end:
+            return list(left)
+        for pid, process in left.items():
+            _signal(pid, process)
+        if not unsure:
+            time.sleep(0.002)
+
+
+def _stop_job(pid):
+    """Kills a running job. `_end_group` comes after it."""
+    if not _adopts:
+        # Once the job has ended nobody can find those in other groups any more.
+        _stop_below(pid)
+    _kill(os.killpg, pid)
+    # A test can have moved it to another group. Its id stays its own until `waitpid`.
+    _kill(os.kill, pid)
+
+
+def _stop_below(root):
+    """Ends all descendants of `root`, where those that lose their parent get lost.
+
+    They all stand still first, so that none can start another one or leave its children.
+    """
+    stopped = {}
+    while True:
+        processes = _processes()
+        new = {pid: processes[pid] for pid in _below(processes, root) if pid not in stopped}
+        if not new:
+            break
+        for pid, process in new.items():
+            _signal(pid, process, signal.SIGSTOP)
+        stopped.update(new)
+    for pid, process in stopped.items():
+        _signal(pid, process)
 
 
 def _kill_started():
     """Ends all that this process started. A later run deletes the sandbox."""
-    below = {os.getpid()}
-    with contextlib.suppress(Exception):
-        parents = _parents()
-        size = 0
-        while size != len(below):
-            size = len(below)
-            below.update(pid for pid, parent in parents.items() if parent in below)
+    me = os.getpid()
+    if not _adopts:
+        # Before anything is killed, or what loses its parent gets lost.
+        with contextlib.suppress(Exception):
+            _stop_below(me)
     for pid in _jobs:
         _kill(os.killpg, pid)
-    for pid in below - {os.getpid()}:
-        _kill(os.kill, pid)
+    with contextlib.suppress(Exception):
+        end = time.monotonic() + _END_TIME
+        while time.monotonic() < end:
+            processes = _processes()
+            unsure = _collect_ended(processes)
+            left = [pid for pid in _below(processes, me) if not processes[pid].ended]
+            if not left and not unsure:
+                break
+            for pid in left:
+                _signal(pid, processes[pid])
+            if not unsure:
+                time.sleep(0.002)
 
 
 def _stop_everything():
@@ -186,18 +354,10 @@ def _stop_watching():
     signal.signal(signal.SIGIO, signal.SIG_DFL)
 
 
-def _parent_death_signal():
-    """A function that lets Linux kill the calling process when its parent ends."""
-    if not sys.platform.startswith("linux"):
-        return lambda: None
-    try:
-        import ctypes
-
-        prctl = ctypes.CDLL(None).prctl
-    except (ImportError, OSError, AttributeError):
-        return lambda: None
+def _die_with_parent():
+    """Lets Linux kill this process when its parent ends."""
     set_parent_death_signal = 1
-    return lambda: prctl(set_parent_death_signal, signal.SIGKILL, 0, 0, 0)
+    _prctl(set_parent_death_signal, signal.SIGKILL, 0, 0, 0)
 
 
 # --- Hooks in the waiting process -----------------------------------------------------
@@ -288,12 +448,11 @@ def _serve(session):
     os.set_blocking(wake, False)
     usual_handler = signal.signal(signal.SIGCHLD, lambda *_: None)
     signal.set_wakeup_fd(wake, warn_on_full_buffer=False)
-    die_with_parent = _parent_death_signal()
 
     def leave_parent():
         """What a child does first: let go of everything that belongs to this process."""
         os.setpgid(0, 0)
-        die_with_parent()
+        _die_with_parent()
         signal.set_wakeup_fd(-1)
         signal.signal(signal.SIGCHLD, usual_handler)
         os.close(woken)
@@ -304,6 +463,9 @@ def _serve(session):
     poll = select.poll()
     poll.register(_connection.socket, select.POLLIN)
     poll.register(woken, select.POLLIN)
+    _note_own(_processes())
+    # From here on only processes that have lost their parent are given to this one.
+    _write(os.path.join(_HERE, "chaos-jobs", f"{os.getpid()}-adopts"), "")
     _connection.send({"ready": list(items)})
     while True:
         ready = {file for file, _ in poll.poll()}
@@ -311,6 +473,8 @@ def _serve(session):
             with contextlib.suppress(BlockingIOError):
                 os.read(woken, 4096)
             _report_ended_jobs()
+            if _adopts and _has_ended_child():
+                _collect_ended(_processes(), {*_own, *_jobs})
         if _connection.socket.fileno() in ready:
             try:
                 messages = _connection.receive()
@@ -321,14 +485,14 @@ def _serve(session):
             for message in messages:
                 if "close" in message:
                     for pid in _jobs:
-                        _kill(os.killpg, pid)
+                        _stop_job(pid)
                     signal.set_wakeup_fd(-1)
                     signal.signal(signal.SIGCHLD, usual_handler)
                     return
                 if "cancel" in message:
                     for pid, number in _jobs.items():
                         if number == message["cancel"]:
-                            _kill(os.killpg, pid)
+                            _stop_job(pid)
                 else:
                     _start_job(session, items, message, leave_parent)
 
@@ -338,7 +502,7 @@ def _start_job(session, items, job, leave_parent):
     try:
         pid = _fork()
     except OSError as error:
-        _send_exit(job["job"], f"could not be started: {error}", True)
+        _send_exit(job["job"], f"could not be started: {error}", [])
         return
     if pid == 0:
         _child(session, items, job, leave_parent, parent)
@@ -372,21 +536,21 @@ def _report_ended_jobs():
         with contextlib.suppress(FileNotFoundError):
             os.unlink(os.path.join(_HERE, "chaos-jobs", str(pid)))
         # What the tests left running in the background.
-        gone = _end_group(pid)
+        left = _end_group(pid, number)
         code = os.waitstatus_to_exitcode(status)
         if code < 0:
             with contextlib.suppress(ValueError):
                 code = signal.Signals(-code).name
-            _send_exit(number, f"stopped by signal {code}", gone)
+            _send_exit(number, f"stopped by signal {code}", left)
         else:
-            _send_exit(number, f"ended early with exit code {code}", gone)
+            _send_exit(number, f"ended early with exit code {code}", left)
 
 
-def _send_exit(number, status, gone):
-    """`gone` is false when something that the job started still runs."""
+def _send_exit(number, status, left):
+    """`left` is what the job started and that still runs."""
     # A closed connection shows up in the loop, which then stops everything.
     with contextlib.suppress(OSError):
-        _connection.send({"exit": {"job": number, "status": status, "gone": gone}})
+        _connection.send({"exit": {"job": number, "status": status, "left": left}})
 
 
 # --- A job, in the forked child -------------------------------------------------------
@@ -415,6 +579,8 @@ def _child(session, items, job, leave_parent, parent):
             # A process that a test forked has come back out of that test.
             os._exit(1)
         chaos.tell(answer)
+        if not _adopts:
+            _stop_below(me)
         os._exit(0)
     except BaseException:
         with contextlib.suppress(BaseException):
@@ -703,5 +869,6 @@ os.mkdir(_Helpers._folder, 0o700)
 _write(os.path.join(_HERE, "chaos-jobs", str(os.getpid())), os.environ["CHAOS_JOB"])
 # The first one registered is the last to run, after those of the project.
 atexit.register(_kill_started_at_exit, os.getpid())
+_adopt_processes()
 _connection = _Connection()
 _watch_connection()

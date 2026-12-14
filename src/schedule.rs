@@ -6,23 +6,28 @@ mod lane;
 mod mutants;
 mod rest;
 mod trial;
+mod workers;
 
 use crate::config::Settings;
+use crate::limits::{Machine, Process};
 use crate::mutant::{Mutant, Outcome};
 use crate::project::Project;
 use crate::python::instrument::Instrumented;
 use crate::python::select::Selection;
+use crate::python::session::still_running;
 use crate::sandbox::{PutBackError, Sandbox};
 use confirm::{ToConfirm, confirm};
 use first_run::first_run;
-use lane::{Env, Halt, Lane};
-use mutants::{Tested, in_own_session, in_shared_session};
+use lane::{Env, Lane};
+use mutants::Tested;
 use rest::try_rest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use trial::Trial;
+use workers::{Copies, Task, close_all, more_lanes, test_all};
 
 /// Everything that is known before the first test runs.
 pub struct Context<'a> {
@@ -38,6 +43,8 @@ pub struct Context<'a> {
     pub settings: &'a Settings,
     /// When the whole audit must be over, `settings.time_limit` after its start.
     pub deadline: Instant,
+    /// Asked for often. `Machine::now`, except in tests.
+    pub machine: &'a (dyn Fn() -> Machine + Sync),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +67,10 @@ pub struct Results {
     pub still_running: Option<String>,
     /// The time was up before every mutant was tested.
     pub partial: bool,
+    /// How many mutants were tested at once, at the most.
+    pub workers: usize,
+    /// Why that was only one, when the tests were the reason.
+    pub one_worker_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -90,6 +101,11 @@ pub enum Failure {
     /// The next result could be the work of the mutant before it.
     #[error("The copy of the project cannot be used any more: {text}")]
     CannotPutBack { text: String },
+    /// Without any mutant.
+    #[error("{}", no_memory(.running.as_deref()))]
+    NotEnoughMemory { running: Option<String> },
+    #[error("{}", still_running(.processes))]
+    StillRunning { processes: Vec<Process> },
     #[error("The audit was cancelled")]
     Cancelled,
 }
@@ -99,6 +115,14 @@ fn too_slow(running: Option<&str>, finished: usize, total: usize) -> String {
     match running {
         Some(test) => format!("{begin}, {finished} of {total} had run and {test} was running"),
         None => format!("{begin}, pytest was still loading them"),
+    }
+}
+
+fn no_memory(running: Option<&str>) -> String {
+    let begin = "There is not enough memory to run the tests";
+    match running {
+        Some(test) => format!("{begin}: {test} was stopped before the machine ran out"),
+        None => begin.to_string(),
     }
 }
 
@@ -120,28 +144,46 @@ pub struct Progress {
     pub total: usize,
 }
 
-/// Tests every mutant. No process is left when this returns. When its future is dropped,
-/// what still runs is killed, but nobody waits for it.
+/// Tests every mutant. No process and no copy of the project that it has made is left when
+/// this returns, also when its future is dropped. That can then take a moment.
 pub async fn test_mutants(
     ctx: &Context<'_>,
     stop: CancellationToken,
     progress: impl Fn(Progress),
 ) -> Result<Results, Failure> {
+    // In this order, because what is made last is dropped first.
     let env = Env::new(ctx, stop);
-    let mut lane = Lane::new(&env, ctx.sandbox, ctx.instrumented);
-    let mut board = Board::new(ctx.mutants.len(), progress);
-    let results = audit(&env, &mut lane, &mut board).await;
-    lane.close().await;
+    let copies = Copies::new();
+    let board = Board::new(ctx.mutants.len(), progress);
+    let results = {
+        let mut lane = Lane::new(&env, ctx.sandbox, ctx.instrumented);
+        let mut others = Vec::new();
+        let work = async {
+            let results = audit(&env, &mut lane, &mut others, &copies, &board).await;
+            tokio::join!(lane.close(), close_all(&mut others));
+            results
+        };
+        tokio::select! {
+            biased;
+            results = work => results,
+            () = env.watch.run() => unreachable!("it watches until it is dropped"),
+        }
+    };
+    // Deleting many files takes a while.
+    let _ = tokio::task::spawn_blocking(move || drop(copies)).await;
+    env.check_left()?;
     if env.stop.is_cancelled() {
         return Err(Failure::Cancelled);
     }
     results
 }
 
-async fn audit<P: Fn(Progress)>(
-    env: &Env<'_>,
-    lane: &mut Lane<'_>,
-    board: &mut Board<P>,
+async fn audit<'a, P: Fn(Progress)>(
+    env: &'a Env<'a>,
+    lane: &mut Lane<'a>,
+    others: &mut Vec<Lane<'a>>,
+    copies: &'a Copies,
+    board: &Board<P>,
 ) -> Result<Results, Failure> {
     for left_out in &env.ctx.instrumented.left_out {
         let reason = left_out.reason;
@@ -152,7 +194,7 @@ async fn audit<P: Fn(Progress)>(
         .mutants
         .iter()
         .map(|m| m.id)
-        .filter(|id| !board.outcomes.contains_key(id))
+        .filter(|id| board.outcome(*id).is_none())
         .collect();
     if env.left().is_zero() {
         let reason = reason::TIME_UP;
@@ -160,7 +202,7 @@ async fn audit<P: Fn(Progress)>(
             board.set(id, Outcome::NotRun { reason });
         }
         return Ok(Results {
-            outcomes: std::mem::take(&mut board.outcomes),
+            outcomes: board.take_outcomes(),
             tests_used: 0,
             files_used: 0,
             files_left_out: env.ctx.selection.total(),
@@ -169,34 +211,38 @@ async fn audit<P: Fn(Progress)>(
             no_test_loads_file: false,
             still_running: None,
             partial: !written.is_empty(),
+            workers: 1,
+            one_worker_reason: None,
         });
     }
+    let began = Instant::now();
     let mut seen = first_run(env, lane, &written).await?;
+    let first_run_took = began.elapsed();
     if !seen.loaded
         && let Some(path) = seen.other_copy.take()
     {
         return Err(Failure::OtherCopyLoaded { path });
     }
 
-    // Those with a session of their own come last: each costs a start of the project.
     let reached = seen.reached();
-    let (own, shared): (Vec<u32>, Vec<u32>) = written
+    let tasks: Vec<Task> = written
         .intersection(&reached)
-        .partition(|id| seen.loading.contains(id));
-    for id in shared {
-        let trial = Trial::new(seen.tests_for(id), id, false, seen.lost);
-        env.keep_free(board.time_needed(lane, &trial));
-        let tested = in_shared_session(lane, id, trial).await;
-        board.take(id, or_not_run(tested)?);
-    }
+        .map(|&id| Task {
+            id,
+            while_loading: seen.loading.contains(&id),
+        })
+        .collect();
+    let (lanes, one_worker_reason) =
+        more_lanes(env, lane, &seen, &tasks, first_run_took, copies).await?;
+    *others = lanes;
+    let workers = others.len() + 1;
+    // Those with a session of their own come last, because each closes the shared one.
+    let (own, shared): (Vec<Task>, Vec<Task>) = tasks.iter().partition(|task| task.while_loading);
+    test_all(env, lane, others, &seen, board, shared).await?;
     // While the session for it is still open.
     let shared_confirmed = confirm(env, lane, board).await?;
-    for id in own {
-        let trial = Trial::new(seen.all_tests(id), id, true, seen.lost);
-        env.keep_free(board.time_needed(lane, &trial));
-        let tested = in_own_session(lane, id, trial).await;
-        board.take(id, or_not_run(tested)?);
-    }
+    test_all(env, lane, others, &seen, board, own).await?;
+    close_all(others).await;
     let all_confirmed = confirm(env, lane, board).await? && shared_confirmed;
 
     let unreached: BTreeSet<u32> = written.difference(&reached).copied().collect();
@@ -205,11 +251,12 @@ async fn audit<P: Fn(Progress)>(
         board.set(id, seen.unreached(id));
     }
     let no_test_loads_file = !seen.loaded && seen.knows_all();
+    let outcomes = board.take_outcomes();
     let partial = rest.out_of_time
         || !all_confirmed
-        || (board.outcomes.values()).any(|outcome| matches!(outcome, Outcome::NotRun { .. }));
+        || (outcomes.values()).any(|outcome| matches!(outcome, Outcome::NotRun { .. }));
     Ok(Results {
-        outcomes: std::mem::take(&mut board.outcomes),
+        outcomes,
         tests_used: seen.tests.len(),
         files_used: seen.files_used,
         files_left_out: env.ctx.selection.total() - seen.files_used - seen.files_skipped,
@@ -218,71 +265,86 @@ async fn audit<P: Fn(Progress)>(
         no_test_loads_file,
         still_running: seen.still_running,
         partial,
+        workers,
+        one_worker_reason,
     })
 }
 
-/// A mutant without an outcome because the time is up.
-fn or_not_run(tested: Result<Tested, Halt>) -> Result<Tested, Failure> {
-    match tested {
-        Ok(tested) => Ok(tested),
-        Err(Halt::Deadline) => Ok(Tested {
-            outcome: Outcome::NotRun {
-                reason: reason::TIME_UP,
-            },
-            noticed: None,
-        }),
-        Err(Halt::Failed(failure)) => Err(failure),
-    }
+/// The outcomes so far, from all lanes. Tells how far it is after every new one.
+struct Board<P> {
+    state: Mutex<State<P>>,
+    total: usize,
 }
 
-/// The outcomes so far. Tells how far it is after every new one.
-struct Board<P> {
+struct State<P> {
     outcomes: BTreeMap<u32, Outcome>,
     to_confirm: ToConfirm,
-    total: usize,
+    /// The slowest test of the mutant that each lane is testing.
+    running: BTreeMap<usize, u64>,
     progress: P,
 }
 
 impl<P: Fn(Progress)> Board<P> {
     fn new(total: usize, progress: P) -> Board<P> {
-        let board = Board {
-            outcomes: BTreeMap::new(),
-            to_confirm: ToConfirm::default(),
+        progress(Progress { done: 0, total });
+        Board {
+            state: Mutex::new(State {
+                outcomes: BTreeMap::new(),
+                to_confirm: ToConfirm::default(),
+                running: BTreeMap::new(),
+                progress,
+            }),
             total,
-            progress,
-        };
-        board.tell();
-        board
+        }
     }
 
-    fn set(&mut self, id: u32, outcome: Outcome) {
-        self.outcomes.insert(id, outcome);
-        self.tell();
+    fn outcome(&self, id: u32) -> Option<Outcome> {
+        self.state.lock().unwrap().outcomes.get(&id).cloned()
     }
 
-    fn take(&mut self, id: u32, tested: Tested) {
+    fn take_outcomes(&self) -> BTreeMap<u32, Outcome> {
+        std::mem::take(&mut self.state.lock().unwrap().outcomes)
+    }
+
+    fn take_to_confirm(&self) -> ToConfirm {
+        let mut state = self.state.lock().unwrap();
+        state.running.clear();
+        std::mem::take(&mut state.to_confirm)
+    }
+
+    fn set(&self, id: u32, outcome: Outcome) {
+        let mut state = self.state.lock().unwrap();
+        state.outcomes.insert(id, outcome);
+        (state.progress)(Progress {
+            done: state.outcomes.len(),
+            total: self.total,
+        });
+    }
+
+    fn take(&self, id: u32, tested: Tested) {
         if let Some(noticed) = tested.noticed {
-            self.to_confirm.add(id, noticed);
+            self.state.lock().unwrap().to_confirm.add(id, noticed);
         }
         self.set(id, tested.outcome);
     }
 
-    /// The time that `confirm` needs when the mutant of `trial` is noticed as well.
-    fn time_needed(&self, lane: &Lane<'_>, trial: &Trial) -> Duration {
+    /// A lane starts on the mutant of `trial`. Keeps the time free that `confirm` needs when
+    /// this one is noticed as well.
+    fn begin(&self, env: &Env<'_>, lane: &Lane<'_>, trial: &Trial) {
+        let mut state = self.state.lock().unwrap();
+        state.running.insert(lane.number(), trial.slowest());
         let session_stays = !trial.is_while_loading() && lane.has_shared_open();
-        let start = if session_stays && !self.to_confirm.needs_start() {
+        let start = if session_stays && !state.to_confirm.needs_start() {
             Duration::ZERO
         } else {
             lane.start_time()
         };
-        self.to_confirm.time_needed(start, trial.slowest())
+        let running = state.running.values().copied();
+        env.keep_free(state.to_confirm.time_needed(start, running));
     }
 
-    fn tell(&self) {
-        (self.progress)(Progress {
-            done: self.outcomes.len(),
-            total: self.total,
-        });
+    fn end(&self, lane: &Lane<'_>) {
+        self.state.lock().unwrap().running.remove(&lane.number());
     }
 }
 
@@ -304,5 +366,6 @@ mod reason {
     pub const ALL_UNRELIABLE: &str = "all tests depend on other tests";
     pub const RINGS_LEFT_OUT: &str =
         "not reached by the tests that were run, and there was no time for the others";
+    pub const NO_MEMORY: &str = "not enough memory";
     pub const TIME_UP: &str = "the time limit was reached";
 }

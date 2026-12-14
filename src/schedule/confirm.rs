@@ -41,12 +41,12 @@ impl ToConfirm {
         !self.while_loading.is_empty()
     }
 
-    /// The time to keep free for the checks, when one more test that takes `millis` may
-    /// come to need one. `start` is how long a session takes to start, if that is needed.
-    pub fn time_needed(&self, start: Duration, millis: u64) -> Duration {
+    /// The time to keep free for the checks, when tests that take `running` milliseconds may
+    /// come to need one too. `start` is how long a session takes to start, if that is needed.
+    pub fn time_needed(&self, start: Duration, running: impl Iterator<Item = u64>) -> Duration {
         let tests = self.tests.values().map(|(millis, _)| *millis);
         let each = tests
-            .chain([millis])
+            .chain(running)
             .map(|millis| Duration::from_millis(2 * millis + 50));
         each.sum::<Duration>() + 2 * start
     }
@@ -57,13 +57,13 @@ impl ToConfirm {
 pub async fn confirm<P: Fn(Progress)>(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
-    board: &mut Board<P>,
+    board: &Board<P>,
 ) -> Result<bool, Failure> {
     env.keep_free(Duration::ZERO);
     let ToConfirm {
         tests,
         while_loading,
-    } = std::mem::take(&mut board.to_confirm);
+    } = board.take_to_confirm();
     let mut in_time = true;
     let mut note = |mutants: Vec<u32>, passes: Result<bool, Halt>| {
         let reason = match passes {
@@ -73,6 +73,7 @@ pub async fn confirm<P: Fn(Progress)>(
                 in_time = false;
                 reason::NO_TIME_TO_CONFIRM
             }
+            Err(Halt::Memory) => reason::NO_MEMORY,
             Err(Halt::Failed(failure)) => return Err(failure),
         };
         for id in mutants {

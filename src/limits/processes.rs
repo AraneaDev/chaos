@@ -1,0 +1,391 @@
+//! Finds and ends processes. Process ids are used again, so a process is always known by its
+//! id together with the moment it started.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// How long processes that were killed get to disappear.
+const END_TIME: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Process {
+    pub pid: libc::pid_t,
+    /// In a unit of the system, only to compare.
+    pub start: u64,
+}
+
+impl Process {
+    /// The process that has this id now.
+    pub fn with_id(pid: libc::pid_t) -> Option<Process> {
+        let start = system::info(pid)?.start;
+        Some(Process { pid, start })
+    }
+
+    fn signal(self, number: libc::c_int) {
+        // 0 and below would be whole groups, and 1 belongs to the system.
+        if self.pid > 1 && self.pid != own_id() {
+            system::signal(self, number);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Info {
+    pub parent: libc::pid_t,
+    pub group: libc::pid_t,
+    pub start: u64,
+    /// It does nothing any more, but nobody has asked for its exit code.
+    pub ended: bool,
+    /// Memory in use, with what it shares with others.
+    pub resident: u64,
+}
+
+pub(super) type Processes = HashMap<libc::pid_t, Info>;
+
+fn own_id() -> libc::pid_t {
+    // SAFETY: no arguments, no failure.
+    unsafe { libc::getpid() }
+}
+
+fn list() -> Processes {
+    let ids = system::ids().into_iter();
+    ids.filter_map(|pid| Some((pid, system::info(pid)?)))
+        .collect()
+}
+
+/// Lists the processes again and again at little cost: only those that are new or that
+/// `keep` names are looked at each time.
+#[derive(Default)]
+pub(super) struct Lister {
+    known: Processes,
+    complete_at: Option<Instant>,
+}
+
+impl Lister {
+    /// How long an id that was given to another process can go unnoticed.
+    const COMPLETE_EVERY: Duration = Duration::from_millis(500);
+
+    pub fn list(&mut self, roots: &[libc::pid_t]) -> &Processes {
+        if (self.complete_at).is_none_or(|at| at.elapsed() >= Self::COMPLETE_EVERY) {
+            self.known = list();
+            self.complete_at = Some(Instant::now());
+            return &self.known;
+        }
+        let mut look_at: HashSet<libc::pid_t> = roots.iter().copied().collect();
+        for &root in roots {
+            look_at.extend(below(&self.known, root));
+        }
+        let ids: HashSet<libc::pid_t> = system::ids().into_iter().collect();
+        self.known.retain(|pid, _| ids.contains(pid));
+        for pid in ids {
+            if look_at.contains(&pid) || !self.known.contains_key(&pid) {
+                match system::info(pid) {
+                    Some(info) => self.known.insert(pid, info),
+                    None => self.known.remove(&pid),
+                };
+            }
+        }
+        &self.known
+    }
+}
+
+/// All descendants of `root`, without itself.
+pub(super) fn below(processes: &Processes, root: libc::pid_t) -> HashSet<libc::pid_t> {
+    let mut children: HashMap<libc::pid_t, Vec<libc::pid_t>> = HashMap::new();
+    for (&pid, info) in processes {
+        children.entry(info.parent).or_default().push(pid);
+    }
+    let mut found = HashSet::new();
+    let mut to_visit = vec![root];
+    while let Some(pid) = to_visit.pop() {
+        for &child in children.get(&pid).into_iter().flatten() {
+            if child != root && found.insert(child) {
+                to_visit.push(child);
+            }
+        }
+    }
+    found
+}
+
+/// What these processes use, with what they share counted once as far as the system can
+/// tell. Takes much longer than adding up `Info::resident`.
+pub(super) fn exact_memory(processes: &Processes, pids: &[libc::pid_t]) -> u64 {
+    let one = |pid: &libc::pid_t| {
+        system::own_share(*pid)
+            .or_else(|| processes.get(pid).map(|info| info.resident))
+            .unwrap_or(0)
+    };
+    pids.iter().map(one).sum()
+}
+
+/// Ends the process, its group and all its descendants, and waits until they are gone.
+/// Blocking, but not for longer than about 2 seconds.
+///
+/// The process must not have been waited for yet, or its id can belong to another one. A
+/// descendant whose own parent ended before this call, and that has a group of its own, is
+/// only found when the process is a subreaper, which macOS does not have.
+pub fn stop_tree(pid: u32) {
+    if let Ok(pid) = libc::pid_t::try_from(pid) {
+        end_tree(pid);
+    }
+}
+
+/// As `stop_tree`, and returns what is still there.
+pub(crate) fn end_tree(root: libc::pid_t) -> Vec<Process> {
+    if root <= 1 || root == own_id() {
+        return Vec::new();
+    }
+    let Some(first) = Process::with_id(root) else {
+        return Vec::new();
+    };
+    let end = Instant::now() + END_TIME;
+    let mut found = HashSet::from([first]);
+    // Everything stands still first. A process that goes on could start another one, or end
+    // and leave its children to a parent where nobody looks.
+    first.signal(libc::SIGSTOP);
+    loop {
+        let new = add_tree(&mut found, first, &list());
+        for process in &new {
+            process.signal(libc::SIGSTOP);
+        }
+        if new.is_empty() || Instant::now() > end {
+            break;
+        }
+    }
+    end_all(found, |found, processes| {
+        add_tree(found, first, processes);
+    })
+}
+
+/// Adds the processes that belong to the tree of `first`, and returns them.
+fn add_tree(found: &mut HashSet<Process>, first: Process, processes: &Processes) -> Vec<Process> {
+    let is_there = |process: &Process| {
+        (processes.get(&process.pid)).is_some_and(|info| info.start == process.start)
+    };
+    let mut pids: HashSet<libc::pid_t> = HashSet::new();
+    for process in found.iter().filter(|process| is_there(process)) {
+        pids.extend(below(processes, process.pid));
+    }
+    // While its first process or a member is there, nobody else gets the number.
+    let of_group = |info: &Info| info.group == first.pid;
+    if found.iter().any(is_there) {
+        pids.extend(
+            processes
+                .iter()
+                .filter(|(_, i)| of_group(i))
+                .map(|(p, _)| p),
+        );
+    }
+    let new: Vec<Process> = pids
+        .into_iter()
+        .filter(|&pid| pid > 1 && pid != own_id())
+        .map(|pid| Process {
+            pid,
+            start: processes[&pid].start,
+        })
+        .filter(|process| !found.contains(process))
+        .collect();
+    found.extend(&new);
+    new
+}
+
+/// Kills them until they are gone, for at most `END_TIME`. Returns what is left.
+fn end_all(
+    mut found: HashSet<Process>,
+    mut add: impl FnMut(&mut HashSet<Process>, &Processes),
+) -> Vec<Process> {
+    let end = Instant::now() + END_TIME;
+    loop {
+        for process in &found {
+            process.signal(libc::SIGKILL);
+        }
+        let processes = list();
+        add(&mut found, &processes);
+        let left: Vec<Process> = (found.iter().copied())
+            .filter(|process| runs(&processes, *process))
+            .collect();
+        if left.is_empty() || Instant::now() > end {
+            return left;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn runs(processes: &Processes, process: Process) -> bool {
+    (processes.get(&process.pid)).is_some_and(|info| info.start == process.start && !info.ended)
+}
+
+/// Ends these processes, everything in the groups of `leaders`, and everything that was
+/// started with `folder` in its environment. For when the process that kept track of them is
+/// gone. Returns what is still there. Blocking.
+pub(crate) fn end_strays(
+    processes: &[Process],
+    leaders: &[Process],
+    folder: &std::path::Path,
+) -> Vec<Process> {
+    let of_group = |info: &Info, all: &Processes| {
+        leaders.iter().any(|leader| {
+            // When the first process is another one now, the group is as well.
+            let same = (all.get(&leader.pid)).is_none_or(|info| info.start == leader.start);
+            info.group == leader.pid && same
+        })
+    };
+    let add = |found: &mut HashSet<Process>, all: &Processes| {
+        for (&pid, info) in all {
+            let named = || system::has_in_environment(pid, folder);
+            if pid > 1 && pid != own_id() && !info.ended && (of_group(info, all) || named()) {
+                let start = info.start;
+                found.insert(Process { pid, start });
+            }
+        }
+    };
+    let mut found: HashSet<Process> = processes.iter().copied().collect();
+    add(&mut found, &list());
+    end_all(found, add)
+}
+
+#[cfg(target_os = "linux")]
+mod system {
+    use super::{Info, Process};
+    use std::fs;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    pub fn ids() -> Vec<libc::pid_t> {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .collect()
+    }
+
+    pub fn info(pid: libc::pid_t) -> Option<Info> {
+        let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+        // The program name before the last bracket can hold anything.
+        let bracket = stat.iter().rposition(|&byte| byte == b')')?;
+        let rest = std::str::from_utf8(&stat[bracket + 1..]).ok()?;
+        let fields: Vec<&str> = rest.split_ascii_whitespace().collect();
+        let threads: u64 = fields.get(17)?.parse().ok()?;
+        let pages: u64 = fields.get(21)?.parse().ok()?;
+        Some(Info {
+            parent: fields.get(1)?.parse().ok()?,
+            group: fields.get(2)?.parse().ok()?,
+            start: fields.get(19)?.parse().ok()?,
+            // The first thread of a process can have ended before the others.
+            ended: matches!(fields[0], "Z" | "X") && threads <= 1,
+            resident: pages * page_size(),
+        })
+    }
+
+    fn page_size() -> u64 {
+        // SAFETY: a plain system call with a number.
+        u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096)
+    }
+
+    /// Memory that others share counts for its part.
+    pub fn own_share(pid: libc::pid_t) -> Option<u64> {
+        let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+        let line = text.lines().find_map(|line| line.strip_prefix("Pss:"))?;
+        let kilobytes: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+        Some(kilobytes * 1024)
+    }
+
+    pub fn has_in_environment(pid: libc::pid_t, folder: &Path) -> bool {
+        let mut inside = folder.as_os_str().as_bytes().to_vec();
+        inside.push(b'/');
+        fs::read(format!("/proc/{pid}/environ"))
+            .is_ok_and(|all| all.windows(inside.len()).any(|part| part == inside))
+    }
+
+    /// Through a handle, so that it can never reach a process that got the same id.
+    pub fn signal(process: Process, number: libc::c_int) {
+        // SAFETY: plain system calls with numbers. The handle is owned from here on.
+        let handle = unsafe { libc::syscall(libc::SYS_pidfd_open, process.pid, 0) };
+        if handle < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) && is_still(process) {
+                // SAFETY: a plain system call.
+                unsafe { libc::kill(process.pid, number) };
+            }
+            return;
+        }
+        // SAFETY: as above.
+        let handle = unsafe { OwnedFd::from_raw_fd(handle as libc::c_int) };
+        if is_still(process) {
+            let none = std::ptr::null::<libc::siginfo_t>();
+            // SAFETY: the handle is open, and no information goes with the signal.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    handle.as_raw_fd(),
+                    number,
+                    none,
+                    0,
+                )
+            };
+        }
+    }
+
+    fn is_still(process: Process) -> bool {
+        info(process.pid).is_some_and(|info| info.start == process.start)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod system {
+    use super::{Info, Process};
+    use std::path::Path;
+
+    pub fn ids() -> Vec<libc::pid_t> {
+        // SAFETY: without a buffer it only answers how many there are.
+        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        // Room for those that start meanwhile.
+        let mut ids = vec![0; usize::try_from(count).unwrap_or(0) + 64];
+        let size = std::mem::size_of_val(ids.as_slice()) as libc::c_int;
+        // SAFETY: the buffer has the size that is given.
+        let count = unsafe { libc::proc_listallpids(ids.as_mut_ptr().cast(), size) };
+        ids.truncate(usize::try_from(count).unwrap_or(0));
+        ids
+    }
+
+    fn ask<T>(pid: libc::pid_t, what: libc::c_int) -> Option<T> {
+        // SAFETY: only used for the plain structures below, for which zeroes are valid.
+        let mut answer: T = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<T>() as libc::c_int;
+        // SAFETY: the buffer has the size that is given.
+        let got = unsafe {
+            libc::proc_pidinfo(pid, what, 0, std::ptr::from_mut(&mut answer).cast(), size)
+        };
+        (got == size).then_some(answer)
+    }
+
+    pub fn info(pid: libc::pid_t) -> Option<Info> {
+        let basic: libc::proc_bsdinfo = ask(pid, libc::PROC_PIDTBSDINFO)?;
+        let memory: Option<libc::proc_taskinfo> = ask(pid, libc::PROC_PIDTASKINFO);
+        Some(Info {
+            parent: basic.pbi_ppid as libc::pid_t,
+            group: basic.pbi_pgid as libc::pid_t,
+            start: basic.pbi_start_tvsec * 1_000_000 + basic.pbi_start_tvusec,
+            ended: basic.pbi_status == libc::SZOMB,
+            resident: memory.map_or(0, |memory| memory.pti_resident_size),
+        })
+    }
+
+    pub fn own_share(_: libc::pid_t) -> Option<u64> {
+        None
+    }
+
+    /// macOS does not tell this in a way that is meant for programs.
+    pub fn has_in_environment(_: libc::pid_t, _: &Path) -> bool {
+        false
+    }
+
+    pub fn signal(process: Process, number: libc::c_int) {
+        if info(process.pid).is_some_and(|info| info.start == process.start) {
+            // SAFETY: a plain system call with numbers only.
+            unsafe { libc::kill(process.pid, number) };
+        }
+    }
+}

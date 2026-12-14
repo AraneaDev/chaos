@@ -5,6 +5,7 @@
 
 mod wire;
 
+use crate::limits::{Process, end_strays, end_tree, memory_of};
 use crate::project::{Project, SetupError};
 use crate::python::instrument::Instrumented;
 use crate::sandbox::{JobFolders, Sandbox};
@@ -22,7 +23,7 @@ use tokio::net::UnixListener;
 use tokio::process::{Child, Command};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-use wire::{Jobs, MainConnection, MainMessage};
+use wire::{Jobs, MainConnection, MainMessage, Orphans};
 
 /// The files Python needs, under the names they get in the runtime folder.
 const PYTHON_FILES: [(&str, &str); 5] = [
@@ -70,8 +71,19 @@ pub enum SessionError {
     Unreadable { source: io::Error, output: String },
     #[error("pytest ended before it had loaded the tests ({status}):\n{output}")]
     Ended { status: String, output: String },
+    #[error("{}", still_running(.processes))]
+    StillRunning { processes: Vec<Process> },
     #[error("Stopped before pytest had loaded the tests. Its output so far:\n{output}")]
     Stopped { output: String },
+}
+
+/// What to tell when processes cannot be ended.
+pub fn still_running(processes: &[Process]) -> String {
+    let ids: Vec<String> = processes.iter().map(|p| p.pid.to_string()).collect();
+    format!(
+        "Processes that the tests started cannot be ended: {}. They can change the next results",
+        ids.join(", ")
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -154,6 +166,8 @@ pub struct Session {
     known: HashSet<String>,
     /// `<runtime>/s-<n>`.
     folders: JobFolders,
+    /// What pytest used when it had loaded the project.
+    memory: u64,
     jobs: Arc<Jobs>,
     /// The connections. Dropping them makes pytest stop itself and everything it started.
     connections: JoinSet<()>,
@@ -175,6 +189,19 @@ impl Session {
         test_files: &[PathBuf],
         active_from_start: u32,
         stop: CancellationToken,
+    ) -> Result<Session, SessionError> {
+        Session::start_and_tell(p, s, i, test_files, active_from_start, stop, |_| {}).await
+    }
+
+    /// As `start`, and tells the id of the pytest process as soon as there is one.
+    pub async fn start_and_tell(
+        p: &Project,
+        s: &Sandbox,
+        i: &Instrumented,
+        test_files: &[PathBuf],
+        active_from_start: u32,
+        stop: CancellationToken,
+        started: impl FnOnce(libc::pid_t),
     ) -> Result<Session, SessionError> {
         let name = format!("s-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
         prepare(p, s, i, &name)?;
@@ -206,10 +233,11 @@ impl Session {
             // the same in every session of an audit.
             command.env("PYTHONHASHSEED", "0");
         }
-        let mut pytest = Pytest::start(command).map_err(|source| SessionError::Start {
+        let mut pytest = Pytest::start(command, &folder).map_err(|source| SessionError::Start {
             python: p.python.clone(),
             source,
         })?;
+        started(pytest.id);
 
         let answer = {
             let first = async {
@@ -237,11 +265,13 @@ impl Session {
                 pytest.clean_up(&stop).await;
                 drop(main);
                 pytest.end(end_time(&stop)).await;
+                pytest.end_rest().await?;
                 return Err(SessionError::Collect { text, places });
             }
             Some(Err(source)) => {
                 drop(listener);
                 pytest.end(END_TIME).await;
+                pytest.end_rest().await?;
                 let output = pytest.output().await;
                 return Err(SessionError::Unreadable { source, output });
             }
@@ -249,6 +279,7 @@ impl Session {
                 // A plugin that only connects now must not wait for an answer.
                 drop(listener);
                 let status = pytest.end(end_time(&stop)).await;
+                pytest.end_rest().await?;
                 let output = pytest.output().await;
                 return Err(if stop.is_cancelled() {
                     SessionError::Stopped { output }
@@ -258,13 +289,15 @@ impl Session {
             }
         };
 
-        pytest.stops_itself = true;
+        let id = pytest.id;
+        let memory = tokio::task::spawn_blocking(move || memory_of(id)).await;
         let mut connections = JoinSet::new();
         let jobs = Jobs::serve(main, listener, &mut connections);
         Ok(Session {
             known: tests.iter().cloned().collect(),
             tests,
             folders,
+            memory: memory.unwrap_or(0),
             jobs,
             connections,
             pytest,
@@ -276,8 +309,18 @@ impl Session {
         &self.tests
     }
 
+    /// The id of the pytest process.
+    pub fn pytest(&self) -> libc::pid_t {
+        self.pytest.id
+    }
+
+    /// What pytest and everything it started used when it had loaded the project.
+    pub fn memory(&self) -> u64 {
+        self.memory
+    }
+
     /// Runs one job. Calls may overlap, every job has its own process. When `stop` is
-    /// cancelled, or this future is dropped, the job's process group is killed.
+    /// cancelled, or this future is dropped, the job and everything it started are killed.
     pub async fn run(&self, job: Job, stop: CancellationToken) -> JobEnd {
         // In the waiting process an unknown id would be an error in the middle of a job.
         if let Some(unknown) = job.tests.iter().find(|id| !self.known.contains(*id)) {
@@ -318,39 +361,53 @@ impl Session {
     }
 
     /// Lets pytest end in the usual way, with at most 5 seconds for the project to clean up.
-    /// Then stops what is left, and waits until pytest is gone. Dropping a session stops
-    /// everything at once, but the sandbox can then be deleted too early.
+    /// Then stops what is left, and waits until it is gone. Dropping a session stops
+    /// everything as well, and keeps the thread waiting for that.
     pub async fn close(self) {
-        self.close_or_stop(&CancellationToken::new()).await;
+        let _ = self.close_or_stop(&CancellationToken::new()).await;
     }
 
     /// As `close`, but once `stop` is cancelled the project gets no more than a moment.
-    /// Returns whether pytest has ended by itself, so that the project could clean up.
-    pub async fn close_or_stop(mut self, stop: &CancellationToken) -> bool {
-        let clean = !self.jobs.ended() && {
+    /// The error tells what could not be ended.
+    pub async fn close_or_stop(mut self, stop: &CancellationToken) -> Result<(), SessionError> {
+        if !self.jobs.ended() {
             self.jobs.close();
-            self.pytest.clean_up(stop).await
-        };
+            self.pytest.clean_up(stop).await;
+        }
         self.connections.shutdown().await;
+        self.pytest.orphans = self.jobs.orphans();
         self.pytest.end(end_time(stop)).await;
-        self.jobs.orphans_gone().await;
-        clean
+        self.pytest.end_rest().await
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // For when it was not closed. `Pytest` ends them after itself.
+        self.jobs.give_up();
+        let Orphans { jobs, left } = self.jobs.orphans();
+        self.pytest.orphans.jobs.extend(jobs);
+        self.pytest.orphans.left.extend(left);
     }
 }
 
 /// The pytest process, started in a process group of its own.
 struct Pytest {
     child: Child,
-    group: libc::pid_t,
-    /// Once it waits for jobs it ends by itself when the connection closes, and takes the
-    /// jobs with it. Killing it would leave those to run.
-    stops_itself: bool,
+    /// Also that of its group. Another process can have it once this one was waited for.
+    id: libc::pid_t,
+    /// The folder of the session, which everything below it has in its environment.
+    folder: PathBuf,
+    /// What has to be ended after it.
+    orphans: Orphans,
+    /// `end_rest` has been there.
+    rest_ended: bool,
     output: Arc<Mutex<Vec<u8>>>,
     reader: JoinHandle<()>,
 }
 
 impl Pytest {
-    fn start(mut command: Command) -> io::Result<Pytest> {
+    fn start(mut command: Command, folder: &Path) -> io::Result<Pytest> {
         // One pipe for both, so that the text stays in order. Chaos's own output can carry
         // MCP messages, so nothing may end up there.
         let (read, write) = io::pipe()?;
@@ -362,29 +419,31 @@ impl Pytest {
         let child = command.spawn()?;
         // It holds the write end of the pipe, which would keep the reader waiting.
         drop(command);
-        let group = child.id().map_or(0, |id| id as libc::pid_t);
+        let id = child.id().map_or(0, |id| id as libc::pid_t);
         let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(read.into())?;
         let output = Arc::new(Mutex::new(Vec::new()));
         let reader = tokio::spawn(keep_end(pipe, Arc::clone(&output)));
         Ok(Pytest {
             child,
-            group,
-            stops_itself: false,
+            id,
+            folder: folder.to_path_buf(),
+            orphans: Orphans::default(),
+            rest_ended: false,
             output,
             reader,
         })
     }
 
-    /// Waits while the project cleans up, but not for long. False when that was too short.
-    async fn clean_up(&mut self, stop: &CancellationToken) -> bool {
+    /// Waits while the project cleans up, but not for long.
+    async fn clean_up(&mut self, stop: &CancellationToken) {
         let cut_off = async {
             stop.cancelled().await;
             tokio::time::sleep(STOPPED_CLEAN_UP_TIME).await;
         };
         tokio::select! {
-            _ = self.child.wait() => true,
-            _ = tokio::time::sleep(CLEAN_UP_TIME) => false,
-            _ = cut_off => false,
+            _ = self.child.wait() => {}
+            _ = tokio::time::sleep(CLEAN_UP_TIME) => {}
+            _ = cut_off => {}
         }
     }
 
@@ -392,15 +451,29 @@ impl Pytest {
     /// A project that keeps Python from reacting is killed. Returns how it ended.
     async fn end(&mut self, limit: Duration) -> String {
         if let Ok(Ok(status)) = tokio::time::timeout(limit, self.child.wait()).await {
-            // Its id can be given to another process now.
-            self.stops_itself = true;
             return status.to_string();
         }
-        kill_group(self.group);
-        self.stops_itself = true;
+        let id = self.id;
+        let left = tokio::task::spawn_blocking(move || end_tree(id)).await;
+        self.orphans.left.extend(left.unwrap_or_default());
         match self.child.wait().await {
             Ok(status) => status.to_string(),
             Err(error) => error.to_string(),
+        }
+    }
+
+    /// Ends what can still run after `end`. pytest ends everything it has started as its
+    /// last act, but a project can have kept it from getting there.
+    async fn end_rest(&mut self) -> Result<(), SessionError> {
+        let Orphans { jobs, left } = std::mem::take(&mut self.orphans);
+        let folder = self.folder.clone();
+        let end = move || end_strays(&left, &jobs, &folder);
+        let processes = tokio::task::spawn_blocking(end).await.unwrap_or_default();
+        self.rest_ended = true;
+        if processes.is_empty() {
+            Ok(())
+        } else {
+            Err(SessionError::StillRunning { processes })
         }
     }
 
@@ -414,8 +487,13 @@ impl Pytest {
 
 impl Drop for Pytest {
     fn drop(&mut self) {
-        if !self.stops_itself {
-            kill_group(self.group);
+        // Without an id it was waited for, and another process can have it now.
+        if self.child.id().is_some() {
+            let left = end_tree(self.id);
+            self.orphans.left.extend(left);
+        }
+        if !self.rest_ended {
+            end_strays(&self.orphans.left, &self.orphans.jobs, &self.folder);
         }
     }
 }
@@ -425,14 +503,6 @@ fn end_time(stop: &CancellationToken) -> Duration {
         STOPPED_END_TIME
     } else {
         END_TIME
-    }
-}
-
-fn kill_group(group: libc::pid_t) {
-    // 0 would be Chaos's own group and 1 belongs to the system.
-    if group > 1 {
-        // SAFETY: a plain system call. A group that is gone only gives an error.
-        unsafe { libc::killpg(group, libc::SIGKILL) };
     }
 }
 

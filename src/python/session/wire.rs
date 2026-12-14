@@ -1,11 +1,11 @@
 //! The connections with pytest and its children, and which job each message belongs to.
 
-use super::{Job, JobEnd, JobResult, TestResult, Unfinished, kill_group};
+use super::{Job, JobEnd, JobResult, TestResult, Unfinished};
+use crate::limits::Process;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
@@ -25,8 +25,8 @@ pub enum MainMessage {
     Exit {
         job: u32,
         status: String,
-        /// So is everything in its group.
-        gone: bool,
+        /// What it started and that could not be ended, as process ids.
+        left: Vec<libc::pid_t>,
     },
 }
 
@@ -117,12 +117,20 @@ struct Table {
     running: HashMap<u32, Entry>,
     /// pytest is gone, so no job can start any more.
     ended: bool,
-    /// The jobs that were running when it went.
-    orphans: Vec<libc::pid_t>,
+    orphans: Orphans,
+}
+
+/// What can still run when pytest is gone.
+#[derive(Default)]
+pub struct Orphans {
+    /// The first processes of the jobs that were running.
+    pub jobs: Vec<Process>,
+    /// What pytest could not end.
+    pub left: Vec<Process>,
 }
 
 struct Entry {
-    pid: Option<libc::pid_t>,
+    process: Option<Process>,
     /// `None` before the first test.
     at: Option<Unfinished>,
     /// `Done` or `Failed`, when the child has said so.
@@ -160,8 +168,8 @@ impl Jobs {
         let table = Arc::clone(&jobs);
         tasks.spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
-                if let Ok(MainMessage::Exit { job, status, gone }) = serde_json::from_str(&line) {
-                    table.finish(job, status, gone);
+                if let Ok(MainMessage::Exit { job, status, left }) = serde_json::from_str(&line) {
+                    table.finish(job, status, left);
                 }
             }
             table.pytest_gone();
@@ -194,7 +202,7 @@ impl Jobs {
             table.running.insert(
                 number,
                 Entry {
-                    pid: None,
+                    process: None,
                     at: None,
                     answer: None,
                     end: sender,
@@ -232,7 +240,9 @@ impl Jobs {
         let Some(hello) = child.next::<Hello>().await? else {
             return Ok(());
         };
-        self.with_entry(hello.job, |entry| entry.pid = Some(hello.pid));
+        self.with_entry(hello.job, |entry| {
+            entry.process = Process::with_id(hello.pid)
+        });
         while let Some(message) = child.next::<ChildMessage>().await? {
             self.with_entry(hello.job, |entry| entry.note(message));
             // The child waits for this before it goes on, so what it has said is always
@@ -242,18 +252,9 @@ impl Jobs {
         Ok(())
     }
 
-    /// Waits until the jobs that outlived this session are gone, but not for long.
-    pub async fn orphans_gone(&self) {
-        let orphans = std::mem::take(&mut self.table.lock().unwrap().orphans);
-        // They are not children of Chaos, so there is nothing to wait for but this.
-        // SAFETY: signal 0 only asks whether the group exists.
-        let alive = |&pid: &libc::pid_t| unsafe { libc::killpg(pid, 0) } == 0;
-        for _ in 0..200 {
-            if !orphans.iter().any(alive) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    /// What has to be ended after pytest. Gives it only once.
+    pub fn orphans(&self) -> Orphans {
+        std::mem::take(&mut self.table.lock().unwrap().orphans)
     }
 
     /// Whether no job can start any more.
@@ -274,13 +275,11 @@ impl Jobs {
 
     /// A process that cannot be ended can still write to the project, so then this session
     /// ends as well. The result of the job was there before that and stays.
-    fn finish(&self, job: u32, status: String, gone: bool) {
+    fn finish(&self, job: u32, status: String, left: Vec<libc::pid_t>) {
         let entry = self.table.lock().unwrap().running.remove(&job);
-        if !gone {
-            if let Some(pid) = entry.as_ref().and_then(|entry| entry.pid) {
-                kill_group(pid);
-                self.table.lock().unwrap().orphans.push(pid);
-            }
+        if !left.is_empty() {
+            let left = left.into_iter().filter_map(Process::with_id);
+            self.table.lock().unwrap().orphans.left.extend(left);
             // Before the answer, so that whoever gets that knows it.
             self.give_up();
         }
@@ -302,10 +301,8 @@ impl Jobs {
             std::mem::take(&mut table.running)
         };
         for entry in running.into_values() {
-            // Linux has done this already, macOS does not.
-            if let Some(pid) = entry.pid {
-                kill_group(pid);
-                self.table.lock().unwrap().orphans.push(pid);
+            if let Some(process) = entry.process {
+                self.table.lock().unwrap().orphans.jobs.push(process);
             }
             let _ = entry.end.send(failed(PYTEST_GONE));
         }

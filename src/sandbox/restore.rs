@@ -119,6 +119,33 @@ pub(super) struct Contents {
     pub stamp: Stamp,
 }
 
+/// Where two copies do not come from the same files, relative to them.
+fn difference(one: &Node, two: &Node) -> Option<PathBuf> {
+    let (one, two) = match (&one.holds, &two.holds) {
+        (Holds::Folder(one), Holds::Folder(two)) => (one, two),
+        (Holds::File(one), Holds::File(two)) if one.stamp == two.stamp => return None,
+        // Links into the copy differ, because each has a place of its own.
+        (Holds::Link(_), Holds::Link(_)) | (Holds::Other, Holds::Other) => return None,
+        _ => return Some(PathBuf::new()),
+    };
+    let names = one.keys().chain(two.keys());
+    for name in names {
+        let inside = match (one.get(name), two.get(name)) {
+            (Some(one), Some(two)) => difference(one, two),
+            _ => Some(PathBuf::new()),
+        };
+        if let Some(inside) = inside {
+            let name = Path::new(OsStr::from_bytes(name.as_bytes()));
+            return Some(if inside.as_os_str().is_empty() {
+                name.to_path_buf()
+            } else {
+                name.join(inside)
+            });
+        }
+    }
+    None
+}
+
 /// The states the copy can be put back in.
 pub(super) struct States {
     /// The folder the copy is in, and the name of the copy.
@@ -159,6 +186,11 @@ impl States {
             loaded: None,
             clock,
         })
+    }
+
+    /// The first place where two copies, as they were made, come from different originals.
+    pub(super) fn changed_between(&self, other: &States) -> Option<PathBuf> {
+        difference(&self.copied, &other.copied)
     }
 
     /// Back to how it was right after copying.

@@ -665,7 +665,10 @@ mod mounts_of_tests {
     }
 
     async fn audit(project: &Project, sandbox: &Sandbox) -> Results {
-        let settings = Settings::default();
+        let settings = Settings {
+            workers: Some(1),
+            ..Settings::default()
+        };
         let source = fs::read_to_string(&project.file).unwrap();
         let found = find_mutants(&source, &FindOptions::default()).unwrap();
         let mutants = &found.mutants;
@@ -680,6 +683,7 @@ mod mounts_of_tests {
             selection: &select_tests(project, &settings).unwrap(),
             settings: &settings,
             deadline: Instant::now() + Duration::from_secs(60),
+            machine: &chaos::limits::Machine::now,
         };
         test_mutants(&context, CancellationToken::new(), |_| {})
             .await

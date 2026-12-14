@@ -2,10 +2,12 @@
 
 use super::trial::{self, Ended, KnownTest};
 use super::{Context, Failure};
+use crate::limits::{Process, Slot, Watch};
 use crate::python::instrument::Instrumented;
 use crate::python::session::{Job, JobEnd, Session, SessionError};
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -15,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 pub enum Halt {
     /// The time of the whole audit is up.
     Deadline,
+    /// There was not enough memory for it.
+    Memory,
     /// The audit cannot go on.
     Failed(Failure),
 }
@@ -25,6 +29,9 @@ pub struct Env<'a> {
     pub stop: CancellationToken,
     /// Milliseconds at the end that are kept for `confirm`.
     kept_free: AtomicU64,
+    pub watch: Watch<'a>,
+    /// What could not be ended when a session was closed.
+    left: Mutex<Vec<Process>>,
 }
 
 impl<'a> Env<'a> {
@@ -33,6 +40,8 @@ impl<'a> Env<'a> {
             ctx,
             stop,
             kept_free: AtomicU64::new(0),
+            watch: Watch::new(ctx.machine),
+            left: Mutex::default(),
         }
     }
 
@@ -52,41 +61,83 @@ impl<'a> Env<'a> {
             ))
     }
 
-    /// Runs `work`, which must end soon after its token is cancelled. `None` in the result
-    /// when it was cancelled at its own limit.
+    /// The failure when a process of the tests could not be ended.
+    pub fn check_left(&self) -> Result<(), Failure> {
+        let processes = self.left.lock().unwrap().clone();
+        if processes.is_empty() {
+            Ok(())
+        } else {
+            Err(Failure::StillRunning { processes })
+        }
+    }
+
+    /// Runs `work`, which must end soon after its token is cancelled. `Run::halt` tells when
+    /// that was not at its own limit. `session` is the one it runs in, if there is one.
     async fn limited<T>(
         &self,
         limit: Duration,
-        work: impl AsyncFnOnce(CancellationToken) -> T,
-    ) -> Result<(T, Option<Halt>), Halt> {
+        session: Option<&Session>,
+        work: impl AsyncFnOnce(CancellationToken, &Slot<'_>) -> T,
+    ) -> Result<Run<T>, Halt> {
         let cancelled = || Halt::Failed(Failure::Cancelled);
         if self.stop.is_cancelled() {
             return Err(cancelled());
         }
-        let left = self.left();
-        if left.is_zero() {
+        if self.left().is_zero() {
             return Err(Halt::Deadline);
         }
         let token = self.stop.child_token();
-        let work = work(token.clone());
-        tokio::pin!(work);
-        let result = tokio::select! {
-            biased;
-            result = &mut work => result,
-            _ = tokio::time::sleep(limit.min(left)) => {
-                token.cancel();
-                work.await
+        let (pytest, before) = session.map_or((None, 0), |s| (Some(s.pytest()), s.memory()));
+        let slot = self.watch.enter(pytest, before, token.clone());
+        let mut halt = None;
+        let result = {
+            let work = work(token.clone(), &slot);
+            tokio::pin!(work);
+            tokio::select! {
+                biased;
+                result = &mut work => result,
+                at_end = self.time_up(limit) => {
+                    halt = at_end;
+                    token.cancel();
+                    work.await
+                }
             }
         };
-        let halt = if self.stop.is_cancelled() {
-            Some(cancelled())
-        } else if limit >= left {
-            Some(Halt::Deadline)
-        } else {
-            None
-        };
-        Ok((result, halt))
+        if self.stop.is_cancelled() {
+            halt = Some(cancelled());
+        } else if slot.stopped() {
+            halt = Some(Halt::Memory);
+        }
+        Ok(Run {
+            result,
+            halt,
+            others_ran: slot.others_ran(),
+        })
     }
+
+    /// Waits for `limit` or the deadline. What is kept free can grow while other workers go
+    /// on, so it looks again now and then.
+    async fn time_up(&self, limit: Duration) -> Option<Halt> {
+        let began = Instant::now();
+        loop {
+            let (rest, left) = (limit.saturating_sub(began.elapsed()), self.left());
+            if left.is_zero() {
+                return Some(Halt::Deadline);
+            }
+            if rest.is_zero() {
+                return None;
+            }
+            tokio::time::sleep(rest.min(left).min(Duration::from_millis(250))).await;
+        }
+    }
+}
+
+/// What came of `Env::limited`.
+struct Run<T> {
+    result: T,
+    /// Why it was stopped, `None` also when that was at its own limit.
+    halt: Option<Halt>,
+    others_ran: bool,
 }
 
 /// How starting a session went.
@@ -121,6 +172,8 @@ pub enum Open {
 /// finds the project as it was when the session had loaded it. A second session at the same
 /// time would see files change under it, and takes the memory of the whole project again.
 pub struct Lane<'a> {
+    /// 0 for the one that the audit begins with.
+    number: usize,
     env: &'a Env<'a>,
     sandbox: &'a Sandbox,
     /// What the audited file is in the sandbox: with switches, or as it was.
@@ -135,6 +188,16 @@ pub struct Lane<'a> {
     /// For lists of tests that ran in this order with nothing active, how many passed
     /// before the first that did not.
     orders: Vec<(Vec<String>, usize)>,
+    under_load: UnderLoad,
+}
+
+/// What happened in a lane while others were busy as well, since `Lane::begin`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnderLoad {
+    /// Something else ran at the same time.
+    pub others_ran: bool,
+    /// And tests took too long without a mutant, which may not happen when they run alone.
+    pub too_slow: bool,
 }
 
 struct Opened {
@@ -147,6 +210,7 @@ impl<'a> Lane<'a> {
     /// No other lane may have a session open in the same sandbox.
     pub fn new(env: &'a Env<'a>, sandbox: &'a Sandbox, source: &'a Instrumented) -> Lane<'a> {
         Lane {
+            number: 0,
             env,
             sandbox,
             source,
@@ -155,7 +219,43 @@ impl<'a> Lane<'a> {
             tests: Vec::new(),
             start_time: Duration::ZERO,
             orders: Vec::new(),
+            under_load: UnderLoad::default(),
         }
+    }
+
+    /// A lane for the same tests in another sandbox. `source` was made for that one.
+    pub fn another(
+        &self,
+        number: usize,
+        sandbox: &'a Sandbox,
+        source: &'a Instrumented,
+    ) -> Lane<'a> {
+        Lane {
+            number,
+            files: self.files.clone(),
+            tests: self.tests.clone(),
+            start_time: self.start_time,
+            orders: self.orders.clone(),
+            ..Lane::new(self.env, sandbox, source)
+        }
+    }
+
+    /// A mutant is tested from here on.
+    pub fn begin(&mut self) {
+        self.under_load = UnderLoad::default();
+    }
+
+    pub fn under_load(&self) -> UnderLoad {
+        self.under_load
+    }
+
+    /// What the open session uses while it waits.
+    pub fn memory(&self) -> u64 {
+        (self.session.as_ref()).map_or(0, |opened| opened.session.memory())
+    }
+
+    pub fn number(&self) -> usize {
+        self.number
     }
 
     pub fn files(&self) -> &[PathBuf] {
@@ -193,15 +293,20 @@ impl<'a> Lane<'a> {
         limit: Duration,
     ) -> Result<(Start, Duration), Halt> {
         self.close().await;
+        self.env.check_left().map_err(Halt::Failed)?;
         self.copy_states(CopyStates::put_back_copied).await?;
         let (project, sandbox, source) = (self.env.ctx.project, self.sandbox, self.source);
         let began = Instant::now();
-        let (result, halt) = self
+        let run = self
             .env
-            .limited(limit, async |token| {
-                Session::start(project, sandbox, source, files, active, token).await
+            .limited(limit, None, async |token, slot| {
+                let started = |pytest| slot.set_pytest(pytest);
+                Session::start_and_tell(project, sandbox, source, files, active, token, started)
+                    .await
             })
             .await?;
+        self.under_load.others_ran |= run.others_ran;
+        let (result, halt) = (run.result, run.halt);
         let took = began.elapsed();
         let start = match result {
             Ok(session) => {
@@ -219,6 +324,9 @@ impl<'a> Lane<'a> {
                 text: error.to_string(),
                 places: Vec::new(),
             },
+            Err(SessionError::StillRunning { processes }) => {
+                return Err(Halt::Failed(Failure::StillRunning { processes }));
+            }
             Err(error) => Start::Failed(error.to_string()),
         };
         Ok((start, took))
@@ -339,15 +447,24 @@ impl<'a> Lane<'a> {
         let Some(opened) = &self.session else {
             return Ok(Ended::Failed);
         };
-        let (end, halt) = self
+        let active = job.active;
+        let run = self
             .env
-            .limited(limit, async |token| opened.session.run(job, token).await)
+            .limited(limit, Some(&opened.session), async |token, _| {
+                opened.session.run(job, token).await
+            })
             .await?;
-        Ok(match end {
-            JobEnd::Done(result) => Ended::Done(result),
+        self.under_load.others_ran |= run.others_ran;
+        Ok(match run.result {
+            JobEnd::Done(result) => {
+                if active == 0 {
+                    self.env.watch.note_peak(result.peak_bytes);
+                }
+                Ended::Done(result)
+            }
             JobEnd::Died { at, .. } => Ended::Died(at),
             JobEnd::Failed { .. } => Ended::Failed,
-            JobEnd::Stopped { at } => match halt {
+            JobEnd::Stopped { at } => match run.halt {
                 Some(halt) => return Err(halt),
                 None => Ended::TimedOut(at),
             },
@@ -375,7 +492,17 @@ impl<'a> Lane<'a> {
             stop_at_first_failure: true,
         };
         let usual = tests.iter().map(|test| test.millis).sum();
-        let end = self.run(job, trial::limit(usual)).await?;
+        // Of this run alone, or a slow start of the session would count too.
+        let before = std::mem::take(&mut self.under_load);
+        let end = self.run(job, trial::limit(usual)).await;
+        let others_ran = self.under_load.others_ran;
+        self.under_load.others_ran |= before.others_ran;
+        self.under_load.too_slow |= before.too_slow;
+        let end = end?;
+        if matches!(end, Ended::TimedOut(_)) && others_ran {
+            self.under_load.too_slow = true;
+            return Ok(false);
+        }
         if matches!(end, Ended::Failed | Ended::TimedOut(None)) {
             return Ok(false);
         }
@@ -383,7 +510,12 @@ impl<'a> Lane<'a> {
         for (test, result) in tests.iter().zip(end.results()) {
             usual += test.millis;
             took += result.millis;
-            if !result.passed || Duration::from_millis(took) > trial::limit(usual) {
+            let slow = Duration::from_millis(took) > trial::limit(usual);
+            if slow && others_ran {
+                self.under_load.too_slow = true;
+                return Ok(false);
+            }
+            if !result.passed || slow {
                 break;
             }
             good += 1;
@@ -394,7 +526,10 @@ impl<'a> Lane<'a> {
 
     pub async fn close(&mut self) {
         if let Some(opened) = self.session.take() {
-            opened.session.close_or_stop(&self.env.stop).await;
+            let closed = opened.session.close_or_stop(&self.env.stop).await;
+            if let Err(SessionError::StillRunning { processes }) = closed {
+                self.env.left.lock().unwrap().extend(processes);
+            }
         }
     }
 }

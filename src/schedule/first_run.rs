@@ -270,6 +270,9 @@ async fn run_ring(
     let total = new.len();
     for (finished, id) in new.into_iter().enumerate() {
         let alone = run_alone(env, lane, seen, &id, left()).await;
+        if let Err(Halt::Memory) = alone {
+            return Err(Failure::NotEnoughMemory { running: Some(id) });
+        }
         match or_at_limit(alone, Alone::TimedOut)? {
             Alone::Passed(measured) => {
                 seen.loading.extend(&measured.loading);
@@ -362,6 +365,7 @@ async fn blame_loading(
         Ok(Open::Ready { .. }) => Failure::BrokenByChaos { names },
         Ok(Open::Broken { text, .. }) => Failure::CannotCollect { text },
         Ok(Open::TimedOut) | Err(Halt::Deadline) => Failure::CannotCollect { text },
+        Err(Halt::Memory) => Failure::NotEnoughMemory { running: None },
         Err(Halt::Failed(failure)) => failure,
     }
 }
@@ -412,7 +416,7 @@ async fn blame(
     lane.close().await;
     match result {
         // What is known is that they fail. Nothing points to Chaos.
-        Err(Halt::Deadline) => Failure::TestsFail { names: failing },
+        Err(Halt::Deadline | Halt::Memory) => Failure::TestsFail { names: failing },
         Err(Halt::Failed(failure)) => failure,
         Ok(names) if names.is_empty() => Failure::BrokenByChaos { names: failing },
         Ok(names) => Failure::TestsFail { names },
@@ -472,6 +476,7 @@ fn or_at_limit<T>(result: Result<T, Halt>, at_limit: T) -> Result<T, Failure> {
     match result {
         Ok(result) => Ok(result),
         Err(Halt::Deadline) => Ok(at_limit),
+        Err(Halt::Memory) => Err(Failure::NotEnoughMemory { running: None }),
         Err(Halt::Failed(failure)) => Err(failure),
     }
 }

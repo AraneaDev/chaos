@@ -35,7 +35,7 @@ pub async fn try_rest<P: Fn(Progress)>(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
     seen: &mut Seen,
-    board: &mut Board<P>,
+    board: &Board<P>,
     unreached: BTreeSet<u32>,
 ) -> Result<Rest, Failure> {
     let mut rest = Rest {
@@ -58,7 +58,7 @@ pub async fn try_rest<P: Fn(Progress)>(
         match lane.open(&group, env.left() / 2, true).await {
             Ok(Open::Ready { skipped }) => rest.files_not_tried += skipped.len(),
             Err(Halt::Failed(failure)) => return Err(failure),
-            Ok(Open::Broken { .. } | Open::TimedOut) | Err(Halt::Deadline) => {
+            Ok(Open::Broken { .. } | Open::TimedOut) | Err(Halt::Deadline | Halt::Memory) => {
                 // pytest did not say which file it is, so look for it in each half.
                 if group.len() == 1 {
                     rest.files_not_tried += 1;
@@ -82,6 +82,7 @@ pub async fn try_rest<P: Fn(Progress)>(
                     rest.out_of_time |= !seen.unreliably_reached.is_disjoint(&rest.unreached);
                     None
                 }
+                Err(Halt::Memory) => None,
                 Err(Halt::Failed(failure)) => return Err(failure),
             };
             let Some(tried) = tried else {
@@ -101,7 +102,7 @@ pub async fn try_rest<P: Fn(Progress)>(
                     reaching(&tried.tests, id)
                 };
                 let trial = Trial::new(tests, id, while_loading, seen.lost);
-                env.keep_free(board.time_needed(lane, &trial));
+                board.begin(env, lane, &trial);
                 let tested = if while_loading {
                     in_own_session(lane, id, trial).await
                 } else {
@@ -117,9 +118,15 @@ pub async fn try_rest<P: Fn(Progress)>(
                         let noticed = None;
                         Tested { outcome, noticed }
                     }
+                    Err(Halt::Memory) => Tested {
+                        outcome: Outcome::NotRun {
+                            reason: reason::NO_MEMORY,
+                        },
+                        noticed: None,
+                    },
                 };
                 rest.unreached.remove(&id);
-                let outcome = with_earlier(board.outcomes.get(&id), outcome);
+                let outcome = with_earlier(board.outcome(id).as_ref(), outcome);
                 if matches!(outcome, Outcome::Survived { .. }) {
                     survived.insert(id);
                 } else {

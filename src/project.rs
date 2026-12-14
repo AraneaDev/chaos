@@ -2,6 +2,7 @@
 //! picks the interpreter that runs the tests.
 
 use crate::config::{Settings, UserSettings};
+use crate::limits::stop_tree;
 use std::fs;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
@@ -397,16 +398,8 @@ impl Reader {
     }
 }
 
-/// Stops every process the probe started, including ones it left running in the background.
-fn kill_group(group: u32) {
-    // SAFETY: plain system call with numbers only. The group was created for this probe.
-    unsafe {
-        libc::kill(-(group as i32), libc::SIGKILL);
-    }
-}
-
 /// True once the child has ended, without collecting it: until it is collected its
-/// process number stays reserved, so the group can still be killed safely.
+/// process number stays reserved, so what it started can still be stopped safely.
 fn has_exited(pid: u32) -> std::io::Result<bool> {
     // SAFETY: siginfo_t is plain data that zeroed memory is a valid value of.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -446,7 +439,7 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
             python: python.to_path_buf(),
             source,
         })?;
-    let group = child.id();
+    let pid = child.id();
     let out = read_capped(child.stdout.take());
     let err = read_capped(child.stderr.take());
     let deadline = Instant::now() + timeout;
@@ -454,26 +447,19 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
         python: python.to_path_buf(),
         seconds: timeout.as_secs().max(1),
     };
-    // The group is killed while the child is still waiting to be collected, so its
-    // number cannot belong to anyone else yet. The child itself is killed too, because an
-    // interpreter can move itself to another group.
-    let stop = |child: &mut std::process::Child| {
-        kill_group(group);
-        let _ = child.kill();
-    };
     loop {
-        match has_exited(group) {
+        match has_exited(pid) {
             Ok(true) => break,
             Ok(false) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(false) => {
-                stop(&mut child);
+                stop_tree(pid);
                 let _ = child.wait();
                 return Err(timed_out());
             }
             Err(source) => {
-                stop(&mut child);
+                stop_tree(pid);
                 let _ = child.wait();
                 return Err(SetupError::InterpreterStart {
                     python: python.to_path_buf(),
@@ -482,8 +468,9 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
             }
         }
     }
-    // Something left behind may still hold the pipes open.
-    stop(&mut child);
+    // Something left behind may still hold the pipes open. The child is not collected yet,
+    // so its number cannot belong to anyone else.
+    stop_tree(pid);
     let status = child
         .wait()
         .map_err(|source| SetupError::InterpreterStart {

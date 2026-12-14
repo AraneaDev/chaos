@@ -82,7 +82,7 @@ pub enum Outcome {
     NotReached,
     /// Nothing can be said about it.
     NotMeasured { reason: &'static str },
-    /// There was no time for it.
+    /// There was no time for it, or not enough memory.
     NotRun { reason: &'static str },
 }
 
