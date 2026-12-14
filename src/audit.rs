@@ -73,6 +73,11 @@ pub enum AuditError {
     Failed(#[from] Failure),
     #[error("a step of the audit stopped unexpectedly: {0}")]
     Internal(String),
+    #[error("{error}. The copy of your project could not be deleted and is still at {}. Delete it by hand.", .folder.display())]
+    CopyLeft {
+        error: Box<AuditError>,
+        folder: PathBuf,
+    },
 }
 
 pub async fn audit(
@@ -130,21 +135,26 @@ pub async fn audit(
         from: *r.start(),
         to: *r.end(),
     });
-    let facts = |results, left_out, seconds| Facts {
-        file: shown.clone(),
-        seconds,
-        strings: settings.strings,
-        lines,
-        max_survivors: settings.max_survivors,
-        mutants: &found.mutants,
-        skipped: &found.skipped,
-        left_out,
-        results,
-    };
+    // A macro, not a closure: a closure cannot tell that each use borrows something new.
+    macro_rules! facts {
+        ($results:expr, $left_out:expr, $seconds:expr) => {
+            Facts {
+                file: shown.clone(),
+                seconds: $seconds,
+                strings: settings.strings,
+                lines,
+                max_survivors: settings.max_survivors,
+                mutants: &found.mutants,
+                skipped: &found.skipped,
+                left_out: $left_out,
+                results: $results,
+            }
+        };
+    }
     if found.mutants.is_empty() {
         // Nothing to switch, so there is nothing to copy or run.
         progress(Progress { done: 0, total: 0 });
-        return Ok(Report::build(&facts(None, &[], began.elapsed().as_secs())));
+        return Ok(Report::build(&facts!(None, &[], began.elapsed().as_secs())));
     }
 
     let sandbox = blocking({
@@ -153,38 +163,52 @@ pub async fn audit(
         move || Sandbox::create(&project, &exclude)
     })
     .await??;
-    check(&stop)?;
-    let token = random_token();
-    let instrumented = instrument(&source, &found.mutants, &token, sandbox.runtime_dir())?;
-    let selection = blocking({
-        let project = project.clone();
-        let settings = settings.clone();
-        move || select_tests(&project, &settings)
-    })
-    .await??;
-    check(&stop)?;
+    // Whatever happens in the steps, the copy of the project is deleted below, before the
+    // caller prints anything, and a copy that stays is named in the result.
+    let outcome = async {
+        check(&stop)?;
+        let token = random_token();
+        let instrumented = instrument(&source, &found.mutants, &token, sandbox.runtime_dir())?;
+        let selection = blocking({
+            let project = project.clone();
+            let settings = settings.clone();
+            move || select_tests(&project, &settings)
+        })
+        .await??;
+        check(&stop)?;
 
-    let context = Context {
-        project: &project,
-        sandbox: &sandbox,
-        source: &source,
-        instrumented: &instrumented,
-        token: &token,
-        mutants: &found.mutants,
-        selection: &selection,
-        settings: &settings,
-        deadline,
-        machine: &crate::limits::Machine::now,
-    };
-    let results = test_mutants(&context, stop, progress).await?;
-    let mut report = Report::build(&facts(
-        Some(&results),
-        &instrumented.left_out,
-        began.elapsed().as_secs(),
-    ));
-    // The copy of the project is deleted here, before the caller prints anything.
-    report.sandbox_left_behind = sandbox.delete().map(|path| path.display().to_string());
-    Ok(report)
+        let context = Context {
+            project: &project,
+            sandbox: &sandbox,
+            source: &source,
+            instrumented: &instrumented,
+            token: &token,
+            mutants: &found.mutants,
+            selection: &selection,
+            settings: &settings,
+            deadline,
+            machine: &crate::limits::Machine::now,
+        };
+        let results = test_mutants(&context, stop, progress).await?;
+        let report = Report::build(&facts!(
+            Some(&results),
+            &instrumented.left_out,
+            began.elapsed().as_secs()
+        ));
+        Ok::<Report, AuditError>(report)
+    }
+    .await;
+    match (outcome, sandbox.delete()) {
+        (Ok(mut report), left) => {
+            report.sandbox_left_behind = left.map(|folder| folder.display().to_string());
+            Ok(report)
+        }
+        (Err(error), Some(folder)) => Err(AuditError::CopyLeft {
+            error: Box::new(error),
+            folder,
+        }),
+        (Err(error), None) => Err(error),
+    }
 }
 
 fn check(stop: &CancellationToken) -> Result<(), AuditError> {
@@ -218,4 +242,23 @@ fn random_token() -> String {
             .unwrap_or([7; 8]);
     }
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_names_the_copy_that_stays() {
+        let error = AuditError::CopyLeft {
+            error: Box::new(Failure::Cancelled.into()),
+            folder: PathBuf::from("/cache/chaos/sandboxes/7-ab"),
+        };
+        let text = error.to_string();
+        assert!(text.starts_with("The audit was cancelled. "), "{text}");
+        assert!(
+            text.contains("still at /cache/chaos/sandboxes/7-ab."),
+            "{text}"
+        );
+    }
 }

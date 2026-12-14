@@ -40,8 +40,12 @@ struct Server {
 
 impl Server {
     async fn start(project: &Project) -> Server {
+        Server::start_with(project, &[]).await
+    }
+
+    async fn start_with(project: &Project, env: &[(&str, &str)]) -> Server {
         let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
-        command.arg("mcp");
+        command.arg("mcp").envs(env.iter().copied());
         project.env(&mut command);
         let transport = TokioChildProcess::new(tokio::process::Command::from(command)).unwrap();
         let pid = transport.id().unwrap();
@@ -87,6 +91,39 @@ fn slow_project() -> Project {
     project
 }
 
+/// Makes the first start of the interpreter, which is the probe at the start of every audit,
+/// take `seconds`. Later starts are not delayed. That holds an audit in its setup for as long
+/// as a test needs, whatever the machine does.
+fn delay_first_probe(project: &Project, seconds: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let base = project.base();
+    let script = base.join("python-wrapper");
+    let (flag, started) = (base.join("flag"), base.join("probe-started"));
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ ! -e '{flag}' ]; then : > '{flag}'; : > '{started}'; sleep {seconds}; fi\nexec '{python}' \"$@\"\n",
+            flag = flag.display(),
+            started = started.display(),
+            python = common::python().display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    project.write(
+        "chaos.toml",
+        &format!("python = {:?}\n", script.display().to_string()),
+    );
+}
+
+fn wait_for_probe(project: &Project) {
+    let started = project.base().join("probe-started");
+    wait_until("the audit never started", Duration::from_secs(60), || {
+        started.exists()
+    });
+    std::thread::sleep(Duration::from_millis(200));
+}
+
 fn wait_for_sandbox(project: &Project) {
     let began = Instant::now();
     while project.sandboxes() == 0 {
@@ -112,15 +149,14 @@ fn processes_in(base: &Path, except: u32) -> Vec<String> {
         else {
             continue;
         };
-        let Ok(cwd) = std::fs::read_link(entry.path().join("cwd")) else {
-            continue;
-        };
-        if pid != except && cwd.starts_with(base) {
-            let command = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
-            found.push(format!(
-                "{pid} {}",
-                String::from_utf8_lossy(&command).replace('\0', " ")
-            ));
+        // Also by command line: the interpreter probe does not run in the project.
+        let command = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let command = String::from_utf8_lossy(&command).replace('\0', " ");
+        let in_folder = std::fs::read_link(entry.path().join("cwd"))
+            .is_ok_and(|cwd| cwd.starts_with(base))
+            || command.contains(&base.display().to_string());
+        if pid != except && in_folder {
+            found.push(format!("{pid} {command}"));
         }
     }
     found
@@ -279,6 +315,28 @@ async fn progress_arrives() {
         panic!("not a tool result");
     };
     assert_eq!(result.is_error, Some(false));
+    // Everything that was sent before the answer has been handled a moment later. What
+    // matters is that the last value, all mutants done, is among it, and that nothing
+    // follows once the answer is out.
+    let last = |server: &Server| {
+        server
+            .notices
+            .0
+            .lock()
+            .unwrap()
+            .last()
+            .map(|n| (n.progress, n.total))
+    };
+    wait_until("the last value never came", Duration::from_secs(5), || {
+        last(&server).is_some_and(|(done, total)| Some(done) == total)
+    });
+    let count = server.notices.0.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(
+        server.notices.0.lock().unwrap().len(),
+        count,
+        "progress after the answer"
+    );
     let notices = server.notices.0.lock().unwrap();
     assert!(!notices.is_empty(), "no progress arrived");
     let mut last = -1.0;
@@ -323,7 +381,11 @@ async fn cancel_stops_the_tests() {
         json!({"file": "price.py", "lines": {"start": 1, "end": 1}}),
     )
     .await;
-    assert!(result["isError"].is_boolean());
+    assert_eq!(result["isError"], json!(false), "{result}");
+    assert!(
+        text_of(&result).starts_with("price.py   no score   0 mutants"),
+        "{result}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -411,8 +473,14 @@ enum Stop {
 }
 
 /// Talks to the server by hand, one JSON message per line, as any client does.
-fn stop_server_during_audit(how: Stop) {
-    let project = slow_project();
+fn stop_server_during_audit(how: Stop, in_setup: bool) {
+    let project = if in_setup {
+        let project = Project::priced();
+        delay_first_probe(&project, 4);
+        project
+    } else {
+        slow_project()
+    };
     let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
     command.arg("mcp");
     project.env(&mut command);
@@ -446,7 +514,11 @@ fn stop_server_during_audit(how: Stop) {
     send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
         "params": {"name": "audit", "arguments": {"file": "price.py"}}}));
-    wait_for_sandbox(&project);
+    if in_setup {
+        wait_for_probe(&project);
+    } else {
+        wait_for_sandbox(&project);
+    }
     assert!(!processes_in(&project.base(), child.id()).is_empty());
     match how {
         Stop::CloseStdin => drop(stdin),
@@ -488,15 +560,134 @@ fn stop_server_during_audit(how: Stop) {
 
 #[test]
 fn closing_stdin_stops_everything() {
-    stop_server_during_audit(Stop::CloseStdin);
+    stop_server_during_audit(Stop::CloseStdin, false);
 }
 
 #[test]
 fn sigterm_stops_everything() {
-    stop_server_during_audit(Stop::Term);
+    stop_server_during_audit(Stop::Term, false);
 }
 
 #[test]
 fn sigint_stops_everything() {
-    stop_server_during_audit(Stop::Int);
+    stop_server_during_audit(Stop::Int, false);
+}
+
+#[test]
+fn closing_stdin_during_setup_stops_everything() {
+    stop_server_during_audit(Stop::CloseStdin, true);
+}
+
+#[test]
+fn sigterm_during_setup_stops_everything() {
+    stop_server_during_audit(Stop::Term, true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_during_setup_leaves_nothing() {
+    let project = Project::priced();
+    delay_first_probe(&project, 4);
+    let server = Server::start(&project).await;
+    let handle = server
+        .client
+        .send_cancellable_request(
+            ClientRequest::CallToolRequest(CallToolRequest::new(audit_call(
+                json!({"file": "price.py"}),
+            ))),
+            PeerRequestOptions::no_options(),
+        )
+        .await
+        .unwrap();
+    wait_for_probe(&project);
+    handle.cancel(Some("test".into())).await.unwrap();
+    wait_until("something was left", Duration::from_secs(15), || {
+        processes_in(&project.base(), server.pid).is_empty() && project.sandboxes() == 0
+    });
+    // The next call is not held up and works.
+    let result = call(&server, json!({"file": "price.py"})).await;
+    assert_eq!(result["isError"], json!(false), "{result}");
+    assert_eq!(project.sandboxes(), 0);
+}
+
+/// The signals must work before the client has said anything.
+#[test]
+fn sigterm_before_initialize_ends_the_server() {
+    let project = Project::priced();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
+    command.arg("mcp");
+    project.env(&mut command);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    // SAFETY: the pid is that of the child that was started above.
+    unsafe { libc::kill(i32::try_from(child.id()).unwrap(), libc::SIGTERM) };
+    wait_until("the server ignored SIGTERM", Duration::from_secs(5), || {
+        child.try_wait().unwrap().is_some()
+    });
+    assert!(child.wait().unwrap().success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_the_audit_is_a_tool_error() {
+    let project = Project::priced();
+    // Only a debug build looks at this, so a release binary cannot be made to panic.
+    let server = Server::start_with(&project, &[("CHAOS_TEST_PANIC_ONCE", "1")]).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        call(&server, json!({"file": "price.py"})),
+    )
+    .await
+    .expect("the call got no answer");
+    assert_eq!(result["isError"], json!(true), "{result}");
+    assert!(
+        text_of(&result).starts_with("the audit stopped unexpectedly"),
+        "{result}"
+    );
+    wait_until("something was left", Duration::from_secs(5), || {
+        processes_in(&project.base(), server.pid).is_empty() && project.sandboxes() == 0
+    });
+    // The turn was released: the next call runs.
+    let result = call(&server, json!({"file": "price.py"})).await;
+    assert_eq!(result["isError"], json!(false), "{result}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_does_not_use_up_the_time_limit() {
+    let project = Project::priced();
+    delay_first_probe(&project, 8);
+    let server = Server::start(&project).await;
+    let first = call(&server, json!({"file": "price.py"}));
+    let second = async {
+        wait_for_probe(&project);
+        // The first audit holds the turn for at least 8 seconds more, longer than the limit
+        // of this one, which alone needs a second or two.
+        call(&server, json!({"file": "price.py", "timeLimit": 6})).await
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first["isError"], json!(false), "{first}");
+    assert_eq!(second["isError"], json!(false), "{second}");
+    assert_eq!(
+        second["structuredContent"]["partial"],
+        json!(false),
+        "{second}"
+    );
+    assert_eq!(
+        second["structuredContent"]["stopped_at_time_limit"],
+        json!(false)
+    );
+}
+
+/// Anything that writes to stdout, such as a library or a process that inherits it, goes
+/// to the same place as stderr and not into the protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdout_of_the_server_is_stderr() {
+    let project = Project::priced();
+    let server = Server::start(&project).await;
+    let link = |fd: u32| std::fs::read_link(format!("/proc/{}/fd/{fd}", server.pid)).unwrap();
+    assert_eq!(link(1), link(2));
+    assert_ne!(link(1), link(0));
 }

@@ -159,6 +159,8 @@ impl Chaos {
 
         // The audit takes its start time itself, so the time limit counts from here.
         let stop = self.shutdown.child_token();
+        // Stops the audit if this call is dropped without an answer.
+        let _stop_on_drop = stop.clone().drop_guard();
         let (on_progress, forwarder) = match context.meta.get_progress_token() {
             Some(token) => {
                 let (on_progress, forwarder) = forward_progress(context.peer.clone(), token);
@@ -166,25 +168,34 @@ impl Chaos {
             }
             None => (None, None),
         };
-        let running = audit(request, &self.user, stop.clone(), |progress| {
-            if let Some(on_progress) = &on_progress {
-                on_progress(progress);
+        // Its own task: a panic in the audit ends only that task, and this call can still
+        // answer. The turn is released when this function returns.
+        let mut task = tokio::spawn({
+            let (user, stop) = (Arc::clone(&self.user), stop.clone());
+            async move {
+                audit(request, &user, stop, move |progress| {
+                    #[cfg(debug_assertions)]
+                    panic_once_for_tests();
+                    if let Some(on_progress) = &on_progress {
+                        on_progress(progress);
+                    }
+                })
+                .await
             }
         });
-        tokio::pin!(running);
         let result = loop {
             tokio::select! {
-                result = &mut running => break result,
+                result = &mut task => break result,
                 // The audit stops the tests and deletes its copy, and only then returns.
                 () = context.ct.cancelled(), if !stop.is_cancelled() => stop.cancel(),
             }
         };
-        // No progress after the answer is on its way.
+        // The last value goes out before the answer, and nothing after it.
         if let Some(forwarder) = forwarder {
-            forwarder.abort();
+            forwarder.finish().await;
         }
         match result {
-            Ok(report) => match serde_json::to_value(&report) {
+            Ok(Ok(report)) => match serde_json::to_value(&report) {
                 Ok(data) => {
                     let mut result =
                         CallToolResult::success(vec![ContentBlock::text(report.text())]);
@@ -193,8 +204,35 @@ impl Chaos {
                 }
                 Err(error) => failure(format!("cannot write the report: {error}")),
             },
-            Err(error) => failure(error.to_string()),
+            Ok(Err(error)) => failure(error.to_string()),
+            Err(error) => failure(format!(
+                "the audit stopped unexpectedly: {}",
+                panic_message(error)
+            )),
         }
+    }
+}
+
+fn panic_message(error: tokio::task::JoinError) -> String {
+    if !error.is_panic() {
+        return error.to_string();
+    }
+    let payload = error.into_panic();
+    payload
+        .downcast_ref::<&str>()
+        .map(ToString::to_string)
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic".to_string())
+}
+
+/// Lets a test make the first audit panic. It is compiled into debug builds only, so a
+/// release binary has no way to be made to panic from outside.
+#[cfg(debug_assertions)]
+fn panic_once_for_tests() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SPENT: AtomicBool = AtomicBool::new(false);
+    if std::env::var_os("CHAOS_TEST_PANIC_ONCE").is_some() && !SPENT.swap(true, Ordering::SeqCst) {
+        panic!("panic asked for by a test");
     }
 }
 
@@ -239,34 +277,64 @@ fn failure(message: String) -> CallToolResult {
 fn forward_progress(
     peer: Peer<RoleServer>,
     token: ProgressToken,
-) -> (impl Fn(Progress), tokio::task::JoinHandle<()>) {
+) -> (impl Fn(Progress), Forwarder) {
     let (sender, mut latest) = watch::channel(None::<Progress>);
-    let forwarder = tokio::spawn(async move {
-        let mut last_sent = None;
-        while latest.changed().await.is_ok() {
-            let Some(progress) = *latest.borrow_and_update() else {
-                continue;
+    let done = CancellationToken::new();
+    let handle = tokio::spawn({
+        let done = done.clone();
+        async move {
+            let mut last_sent = None;
+            let mut send = async |latest: &watch::Receiver<Option<Progress>>| {
+                let Some(progress) = *latest.borrow() else {
+                    return;
+                };
+                if progress.total > 0 && last_sent != Some(progress.done) {
+                    last_sent = Some(progress.done);
+                    let notice =
+                        ProgressNotificationParam::new(token.clone(), progress.done as f64)
+                            .with_total(progress.total as f64)
+                            .with_message(format!(
+                                "{} of {} mutants done",
+                                progress.done, progress.total
+                            ));
+                    // A client that stopped listening is the connection's business.
+                    let _ = peer.notify_progress(notice).await;
+                }
             };
-            if progress.total > 0 && last_sent != Some(progress.done) {
-                last_sent = Some(progress.done);
-                let notice = ProgressNotificationParam::new(token.clone(), progress.done as f64)
-                    .with_total(progress.total as f64)
-                    .with_message(format!(
-                        "{} of {} mutants done",
-                        progress.done, progress.total
-                    ));
-                // A client that stopped listening is the connection's business.
-                let _ = peer.notify_progress(notice).await;
+            loop {
+                tokio::select! {
+                    changed = latest.changed() => if changed.is_err() { break },
+                    () = done.cancelled() => break,
+                }
+                send(&latest).await;
+                tokio::select! {
+                    () = tokio::time::sleep(PROGRESS_INTERVAL) => {}
+                    () = done.cancelled() => break,
+                }
             }
-            tokio::time::sleep(PROGRESS_INTERVAL).await;
+            // What came in during the pause, or last of all.
+            send(&latest).await;
         }
     });
     (
         move |progress| {
             sender.send_replace(Some(progress));
         },
-        forwarder,
+        Forwarder { done, handle },
     )
+}
+
+struct Forwarder {
+    done: CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Forwarder {
+    /// Sends the last value and ends, so that nothing is sent after this returns.
+    async fn finish(self) {
+        self.done.cancel();
+        let _ = self.handle.await;
+    }
 }
 
 /// Moves stdout to a descriptor of its own, and points descriptor 1 at stderr.
@@ -314,10 +382,13 @@ pub async fn serve(user: UserSettings) -> Result<(), ServeError> {
         shutdown: CancellationToken::new(),
     };
     let (turn, shutdown) = (Arc::clone(&chaos.turn), chaos.shutdown.clone());
-    let running = chaos
-        .serve((tokio::io::stdin(), output))
-        .await
-        .map_err(|error| ServeError::Start(error.to_string()))?;
+    // The signals count from the start, also while the client has not said hello yet.
+    let running = tokio::select! {
+        running = chaos.serve((tokio::io::stdin(), output)) => {
+            running.map_err(|error| ServeError::Start(error.to_string()))?
+        }
+        () = signals.next() => return Ok(()),
+    };
     let closing = running.cancellation_token();
     let waiting = running.waiting();
     tokio::pin!(waiting);
