@@ -2,6 +2,7 @@ pub mod audit;
 pub mod cli;
 pub mod config;
 pub mod limits;
+pub mod mcp;
 pub mod mutant;
 pub mod project;
 pub mod python;

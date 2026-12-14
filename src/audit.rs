@@ -27,6 +27,33 @@ pub struct AuditRequest {
     pub time_limit: Option<Duration>,
 }
 
+/// The longest time limit, in seconds: a day.
+pub const MAX_TIME_LIMIT: u64 = 86_400;
+
+/// The lines to audit, as the command line and the MCP tool both take them. Lines count
+/// from 1, and the range must not run backwards.
+pub fn line_range(from: u32, to: u32) -> Result<RangeInclusive<u32>, String> {
+    for n in [from, to] {
+        if n < 1 {
+            return Err(format!("`{n}` is not a line number of 1 or more"));
+        }
+    }
+    if from > to {
+        return Err(format!("{from} is after {to}"));
+    }
+    Ok(from..=to)
+}
+
+/// The time limit in seconds, which both entry points bound the same way.
+pub fn time_limit(seconds: u64) -> Result<Duration, String> {
+    if !(1..=MAX_TIME_LIMIT).contains(&seconds) {
+        return Err(format!(
+            "the time limit must be between 1 and {MAX_TIME_LIMIT} seconds, not {seconds}"
+        ));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AuditError {
     #[error("{0}")]

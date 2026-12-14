@@ -1,7 +1,7 @@
 //! `chaos audit`: reads the arguments, shows progress and prints the report. The audit
 //! itself is in `audit.rs`.
 
-use crate::audit::{AuditRequest, audit};
+use crate::audit::{AuditRequest, audit, line_range, time_limit};
 use crate::config::load_user_settings;
 use crate::schedule::Progress;
 use clap::{Parser, Subcommand};
@@ -25,6 +25,8 @@ struct Cli {
 enum Command {
     /// Change one Python file in small ways and see whether the tests notice
     Audit(AuditArgs),
+    /// Serve the audit as an MCP tool over stdin and stdout
+    Mcp,
 }
 
 #[derive(clap::Args)]
@@ -41,26 +43,32 @@ struct AuditArgs {
     #[arg(long, value_name = "N")]
     max_survivors: Option<usize>,
     /// Stop after this many seconds, for the whole audit
-    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86_400))]
-    time_limit: Option<u64>,
+    #[arg(long, value_name = "SECONDS", value_parser = parse_time_limit)]
+    time_limit: Option<Duration>,
     /// Print the report as JSON
     #[arg(long)]
     json: bool,
 }
 
 fn parse_lines(text: &str) -> Result<RangeInclusive<u32>, String> {
-    let number = |part: &str| match part.trim().parse::<u32>() {
-        Ok(n) if n >= 1 => Ok(n),
-        _ => Err(format!("`{part}` is not a line number of 1 or more")),
+    let number = |part: &str| {
+        part.trim()
+            .parse::<u32>()
+            .map_err(|_| format!("`{part}` is not a line number of 1 or more"))
     };
     let (from, to) = match text.split_once('-') {
         Some((from, to)) => (number(from)?, number(to)?),
         None => (number(text)?, number(text)?),
     };
-    if from > to {
-        return Err(format!("{from} is after {to}"));
-    }
-    Ok(from..=to)
+    line_range(from, to)
+}
+
+fn parse_time_limit(text: &str) -> Result<Duration, String> {
+    let seconds = text
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("`{text}` is not a number of seconds"))?;
+    time_limit(seconds)
 }
 
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
@@ -73,12 +81,21 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(u8::from(error.use_stderr()));
         }
     };
-    let Command::Audit(args) = cli.command;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
     match runtime {
-        Ok(runtime) => runtime.block_on(run_audit(args)),
+        Ok(runtime) => {
+            let code = runtime.block_on(async {
+                match cli.command {
+                    Command::Audit(args) => run_audit(args).await,
+                    Command::Mcp => run_mcp().await,
+                }
+            });
+            // A blocked read of stdin must not hold the process up once it is done.
+            runtime.shutdown_background();
+            code
+        }
         Err(error) => fail(&format!("cannot start the runtime: {error}")),
     }
 }
@@ -86,6 +103,21 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 fn fail(message: &str) -> ExitCode {
     eprintln!("chaos: {message}");
     ExitCode::from(1)
+}
+
+async fn run_mcp() -> ExitCode {
+    let working_dir = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(error) => return fail(&format!("cannot find the current folder: {error}")),
+    };
+    let user = match load_user_settings(&working_dir) {
+        Ok(user) => user,
+        Err(error) => return fail(&error.to_string()),
+    };
+    match crate::mcp::serve(user).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&error.to_string()),
+    }
 }
 
 async fn run_audit(args: AuditArgs) -> ExitCode {
@@ -126,7 +158,7 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
         lines: args.lines,
         strings: args.strings.then_some(true),
         max_survivors: args.max_survivors,
-        time_limit: args.time_limit.map(Duration::from_secs),
+        time_limit: args.time_limit,
     };
     let show = std::io::stderr().is_terminal();
     let result = audit(request, &user, stop, |progress: Progress| {

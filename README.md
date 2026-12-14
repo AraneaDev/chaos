@@ -50,6 +50,39 @@ The score is caught divided by caught plus missed, rounded down, so 100 means no
 
 The report only claims what was measured. When some test files were not tried, it says how many instead of saying "not reached by any test". When the time limit stops the audit, the report is marked partial and the score covers only what ran.
 
+## MCP server
+
+`chaos mcp` offers the same audit as an MCP tool over stdin and stdout, so an AI agent can run it. Add it to your client like any other stdio server. In Claude Code:
+
+```text
+claude mcp add chaos -- chaos mcp
+```
+
+Other clients take the same command in their config:
+
+```json
+{ "mcpServers": { "chaos": { "command": "chaos", "args": ["mcp"] } } }
+```
+
+The server runs in the folder your client starts it in, and a relative `file` is resolved from there. The allowed folders are the same as for `chaos audit`: without `allowed_folders` in your settings file, only the git root of that folder.
+
+The tool is called `audit`. Its inputs use the same limits as the command line:
+
+| Input | Meaning |
+|---|---|
+| `file` | The Python file to audit. Required. |
+| `lines` | `{"start": 10, "end": 40}`. Both start at 1, and `end` is not before `start`. |
+| `strings` | Also change string literals. |
+| `maxSurvivors` | Show at most this many survivors. |
+| `timeLimit` | Seconds for the whole audit, 1 to 86400. |
+
+Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
+
+- Calls run one after the other. A call that waits for another one does not use up its `timeLimit` while it waits.
+- Progress is sent when the client asks for it with a progress token, at most four times a second.
+- Cancelling a call stops the tests and deletes the copy. So does closing stdin, SIGINT or SIGTERM, and then the server exits.
+- stdout only carries MCP messages. Anything else goes to stderr.
+
 ## Settings
 
 Put a `chaos.toml` in the project root. Every key is optional.
