@@ -1,3 +1,92 @@
-Chaos is a mutation testing tool for Python projects, written in Rust.
-Status: early development, it can find mutants in Python source and nothing more yet.
-Build it with `cargo build --release`, which needs the Rust version in `rust-toolchain.toml`.
+# Chaos
+
+Chaos is a mutation testing tool for Python, written in Rust. It changes one source file in small ways, for example `>` to `>=`, and runs your tests against each change. A change that no test notices is a place where your tests are weak.
+
+It works on one file at a time and never writes to your project. It runs the tests in a copy.
+
+## Build
+
+You need the Rust version in `rust-toolchain.toml`.
+
+```text
+cargo build --release
+```
+
+The binary is `target/release/chaos`.
+
+Chaos supports Linux and macOS, Python 3.11 and newer, and pytest 9. Other versions are refused with a message. I have never run it on a real Mac yet.
+
+## Use
+
+```text
+chaos audit <file> [--lines 10-40] [--strings] [--max-survivors N] [--time-limit SECONDS] [--json]
+```
+
+- `--lines 10-40` only changes code on those lines. `--lines 12` is one line.
+- `--strings` also changes string literals. They are left alone by default, because most of those changes are noise.
+- `--max-survivors N` shows at most N survivors. The rest are counted.
+- `--time-limit SECONDS` sets the time for the whole audit, from the start.
+- `--json` prints the same numbers as structured output.
+
+Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C and SIGTERM stop the audit and delete the copy.
+
+Example, on a small project:
+
+```text
+$ chaos audit price.py
+price.py   score 81   11 mutants   0s
+9 caught, 0 timed out, 2 survived, 0 not reached by any test
+String mutations are off.
+Used 1 test file.
+
+Survived, worst first (2 of 2):
+ line 6  discount   boundary   amount > 100  ->  amount >= 100
+          No test uses a value exactly on this limit.
+ line 6  discount   number     100  ->  100 + 1
+          No test depends on this exact number.
+```
+
+The score is caught divided by caught plus missed, rounded down, so 100 means nothing was missed. Caught is killed plus timed out. Missed is survived plus not reached by any test. Mutants that could not be switched, were not measured or were not run are not scored, and the report counts them. A file with nothing to score has no score. A file that no test loads scores 0 and the report says so.
+
+The report only claims what was measured. When some test files were not tried, it says how many instead of saying "not reached by any test". When the time limit stops the audit, the report is marked partial and the score covers only what ran.
+
+## Settings
+
+Put a `chaos.toml` in the project root. Every key is optional.
+
+| Key | Meaning | Default |
+|---|---|---|
+| `exclude` | Paths that are not copied and not used as tests | none |
+| `tests` | Test paths to run, instead of choosing the test files that import the audited file | chosen from imports |
+| `strings` | Change string literals | `false` |
+| `mutations_off` | Kinds of change to skip, such as `"number"` or `"call"` | none |
+| `time_limit` | Seconds for the whole audit, 1 to 86400 | 300 |
+| `workers` | How many mutants are tested at once | chosen from free memory and cores |
+| `memory_limit` | Megabytes that all workers together may use, which limits how many run at once | none |
+| `max_survivors` | How many survivors are shown | 20 |
+| `python` | The interpreter that runs the tests | see below |
+
+The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `arithmetic`, `call`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`.
+
+Chaos uses a `.venv` or `venv` in the project if there is one, else the active `VIRTUAL_ENV`, else `python3` from your path. The `python` key only works when `allow_project_commands = true` is set in your own settings file.
+
+Two settings cannot be set in a project, because a project must not decide what Chaos may copy or run. They go in `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`:
+
+```toml
+allowed_folders = ["~/code"]
+allow_project_commands = false
+```
+
+Without `allowed_folders`, Chaos only allows the git root of the folder you start it in, and never your home folder or `/`.
+
+## Limits
+
+- Tests run as normal programs, so only audit code you trust. A project's own `.venv/bin/python` is started without asking.
+- On macOS, some processes that tests start can escape being stopped.
+- An `exclude` entry matches consecutive path parts anywhere, so `data` also leaves out `src/data`.
+- An editable install plus a test that starts Python with an empty environment loads the original file, and Chaos does not notice.
+- Source files that pytest collects through `--doctest-modules` are not used as tests.
+- A test that fails at random can give a false kill.
+- Results can be wrong when tests keep state outside the project, such as a cache or a database.
+- A process in its own session with an emptied environment escapes if its test kills pytest itself.
+- A test file or `conftest.py` cannot be audited. Audit the code it tests instead.
