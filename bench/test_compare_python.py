@@ -54,6 +54,18 @@ class ReadingResults(unittest.TestCase):
         self.assertEqual(mutants[2]["diff"], "@@ -1 +1 @@\n-x\n+y")
         self.assertTrue(any("no result" in p for p in cp.cosmic_problems(mutants)))
 
+    def test_mutants_without_a_verdict_are_kept_apart_not_dropped(self):
+        text = "\n".join(
+            [
+                dump_line("a", 0, [3, 4], [3, 9], "killed"),
+                dump_line("a", 1, [4, 4], [4, 9], "incompetent", output="SyntaxError"),
+                dump_line("a", 2, [5, 4], [5, 9], None, worker="exception"),
+            ]
+        )
+        kinds = cp.undecided(cp.parse_cosmic_dump(text))
+        self.assertEqual({k: len(v) for k, v in kinds.items()}, {"incompetent": 1, "other:exception": 1})
+        self.assertEqual(kinds["incompetent"][0]["note"], "SyntaxError")
+
     def test_a_mutant_that_spans_lines_is_matched_by_its_start_line(self):
         mutants = cp.parse_cosmic_dump(dump_line("a", 0, [5, 4], [7, 9], "survived"))
         self.assertEqual((mutants[0]["line"], mutants[0]["end_line"]), (5, 7))
@@ -67,15 +79,27 @@ class ChaosReports(unittest.TestCase):
             "strings": False, "test_files_used": 2, "test_files_left_out": 0,
             "test_files_not_tried": 0, "no_test_loads_file": False, "partial": False,
             "stopped_at_time_limit": False, "workers": 1, "survivors_hidden": 0,
-            "sandbox_left_behind": None, "survivors": [{}, {}],
+            "sandbox_left_behind": None, "survivors": [{}, {}], "not_reached_mutants": [{}],
         }  # fmt: skip
         return {**base, **changes}
 
     def test_counts_and_skipped_share(self):
         counts = cp.chaos_counts(self.report())
-        self.assertEqual((counts["tested"], counts["caught"], counts["survived"]), (16, 13, 3))
+        # A not reached mutant had no test run for it, so it is not a tested one.
+        self.assertEqual((counts["tested"], counts["tested_with_not_reached"]), (15, 16))
+        self.assertEqual((counts["caught"], counts["survived"]), (13, 3))
         self.assertEqual(counts["skipped"], 4)
         self.assertAlmostEqual(counts["skipped_share"], 0.2)
+
+    def test_counts_that_do_not_add_up_are_a_problem(self):
+        problems = cp.chaos_problems(self.report(mutants=21), 2)
+        self.assertTrue(any("add up" in p for p in problems), problems)
+
+    def test_a_run_that_caught_nothing_does_not_count(self):
+        problems = cp.chaos_problems(self.report(killed=0, timed_out=0, mutants=7), 2)
+        self.assertTrue(any("nothing was caught" in p for p in problems), problems)
+        survived = [{"key": "a#0", "line": 1, "verdict": "survived"}]
+        self.assertTrue(any("nothing was caught" in p for p in cp.cosmic_problems(survived)))
 
     def test_a_good_run_has_no_problems(self):
         self.assertEqual(cp.chaos_problems(self.report(), 2), [])
@@ -94,9 +118,29 @@ class Matching(unittest.TestCase):
         chaos = [{"line": 2}, {"line": 17}]
         self.assertEqual(
             cp.line_groups(cosmic, chaos),
-            {"only_cosmic_ray": [8, 12], "both": [2], "only_chaos": [17]},
+            {
+                "only_cosmic_ray": [8, 12],
+                "cosmic_ray_survivor_chaos_not_reached": [],
+                "both": [2],
+                "only_chaos": [17],
+            },
         )
+        # A line Chaos calls not reached is its own group, not "only cosmic-ray".
+        groups = cp.line_groups(cosmic, chaos, [{"line": 12}])
+        self.assertEqual(groups["only_cosmic_ray"], [8])
+        self.assertEqual(groups["cosmic_ray_survivor_chaos_not_reached"], [12])
 
+    def test_side_by_side_and_the_change_of_a_diff(self):
+        self.assertEqual(cp.diff_change("@@\n-    x > 10\n+    x >= 10\n"), "x > 10  =>  x >= 10")
+        rows = cp.side_by_side(["aa", "b"], ["1", "2", "3"])
+        self.assertEqual(rows, ["aa  |  1", "b   |  2", "    |  3"])
+
+    def test_pytest_options_that_change_the_times_are_named(self):
+        self.assertEqual(cp.pytest_option_warnings(["-q", "-p", "no:randomly"]), [])
+        found = " ".join(cp.pytest_option_warnings(["--cov=pkg", "-n", "auto"]))
+        self.assertIn("coverage", found)
+        self.assertIn("parallel", found)
+        self.assertIn("parallel", " ".join(cp.pytest_option_warnings([], "-nauto")))
     def test_verdicts_that_differ_between_runs_are_listed(self):
         def run(verdict):
             return [

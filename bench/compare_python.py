@@ -26,18 +26,13 @@ from collections import Counter
 # Chaos keeps its socket path in its sandbox, which has to stay under 100 bytes.
 MAX_TMP_BASE = 24
 BASELINE_TIMEOUT = 1800
+# The design allows at most this share of skipped places.
+SKIPPED_LIMIT = 0.10
 SURVIVOR_LIMIT = 1_000_000
 NOT_COPIED_DIRS = {
     "__pycache__", ".git", ".hg", ".svn", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     ".tox", ".nox", ".venv", "venv", "node_modules", ".eggs", ".hypothesis",
 }  # fmt: skip
-
-CHAOS_LACKS = (
-    "Chaos's JSON has no list of the mutants it made per line, no caught mutants per line "
-    "and no skipped places per line. It lists survivors only, and the mutants it counts as "
-    "not reached (no test runs that code) are in a total without lines."
-)
-
 
 class SetupError(Exception):
     """The comparison cannot run at all."""
@@ -110,7 +105,20 @@ def parse_cosmic_dump(text):
                 "diff": strip_diff_header(result["diff"]) if result else "",
             }
         )
+        if verdict not in ("killed", "timed_out", "survived"):
+            # Mutants without a verdict must not vanish: keep what cosmic-ray said.
+            mutants[-1]["note"] = ((result or {}).get("output") or "")[-300:]
     return mutants
+
+
+def undecided(mutants):
+    """Mutants that are not killed, survived or timed out, by kind: `incompetent` ones
+    could not run (for example invalid Python), the others are cosmic-ray failing."""
+    kinds = {}
+    for m in mutants:
+        if m["verdict"] not in ("killed", "timed_out", "survived"):
+            kinds.setdefault(m["verdict"], []).append(m)
+    return kinds
 
 
 def cosmic_counts(mutants):
@@ -124,6 +132,7 @@ def cosmic_counts(mutants):
         "timed_out": counts["timed_out"],
         "survived": survived,
         "other": len(mutants) - caught - survived,
+        "undecided": {k: len(v) for k, v in sorted(undecided(mutants).items())},
         "no_result": counts["missing"],
         "other_verdicts": {k: v for k, v in sorted(counts.items()) if k not in ("killed", "timed_out", "survived")},
     }  # fmt: skip
@@ -135,7 +144,9 @@ def chaos_counts(report):
     skipped = report["not_scored"]["total"]
     return {
         "mutants": report["mutants"],
-        "tested": caught + survived,
+        # No test ran for a not reached mutant, so it is not a tested one.
+        "tested": caught + report["survived"],
+        "tested_with_not_reached": caught + survived,
         "caught": caught,
         "timed_out": report["timed_out"],
         "survived": survived,
@@ -175,6 +186,16 @@ def chaos_problems(report, expected_test_files):
         found.append(f"Chaos left a sandbox behind: {report['sandbox_left_behind']}")
     if len(report["survivors"]) != report["survived"]:
         found.append("the survivors listed are not as many as the survived count")
+    if len(report.get("not_reached_mutants", [])) != report["not_reached"]:
+        found.append("the not reached mutants listed are not as many as the not reached count")
+    added = (
+        report["killed"] + report["timed_out"] + report["survived"] + report["not_reached"]
+        + report["not_scored"]["total"]
+    )  # fmt: skip
+    if added != report["mutants"]:
+        found.append(f"Chaos's counts add up to {added}, its mutants are {report['mutants']}")
+    if report["killed"] + report["timed_out"] == 0:
+        found.append("nothing was caught: the tests may not load the changed copy")
     return found
 
 
@@ -185,6 +206,8 @@ def cosmic_problems(mutants):
         found.append(f"{missing} cosmic-ray mutants have no result")
     if not mutants:
         found.append("cosmic-ray made no mutants")
+    elif not any(m["verdict"] in ("killed", "timed_out") for m in mutants):
+        found.append("nothing was caught: the tests may not load the changed copy")
     return found
 
 
@@ -192,15 +215,52 @@ def chaos_survivor_id(survivor):
     return (survivor["line"], survivor["mutator"], survivor["original"], survivor["replacement"])
 
 
-def line_groups(cosmic_survivors, chaos_survivors):
-    """Lines with a survivor in cosmic-ray only, in both, and in Chaos only."""
+def line_groups(cosmic_survivors, chaos_survivors, chaos_not_reached=()):
+    """Lines with a survivor in cosmic-ray only (Chaos reported nothing there), in both,
+    in Chaos only, and where cosmic-ray has a survivor that Chaos calls not reached."""
     cosmic_lines = {m["line"] for m in cosmic_survivors}
     chaos_lines = {s["line"] for s in chaos_survivors}
+    unreached_lines = {m["line"] for m in chaos_not_reached}
     return {
-        "only_cosmic_ray": sorted(cosmic_lines - chaos_lines),
+        "only_cosmic_ray": sorted(cosmic_lines - chaos_lines - unreached_lines),
+        "cosmic_ray_survivor_chaos_not_reached": sorted((cosmic_lines & unreached_lines) - chaos_lines),
         "both": sorted(cosmic_lines & chaos_lines),
         "only_chaos": sorted(chaos_lines - cosmic_lines),
     }
+
+
+def diff_change(diff):
+    """The changed lines of a cosmic-ray diff as `old  =>  new`, stripped of indentation."""
+    old = [l[1:].strip() for l in diff.splitlines() if l.startswith("-")]
+    new = [l[1:].strip() for l in diff.splitlines() if l.startswith("+")]
+    return "  ".join(old) + "  =>  " + "  ".join(new)
+
+
+def side_by_side(left, right, width=None):
+    """Two lists of text as two columns, so different changes can be seen next to each other."""
+    width = width or max([len(x) for x in left] + [0])
+    rows = []
+    for i in range(max(len(left), len(right))):
+        a = left[i] if i < len(left) else ""
+        b = right[i] if i < len(right) else ""
+        rows.append(f"{a.ljust(width)}  |  {b}".rstrip())
+    return rows
+
+
+def pytest_option_warnings(tokens, env_addopts=""):
+    """What in the pytest options makes the times of the two tools not comparable."""
+    words = list(tokens) + shlex.split(env_addopts or "")
+    found = []
+    if any(w.startswith("--cov") for w in words):
+        found.append("the pytest options turn on coverage (--cov)")
+    parallel = any(
+        w in ("-n", "--numprocesses", "--dist") or w.startswith(("-n=", "--numprocesses", "--dist="))
+        or (w.startswith("-n") and w[2:].isalnum())
+        for w in words
+    )  # fmt: skip
+    if parallel:
+        found.append("the pytest options run tests in parallel (xdist)")
+    return found
 
 
 def cosmic_differences(runs):
@@ -363,27 +423,39 @@ def new_copy(args, work, name, use_git):
     return dest
 
 
-def run_chaos(args, work, use_git, tests_count_cache):
+def child_env(**extra):
+    """The same fixed conditions for both tools. Chaos sets PYTHONHASHSEED=0 itself unless it
+    is already set, so cosmic-ray gets the same."""
+    env = dict(os.environ)
+    env.pop("VIRTUAL_ENV", None)
+    env["PYTHONHASHSEED"] = "0"
+    env.update(extra)
+    return env
+
+
+def prepare_chaos(args, work, use_git):
+    """A copy of the project with its own chaos.toml, and the environment for the child."""
     dest = new_copy(args, work, "k", use_git)
+    # The user's own configuration is left alone: this one lives in the temporary folder
+    # and reaches only the child process.
+    config_home = os.path.join(work, "cfg")
+    os.makedirs(os.path.join(config_home, "chaos"), exist_ok=True)
+    with open(os.path.join(config_home, "chaos", "config.toml"), "w") as f:
+        f.write(f"allowed_folders = {toml_list([os.path.realpath(dest)])}\n")
+        f.write("allow_project_commands = true\n")
+    with open(os.path.join(dest, "chaos.toml"), "w") as f:
+        f.write(f"tests = {toml_list(args.tests)}\n")
+        f.write("workers = 1\nstrings = false\ntime_limit = 86400\n")
+        f.write(f"max_survivors = {SURVIVOR_LIMIT}\n")
+        f.write(f"python = {toml_string(os.path.abspath(args.python))}\n")
+    env = child_env(XDG_CONFIG_HOME=config_home, XDG_CACHE_HOME=os.path.join(work, "c"))
+    return dest, env
+
+
+def run_chaos(args, work, use_git):
+    dest, env = prepare_chaos(args, work, use_git)
     try:
         expected = expected_test_files(dest, args.tests)
-        tests_count_cache["expected"] = expected
-        # The user's own configuration is left alone: this one lives in the temporary
-        # folder and reaches only the child process.
-        config_home = os.path.join(work, "cfg")
-        os.makedirs(os.path.join(config_home, "chaos"), exist_ok=True)
-        with open(os.path.join(config_home, "chaos", "config.toml"), "w") as f:
-            f.write(f"allowed_folders = {toml_list([os.path.realpath(dest)])}\n")
-            f.write("allow_project_commands = true\n")
-        with open(os.path.join(dest, "chaos.toml"), "w") as f:
-            f.write(f"tests = {toml_list(args.tests)}\n")
-            f.write("workers = 1\nstrings = false\ntime_limit = 86400\n")
-            f.write(f"max_survivors = {SURVIVOR_LIMIT}\n")
-            f.write(f"python = {toml_string(os.path.abspath(args.python))}\n")
-        env = dict(os.environ)
-        env["XDG_CONFIG_HOME"] = config_home
-        env["XDG_CACHE_HOME"] = os.path.join(work, "c")
-        env.pop("VIRTUAL_ENV", None)
         code, out, err, seconds = run_process([args.chaos, "audit", args.file, "--json"], dest, env)
         run = {"seconds": seconds, "problems": [], "stderr": err.strip()[-2000:]}
         if code != 0:
@@ -397,11 +469,78 @@ def run_chaos(args, work, use_git, tests_count_cache):
         run["report"] = report
         run["counts"] = chaos_counts(report)
         run["survivors"] = report["survivors"]
+        run["not_reached_mutants"] = report.get("not_reached_mutants", [])
         run["problems"] += chaos_problems(report, expected)
         return run
     finally:
         shutil.rmtree(dest, ignore_errors=True)
         shutil.rmtree(os.path.join(work, "c"), ignore_errors=True)
+
+
+def probe_lines(args, work, use_git, lines):
+    """Chaos once per line with `--lines N-N`, outside the timed runs: how many mutants it
+    made on that line and what became of them."""
+    if not lines:
+        return {}
+    dest, env = prepare_chaos(args, work, use_git)
+    found = {}
+    try:
+        for line in lines:
+            code, out, err, _ = run_process(
+                [args.chaos, "audit", args.file, "--lines", f"{line}-{line}", "--json"], dest, env
+            )
+            try:
+                report = json.loads(out) if code == 0 else None
+            except ValueError:
+                report = None
+            if report is None:
+                found[line] = {"error": f"chaos exited with {code}: {err.strip()[-300:]}"}
+                continue
+            found[line] = {
+                "mutants": report["mutants"],
+                "killed": report["killed"],
+                "timed_out": report["timed_out"],
+                "survived": report["survived"],
+                "not_reached": report["not_reached"],
+                "skipped": report["not_scored"]["total"],
+                "skipped_reasons": report["not_scored"]["reasons"],
+                "survivors": report["survivors"],
+                "not_reached_mutants": report.get("not_reached_mutants", []),
+            }
+        return found
+    finally:
+        shutil.rmtree(dest, ignore_errors=True)
+        shutil.rmtree(os.path.join(work, "c"), ignore_errors=True)
+
+
+def probe_pytest(args, work, use_git):
+    """What the project's own pytest options are, read by pytest itself in a copy."""
+    dest = new_copy(args, work, "p", use_git)
+    code = (
+        "import json, os\n"
+        "from _pytest.config import _prepareconfig\n"
+        "c = _prepareconfig([])\n"
+        "ini = c.getini('addopts')\n"
+        "print(json.dumps({'addopts': ini if isinstance(ini, list) else ini.split(),"
+        " 'inifile': str(c.inipath) if c.inipath else None,"
+        " 'env_addopts': os.environ.get('PYTEST_ADDOPTS', '')}))\n"
+    )
+    try:
+        env = child_env(PYTHONDONTWRITEBYTECODE="1")
+        done, out, err, _ = run_process([args.python, "-c", code], dest, env)
+        info = {"addopts": [], "inifile": None, "env_addopts": "", "error": None}
+        if done != 0:
+            info["error"] = err.strip()[-300:]
+        else:
+            info.update(json.loads(out.strip().splitlines()[-1]))
+        info["plugins"] = {
+            name: has_plugin(args.python, package)
+            for name, package in (("cov", "pytest-cov"), ("xdist", "pytest-xdist"), ("randomly", "pytest-randomly"))
+        }
+        info["warnings"] = pytest_option_warnings(info["addopts"], info["env_addopts"])
+        return info
+    finally:
+        shutil.rmtree(dest, ignore_errors=True)
 
 
 def cosmic_config(module, command, timeout):
@@ -429,8 +568,7 @@ def run_cosmic(args, work, use_git, randomly):
         config = os.path.join(work, "cr.toml")
         session = os.path.join(work, "cr.sqlite")
         cosmic = shlex.split(args.cosmic_ray)
-        env = dict(os.environ)
-        env.pop("VIRTUAL_ENV", None)
+        env = child_env()
         run = {"seconds": 0.0, "problems": [], "stderr": ""}
 
         # Baseline first: its time is the plain test time, and the timeout per mutant is
@@ -504,14 +642,14 @@ def compare(chaos_runs, cosmic_runs):
         "cosmic_ray": cosmic,
     }
     if cc and rc:
+        # The headline counts only mutants for which a test ran. Chaos settles the not
+        # reached ones from coverage alone, so counting them would flatter it.
         chaos_pm = per_mutant(chaos["middle_seconds"], cc["tested"])
         cosmic_pm = per_mutant(cosmic["middle_seconds"], rc["tested"])
         chaos["per_mutant"], cosmic["per_mutant"] = chaos_pm, cosmic_pm
         result["speed_ratio_middle"] = ratio(cosmic_pm, chaos_pm)
-        # The same, without the mutants Chaos settles from coverage alone.
-        run_only = cc["tested"] - cc["not_reached"]
-        result["speed_ratio_middle_without_not_reached"] = ratio(
-            cosmic_pm, per_mutant(chaos["middle_seconds"], run_only)
+        result["speed_ratio_middle_counting_not_reached"] = ratio(
+            cosmic_pm, per_mutant(chaos["middle_seconds"], cc["tested_with_not_reached"])
         )
         first_c, first_r = chaos_runs[0], cosmic_runs[0]
         if "counts" in first_c and "counts" in first_r:
@@ -519,13 +657,24 @@ def compare(chaos_runs, cosmic_runs):
                 per_mutant(first_r["seconds"], first_r["counts"]["tested"]),
                 per_mutant(first_c["seconds"], first_c["counts"]["tested"]),
             )
-        groups = line_groups(cosmic["middle"]["survivors"], chaos["middle"]["survivors"])
-        result["groups"] = groups
+        result["groups"] = line_groups(
+            cosmic["middle"]["survivors"],
+            chaos["middle"]["survivors"],
+            chaos["middle"].get("not_reached_mutants", []),
+        )
+        result["skipped_over_limit"] = cc["skipped_share"] > SKIPPED_LIMIT
+        result["undecided_cosmic_ray"] = sum(rc["undecided"].values())
     result["cosmic_ray_differences"] = cosmic_differences(
         [r["mutants"] for r in cosmic_runs if "mutants" in r]
     )
     result["chaos_differences"] = chaos_differences([r["survivors"] for r in chaos_runs if "survivors" in r])
     return result
+
+
+def probe_targets(result):
+    """The lines where cosmic-ray has a survivor and Chaos reported no survivor."""
+    groups = result.get("groups") or {}
+    return sorted(groups.get("only_cosmic_ray", []) + groups.get("cosmic_ray_survivor_chaos_not_reached", []))
 
 
 def fmt_seconds(value):
@@ -544,6 +693,32 @@ def chaos_change(s):
     return f"- {s['original']}\n+ {s['replacement']}"
 
 
+def banner(out, lines):
+    out.append("!" * 72)
+    out.extend(lines)
+    out.append("!" * 72)
+    out.append("")
+
+
+def render_probe(add, probe):
+    if probe is None:
+        return
+    if "error" in probe:
+        add(f"    Chaos on this line alone: {probe['error']}")
+        return
+    add(
+        f"    Chaos on this line alone (--lines): {probe['mutants']} mutants, {probe['killed']} killed, "
+        f"{probe['timed_out']} timed out, {probe['survived']} survived, {probe['not_reached']} not reached, "
+        f"{probe['skipped']} skipped"
+    )
+    for r in probe["skipped_reasons"]:
+        add(f"      {r['count']} x {r['kind']}: {r['reason']}")
+    for m in probe["not_reached_mutants"]:
+        add(f"      not reached: {m['mutator']}  {m['original']}  ->  {m['replacement']}")
+    for m in probe["survivors"]:
+        add(f"      survived: {m['mutator']}  {m['original']}  ->  {m['replacement']}")
+
+
 def render_text(header, result, chaos_runs, cosmic_runs):
     out = []
     add = out.append
@@ -552,16 +727,34 @@ def render_text(header, result, chaos_runs, cosmic_runs):
         add(f"  {key}: {value}")
     add("")
     if not result["counts"]:
-        add("!" * 72)
-        add("THIS RESULT DOES NOT COUNT. Problems:")
-        for problem in result.get("setup_problems", []):
-            add(f"  {problem}")
+        problems = list(result.get("setup_problems", []))
         for name, runs in (("chaos", chaos_runs), ("cosmic-ray", cosmic_runs)):
             for number, run in enumerate(runs, 1):
-                for problem in run["problems"]:
-                    add(f"  {name} run {number}: {problem}")
-        add("!" * 72)
-        add("")
+                problems += [f"{name} run {number}: {p}" for p in run["problems"]]
+        banner(out, ["THIS RESULT DOES NOT COUNT. Problems:", *[f"  {p}" for p in problems]])
+    if result.get("skipped_over_limit"):
+        share = result["chaos"]["middle"]["counts"]["skipped_share"]
+        banner(
+            out,
+            [
+                f"THE LIMIT OF THE DESIGN IS PASSED: Chaos skipped {share * 100:.1f}% of its places,"
+                f" at most {SKIPPED_LIMIT * 100:.0f}% is allowed."
+            ],
+        )
+    cosmic_mid = result["cosmic_ray"]["middle"]
+    if cosmic_mid:
+        kinds = undecided(cosmic_mid["mutants"])
+        if kinds:
+            total = sum(len(v) for v in kinds.values())
+            detail = ", ".join(f"{len(v)} {k}" for k, v in sorted(kinds.items()))
+            banner(
+                out,
+                [
+                    f"{total} cosmic-ray mutants have no killed, survived or timeout verdict ({detail}).",
+                    "They are listed below. `incompetent` means the mutant could not run (for example invalid",
+                    "Python) and is no gap in the tests. Any other kind is cosmic-ray itself failing.",
+                ],
+            )
     for name, tool, runs in (("Chaos", result["chaos"], chaos_runs), ("cosmic-ray", result["cosmic_ray"], cosmic_runs)):
         add(f"{name}")
         times = ", ".join(fmt_seconds(s) for s in tool["seconds_per_run"])
@@ -570,17 +763,18 @@ def render_text(header, result, chaos_runs, cosmic_runs):
         middle = tool["middle"]
         if middle:
             c = middle["counts"]
-            add(f"  mutants: {c['mutants']}, tested: {c['tested']}, time per tested mutant: {fmt_seconds(tool.get('per_mutant'))}")
+            extra = f" (+{c['not_reached']} not reached, no test ran for them)" if name == "Chaos" else ""
+            add(f"  mutants: {c['mutants']}, tested: {c['tested']}{extra}, time per tested mutant: {fmt_seconds(tool.get('per_mutant'))}")
             add(f"  caught: {c['caught']} (of which timed out: {c['timed_out']}), survived: {c['survived']}, other: {c['other']}")
             if name == "Chaos":
-                add(f"  survived includes {c['not_reached']} not reached (no lines in the JSON)")
+                add(f"  survived includes {c['not_reached']} not reached, listed with lines in the JSON")
                 add(f"  places skipped: {c['skipped']} ({c['skipped_share'] * 100:.1f}% of {c['mutants']})")
                 for reason in c["skipped_reasons"]:
                     add(f"    {reason['count']} x {reason['kind']}: {reason['reason']}")
             else:
                 add(f"  mutants without a result: {c['no_result']}")
-                if c["other_verdicts"]:
-                    add(f"  other verdicts: {c['other_verdicts']}")
+                if c["undecided"]:
+                    add(f"  undecided: {c['undecided']}")
                 phases = middle.get("phases")
                 if phases:
                     add("  time split: " + ", ".join(f"{k} {fmt_seconds(v)}" for k, v in phases.items()))
@@ -588,21 +782,21 @@ def render_text(header, result, chaos_runs, cosmic_runs):
             lines = sorted({s["line"] for s in middle["survivors"]})
             add(f"  lines with survivors ({len(lines)}): {', '.join(map(str, lines)) or 'none'}")
         add("")
-    add("Speed (cosmic-ray time per tested mutant divided by Chaos)")
+    add("Speed (cosmic-ray time per tested mutant divided by Chaos, tested = a test ran for it)")
     add(f"  middle runs: {fmt_ratio(result.get('speed_ratio_middle'))}")
-    add(f"  middle runs, not counting Chaos's not reached mutants as tested: {fmt_ratio(result.get('speed_ratio_middle_without_not_reached'))}")
     add(f"  first runs (cold): {fmt_ratio(result.get('speed_ratio_first_run'))}")
+    add(f"  extra, middle runs with Chaos's not reached mutants counted as tested: {fmt_ratio(result.get('speed_ratio_middle_counting_not_reached'))}")
     add("")
     groups = result.get("groups")
     if groups:
+        chaos_mid = result["chaos"]["middle"]
+        probes = result.get("line_probes", {})
         add("Lines with survivors, from the middle runs")
         add("  cosmic-ray mutants that span several lines are matched by the line they start on.")
-        add(f"  {CHAOS_LACKS}")
-        cosmic_mid = result["cosmic_ray"]["middle"]
-        chaos_mid = result["chaos"]["middle"]
-        not_reached = chaos_mid["counts"]["not_reached"]
+        add("  `Only cosmic-ray` means Chaos reported nothing on that line: no survivor and no not reached mutant.")
         titles = (
             ("only_cosmic_ray", "Only cosmic-ray has a survivor"),
+            ("cosmic_ray_survivor_chaos_not_reached", "cosmic-ray survivor, Chaos: not reached by any test"),
             ("both", "Both have a survivor"),
             ("only_chaos", "Only Chaos has a survivor"),
         )
@@ -612,22 +806,45 @@ def render_text(header, result, chaos_runs, cosmic_runs):
             add(f"{title}: {len(lines)} lines")
             for line in lines:
                 add(f"  line {line}")
-                for m in (m for m in cosmic_mid["survivors"] if m["line"] == line):
-                    add(f"    cosmic-ray survivor: {m['operator']} ({m['key']}) in {m['function']}, ends on line {m['end_line']}")
-                    add(indent(m["diff"], "      "))
-                for s in (s for s in chaos_mid["survivors"] if s["line"] == line):
-                    add(f"    Chaos survivor: {s['mutator']} in {s['function']}")
-                    add(indent(chaos_change(s), "      "))
+                cosmic_here = [m for m in cosmic_mid["survivors"] if m["line"] == line]
+                chaos_here = [s for s in chaos_mid["survivors"] if s["line"] == line]
+                if group == "both":
+                    left = [f"cosmic-ray {m['operator']}: {diff_change(m['diff'])}" for m in cosmic_here]
+                    right = [f"Chaos {s['mutator']}: {s['original']}  =>  {s['replacement']}" for s in chaos_here]
+                    for row in side_by_side(left, right):
+                        add("    " + row)
+                else:
+                    for m in cosmic_here:
+                        add(f"    cosmic-ray survivor: {m['operator']} ({m['key']}) in {m['function']}, ends on line {m['end_line']}")
+                        add(indent(m["diff"], "      "))
+                    for s in chaos_here:
+                        add(f"    Chaos survivor: {s['mutator']} in {s['function']}")
+                        add(indent(chaos_change(s), "      "))
+                if group == "cosmic_ray_survivor_chaos_not_reached":
+                    for m in (m for m in chaos_mid.get("not_reached_mutants", []) if m["line"] == line):
+                        add(f"    Chaos not reached: {m['mutator']} in {m['function']}: {m['original']}  =>  {m['replacement']}")
                 if group == "only_cosmic_ray":
-                    note = "    Chaos had no survivor on this line"
-                    if not_reached:
-                        note += f" (Chaos counts {not_reached} mutants as not reached, without lines: check whether this is one)"
-                    add(note)
+                    add("    Chaos reported nothing on this line (no survivor, no not reached mutant)")
+                if group in ("only_cosmic_ray", "cosmic_ray_survivor_chaos_not_reached"):
+                    render_probe(add, probes.get(str(line), probes.get(line)))
                 if group == "only_chaos":
                     others = [m for m in cosmic_mid["mutants"] if m["line"] == line]
                     seen = ", ".join(f"{m['operator']} {m['verdict']}" for m in others) or "no mutant starts here"
                     add(f"    cosmic-ray mutants starting on this line: {seen}")
         add("")
+    if cosmic_mid:
+        kinds = undecided(cosmic_mid["mutants"])
+        if kinds:
+            add("cosmic-ray mutants without a killed, survived or timeout verdict")
+            for kind, items in sorted(kinds.items()):
+                add(f"  {kind}: {len(items)}")
+                for m in items:
+                    add(f"    line {m['line']}  {m['operator']} ({m['key']})")
+                    if m["diff"]:
+                        add(indent(m["diff"], "        "))
+                    if m.get("note"):
+                        add(indent("cosmic-ray said: " + m["note"].strip(), "        "))
+            add("")
     add("Verdicts that differ between runs of one tool")
     differences = result["cosmic_ray_differences"]
     add(f"  cosmic-ray: {len(differences)}")
@@ -653,6 +870,9 @@ def json_ready(result, header, chaos_runs, cosmic_runs):
             slim["middle_survivors"] = middle["survivors"]
             if name == "cosmic_ray":
                 slim["middle_mutants"] = middle["mutants"]
+                slim["middle_undecided"] = [m for k in undecided(middle["mutants"]).values() for m in k]
+            else:
+                slim["middle_not_reached_mutants"] = middle.get("not_reached_mutants", [])
         return slim
 
     data = {k: v for k, v in result.items() if k not in ("chaos", "cosmic_ray")}
@@ -661,7 +881,7 @@ def json_ready(result, header, chaos_runs, cosmic_runs):
     data["cosmic_ray"] = tool(result["cosmic_ray"], cosmic_runs, "cosmic_ray")
     data["notes"] = {
         "cosmic_ray_matching": "mutants that span several lines are matched by the line they start on",
-        "chaos_json_lacks": CHAOS_LACKS,
+        "chaos_per_line": "Chaos is run once with --lines N-N for each line where only cosmic-ray has a survivor, outside the timed runs",
     }
     return data
 
@@ -715,31 +935,52 @@ def main(argv=None):
     use_git = is_git_project(args.project)
     randomly = has_plugin(args.python, "pytest-randomly")
     cosmic_version = tool_version(args.cosmic_ray)
+    work = tempfile.mkdtemp(prefix="cmp", dir=os.path.realpath(args.tmp_base))
+    try:
+        return run_all(args, work, use_git, randomly, cosmic_version)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        if sys.exc_info()[0] is not None:
+            # cosmic-ray starts pytest in its own session, which can outlive the kill for a
+            # moment and write its cache into the folder that was just removed.
+            time.sleep(3)
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def run_all(args, work, use_git, randomly, cosmic_version):
+    pytest_info = probe_pytest(args, work, use_git)
+    plugins = ", ".join(f"{n} {'yes' if v else 'no'}" for n, v in pytest_info["plugins"].items())
     header = {
         "file": args.file,
         "tests": " ".join(args.tests),
         "runs per tool": args.runs,
         "copy": "git ls-files" if use_git else "whole folder without caches and virtual environments",
         "pytest-randomly": "installed, seed 1 for both" if randomly else "not installed",
+        "pytest addopts": " ".join(pytest_info["addopts"]) or "(none)",
+        "PYTEST_ADDOPTS": pytest_info["env_addopts"] or "(not set)",
+        "pytest plugins installed": plugins,
+        "same for both": "PYTHONHASHSEED=0, PYTHONDONTWRITEBYTECODE=1",
         "chaos": tool_version(args.chaos),
         "cosmic-ray": cosmic_version,
         "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
     }  # fmt: skip
-    problems = []
+    problems = [f"the times do not compare: {w}" for w in pytest_info["warnings"]]
+    if pytest_info["error"]:
+        problems.append(f"the pytest options could not be read: {pytest_info['error']}")
     if "8.9.0" not in cosmic_version:
         problems.append(f"cosmic-ray is `{cosmic_version}`, 8.9.0 was meant")
     os.makedirs(args.out, exist_ok=True)
-    work = tempfile.mkdtemp(prefix="cmp", dir=os.path.realpath(args.tmp_base))
-    chaos_runs, cosmic_runs, cache = [], [], {}
-    try:
-        for number in range(1, args.runs + 1):
-            print(f"run {number} of {args.runs}: Chaos", file=sys.stderr, flush=True)
-            chaos_runs.append(run_chaos(args, work, use_git, cache))
-            print(f"run {number} of {args.runs}: cosmic-ray", file=sys.stderr, flush=True)
-            cosmic_runs.append(run_cosmic(args, work, use_git, randomly))
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    chaos_runs, cosmic_runs = [], []
+    for number in range(1, args.runs + 1):
+        print(f"run {number} of {args.runs}: Chaos", file=sys.stderr, flush=True)
+        chaos_runs.append(run_chaos(args, work, use_git))
+        print(f"run {number} of {args.runs}: cosmic-ray", file=sys.stderr, flush=True)
+        cosmic_runs.append(run_cosmic(args, work, use_git, randomly))
     result = compare(chaos_runs, cosmic_runs)
+    targets = probe_targets(result)
+    if targets:
+        print(f"Chaos on {len(targets)} single lines (not timed)", file=sys.stderr, flush=True)
+        result["line_probes"] = probe_lines(args, work, use_git, targets)
     if problems:
         result["counts"] = False
         result["setup_problems"] = problems
