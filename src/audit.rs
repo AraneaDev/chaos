@@ -150,13 +150,13 @@ pub async fn audit(
         machine: &crate::limits::Machine::now,
     };
     let results = test_mutants(&context, stop, progress).await?;
-    let report = Report::build(&facts(
+    let mut report = Report::build(&facts(
         Some(&results),
         &instrumented.left_out,
         began.elapsed().as_secs(),
     ));
     // The copy of the project is deleted here, before the caller prints anything.
-    drop(sandbox);
+    report.sandbox_left_behind = sandbox.delete().map(|path| path.display().to_string());
     Ok(report)
 }
 

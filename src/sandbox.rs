@@ -67,6 +67,8 @@ pub struct Sandbox {
     made: Made,
     /// Held while the sandbox exists. Whoever can take it knows nobody uses this sandbox.
     _lock: fs::File,
+    /// Set once `delete` has tried, so that `drop` does not report the same failure again.
+    deleted: bool,
 }
 
 /// What it took to make a copy.
@@ -178,6 +180,7 @@ impl Sandbox {
             made: Made::default(),
             states: CopyStates(Arc::default()),
             _lock: lock,
+            deleted: false,
             copy: folder.join(COPY_DIR),
             runtime: folder.join(RUNTIME_DIR),
             root: folder.join(COPY_DIR).join(&root_rel),
@@ -369,12 +372,32 @@ impl Sandbox {
     }
 }
 
-impl Drop for Sandbox {
-    fn drop(&mut self) {
+impl Sandbox {
+    /// Deletes the sandbox now. When something stays, which is named on stderr too, this
+    /// returns the folder, so that a caller without a stderr can say where it is.
+    pub fn delete(mut self) -> Option<PathBuf> {
+        self.remove().then(|| self.folder.clone())
+    }
+
+    /// Whether something was left behind.
+    fn remove(&mut self) -> bool {
+        self.deleted = true;
         // Waits for a thread that is still putting the copy back.
         self.states.lock().take();
-        if let Err(e) = remove_tree(&self.folder) {
-            report("the sandbox", &self.folder, &e);
+        match remove_tree(&self.folder) {
+            Ok(()) => false,
+            Err(e) => {
+                report("the sandbox", &self.folder, &e);
+                true
+            }
+        }
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        if !self.deleted {
+            self.remove();
         }
     }
 }

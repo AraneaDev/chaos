@@ -107,11 +107,18 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
     };
     let on_signal = stop.clone();
     tokio::spawn(async move {
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
+        // The task outlives the first signal, so later ones are swallowed here and cannot
+        // end the process in the middle of the cleanup.
+        loop {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            if on_signal.is_cancelled() {
+                eprintln!("chaos: still cleaning up, please wait");
+            }
+            on_signal.cancel();
         }
-        on_signal.cancel();
     });
 
     let request = AuditRequest {
@@ -135,16 +142,20 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
     match result {
         Ok(report) => {
             let text = if args.json {
-                serde_json::to_string_pretty(&report).unwrap_or_default()
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => json + "\n",
+                    Err(error) => {
+                        return fail(&format!("cannot write the report as JSON: {error}"));
+                    }
+                }
             } else {
                 report.text()
             };
             let mut out = std::io::stdout().lock();
-            let _ = out.write_all(text.as_bytes());
-            if args.json {
-                let _ = out.write_all(b"\n");
+            match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => fail(&format!("cannot write the report: {error}")),
             }
-            ExitCode::SUCCESS
         }
         Err(error) => fail(&error.to_string()),
     }

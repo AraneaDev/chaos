@@ -129,6 +129,8 @@ pub struct Report {
     pub survivors: Vec<Survivor>,
     /// Survivors that are not in `survivors`, because of `max_survivors`.
     pub survivors_hidden: usize,
+    /// Set when the copy of the project could not be deleted: where it is still.
+    pub sandbox_left_behind: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -280,6 +282,7 @@ impl Report {
             one_worker_reason: results.and_then(|r| r.one_worker_reason.map(str::to_string)),
             survivors,
             survivors_hidden: survived - shown,
+            sandbox_left_behind: None,
         }
     }
 
@@ -352,6 +355,12 @@ impl Report {
     }
 
     fn extra_lines(&self, out: &mut String) {
+        if let Some(path) = &self.sandbox_left_behind {
+            let _ = writeln!(
+                out,
+                "The copy of your project could not be deleted and is still at {path}. Delete it by hand."
+            );
+        }
         if let Some(lines) = self.lines {
             let _ = writeln!(out, "Only lines {}-{} were audited.", lines.from, lines.to);
         }
@@ -507,7 +516,24 @@ mod tests {
                 "total >= 100",
             )],
             survivors_hidden: 9,
+            sandbox_left_behind: None,
         }
+    }
+
+    #[test]
+    fn a_sandbox_that_stays_is_in_the_text_and_the_data() {
+        let mut report = full();
+        report.sandbox_left_behind = Some("/cache/chaos/sandboxes/7-ab".into());
+        assert!(
+            report.text().contains(
+                "The copy of your project could not be deleted and is still at /cache/chaos/sandboxes/7-ab."
+            ),
+            "{}",
+            report.text()
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["sandbox_left_behind"], "/cache/chaos/sandboxes/7-ab");
+        assert!(!full().text().contains("could not be deleted"));
     }
 
     #[test]

@@ -1015,7 +1015,8 @@ fn mount_body() {
         )
     };
     assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
-    drop(sandbox);
+    // The caller learns where the leftover is, not only the user on stderr.
+    assert_eq!(sandbox.delete(), Some(folder.clone()));
     assert!(precious.exists(), "the mounted folder was emptied");
     // Left in place, for somebody to look at.
     assert!(folder.exists());

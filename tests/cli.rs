@@ -372,3 +372,69 @@ fn bad_arguments_exit_1_with_a_message() {
     assert_eq!(code, 1);
     assert!(err.contains("9 is after 2"), "{err}");
 }
+
+/// Starts an audit that is stopped as soon as its sandbox exists, and returns the child.
+fn start_audit_in(project: &Project) -> std::process::Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
+    command.args(["audit", "price.py"]);
+    project.env(&mut command);
+    command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn signal_child(child: &std::process::Child, signal: libc::c_int) {
+    // SAFETY: the pid is that of a child that is still waited for by the test.
+    unsafe { libc::kill(i32::try_from(child.id()).unwrap(), signal) };
+}
+
+#[test]
+fn a_second_signal_says_it_is_still_cleaning_up() {
+    let project = Project::priced();
+    project.write(
+        "tests/test_price.py",
+        &format!("import time\n{PRICE_TESTS}\n\ndef test_slow():\n    time.sleep(20)\n"),
+    );
+    let mut child = start_audit_in(&project);
+    let began = Instant::now();
+    while project.sandboxes() == 0 {
+        assert!(began.elapsed() < Duration::from_secs(60), "no sandbox");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    // Two different signals do not merge into one.
+    signal_child(&child, libc::SIGTERM);
+    signal_child(&child, libc::SIGINT);
+    let mut err = String::new();
+    std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1), "{err}");
+    assert!(err.contains("still cleaning up"), "{err}");
+    assert!(err.contains("cancelled"), "{err}");
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[test]
+fn cancelling_during_setup_leaves_nothing() {
+    let project = Project::priced();
+    // Runs only if the audit got as far as pytest.
+    let marker = project.base().join("pytest-ran");
+    project.write(
+        "conftest.py",
+        &format!("open({:?}, 'w').close()\n", marker.display().to_string()),
+    );
+    let mut child = start_audit_in(&project);
+    let began = Instant::now();
+    while project.sandboxes() == 0 {
+        assert!(began.elapsed() < Duration::from_secs(60), "no sandbox");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    signal_child(&child, libc::SIGTERM);
+    let mut err = String::new();
+    std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1), "{err}");
+    assert!(err.contains("cancelled"), "{err}");
+    assert!(!marker.exists(), "pytest had started: the test is too slow");
+    assert_eq!(project.sandboxes(), 0);
+}
