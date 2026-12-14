@@ -37,6 +37,11 @@ impl Machine {
         (512 * MB).max(self.total / 20)
     }
 
+    /// Half of what has to stay free is gone.
+    fn is_critical(self) -> bool {
+        self.available < self.threshold() / 2
+    }
+
     /// What jobs can still get before one has to stop.
     fn to_give_away(self) -> u64 {
         self.available.saturating_sub(self.threshold())

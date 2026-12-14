@@ -51,6 +51,11 @@ struct Watched {
     /// The same, for when its id can have been given to another one.
     loading: Option<Process>,
     waiting: Waiting,
+    /// The machine was critical when it started, and has been since. One job may always
+    /// start, so that alone is no reason to stop it.
+    began_critical: bool,
+    /// In how many looks in a row the machine was critical while this ran alone.
+    critical_alone: u32,
     used: u64,
     /// `used` was measured in the exact way.
     exact: bool,
@@ -123,6 +128,7 @@ impl<'a> Watch<'a> {
         waiting: Waiting,
         stop: CancellationToken,
     ) -> Slot<'_> {
+        let began_critical = self.machine().is_critical();
         let mut running = lock(&self.running);
         for other in running.jobs.values_mut() {
             other.others_ran = true;
@@ -136,6 +142,8 @@ impl<'a> Watch<'a> {
                 pytest,
                 loading: None,
                 waiting,
+                began_critical,
+                critical_alone: 0,
                 used: 0,
                 exact: false,
                 processes: Vec::new(),
@@ -201,7 +209,7 @@ impl<'a> Watch<'a> {
         // Nobody knows how soon the memory of stopped jobs comes back. When half of what has
         // to stay free is gone, waiting for that takes too long. Then everything stops that
         // does not run alone.
-        let critical = machine.available < machine.threshold() / 2;
+        let critical = machine.is_critical();
 
         // Also when the others are still ending.
         let together = jobs.len() > 1;
@@ -209,7 +217,18 @@ impl<'a> Watch<'a> {
         let mut one_less = false;
         let mut left: Vec<&mut Watched> = jobs.values_mut().filter(|job| !job.stopped).collect();
         left.sort_by_key(|job| job.used);
+        for job in &mut left {
+            job.began_critical &= critical;
+            let counts = critical && !together && !job.began_critical;
+            job.critical_alone = if counts { job.critical_alone + 1 } else { 0 };
+        }
         while let Some(largest) = left.pop() {
+            if largest.critical_alone >= 2 {
+                // The machine comes first, whatever this job normally needs. Once can be a
+                // short dip.
+                largest.end();
+                break;
+            }
             let count = left.len() + 1;
             let part = budget / count as u64;
             if critical && together {
@@ -223,7 +242,7 @@ impl<'a> Watch<'a> {
             if largest.used <= usual {
                 // Stopping a job that needs no more than the tests do hardly helps, and it
                 // can be another program that takes the memory for a moment. So only one at
-                // a time, and never the last one, because one job may always run.
+                // a time, and the last one only when the machine is critical.
                 let wait = usual_stopped.is_some_and(|at| at.elapsed() < STOP_USUAL_EVERY);
                 if largest.used > part && count > 1 && !some_stopped && !wait {
                     *usual_stopped = Some(Instant::now());
@@ -449,6 +468,39 @@ mod tests {
         let stopped: Vec<bool> = slots.iter().map(Slot::stopped).collect();
         assert_eq!(stopped, [true, false, false, false]);
         assert_eq!(watch.too_many(), 1, "there is no room for so many");
+    }
+
+    /// Whether a job that uses little and runs alone is stopped at each of these looks, with
+    /// so much available when it starts and then.
+    fn small_job_alone(at_start: u64, looks: &[u64]) -> Vec<bool> {
+        let now = || machine(at_start * MB);
+        let watch = Watch::new(&now);
+        watch.note_peak(100 * MB);
+        let only = watch.enter(None, Waiting::default(), CancellationToken::new());
+        set_used(&only, 50 * MB);
+        let look = |available: &u64| {
+            watch.decide(&machine(available * MB), |_| {});
+            only.stopped()
+        };
+        looks.iter().map(look).collect()
+    }
+
+    #[test]
+    fn job_alone_stops_when_the_machine_is_critical_twice() {
+        assert_eq!(small_job_alone(4000, &[255, 255]), [false, true]);
+        // A short dip, more than once.
+        assert_eq!(small_job_alone(4000, &[0, 300, 0, 300]), [false; 4]);
+        // Too little, but not critical.
+        assert_eq!(small_job_alone(4000, &[256, 256, 256]), [false; 3]);
+    }
+
+    #[test]
+    fn job_that_starts_on_a_critical_machine_goes_on_until_it_was_better() {
+        assert_eq!(small_job_alone(0, &[0, 0, 0]), [false; 3]);
+        assert_eq!(
+            small_job_alone(0, &[0, 300, 0, 0]),
+            [false, false, false, true]
+        );
     }
 
     #[test]
