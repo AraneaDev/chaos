@@ -124,7 +124,19 @@ class Box:
         self.items.extend(items if extra else [])
 
 
+def scan(items, limit=20):
+    seen = []
+    for item in items:
+        if item < 0:
+            continue
+        seen.append(min(item, limit))
+    else:
+        seen.append(any(seen))
+    return seen
+
+
 print(price(2), price(5), price(3, 7))
+print(scan([3, -1, 40]))
 print(kind(1), kind(5), kind([4]), kind(None), kind("s"))
 print(list(gen(3)), list(map(lambda v, w=2 - 1: v + w, [1, 2])))
 print(asyncio.run(main()))
@@ -137,6 +149,7 @@ print(total, 10 - 3 - 2)
 fn mutants(src: &str) -> Vec<Mutant> {
     let options = FindOptions {
         strings: true,
+        number_defaults: true,
         ..FindOptions::default()
     };
     find_mutants(src, &options).unwrap().mutants
@@ -255,7 +268,7 @@ fn by_hand(src: &str, m: &Mutant) -> String {
     let (before, after) = (&src[..m.span.start], &src[m.span.end..]);
     match m.place {
         Place::Expression => format!("{before}({}){after}", m.replacement),
-        Place::AugAssign { .. } => format!("{before}{}{after}", m.replacement),
+        Place::Statement { .. } => format!("{before}{}{after}", m.replacement),
         Place::FunctionBody { insert_at } => {
             let line = src[..insert_at].rfind('\n').unwrap() + 1;
             let indent = &src[line..insert_at];
@@ -288,6 +301,8 @@ fn every_switch_does_what_its_mutant_says() {
         Mutator::Branch,
         Mutator::Call,
         Mutator::Condition,
+        Mutator::Logic,
+        Mutator::Number,
         Mutator::String,
     ] {
         assert!(all.iter().any(|m| m.mutator == wanted), "{wanted:?}");
@@ -303,6 +318,66 @@ fn every_switch_does_what_its_mutant_says() {
     let count = all.len().to_string();
     let output = python(&dir.path().join("compare.py"), &["0", &count]);
     assert_eq!(stdout(output, SRC), format!("{count} compared\n"));
+}
+
+#[test]
+fn any_all_min_and_max_switch_to_their_partner() {
+    let src = "a = any([0, 1])\nb = all([0, 1])\nc = min(3, 5)\nd = max(3, 5)\nprint(a, b, c, d)\n";
+    assert_eq!(run(src, 0), "True False 3 5\n");
+    assert_eq!(
+        run(src, id_in(src, Mutator::Logic, "any")),
+        "False False 3 5\n"
+    );
+    assert_eq!(
+        run(src, id_in(src, Mutator::Logic, "all")),
+        "True True 3 5\n"
+    );
+    assert_eq!(
+        run(src, id_in(src, Mutator::Logic, "min")),
+        "True False 5 5\n"
+    );
+    assert_eq!(
+        run(src, id_in(src, Mutator::Logic, "max")),
+        "True False 3 3\n"
+    );
+}
+
+#[test]
+fn continue_switches_to_break_and_skips_the_else() {
+    let src = "out = []\nfor i in range(5):\n    if i == 2:\n        continue\n    out.append(i)\nelse:\n    out.append('else')\nprint(out)\n";
+    assert_eq!(run(src, 0), "[0, 1, 3, 4, 'else']\n");
+    let id = id_in(src, Mutator::Branch, "continue");
+    assert_eq!(run(src, id), "[0, 1]\n");
+    let written = format!("        if _chaos_rt.on({id}): break\n        else: continue\n");
+    assert!(body(src).contains(&written), "{}", body(src));
+}
+
+#[test]
+fn lines_around_a_switched_continue_are_the_original_ones() {
+    let src = "for i in range(3):\n    if i == 1:\n        continue\n    pass\n1 / 0\n";
+    let id = id_in(src, Mutator::Branch, "continue");
+    assert_eq!(traceback_line(src, 0), 5);
+    assert_eq!(traceback_line(src, id), 5);
+    let i = instr(src);
+    let at: Vec<(u32, &str)> = i.line_map.iter().copied().zip(i.source.lines()).collect();
+    let on = format!("        if _chaos_rt.on({id}): break");
+    assert!(at.contains(&(3, on.as_str())), "{at:?}");
+    assert!(at.contains(&(3, "        else: continue")), "{at:?}");
+}
+
+#[test]
+fn number_defaults_switch_to_one_more() {
+    let src = "def f(limit=20, *, ratio=-0.5):\n    return limit, ratio\ng = lambda n=7: n\nprint(f(), g())\n";
+    assert_eq!(run(src, 0), "(20, -0.5) 7\n");
+    assert_eq!(
+        run(src, id_in(src, Mutator::Number, "20")),
+        "(21, -0.5) 7\n"
+    );
+    assert_eq!(
+        run(src, id_in(src, Mutator::Number, "-0.5")),
+        "(20, 0.5) 7\n"
+    );
+    assert_eq!(run(src, id_in(src, Mutator::Number, "7")), "(20, -0.5) 8\n");
 }
 
 #[test]

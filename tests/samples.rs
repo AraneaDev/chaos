@@ -53,6 +53,12 @@ async fn src_layout_with_constants() {
 }
 
 #[tokio::test]
+async fn continue_any_and_min_are_switched() {
+    let audited = check("partners", "scan.py").await;
+    assert_eq!(audited.results.tests_used, 3);
+}
+
+#[tokio::test]
 async fn code_that_shares_its_line_is_listed_as_skipped() {
     let audited = check("shared_lines", "shared.py").await;
     assert_eq!(audited.rows.skipped.len(), 6);

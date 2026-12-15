@@ -37,8 +37,8 @@ pub struct Span {
 pub enum Place {
     /// The span is an expression that can be replaced in place.
     Expression,
-    /// The span is a whole augmented assignment statement.
-    AugAssign { statement: Span },
+    /// The span is a whole simple statement: an augmented assignment or a `continue`.
+    Statement { statement: Span },
     /// The span is a function body. `insert_at` is where its first replaced statement starts.
     FunctionBody { insert_at: usize },
     /// The span is the pattern of a `match` case. `guard` is the span of its guard, if it
@@ -62,6 +62,9 @@ pub struct Mutant {
     pub replacement: String,
     pub span: Span,
     pub place: Place,
+    /// A number that is the default value of a parameter. The function is made while the
+    /// file loads when it sits at module or class level.
+    pub default_value: bool,
 }
 
 /// Something Chaos could have mutated but chose not to, so the report can say so.

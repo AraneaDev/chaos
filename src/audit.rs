@@ -13,6 +13,11 @@ use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, test_mutants};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
+
+/// Whether a number that is the default value of a parameter is mutated. Off until the
+/// loading mutants it adds are judged to be worth their time: a default at module or
+/// class level needs its own pytest start. Not a setting, so one line switches it.
+const NUMBER_DEFAULTS: bool = false;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -118,6 +123,7 @@ pub async fn audit(
         strings: settings.strings,
         off: settings.mutations_off.clone(),
         lines: request.lines.clone(),
+        number_defaults: NUMBER_DEFAULTS,
     };
     let found = find_mutants(&source, &options).map_err(|error| AuditError::Find {
         file: project.file.clone(),

@@ -141,6 +141,7 @@ pub async fn audit_with(
         strings: settings.strings,
         off: settings.mutations_off.clone(),
         lines: None,
+        ..FindOptions::default()
     };
     let found = find_mutants(&source, &options).map_err(|e| format!("{e:?}"))?;
     let sandbox = Sandbox::create_in(&project, &settings.exclude, &copy.cache())

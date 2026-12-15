@@ -1,0 +1,94 @@
+# Worked out by hand. `continue` becomes `break`, `all` becomes `any` and `min` becomes `max`.
+
+# Without its body `total_positive` gives None, not 4.
+[[mutant]]
+file = "scan.py"
+line = 2
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# `if True: continue` skips every value and the total is 0.
+[[mutant]]
+file = "scan.py"
+line = 4
+mutator = "condition"
+replacement = "True"
+outcome = "killed"
+
+# `if False:` skips none, so the total is 2.
+[[mutant]]
+file = "scan.py"
+line = 4
+mutator = "condition"
+replacement = "False"
+outcome = "killed"
+
+# No value is 0, so `<=` skips the same ones.
+[[mutant]]
+file = "scan.py"
+line = 4
+mutator = "boundary"
+replacement = "value <= 0"
+outcome = "survived"
+
+# `< 1` skips the same values: -2 and no other.
+[[mutant]]
+file = "scan.py"
+line = 4
+mutator = "number"
+replacement = "0 + 1"
+outcome = "survived"
+
+# `break` stops at -2 and keeps only the 1.
+[[mutant]]
+file = "scan.py"
+line = 5
+mutator = "branch"
+replacement = "break"
+outcome = "killed"
+
+# Subtracting gives -4.
+[[mutant]]
+file = "scan.py"
+line = 6
+mutator = "assignment"
+replacement = "total -= value"
+outcome = "killed"
+
+[[mutant]]
+file = "scan.py"
+line = 7
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+[[mutant]]
+file = "scan.py"
+line = 11
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# `any` is True for [True, False], and the test wants False.
+[[mutant]]
+file = "scan.py"
+line = 11
+mutator = "logic"
+replacement = "any"
+outcome = "killed"
+
+[[mutant]]
+file = "scan.py"
+line = 15
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# `max` of [3, 1, 2] is 3, not 1.
+[[mutant]]
+file = "scan.py"
+line = 15
+mutator = "logic"
+replacement = "max"
+outcome = "killed"

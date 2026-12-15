@@ -23,6 +23,9 @@ pub struct FindOptions {
     pub off: Vec<Mutator>,
     /// Keep only mutants that start on these lines.
     pub lines: Option<RangeInclusive<u32>>,
+    /// Also add one to a number that is the default value of a parameter. Off until
+    /// the extra loading mutants it brings are judged to be worth their time.
+    pub number_defaults: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +84,7 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> 
         message: error.message,
     })?;
     let mut finder = Finder::new(source, parsed.tokens(), options);
+    finder.shadowed = Bindings::of(parsed.suite()).shadowed();
     finder.visit_body(parsed.suite());
     Ok(finder.finish())
 }
@@ -88,6 +92,16 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> 
 const DEBUG_FIELD: &str = "f-string debug field (`{x=}`)";
 const SHARED_LINE: &str = "shares its line with other code";
 const IN_PATTERN: &str = "inside a match pattern";
+const IN_FINALLY: &str =
+    "leaves a finally block, where break and continue are a warning from Python 3.14";
+
+/// The built-ins that a call can swap for their partner.
+const PARTNERS: [(&str, &str); 4] = [
+    ("any", "all"),
+    ("all", "any"),
+    ("min", "max"),
+    ("max", "min"),
+];
 
 struct LineStarts(Vec<usize>);
 
@@ -121,6 +135,12 @@ struct Finder<'a> {
     concatenations: HashSet<TextRange>,
     /// Above zero while inside the expression of an f-string field.
     f_string_depth: u32,
+    /// Of `PARTNERS`, the names the file binds itself, so they are not the built-ins.
+    shadowed: HashSet<&'static str>,
+    /// True while the walk is in a `finally` block, outside any loop that is inside it.
+    in_finally: bool,
+    /// True while a default value of a parameter is recorded.
+    default_value: bool,
     mutants: Vec<Mutant>,
     skipped: Vec<Skipped>,
 }
@@ -137,6 +157,9 @@ impl<'a> Finder<'a> {
             number_depth: 0,
             concatenations: HashSet::new(),
             f_string_depth: 0,
+            shadowed: HashSet::new(),
+            in_finally: false,
+            default_value: false,
             mutants: Vec::new(),
             skipped: Vec::new(),
         }
@@ -284,6 +307,7 @@ impl<'a> Finder<'a> {
                 end: range.end().to_usize(),
             },
             place,
+            default_value: self.default_value,
         });
     }
 
@@ -415,7 +439,7 @@ impl<'a> Finder<'a> {
             range,
             original,
             replacement,
-            Place::AugAssign { statement: span },
+            Place::Statement { statement: span },
         );
     }
 
@@ -561,6 +585,73 @@ impl<'a> Finder<'a> {
         };
         self.emit(Mutator::Collection, expr.range(), replacement.to_string());
     }
+
+    /// `any(..)` to `all(..)`, `min(..)` to `max(..)` and back, for the built-ins only.
+    fn partner_call(&mut self, call: &ast::ExprCall) {
+        let Expr::Name(name) = &*call.func else {
+            return;
+        };
+        let Some((from, to)) = PARTNERS.iter().find(|(from, _)| *from == name.id.as_str()) else {
+            return;
+        };
+        let arguments = &call.arguments;
+        // A star or a double star can hold anything, so what the call does is not known.
+        let unjudged = arguments.args.iter().any(Expr::is_starred_expr)
+            || arguments.keywords.iter().any(|k| k.arg.is_none());
+        let shape = if matches!(*from, "any" | "all") {
+            arguments.args.len() == 1 && arguments.keywords.is_empty()
+        } else {
+            !arguments.args.is_empty()
+        };
+        if self.shadowed.contains(from) || unjudged || !shape {
+            return;
+        }
+        self.emit(Mutator::Logic, call.func.range(), to.to_string());
+    }
+
+    fn continue_statement(&mut self, stmt: &Stmt) {
+        let range = stmt.range();
+        let (start, end) = (range.start().to_usize(), range.end().to_usize());
+        if self.code_before(start) || self.code_after(end) {
+            self.skip_here(Mutator::Branch, start, SHARED_LINE);
+            return;
+        }
+        // Python 3.14 warns about the `break` this would write, and the warning is part of
+        // what the file says on that version.
+        if self.in_finally {
+            self.skip_here(Mutator::Branch, start, IN_FINALLY);
+            return;
+        }
+        self.emit_full(
+            Mutator::Branch,
+            range,
+            "continue".to_string(),
+            "break".to_string(),
+            Place::Statement {
+                statement: Span { start, end },
+            },
+        );
+    }
+
+    /// The bodies of a loop. A `continue` in them belongs to the loop, not to a `finally`
+    /// block around it, but the `else` belongs to what is around the loop.
+    fn loop_bodies(&mut self, body: &'a [Stmt], orelse: &'a [Stmt]) {
+        let before = std::mem::replace(&mut self.in_finally, false);
+        self.visit_body(body);
+        self.in_finally = before;
+        self.visit_body(orelse);
+    }
+
+    fn parameter_default(&mut self, default: &'a Expr) {
+        if self.options.number_defaults && is_signed_number(default) {
+            let replacement = format!("{} + 1", self.text(default.range()));
+            self.default_value = true;
+            self.emit(Mutator::Number, default.range(), replacement);
+            self.default_value = false;
+            return;
+        }
+        self.visit_expr(default);
+    }
 }
 
 impl<'a> Visitor<'a> for Finder<'a> {
@@ -573,7 +664,9 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 self.visit_parameters(&function.parameters);
                 self.scope.push(function.name.id.to_string());
                 self.function_body(&function.body);
+                let before = std::mem::replace(&mut self.in_finally, false);
                 self.visit_body(&function.body);
+                self.in_finally = before;
                 self.scope.pop();
             }
             Stmt::ClassDef(class) => {
@@ -584,7 +677,9 @@ impl<'a> Visitor<'a> for Finder<'a> {
                     self.visit_arguments(arguments);
                 }
                 self.scope.push(class.name.id.to_string());
+                let before = std::mem::replace(&mut self.in_finally, false);
                 self.visit_body(&class.body);
+                self.in_finally = before;
                 self.scope.pop();
             }
             Stmt::If(node) => {
@@ -601,8 +696,25 @@ impl<'a> Visitor<'a> for Finder<'a> {
             }
             Stmt::While(node) => {
                 self.condition(&node.test, true);
-                visitor::walk_stmt(self, stmt);
+                self.visit_expr(&node.test);
+                self.loop_bodies(&node.body, &node.orelse);
             }
+            Stmt::For(node) => {
+                self.visit_expr(&node.target);
+                self.visit_expr(&node.iter);
+                self.loop_bodies(&node.body, &node.orelse);
+            }
+            Stmt::Try(node) => {
+                self.visit_body(&node.body);
+                for handler in &node.handlers {
+                    self.visit_except_handler(handler);
+                }
+                self.visit_body(&node.orelse);
+                let before = std::mem::replace(&mut self.in_finally, true);
+                self.visit_body(&node.finalbody);
+                self.in_finally = before;
+            }
+            Stmt::Continue(_) => self.continue_statement(stmt),
             Stmt::Return(node) => {
                 if let Some(value) = &node.value {
                     self.return_value(value);
@@ -651,6 +763,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 if is_ignored_call(call) {
                     return;
                 }
+                self.partner_call(call);
                 self.visit_expr(&call.func);
                 self.number_depth += 1;
                 self.visit_arguments(&call.arguments);
@@ -697,6 +810,23 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 visitor::walk_expr(self, expr);
             }
             _ => visitor::walk_expr(self, expr),
+        }
+    }
+
+    fn visit_parameters(&mut self, parameters: &'a ast::Parameters) {
+        let with_defaults = parameters
+            .posonlyargs
+            .iter()
+            .chain(&parameters.args)
+            .chain(&parameters.kwonlyargs);
+        for parameter in with_defaults {
+            self.visit_parameter(&parameter.parameter);
+            if let Some(default) = &parameter.default {
+                self.parameter_default(default);
+            }
+        }
+        for parameter in parameters.vararg.iter().chain(&parameters.kwarg) {
+            self.visit_parameter(parameter);
         }
     }
 
@@ -761,6 +891,123 @@ impl<'a> Visitor<'a> for Finder<'a> {
     // Types are not code that runs, so they are never mutated.
     fn visit_annotation(&mut self, _annotation: &'a Expr) {}
     fn visit_type_params(&mut self, _type_params: &'a ast::TypeParams) {}
+}
+
+/// A number, with a sign or without.
+fn is_signed_number(expr: &Expr) -> bool {
+    match expr {
+        Expr::NumberLiteral(_) => true,
+        Expr::UnaryOp(node) => {
+            matches!(node.op, UnaryOp::USub | UnaryOp::UAdd)
+                && matches!(&*node.operand, Expr::NumberLiteral(_))
+        }
+        _ => false,
+    }
+}
+
+/// The names that a file binds, which no longer mean the built-in of that name.
+#[derive(Default)]
+struct Bindings {
+    names: HashSet<String>,
+    /// `from x import *` can bind any name.
+    star_import: bool,
+}
+
+impl Bindings {
+    fn of(suite: &[Stmt]) -> Self {
+        let mut bindings = Bindings::default();
+        bindings.visit_body(suite);
+        bindings
+    }
+
+    fn shadowed(&self) -> HashSet<&'static str> {
+        PARTNERS
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| self.star_import || self.names.contains(*name))
+            .collect()
+    }
+
+    fn bind(&mut self, name: &str) {
+        self.names.insert(name.to_string());
+    }
+}
+
+impl<'a> Visitor<'a> for Bindings {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::FunctionDef(node) => self.bind(node.name.as_str()),
+            Stmt::ClassDef(node) => self.bind(node.name.as_str()),
+            Stmt::Import(node) => {
+                for alias in &node.names {
+                    match &alias.asname {
+                        Some(name) => self.bind(name.as_str()),
+                        // `import a.b` binds `a`.
+                        None => self.bind(alias.name.split('.').next().unwrap_or_default()),
+                    }
+                }
+            }
+            Stmt::ImportFrom(node) => {
+                for alias in &node.names {
+                    if alias.name.as_str() == "*" {
+                        self.star_import = true;
+                    } else {
+                        let bound = alias.asname.as_ref().unwrap_or(&alias.name);
+                        self.bind(bound.as_str());
+                    }
+                }
+            }
+            Stmt::Global(node) => node.names.iter().for_each(|n| self.bind(n.as_str())),
+            Stmt::Nonlocal(node) => node.names.iter().for_each(|n| self.bind(n.as_str())),
+            _ => {}
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Name(name) = expr
+            && !name.ctx.is_load()
+        {
+            self.bind(name.id.as_str());
+        }
+        visitor::walk_expr(self, expr);
+    }
+
+    fn visit_parameter(&mut self, parameter: &'a ast::Parameter) {
+        self.bind(parameter.name.as_str());
+        visitor::walk_parameter(self, parameter);
+    }
+
+    fn visit_except_handler(&mut self, handler: &'a ast::ExceptHandler) {
+        let ast::ExceptHandler::ExceptHandler(handler_node) = handler;
+        if let Some(name) = &handler_node.name {
+            self.bind(name.as_str());
+        }
+        visitor::walk_except_handler(self, handler);
+    }
+
+    fn visit_pattern(&mut self, pattern: &'a ast::Pattern) {
+        let name = match pattern {
+            ast::Pattern::MatchAs(node) => node.name.as_ref(),
+            ast::Pattern::MatchStar(node) => node.name.as_ref(),
+            ast::Pattern::MatchMapping(node) => node.rest.as_ref(),
+            _ => None,
+        };
+        if let Some(name) = name {
+            self.bind(name.as_str());
+        }
+        visitor::walk_pattern(self, pattern);
+    }
+
+    fn visit_type_param(&mut self, type_param: &'a ast::TypeParam) {
+        let name = match type_param {
+            ast::TypeParam::TypeVar(node) => &node.name,
+            ast::TypeParam::TypeVarTuple(node) => &node.name,
+            ast::TypeParam::ParamSpec(node) => &node.name,
+        };
+        self.bind(name.as_str());
+        visitor::walk_type_param(self, type_param);
+    }
 }
 
 /// Runs of whitespace as one space.
@@ -1124,7 +1371,7 @@ mod tests {
             end: start + 6,
         };
         assert_eq!(m.span, span);
-        assert_eq!(m.place, Place::AugAssign { statement: span });
+        assert_eq!(m.place, Place::Statement { statement: span });
     }
     #[test]
     fn augmented_assignment_on_a_shared_line_is_skipped() {
@@ -1731,5 +1978,262 @@ mod tests {
             replacements("w = a + b\nv = a + 'c' + b * d\n", Arithmetic),
             ["a - b", "b / d"]
         );
+    }
+
+    // any, all, min, max.
+
+    #[test]
+    fn any_all_min_max_swap_with_their_partner() {
+        let src = "a = any(x)\nb = all(x)\nc = min(x)\nd = max(x, y)\n";
+        assert_eq!(
+            pairs(src, Logic),
+            [
+                pair("any", "all"),
+                pair("all", "any"),
+                pair("min", "max"),
+                pair("max", "min")
+            ]
+        );
+    }
+    #[test]
+    fn a_keyword_does_not_stop_min_and_max() {
+        let src = "a = min(x, key=len)\nb = max(x, default=0)\n";
+        assert_eq!(pairs(src, Logic), [pair("min", "max"), pair("max", "min")]);
+    }
+    #[test]
+    fn only_the_bare_name_is_swapped() {
+        let src = "a = x.min()\nb = np.any(x)\nc = any\nd = f(min)\n";
+        assert!(none(src, Logic));
+    }
+    #[test]
+    fn star_arguments_cannot_be_judged() {
+        let src = "a = min(*xs)\nb = max(**kw)\nc = any(*xs)\nd = all(x, **kw)\n";
+        assert!(none(src, Logic));
+    }
+    #[test]
+    fn a_call_without_arguments_is_left_alone() {
+        assert!(none("a = any()\nb = min()\n", Logic));
+    }
+    #[test]
+    fn a_name_bound_in_the_file_is_not_the_built_in() {
+        let bound = [
+            "def min(a):\n    return a\n",
+            "async def max(a):\n    return a\n",
+            "class any:\n    pass\n",
+            "all = lambda x: x\n",
+            "min: int = 3\n",
+            "import max\n",
+            "import numpy as max\n",
+            "from numpy import min\n",
+            "from numpy import amin as min\n",
+            "def f(any):\n    pass\n",
+            "def f(*all):\n    pass\n",
+            "def f(**min):\n    pass\n",
+            "def f(*, max=1):\n    pass\n",
+            "g = lambda min: min\n",
+            "for min in xs:\n    pass\n",
+            "with open(p) as max:\n    pass\n",
+            "y = [any for any in xs]\n",
+            "if (all := f()):\n    pass\n",
+            "try:\n    pass\nexcept E as min:\n    pass\n",
+            "def f():\n    global any\n    any = 1\n",
+            "def f():\n    nonlocal all\n",
+            "match v:\n    case [min, _]:\n        pass\n",
+            "match v:\n    case [_, *max]:\n        pass\n",
+            "match v:\n    case {'k': 1, **any}:\n        pass\n",
+            "match v:\n    case 1 as all:\n        pass\n",
+            "del min\n",
+            "def f[min]():\n    pass\n",
+            "class A:\n    min = 1\n",
+        ];
+        for binding in bound {
+            // The call of the name that the binding is about.
+            let name = ["any", "all", "min", "max"]
+                .into_iter()
+                .find(|name| binding.contains(name))
+                .unwrap();
+            let src = format!("{binding}x = {name}(a)\n");
+            assert!(none(&src, Logic), "{binding}");
+        }
+        let star = "from m import *\nx = any(a)\ny = all(a)\nz = min(a)\nw = max(a)\n";
+        assert!(none(star, Logic));
+    }
+    #[test]
+    fn binding_one_name_leaves_the_others() {
+        let src = "def min(a):\n    return a\nx = max(a)\ny = min(a)\n";
+        assert_eq!(pairs(src, Logic), [pair("max", "min")]);
+    }
+
+    // continue.
+
+    #[test]
+    fn continue_becomes_break() {
+        let src = "for i in x:\n    if i:\n        continue\n    f(i)\n";
+        let got = of(src, Branch);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].original.as_str(), got[0].replacement.as_str()),
+            ("continue", "break")
+        );
+        assert_eq!(got[0].line, 3);
+        let at = src.find("continue").unwrap();
+        let statement = Span {
+            start: at,
+            end: at + 8,
+        };
+        assert_eq!(got[0].place, Place::Statement { statement });
+        assert_eq!(got[0].span, statement);
+    }
+    #[test]
+    fn continue_in_try_and_in_a_loop_with_else_is_found() {
+        let src = "for i in x:\n    try:\n        f(i)\n    except E:\n        continue\nelse:\n    g()\nwhile n:\n    continue\n";
+        assert_eq!(
+            of(src, Branch).iter().map(|m| m.line).collect::<Vec<_>>(),
+            [5, 9]
+        );
+    }
+    #[test]
+    fn continue_on_a_shared_line_is_skipped() {
+        let src = "for i in x:\n    if i: continue\n    f(i)\n";
+        assert!(none(src, Branch));
+        assert_eq!(skipped(src), [(2, Branch)]);
+        let src = "for i in x:\n    f(i); continue\n";
+        assert!(none(src, Branch));
+        assert_eq!(skipped(src), [(2, Branch)]);
+        let src = "for i in x:\n    continue; f(i)\n";
+        assert!(none(src, Branch));
+        assert_eq!(skipped(src), [(2, Branch)]);
+    }
+    #[test]
+    fn continue_that_leaves_a_finally_block_is_skipped() {
+        // Python 3.14 warns about break and continue that leave a finally block, and
+        // an error there would show on a line the mutant added.
+        let src = "for i in x:\n    try:\n        f(i)\n    finally:\n        if i:\n            continue\n";
+        assert!(none(src, Branch));
+        assert_eq!(skipped(src), [(6, Branch)]);
+    }
+    #[test]
+    fn continue_in_a_loop_inside_finally_is_found() {
+        let src = "try:\n    f()\nfinally:\n    for i in x:\n        continue\n";
+        assert_eq!(of(src, Branch).len(), 1);
+        // The else of that loop belongs to the loop around it.
+        let src = "for j in y:\n    try:\n        f()\n    finally:\n        for i in x:\n            pass\n        else:\n            continue\n";
+        assert!(none(src, Branch));
+        assert_eq!(skipped(src), [(8, Branch)]);
+        // A function made in a finally block is its own place.
+        let src = "for j in y:\n    try:\n        f()\n    finally:\n        def g():\n            for i in x:\n                continue\n";
+        assert_eq!(of(src, Branch).len(), 1);
+    }
+    #[test]
+    fn continue_in_try_body_of_a_finally_is_found() {
+        let src = "for j in y:\n    try:\n        continue\n    finally:\n        g()\n";
+        assert_eq!(of(src, Branch).len(), 1);
+    }
+
+    // Number defaults.
+
+    fn with_defaults(src: &str) -> Vec<Mutant> {
+        let options = FindOptions {
+            number_defaults: true,
+            ..FindOptions::default()
+        };
+        find_mutants(src, &options)
+            .unwrap()
+            .mutants
+            .into_iter()
+            .filter(|m| m.mutator == Number)
+            .collect()
+    }
+    fn default_pairs(src: &str) -> Vec<(String, String)> {
+        with_defaults(src)
+            .into_iter()
+            .map(|m| (m.original, m.replacement))
+            .collect()
+    }
+    #[test]
+    fn number_defaults_need_the_option() {
+        let src = "def f(limit=20, *, k=3):\n    pass\ng = lambda n=5: n\n";
+        assert!(none(src, Number));
+        assert_eq!(with_defaults(src).len(), 3);
+    }
+    #[test]
+    fn numbers_as_defaults_get_one_added() {
+        let src =
+            "def f(a, limit=20, ratio=0.5, off=-1, big=1_000, z=0, *, k=3, w=+2):\n    pass\n";
+        assert_eq!(
+            default_pairs(src),
+            [
+                pair("20", "20 + 1"),
+                pair("0.5", "0.5 + 1"),
+                pair("-1", "-1 + 1"),
+                pair("1_000", "1_000 + 1"),
+                pair("0", "0 + 1"),
+                pair("3", "3 + 1"),
+                pair("+2", "+2 + 1"),
+            ]
+        );
+        assert!(with_defaults(src).iter().all(|m| m.default_value));
+    }
+    #[test]
+    fn positional_only_and_lambda_defaults_are_found() {
+        let src = "def f(a=1, /, b=2):\n    pass\ng = lambda x, y=7, *, z=-2: x\n";
+        assert_eq!(
+            default_pairs(src),
+            [
+                pair("1", "1 + 1"),
+                pair("2", "2 + 1"),
+                pair("7", "7 + 1"),
+                pair("-2", "-2 + 1")
+            ]
+        );
+    }
+    #[test]
+    fn only_a_number_by_itself_is_a_default_mutant() {
+        let src =
+            "def f(a=None, b=True, c='x', d=1 + 2, e=(3), g=[1], h=len(x), i=-x):\n    pass\n";
+        // `(3)` is still the number 3, and `1 + 2` is arithmetic.
+        assert_eq!(default_pairs(src), [pair("3", "3 + 1")]);
+    }
+    #[test]
+    fn a_number_in_a_default_call_is_not_a_default_value() {
+        // That is an argument, and the number rule for arguments is its own.
+        let src = "def f(a=g(5)):\n    pass\n";
+        let got = with_defaults(src);
+        assert_eq!(got.len(), 1);
+        assert!(!got[0].default_value);
+    }
+    #[test]
+    fn a_number_that_is_not_a_default_is_not_one() {
+        let got = of("def f(a):\n    return a < 3\n", Number);
+        assert_eq!(got.len(), 1);
+        assert!(!got[0].default_value);
+    }
+    #[test]
+    fn number_defaults_follow_the_off_list_and_the_line_filter() {
+        let src = "def f(a=1):\n    pass\ndef g(b=2):\n    pass\n";
+        let options = FindOptions {
+            number_defaults: true,
+            off: vec![Number],
+            ..FindOptions::default()
+        };
+        assert!(find_mutants(src, &options).unwrap().mutants.is_empty());
+        let options = FindOptions {
+            number_defaults: true,
+            lines: Some(3..=3),
+            ..FindOptions::default()
+        };
+        let found = find_mutants(src, &options).unwrap().mutants;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].original, "2");
+    }
+    #[test]
+    fn a_default_in_a_call_argument_lambda_is_one_mutant() {
+        let src = "f(lambda n=-3: n)\n";
+        assert_eq!(default_pairs(src), [pair("-3", "-3 + 1")]);
+    }
+    #[test]
+    fn number_defaults_belong_to_the_outer_scope() {
+        let src = "class A:\n    def f(self, n=4):\n        pass\n";
+        assert_eq!(with_defaults(src)[0].function, "A");
     }
 }

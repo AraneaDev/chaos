@@ -1758,7 +1758,7 @@ fn mutated(source: &str, m: &Mutant) -> String {
     let line_start = |at: usize| source[..at].rfind('\n').map_or(0, |i| i + 1);
     match m.place {
         Place::Expression => replace(m.span.start, m.span.end, &format!("({})", m.replacement)),
-        Place::AugAssign { statement } => replace(statement.start, statement.end, &m.replacement),
+        Place::Statement { statement } => replace(statement.start, statement.end, &m.replacement),
         Place::FunctionBody { insert_at } => {
             let indent = &source[line_start(insert_at)..insert_at];
             replace(insert_at, insert_at, &format!("return\n{indent}"))

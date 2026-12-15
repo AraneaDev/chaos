@@ -182,7 +182,7 @@ fn statement_edit(source: &str, m: &Mutant) -> Option<Edit> {
     let id = m.id;
     Some(match m.place {
         Place::Expression => return None,
-        Place::AugAssign { statement } => Edit {
+        Place::Statement { statement } => Edit {
             span: statement,
             layer: Layer::Assignment,
             open: vec![

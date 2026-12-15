@@ -48,6 +48,22 @@ fn hint(mutator: Mutator) -> &'static str {
     }
 }
 
+/// The hint for one mutant: the one of its mutator, except for the changes that mean
+/// something else than the rest of their mutator.
+fn hint_of(mutant: &Mutant) -> &'static str {
+    match (mutant.mutator, mutant.original.as_str()) {
+        (Mutator::Logic, "any" | "all") => {
+            "No test tells one matching item from all of them being needed."
+        }
+        (Mutator::Logic, "min" | "max") => "No test tells the smallest from the largest here.",
+        (Mutator::Branch, "continue") => {
+            "No test notices when this loop stops instead of going on with the next item."
+        }
+        (Mutator::Number, _) if mutant.default_value => "No test depends on this default value.",
+        _ => hint(mutant.mutator),
+    }
+}
+
 fn name(mutator: Mutator) -> &'static str {
     match mutator {
         Mutator::Arithmetic => "arithmetic",
@@ -266,7 +282,7 @@ impl Report {
                 mutator: m.mutator,
                 original: m.original.clone(),
                 replacement: m.replacement.clone(),
-                hint: hint(m.mutator).to_string(),
+                hint: hint_of(m).to_string(),
             })
             .collect();
         unreached.sort_by_key(|m| (m.line, m.column, m.id));
@@ -504,6 +520,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_new_changes_have_hints_of_their_own() {
+        let with = |mutator, original: &str, default_value| Mutant {
+            original: original.into(),
+            default_value,
+            ..mutant(1, mutator, 1)
+        };
+        let hints = [
+            hint_of(&with(Mutator::Logic, "any", false)),
+            hint_of(&with(Mutator::Logic, "all", false)),
+            hint_of(&with(Mutator::Logic, "min", false)),
+            hint_of(&with(Mutator::Logic, "max", false)),
+            hint_of(&with(Mutator::Branch, "continue", false)),
+            hint_of(&with(Mutator::Number, "20", true)),
+        ];
+        assert_eq!(hints[0], hints[1]);
+        assert_eq!(hints[2], hints[3]);
+        let mut distinct: Vec<&str> = hints.to_vec();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 4);
+        for plain in [Mutator::Logic, Mutator::Branch, Mutator::Number] {
+            let other = hint_of(&with(plain, "x", false));
+            assert_eq!(other, hint(plain));
+            assert!(!hints.contains(&other));
+        }
+        assert!(hints.iter().all(|h| !h.contains('\u{2014}')));
+    }
+
     fn full() -> Report {
         Report {
             file: "src/pricing.py".into(),
@@ -677,6 +721,7 @@ Survived, worst first (10 of 10):
             replacement: "b".into(),
             span: Span { start: 0, end: 1 },
             place: Place::Expression,
+            default_value: false,
         }
     }
 
