@@ -109,6 +109,15 @@ fn json_has_the_same_numbers() {
         json["not_scored"]["total"].as_u64().unwrap() > 0,
         text.contains(" not scored: ")
     );
+    // Every mutant is in exactly one count.
+    assert_eq!(
+        number("killed")
+            + number("timed_out")
+            + number("survived")
+            + number("not_reached")
+            + json["not_scored"]["total"].as_u64().unwrap(),
+        number("mutants")
+    );
 }
 
 #[test]

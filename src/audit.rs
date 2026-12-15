@@ -14,12 +14,13 @@ use crate::schedule::{Context, Failure, Progress, test_mutants};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
 /// Whether a number that is the default value of a parameter is mutated. Off until the
 /// loading mutants it adds are judged to be worth their time: a default at module or
 /// class level needs its own pytest start. Not a setting, so one line switches it.
 const NUMBER_DEFAULTS: bool = false;
-use std::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
 
 /// What to audit. Anything that is `None` comes from `chaos.toml`, else the defaults.
 #[derive(Debug, Clone)]

@@ -169,7 +169,7 @@ impl Chaos {
             None => (None, None),
         };
         // Its own task: a panic in the audit ends only that task, and this call can still
-        // answer. The turn is released when this function returns.
+        // answer. The turn is released when that task ends, not when this call does.
         let mut task = run_owning_turn(turn, {
             let (user, stop) = (Arc::clone(&self.user), stop.clone());
             async move {

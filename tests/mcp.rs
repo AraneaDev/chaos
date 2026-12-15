@@ -116,6 +116,24 @@ fn delay_first_probe(project: &Project, seconds: u32) {
     );
 }
 
+#[test]
+fn the_time_limit_covers_the_setup() {
+    let project = Project::priced();
+    delay_first_probe(&project, 4);
+    let output = project
+        .chaos(&["audit", "price.py", "--time-limit", "2", "--json"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    // The probe alone took longer than the limit, so no mutant can have run.
+    assert_eq!(json["partial"], true, "{json}");
+    assert_eq!(json["stopped_at_time_limit"], true, "{json}");
+    assert_eq!(json["killed"], 0, "{json}");
+    assert_eq!(json["survived"], 0, "{json}");
+}
+
 fn wait_for_probe(project: &Project) {
     let started = project.base().join("probe-started");
     wait_until("the audit never started", Duration::from_secs(60), || {

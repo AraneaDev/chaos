@@ -42,6 +42,9 @@ fn a_full_disk_is_named_with_the_place_and_the_way_out() {
     assert!(text.contains("disk is full"), "{text}");
     assert!(text.contains("/cache/sandboxes"), "{text}");
     assert!(text.contains("exclude"), "{text}");
+    let quota = io::Error::from_raw_os_error(libc::EDQUOT);
+    let text = copy_error(Path::new("/p/big.bin"), Path::new("/c"), quota).to_string();
+    assert!(text.contains("disk is full"), "{text}");
     let other = io::Error::from_raw_os_error(libc::EACCES);
     let text = copy_error(Path::new("/p/secret"), Path::new("/c"), other).to_string();
     assert!(text.contains("/p/secret"), "{text}");
