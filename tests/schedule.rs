@@ -2057,10 +2057,31 @@ async fn test_that_kills_the_process_after_another_still_confirms_every_kill() {
 async fn joint_job_that_takes_too_long_falls_back_to_each_alone() {
     // Longer than the limit of the two tests together, which have 2 seconds and then 3 times
     // what they usually take. Alone neither is slow.
-    let sample = trapped("time.sleep(6)");
+    // Killed at the limit, so a long sleep costs nothing and keeps a margin on a busy machine.
+    let sample = trapped("time.sleep(30)");
     let audit = sample.audit("price.py").await;
     assert!(audit.all_are("killed"), "{:#?}", audit.words());
     assert_eq!(audit.results().confirm_jobs, 3);
+}
+
+#[tokio::test]
+async fn kill_stands_when_another_killing_test_repairs_outside_state() {
+    // A mutant of `fb` leaves the table behind, so `test_y` fails alone from then on.
+    // `test_x` sorts first and drops it, so the joint check passes and the kills stand
+    // (R70). Checked alone, they would not be confirmed.
+    let sample = Sample::with(
+        TWO_FUNCTIONS,
+        &format!(
+            "{OUTSIDE}from price import fa, fb\n\n\
+             def db():\n    return sqlite3.connect(OUTSIDE / 'r70.db', isolation_level=None)\n\n\
+             def test_x():\n    assert fa(1, 2) == 3\n    db().execute('drop table if exists t')\n\n\
+             def test_y():\n    product = fb(2, 3)\n    db().execute('create table t (n)')\n    \
+             assert product == 6\n    db().execute('drop table t')\n"
+        ),
+    );
+    let audit = sample.audit("price.py").await;
+    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+    assert_eq!(audit.results().confirm_jobs, 1);
 }
 
 #[tokio::test]

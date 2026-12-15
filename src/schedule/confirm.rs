@@ -1,6 +1,12 @@
 //! Putting the project back does not help against what is outside it, such as a database. So
-//! before the outcomes are final, every test that has noticed a mutant has to pass once more
-//! without one.
+//! before the outcomes are final, every test that has noticed a mutant has to pass again
+//! without one: all of them in one job first, and each alone only when that job does not
+//! pass.
+//!
+//! The joint job passes a test that only passes after another killing test has repaired
+//! state outside the project, such as by dropping a table it left behind; that kill stands
+//! (R70). The first run keeps only tests that pass alone, so this needs state outside the
+//! project that a mutant job changed.
 
 use super::lane::{Env, Halt, Lane, Open};
 use super::trial::{self, Ended, KnownTest};
@@ -96,7 +102,10 @@ pub async fn confirm<P: Fn(Progress)>(
         board.count_confirm_job();
         match passes_together(lane, &tests).await {
             Ok(true) => together = true,
-            // No time is left for the checks alone either.
+            // No time is left for the checks alone either. This loses the kills of tests that
+            // a loop of single checks could still have confirmed before the end: accepted,
+            // because the joint job needs less time than the loop and a deadline here means
+            // a hang or a misjudged reserve.
             Err(Halt::Deadline) => {
                 let mutants = tests.into_values().flat_map(|(_, mutants)| mutants);
                 note(mutants.collect(), Err(Halt::Deadline))?;
@@ -139,5 +148,56 @@ async fn passes_together(
     };
     let usual = tests.values().map(|(millis, _)| *millis).sum();
     let end = lane.run(job, trial::limit(usual)).await?;
-    Ok(matches!(&end, Ended::Done(result) if result.tests.iter().all(|test| test.passed)))
+    Ok(every_one_passed(tests.keys(), &end))
+}
+
+/// True when each of `ids` is among the results and passed. A test that was not reported,
+/// for example because a hook deselected it, has not passed: in a joint job it would hide
+/// behind the others.
+fn every_one_passed<'a>(mut ids: impl Iterator<Item = &'a String>, end: &Ended) -> bool {
+    let Ended::Done(result) = end else {
+        return false;
+    };
+    ids.all(|id| {
+        result
+            .tests
+            .iter()
+            .any(|test| test.id == *id && test.passed)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::python::session::{JobResult, TestResult};
+
+    fn done(passed: &[&str]) -> Ended {
+        let tests = passed
+            .iter()
+            .map(|id| TestResult {
+                id: (*id).to_string(),
+                passed: true,
+                skipped: false,
+                message: String::new(),
+                millis: 1,
+                reached: vec![],
+            })
+            .collect();
+        Ended::Done(JobResult {
+            tests,
+            loading: vec![],
+            loaded: vec![],
+            peak_bytes: 0,
+            lost_process: false,
+        })
+    }
+
+    #[test]
+    fn a_test_that_was_not_reported_has_not_passed() {
+        let ids = ["t::a".to_string(), "t::b".to_string()];
+        assert!(every_one_passed(ids.iter(), &done(&["t::a", "t::b"])));
+        assert!(!every_one_passed(ids.iter(), &done(&["t::a"])));
+        assert!(!every_one_passed(ids.iter(), &done(&[])));
+        assert!(!every_one_passed(ids.iter(), &Ended::Failed));
+    }
 }
