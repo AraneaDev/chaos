@@ -64,6 +64,8 @@ struct Watched {
     stop: CancellationToken,
     stopped: bool,
     others_ran: bool,
+    /// Watched for its memory only: it is no job, so no job counts it as one that ran beside.
+    memory_only: bool,
 }
 
 /// A session that waits for a job.
@@ -133,12 +135,31 @@ impl<'a> Watch<'a> {
         waiting: Waiting,
         stop: CancellationToken,
     ) -> Slot<'_> {
+        self.add(pytest, waiting, stop, false)
+    }
+
+    /// Something that `stop` ends and that is watched and stopped for its memory as a job is,
+    /// but is no job: a job beside it still counts as running alone. A job that ran beside
+    /// another is tried again, and something that stays for a whole phase would then make
+    /// every job of that phase uncertain.
+    pub fn enter_for_memory(&self, stop: CancellationToken) -> Slot<'_> {
+        self.add(None, Waiting::default(), stop, true)
+    }
+
+    fn add(
+        &self,
+        pytest: Option<libc::pid_t>,
+        waiting: Waiting,
+        stop: CancellationToken,
+        memory_only: bool,
+    ) -> Slot<'_> {
         let began_critical = self.machine().is_critical();
         let mut running = lock(&self.running);
-        for other in running.jobs.values_mut() {
-            other.others_ran = true;
+        let mut others = 0;
+        for other in running.jobs.values_mut().filter(|job| !job.memory_only) {
+            other.others_ran |= !memory_only;
+            others += 1;
         }
-        let others = running.jobs.len();
         running.last += 1;
         let number = running.last;
         running.jobs.insert(
@@ -154,7 +175,8 @@ impl<'a> Watch<'a> {
                 processes: Vec::new(),
                 stop,
                 stopped: false,
-                others_ran: others > 0,
+                others_ran: !memory_only && others > 0,
+                memory_only,
             },
         );
         Slot {
@@ -422,6 +444,30 @@ mod tests {
         watch.decide(&watch.machine(), |_| {});
         assert!(small.stopped());
         assert_eq!(watch.too_many(), 1, "there is no worker to give up");
+    }
+
+    #[test]
+    fn what_counts_for_memory_only_is_no_other_job_and_is_still_stopped() {
+        let now = || machine(4000 * MB);
+        let watch = Watch::new(&now);
+        let token = CancellationToken::new();
+        let import = watch.enter_for_memory(token.clone());
+        let job = watch.enter(None, Waiting::default(), CancellationToken::new());
+        assert!(!job.others_ran(), "a job beside it runs alone");
+        drop(job);
+        let job = watch.enter(None, Waiting::default(), CancellationToken::new());
+        drop(watch.enter_for_memory(CancellationToken::new()));
+        assert!(!job.others_ran(), "nor when it comes after the job");
+        let second = watch.enter(None, Waiting::default(), CancellationToken::new());
+        assert!(
+            job.others_ran() && second.others_ran(),
+            "two jobs still count"
+        );
+        drop((job, second));
+
+        set_used(&import, 900 * MB);
+        watch.decide(&machine(400 * MB), |_| {});
+        assert!(import.stopped() && token.is_cancelled());
     }
 
     #[test]

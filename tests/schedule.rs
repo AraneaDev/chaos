@@ -281,7 +281,11 @@ impl Sample {
         assert!(progress.is_sorted_by_key(|p| p.done), "{progress:?}");
         if let Ok(results) = &result {
             let ids: Vec<u32> = mutants.iter().map(|m| m.id).collect();
-            assert!(results.outcomes.keys().eq(&ids), "one for every mutant");
+            assert!(
+                results.outcomes.keys().eq(&ids),
+                "one for every mutant: {:?} of {ids:?}",
+                results.outcomes.keys()
+            );
             assert_eq!(progress.last().map(|p| p.done), Some(ids.len()));
         }
         Audit {
@@ -2563,4 +2567,69 @@ async fn waiting_process_that_fills_memory_while_it_imports_is_stopped() {
     let off = audit.results().warm_off.unwrap();
     assert!(off.contains("not enough memory"), "{off}");
     assert_eq!(audit.results().warm_sessions, 0);
+}
+
+/// `endless_loop` with two mutants at module level besides, so that a waiting process is
+/// wanted and imports in the background while the mutant that never ends is tested.
+fn endless_loop_that_also_loads() -> Sample {
+    let sample = Sample::copy_of("endless_loop");
+    let source = fs::read_to_string(sample.repo.join("countdown.py")).unwrap();
+    sample.write(
+        "countdown.py",
+        &format!("{source}\n\nSTART = 1 + 2\nSTEP = 3 + 4\n"),
+    );
+    sample.write(
+        "tests/test_constants.py",
+        "import countdown\n\n\n\
+         def test_constants():\n    assert (countdown.START, countdown.STEP) == (3, 7)\n",
+    );
+    sample
+}
+
+/// The outcomes of `endless_loop`, which keep their lines, and the two that load.
+fn assert_endless_loop_that_also_loads(audit: &Audit, what: &str) {
+    let words = audit.words();
+    assert_eq!(words.len(), 8, "{what}: {words:#?}");
+    let timed_out: Vec<_> = words.iter().filter(|(_, w)| *w == "timed out").collect();
+    assert_eq!(timed_out.len(), 1, "{what}: {words:#?}");
+    assert!(timed_out[0].0.starts_with("3:"), "{what}: {words:#?}");
+    let killed = words.iter().filter(|(_, w)| *w == "killed").count();
+    assert_eq!(killed, 7, "{what}: {words:#?}");
+}
+
+#[tokio::test]
+async fn mutant_that_times_out_while_the_waiting_process_imports_keeps_its_outcome() {
+    // The import in the background is no other job: with one worker the mutant that never
+    // ends is not tested again, and is never lost on the way.
+    let sample = endless_loop_that_also_loads();
+    let (warm, cold) = with_and_without_warm(&sample, "countdown.py").await;
+    assert_endless_loop_that_also_loads(&warm, "with");
+    assert_endless_loop_that_also_loads(&cold, "without");
+    assert_eq!(warm.results().warm_off, None);
+    assert_eq!(warm.results().warm_sessions, 2);
+}
+
+#[tokio::test]
+async fn every_mutant_is_in_the_results_once_with_any_workers_and_waiting_process() {
+    let sample = endless_loop_that_also_loads();
+    for workers in [1, 2] {
+        for warm in [WarmStart::Never, WarmStart::Always] {
+            let what = format!("{workers} workers, {warm:?}");
+            let run = Run {
+                workers: Some(workers),
+                warm,
+                ..Run::default()
+            };
+            let audit = sample.audit_as("countdown.py", run).await.without_sandbox();
+            let results = audit.result.as_ref().unwrap();
+            assert_eq!(audit.mutants.len(), 8, "{what}");
+            assert_eq!(results.outcomes.len(), audit.mutants.len(), "{what}");
+            for m in &audit.mutants {
+                let times = results.outcomes.keys().filter(|&&id| id == m.id).count();
+                assert_eq!(times, 1, "{what}: {}", label(m));
+            }
+            assert_eq!(audit.progress.last().unwrap().done, 8, "{what}");
+            assert_endless_loop_that_also_loads(&audit, &what);
+        }
+    }
 }

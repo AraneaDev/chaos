@@ -238,7 +238,7 @@ pub async fn test_all<'a, P: Fn(Progress)>(
             let Some(task) = queue.lock().unwrap().pop_front() else {
                 return Ok(());
             };
-            if let Some(task) = test(env, lane, seen, board, task).await? {
+            if let Some(task) = test(env, lane, seen, board, task, false).await? {
                 again.lock().unwrap().push(task);
             }
         }
@@ -249,19 +249,21 @@ pub async fn test_all<'a, P: Fn(Progress)>(
     let mut again = again.into_inner().unwrap();
     again.sort();
     for task in again {
-        // With nothing else running this always gives an outcome.
-        test(env, main, seen, board, task).await?;
+        // The last try: what it measures stands, so that no mutant goes missing.
+        test(env, main, seen, board, task, true).await?;
     }
     Ok(())
 }
 
-/// Tests one mutant. Gives the task back when the result can come from what else ran.
+/// Tests one mutant. Gives the task back when the result can come from what else ran, but
+/// never on the `last` try.
 async fn test<P: Fn(Progress)>(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
     seen: &Seen,
     board: &Board<P>,
     task: Task,
+    last: bool,
 ) -> Result<Option<Task>, Failure> {
     let trial = task.trial(seen);
     board.begin(env, lane, &trial);
@@ -278,8 +280,10 @@ async fn test<P: Fn(Progress)>(
         noticed: None,
     };
     let tested = match tested {
-        Ok(tested) if can_differ(&tested.outcome, lane.number(), load) => return Ok(Some(task)),
-        Err(Halt::Memory) if load.others_ran => return Ok(Some(task)),
+        Ok(tested) if !last && can_differ(&tested.outcome, lane.number(), load) => {
+            return Ok(Some(task));
+        }
+        Err(Halt::Memory) if !last && load.others_ran => return Ok(Some(task)),
         Ok(tested) => tested,
         Err(Halt::Memory) => not_run(reason::NO_MEMORY),
         Err(Halt::Deadline) => not_run(reason::TIME_UP),

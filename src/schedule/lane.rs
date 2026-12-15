@@ -508,7 +508,7 @@ impl<'a> Lane<'a> {
         };
         // Its own token: the watch cancels it when it stops the import, and `ready` sees that.
         let token = self.env.stop.child_token();
-        let slot = self.env.watch.enter(None, Waiting::default(), token);
+        let slot = self.env.watch.enter_for_memory(token);
         slot.set_pytest(pending.pid());
         self.pending = Some((pending, slot));
     }
