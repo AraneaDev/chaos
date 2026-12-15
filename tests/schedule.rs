@@ -2444,6 +2444,7 @@ async fn waiting_process_is_left_unused_when_it_would_not_pay_back() {
 }
 
 /// Mutants at module level, and in a function, so that every lane has a shared session.
+#[cfg(target_os = "linux")]
 const LOADING_AND_LATER: &str = "A = 1 + 2\nB = 3 + 4\nC = 5 + 6\nD = 7 + 8\n\n\n\
      def double(x):\n    return x * 2 - 0\n\n\n\
      def triple(x):\n    return x * 3 - 0\n";
