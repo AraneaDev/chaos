@@ -19,7 +19,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Interest, Lines};
@@ -134,6 +134,8 @@ pub struct Pending {
     answer: oneshot::Receiver<Answer>,
     got: Option<Answer>,
     accepting: JoinHandle<()>,
+    /// Until it has said how its imports went, or has ended.
+    importing: Arc<AtomicBool>,
 }
 
 impl Warm {
@@ -187,6 +189,8 @@ impl Warm {
             source,
         })?;
         let (tell, answer) = oneshot::channel();
+        let importing = Arc::new(AtomicBool::new(true));
+        let imported = importing.clone();
         let accepting = tokio::spawn(async move {
             let first = async {
                 let (stream, _) = listener.accept().await?;
@@ -195,13 +199,16 @@ impl Warm {
                 let line = lines.next_line().await?.unwrap_or_default();
                 io::Result::Ok((lines, write, serde_json::from_str::<Message>(&line).ok()))
             };
-            let _ = tell.send(first.await);
+            let first = first.await;
+            imported.store(false, Ordering::Relaxed);
+            let _ = tell.send(first);
         });
         Ok(Pending {
             process,
             answer,
             got: None,
             accepting,
+            importing,
         })
     }
 
@@ -270,6 +277,11 @@ impl Warm {
 }
 
 impl Pending {
+    /// True until it has said how its imports went: then it only waits.
+    pub fn importing(&self) -> Arc<AtomicBool> {
+        self.importing.clone()
+    }
+
     pub fn pid(&self) -> libc::pid_t {
         self.process.id
     }

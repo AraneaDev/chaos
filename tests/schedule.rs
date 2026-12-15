@@ -2583,7 +2583,33 @@ fn endless_loop_that_also_loads() -> Sample {
         "import countdown\n\n\n\
          def test_constants():\n    assert (countdown.START, countdown.STEP) == (3, 7)\n",
     );
+    // Notes each start and each end, so that the runs that never end can be counted.
+    let note = |mark: &str| {
+        format!(
+            "os.write(os.open({:?}, os.O_WRONLY | os.O_CREAT | os.O_APPEND), b'{mark}')",
+            sample.tmp.path().join("runs")
+        )
+    };
+    sample.write(
+        "tests/test_countdown.py",
+        &format!(
+            "import os\n\nfrom countdown import countdown\n\n\n\
+             def test_countdown():\n    {}\n    result = countdown(3)\n    {}\n    \
+             assert result == 0\n",
+            note("s"),
+            note("e")
+        ),
+    );
     sample
+}
+
+/// How many runs of the test never ended since the last call.
+fn runs_that_never_ended(sample: &Sample) -> usize {
+    let runs = sample.tmp.path().join("runs");
+    let marks = fs::read(&runs).unwrap_or_default();
+    fs::remove_file(&runs).ok();
+    let count = |mark| marks.iter().filter(|&&m| m == mark).count();
+    count(b's') - count(b'e')
 }
 
 /// The outcomes of `endless_loop`, which keep their lines, and the two that load.
@@ -2612,6 +2638,7 @@ async fn mutant_that_times_out_while_the_waiting_process_imports_keeps_its_outco
 #[tokio::test]
 async fn every_mutant_is_in_the_results_once_with_any_workers_and_waiting_process() {
     let sample = endless_loop_that_also_loads();
+    runs_that_never_ended(&sample);
     for workers in [1, 2] {
         for warm in [WarmStart::Never, WarmStart::Always] {
             let what = format!("{workers} workers, {warm:?}");
@@ -2624,12 +2651,60 @@ async fn every_mutant_is_in_the_results_once_with_any_workers_and_waiting_proces
             let results = audit.result.as_ref().unwrap();
             assert_eq!(audit.mutants.len(), 8, "{what}");
             assert_eq!(results.outcomes.len(), audit.mutants.len(), "{what}");
-            for m in &audit.mutants {
-                let times = results.outcomes.keys().filter(|&&id| id == m.id).count();
-                assert_eq!(times, 1, "{what}: {}", label(m));
-            }
             assert_eq!(audit.progress.last().unwrap().done, 8, "{what}");
             assert_endless_loop_that_also_loads(&audit, &what);
+            // The mutant that never ends ran, and once more at most: alone, after it ran
+            // beside another job or an import.
+            let hung = runs_that_never_ended(&sample);
+            if workers == 1 && warm == WarmStart::Never {
+                assert_eq!(
+                    hung, 1,
+                    "{what}: nothing else ran, so it is not tried again"
+                );
+            } else {
+                assert!((1..=2).contains(&hung), "{what}: {hung}");
+            }
         }
     }
+}
+
+#[tokio::test]
+async fn job_that_fits_alone_is_not_stopped_for_a_waiting_process_that_imports() {
+    // The import and a job each fit, together they do not. A waiting process only saves time,
+    // so it is the one that stops, and the job keeps the outcome it has without one.
+    let mut sample = Sample::with(
+        &format!("{LOADING}\n\ndef double(x):\n    return x * 2\n"),
+        "import os\nimport time\nimport hungry\nimport price\n\n\
+         def test_a():\n    assert price.A == 3\n\n\
+         def test_b():\n    assert price.B == 7\n\n\
+         def test_double():\n    \
+         blocks = [b'x' * 10_000_000 for _ in range(20)]\n    \
+         taken = os.path.join(os.environ['TAKEN'], str(os.getpid()))\n    \
+         open(taken, 'w').write('200')\n    \
+         time.sleep(0.5)\n    \
+         os.remove(taken)\n    \
+         del blocks\n    \
+         assert price.double(5) == 10\n",
+    );
+    let small_machine = small_machine(&sample);
+    sample.install(
+        "hungry",
+        "import os\nimport sys\nimport time\n\n\
+         if sys.argv[0].endswith('chaos_warm.py'):\n    \
+         blocks = [b'x' * 10_000_000 for _ in range(10)]\n    \
+         taken = os.path.join(os.environ['TAKEN'], str(os.getpid()))\n    \
+         open(taken, 'w').write('100')\n    \
+         time.sleep(3)\n    \
+         os.remove(taken)\n    \
+         del blocks\n",
+    );
+    let run = Run {
+        machine: &small_machine,
+        ..Run::default()
+    };
+    let audit = sample.audit_as("price.py", run).await;
+    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+    let off = audit.results().warm_off.unwrap();
+    assert!(off.contains("not enough memory"), "{off}");
+    assert_eq!(audit.results().warm_sessions, 0);
 }

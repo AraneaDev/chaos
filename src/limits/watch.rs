@@ -3,8 +3,8 @@
 use super::processes::{Info, Lister, Process, Processes, below, below_without, exact_memory};
 use super::{Machine, end_tree, least_ceiling, must_stop_one};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -64,8 +64,9 @@ struct Watched {
     stop: CancellationToken,
     stopped: bool,
     others_ran: bool,
-    /// Watched for its memory only: it is no job, so no job counts it as one that ran beside.
-    memory_only: bool,
+    /// `Some` for an import in the background, which is watched for its memory and is no
+    /// job. True while it still imports: that is load, as another job is.
+    importing: Option<Arc<AtomicBool>>,
 }
 
 /// A session that waits for a job.
@@ -135,15 +136,19 @@ impl<'a> Watch<'a> {
         waiting: Waiting,
         stop: CancellationToken,
     ) -> Slot<'_> {
-        self.add(pytest, waiting, stop, false)
+        self.add(pytest, waiting, stop, None)
     }
 
-    /// Something that `stop` ends and that is watched and stopped for its memory as a job is,
-    /// but is no job: a job beside it still counts as running alone. A job that ran beside
-    /// another is tried again, and something that stays for a whole phase would then make
-    /// every job of that phase uncertain.
-    pub fn enter_for_memory(&self, stop: CancellationToken) -> Slot<'_> {
-        self.add(None, Waiting::default(), stop, true)
+    /// An import in the background that `stop` ends. It is watched for its memory as a job
+    /// is, and stopped before any job, since it only saves time. It counts as another job
+    /// only while `importing`: a job that ran beside another is tried again, and something
+    /// that stays for a whole phase would then make every job of that phase uncertain.
+    pub fn enter_for_memory(
+        &self,
+        stop: CancellationToken,
+        importing: Arc<AtomicBool>,
+    ) -> Slot<'_> {
+        self.add(None, Waiting::default(), stop, Some(importing))
     }
 
     fn add(
@@ -151,13 +156,16 @@ impl<'a> Watch<'a> {
         pytest: Option<libc::pid_t>,
         waiting: Waiting,
         stop: CancellationToken,
-        memory_only: bool,
+        importing: Option<Arc<AtomicBool>>,
     ) -> Slot<'_> {
         let began_critical = self.machine().is_critical();
         let mut running = lock(&self.running);
+        let is_load = importing
+            .as_ref()
+            .is_none_or(|flag| flag.load(Ordering::Relaxed));
         let mut others = 0;
-        for other in running.jobs.values_mut().filter(|job| !job.memory_only) {
-            other.others_ran |= !memory_only;
+        for other in running.jobs.values_mut().filter(|job| job.is_load()) {
+            other.others_ran |= is_load;
             others += 1;
         }
         running.last += 1;
@@ -175,8 +183,8 @@ impl<'a> Watch<'a> {
                 processes: Vec::new(),
                 stop,
                 stopped: false,
-                others_ran: !memory_only && others > 0,
-                memory_only,
+                others_ran: importing.is_none() && others > 0,
+                importing,
             },
         );
         Slot {
@@ -238,9 +246,10 @@ impl<'a> Watch<'a> {
         // does not run alone.
         let critical = machine.is_critical();
 
-        // Also when the others are still ending.
-        let together = jobs.len() > 1;
-        let mut some_stopped = jobs.values().any(|job| job.stopped);
+        // Also when the others are still ending, but not a stopped import: it is no worker.
+        let together = jobs.values().filter(|job| !job.stopped_import()).count() > 1;
+        // Until its memory is back.
+        let mut some_stopped = jobs.values().any(|job| job.stopped && job.used > 0);
         let mut one_less = false;
         let mut left: Vec<&mut Watched> = jobs.values_mut().filter(|job| !job.stopped).collect();
         left.sort_by_key(|job| job.used);
@@ -259,11 +268,14 @@ impl<'a> Watch<'a> {
             let count = left.len() + 1;
             let part = budget / count as u64;
             if critical && together {
+                if stop_import_instead(&mut left, largest) {
+                    break;
+                }
                 // Also those that still use little: four of them together can take what is
                 // left before any of them looks suspicious.
                 largest.end();
                 some_stopped = true;
-                one_less = true;
+                one_less |= largest.importing.is_none();
                 continue;
             }
             if largest.used <= usual {
@@ -272,9 +284,12 @@ impl<'a> Watch<'a> {
                 // a time, and the last one only when the machine is critical.
                 let wait = usual_stopped.is_some_and(|at| at.elapsed() < STOP_USUAL_EVERY);
                 if largest.used > part && count > 1 && !some_stopped && !wait {
+                    if stop_import_instead(&mut left, largest) {
+                        break;
+                    }
                     *usual_stopped = Some(Instant::now());
                     largest.end();
-                    one_less = true;
+                    one_less |= largest.importing.is_none();
                 }
                 break;
             }
@@ -292,15 +307,41 @@ impl<'a> Watch<'a> {
                     continue;
                 }
             }
+            if stop_import_instead(&mut left, largest) {
+                break;
+            }
             largest.end();
             some_stopped = true;
-            one_less |= count > 1 && must_stop_one(machine);
+            one_less |= count > 1 && must_stop_one(machine) && largest.importing.is_none();
         }
         *too_many += usize::from(one_less);
     }
 }
 
+/// Stops an import of `left` in place of `job`, when there is one: that costs only time,
+/// and stopping the job would give it another outcome than without the import. Its memory
+/// is then awaited before anything else is stopped.
+fn stop_import_instead(left: &mut Vec<&mut Watched>, job: &Watched) -> bool {
+    if job.importing.is_some() {
+        return false;
+    }
+    let Some(at) = left.iter().position(|other| other.importing.is_some()) else {
+        return false;
+    };
+    left.remove(at).end();
+    true
+}
+
 impl Watched {
+    /// Whether it is load beside the jobs, for which a job is tried again.
+    fn is_load(&self) -> bool {
+        (self.importing.as_ref()).is_none_or(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    fn stopped_import(&self) -> bool {
+        self.importing.is_some() && self.stopped
+    }
+
     fn measure(&mut self, processes: &Processes) {
         let Some(pytest) = self.pytest else { return };
         let all = below(processes, pytest);
@@ -447,16 +488,30 @@ mod tests {
     }
 
     #[test]
-    fn what_counts_for_memory_only_is_no_other_job_and_is_still_stopped() {
+    fn import_counts_as_another_job_only_while_it_imports_and_is_still_stopped() {
         let now = || machine(4000 * MB);
         let watch = Watch::new(&now);
         let token = CancellationToken::new();
-        let import = watch.enter_for_memory(token.clone());
+        let importing = Arc::new(AtomicBool::new(true));
+        let import = watch.enter_for_memory(token.clone(), importing.clone());
         let job = watch.enter(None, Waiting::default(), CancellationToken::new());
-        assert!(!job.others_ran(), "a job beside it runs alone");
+        assert!(job.others_ran(), "while it imports it is load");
         drop(job);
         let job = watch.enter(None, Waiting::default(), CancellationToken::new());
-        drop(watch.enter_for_memory(CancellationToken::new()));
+        drop(watch.enter_for_memory(CancellationToken::new(), importing.clone()));
+        assert!(job.others_ran(), "also when it comes after the job");
+        drop(job);
+
+        importing.store(false, Ordering::Relaxed);
+        let job = watch.enter(None, Waiting::default(), CancellationToken::new());
+        assert!(
+            !job.others_ran(),
+            "once it waits a job beside it runs alone"
+        );
+        drop(job);
+        let job = watch.enter(None, Waiting::default(), CancellationToken::new());
+        let idle = Arc::new(AtomicBool::new(false));
+        drop(watch.enter_for_memory(CancellationToken::new(), idle));
         assert!(!job.others_ran(), "nor when it comes after the job");
         let second = watch.enter(None, Waiting::default(), CancellationToken::new());
         assert!(
@@ -468,6 +523,30 @@ mod tests {
         set_used(&import, 900 * MB);
         watch.decide(&machine(400 * MB), |_| {});
         assert!(import.stopped() && token.is_cancelled());
+    }
+
+    #[test]
+    fn import_is_stopped_before_a_job_that_needs_more() {
+        // Each fits, together they do not.
+        let now = || machine(462 * MB);
+        let watch = Watch::new(&now);
+        let token = CancellationToken::new();
+        let import = watch.enter_for_memory(token.clone(), Arc::new(AtomicBool::new(true)));
+        let job = watch.enter(None, Waiting::default(), CancellationToken::new());
+        set_used(&import, 100 * MB);
+        set_used(&job, 200 * MB);
+        watch.decide(&watch.machine(), |_| {});
+        assert!(import.stopped() && token.is_cancelled());
+        assert!(!job.stopped());
+        assert_eq!(watch.too_many(), 0, "the import is no worker");
+        watch.decide(&watch.machine(), |_| {});
+        assert!(!job.stopped(), "its memory is awaited");
+
+        // Its process has ended, and a stopped import does not make the job one of several.
+        set_used(&import, 0);
+        watch.decide(&machine(200 * MB), |_| {});
+        assert!(!job.stopped(), "alone, once critical is a short dip");
+        assert_eq!(watch.too_many(), 0);
     }
 
     #[test]
