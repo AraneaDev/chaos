@@ -1,11 +1,61 @@
-# What each mutant must give, as `line:column original -> replacement`.
+# Every mutant of the file with its outcome. Moved here from the earlier `label = outcome`
+# format, whose outcomes were worked out by hand when the case was written. The outcome of
+# every row is the same as in that format (compared by a script, not by eye).
 
-["store.py"]
-"10:12 a - 1 -> None" = "killed"
-"10:12 a - 1 -> a + 1" = "killed"
-"10:16 1 -> 1 + 1" = "killed"
-"2:12 a * 2 -> None" = "killed"
-"2:12 a * 2 -> a / 2" = "killed"
-"2:16 2 -> 2 + 1" = "killed"
-"6:12 a + b -> None" = "not measured"
-"6:12 a + b -> a - b" = "not measured"
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a / 2"
+outcome = "killed"
+
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "number"
+replacement = "2 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+[[mutant]]
+file = "store.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a - b"
+outcome = "not_measured"
+reason = "only reached by tests that could not be used"
+
+[[mutant]]
+file = "store.py"
+line = 6
+mutator = "return"
+replacement = "None"
+outcome = "not_measured"
+reason = "only reached by tests that could not be used"
+
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "arithmetic"
+replacement = "a + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "return"
+replacement = "None"
+outcome = "killed"

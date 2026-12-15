@@ -1,0 +1,202 @@
+# Worked out by hand from the code and its tests, before Chaos ran. The comment on each
+# row says why that outcome follows.
+
+# __init__ does nothing, so self.items is missing and every add fails
+[[mutant]]
+file = "cart.py"
+line = 7
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# add does nothing, so the subtotal is 0, not 45
+[[mutant]]
+file = "cart.py"
+line = 11
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# every add raises, the fixtures fail
+[[mutant]]
+file = "cart.py"
+line = 11
+mutator = "condition"
+replacement = "True"
+outcome = "killed"
+
+# the zero quantity no longer raises, test_rejects_zero_quantity fails
+[[mutant]]
+file = "cart.py"
+line = 11
+mutator = "condition"
+replacement = "False"
+outcome = "killed"
+
+# the book has quantity 1 and now raises
+[[mutant]]
+file = "cart.py"
+line = 11
+mutator = "boundary"
+replacement = "quantity <= 1"
+outcome = "killed"
+
+# quantity < 2 raises for the book
+[[mutant]]
+file = "cart.py"
+line = 11
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+# nothing is added, the subtotal is 0
+[[mutant]]
+file = "cart.py"
+line = 13
+mutator = "call"
+replacement = "None"
+outcome = "killed"
+
+# subtotal gives None, not 45
+[[mutant]]
+file = "cart.py"
+line = 16
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# the subtotal is -45
+[[mutant]]
+file = "cart.py"
+line = 18
+mutator = "assignment"
+replacement = "total -= price * quantity"
+outcome = "killed"
+
+# pen 10/2 + book 25 = 30, not 45
+[[mutant]]
+file = "cart.py"
+line = 18
+mutator = "arithmetic"
+replacement = "price / quantity"
+outcome = "killed"
+
+# subtotal gives None
+[[mutant]]
+file = "cart.py"
+line = 19
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# total gives None, not 50
+[[mutant]]
+file = "cart.py"
+line = 22
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# only test_discount has a discount: 80 + 10 = 90, not 70
+[[mutant]]
+file = "cart.py"
+line = 22
+mutator = "arithmetic"
+replacement = "self.subtotal() + self.discount"
+outcome = "killed"
+
+# 45 is returned without shipping, not 50
+[[mutant]]
+file = "cart.py"
+line = 23
+mutator = "condition"
+replacement = "True"
+outcome = "killed"
+
+# 80 gets 5 shipping, 85 is not 80
+[[mutant]]
+file = "cart.py"
+line = 23
+mutator = "condition"
+replacement = "False"
+outcome = "killed"
+
+# the amounts are 45, 80 and 70, never exactly 50
+[[mutant]]
+file = "cart.py"
+line = 23
+mutator = "boundary"
+replacement = "amount >= self.FREE_SHIPPING"
+outcome = "survived"
+
+# the 80 cart gives None
+[[mutant]]
+file = "cart.py"
+line = 24
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# the 45 cart gives None, not 50
+[[mutant]]
+file = "cart.py"
+line = 25
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# 40, not 50
+[[mutant]]
+file = "cart.py"
+line = 25
+mutator = "arithmetic"
+replacement = "amount - 5"
+outcome = "killed"
+
+# 51, not 50
+[[mutant]]
+file = "cart.py"
+line = 25
+mutator = "number"
+replacement = "5 + 1"
+outcome = "killed"
+
+# no test reads `empty`
+[[mutant]]
+file = "cart.py"
+line = 29
+mutator = "return"
+replacement = "None"
+outcome = "not_reached"
+
+# no test reads `empty`
+[[mutant]]
+file = "cart.py"
+line = 29
+mutator = "logic"
+replacement = "self.items"
+outcome = "not_reached"
+
+# no test calls names
+[[mutant]]
+file = "cart.py"
+line = 32
+mutator = "return"
+replacement = "None"
+outcome = "not_reached"
+
+# no test calls names
+[[mutant]]
+file = "cart.py"
+line = 32
+mutator = "condition"
+replacement = "True"
+outcome = "not_reached"
+
+# no test calls names
+[[mutant]]
+file = "cart.py"
+line = 32
+mutator = "condition"
+replacement = "False"
+outcome = "not_reached"

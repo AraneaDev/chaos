@@ -4,13 +4,14 @@ mod common;
 
 use chaos::config::Settings;
 use chaos::limits::Machine;
-use chaos::mutant::{Mutant, Outcome, Place};
+use chaos::mutant::{Mutant, Outcome, Place, Skipped};
 use chaos::project::Project;
 use chaos::python::find::{FindOptions, find_mutants};
 use chaos::python::instrument::{LeftOut, decode_source, instrument};
 use chaos::python::select::{Selection, select_tests};
 use chaos::sandbox::Sandbox;
 use chaos::schedule::{Context, Failure, Progress, Results, test_mutants};
+use common::expected::{Rows, rows_of};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -73,6 +74,7 @@ impl Default for Run<'_> {
 struct Audit {
     result: Result<Results, Failure>,
     mutants: Vec<Mutant>,
+    skipped: Vec<Skipped>,
     progress: Vec<Progress>,
     /// `None` when another audit of the same sample comes after it.
     sandbox: Option<Sandbox>,
@@ -197,9 +199,8 @@ impl Sample {
             ..Settings::default()
         };
         let source = decode_source(&fs::read(&project.file).unwrap()).unwrap();
-        let mutants = find_mutants(&source, &FindOptions::default())
-            .unwrap()
-            .mutants;
+        let found = find_mutants(&source, &FindOptions::default()).unwrap();
+        let (mutants, skipped) = (found.mutants, found.skipped);
         let sandbox = Sandbox::create_in(&project, &[], &self.repo.with_file_name("k")).unwrap();
         let mut instrumented = instrument(&source, &mutants, TOKEN, sandbox.runtime_dir()).unwrap();
         prepare(&mut instrumented.left_out);
@@ -244,6 +245,7 @@ impl Sample {
         Audit {
             result,
             mutants,
+            skipped,
             progress,
             sandbox: Some(sandbox),
             took,
@@ -339,9 +341,11 @@ impl Audit {
 
     /// Compares with `expected.toml` of the project.
     fn assert_expected(&self, name: &str, file: &str) {
-        let text = fs::read_to_string(folder_of(name).join("expected.toml")).unwrap();
-        let mut files: BTreeMap<String, BTreeMap<String, String>> = toml::from_str(&text).unwrap();
-        assert_eq!(self.words(), files.remove(file).unwrap());
+        let expected = Rows::from_file(&folder_of(name).join("expected.toml")).of_file(file);
+        let actual = rows_of(file, &self.mutants, &self.results().outcomes, &self.skipped);
+        if let Err(difference) = expected.compare(&actual) {
+            panic!("{name}/{file}: {difference}");
+        }
     }
 
     fn all_are(&self, expected: &str) -> bool {

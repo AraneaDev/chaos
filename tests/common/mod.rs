@@ -3,7 +3,11 @@
 use std::path::PathBuf;
 
 #[allow(dead_code)]
+pub mod expected;
+#[allow(dead_code)]
 pub mod project;
+#[allow(dead_code)]
+pub mod sample;
 
 /// The interpreter to test with: `CHAOS_TEST_PYTHON`, else the local 3.14 environment,
 /// else `python3` from the path.

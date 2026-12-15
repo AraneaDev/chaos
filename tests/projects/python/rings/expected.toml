@@ -1,14 +1,70 @@
-# What each mutant must give, as `line:column original -> replacement`.
+# Every mutant of the file with its outcome. Moved here from the earlier `label = outcome`
+# format, whose outcomes were worked out by hand when the case was written. The outcome of
+# every row is the same as in that format (compared by a script, not by eye).
 
-["core.py"]
-"2:12 a * 2 -> None" = "killed"
-"2:12 a * 2 -> a / 2" = "killed"
-"2:16 2 -> 2 + 1" = "killed"
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a / 2"
+outcome = "killed"
 
-["extra.py"]
-"2:12 a * 2 -> None" = "killed"
-"2:12 a * 2 -> a / 2" = "killed"
-"2:16 2 -> 2 + 1" = "killed"
-"6:12 a * 3 -> None" = "killed"
-"6:12 a * 3 -> a / 3" = "killed"
-"6:16 3 -> 3 + 1" = "killed"
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "number"
+replacement = "2 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+
+[[mutant]]
+file = "extra.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a / 2"
+outcome = "killed"
+
+[[mutant]]
+file = "extra.py"
+line = 2
+mutator = "number"
+replacement = "2 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "extra.py"
+line = 2
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+
+[[mutant]]
+file = "extra.py"
+line = 6
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+
+[[mutant]]
+file = "extra.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a / 3"
+outcome = "killed"
+
+
+[[mutant]]
+file = "extra.py"
+line = 6
+mutator = "number"
+replacement = "3 + 1"
+outcome = "killed"

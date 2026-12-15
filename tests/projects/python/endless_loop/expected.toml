@@ -1,9 +1,45 @@
-# What each mutant must give, as `line:column original -> replacement`.
+# Every mutant of the file with its outcome. Moved here from the earlier `label = outcome`
+# format, whose outcomes were worked out by hand when the case was written. The outcome of
+# every row is the same as in that format (compared by a script, not by eye).
 
-["countdown.py"]
-"2:11 n != 0 -> False" = "killed"
-"2:11 n != 0 -> n == 0" = "killed"
-"2:16 0 -> 0 + 1" = "killed"
-"2:5 while n != 0: n = n - 1 ... -> return None" = "killed"
-"3:13 n - 1 -> n + 1" = "timed out"
-"4:12 n -> None" = "killed"
+[[mutant]]
+file = "countdown.py"
+line = 2
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+[[mutant]]
+file = "countdown.py"
+line = 2
+mutator = "condition"
+replacement = "False"
+outcome = "killed"
+
+[[mutant]]
+file = "countdown.py"
+line = 2
+mutator = "equality"
+replacement = "n == 0"
+outcome = "killed"
+
+[[mutant]]
+file = "countdown.py"
+line = 2
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "countdown.py"
+line = 3
+mutator = "arithmetic"
+replacement = "n + 1"
+outcome = "timed_out"
+
+[[mutant]]
+file = "countdown.py"
+line = 4
+mutator = "return"
+replacement = "None"
+outcome = "killed"

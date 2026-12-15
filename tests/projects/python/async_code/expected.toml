@@ -1,0 +1,130 @@
+# Worked out by hand from the code and its tests, before Chaos ran. The comment on each
+# row says why that outcome follows.
+
+# fetch gives None, not A
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# one try instead of three, test_fetch_tries_again_after_nothing gets None
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "arithmetic"
+replacement = "retries - 1"
+outcome = "killed"
+
+# one try too many is never noticed: the giving-up test ends with None either way
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "number"
+replacement = "1 + 1"
+outcome = "survived"
+
+# the first None is returned, not A
+[[mutant]]
+file = "stream.py"
+line = 4
+mutator = "condition"
+replacement = "True"
+outcome = "killed"
+
+# nothing is ever returned inside the loop, so None
+[[mutant]]
+file = "stream.py"
+line = 4
+mutator = "condition"
+replacement = "False"
+outcome = "killed"
+
+# a found value is never returned
+[[mutant]]
+file = "stream.py"
+line = 4
+mutator = "equality"
+replacement = "value is None"
+outcome = "killed"
+
+# fetch gives None, not A
+[[mutant]]
+file = "stream.py"
+line = 5
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# fetch_all gives None, not a dict
+[[mutant]]
+file = "stream.py"
+line = 10
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# fetch_all gives None
+[[mutant]]
+file = "stream.py"
+line = 13
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# publish gives None, not 2
+[[mutant]]
+file = "stream.py"
+line = 17
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# breaks at once, sent is 0
+[[mutant]]
+file = "stream.py"
+line = 19
+mutator = "condition"
+replacement = "True"
+outcome = "killed"
+
+# never breaks, sent is 10
+[[mutant]]
+file = "stream.py"
+line = 19
+mutator = "condition"
+replacement = "False"
+outcome = "killed"
+
+# one item too many: 3, not 2
+[[mutant]]
+file = "stream.py"
+line = 19
+mutator = "boundary"
+replacement = "sent > limit"
+outcome = "killed"
+
+# the queue stays empty, qsize is 0
+[[mutant]]
+file = "stream.py"
+line = 21
+mutator = "call"
+replacement = "None"
+outcome = "killed"
+
+# sent counts down: -10, not 2
+[[mutant]]
+file = "stream.py"
+line = 22
+mutator = "assignment"
+replacement = "sent -= 1"
+outcome = "killed"
+
+# publish gives None
+[[mutant]]
+file = "stream.py"
+line = 23
+mutator = "return"
+replacement = "None"
+outcome = "killed"

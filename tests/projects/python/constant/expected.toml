@@ -1,9 +1,45 @@
-# What each mutant must give, as `line:column original -> replacement`.
+# Every mutant of the file with its outcome. Moved here from the earlier `label = outcome`
+# format, whose outcomes were worked out by hand when the case was written. The outcome of
+# every row is the same as in that format (compared by a script, not by eye).
 
-["rates.py"]
-"1:8 10 * 2 -> 10 / 2" = "killed"
-"2:9 3 + 4 -> 3 - 4" = "survived"
-"6:12 amount * RATE -> amount / RATE" = "killed"
-"6:12 amount * RATE / 100 -> None" = "killed"
-"6:12 amount * RATE / 100 -> amount * RATE * 100" = "killed"
-"6:28 100 -> 100 + 1" = "killed"
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "arithmetic"
+replacement = "10 / 2"
+outcome = "killed"
+
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "arithmetic"
+replacement = "3 - 4"
+outcome = "survived"
+
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount * RATE * 100"
+outcome = "killed"
+
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount / RATE"
+outcome = "killed"
+
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "number"
+replacement = "100 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "return"
+replacement = "None"
+outcome = "killed"

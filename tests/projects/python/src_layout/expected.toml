@@ -1,0 +1,178 @@
+# Worked out by hand from the code and its tests, before Chaos ran. The comment on each
+# row says why that outcome follows.
+
+# describe gives NL: 0 and shipping raises KeyError
+[[mutant]]
+file = "src/shop/rates.py"
+line = 4
+mutator = "collection"
+replacement = "{}"
+outcome = "killed"
+
+# 48.0 seconds for two days
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 * 60 / 60"
+outcome = "killed"
+
+# 24.0 seconds per day
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 / 60"
+outcome = "killed"
+
+# describe prints and gives the same text, nothing looks at the output
+[[mutant]]
+file = "src/shop/rates.py"
+line = 7
+mutator = "boolean"
+replacement = "True"
+outcome = "survived"
+
+# tax gives None
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# 84000, not 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount * TAX_RATE * 100"
+outcome = "killed"
+
+# tiny, not 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount / TAX_RATE"
+outcome = "killed"
+
+# 41.58, not 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "number"
+replacement = "100 + 1"
+outcome = "killed"
+
+# shipping gives None, not 0
+[[mutant]]
+file = "src/shop/rates.py"
+line = 15
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# shipping(nl, 10) is 0, not 5
+[[mutant]]
+file = "src/shop/rates.py"
+line = 15
+mutator = "condition"
+replacement = "True"
+outcome = "killed"
+
+# shipping(nl, 150) is 5, not 0
+[[mutant]]
+file = "src/shop/rates.py"
+line = 15
+mutator = "condition"
+replacement = "False"
+outcome = "killed"
+
+# the amounts are 150 and 10, never exactly 100
+[[mutant]]
+file = "src/shop/rates.py"
+line = 15
+mutator = "boundary"
+replacement = "amount > FREE_FROM"
+outcome = "survived"
+
+# free shipping gives None, not 0
+[[mutant]]
+file = "src/shop/rates.py"
+line = 16
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# free shipping costs 1
+[[mutant]]
+file = "src/shop/rates.py"
+line = 16
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+# shipping gives None
+[[mutant]]
+file = "src/shop/rates.py"
+line = 17
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# None seconds
+[[mutant]]
+file = "src/shop/rates.py"
+line = 21
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# tiny, not 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 21
+mutator = "arithmetic"
+replacement = "days / SECONDS_PER_DAY"
+outcome = "killed"
+
+# describe gives None, not NL: 5
+[[mutant]]
+file = "src/shop/rates.py"
+line = 25
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# prints, same text
+[[mutant]]
+file = "src/shop/rates.py"
+line = 25
+mutator = "condition"
+replacement = "True"
+outcome = "survived"
+
+# DEBUG is False already
+[[mutant]]
+file = "src/shop/rates.py"
+line = 25
+mutator = "condition"
+replacement = "False"
+outcome = "survived"
+
+# describe gives None
+[[mutant]]
+file = "src/shop/rates.py"
+line = 27
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# the default 0 is never used, nl is in the table
+[[mutant]]
+file = "src/shop/rates.py"
+line = 27
+mutator = "number"
+replacement = "0 + 1"
+outcome = "survived"

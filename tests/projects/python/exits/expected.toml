@@ -1,17 +1,101 @@
-# What each mutant must give, as `line:column original -> replacement`.
+# Every mutant of the file with its outcome. Moved here from the earlier `label = outcome`
+# format, whose outcomes were worked out by hand when the case was written. The outcome of
+# every row is the same as in that format (compared by a script, not by eye).
 
-["program.py"]
-"12:15 0 -> 0 + 1" = "survived"
-"12:5 if code > 0: sys.exit(code) ... -> return None" = "killed"
-"12:8 code > 0 -> False" = "survived"
-"12:8 code > 0 -> True" = "killed"
-"12:8 code > 0 -> code >= 0" = "killed"
-"13:9 sys.exit(code) -> None" = "not reached"
-"14:12 code -> None" = "killed"
-"6:15 0 -> 0 + 1" = "survived"
-"6:5 if code > 0: os._exit(code) ... -> return None" = "killed"
-"6:8 code > 0 -> False" = "survived"
-"6:8 code > 0 -> True" = "killed"
-"6:8 code > 0 -> code >= 0" = "killed"
-"7:9 os._exit(code) -> None" = "not reached"
-"8:12 code -> None" = "killed"
+[[mutant]]
+file = "program.py"
+line = 6
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+[[mutant]]
+file = "program.py"
+line = 6
+mutator = "boundary"
+replacement = "code >= 0"
+outcome = "killed"
+
+[[mutant]]
+file = "program.py"
+line = 6
+mutator = "condition"
+replacement = "False"
+outcome = "survived"
+
+[[mutant]]
+file = "program.py"
+line = 6
+mutator = "condition"
+replacement = "True"
+outcome = "killed"
+
+[[mutant]]
+file = "program.py"
+line = 6
+mutator = "number"
+replacement = "0 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "program.py"
+line = 7
+mutator = "call"
+replacement = "None"
+outcome = "not_reached"
+
+[[mutant]]
+file = "program.py"
+line = 8
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+[[mutant]]
+file = "program.py"
+line = 12
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+[[mutant]]
+file = "program.py"
+line = 12
+mutator = "boundary"
+replacement = "code >= 0"
+outcome = "killed"
+
+[[mutant]]
+file = "program.py"
+line = 12
+mutator = "condition"
+replacement = "False"
+outcome = "survived"
+
+[[mutant]]
+file = "program.py"
+line = 12
+mutator = "condition"
+replacement = "True"
+outcome = "killed"
+
+[[mutant]]
+file = "program.py"
+line = 12
+mutator = "number"
+replacement = "0 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "program.py"
+line = 13
+mutator = "call"
+replacement = "None"
+outcome = "not_reached"
+
+[[mutant]]
+file = "program.py"
+line = 14
+mutator = "return"
+replacement = "None"
+outcome = "killed"

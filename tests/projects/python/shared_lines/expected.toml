@@ -1,0 +1,72 @@
+# Worked out by hand. Code that shares its line with other code cannot be switched without
+# changing what the other code does, and nothing inside `{x=}` of an f-string can change,
+# because the text of the expression is printed. Those places are listed under `skipped`.
+
+# `bump(1)` is None, not 2.
+[[mutant]]
+file = "shared.py"
+line = 1
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# total gives None, not 3.
+[[mutant]]
+file = "shared.py"
+line = 5
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+[[mutant]]
+file = "shared.py"
+line = 7
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+[[mutant]]
+file = "shared.py"
+line = 11
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# The first statement of `bump` stands on the `def` line.
+[[skipped]]
+file = "shared.py"
+line = 1
+mutator = "block"
+reason = "shares its line with other code"
+
+[[skipped]]
+file = "shared.py"
+line = 1
+mutator = "assignment"
+reason = "shares its line with other code"
+
+# `result += len(items); result += 1`: each one has the other on its line.
+[[skipped]]
+file = "shared.py"
+line = 6
+mutator = "assignment"
+reason = "shares its line with other code"
+
+[[skipped]]
+file = "shared.py"
+line = 6
+mutator = "assignment"
+reason = "shares its line with other code"
+
+# `{count + 1=}`: the `+` and the `1` of the debug field.
+[[skipped]]
+file = "shared.py"
+line = 11
+mutator = "arithmetic"
+reason = "f-string debug field (`{x=}`)"
+
+[[skipped]]
+file = "shared.py"
+line = 11
+mutator = "number"
+reason = "f-string debug field (`{x=}`)"

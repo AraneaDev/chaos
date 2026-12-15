@@ -1,11 +1,59 @@
-# What each mutant must give, as `line:column original -> replacement`.
+# Every mutant of the file with its outcome. Moved here from the earlier `label = outcome`
+# format, whose outcomes were worked out by hand when the case was written. The outcome of
+# every row is the same as in that format (compared by a script, not by eye).
 
-["price.py"]
-"10:12 amount * 2 -> None" = "not reached"
-"10:12 amount * 2 -> amount / 2" = "not reached"
-"10:21 2 -> 2 + 1" = "not reached"
-"2:12 a + b -> None" = "killed"
-"2:12 a + b -> a - b" = "killed"
-"6:12 amount > 100 -> amount >= 100" = "survived"
-"6:12 amount > 100 -> not (amount > 100)" = "killed"
-"6:21 100 -> 100 + 1" = "survived"
+[[mutant]]
+file = "price.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a - b"
+outcome = "killed"
+
+[[mutant]]
+file = "price.py"
+line = 2
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+[[mutant]]
+file = "price.py"
+line = 6
+mutator = "boundary"
+replacement = "amount >= 100"
+outcome = "survived"
+
+[[mutant]]
+file = "price.py"
+line = 6
+mutator = "number"
+replacement = "100 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "price.py"
+line = 6
+mutator = "return"
+replacement = "not (amount > 100)"
+outcome = "killed"
+
+[[mutant]]
+file = "price.py"
+line = 10
+mutator = "arithmetic"
+replacement = "amount / 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "price.py"
+line = 10
+mutator = "number"
+replacement = "2 + 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "price.py"
+line = 10
+mutator = "return"
+replacement = "None"
+outcome = "not_reached"
