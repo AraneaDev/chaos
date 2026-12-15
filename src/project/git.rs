@@ -1,11 +1,11 @@
-//! Which files git keeps in a repository: the ones the copy is limited to.
+//! What Chaos asks git: where a repository starts, whether it tracks the project, and which
+//! folders inside it are repositories of their own.
 //!
 //! Git runs with the user's own configuration, so it sees the same ignore rules the user
 //! does. What a repository can set in `.git/config` and could make git run a command with
 //! is switched off on the command line, which wins over every configuration file.
 
 use crate::limits::stop_tree;
-use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -21,67 +21,14 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// A listing larger than this is not a source repository Chaos should copy file by file.
 const OUTPUT_CAP: usize = 256 * 1024 * 1024;
 
-/// The files git keeps below the copy root, as paths relative to it, and the folders on
-/// the way to them.
-#[derive(Debug, Default)]
-pub struct Kept {
-    files: HashSet<PathBuf>,
-    folders: HashSet<PathBuf>,
-    /// From `copy_also`: copied whole, whatever git says.
-    also: Vec<PathBuf>,
-}
-
-impl Kept {
-    /// From the paths git listed and the `copy_also` entries, all relative to the copy root.
-    pub fn new(files: impl IntoIterator<Item = PathBuf>, also: Vec<PathBuf>) -> Kept {
-        let files: HashSet<PathBuf> = files.into_iter().collect();
-        let mut folders = HashSet::new();
-        for path in files.iter().chain(&also) {
-            for folder in path.ancestors().skip(1) {
-                if folder.as_os_str().is_empty() || !folders.insert(folder.to_path_buf()) {
-                    break;
-                }
-            }
-        }
-        Kept {
-            files,
-            folders,
-            also,
-        }
-    }
-
-    /// True when the entry at `rel` belongs in the copy. A folder does when something
-    /// kept lies below it. A submodule that is not checked out is listed as a path and is
-    /// an empty folder, so a listed path counts for folders too.
-    pub fn keeps(&self, rel: &Path, is_dir: bool) -> bool {
-        self.also.iter().any(|a| rel.starts_with(a))
-            || self.files.contains(rel)
-            || (is_dir && self.folders.contains(rel))
-    }
-}
-
 /// Why git could not say which files it keeps.
 #[derive(Debug)]
 pub struct GitFailed(pub String);
 
-/// What git keeps below the top of a repository.
-#[derive(Debug, Default)]
-pub struct Listing {
-    /// Tracked files, those of checked-out submodules too, and untracked files that are
-    /// not ignored.
-    pub files: Vec<PathBuf>,
-    /// Untracked folders that are repositories of their own. Git names only the folder,
-    /// so they are copied whole.
-    pub nested: Vec<PathBuf>,
-}
-
-/// Lists what git keeps in the repository whose top is `top`.
-pub fn kept_files(top: &Path) -> Result<Listing, GitFailed> {
-    let mut files = paths(&run_git(
-        top,
-        &["ls-files", "-z", "--cached", "--recurse-submodules"],
-        None,
-    )?);
+/// Untracked folders below the top of a repository that are repositories of their own, as
+/// paths relative to it. Git names only the folder and does not enter it. An error means
+/// git cannot read the repository, so Chaos cannot vouch for what lies below it.
+pub fn nested_repositories(top: &Path) -> Result<Vec<PathBuf>, GitFailed> {
     let others = run_git(
         top,
         &["ls-files", "-z", "--others", "--exclude-standard"],
@@ -89,31 +36,11 @@ pub fn kept_files(top: &Path) -> Result<Listing, GitFailed> {
     )?;
     // Without `--directory`, the only folders git lists are repositories it does not
     // enter, written with a slash at the end.
-    let (nested, loose): (Vec<&[u8]>, Vec<&[u8]>) = others
+    let nested: Vec<&[u8]> = others
         .split(|b| *b == 0)
-        .filter(|part| !part.is_empty())
-        .partition(|part| part.ends_with(b"/"));
-    files.extend(paths(&loose.join(&0u8)));
-    let nested = paths(&nested.join(&0u8));
-    Ok(Listing { files, nested })
-}
-
-/// Files and folders below `top` that git ignores, folders as one entry each. For the
-/// hint after a failed first run.
-pub fn ignored_files(top: &Path) -> Result<Vec<PathBuf>, GitFailed> {
-    run_git(
-        top,
-        &[
-            "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--directory",
-        ],
-        None,
-    )
-    .map(|out| paths(&out))
+        .filter(|part| part.ends_with(b"/"))
+        .collect();
+    Ok(paths(&nested.join(&0u8)))
 }
 
 /// The top of the repository that git itself finds from `dir`, looking no higher than
@@ -306,38 +233,6 @@ fn read_all<R: Read + Send + 'static>(
     receiver
 }
 
-/// The ignored files and folders that `output` names, as paths relative to `root`, which
-/// is `root_rel` below the copy root. Only whole paths count, so `data` does not match
-/// `metadata`.
-pub fn named_in(output: &str, ignored: &[PathBuf], root_rel: &Path) -> Vec<PathBuf> {
-    let mut named = Vec::new();
-    for path in ignored {
-        let Ok(rel) = path.strip_prefix(root_rel) else {
-            continue;
-        };
-        let Some(text) = rel.to_str() else {
-            continue;
-        };
-        if text.len() < 3 {
-            continue;
-        }
-        if mentions(output, text) && !named.contains(&rel.to_path_buf()) {
-            named.push(rel.to_path_buf());
-        }
-    }
-    named
-}
-
-/// True when `text` appears in `output` as a path of its own, or as the start of one.
-fn mentions(output: &str, text: &str) -> bool {
-    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
-    output.match_indices(text).any(|(at, _)| {
-        let before = output[..at].chars().next_back();
-        let after = output[at + text.len()..].chars().next();
-        before.is_none_or(|c| !part(c)) && after.is_none_or(|c| c == '/' || !part(c))
-    })
-}
-
 /// For tests: makes `dir` a repository that tracks everything in it, with no config of
 /// the machine's user involved.
 #[cfg(test)]
@@ -402,55 +297,5 @@ mod tests {
         );
         let only_inside = std::env::join_paths([base.join("proj")]).unwrap();
         assert_eq!(find_git(&only_inside, Some(&base.join("proj"))), None);
-    }
-
-    #[test]
-    fn a_folder_is_kept_when_something_below_it_is() {
-        let kept = Kept::new(
-            [PathBuf::from("src/shop/cart.py")],
-            vec![PathBuf::from("data/big")],
-        );
-        assert!(kept.keeps(Path::new("src"), true));
-        assert!(kept.keeps(Path::new("src/shop"), true));
-        assert!(kept.keeps(Path::new("src/shop/cart.py"), false));
-        assert!(!kept.keeps(Path::new("src/shop/secret.py"), false));
-        assert!(!kept.keeps(Path::new("build"), true));
-        assert!(kept.keeps(Path::new("data"), true));
-        assert!(kept.keeps(Path::new("data/big/x/y.bin"), false));
-        assert!(!kept.keeps(Path::new("data/other.bin"), false));
-        // A listed path is not a folder by being a prefix of text.
-        assert!(!kept.keeps(Path::new("src/sho"), true));
-    }
-
-    #[test]
-    fn only_whole_paths_are_named() {
-        let ignored: Vec<PathBuf> = ["data/", "secret.json", "ab"]
-            .iter()
-            .map(|p| strip_trailing_slash(Path::new(p)))
-            .collect();
-        let output = "FileNotFoundError: 'data/fixture.json' and metadata.json and ab";
-        assert_eq!(
-            named_in(output, &ignored, Path::new("")),
-            [PathBuf::from("data")]
-        );
-        let output = "open('secret.json')";
-        assert_eq!(
-            named_in(output, &ignored, Path::new("")),
-            [PathBuf::from("secret.json")]
-        );
-        assert!(named_in("mysecret.json", &ignored, Path::new("")).is_empty());
-    }
-
-    #[test]
-    fn paths_are_shown_from_the_project_root() {
-        let ignored = vec![
-            PathBuf::from("svc/data.json"),
-            PathBuf::from("other/x.json"),
-        ];
-        let output = "cannot read data.json, nor other/x.json";
-        assert_eq!(
-            named_in(output, &ignored, Path::new("svc")),
-            [PathBuf::from("data.json")]
-        );
     }
 }

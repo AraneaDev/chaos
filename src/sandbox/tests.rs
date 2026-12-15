@@ -72,3 +72,33 @@ fn locking_tells_a_held_lock_from_a_file_system_that_cannot_lock() {
         assert!(remove::lock_exclusive(&unlockable).is_err());
     }
 }
+
+#[test]
+fn a_large_copy_is_named_with_its_three_biggest_folders() {
+    const MB: u64 = 1024 * 1024;
+    let folders: BTreeMap<OsString, u64> = [
+        ("src", 10 * MB),
+        ("data", 400 * MB),
+        ("dumps", 300 * MB),
+        ("models", 200 * MB),
+        (".", MB),
+    ]
+    .into_iter()
+    .map(|(name, bytes)| (OsString::from(name), bytes))
+    .collect();
+    let size = CopySize::from_folders(folders);
+    let note = size.note(LARGE_COPY).unwrap();
+    assert!(note.contains("911 MB"), "{note}");
+    assert!(
+        note.contains("data (400 MB), dumps (300 MB), models (200 MB)"),
+        "{note}"
+    );
+    assert!(!note.contains("src ("), "{note}");
+    assert!(note.contains("`exclude`"), "{note}");
+}
+
+#[test]
+fn a_copy_of_ordinary_size_gets_no_note() {
+    let folders = BTreeMap::from([(OsString::from("src"), 499 * 1024 * 1024)]);
+    assert_eq!(CopySize::from_folders(folders).note(LARGE_COPY), None);
+}

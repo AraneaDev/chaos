@@ -129,24 +129,18 @@ fn a_project_tracked_in_a_repository_gets_the_whole_repository() {
     let (project, files) = copy_below_outer(|outer| {
         fs::create_dir_all(outer.join("shared")).unwrap();
         fs::write(outer.join("shared/util.py"), "u = 1\n").unwrap();
-        fs::write(outer.join(".gitignore"), "someone-else/\n").unwrap();
         common::git(outer, &["init", "-q"]);
         common::git(outer, &["add", "-A"]);
         common::git(outer, &["commit", "-q", "-m", "start"]);
     });
     assert!(project.copy_root.ends_with("outer"), "{project:?}");
     assert!(project.root.ends_with("outer/mid/proj"), "{project:?}");
-    assert!(project.kept.is_some());
     assert!(
         files.iter().any(|f| f.ends_with("shared/util.py")),
         "{files:?}"
     );
     assert!(
         files.iter().any(|f| f.ends_with("mid/proj/mod.py")),
-        "{files:?}"
-    );
-    assert!(
-        !files.iter().any(|f| f.ends_with("credentials")),
         "{files:?}"
     );
 }
@@ -203,7 +197,8 @@ impl GitWorld {
         let location = locate(&self.base.join("repo/mod.py"), &user).unwrap();
         let project = open_project(location, &settings, &user).unwrap();
         let sandbox =
-            chaos::sandbox::Sandbox::create_in(&project, &[], &self.base.join("k")).unwrap();
+            chaos::sandbox::Sandbox::create_in(&project, &settings.exclude, &self.base.join("k"))
+                .unwrap();
         let copy = sandbox.path_of(&self.base.join("repo"));
         let files = files_below(&copy);
         drop(sandbox);
@@ -211,8 +206,10 @@ impl GitWorld {
     }
 }
 
+/// A local `.env` or fixture that git ignores is part of the project: without it, tests
+/// would run against other settings without any sign.
 #[test]
-fn in_git_only_the_files_git_keeps_are_copied() {
+fn in_git_the_ignored_files_of_the_project_are_copied_too() {
     let w = GitWorld::new();
     w.write("repo/pyproject.toml", "");
     w.write("repo/mod.py", "x = 1\n");
@@ -227,24 +224,16 @@ fn in_git_only_the_files_git_keeps_are_copied() {
         &["add", "pyproject.toml", "mod.py", ".gitignore"],
     );
     common::git(&w.base.join("repo"), &["commit", "-q", "-m", "start"]);
-    // Untracked and not ignored: still copied.
+    // Untracked and not ignored.
     w.write("repo/new_test.py", "def test_x(): pass\n");
 
-    let (project, files) = w.copy(Settings::default());
-    assert!(project.kept.is_some());
-    assert_eq!(
-        files,
-        [".gitignore", "mod.py", "new_test.py", "pyproject.toml"]
-    );
-
-    let (_, files) = w.copy(Settings {
-        copy_also: vec!["data/rate.txt".to_string(), "secret.env".to_string()],
-        ..Settings::default()
-    });
+    let (_, files) = w.copy(Settings::default());
     assert_eq!(
         files,
         [
             ".gitignore",
+            "build/out.py",
+            "data/other.txt",
             "data/rate.txt",
             "mod.py",
             "new_test.py",
@@ -252,10 +241,45 @@ fn in_git_only_the_files_git_keeps_are_copied() {
             "secret.env"
         ]
     );
+
+    // `exclude` still leaves out what the person names, ignored or not.
+    let (_, files) = w.copy(Settings {
+        exclude: vec!["data".to_string(), "secret.env".to_string()],
+        ..Settings::default()
+    });
+    assert_eq!(
+        files,
+        [
+            ".gitignore",
+            "build/out.py",
+            "mod.py",
+            "new_test.py",
+            "pyproject.toml"
+        ]
+    );
+}
+
+/// What Chaos always leaves out stays out, ignored by git or not.
+#[test]
+fn in_git_the_folders_chaos_always_leaves_out_stay_out() {
+    let w = GitWorld::new();
+    w.write("repo/pyproject.toml", "");
+    w.write("repo/mod.py", "x = 1\n");
+    w.write("repo/.gitignore", "node_modules/\n.venv/\n");
+    w.write("repo/node_modules/pkg/index.js", "1\n");
+    w.write("repo/.venv/pyvenv.cfg", "home = /usr/bin\n");
+    w.write("repo/.venv/lib/site.py", "s = 1\n");
+    w.write("repo/.env", "TOKEN=1\n");
+    common::git(&w.base.join("repo"), &["init", "-q"]);
+    common::git(&w.base.join("repo"), &["add", "-A"]);
+    common::git(&w.base.join("repo"), &["commit", "-q", "-m", "start"]);
+
+    let (_, files) = w.copy(Settings::default());
+    assert_eq!(files, [".env", ".gitignore", "mod.py", "pyproject.toml"]);
 }
 
 #[test]
-fn the_tracked_files_of_a_submodule_are_copied() {
+fn the_files_of_a_submodule_are_copied_ignored_ones_included() {
     let w = GitWorld::new();
     w.write("lib/helper.py", "z = 3\n");
     w.write("lib/.gitignore", "cache.bin\n");
@@ -281,7 +305,7 @@ fn the_tracked_files_of_a_submodule_are_copied() {
         "{files:?}"
     );
     assert!(
-        !files.contains(&"vendor/lib/cache.bin".to_string()),
+        files.contains(&"vendor/lib/cache.bin".to_string()),
         "{files:?}"
     );
 }

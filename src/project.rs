@@ -5,7 +5,6 @@ pub mod git;
 
 use crate::config::{Settings, UserSettings};
 use crate::limits::stop_tree;
-use git::Kept;
 use std::fs;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
@@ -127,9 +126,6 @@ pub struct Project {
     pub python_version: (u8, u8),
     pub pytest_version: (u16, u16),
     pub plugins: Vec<String>,
-    /// In a git repository, the files the copy is limited to. `None`: everything below
-    /// `copy_root`.
-    pub kept: Option<Arc<Kept>>,
     /// What was decided about the folders that the person should know, one sentence each.
     pub notes: Vec<String>,
 }
@@ -242,8 +238,7 @@ pub struct Location {
     pub root: PathBuf,
     /// Everything below this folder is copied to the sandbox.
     pub copy_root: PathBuf,
-    /// Whether `copy_root` is the top of a git repository, so that only what git keeps
-    /// is copied.
+    /// Whether `copy_root` is the top of a git repository that tracks the project.
     pub in_git: bool,
     /// What was decided about the folders that the person should know, one sentence each.
     pub notes: Vec<String>,
@@ -411,14 +406,9 @@ pub fn open_project_with(
     let info = probe(&python, probe_timeout)?;
     let mut location = location;
     let mut notes = std::mem::take(&mut location.notes);
-    let kept = if location.in_git {
-        files_git_keeps(&location, settings, &mut notes)
-    } else {
-        None
-    };
-    // Without git's list, everything below the repository could hold anything: only the
-    // project's own folder is copied then.
-    if location.in_git && kept.is_none() {
+    if location.in_git && !nested_repositories_noted(&location, &mut notes) {
+        // Without git's word on what lies below the repository, it could hold anything:
+        // only the project's own folder is copied then.
         location.copy_root = location.root.clone();
     }
     Ok(Project {
@@ -429,45 +419,30 @@ pub fn open_project_with(
         python_version: info.python,
         pytest_version: info.pytest,
         plugins: info.plugins,
-        kept,
         notes,
     })
 }
 
-/// What git keeps, plus `copy_also` and untracked nested repositories, which are named in
-/// the notes. `None` when git cannot tell, and the notes say why.
-fn files_git_keeps(
-    location: &Location,
-    settings: &Settings,
-    notes: &mut Vec<String>,
-) -> Option<Arc<Kept>> {
-    match git::kept_files(&location.copy_root) {
-        Ok(listing) => {
-            let root_rel = location
-                .root
-                .strip_prefix(&location.copy_root)
-                .unwrap_or(Path::new(""));
-            let mut also: Vec<PathBuf> = settings
-                .copy_also
-                .iter()
-                .map(|entry| root_rel.join(entry))
-                .collect();
-            for nested in &listing.nested {
+/// Names the untracked nested repositories below the copy root in the notes. False when
+/// git cannot tell, and the notes say why.
+fn nested_repositories_noted(location: &Location, notes: &mut Vec<String>) -> bool {
+    match git::nested_repositories(&location.copy_root) {
+        Ok(nested) => {
+            for folder in nested {
                 notes.push(format!(
-                    "{} is a git repository that {} does not track. Chaos copies it whole, ignored files included.",
-                    location.copy_root.join(nested).display(),
+                    "{} is a git repository that {} does not track. Chaos copies it too, ignored files included.",
+                    location.copy_root.join(folder).display(),
                     location.copy_root.display()
                 ));
             }
-            also.extend(listing.nested);
-            Some(Arc::new(Kept::new(listing.files, also)))
+            true
         }
         Err(git::GitFailed(why)) => {
             notes.push(format!(
-                "Only {} is copied, without git's list of the files it keeps, because {why}.",
+                "Only {} is copied, because git could not list the repository around it: {why}.",
                 location.root.display()
             ));
-            None
+            false
         }
     }
 }

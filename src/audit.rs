@@ -3,7 +3,7 @@
 //! use it.
 
 use crate::config::{UserSettings, load_settings};
-use crate::project::{Project, SetupError, git, locate, open_project};
+use crate::project::{SetupError, locate, open_project};
 use crate::python::find::{FindError, FindOptions, find_mutants};
 use crate::python::instrument::{DecodeError, decode_source, instrument};
 use crate::python::parse::NoStack;
@@ -12,7 +12,7 @@ use crate::report::{Facts, LineRange, Report};
 use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, test_mutants};
 use std::ops::RangeInclusive;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -79,15 +79,6 @@ pub enum AuditError {
     Failed(#[from] Failure),
     #[error("a step of the audit stopped unexpectedly: {0}")]
     Internal(String),
-    #[error(
-        "{error}\n\nOnly the files git keeps were copied, and the output names files that git ignores: {}. If the tests need them, list them in `copy_also` in chaos.toml, for example copy_also = [{}].",
-        .files.join(", "),
-        .files.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>().join(", ")
-    )]
-    IgnoredFilesNeeded {
-        error: Box<AuditError>,
-        files: Vec<String>,
-    },
     #[error("{error}. The copy of your project could not be deleted and is still at {}. Delete it by hand.", .folder.display())]
     CopyLeft {
         error: Box<AuditError>,
@@ -218,6 +209,7 @@ async fn audit_located(
         move || Sandbox::create(&project, &exclude)
     })
     .await??;
+    notes.extend(sandbox.large_copy_note());
     // Whatever happens in the steps, the copy of the project is deleted below, before the
     // caller prints anything, and a copy that stays is named in the result.
     let outcome = async {
@@ -253,10 +245,6 @@ async fn audit_located(
         Ok::<Report, AuditError>(report)
     }
     .await;
-    let outcome = match outcome {
-        Err(error) => Err(hint_copy_also(error, &project).await),
-        ok => ok,
-    };
     // Deleting a large copy takes a while, and must not hold up the runtime's thread.
     let left = blocking(move || sandbox.delete()).await?;
     match (outcome, left) {
@@ -270,49 +258,6 @@ async fn audit_located(
             folder,
         }),
         (Err(error), None) => Err(error),
-    }
-}
-
-/// When the tests could not run in a copy limited to what git keeps, and their output
-/// names a file git ignores, says so with the setting that copies it.
-async fn hint_copy_also(error: AuditError, project: &Project) -> AuditError {
-    let output = match &error {
-        AuditError::Failed(Failure::TestsFail { output, .. }) => output.clone(),
-        AuditError::Failed(Failure::CannotCollect { text }) => text.clone(),
-        _ => return error,
-    };
-    if project.kept.is_none() {
-        return error;
-    }
-    let top = project.copy_root.clone();
-    // What the copy leaves out anyway, such as a virtual environment, is no news, and
-    // tracebacks name it all the time.
-    let listing = blocking(move || {
-        git::ignored_files(&top).map(|found| {
-            let always_out = crate::sandbox::Rules::new(&[], None);
-            found
-                .into_iter()
-                .filter(|rel| {
-                    let path = top.join(rel);
-                    !always_out.skips(rel, &path, path.is_dir())
-                })
-                .collect::<Vec<_>>()
-        })
-    });
-    let Ok(Ok(ignored)) = listing.await else {
-        return error;
-    };
-    let root_rel = project
-        .root
-        .strip_prefix(&project.copy_root)
-        .unwrap_or(Path::new(""));
-    let named = git::named_in(&output, &ignored, root_rel);
-    if named.is_empty() {
-        return error;
-    }
-    AuditError::IgnoredFilesNeeded {
-        error: Box::new(error),
-        files: named.iter().map(|f| f.display().to_string()).collect(),
     }
 }
 

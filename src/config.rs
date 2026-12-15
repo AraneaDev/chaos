@@ -19,8 +19,6 @@ pub struct Settings {
     pub memory_limit_mb: Option<u64>,
     pub max_survivors: usize,
     pub python: Option<PathBuf>,
-    /// Relative to the project root: copied in a git repository although git ignores them.
-    pub copy_also: Vec<String>,
     /// Sessions for mutants that work while the file loads are forked from a process that
     /// has imported the installed modules. No setting of its own: the others only to compare
     /// and to test.
@@ -48,7 +46,6 @@ impl Default for Settings {
             memory_limit_mb: None,
             max_survivors: 20,
             python: None,
-            copy_also: Vec::new(),
             warm_start: WarmStart::WhenItPays,
         }
     }
@@ -77,7 +74,6 @@ struct RawSettings {
     max_survivors: Option<i64>,
     runner: Option<String>,
     python: Option<PathBuf>,
-    copy_also: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -202,8 +198,6 @@ pub fn load_settings(project_root: &Path) -> Result<Settings, SetupError> {
             .map_err(|_| invalid(&file, "max_survivors", "a whole number of 0 or more"))?;
     }
     settings.python = raw.python;
-    settings.copy_also = raw.copy_also.unwrap_or_default();
-    check_relative(&file, "copy_also", &settings.copy_also)?;
     Ok(settings)
 }
 

@@ -165,7 +165,6 @@ impl Sample {
             python_version: (3, 14),
             pytest_version: (9, 2),
             plugins: Vec::new(),
-            kept: None,
             notes: vec![],
         }
     }

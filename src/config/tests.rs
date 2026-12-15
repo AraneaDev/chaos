@@ -230,8 +230,8 @@ fn limits_have_an_upper_bound() {
 }
 
 #[test]
-fn tests_exclude_and_copy_also_entries_must_stay_inside_the_project() {
-    for key in ["tests", "exclude", "copy_also"] {
+fn tests_and_exclude_entries_must_stay_inside_the_project() {
+    for key in ["tests", "exclude"] {
         for bad in ["", "/etc", "../x", "a/../../x", "-k", "--rootdir=/"] {
             let message = error_of(&format!("{key} = [\"ok\", \"{bad}\"]\n"));
             assert!(message.contains(key), "{key} {bad}: {message}");

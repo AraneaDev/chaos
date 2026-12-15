@@ -90,7 +90,6 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | Key | Meaning | Default |
 |---|---|---|
 | `exclude` | Paths that are not copied and not used as tests | none |
-| `copy_also` | Paths below the project root that git ignores and the tests need, copied anyway | none |
 | `tests` | Test paths to run, instead of choosing the test files that import the audited file | chosen from imports |
 | `strings` | Change string literals | `false` |
 | `mutations_off` | Kinds of change to skip, such as `"number"` or `"call"` | none |
@@ -109,13 +108,9 @@ Chaos uses a `.venv` or `venv` in the project if there is one, else the active `
 
 ### What is copied
 
-In a git repository Chaos copies only the files git keeps: tracked files, the tracked files of checked-out submodules, and untracked files that are not ignored. It asks git with your own git configuration, and switches off the file system monitor, the one setting of a repository that could make `git ls-files` run a command. A repository above the project's own folder (the one with its project file) is used only when it tracks that project file or the audited file; a stray `git init` higher up tracks nothing, so then only the project folder is copied. A monorepo whose project file is not committed yet therefore gets the narrower copy. Outside git, or when git is missing or fails, Chaos copies only the project folder and says so. An untracked repository inside the copy, such as a cloned dependency, is copied whole, ignored files included, and named in the report. Virtual environments are never copied: Chaos uses them where they are.
+Chaos copies the project into `~/.cache/chaos` for the length of an audit, and the tests run there. Everything below the copy root is copied, files that git ignores included, so a local `.env` or a fixture the tests read is there too. Only virtual environments, `node_modules`, caches and the paths in `exclude` are left out. A large ignored folder, such as a data dump or a build, is copied for every worker and costs disk space, so list it in `exclude` when the tests do not need it.
 
-A test that needs a file git ignores, such as a local fixture, fails in the copy. When its output names such a file, the message says which, and you can list it in `copy_also`:
-
-```toml
-copy_also = ["data/fixtures.json", "local_settings"]
-```
+The copy root is the project folder, or the git repository around it when git tracks the project there. Chaos asks git with your own git configuration, and switches off the file system monitor, the one setting of a repository that could make git run a command. A repository above the project's own folder (the one with its project file) is used only when it tracks that project file or the audited file; a stray `git init` higher up tracks nothing, so then only the project folder is copied. A monorepo whose project file is not committed yet therefore gets the narrower copy. Outside git, or when git is missing or fails, Chaos copies only the project folder and says so. An untracked repository inside the copy, such as a cloned dependency, is copied too and named in the report. Virtual environments are never copied: Chaos uses them where they are.
 
 Two settings cannot be set in a project, because a project must not decide what Chaos may copy or run. They go in `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`:
 

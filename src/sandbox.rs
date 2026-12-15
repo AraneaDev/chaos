@@ -14,7 +14,6 @@ mod remove;
 mod restore;
 
 use crate::config::{home_folder, passwd_home};
-use crate::project::git::Kept;
 use crate::project::{Project, SetupError};
 pub use remove::JobFolders;
 use remove::{
@@ -66,6 +65,8 @@ pub struct Sandbox {
     states: CopyStates,
     cache: PathBuf,
     made: Made,
+    /// What the copy holds, with the size of each folder at its top, biggest first.
+    contents: CopySize,
     /// Held while the sandbox exists. Whoever can take it knows nobody uses this sandbox.
     _lock: fs::File,
     /// Set once `delete` has tried, so that `drop` does not report the same failure again.
@@ -163,10 +164,10 @@ impl Sandbox {
                 copy_root.display()
             ))
         })?;
-        let rules = Rules::new(exclude, project.kept.clone());
+        let rules = Rules::new(exclude);
         if rules.excludes_path(&copy_root, &file_rel) {
             return Err(problem(format!(
-                "{} is the file to audit, but it would not be copied: it lies in a folder Chaos always leaves out ({}), it matches `exclude` [{}], or git ignores it (then name it in `copy_also`). Change the setting or audit another file.",
+                "{} is the file to audit, but it would not be copied: it lies in a folder Chaos always leaves out ({}), or it matches `exclude` [{}]. Change the setting or audit another file.",
                 project.file.display(),
                 NOT_COPIED.join(", "),
                 exclude.join(", ")
@@ -179,6 +180,7 @@ impl Sandbox {
         let mut sandbox = Sandbox {
             cache: cache.to_path_buf(),
             made: Made::default(),
+            contents: CopySize::default(),
             states: CopyStates(Arc::default()),
             _lock: lock,
             deleted: false,
@@ -209,9 +211,11 @@ impl Sandbox {
             rules: &rules,
             sandboxes: &sandboxes,
             written: AtomicU64::new(0),
+            folders: Mutex::new(BTreeMap::new()),
         };
         let copied = copier.copy_tree()?;
         let bytes = copier.written.into_inner();
+        sandbox.contents = CopySize::from_folders(copier.folders.into_inner().unwrap_or_default());
         match fs::symlink_metadata(sandbox.copy.join(&file_rel)) {
             Ok(meta) if meta.is_file() => {}
             _ => {
@@ -249,6 +253,12 @@ impl Sandbox {
 
     pub fn made(&self) -> Made {
         self.made
+    }
+
+    /// A line for the person when the copy is large, naming its biggest folders, so that
+    /// they can list what the tests do not need in `exclude`.
+    pub fn large_copy_note(&self) -> Option<String> {
+        self.contents.note(LARGE_COPY)
     }
 
     /// How many bytes can still be written where the sandboxes are.
@@ -417,12 +427,10 @@ fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
 pub(crate) struct Rules {
     /// `exclude` entries, each split into its path parts.
     exclude: Vec<Vec<OsString>>,
-    /// In a git repository: only these are copied.
-    kept: Option<Arc<Kept>>,
 }
 
 impl Rules {
-    pub(crate) fn new(exclude: &[String], kept: Option<Arc<Kept>>) -> Rules {
+    pub(crate) fn new(exclude: &[String]) -> Rules {
         let exclude = exclude
             .iter()
             .map(|entry| {
@@ -434,16 +442,14 @@ impl Rules {
             })
             .filter(|parts| !parts.is_empty())
             .collect();
-        Rules { exclude, kept }
+        Rules { exclude }
     }
 
     /// True when the copy leaves this entry out: `rel` is its path below the copied folder
     /// and `path` the real one. A virtual environment or build folder is recognised by what
     /// it holds, so that check needs the real path.
     pub(crate) fn skips(&self, rel: &Path, path: &Path, is_dir: bool) -> bool {
-        self.excludes_names(rel)
-            || (is_dir && is_environment_folder(path))
-            || self.kept.as_ref().is_some_and(|k| !k.keeps(rel, is_dir))
+        self.excludes_names(rel) || (is_dir && is_environment_folder(path))
     }
 
     /// True when a part of the path is one of the fixed names, or the parts of an `exclude`
@@ -466,7 +472,7 @@ impl Rules {
     /// As `excludes_names`, and also true when a folder on the way is a virtual environment
     /// or a build folder. `root` is where `rel` starts.
     fn excludes_path(&self, root: &Path, rel: &Path) -> bool {
-        if self.excludes_names(rel) || self.kept.as_ref().is_some_and(|k| !k.keeps(rel, false)) {
+        if self.excludes_names(rel) {
             return true;
         }
         let mut folder = root.to_path_buf();
@@ -508,12 +514,73 @@ struct Copier<'a> {
     sandboxes: &'a Path,
     /// Bytes that were copied and not shared with the original.
     written: AtomicU64,
+    /// The size of the files in each folder at the top of the copy, `.` for those in the
+    /// top itself.
+    folders: Mutex<BTreeMap<OsString, u64>>,
+}
+
+/// A copy above this many bytes is worth a note.
+const LARGE_COPY: u64 = 500 * 1024 * 1024;
+
+/// How much the copy holds, as the sizes of the files, shared with the original or not.
+#[derive(Debug, Default)]
+struct CopySize {
+    total: u64,
+    /// The three biggest folders at the top of the copy.
+    biggest: Vec<(String, u64)>,
+}
+
+impl CopySize {
+    fn from_folders(folders: BTreeMap<OsString, u64>) -> CopySize {
+        let total = folders.values().sum();
+        let mut all: Vec<(String, u64)> = folders
+            .into_iter()
+            .map(|(name, bytes)| (name.to_string_lossy().into_owned(), bytes))
+            .collect();
+        // The name settles a tie, so the note does not change from run to run.
+        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        all.truncate(3);
+        CopySize {
+            total,
+            biggest: all,
+        }
+    }
+
+    fn note(&self, limit: u64) -> Option<String> {
+        if self.total <= limit {
+            return None;
+        }
+        let named: Vec<String> = self
+            .biggest
+            .iter()
+            .map(|(name, bytes)| format!("{name} ({} MB)", bytes / (1024 * 1024)))
+            .collect();
+        Some(format!(
+            "The copy of your project is {} MB, and every worker has one. The biggest folders are {}. List those the tests do not need in `exclude`.",
+            self.total / (1024 * 1024),
+            named.join(", ")
+        ))
+    }
 }
 
 impl Copier<'_> {
     fn copy_tree(&self) -> Result<Node, SetupError> {
         let meta = fs::metadata(self.copy_root).map_err(|e| self.failed(self.copy_root, e))?;
         self.copy_dir(self.copy_root, self.dest_root, Path::new(""), &meta)
+    }
+
+    /// Adds the size of a copied file to the folder at the top of the copy that holds it.
+    fn count(&self, rel: &Path, entry: &fs::DirEntry) {
+        let Ok(meta) = entry.metadata() else {
+            return;
+        };
+        let mut parts = rel.components();
+        let top = match (parts.next(), parts.next()) {
+            (Some(first), Some(_)) => first.as_os_str().to_os_string(),
+            _ => OsString::from("."),
+        };
+        let mut folders = self.folders.lock().unwrap_or_else(PoisonError::into_inner);
+        *folders.entry(top).or_insert(0) += meta.len();
     }
 
     fn failed(&self, path: &Path, source: io::Error) -> SetupError {
@@ -550,7 +617,12 @@ impl Copier<'_> {
                 let meta = entry.metadata().map_err(|e| self.failed(&path, e))?;
                 Some(self.copy_dir(&path, &target, &rel, &meta)?)
             } else if kind.is_file() {
-                copy_file(&path, &target, &self.written).map_err(|e| self.failed(&path, e))?
+                let node =
+                    copy_file(&path, &target, &self.written).map_err(|e| self.failed(&path, e))?;
+                if node.is_some() {
+                    self.count(&rel, &entry);
+                }
+                node
             } else {
                 // Sockets, FIFOs and devices have no content to copy.
                 None
