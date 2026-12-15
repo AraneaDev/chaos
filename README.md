@@ -97,6 +97,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `workers` | How many mutants are tested at once | chosen from free memory and cores |
 | `memory_limit` | Megabytes that all workers together may use, which limits how many run at once | none |
 | `max_survivors` | How many survivors are shown | 20 |
+| `runner` | The test runner; only `"pytest"` is accepted | `"pytest"` |
 | `python` | The interpreter that runs the tests | see below |
 
 The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `arithmetic`, `call`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`.

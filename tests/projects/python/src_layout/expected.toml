@@ -41,7 +41,7 @@ mutator = "return"
 replacement = "None"
 outcome = "killed"
 
-# 84000, not 42
+# 420000, not 42
 [[mutant]]
 file = "src/shop/rates.py"
 line = 11

@@ -183,6 +183,9 @@ impl Rows {
 
     /// `Err` with the difference when the two are not the same set of rows.
     pub fn compare(&self, actual: &Rows) -> Result<(), String> {
+        if self.mutant.is_empty() && self.skipped.is_empty() {
+            return Err("expected.toml has no rows at all for this file".to_string());
+        }
         fn split<T: Ord + Clone>(want: &[T], got: &[T]) -> (Vec<T>, Vec<T>) {
             let mut want = want.to_vec();
             let mut got = got.to_vec();

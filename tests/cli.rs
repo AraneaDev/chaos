@@ -248,6 +248,35 @@ fn lines_limit_the_mutants() {
 }
 
 #[test]
+fn a_flag_without_its_value_is_refused() {
+    let project = Project::priced();
+    for flag in ["--lines", "--time-limit", "--max-survivors"] {
+        let (code, out, err) = run(&project, &["audit", "price.py", flag]);
+        assert_eq!(code, 1, "{flag}: {err}");
+        assert!(out.is_empty(), "{flag}: {out}");
+        assert!(err.contains(flag), "{flag}: {err}");
+    }
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[test]
+fn a_cap_on_survivors_says_how_many_there_are() {
+    let project = Project::priced();
+    let (code, all, err) = run(&project, &["audit", "price.py", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let survived = serde_json::from_str::<serde_json::Value>(&all).unwrap()["survived"]
+        .as_u64()
+        .unwrap();
+    assert!(survived > 1);
+    let (code, out, err) = run(&project, &["audit", "price.py", "--max-survivors", "1"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(&format!("Survived, worst first (1 of {survived}):")),
+        "{out}"
+    );
+}
+
+#[test]
 fn bad_arguments_exit_1_with_a_message() {
     let project = Project::priced();
     let (code, _, err) = run(&project, &["audit", "price.py", "--lines", "9-2"]);
