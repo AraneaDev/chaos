@@ -12,6 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -159,10 +160,50 @@ fn paths(out: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The git program, found once, before git first runs: only through absolute `PATH`
+/// entries outside the folder Chaos was started in. An empty or relative entry names that
+/// folder, which is often the project, and a project must not choose the git Chaos runs.
+fn git_program() -> Result<&'static Path, GitFailed> {
+    static GIT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    GIT.get_or_init(|| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let here = std::env::current_dir()
+            .ok()
+            .and_then(|d| d.canonicalize().ok());
+        find_git(&path, here.as_deref())
+    })
+    .as_deref()
+    .ok_or_else(|| GitFailed("git was not found in an absolute PATH entry".to_string()))
+}
+
+/// The first executable `git` in an absolute entry of `path` that is not inside `here`.
+fn find_git(path: &OsStr, here: Option<&Path>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path)
+        .filter(|entry| entry.is_absolute())
+        .filter(|entry| {
+            let real = entry.canonicalize().unwrap_or_else(|_| entry.clone());
+            here.is_none_or(|here| !real.starts_with(here))
+        })
+        .map(|entry| entry.join("git"))
+        .find(|git| {
+            std::fs::metadata(git).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
 /// Runs git in `dir` and gives what it printed. With `ceiling`, git looks for a repository
 /// no higher than it, as well as no higher than the user's own `GIT_CEILING_DIRECTORIES`.
 fn run_git(dir: &Path, args: &[&str], ceiling: Option<&Path>) -> Result<Vec<u8>, GitFailed> {
-    let mut command = Command::new("git");
+    let git = git_program()?;
+    // Found once for the whole process, so it can still lie in this folder.
+    if git.starts_with(dir) {
+        return Err(GitFailed(format!(
+            "the git found in PATH, {}, lies inside {}",
+            git.display(),
+            dir.display()
+        )));
+    }
+    let mut command = Command::new(git);
     command
         // Of all a repository's configuration, the file system monitor is what ls-files
         // and rev-parse could run. Hooks do not run for them.
@@ -333,6 +374,35 @@ pub(crate) fn test_git(dir: &Path, args: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_is_found_only_in_absolute_entries_outside_the_start_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        for dir in ["proj", "proj/bin", "tools"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        for git in ["proj/git", "proj/bin/git", "tools/git"] {
+            std::fs::write(base.join(git), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(base.join(git), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let path = std::env::join_paths([
+            PathBuf::new(),
+            PathBuf::from("."),
+            PathBuf::from("bin"),
+            base.join("proj/bin"),
+            base.join("tools"),
+        ])
+        .unwrap();
+        assert_eq!(
+            find_git(&path, Some(&base.join("proj"))),
+            Some(base.join("tools/git"))
+        );
+        let only_inside = std::env::join_paths([base.join("proj")]).unwrap();
+        assert_eq!(find_git(&only_inside, Some(&base.join("proj"))), None);
+    }
 
     #[test]
     fn a_folder_is_kept_when_something_below_it_is() {

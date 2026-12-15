@@ -1,7 +1,7 @@
 //! `chaos audit`: reads the arguments, shows progress and prints the report. The audit
 //! itself is in `audit.rs`.
 
-use crate::audit::{AuditRequest, audit, line_range, time_limit};
+use crate::audit::{AuditError, AuditRequest, audit, line_range, time_limit};
 use crate::config::load_user_settings;
 use crate::schedule::Progress;
 use clap::{Parser, Subcommand};
@@ -203,6 +203,12 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => fail(&format!("cannot write the report: {error}")),
             }
+        }
+        Err(AuditError::Noted { error, notes }) => {
+            for note in &notes {
+                eprintln!("chaos: {note}");
+            }
+            fail(&error.to_string())
         }
         Err(error) => fail(&error.to_string()),
     }

@@ -710,3 +710,29 @@ async fn stdout_of_the_server_is_stderr() {
     assert_eq!(link(1), link(2));
     assert_ne!(link(1), link(0));
 }
+
+/// A failed audit carries the notes about the copy in its error, so the client sees why
+/// the copy was narrower.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_notes_are_in_the_error_of_a_failed_audit() {
+    let project = Project::priced();
+    project.write(
+        "tests/test_broken.py",
+        "from price import total\n\n\ndef test_broken():\n    assert total(1, 1) == -1\n",
+    );
+    common::git(&project.repo, &["init", "-q"]);
+    common::git(&project.repo, &["add", "-A"]);
+    common::git(&project.repo, &["commit", "-q", "-m", "start"]);
+    project.write("vendor/lib/helper.py", "z = 3\n");
+    common::git(&project.repo.join("vendor/lib"), &["init", "-q"]);
+
+    let server = Server::start(&project).await;
+    let result = call(&server, json!({"file": "price.py"})).await;
+    assert_eq!(result["isError"], json!(true), "{result}");
+    let text = text_of(&result);
+    assert!(text.contains("test_broken"), "{text}");
+    assert!(
+        text.contains("vendor/lib is a git repository that"),
+        "{text}"
+    );
+}

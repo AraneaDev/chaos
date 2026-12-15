@@ -93,6 +93,25 @@ pub enum AuditError {
         error: Box<AuditError>,
         folder: PathBuf,
     },
+    /// A failure after the copy was decided, with the notes about that copy: a narrower
+    /// copy is often why the tests failed.
+    #[error("{error}\n\n{}", .notes.join("\n"))]
+    Noted {
+        error: Box<AuditError>,
+        notes: Vec<String>,
+    },
+}
+
+impl AuditError {
+    fn noted(self, notes: &[String]) -> AuditError {
+        if notes.is_empty() {
+            return self;
+        }
+        AuditError::Noted {
+            error: Box::new(self),
+            notes: notes.to_vec(),
+        }
+    }
 }
 
 pub async fn audit(
@@ -104,6 +123,23 @@ pub async fn audit(
     // The limit covers everything, so the clock starts here.
     let began = Instant::now();
     let location = locate(&request.file, user)?;
+    let mut notes = location.notes.clone();
+    audit_located(request, user, stop, progress, began, location, &mut notes)
+        .await
+        .map_err(|error| error.noted(&notes))
+}
+
+/// The audit once the file is located. `notes` holds the notes about the copy so far, so
+/// that a failure can carry them.
+async fn audit_located(
+    request: AuditRequest,
+    user: &UserSettings,
+    stop: CancellationToken,
+    progress: impl Fn(Progress),
+    began: Instant,
+    location: crate::project::Location,
+    notes: &mut Vec<String>,
+) -> Result<Report, AuditError> {
     let mut settings = load_settings(&location.root)?;
     if let Some(strings) = request.strings {
         settings.strings = strings;
@@ -121,7 +157,7 @@ pub async fn audit(
         move || open_project(location, &settings, &user)
     })
     .await??;
-    let notes = project.notes.clone();
+    notes.clone_from(&project.notes);
     let bytes = std::fs::read(&project.file).map_err(|source| AuditError::Read {
         file: project.file.clone(),
         source,
@@ -172,7 +208,7 @@ pub async fn audit(
         // Nothing to switch, so there is nothing to copy or run.
         progress(Progress { done: 0, total: 0 });
         let mut report = Report::build(&facts!(None, &[], began.elapsed().as_secs()));
-        report.notes = notes;
+        report.notes = notes.clone();
         return Ok(report);
     }
 
@@ -226,7 +262,7 @@ pub async fn audit(
     match (outcome, left) {
         (Ok(mut report), left) => {
             report.sandbox_left_behind = left.map(|folder| folder.display().to_string());
-            report.notes = notes;
+            report.notes = notes.clone();
             Ok(report)
         }
         (Err(error), Some(folder)) => Err(AuditError::CopyLeft {

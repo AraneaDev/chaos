@@ -3,6 +3,7 @@
 mod common;
 
 use common::project::{PRICE_TESTS, Project};
+use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -512,4 +513,56 @@ fn an_ignored_file_a_test_needs_is_named_with_copy_also() {
     );
     let (code, out, err) = run(&project, &["audit", "price.py"]);
     assert_eq!(code, 0, "{out}{err}");
+}
+
+/// The notes that explain a narrower copy matter most when the audit then fails.
+#[test]
+fn copy_notes_are_printed_when_the_audit_fails() {
+    let project = Project::priced();
+    project.write(
+        "tests/test_broken.py",
+        "from price import total\n\n\ndef test_broken():\n    assert total(1, 1) == -1\n",
+    );
+    common::git(&project.repo, &["init", "-q"]);
+    common::git(&project.repo, &["add", "-A"]);
+    common::git(&project.repo, &["commit", "-q", "-m", "start"]);
+    project.write("vendor/lib/helper.py", "z = 3\n");
+    common::git(&project.repo.join("vendor/lib"), &["init", "-q"]);
+
+    let (code, _, err) = run(&project, &["audit", "price.py"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("test_broken"), "{err}");
+    assert!(
+        err.contains("chaos: ") && err.contains("vendor/lib is a git repository that"),
+        "{err}"
+    );
+}
+
+/// An empty or relative PATH entry names the current folder, here the project. A `git` there
+/// must never run.
+#[test]
+fn git_is_never_taken_from_the_project_through_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::priced();
+    common::git(&project.repo, &["init", "-q"]);
+    common::git(&project.repo, &["add", "-A"]);
+    common::git(&project.repo, &["commit", "-q", "-m", "start"]);
+    let marker = project.base().join("project-git-ran");
+    let fake = project.repo.join("git");
+    fs::write(
+        &fake,
+        format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(":.:{}", std::env::var("PATH").unwrap());
+
+    let output = project
+        .chaos(&["audit", "price.py"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!marker.exists(), "the project's git ran: {err}");
+    assert_eq!(output.status.code(), Some(0), "{err}");
 }
