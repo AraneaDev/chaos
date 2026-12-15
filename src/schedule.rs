@@ -71,6 +71,8 @@ pub struct Results {
     pub workers: usize,
     /// Why that was only one, when the tests were the reason.
     pub one_worker_reason: Option<&'static str>,
+    /// Jobs that the final checks of the killing tests needed.
+    pub confirm_jobs: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -213,6 +215,7 @@ async fn audit<'a, P: Fn(Progress)>(
             partial: !written.is_empty(),
             workers: 1,
             one_worker_reason: None,
+            confirm_jobs: 0,
         });
     }
     let began = Instant::now();
@@ -267,6 +270,7 @@ async fn audit<'a, P: Fn(Progress)>(
         partial,
         workers,
         one_worker_reason,
+        confirm_jobs: board.confirm_jobs(),
     })
 }
 
@@ -279,6 +283,8 @@ struct Board<P> {
 struct State<P> {
     outcomes: BTreeMap<u32, Outcome>,
     to_confirm: ToConfirm,
+    /// Jobs that the final checks have run.
+    confirm_jobs: usize,
     /// The slowest test of the mutant that each lane is testing.
     running: BTreeMap<usize, u64>,
     progress: P,
@@ -291,6 +297,7 @@ impl<P: Fn(Progress)> Board<P> {
             state: Mutex::new(State {
                 outcomes: BTreeMap::new(),
                 to_confirm: ToConfirm::default(),
+                confirm_jobs: 0,
                 running: BTreeMap::new(),
                 progress,
             }),
@@ -304,6 +311,14 @@ impl<P: Fn(Progress)> Board<P> {
 
     fn take_outcomes(&self) -> BTreeMap<u32, Outcome> {
         std::mem::take(&mut self.state.lock().unwrap().outcomes)
+    }
+
+    fn count_confirm_job(&self) {
+        self.state.lock().unwrap().confirm_jobs += 1;
+    }
+
+    fn confirm_jobs(&self) -> usize {
+        self.state.lock().unwrap().confirm_jobs
     }
 
     fn take_to_confirm(&self) -> ToConfirm {

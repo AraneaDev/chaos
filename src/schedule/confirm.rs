@@ -89,8 +89,30 @@ pub async fn confirm<P: Fn(Progress)>(
             open.map(|open| matches!(open, Open::Ready { .. })),
         )?;
     }
-    for (test, (millis, mutants)) in tests {
-        note(mutants, passes_alone(lane, test, millis).await)?;
+    // All at once first: one job instead of one for each. Only when that does not pass, each
+    // is run alone as before, so the outcomes and the name of a failing test stay the same.
+    let mut together = false;
+    if tests.len() > 1 {
+        board.count_confirm_job();
+        match passes_together(lane, &tests).await {
+            Ok(true) => together = true,
+            // No time is left for the checks alone either.
+            Err(Halt::Deadline) => {
+                let mutants = tests.into_values().flat_map(|(_, mutants)| mutants);
+                note(mutants.collect(), Err(Halt::Deadline))?;
+                return Ok(false);
+            }
+            Err(Halt::Failed(failure)) => return Err(failure),
+            // A test that fails after another, takes too long, or ends the process: the checks
+            // alone tell which, and whether it counts.
+            Ok(false) | Err(Halt::Memory) => {}
+        }
+    }
+    if !together {
+        for (test, (millis, mutants)) in tests {
+            board.count_confirm_job();
+            note(mutants, passes_alone(lane, test, millis).await)?;
+        }
     }
     Ok(in_time)
 }
@@ -102,5 +124,20 @@ async fn passes_alone(lane: &mut Lane<'_>, test: String, millis: u64) -> Result<
         stop_at_first_failure: true,
     };
     let end = lane.run(job, trial::limit(millis)).await?;
+    Ok(matches!(&end, Ended::Done(result) if result.tests.iter().all(|test| test.passed)))
+}
+
+/// Whether all the tests pass one after the other in one job, in the order of their names.
+async fn passes_together(
+    lane: &mut Lane<'_>,
+    tests: &BTreeMap<String, (u64, Vec<u32>)>,
+) -> Result<bool, Halt> {
+    let job = Job {
+        active: 0,
+        tests: tests.keys().cloned().collect(),
+        stop_at_first_failure: true,
+    };
+    let usual = tests.values().map(|(millis, _)| *millis).sum();
+    let end = lane.run(job, trial::limit(usual)).await?;
     Ok(matches!(&end, Ended::Done(result) if result.tests.iter().all(|test| test.passed)))
 }

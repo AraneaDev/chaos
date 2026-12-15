@@ -760,6 +760,7 @@ Survived, worst first (10 of 10):
             partial: false,
             workers: 1,
             one_worker_reason: None,
+            confirm_jobs: 0,
         };
         let report = Report::build(&Facts {
             file: "a.py".into(),
@@ -806,6 +807,7 @@ Survived, worst first (10 of 10):
             partial: false,
             workers: 1,
             one_worker_reason: None,
+            confirm_jobs: 0,
         };
         let report = Report::build(&Facts {
             file: "a.py".into(),

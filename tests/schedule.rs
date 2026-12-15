@@ -1879,3 +1879,86 @@ async fn database_in_the_project_gives_what_plain_pytest_gives() {
 async fn many_kinds_of_tests_give_what_plain_pytest_gives() {
     compare_with_plain_pytest("mixed", "price.py", &[]).await;
 }
+
+// --- The final check of the killing tests ----------------------------------------------
+
+const TWO_FUNCTIONS: &str = "def fa(a, b):\n    return a + b\n\ndef fb(a, b):\n    return a * b\n";
+
+/// Two tests that each kill the mutants of one function, and a third that runs first and
+/// reaches none. `trap` runs in `test_b` after its own check, when exactly one test has run
+/// before it in the process: the case of the one job that checks the killing tests together
+/// (`test_a`, `test_b`). In the first run two have, and alone none. A mutant that is active
+/// fails the check first, so the trap never springs while mutants are tested.
+fn trapped(trap: &str) -> Sample {
+    Sample::with(
+        TWO_FUNCTIONS,
+        &format!(
+            "import os, time\nfrom price import fa, fb\n\nran = []\n\n\
+             def test_0():\n    ran.append(0)\n\n\
+             def test_a():\n    ran.append(1)\n    assert fa(1, 2) == 3\n\n\
+             def test_b():\n    assert fb(2, 3) == 6\n    if len(ran) == 1:\n        {trap}\n"
+        ),
+    )
+}
+
+#[tokio::test]
+async fn killing_tests_are_checked_in_one_job() {
+    let sample = trapped("pass");
+    let audit = sample.audit("price.py").await;
+    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+    // Alone, each of the two would have had a job.
+    assert_eq!(audit.results().confirm_jobs, 1);
+}
+
+#[tokio::test]
+async fn one_killing_test_is_checked_in_one_job_too() {
+    let sample = Sample::with(TWO, TOTAL);
+    let audit = sample.audit("price.py").await;
+    assert_eq!(word(audit.of("a + b", "a - b")), "killed");
+    assert_eq!(audit.results().confirm_jobs, 1);
+}
+
+#[tokio::test]
+async fn test_that_fails_only_after_another_still_confirms_every_kill() {
+    let sample = trapped("assert False");
+    let audit = sample.audit("price.py").await;
+    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+    // The joint job fails, then each of the two alone passes.
+    assert_eq!(audit.results().confirm_jobs, 3);
+}
+
+#[tokio::test]
+async fn test_that_kills_the_process_after_another_still_confirms_every_kill() {
+    let sample = trapped("os._exit(3)");
+    let audit = sample.audit("price.py").await;
+    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+    assert_eq!(audit.results().confirm_jobs, 3);
+}
+
+#[tokio::test]
+async fn joint_job_that_takes_too_long_falls_back_to_each_alone() {
+    // Longer than the limit of the two tests together, which have 2 seconds and then 3 times
+    // what they usually take. Alone neither is slow.
+    let sample = trapped("time.sleep(6)");
+    let audit = sample.audit("price.py").await;
+    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+    assert_eq!(audit.results().confirm_jobs, 3);
+}
+
+#[tokio::test]
+async fn test_that_fails_alone_costs_only_its_own_kills() {
+    // `test_db` fails once the first run has made the table, as in the test above.
+    let sample = Sample::with(
+        TWO_CHECKED,
+        &format!(
+            "{OUTSIDE}from price import large, total\n\n\
+             def test_total():\n    assert total(1, 2) == 3\n\n\
+             def test_db():\n    large(500)\n    \
+             db = sqlite3.connect(OUTSIDE / 'shop.db')\n    db.execute('create table orders (n)')\n"
+        ),
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(word(audit.of("a + b", "a - b")), "killed");
+    assert_eq!(word(audit.of("a > 100", "a >= 100")), "not measured");
+    assert_eq!(audit.results().confirm_jobs, 3);
+}
