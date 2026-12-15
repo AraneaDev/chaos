@@ -218,7 +218,11 @@ impl WideFolders {
 
     /// For this process, with the home folder from `HOME`, else the user database.
     pub(crate) fn of_this_process() -> WideFolders {
-        let home = crate::config::home_folder().or_else(crate::config::passwd_home);
+        // A `HOME` that does not exist would leave no folder safe, so the user database
+        // gets its turn then too.
+        let home = crate::config::home_folder()
+            .filter(|h| h.canonicalize().is_ok())
+            .or_else(crate::config::passwd_home);
         WideFolders::with_home(home.as_deref())
     }
 
