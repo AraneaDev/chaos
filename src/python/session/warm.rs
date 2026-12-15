@@ -5,8 +5,8 @@
 //! each forked session loads the project, with its mutant, as a new one would.
 
 use super::{
-    Forked, MODULES, NEXT_SESSION, Pytest, SessionError, end_time, environment, prepare,
-    private_folder,
+    Forked, MODULES, NEXT_SESSION, Pytest, STOPPED_END_TIME, SessionError, end_time, environment,
+    prepare, private_folder,
 };
 use crate::limits::{Process, Waiting};
 use crate::project::Project;
@@ -68,8 +68,13 @@ enum Message {
 
 #[derive(Debug, Deserialize)]
 struct Ready {
-    /// Processor time of the imports.
+    /// Wall time of the imports.
     seconds: f64,
+    /// The same of a first pass, when it started anew to leave packages out.
+    #[serde(default)]
+    first_pass: f64,
+    #[serde(default)]
+    modules: usize,
     /// Packages left out, with the reason.
     #[serde(default)]
     left_out: BTreeMap<String, String>,
@@ -100,15 +105,35 @@ struct Replies {
 }
 
 pub struct Warm {
-    /// Processor time it took to import, which each forked session saves.
+    /// Wall time of the imports, which each forked session saves.
     pub import_time: Duration,
+    /// Wall time of the imports before it started anew without packages to leave out.
+    pub first_pass: Duration,
     /// Packages it has not imported: they start a thread, keep a file open or load native
     /// code where threads cannot be seen, or need such a package. With the reason.
     pub left_out: BTreeMap<String, String>,
+    /// How many modules it imported.
+    pub modules: usize,
+    /// Resident memory once it was ready, which it keeps while it waits.
+    pub memory: u64,
     process: Pytest,
     write: tokio::sync::Mutex<OwnedWriteHalf>,
     replies: Arc<Replies>,
     reader: JoinHandle<()>,
+}
+
+type Answer = io::Result<(
+    Lines<BufReader<OwnedReadHalf>>,
+    OwnedWriteHalf,
+    Option<Message>,
+)>;
+
+/// A waiting process that has been started and imports, before it has said that it is ready.
+pub struct Pending {
+    process: Pytest,
+    answer: oneshot::Receiver<Answer>,
+    got: Option<Answer>,
+    accepting: JoinHandle<()>,
 }
 
 impl Warm {
@@ -119,10 +144,22 @@ impl Warm {
         p: &Project,
         s: &Sandbox,
         i: &Instrumented,
-        (modules, left_out): (&[u8], &BTreeMap<String, String>),
+        wanted: (&[u8], &BTreeMap<String, String>),
         stop: CancellationToken,
         started: impl FnOnce(libc::pid_t),
     ) -> Result<WarmStart, SessionError> {
+        let pending = Warm::spawn(p, s, i, wanted)?;
+        started(pending.pid());
+        pending.ready(stop).await
+    }
+
+    /// As `start`, without waiting: it imports while Chaos goes on.
+    pub fn spawn(
+        p: &Project,
+        s: &Sandbox,
+        i: &Instrumented,
+        (modules, left_out): (&[u8], &BTreeMap<String, String>),
+    ) -> Result<Pending, SessionError> {
         let name = format!("w-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
         prepare(p, s, i, &name)?;
         let folder = s.runtime_dir().join(&name);
@@ -145,14 +182,12 @@ impl Warm {
             .current_dir(s.root())
             // No job, and the folder of no session: nothing here may count for one.
             .envs(environment(s, &temporary, &folder, 0));
-        let mut process =
-            Pytest::start(command, &folder).map_err(|source| SessionError::Start {
-                python: p.python.clone(),
-                source,
-            })?;
-        started(process.id);
-
-        let answer = {
+        let process = Pytest::start(command, &folder).map_err(|source| SessionError::Start {
+            python: p.python.clone(),
+            source,
+        })?;
+        let (tell, answer) = oneshot::channel();
+        let accepting = tokio::spawn(async move {
             let first = async {
                 let (stream, _) = listener.accept().await?;
                 let (read, write) = stream.into_split();
@@ -160,48 +195,14 @@ impl Warm {
                 let line = lines.next_line().await?.unwrap_or_default();
                 io::Result::Ok((lines, write, serde_json::from_str::<Message>(&line).ok()))
             };
-            tokio::pin!(first);
-            tokio::select! {
-                biased;
-                answer = &mut first => Some(answer),
-                _ = stop.cancelled() => None,
-                _ = process.handle.wait() => {
-                    tokio::time::timeout(Duration::from_millis(200), &mut first).await.ok()
-                }
-            }
-        };
-        drop(listener);
-        let failed = match answer {
-            Some(Ok((lines, write, Some(Message::Ready(ready))))) => {
-                let id = process.id;
-                let waiting = tokio::task::spawn_blocking(move || Waiting::look(id)).await;
-                if waiting.unwrap_or_default().helpers() == 0 {
-                    let replies = Arc::new(Replies::default());
-                    let reader = tokio::spawn(read(lines, Arc::clone(&replies)));
-                    return Ok(WarmStart::Ready(Box::new(Warm {
-                        import_time: Duration::try_from_secs_f64(ready.seconds).unwrap_or_default(),
-                        left_out: ready.left_out,
-                        process,
-                        write: tokio::sync::Mutex::new(write),
-                        replies,
-                        reader,
-                    })));
-                }
-                WarmStart::Unusable(unusable::PROCESSES)
-            }
-            Some(Ok((_, _, Some(Message::Unusable(why))))) => WarmStart::Unusable(match &*why {
-                "threads" => unusable::THREADS,
-                "again" => unusable::AGAIN,
-                _ => unusable::AUDITED,
-            }),
-            _ if stop.is_cancelled() => WarmStart::Stopped,
-            Some(Ok(_)) => WarmStart::Failed("it did not say that it was ready".to_string()),
-            Some(Err(error)) => WarmStart::Failed(error.to_string()),
-            None => WarmStart::Failed(format!("it ended: {}", process.output().await)),
-        };
-        process.end(end_time(&stop)).await;
-        process.end_rest().await?;
-        Ok(failed)
+            let _ = tell.send(first.await);
+        });
+        Ok(Pending {
+            process,
+            answer,
+            got: None,
+            accepting,
+        })
     }
 
     /// The process id of the waiting process.
@@ -264,6 +265,90 @@ impl Warm {
         drop(write);
         process.end(end_time(stop)).await;
         reader.abort();
+        process.end_rest().await
+    }
+}
+
+impl Pending {
+    pub fn pid(&self) -> libc::pid_t {
+        self.process.id
+    }
+
+    /// Whether it has said how its imports went, so that `ready` does not wait for them.
+    pub fn has_answered(&mut self) -> bool {
+        if self.got.is_none() {
+            match self.answer.try_recv() {
+                Ok(answer) => self.got = Some(answer),
+                Err(oneshot::error::TryRecvError::Empty) => return false,
+                Err(oneshot::error::TryRecvError::Closed) => return true,
+            }
+        }
+        true
+    }
+
+    /// Waits until it is ready, or has ended, or `stop` is cancelled.
+    pub async fn ready(mut self, stop: CancellationToken) -> Result<WarmStart, SessionError> {
+        let answer = match self.got.take() {
+            Some(answer) => Some(answer),
+            None => {
+                let answer = &mut self.answer;
+                tokio::select! {
+                    biased;
+                    answer = &mut *answer => answer.ok(),
+                    _ = stop.cancelled() => None,
+                    _ = self.process.handle.wait() => {
+                        let late = tokio::time::timeout(Duration::from_millis(200), answer).await;
+                        late.ok().and_then(Result::ok)
+                    }
+                }
+            }
+        };
+        self.accepting.abort();
+        let mut process = self.process;
+        let failed = match answer {
+            Some(Ok((lines, write, Some(Message::Ready(ready))))) => {
+                let id = process.id;
+                let waiting = tokio::task::spawn_blocking(move || Waiting::look(id)).await;
+                let waiting = waiting.unwrap_or_default();
+                if waiting.helpers() == 0 {
+                    let replies = Arc::new(Replies::default());
+                    let reader = tokio::spawn(read(lines, Arc::clone(&replies)));
+                    let time =
+                        |seconds: f64| Duration::try_from_secs_f64(seconds).unwrap_or_default();
+                    return Ok(WarmStart::Ready(Box::new(Warm {
+                        import_time: time(ready.seconds),
+                        first_pass: time(ready.first_pass),
+                        left_out: ready.left_out,
+                        modules: ready.modules,
+                        memory: waiting.memory(),
+                        process,
+                        write: tokio::sync::Mutex::new(write),
+                        replies,
+                        reader,
+                    })));
+                }
+                WarmStart::Unusable(unusable::PROCESSES)
+            }
+            Some(Ok((_, _, Some(Message::Unusable(why))))) => WarmStart::Unusable(match &*why {
+                "threads" => unusable::THREADS,
+                "again" => unusable::AGAIN,
+                _ => unusable::AUDITED,
+            }),
+            _ if stop.is_cancelled() => WarmStart::Stopped,
+            Some(Ok(_)) => WarmStart::Failed("it did not say that it was ready".to_string()),
+            Some(Err(error)) => WarmStart::Failed(error.to_string()),
+            None => WarmStart::Failed(format!("it ended: {}", process.output().await)),
+        };
+        process.end(end_time(&stop)).await;
+        process.end_rest().await?;
+        Ok(failed)
+    }
+
+    /// Ends it before it was ready.
+    pub async fn close_or_stop(self, stop: &CancellationToken) -> Result<(), SessionError> {
+        self.accepting.abort();
+        let mut process = self.process;
+        process.end(STOPPED_END_TIME.min(end_time(stop))).await;
         process.end_rest().await
     }
 }

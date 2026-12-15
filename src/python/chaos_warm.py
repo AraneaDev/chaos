@@ -419,6 +419,7 @@ def serve(socket_path, modules_path, given=None):
     os.closerange(3, min(os.sysconf("SC_OPEN_MAX"), 1 << 16))
     given = json.loads(given) if given else {"left_out": {}, "last": False}
     known = dict(given["left_out"])
+    first_pass = given.get("first_pass", 0.0)
     base = dict(os.environ)
     temporary = base.get("TMPDIR")
     with open(modules_path, encoding="utf-8") as file:
@@ -426,12 +427,12 @@ def serve(socket_path, modules_path, given=None):
     _NoProject.in_project = chaos_imports.in_project
     _NoProject.left_out = set(known) | set(listing.get("stubs", ()))
     sys.meta_path.insert(0, _NoProject)
-    began = time.process_time()
+    began = time.perf_counter()
     count, found = _import_all(listing, temporary)
-    seconds = time.process_time() - began
+    seconds = time.perf_counter() - began
     if found and not given["last"]:
         known.update(found)
-        again = json.dumps({"left_out": known, "last": True})
+        again = json.dumps({"left_out": known, "last": True, "first_pass": first_pass + seconds})
         arguments = [sys.executable, "-m", "chaos_warm", socket_path, modules_path, again]
         os.execve(sys.executable, arguments, base)
     try:
@@ -466,7 +467,8 @@ def serve(socket_path, modules_path, given=None):
     # A forked session gets a temporary folder of its own, but a module may have kept the
     # path of this one. What one session leaves there, the next would see.
     temporary_files = _listing(temporary)
-    waiting.send({"ready": {"modules": count, "seconds": seconds, "left_out": known}})
+    ready = {"modules": count, "seconds": seconds, "first_pass": first_pass, "left_out": known}
+    waiting.send({"ready": ready})
     while True:
         ready = {file for file, _ in poll.poll()}
         if woken in ready:

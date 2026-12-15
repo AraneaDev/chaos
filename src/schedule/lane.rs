@@ -6,7 +6,7 @@ use super::{Context, Failure};
 use crate::limits::{Process, Slot, Waiting, Watch};
 use crate::python::instrument::Instrumented;
 use crate::python::session::{
-    Job, JobEnd, LEFT_FILES, Session, SessionError, Warm, WarmStart, unusable,
+    Job, JobEnd, LEFT_FILES, Pending, Session, SessionError, Warm, WarmStart, unusable,
 };
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use std::path::{Path, PathBuf};
@@ -188,6 +188,10 @@ pub struct Lane<'a> {
     session: Option<Opened>,
     /// The process that forks sessions for mutants that work while loading, see `warm.rs`.
     warm: Option<Box<Warm>>,
+    /// The same while it still imports, started as soon as a shared session was ready.
+    pending: Option<Pending>,
+    /// Whether this lane has started one; it gets one chance.
+    warm_started: bool,
     /// The files that `open` was given, without those it skipped.
     files: Vec<PathBuf>,
     /// The tests pytest collected from `files`, in its order.
@@ -225,6 +229,8 @@ impl<'a> Lane<'a> {
             source,
             session: None,
             warm: None,
+            pending: None,
+            warm_started: false,
             files: Vec::new(),
             tests: Vec::new(),
             start_time: Duration::ZERO,
@@ -259,9 +265,10 @@ impl<'a> Lane<'a> {
         self.under_load
     }
 
-    /// What the open session uses while it waits.
+    /// What the open session and the waiting process use while they wait.
     pub fn memory(&self) -> u64 {
-        (self.session.as_ref()).map_or(0, |opened| opened.session.waiting().memory())
+        let session = (self.session.as_ref()).map_or(0, |opened| opened.session.waiting().memory());
+        session + self.warm.as_ref().map_or(0, |warm| warm.memory)
     }
 
     pub fn number(&self) -> usize {
@@ -418,6 +425,7 @@ impl<'a> Lane<'a> {
                         took
                     };
                     self.files = kept;
+                    self.spawn_warm();
                     return Ok(Open::Ready { skipped });
                 }
                 Start::TimedOut => return Ok(Open::TimedOut),
@@ -466,38 +474,56 @@ impl<'a> Lane<'a> {
         Ok(self.start(&files, mutant, limit, true).await?.0)
     }
 
-    /// Whether this lane has a waiting process to fork from, started now when the audit
-    /// uses them and this lane has none yet.
+    /// Whether this lane has a waiting process to fork from. Only once the check has
+    /// passed, and without waiting for one that still imports: then this session starts anew.
     async fn has_warm(&mut self) -> Result<bool, Halt> {
-        if !self.env.warm.is_on() {
-            self.close_warm().await;
-            return Ok(false);
+        if self.env.warm.is_on() {
+            return self.ready_warm(false).await;
         }
+        if !self.env.warm.is_wanted() {
+            self.close_warm().await;
+        }
+        Ok(false)
+    }
+
+    /// Starts the waiting process of this lane in the background, from what the shared
+    /// session that is open imported: the files of each lane are in a sandbox of its own.
+    /// Only while the audit wants them, and once.
+    pub fn spawn_warm(&mut self) {
+        if !self.env.warm.is_wanted() || self.warm_started {
+            return;
+        }
+        let Some(modules) = self.imported_modules() else {
+            return;
+        };
+        self.warm_started = true;
+        let left_out = self.env.warm.left_out();
+        let (project, sandbox, source) = (self.env.ctx.project, self.sandbox, self.source);
+        self.pending = Warm::spawn(project, sandbox, source, (&modules, &left_out)).ok();
+    }
+
+    /// Whether the waiting process of this lane can be used, once it has said so. With
+    /// `wait`, waits for its imports; without, only takes an answer that is there. When it
+    /// cannot be used, the audit goes on without them.
+    pub async fn ready_warm(&mut self, wait: bool) -> Result<bool, Halt> {
         if self.warm.is_some() {
             return Ok(true);
         }
-        self.start_warm().await
-    }
-
-    /// Starts the waiting process of this lane, from what the shared session of this lane
-    /// imported: the files of each lane are in a sandbox of its own. Tells whether it can be
-    /// used; when it cannot, the audit goes on without them. Without a shared session open
-    /// this lane goes on without one.
-    pub async fn start_warm(&mut self) -> Result<bool, Halt> {
-        if !self.env.warm.is_on() {
-            return Ok(false);
-        }
-        let Some(modules) = self.imported_modules() else {
+        let Some(pending) = self.pending.as_mut() else {
             return Ok(false);
         };
-        let left_out = self.env.warm.left_out();
-        let (project, sandbox, source) = (self.env.ctx.project, self.sandbox, self.source);
+        if !wait && !pending.has_answered() {
+            return Ok(false);
+        }
+        let Some(pending) = self.pending.take() else {
+            return Ok(false);
+        };
+        let pid = pending.pid();
         let run = self
             .env
-            .limited(self.start_limit(), None, async |token, slot| {
-                let started = |pid| slot.set_pytest(pid);
-                let wanted = (&modules[..], &left_out);
-                Warm::start(project, sandbox, source, wanted, token, started).await
+            .limited(self.start_limit(), None, async move |token, slot| {
+                slot.set_pytest(pid);
+                pending.ready(token).await
             })
             .await;
         let (result, halt) = match run {
@@ -514,8 +540,13 @@ impl<'a> Lane<'a> {
             }
             (Ok(WarmStart::Ready(warm)), None) => {
                 self.env.warm.add_left_out(&warm.left_out);
+                let same = (self.env.warm).note_ready(&self.files, warm.modules, &warm.left_out);
                 self.warm = Some(warm);
-                Ok(true)
+                if !same {
+                    self.env.warm.turn_off(Some(why::OTHER_LANE));
+                    self.close_warm().await;
+                }
+                Ok(same)
             }
             (Ok(WarmStart::Ready(warm)), Some(halt)) => {
                 let _ = warm.close_or_stop(&self.env.stop).await;
@@ -544,9 +575,11 @@ impl<'a> Lane<'a> {
     }
 
     /// How long the waiting process of this lane took to import, which each session forked
-    /// from it saves.
-    pub fn warm_import_time(&self) -> Option<Duration> {
-        self.warm.as_ref().map(|warm| warm.import_time)
+    /// from it saves, and how long a first pass took that it started anew after.
+    pub fn warm_import_time(&self) -> Option<(Duration, Duration)> {
+        self.warm
+            .as_ref()
+            .map(|warm| (warm.import_time, warm.first_pass))
     }
 
     /// What the open session with nothing active had imported from outside the project.
@@ -689,11 +722,15 @@ impl<'a> Lane<'a> {
     }
 
     pub async fn close_warm(&mut self) {
+        let mut closed = Ok(());
         if let Some(warm) = self.warm.take() {
-            let closed = warm.close_or_stop(&self.env.stop).await;
-            if let Err(SessionError::StillRunning { processes }) = closed {
-                self.env.left.lock().unwrap().extend(processes);
-            }
+            closed = warm.close_or_stop(&self.env.stop).await;
+        }
+        if let Some(pending) = self.pending.take() {
+            closed = closed.and(pending.close_or_stop(&self.env.stop).await);
+        }
+        if let Err(SessionError::StillRunning { processes }) = closed {
+            self.env.left.lock().unwrap().extend(processes);
         }
     }
 }

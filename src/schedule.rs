@@ -9,7 +9,7 @@ mod trial;
 mod warm;
 mod workers;
 
-use crate::config::{Settings, WarmStart};
+use crate::config::Settings;
 use crate::limits::{Machine, Process};
 use crate::mutant::{Mutant, Outcome};
 use crate::project::Project;
@@ -257,18 +257,19 @@ async fn audit<'a, P: Fn(Progress)>(
     let workers = others.len() + 1;
     // Those with a session of their own come last, because each closes the shared one.
     let (own, shared): (Vec<Task>, Vec<Task>) = tasks.iter().partition(|task| task.while_loading);
-    test_all(env, lane, others, &seen, board, shared).await?;
+    // Each lane starts its waiting process in the background once its shared session is
+    // ready, so that it has imported by the time the mutants that load come.
+    let lanes_for_own = (others.len() + 1).min(own.len());
+    if warm::want(lane, &seen, own.len(), lanes_for_own) {
+        // A lane whose shared session is not open yet starts it when it opens one.
+        lane.spawn_warm();
+        others.iter_mut().for_each(Lane::spawn_warm);
+    }
+    test_all(env, lane, others, &seen, board, shared, None).await?;
     // While the session for it is still open.
     let shared_confirmed = confirm(env, lane, board).await?;
-    let warm_on = env.ctx.settings.warm_start != WarmStart::Never;
-    let warm_lanes = warm::lanes(warm_on, own.len(), others.len() + 1);
-    if warm_lanes > 0 && warm::prepare(lane, &seen, own.len(), warm_lanes).await? {
-        // Each lane pays for its own waiting process.
-        let fewer = others.len().min(warm_lanes - 1);
-        close_all(&mut others[fewer..]).await;
-        others.truncate(fewer);
-    }
-    test_all(env, lane, others, &seen, board, own).await?;
+    let check = Some((own.len(), lanes_for_own));
+    test_all(env, lane, others, &seen, board, own, check).await?;
     // The check covered the files of these lanes only, not those of `rest`.
     env.warm.turn_off(None);
     lane.close_warm().await;

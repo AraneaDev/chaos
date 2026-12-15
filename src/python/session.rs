@@ -26,7 +26,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-pub use warm::{LEFT_FILES, Warm, WarmStart, unusable};
+pub use warm::{LEFT_FILES, Pending, Warm, WarmStart, unusable};
 use wire::{Jobs, MainConnection, MainMessage, Orphans};
 
 /// The files Python needs, under the names they get in the runtime folder.

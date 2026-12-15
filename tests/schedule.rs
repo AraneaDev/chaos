@@ -1526,11 +1526,13 @@ async fn two_audits_give_the_same_results() {
 // --- Several workers ------------------------------------------------------------------
 
 /// Everything but how many workers there were.
-/// The results without what may differ between worker counts: the count itself, and which
-/// of the tests that fail with a mutant is the one named (R50).
+/// The results without what may differ between worker counts: the count itself, which of
+/// the tests that fail with a mutant is the one named (R50), and how many sessions were
+/// forked, which depends on how many mutants that load come to each lane.
 fn without_workers(audit: &Audit) -> Results {
     let mut results = Results {
         workers: 0,
+        warm_sessions: 0,
         ..audit.results().clone()
     };
     for outcome in results.outcomes.values_mut() {
@@ -2246,7 +2248,7 @@ fn waiting_processes(folder: &Path) -> Vec<u32> {
 #[tokio::test]
 async fn cancel_while_the_waiting_process_waits_leaves_nothing_running() {
     let sample = Sample::with(LOADING, &marking_tests(""));
-    cancel_while_waiting(&sample, Run::default()).await;
+    assert_eq!(cancel_while_waiting(&sample, Run::default()).await, 1);
 }
 
 #[cfg(target_os = "linux")]
@@ -2270,7 +2272,8 @@ fn marking_tests(more: &str) -> String {
 
 /// Cancels once a test runs in a forked session, and checks that nothing is left.
 #[cfg(target_os = "linux")]
-async fn cancel_while_waiting(sample: &Sample, run: Run<'_>) {
+/// Gives how many waiting processes there were at that moment.
+async fn cancel_while_waiting(sample: &Sample, run: Run<'_>) -> usize {
     let folder = sample.tmp.path().canonicalize().unwrap();
     let marks = folder.join("marks");
     let tests = sample.repo.join("tests/test_price.py");
@@ -2282,12 +2285,28 @@ async fn cancel_while_waiting(sample: &Sample, run: Run<'_>) {
     .unwrap();
     let stop = CancellationToken::new();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let waiting = std::sync::Arc::new(std::sync::Mutex::new(0));
     let watcher = {
-        let (stop, seen) = (stop.clone(), seen.clone());
+        let (stop, seen, waiting_count) = (stop.clone(), seen.clone(), waiting.clone());
         tokio::spawn(async move {
             loop {
                 if fs::read_dir(&marks).is_ok_and(|mut found| found.next().is_some()) {
-                    *seen.lock().unwrap() = waiting_processes(&folder);
+                    let found = waiting_processes(&folder);
+                    // Sessions forked from a waiting process have its command line too.
+                    let parent = |pid: &u32| {
+                        let stat =
+                            fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                        let after = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+                        after
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|p| p.parse::<u32>().ok())
+                    };
+                    let roots = found
+                        .iter()
+                        .filter(|pid| parent(pid).is_none_or(|above| !found.contains(&above)));
+                    *waiting_count.lock().unwrap() = roots.count();
+                    *seen.lock().unwrap() = found;
                     stop.cancel();
                     return;
                 }
@@ -2307,6 +2326,7 @@ async fn cancel_while_waiting(sample: &Sample, run: Run<'_>) {
         seen.iter()
             .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
     );
+    *waiting.lock().unwrap()
 }
 
 #[tokio::test]
@@ -2401,8 +2421,13 @@ async fn sessions_are_started_anew_when_the_waiting_process_cannot_fork() {
 
 #[tokio::test]
 async fn waiting_process_is_left_unused_when_it_would_not_pay_back() {
-    // Two mutants save one import of next to nothing, less than the check costs.
-    let sample = Sample::with(LOADING, &tests_importing("os"));
+    // A forked session saves one import, less than the check costs, which runs this test.
+    let sample = Sample::with(
+        LOADING,
+        "import time\nimport price\n\n\
+         def test_a():\n    time.sleep(2)\n    assert price.A == 3\n\n\
+         def test_b():\n    assert price.B == 7\n",
+    );
     let run = Run {
         warm: WarmStart::WhenItPays,
         ..Run::default()
@@ -2432,9 +2457,9 @@ async fn outcomes_are_the_same_with_waiting_processes_on_two_lanes() {
     let (warm, _) = with_and_without_warm_on(&sample, "price.py", 2).await;
     assert_eq!(warm.results().workers, 2);
     assert_eq!(warm.results().warm_off, None);
-    // Each lane starts its own from what its shared session imported.
-    let loading = warm.mutants.iter().filter(|m| m.line <= 4).count();
-    assert_eq!(warm.results().warm_sessions, loading);
+    // The second lane starts its sessions anew while the first one checks, so how many
+    // are forked depends on timing.
+    assert!(warm.results().warm_sessions > 0);
 }
 
 #[cfg(target_os = "linux")]
@@ -2446,7 +2471,8 @@ async fn cancel_with_waiting_processes_on_two_lanes_leaves_nothing_running() {
         workers: Some(2),
         ..Run::default()
     };
-    cancel_while_waiting(&sample, run).await;
+    // Each lane started its own while the shared mutants ran.
+    assert_eq!(cancel_while_waiting(&sample, run).await, 2);
 }
 
 #[tokio::test]

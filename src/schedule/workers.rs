@@ -5,6 +5,7 @@ use super::first_run::{Seen, plain_job};
 use super::lane::{Env, Halt, Lane, Open, UnderLoad};
 use super::mutants::{Tested, in_own_session, in_shared_session};
 use super::trial::{self, Ended, Trial};
+use super::warm;
 use super::{Board, Failure, Progress, reason};
 use crate::limits::{must_stop_one, worker_count};
 use crate::mutant::Outcome;
@@ -215,11 +216,18 @@ pub async fn test_all<'a, P: Fn(Progress)>(
     seen: &Seen,
     board: &Board<P>,
     tasks: Vec<Task>,
+    warm_check: Option<(usize, usize)>,
 ) -> Result<(), Failure> {
     let queue = Mutex::new(VecDeque::from(tasks));
     let again = Mutex::new(Vec::new());
     let lanes = others.len() + 1;
     let work = async |lane: &mut Lane<'a>| -> Result<(), Failure> {
+        if let Some((loading, lanes)) = warm_check
+            && lane.number() == 0
+        {
+            // The other lanes start their sessions anew meanwhile.
+            warm::check(lane, seen, loading, lanes).await?;
+        }
         loop {
             let number = lane.number();
             // Every time there were too many for the memory one worker less goes on.
