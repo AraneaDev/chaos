@@ -39,6 +39,9 @@ struct AuditArgs {
     /// Also mutate string literals
     #[arg(long)]
     strings: bool,
+    /// Leave string literals alone, also when chaos.toml says `strings = true`
+    #[arg(long, conflicts_with = "strings")]
+    no_strings: bool,
     /// Show at most this many survivors
     #[arg(long, value_name = "N")]
     max_survivors: Option<usize>,
@@ -129,11 +132,13 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
         Ok(user) => user,
         Err(error) => return fail(&error.to_string()),
     };
-    // Ctrl-C and SIGTERM end the audit the same way, so the copy is deleted either way.
+    // Ctrl-C, SIGTERM and SIGHUP end the audit the same way, so the copy is deleted either
+    // way. A closed terminal sends SIGHUP.
     let stop = CancellationToken::new();
-    let (Ok(mut interrupt), Ok(mut terminate)) = (
+    let (Ok(mut interrupt), Ok(mut terminate), Ok(mut hangup)) = (
         signal(SignalKind::interrupt()),
         signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
     ) else {
         return fail("cannot listen for Ctrl-C");
     };
@@ -145,9 +150,12 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
             tokio::select! {
                 _ = interrupt.recv() => {}
                 _ = terminate.recv() => {}
+                _ = hangup.recv() => {}
             }
             if on_signal.is_cancelled() {
                 eprintln!("chaos: still cleaning up, please wait");
+            } else {
+                eprintln!("\nchaos: stopping, cleaning up");
             }
             on_signal.cancel();
         }
@@ -156,7 +164,11 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
     let request = AuditRequest {
         file: args.file,
         lines: args.lines,
-        strings: args.strings.then_some(true),
+        strings: match (args.strings, args.no_strings) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        },
         max_survivors: args.max_survivors,
         time_limit: args.time_limit,
     };

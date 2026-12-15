@@ -19,16 +19,16 @@ Chaos supports Linux and macOS, Python 3.11 and newer, and pytest 9. Other versi
 ## Use
 
 ```text
-chaos audit <file> [--lines 10-40] [--strings] [--max-survivors N] [--time-limit SECONDS] [--json]
+chaos audit <file> [--lines 10-40] [--strings | --no-strings] [--max-survivors N] [--time-limit SECONDS] [--json]
 ```
 
 - `--lines 10-40` only changes code on those lines. `--lines 12` is one line.
-- `--strings` also changes string literals. They are left alone by default, because most of those changes are noise.
+- `--strings` also changes string literals. They are left alone by default, because most of those changes are noise. `--no-strings` leaves them alone also when `chaos.toml` says `strings = true`.
 - `--max-survivors N` shows at most N survivors. The rest are counted.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
 - `--json` prints the same numbers as structured output. It also lists the mutants that no test reaches (`not_reached_mutants`, with line, function, mutator and the change), which the text only counts.
 
-Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C and SIGTERM stop the audit and delete the copy.
+Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends, and the copy stays until the next audit.
 
 Example, on a small project:
 
@@ -80,7 +80,7 @@ Inputs that are left out come from the project's `chaos.toml`, else the defaults
 
 - Calls run one after the other. A call that waits for another one does not use up its `timeLimit` while it waits.
 - Progress is sent when the client asks for it with a progress token, at most four times a second.
-- Cancelling a call stops the tests and deletes the copy. So does closing stdin, SIGINT or SIGTERM, and then the server exits.
+- Cancelling a call stops the tests and deletes the copy. So does closing stdin, SIGINT, SIGTERM or SIGHUP, and then the server exits.
 - stdout only carries MCP messages. Anything else goes to stderr.
 
 ## Settings

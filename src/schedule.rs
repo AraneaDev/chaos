@@ -277,7 +277,8 @@ async fn audit<'a, P: Fn(Progress)>(
         outcomes,
         tests_used: seen.tests.len(),
         files_used: seen.files_used,
-        files_left_out: env.ctx.selection.total() - seen.files_used - seen.files_skipped,
+        files_left_out: (env.ctx.selection.total())
+            .saturating_sub(seen.files_used + seen.files_skipped),
         other_files_not_tried: seen.files_skipped + rest.files_not_tried,
         unreliable_tests: seen.unreliable,
         no_test_loads_file,

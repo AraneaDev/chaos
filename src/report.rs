@@ -327,7 +327,7 @@ impl Report {
             workers: results.map_or(0, |r| r.workers),
             one_worker_reason: results.and_then(|r| r.one_worker_reason.map(str::to_string)),
             survivors,
-            survivors_hidden: survived - shown,
+            survivors_hidden: survived.saturating_sub(shown),
             not_reached_mutants,
             sandbox_left_behind: None,
             notes: vec![],

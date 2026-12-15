@@ -221,7 +221,9 @@ pub async fn audit(
         Err(error) => Err(hint_copy_also(error, &project).await),
         ok => ok,
     };
-    match (outcome, sandbox.delete()) {
+    // Deleting a large copy takes a while, and must not hold up the runtime's thread.
+    let left = blocking(move || sandbox.delete()).await?;
+    match (outcome, left) {
         (Ok(mut report), left) => {
             report.sandbox_left_behind = left.map(|folder| folder.display().to_string());
             report.notes = notes;

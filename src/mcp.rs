@@ -135,7 +135,7 @@ impl ServerHandler for Chaos {
 impl Chaos {
     async fn audit(
         &self,
-        request: CallToolParams,
+        request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
@@ -275,8 +275,6 @@ fn parse_input(arguments: serde_json::Value) -> Result<AuditInput, String> {
     Err(error.to_string())
 }
 
-type CallToolParams = CallToolRequestParams;
-
 fn cancelled() -> String {
     "The audit was cancelled".to_string()
 }
@@ -371,6 +369,7 @@ fn take_stdout() -> io::Result<tokio::fs::File> {
 struct Signals {
     interrupt: Signal,
     terminate: Signal,
+    hangup: Signal,
 }
 
 impl Signals {
@@ -378,17 +377,19 @@ impl Signals {
         tokio::select! {
             _ = self.interrupt.recv() => {}
             _ = self.terminate.recv() => {}
+            _ = self.hangup.recv() => {}
         }
     }
 }
 
-/// Serves until the client closes stdin, or SIGINT or SIGTERM arrives. Whatever audit is
+/// Serves until the client closes stdin, or SIGINT, SIGTERM or SIGHUP arrives. Whatever audit is
 /// running is stopped first, so no test process and no copy of a project stays behind.
 pub async fn serve(user: UserSettings) -> Result<(), ServeError> {
     let output = take_stdout().map_err(ServeError::Stdio)?;
     let mut signals = Signals {
         interrupt: signal(SignalKind::interrupt()).map_err(ServeError::Signals)?,
         terminate: signal(SignalKind::terminate()).map_err(ServeError::Signals)?,
+        hangup: signal(SignalKind::hangup()).map_err(ServeError::Signals)?,
     };
     let chaos = Chaos {
         user: Arc::new(user),

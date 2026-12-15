@@ -173,8 +173,132 @@ fn stop_with(signal: libc::c_int) {
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let err = String::from_utf8(output.stderr).unwrap();
+    assert!(err.contains("stopping, cleaning up"), "{err}");
     assert!(err.contains("cancelled"), "{err}");
     assert_eq!(project.sandboxes(), 0);
+    assert_eq!(processes_in(&project.base()), [0_i32; 0], "processes left");
+}
+
+/// The processes whose working folder is below `base`: pytest and its tests run in the
+/// copy, which lies there. Only Linux shows it in /proc; elsewhere none are found.
+fn processes_in(base: &std::path::Path) -> Vec<i32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| {
+            std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd.starts_with(base))
+        })
+        .collect()
+}
+
+#[test]
+fn sighup_leaves_no_sandbox() {
+    stop_with(libc::SIGHUP);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_waiting_pytest_ends_when_chaos_is_killed() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::priced();
+    // The pytest plugin ends pytest itself once Chaos is gone, but only after it has
+    // loaded. A start that hangs before that is what is left to the signal on Linux.
+    let wrapper = project.base().join("slow-start");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *chaos_plugin*) sleep 30;; esac\nexec '{}' \"$@\"\n",
+            common::python().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    project.write(
+        "chaos.toml",
+        &format!("python = {:?}\n", wrapper.display().to_string()),
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
+    command.args(["audit", "price.py"]);
+    project.env(&mut command);
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let chaos = i32::try_from(child.id()).unwrap();
+    let parent_of = |pid: i32| -> Option<i32> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    };
+    // Its direct children with their work in the copy: the pytest that waits for jobs.
+    let began = Instant::now();
+    let waiting = loop {
+        let found: Vec<i32> = processes_in(&project.base())
+            .into_iter()
+            .filter(|pid| parent_of(*pid) == Some(chaos))
+            .filter(|pid| {
+                std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|line| line.windows(14).any(|w| w == b"\0chaos_plugin\0"))
+            })
+            .collect();
+        if !found.is_empty() {
+            break found;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "no pytest started"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Past its start, so the request to end with Chaos is in place.
+    std::thread::sleep(Duration::from_millis(500));
+    // SAFETY: the pid is that of the child that was just started.
+    unsafe { libc::kill(chaos, libc::SIGKILL) };
+    child.wait().unwrap();
+    let gone = |pid: &i32| !std::path::Path::new(&format!("/proc/{pid}")).exists();
+    let began = Instant::now();
+    while !waiting.iter().all(gone) && began.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let left: Vec<i32> = waiting.iter().copied().filter(|p| !gone(p)).collect();
+    // Whatever is left belongs to this test's project: end it here.
+    for pid in processes_in(&project.base()) {
+        // SAFETY: a process of this test's own project.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert_eq!(left, [0_i32; 0], "the waiting pytest outlived Chaos");
+}
+
+#[test]
+fn no_strings_wins_over_the_project_setting() {
+    let project = Project::priced();
+    project.write(
+        "price.py",
+        &format!("{}\n\nNAME = 'x'\n", common::project::PRICE),
+    );
+    project.write(
+        "chaos.toml",
+        &format!(
+            "python = {:?}\nstrings = true\n",
+            common::python().display().to_string()
+        ),
+    );
+    let (code, on, err) = run(&project, &["audit", "price.py", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, off, err) = run(&project, &["audit", "price.py", "--json", "--no-strings"]);
+    assert_eq!(code, 0, "{err}");
+    let strings =
+        |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap()["strings"].clone();
+    assert_eq!(strings(&on), true);
+    assert_eq!(strings(&off), false);
 }
 
 #[test]

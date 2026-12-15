@@ -406,6 +406,31 @@ struct Pytest {
     reader: JoinHandle<()>,
 }
 
+/// On Linux the waiting pytest is killed when Chaos dies without cleaning up, for example
+/// by SIGKILL, so it does not wait for jobs forever. The signal comes when the thread that
+/// started it ends; that is a thread of the runtime, which lives as long as Chaos does.
+#[cfg(target_os = "linux")]
+fn end_with_parent(command: &mut Command) {
+    let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+    // SAFETY: between fork and exec the closure only makes the async-signal-safe calls
+    // prctl and getppid, and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Chaos may have died before the call above.
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn end_with_parent(_command: &mut Command) {}
+
 impl Pytest {
     fn start(mut command: Command, folder: &Path) -> io::Result<Pytest> {
         // One pipe for both, so that the text stays in order. Chaos's own output can carry
@@ -416,6 +441,7 @@ impl Pytest {
             .stdin(Stdio::null())
             .stdout(write.try_clone()?)
             .stderr(write);
+        end_with_parent(&mut command);
         let child = command.spawn()?;
         // It holds the write end of the pipe, which would keep the reader waiting.
         drop(command);
