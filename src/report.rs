@@ -883,6 +883,7 @@ Survived, worst first (10 of 10):
             one_worker_reason: None,
             confirm_jobs: 0,
             warm_sessions: 0,
+            warm_lanes: 0,
             warm_off: None,
             warm_left_out: Vec::new(),
         };
@@ -933,6 +934,7 @@ Survived, worst first (10 of 10):
             one_worker_reason: None,
             confirm_jobs: 0,
             warm_sessions: 0,
+            warm_lanes: 0,
             warm_off: None,
             warm_left_out: Vec::new(),
         };

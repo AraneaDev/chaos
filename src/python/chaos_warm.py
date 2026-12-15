@@ -399,6 +399,25 @@ class _Waiting:
 
 
 
+def _close_inherited():
+    """Chaos gives only 0 to 2. A file that a left-out package opened without closing it on
+    `execve` would otherwise be shared by every forked session. Python opens its own files
+    so that they do not survive `execve`, and those stay."""
+    try:
+        numbers = os.listdir("/proc/self/fd" if sys.platform.startswith("linux") else "/dev/fd")
+    except OSError:
+        return
+    for number in map(int, numbers):
+        if number < 3:
+            continue
+        try:
+            if os.get_inheritable(number):
+                os.close(number)
+        except OSError:
+            # The folder that was listed, closed by now.
+            pass
+
+
 def serve(socket_path, modules_path, given=None):
     """Imports, then forks a session for every request. Returns the request in the child,
     and never in this process.
@@ -414,9 +433,7 @@ def serve(socket_path, modules_path, given=None):
     import chaos_imports
     import chaos_runtime
 
-    # Chaos gives only 0 to 2. A file that a left-out package opened without closing it on
-    # `execve` would otherwise be shared by every forked session.
-    os.closerange(3, min(os.sysconf("SC_OPEN_MAX"), 1 << 16))
+    _close_inherited()
     given = json.loads(given) if given else {"left_out": {}, "last": False}
     known = dict(given["left_out"])
     first_pass = given.get("first_pass", 0.0)

@@ -77,6 +77,8 @@ pub struct Results {
     /// Sessions for mutants that work while loading that were forked from a process that
     /// had imported the installed modules, and not started anew.
     pub warm_sessions: usize,
+    /// How many lanes forked such sessions.
+    pub warm_lanes: usize,
     /// Why the audit went on without such a process although it had planned to use one.
     pub warm_off: Option<&'static str>,
     /// Packages that such a process did not import, by name.
@@ -230,6 +232,7 @@ async fn audit<'a, P: Fn(Progress)>(
             one_worker_reason: None,
             confirm_jobs: 0,
             warm_sessions: 0,
+            warm_lanes: 0,
             warm_off: None,
             warm_left_out: Vec::new(),
         });
@@ -311,6 +314,7 @@ async fn audit<'a, P: Fn(Progress)>(
         one_worker_reason,
         confirm_jobs: board.confirm_jobs(),
         warm_sessions: env.warm.sessions(),
+        warm_lanes: env.warm.lanes(),
         warm_off: env.warm.off_reason(),
         warm_left_out: env.warm.left_out_names(),
     })

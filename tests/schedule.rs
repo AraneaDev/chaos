@@ -1533,6 +1533,7 @@ fn without_workers(audit: &Audit) -> Results {
     let mut results = Results {
         workers: 0,
         warm_sessions: 0,
+        warm_lanes: 0,
         ..audit.results().clone()
     };
     for outcome in results.outcomes.values_mut() {
@@ -2443,23 +2444,29 @@ const LOADING_AND_LATER: &str = "A = 1 + 2\nB = 3 + 4\nC = 5 + 6\nD = 7 + 8\n\n\
      def double(x):\n    return x * 2 - 0\n\n\n\
      def triple(x):\n    return x * 3 - 0\n";
 
-const TESTS_OF_LOADING_AND_LATER: &str = "import price\n\n\
-     def test_a():\n    assert price.A == 3\n\n\
-     def test_b():\n    assert price.B == 7\n\n\
-     def test_c():\n    assert price.C == 11\n\n\
-     def test_d():\n    assert price.D == 15\n\n\
-     def test_double():\n    assert price.double(5) == 10\n\n\
-     def test_triple():\n    assert price.triple(5) == 15\n";
+/// Eight mutants at module level and a function, so that every lane has a shared session
+/// and still has mutants that load once the first lane has checked.
+const EIGHT_LOADING: &str = "A = 1 + 2\nB = 3 + 4\nC = 5 + 6\nD = 7 + 8\n\
+     E = 9 + 1\nF = 2 + 2\nG = 4 + 4\nH = 6 + 6\n\n\n\
+     def double(x):\n    return x * 2 - 0\n";
+
+/// Each session runs the slow test first, so a lane does not run out of mutants before
+/// the check is done.
+const TESTS_OF_EIGHT_LOADING: &str = "import time\nimport price\n\n\
+     def test_0_slow():\n    time.sleep(0.2)\n\n\
+     def test_values():\n    \
+     assert (price.A, price.B, price.C, price.D) == (3, 7, 11, 15)\n    \
+     assert (price.E, price.F, price.G, price.H) == (10, 4, 8, 12)\n\n\
+     def test_double():\n    assert price.double(5) == 10\n";
 
 #[tokio::test]
 async fn outcomes_are_the_same_with_waiting_processes_on_two_lanes() {
-    let sample = Sample::with(LOADING_AND_LATER, TESTS_OF_LOADING_AND_LATER);
+    let sample = Sample::with(EIGHT_LOADING, TESTS_OF_EIGHT_LOADING);
     let (warm, _) = with_and_without_warm_on(&sample, "price.py", 2).await;
     assert_eq!(warm.results().workers, 2);
     assert_eq!(warm.results().warm_off, None);
-    // The second lane starts its sessions anew while the first one checks, so how many
-    // are forked depends on timing.
-    assert!(warm.results().warm_sessions > 0);
+    // Each lane forked from the waiting process it started from its own module list.
+    assert_eq!(warm.results().warm_lanes, 2, "{:?}", warm.results());
 }
 
 #[cfg(target_os = "linux")]
@@ -2518,4 +2525,42 @@ async fn sessions_are_started_anew_when_a_package_does_something_else_the_second
     let off = warm.results().warm_off.unwrap();
     assert!(off.contains("imported again"), "{off}");
     assert_eq!(warm.results().warm_sessions, 0);
+}
+
+#[tokio::test]
+async fn waiting_process_that_fills_memory_while_it_imports_is_stopped() {
+    // It imports in the background, during the shared mutants, and is watched as a job is.
+    // Its memory is back before the mutants that load come, so only that watch can see it.
+    let mut sample = Sample::with(
+        &format!("{LOADING}\n\ndef double(x):\n    return x * 2\n"),
+        "import time\nimport hungry\nimport price\n\n\
+         def test_a():\n    assert price.A == 3\n\n\
+         def test_b():\n    assert price.B == 7\n\n\
+         def test_double():\n    time.sleep(1)\n    assert price.double(5) == 10\n",
+    );
+    let small_machine = small_machine(&sample);
+    sample.install(
+        "hungry",
+        &format!(
+            "import os\nimport sys\nimport time\n\n\
+             if sys.argv[0].endswith('chaos_warm.py'):\n{}\n        \
+             del blocks\n        os.remove(os.path.join(os.environ['TAKEN'], str(os.getpid())))\n",
+            fills(290, "1").replace("        assert False", "")
+        ),
+    );
+    let run = Run {
+        machine: &small_machine,
+        ..Run::default()
+    };
+    let audit = sample.audit_as("price.py", run).await;
+    let words = audit.words();
+    assert!(
+        words
+            .iter()
+            .all(|(m, w)| m.starts_with("11:") || w == "killed"),
+        "{words:#?}"
+    );
+    let off = audit.results().warm_off.unwrap();
+    assert!(off.contains("not enough memory"), "{off}");
+    assert_eq!(audit.results().warm_sessions, 0);
 }

@@ -40,6 +40,8 @@ pub struct Plan {
     state: Mutex<State>,
     /// Sessions with a mutant that were forked from one.
     sessions: AtomicUsize,
+    /// The lanes that forked them.
+    lanes: Mutex<BTreeSet<usize>>,
     /// Packages the waiting processes leave out, with the reason.
     left_out: Mutex<BTreeMap<String, String>>,
     /// What the first waiting process that was ready imported: from which files, how many
@@ -88,8 +90,14 @@ impl Plan {
         }
     }
 
-    pub fn count_session(&self) {
+    pub fn count_session(&self, lane: usize) {
         self.sessions.fetch_add(1, Ordering::Relaxed);
+        self.lanes.lock().unwrap().insert(lane);
+    }
+
+    /// How many lanes forked sessions.
+    pub fn lanes(&self) -> usize {
+        self.lanes.lock().unwrap().len()
     }
 
     pub fn sessions(&self) -> usize {
@@ -230,23 +238,28 @@ pub async fn check(
         Err(halt) => return stop(lane, halt).await,
     }
     let (import, first_pass) = lane.warm_import_time().unwrap_or_default();
-    let (start, tests) = (lane.start_time(), tests_time(seen));
-    if lane.env().ctx.settings.warm_start == WarmStart::WhenItPays
-        && !pays(import, first_pass, start, tests, loading, lanes)
-    {
-        plan.turn_off(None);
-        lane.close_warm().await;
-        return Ok(());
-    }
     let ids: Vec<String> = seen.tests.iter().map(|m| m.test.id.clone()).collect();
     let limit = trial::limit(seen.tests.iter().map(|m| m.test.millis).sum());
+    // The fork first: it closes the shared session, which the first session anew would
+    // close as well, and how long that took counts for the check.
     let forked = match lane.start_forked(0).await {
         Ok(Start::Ready) if lane.own_tests() == lane.tests() => {
+            let (start, tests) = (lane.start_time(), tests_time(seen) + lane.close_time());
+            if lane.env().ctx.settings.warm_start == WarmStart::WhenItPays
+                && !pays(import, first_pass, start, tests, loading, lanes)
+            {
+                plan.turn_off(None);
+                lane.close_session().await;
+                lane.close_warm().await;
+                return Ok(());
+            }
             lane.run_open(plain_job(ids), limit).await
         }
         Ok(_) => Ok(Ended::Failed),
         Err(halt) => Err(halt),
     };
+    // Not in the background: the next session in this sandbox would start while this one
+    // still ends, and then could not start its tests.
     lane.close_session().await;
     let forked = match forked {
         Ok(end) => end,

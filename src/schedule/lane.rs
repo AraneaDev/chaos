@@ -188,10 +188,13 @@ pub struct Lane<'a> {
     session: Option<Opened>,
     /// The process that forks sessions for mutants that work while loading, see `warm.rs`.
     warm: Option<Box<Warm>>,
-    /// The same while it still imports, started as soon as a shared session was ready.
-    pending: Option<Pending>,
+    /// The same while it still imports, started as soon as a shared session was ready, and
+    /// watched for memory like everything else that runs.
+    pending: Option<(Pending, Slot<'a>)>,
     /// Whether this lane has started one; it gets one chance.
     warm_started: bool,
+    /// The longest it took to close a session.
+    close_time: Duration,
     /// The files that `open` was given, without those it skipped.
     files: Vec<PathBuf>,
     /// The tests pytest collected from `files`, in its order.
@@ -231,6 +234,7 @@ impl<'a> Lane<'a> {
             warm: None,
             pending: None,
             warm_started: false,
+            close_time: Duration::ZERO,
             files: Vec::new(),
             tests: Vec::new(),
             start_time: Duration::ZERO,
@@ -358,7 +362,7 @@ impl<'a> Lane<'a> {
             return Box::pin(self.start(files, active, limit, false)).await;
         }
         if was_forked && active != 0 && result.is_ok() {
-            self.env.warm.count_session();
+            self.env.warm.count_session(self.number);
         }
         let start = match result {
             Err(SessionError::StillRunning { processes }) => {
@@ -499,7 +503,14 @@ impl<'a> Lane<'a> {
         self.warm_started = true;
         let left_out = self.env.warm.left_out();
         let (project, sandbox, source) = (self.env.ctx.project, self.sandbox, self.source);
-        self.pending = Warm::spawn(project, sandbox, source, (&modules, &left_out)).ok();
+        let Ok(pending) = Warm::spawn(project, sandbox, source, (&modules, &left_out)) else {
+            return;
+        };
+        // Its own token: the watch cancels it when it stops the import, and `ready` sees that.
+        let token = self.env.stop.child_token();
+        let slot = self.env.watch.enter(None, Waiting::default(), token);
+        slot.set_pytest(pending.pid());
+        self.pending = Some((pending, slot));
     }
 
     /// Whether the waiting process of this lane can be used, once it has said so. With
@@ -509,15 +520,28 @@ impl<'a> Lane<'a> {
         if self.warm.is_some() {
             return Ok(true);
         }
-        let Some(pending) = self.pending.as_mut() else {
+        let Some((pending, slot)) = self.pending.as_mut() else {
             return Ok(false);
         };
-        if !wait && !pending.has_answered() {
+        let stopped = slot.stopped();
+        if !wait && !stopped && !pending.has_answered() {
             return Ok(false);
         }
-        let Some(pending) = self.pending.take() else {
+        let Some((pending, slot)) = self.pending.take() else {
             return Ok(false);
         };
+        if stopped {
+            // Stopped for its memory while it imported in the background.
+            drop(slot);
+            let closed = pending.close_or_stop(&self.env.stop).await;
+            if let Err(SessionError::StillRunning { processes }) = closed {
+                return Err(Halt::Failed(Failure::StillRunning { processes }));
+            }
+            self.env.warm.turn_off(Some(why::NO_MEMORY));
+            return Ok(false);
+        }
+        // From here on the slot of `limited` watches it.
+        drop(slot);
         let pid = pending.pid();
         let run = self
             .env
@@ -714,11 +738,18 @@ impl<'a> Lane<'a> {
 
     pub async fn close_session(&mut self) {
         if let Some(opened) = self.session.take() {
+            let began = Instant::now();
             let closed = opened.session.close_or_stop(&self.env.stop).await;
+            self.close_time = self.close_time.max(began.elapsed());
             if let Err(SessionError::StillRunning { processes }) = closed {
                 self.env.left.lock().unwrap().extend(processes);
             }
         }
+    }
+
+    /// The longest it took to close a session of this lane.
+    pub fn close_time(&self) -> Duration {
+        self.close_time
     }
 
     pub async fn close_warm(&mut self) {
@@ -726,7 +757,8 @@ impl<'a> Lane<'a> {
         if let Some(warm) = self.warm.take() {
             closed = warm.close_or_stop(&self.env.stop).await;
         }
-        if let Some(pending) = self.pending.take() {
+        if let Some((pending, slot)) = self.pending.take() {
+            drop(slot);
             closed = closed.and(pending.close_or_stop(&self.env.stop).await);
         }
         if let Err(SessionError::StillRunning { processes }) = closed {
