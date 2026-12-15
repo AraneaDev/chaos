@@ -872,3 +872,6 @@ atexit.register(_kill_started_at_exit, os.getpid())
 _adopt_processes()
 _connection = _Connection()
 _watch_connection()
+# Chaos asked Linux to kill this process at once if Chaos ended before this point. From here
+# on a lost connection ends it, after it has ended what it started, which a kill would skip.
+_prctl(1, 0, 0, 0, 0)

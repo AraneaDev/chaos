@@ -407,8 +407,10 @@ struct Pytest {
 }
 
 /// On Linux the waiting pytest is killed when Chaos dies without cleaning up, for example
-/// by SIGKILL, so it does not wait for jobs forever. The signal comes when the thread that
-/// started it ends; that is a thread of the runtime, which lives as long as Chaos does.
+/// by SIGKILL, before the plugin has its connection: from then on the plugin notices the
+/// lost connection itself and ends what it started, so it clears this request. The signal
+/// comes when the thread that started it ends; that is a thread of the runtime, which
+/// lives as long as Chaos does.
 #[cfg(target_os = "linux")]
 fn end_with_parent(command: &mut Command) {
     let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
