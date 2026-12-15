@@ -34,8 +34,9 @@ _tied_to_loading = False
 _registered = False
 
 
-def _read_job():
-    """Finds the job of a started process.
+def read_job():
+    """Finds the job of a started process. Also called in a session that was forked from the
+    waiting process of `chaos_warm`, which had no job.
 
     The process id of a job is the group of everything it starts, and the parent of what it
     starts in another group. That goes before the environment, which a test can have saved
@@ -183,5 +184,5 @@ def _after_fork():
     _registered = False
 
 
-_read_job()
+read_job()
 os.register_at_fork(after_in_child=_after_fork)

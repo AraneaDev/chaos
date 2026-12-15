@@ -12,6 +12,12 @@ import chaos_imports
 import chaos_runtime
 
 chaos_imports.install()
+if "CHAOS_SESSION" in os.environ:
+    # Only pytest itself: what it imports, and in which environment, is what a waiting
+    # process can import ahead of the sessions for mutants that work while loading.
+    import chaos_warm
+
+    chaos_warm.record()
 if chaos_imports.original_is_importable():
     # Otherwise a start of `python -I` is harmless, and no reason to distrust a job. Also in
     # the processes that tests start, because those can start others.

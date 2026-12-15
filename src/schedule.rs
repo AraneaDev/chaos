@@ -6,6 +6,7 @@ mod lane;
 mod mutants;
 mod rest;
 mod trial;
+mod warm;
 mod workers;
 
 use crate::config::Settings;
@@ -73,6 +74,11 @@ pub struct Results {
     pub one_worker_reason: Option<&'static str>,
     /// Jobs that the final checks of the killing tests needed.
     pub confirm_jobs: usize,
+    /// Sessions for mutants that work while loading that were forked from a process that
+    /// had imported the installed modules, and not started anew.
+    pub warm_sessions: usize,
+    /// Why the audit went on without such a process although it had planned to use one.
+    pub warm_off: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -221,6 +227,8 @@ async fn audit<'a, P: Fn(Progress)>(
             workers: 1,
             one_worker_reason: None,
             confirm_jobs: 0,
+            warm_sessions: 0,
+            warm_off: None,
         });
     }
     let began = Instant::now();
@@ -249,7 +257,17 @@ async fn audit<'a, P: Fn(Progress)>(
     test_all(env, lane, others, &seen, board, shared).await?;
     // While the session for it is still open.
     let shared_confirmed = confirm(env, lane, board).await?;
+    let warm_lanes = warm::lanes(env.ctx.settings.warm_start, own.len(), others.len() + 1);
+    if warm_lanes > 0 && warm::prepare(lane, &seen).await? {
+        // Each lane pays for its own waiting process.
+        let fewer = others.len().min(warm_lanes - 1);
+        close_all(&mut others[fewer..]).await;
+        others.truncate(fewer);
+    }
     test_all(env, lane, others, &seen, board, own).await?;
+    // The check covered the files of these lanes only, not those of `rest`.
+    env.warm.turn_off(None);
+    lane.close_warm().await;
     close_all(others).await;
     let all_confirmed = confirm(env, lane, board).await? && shared_confirmed;
 
@@ -287,6 +305,8 @@ async fn audit<'a, P: Fn(Progress)>(
         workers,
         one_worker_reason,
         confirm_jobs: board.confirm_jobs(),
+        warm_sessions: env.warm.sessions(),
+        warm_off: env.warm.off_reason(),
     })
 }
 

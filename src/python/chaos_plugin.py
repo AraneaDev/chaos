@@ -26,6 +26,7 @@ from typing import NamedTuple
 
 import chaos_imports
 import chaos_runtime
+import chaos_warm
 import pytest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -466,6 +467,12 @@ def _serve(session):
     _note_own(_processes())
     # From here on only processes that have lost their parent are given to this one.
     _write(os.path.join(_HERE, "chaos-jobs", f"{os.getpid()}-adopts"), "")
+    if _Helpers._active == 0:
+        # What a waiting process can import ahead of the sessions that load the project with
+        # a mutant. Without the list Chaos starts those in the usual way.
+        with contextlib.suppress(Exception):
+            path = os.path.join(_SESSION, "modules.json")
+            chaos_warm.save(path, chaos_imports.in_project)
     _connection.send({"ready": list(items)})
     while True:
         ready = {file for file, _ in poll.poll()}

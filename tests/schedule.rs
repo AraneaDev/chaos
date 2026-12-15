@@ -57,6 +57,8 @@ struct Run<'a> {
     seconds: u64,
     workers: Option<usize>,
     machine: &'a (dyn Fn() -> Machine + Sync),
+    /// Whether sessions for mutants that work while loading may be forked.
+    warm: bool,
 }
 
 impl Default for Run<'_> {
@@ -66,6 +68,7 @@ impl Default for Run<'_> {
             seconds: 60,
             workers: Some(1),
             machine: &roomy,
+            warm: true,
         }
     }
 }
@@ -208,6 +211,7 @@ impl Sample {
         let settings = Settings {
             time_limit: Duration::from_secs(run.seconds),
             workers: run.workers,
+            warm_start: run.warm,
             ..Settings::default()
         };
         let source = decode_source(&fs::read(&project.file).unwrap()).unwrap();
@@ -585,10 +589,12 @@ async fn mutants_with_their_own_session_share_the_other_starts() {
         audit.of("5 + 6", "5 - 6"),
         &Outcome::Survived { tests_run: 3 }
     );
-    // The first run, one for each mutant, one to see whether the tests pass in this order
-    // and one for the final check.
+    // The first run, one for each mutant, one to see whether the tests pass in this order,
+    // one for the final check, and one forked with nothing active to check the waiting
+    // process that the sessions of the mutants are forked from.
     let starts = fs::read_to_string(audit.sandbox().root().with_file_name("starts")).unwrap();
-    assert_eq!(starts.len(), 3 + audit.mutants.len());
+    assert_eq!(starts.len(), 4 + audit.mutants.len());
+    assert_eq!(audit.results().warm_sessions, audit.mutants.len());
 }
 
 #[tokio::test]
@@ -2108,4 +2114,138 @@ fn failing_names(failure: &Failure) -> Vec<String> {
         Failure::TestsFail { names, .. } => names.clone(),
         other => panic!("expected failing tests, got {other:?}"),
     }
+}
+
+// --- Sessions forked from a waiting process --------------------------------------------
+
+/// Audits with and without a waiting process, and gives both.
+async fn with_and_without_warm(sample: &Sample, file: &str) -> (Audit, Audit) {
+    let without = Run {
+        warm: false,
+        ..Run::default()
+    };
+    let cold = sample.audit_as(file, without).await.without_sandbox();
+    let warm = sample.audit_as(file, Run::default()).await;
+    assert_eq!(warm.words(), cold.words(), "{file}");
+    assert_eq!(cold.results().warm_sessions, 0);
+    (warm, cold)
+}
+
+#[tokio::test]
+async fn outcomes_are_the_same_with_sessions_forked_from_a_waiting_process() {
+    for (name, file, forked) in [
+        ("constant", "rates.py", 2),
+        ("src_layout", "src/shop/rates.py", 4),
+    ] {
+        let sample = Sample::copy_of(name);
+        let (warm, cold) = with_and_without_warm(&sample, file).await;
+        warm.assert_expected(name, file);
+        cold.assert_expected(name, file);
+        assert_eq!(warm.results().warm_off, None, "{name}");
+        assert_eq!(warm.results().warm_sessions, forked, "{name}");
+    }
+}
+
+/// Two mutants at module level, which only a session of their own can test.
+const LOADING: &str = "A = 1 + 2\nB = 3 + 4\n";
+
+#[tokio::test]
+async fn module_imported_after_the_conftest_changed_the_environment_sees_that_change() {
+    // `zoneinfo` reads PYTHONTZPATH once, when it is imported. Imported ahead without the
+    // variable, every forked session would fail `test_zones`.
+    let sample = Sample::with(
+        LOADING,
+        "import zoneinfo\nimport price\n\n\
+         def test_zones():\n    assert zoneinfo.TZPATH == ('/nowhere/zones',)\n\n\
+         def test_a():\n    assert price.A == 3\n\n\
+         def test_b():\n    assert price.B == 7\n",
+    );
+    sample.write(
+        "conftest.py",
+        "import os\n\nos.environ['PYTHONTZPATH'] = '/nowhere/zones'\n",
+    );
+    let (warm, _) = with_and_without_warm(&sample, "price.py").await;
+    assert!(warm.all_are("killed"), "{:#?}", warm.words());
+    assert_eq!(warm.results().warm_off, None);
+    assert_eq!(warm.results().warm_sessions, 2);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sessions_are_started_anew_when_a_forked_one_gives_other_results() {
+    // Only a session forked from the waiting process has that process above it.
+    let sample = Sample::with(
+        LOADING,
+        "import os\nimport price\n\n\
+         def parent(pid):\n    \
+         return int(open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()[1])\n\n\
+         def test_not_forked():\n    \
+         above = parent(os.getppid())\n    \
+         assert b'chaos_warm' not in open(f'/proc/{above}/cmdline', 'rb').read()\n\n\
+         def test_a():\n    assert price.A == 3\n\n\
+         def test_b():\n    assert price.B == 7\n",
+    );
+    let (warm, _) = with_and_without_warm(&sample, "price.py").await;
+    assert!(warm.all_are("killed"), "{:#?}", warm.words());
+    let off = warm.results().warm_off.unwrap();
+    assert!(off.contains("other results"), "{off}");
+    assert_eq!(warm.results().warm_sessions, 0);
+}
+
+/// Processes whose command line names the waiting process, and that work in `folder`.
+#[cfg(target_os = "linux")]
+fn waiting_processes(folder: &Path) -> Vec<u32> {
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let ids = processes.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
+    ids.filter(|pid: &u32| {
+        let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let cwd = fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
+        line.windows(10).any(|w| w == b"chaos_warm") && cwd.starts_with(folder)
+    })
+    .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancel_while_the_waiting_process_waits_leaves_nothing_running() {
+    let sample = Sample::with(
+        LOADING,
+        "import time\nimport price\n\n\
+         def test_a():\n    time.sleep(1)\n    assert price.A == 3\n\n\
+         def test_b():\n    assert price.B == 7\n",
+    );
+    let folder = sample.tmp.path().canonicalize().unwrap();
+    let stop = CancellationToken::new();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let watcher = {
+        let (stop, seen) = (stop.clone(), seen.clone());
+        tokio::spawn(async move {
+            loop {
+                let found = waiting_processes(&folder);
+                if !found.is_empty() {
+                    *seen.lock().unwrap() = found;
+                    // It has imported by now and waits, while a test sleeps.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    stop.cancel();
+                    return Instant::now();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+    let audit = sample
+        .audit_on("price.py", Run::default(), stop, |_| {}, |_| {}, |_| {})
+        .await;
+    assert_eq!(audit.failure(), &Failure::Cancelled);
+    let waited = watcher.await.unwrap().elapsed();
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty());
+    // `audit_on` has checked that nothing works in the folder any more; this is the one.
+    assert!(
+        seen.iter()
+            .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+    );
 }

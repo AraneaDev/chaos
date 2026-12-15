@@ -141,6 +141,8 @@ pub struct Report {
     pub still_running: Option<String>,
     pub workers: usize,
     pub one_worker_reason: Option<String>,
+    /// Why each mutant that works while loading got a new pytest after all.
+    pub warm_off: Option<String>,
     /// The survivors that are shown, worst first.
     pub survivors: Vec<Survivor>,
     /// Survivors that are not in `survivors`, because of `max_survivors`.
@@ -326,6 +328,7 @@ impl Report {
             still_running: results.and_then(|r| r.still_running.clone()),
             workers: results.map_or(0, |r| r.workers),
             one_worker_reason: results.and_then(|r| r.one_worker_reason.map(str::to_string)),
+            warm_off: results.and_then(|r| r.warm_off.map(str::to_string)),
             survivors,
             survivors_hidden: survived.saturating_sub(shown),
             not_reached_mutants,
@@ -459,6 +462,12 @@ impl Report {
         }
         if let Some(why) = &self.one_worker_reason {
             let _ = writeln!(out, "Ran on 1 worker: {why}.");
+        }
+        if let Some(why) = &self.warm_off {
+            let _ = writeln!(
+                out,
+                "Started pytest anew for each mutant that works while the file loads: {why}."
+            );
         }
         if self.score.is_none() {
             if self.mutants == 0 {
@@ -598,6 +607,7 @@ mod tests {
             still_running: None,
             workers: 1,
             one_worker_reason: None,
+            warm_off: None,
             survivors: vec![survivor(
                 42,
                 Mutator::Boundary,
@@ -708,6 +718,24 @@ Survived, worst first (10 of 10):
         report.not_scored.total = 21;
         let text = report.text();
         assert!(text.contains("Partial: stopped at the time limit, 14 mutants not run.\n"));
+    }
+
+    #[test]
+    fn a_waiting_process_that_was_given_up_takes_one_line() {
+        let mut report = full();
+        assert!(!report.text().contains("anew"));
+        report.warm_off = Some("the tests gave other results".to_string());
+        let lines: Vec<String> = (report.text().lines())
+            .filter(|line| line.contains("anew"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Started pytest anew for each mutant that works while the file loads: \
+              the tests gave other results."
+            ]
+        );
     }
 
     #[test]
@@ -824,6 +852,8 @@ Survived, worst first (10 of 10):
             workers: 1,
             one_worker_reason: None,
             confirm_jobs: 0,
+            warm_sessions: 0,
+            warm_off: None,
         };
         let report = Report::build(&Facts {
             file: "a.py".into(),
@@ -871,6 +901,8 @@ Survived, worst first (10 of 10):
             workers: 1,
             one_worker_reason: None,
             confirm_jobs: 0,
+            warm_sessions: 0,
+            warm_off: None,
         };
         let report = Report::build(&Facts {
             file: "a.py".into(),

@@ -73,6 +73,16 @@ def _is_environment(path):
     return False
 
 
+def in_project(path):
+    """Whether a path belongs to the project, in the sandbox or not, or to Chaos itself."""
+    for candidate in (os.path.normpath(path), os.path.realpath(path)):
+        if _inside(candidate, _COPY) or _inside(candidate, _HERE):
+            return True
+        if _inside(candidate, _ORIGINAL) and not _is_environment(candidate):
+            return True
+    return False
+
+
 class _EmptyFolder:
     """The finder for a folder that did not come along to the sandbox."""
 

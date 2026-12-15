@@ -3,6 +3,7 @@
 //! Starting Python, pytest and the project takes far longer than most tests, so it happens
 //! once. `chaos_plugin.py` is the other side of the connection.
 
+mod warm;
 mod wire;
 
 use crate::limits::{Process, Waiting, end_strays, end_tree};
@@ -11,6 +12,7 @@ use crate::python::instrument::Instrumented;
 use crate::sandbox::{JobFolders, Sandbox};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -21,18 +23,23 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::UnixListener;
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+pub use warm::{Warm, WarmStart};
 use wire::{Jobs, MainConnection, MainMessage, Orphans};
 
 /// The files Python needs, under the names they get in the runtime folder.
-const PYTHON_FILES: [(&str, &str); 5] = [
+const PYTHON_FILES: [(&str, &str); 6] = [
     ("chaos_runtime.py", include_str!("chaos_runtime.py")),
     ("chaos_imports.py", include_str!("chaos_imports.py")),
     ("chaos_plugin.py", include_str!("chaos_plugin.py")),
     ("chaos_starts.py", include_str!("chaos_starts.py")),
+    ("chaos_warm.py", include_str!("chaos_warm.py")),
     ("sitecustomize.py", include_str!("chaos_sitecustomize.py")),
 ];
+/// What the plugin writes into the folder of a session with nothing active, for `Warm`.
+const MODULES: &str = "modules.json";
 /// How much of pytest's output is kept for error messages.
 const OUTPUT_LIMIT: usize = 64 * 1024;
 /// How long the project gets to clean up at the end of a session.
@@ -75,6 +82,9 @@ pub enum SessionError {
     StillRunning { processes: Vec<Process> },
     #[error("Stopped before pytest had loaded the tests. Its output so far:\n{output}")]
     Stopped { output: String },
+    /// The waiting process did not fork a session. That says nothing about the project.
+    #[error("The waiting process could not start pytest: {0}")]
+    NotForked(String),
 }
 
 /// What to tell when processes cannot be ended.
@@ -203,6 +213,34 @@ impl Session {
         stop: CancellationToken,
         started: impl FnOnce(libc::pid_t),
     ) -> Result<Session, SessionError> {
+        let start = (test_files, active_from_start);
+        Session::start_from(None, p, s, i, start, stop, started).await
+    }
+
+    /// As `start_and_tell`, with a process forked from `warm` in place of a new one, for
+    /// `(test_files, active_from_start)`. When that cannot be forked the error is
+    /// `NotForked`.
+    pub async fn fork_and_tell(
+        warm: &Warm,
+        p: &Project,
+        s: &Sandbox,
+        i: &Instrumented,
+        start: (&[PathBuf], u32),
+        stop: CancellationToken,
+        started: impl FnOnce(libc::pid_t),
+    ) -> Result<Session, SessionError> {
+        Session::start_from(Some(warm), p, s, i, start, stop, started).await
+    }
+
+    async fn start_from(
+        warm: Option<&Warm>,
+        p: &Project,
+        s: &Sandbox,
+        i: &Instrumented,
+        (test_files, active_from_start): (&[PathBuf], u32),
+        stop: CancellationToken,
+        started: impl FnOnce(libc::pid_t),
+    ) -> Result<Session, SessionError> {
         let name = format!("s-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
         prepare(p, s, i, &name)?;
         let folder = s.runtime_dir().join(&name);
@@ -212,31 +250,30 @@ impl Session {
         private_folder(&temporary)?;
         let listener = UnixListener::bind(s.socket_path(&format!("{name}.sock"))?)?;
 
-        let mut command = Command::new(&p.python);
-        command
-            .args(pytest_arguments(p, s, test_files))
-            .current_dir(s.root())
-            .env("PWD", s.root())
-            .env("PYTHONPATH", python_path(s.runtime_dir()))
-            // An environment inside the project is used from there, and nothing may be
-            // written to it.
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("TMPDIR", &temporary)
-            .env("CHAOS_SESSION", &folder)
-            .env("CHAOS_JOB", {
-                let mut job = std::ffi::OsString::from(format!("{active_from_start}:"));
-                job.push(folder.join("reached"));
-                job
-            });
-        if std::env::var_os("PYTHONHASHSEED").is_none() {
-            // The order of sets may decide names and order of tests, and those have to be
-            // the same in every session of an audit.
-            command.env("PYTHONHASHSEED", "0");
-        }
-        let mut pytest = Pytest::start(command, &folder).map_err(|source| SessionError::Start {
-            python: p.python.clone(),
-            source,
-        })?;
+        let arguments = pytest_arguments(p, s, test_files);
+        let mut variables = environment(s, &temporary, &folder, active_from_start);
+        variables.push(("CHAOS_SESSION", folder.clone().into_os_string()));
+        let mut pytest = match warm {
+            None => {
+                let mut command = Command::new(&p.python);
+                command
+                    .args(&arguments)
+                    .current_dir(s.root())
+                    .envs(variables);
+                Pytest::start(command, &folder).map_err(|source| SessionError::Start {
+                    python: p.python.clone(),
+                    source,
+                })?
+            }
+            Some(warm) => {
+                // Without `-m pytest`, which the waiting process does itself.
+                let forked = warm.fork(&arguments[2..], &variables, s.root()).await;
+                let (handle, output) = forked.map_err(SessionError::NotForked)?;
+                let pid = handle.pid();
+                let warm_folder = Some(warm.leftovers());
+                Pytest::new(Handle::Forked(handle), pid, &folder, output, warm_folder)?
+            }
+        };
         started(pytest.id);
 
         let answer = {
@@ -252,7 +289,7 @@ impl Session {
                 answer = &mut first => Some(answer),
                 _ = stop.cancelled() => None,
                 // Its last words may still be on their way.
-                _ = pytest.child.wait() => {
+                _ = pytest.handle.wait() => {
                     tokio::time::timeout(Duration::from_millis(200), &mut first).await.ok()
                 }
             }
@@ -317,6 +354,12 @@ impl Session {
     /// What pytest and everything it started were like when it had loaded the project.
     pub fn waiting(&self) -> &Waiting {
         &self.waiting
+    }
+
+    /// What `Warm::start` needs: the modules pytest had imported from outside the project
+    /// once it was ready. Only a session with nothing active from the start notes them.
+    pub fn imported_modules(&self) -> Option<Vec<u8>> {
+        std::fs::read(self.pytest.folder.join(MODULES)).ok()
     }
 
     /// Runs one job. Calls may overlap, every job has its own process. When `stop` is
@@ -391,19 +434,93 @@ impl Drop for Session {
     }
 }
 
-/// The pytest process, started in a process group of its own.
+/// The pytest process, in a process group of its own.
 struct Pytest {
-    child: Child,
+    handle: Handle,
     /// Also that of its group. Another process can have it once this one was waited for.
     id: libc::pid_t,
     /// The folder of the session, which everything below it has in its environment.
     folder: PathBuf,
+    /// For a process forked from a `Warm`: what its descendants have in their environment
+    /// when they were forked and not started anew, and the waiting process, which has that
+    /// too and stays.
+    warm: Option<(PathBuf, Process)>,
     /// What has to be ended after it.
     orphans: Orphans,
     /// `end_rest` has been there.
     rest_ended: bool,
     output: Arc<Mutex<Vec<u8>>>,
     reader: JoinHandle<()>,
+}
+
+/// How Chaos knows when the process has ended.
+enum Handle {
+    /// Started by Chaos.
+    Spawned(Child),
+    /// Forked by a `Warm`, which waits for it.
+    Forked(Forked),
+}
+
+pub(super) struct Forked {
+    pid: libc::pid_t,
+    /// `None` when it was gone before Chaos could look.
+    process: Option<Process>,
+    /// How it ended, once the waiting process has told.
+    ended: watch::Receiver<Option<String>>,
+}
+
+impl Forked {
+    pub(super) fn new(pid: libc::pid_t, ended: watch::Receiver<Option<String>>) -> Forked {
+        Forked {
+            pid,
+            process: Process::with_id(pid),
+            ended,
+        }
+    }
+
+    pub(super) fn pid(&self) -> libc::pid_t {
+        self.pid
+    }
+
+    async fn wait(&mut self) -> String {
+        loop {
+            if let Some(status) = self.ended.borrow_and_update().clone() {
+                return status;
+            }
+            if self.ended.changed().await.is_err() {
+                break;
+            }
+        }
+        if let Some(status) = self.ended.borrow().clone() {
+            return status;
+        }
+        // The waiting process is gone, so nobody tells. The process itself went to another
+        // parent, which asks for its exit code.
+        while self.process.is_some_and(Process::runs) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        "ended".to_string()
+    }
+}
+
+impl Handle {
+    async fn wait(&mut self) -> io::Result<String> {
+        match self {
+            Handle::Spawned(child) => child.wait().await.map(|status| status.to_string()),
+            Handle::Forked(forked) => Ok(forked.wait().await),
+        }
+    }
+
+    /// Whether its id still belongs to it, so that a signal reaches it and nothing else.
+    fn is_its_own(&self) -> bool {
+        match self {
+            // Until it was waited for, its id stays taken.
+            Handle::Spawned(child) => child.id().is_some(),
+            Handle::Forked(forked) => {
+                forked.ended.borrow().is_none() && forked.process.is_some_and(Process::runs)
+            }
+        }
+    }
 }
 
 /// On Linux the waiting pytest is killed when Chaos dies without cleaning up, for example
@@ -448,16 +565,28 @@ impl Pytest {
         // It holds the write end of the pipe, which would keep the reader waiting.
         drop(command);
         let id = child.id().map_or(0, |id| id as libc::pid_t);
-        let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(read.into())?;
-        let output = Arc::new(Mutex::new(Vec::new()));
-        let reader = tokio::spawn(keep_end(pipe, Arc::clone(&output)));
+        Pytest::new(Handle::Spawned(child), id, folder, read, None)
+    }
+
+    /// `output` is the end of the pipe it writes to, which nothing else may hold.
+    fn new(
+        handle: Handle,
+        id: libc::pid_t,
+        folder: &Path,
+        output: io::PipeReader,
+        warm: Option<(PathBuf, Process)>,
+    ) -> io::Result<Pytest> {
+        let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(output.into())?;
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let reader = tokio::spawn(keep_end(pipe, Arc::clone(&kept)));
         Ok(Pytest {
-            child,
+            handle,
             id,
             folder: folder.to_path_buf(),
+            warm,
             orphans: Orphans::default(),
             rest_ended: false,
-            output,
+            output: kept,
             reader,
         })
     }
@@ -469,7 +598,7 @@ impl Pytest {
             tokio::time::sleep(STOPPED_CLEAN_UP_TIME).await;
         };
         tokio::select! {
-            _ = self.child.wait() => {}
+            _ = self.handle.wait() => {}
             _ = tokio::time::sleep(CLEAN_UP_TIME) => {}
             _ = cut_off => {}
         }
@@ -478,14 +607,16 @@ impl Pytest {
     /// Waits until it has ended, which it does by itself when its connection is closed.
     /// A project that keeps Python from reacting is killed. Returns how it ended.
     async fn end(&mut self, limit: Duration) -> String {
-        if let Ok(Ok(status)) = tokio::time::timeout(limit, self.child.wait()).await {
-            return status.to_string();
+        if let Ok(Ok(status)) = tokio::time::timeout(limit, self.handle.wait()).await {
+            return status;
         }
-        let id = self.id;
-        let left = tokio::task::spawn_blocking(move || end_tree(id)).await;
-        self.orphans.left.extend(left.unwrap_or_default());
-        match self.child.wait().await {
-            Ok(status) => status.to_string(),
+        if self.handle.is_its_own() {
+            let id = self.id;
+            let left = tokio::task::spawn_blocking(move || end_tree(id)).await;
+            self.orphans.left.extend(left.unwrap_or_default());
+        }
+        match self.handle.wait().await {
+            Ok(status) => status,
             Err(error) => error.to_string(),
         }
     }
@@ -494,8 +625,13 @@ impl Pytest {
     /// last act, but a project can have kept it from getting there.
     async fn end_rest(&mut self) -> Result<(), SessionError> {
         let Orphans { jobs, left } = std::mem::take(&mut self.orphans);
-        let folder = self.folder.clone();
-        let end = move || end_strays(&left, &jobs, &folder);
+        let (folder, warm) = (self.folder.clone(), self.warm.clone());
+        let end = move || {
+            let warm = warm
+                .as_ref()
+                .map(|(folder, process)| (folder.as_path(), *process));
+            end_strays(&left, &jobs, &folder, warm)
+        };
         let processes = tokio::task::spawn_blocking(end).await.unwrap_or_default();
         self.rest_ended = true;
         if processes.is_empty() {
@@ -515,13 +651,13 @@ impl Pytest {
 
 impl Drop for Pytest {
     fn drop(&mut self) {
-        // Without an id it was waited for, and another process can have it now.
-        if self.child.id().is_some() {
+        if self.handle.is_its_own() {
             let left = end_tree(self.id);
             self.orphans.left.extend(left);
         }
         if !self.rest_ended {
-            end_strays(&self.orphans.left, &self.orphans.jobs, &self.folder);
+            let warm = (self.warm.as_ref()).map(|(folder, process)| (folder.as_path(), *process));
+            end_strays(&self.orphans.left, &self.orphans.jobs, &self.folder, warm);
         }
     }
 }
@@ -612,6 +748,33 @@ fn pytest_arguments(p: &Project, s: &Sandbox, test_files: &[PathBuf]) -> Vec<std
             .map(|file| s.path_of(&p.root.join(file)).into_os_string()),
     );
     arguments
+}
+
+/// What Chaos sets for every Python it starts in the sandbox, besides what it inherits.
+/// `folder` has the file of what is reached while loading, with `active` switched on.
+fn environment(
+    s: &Sandbox,
+    temporary: &Path,
+    folder: &Path,
+    active: u32,
+) -> Vec<(&'static str, OsString)> {
+    let mut job = OsString::from(format!("{active}:"));
+    job.push(folder.join("reached"));
+    let mut variables = vec![
+        ("PWD", s.root().as_os_str().to_os_string()),
+        ("PYTHONPATH", python_path(s.runtime_dir())),
+        // An environment inside the project is used from there, and nothing may be written
+        // to it.
+        ("PYTHONDONTWRITEBYTECODE", "1".into()),
+        ("TMPDIR", temporary.as_os_str().to_os_string()),
+        ("CHAOS_JOB", job),
+    ];
+    if std::env::var_os("PYTHONHASHSEED").is_none() {
+        // The order of sets may decide names and order of tests, and those have to be the
+        // same in every session of an audit.
+        variables.push(("PYTHONHASHSEED", "0".into()));
+    }
+    variables
 }
 
 /// The runtime folder first, then what the user already had.

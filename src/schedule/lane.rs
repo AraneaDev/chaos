@@ -1,10 +1,11 @@
 //! Runs jobs: one pytest session at a time, with a limit on everything that can take long.
 
 use super::trial::{self, Ended, KnownTest};
+use super::warm::{Plan, why};
 use super::{Context, Failure};
 use crate::limits::{Process, Slot, Waiting, Watch};
 use crate::python::instrument::Instrumented;
-use crate::python::session::{Job, JobEnd, Session, SessionError};
+use crate::python::session::{Job, JobEnd, Session, SessionError, Warm, WarmStart};
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -32,6 +33,8 @@ pub struct Env<'a> {
     pub watch: Watch<'a>,
     /// What could not be ended when a session was closed.
     left: Mutex<Vec<Process>>,
+    /// Whether sessions for mutants that work while loading are forked.
+    pub warm: Plan,
 }
 
 impl<'a> Env<'a> {
@@ -42,6 +45,7 @@ impl<'a> Env<'a> {
             kept_free: AtomicU64::new(0),
             watch: Watch::new(ctx.machine),
             left: Mutex::default(),
+            warm: Plan::default(),
         }
     }
 
@@ -180,6 +184,8 @@ pub struct Lane<'a> {
     /// What the audited file is in the sandbox: with switches, or as it was.
     source: &'a Instrumented,
     session: Option<Opened>,
+    /// The process that forks sessions for mutants that work while loading, see `warm.rs`.
+    warm: Option<Box<Warm>>,
     /// The files that `open` was given, without those it skipped.
     files: Vec<PathBuf>,
     /// The tests pytest collected from `files`, in its order.
@@ -216,6 +222,7 @@ impl<'a> Lane<'a> {
             sandbox,
             source,
             session: None,
+            warm: None,
             files: Vec::new(),
             tests: Vec::new(),
             start_time: Duration::ZERO,
@@ -259,6 +266,10 @@ impl<'a> Lane<'a> {
         self.number
     }
 
+    pub fn env(&self) -> &'a Env<'a> {
+        self.env
+    }
+
     pub fn files(&self) -> &[PathBuf] {
         &self.files
     }
@@ -287,28 +298,54 @@ impl<'a> Lane<'a> {
     }
 
     /// Starts a session in the project as it was copied, in place of the one that is open.
+    /// With `forked`, the waiting process of this lane forks it; when it cannot, the audit
+    /// goes on without waiting processes and this one is started anew.
     async fn start(
         &mut self,
         files: &[PathBuf],
         active: u32,
         limit: Duration,
+        forked: bool,
     ) -> Result<(Start, Duration), Halt> {
-        self.close().await;
+        self.close_session().await;
         self.env.check_left().map_err(Halt::Failed)?;
         self.copy_states(CopyStates::put_back_copied).await?;
         let (project, sandbox, source) = (self.env.ctx.project, self.sandbox, self.source);
+        let warm = self.warm.as_deref().filter(|_| forked);
         let began = Instant::now();
         let run = self
             .env
             .limited(limit, None, async |token, slot| {
                 let started = |pytest| slot.set_pytest(pytest);
-                Session::start_and_tell(project, sandbox, source, files, active, token, started)
-                    .await
+                match warm {
+                    Some(warm) => {
+                        let start = (files, active);
+                        Session::fork_and_tell(
+                            warm, project, sandbox, source, start, token, started,
+                        )
+                        .await
+                    }
+                    None => {
+                        Session::start_and_tell(
+                            project, sandbox, source, files, active, token, started,
+                        )
+                        .await
+                    }
+                }
             })
             .await?;
         self.under_load.others_ran |= run.others_ran;
         let (result, halt) = (run.result, run.halt);
         let took = began.elapsed();
+        let was_forked = warm.is_some();
+        if let Err(SessionError::NotForked(_)) = &result {
+            self.env.warm.turn_off(Some(why::NOT_FORKED));
+            self.close_warm().await;
+            return Box::pin(self.start(files, active, limit, false)).await;
+        }
+        if was_forked && active != 0 && result.is_ok() {
+            self.env.warm.count_session();
+        }
         let start = match result {
             Err(SessionError::StillRunning { processes }) => {
                 return Err(Halt::Failed(Failure::StillRunning { processes }));
@@ -360,7 +397,7 @@ impl<'a> Lane<'a> {
         let mut skipped = Vec::new();
         loop {
             let limit = limit.saturating_sub(began.elapsed());
-            let (start, took) = self.start(&kept, 0, limit).await?;
+            let (start, took) = self.start(&kept, 0, limit, false).await?;
             let (text, places) = match start {
                 Start::Ready => {
                     if let Some(opened) = &self.session {
@@ -404,14 +441,97 @@ impl<'a> Lane<'a> {
                 Open::Broken { .. } | Open::TimedOut => return Ok(Ended::Failed),
             }
         }
-        self.run_in_open(job, limit).await
+        self.run_open(job, limit).await
     }
 
     /// Starts a session of its own for a mutant, on the files of this lane. These have
     /// loaded with nothing active.
     pub async fn start_own(&mut self, mutant: u32, limit: Duration) -> Result<Start, Halt> {
         let files = self.files.clone();
-        Ok(self.start(&files, mutant, limit).await?.0)
+        let forked = self.has_warm().await?;
+        Ok(self.start(&files, mutant, limit, forked).await?.0)
+    }
+
+    /// As `start_own`, forked from the waiting process of this lane, which must be there.
+    pub async fn start_forked(&mut self, mutant: u32) -> Result<Start, Halt> {
+        let files = self.files.clone();
+        let limit = self.start_limit();
+        Ok(self.start(&files, mutant, limit, true).await?.0)
+    }
+
+    /// Whether this lane has a waiting process to fork from, started now when the audit
+    /// uses them and this lane has none yet.
+    async fn has_warm(&mut self) -> Result<bool, Halt> {
+        if !self.env.warm.is_on() {
+            self.close_warm().await;
+            return Ok(false);
+        }
+        if self.warm.is_some() {
+            return Ok(true);
+        }
+        self.start_warm().await
+    }
+
+    /// Starts the waiting process of this lane. Tells whether it can be used; when it
+    /// cannot, the audit goes on without them.
+    pub async fn start_warm(&mut self) -> Result<bool, Halt> {
+        let Some(modules) = self.env.warm.modules() else {
+            return Ok(false);
+        };
+        let (project, sandbox, source) = (self.env.ctx.project, self.sandbox, self.source);
+        let run = self
+            .env
+            .limited(self.start_limit(), None, async |token, slot| {
+                let started = |pid| slot.set_pytest(pid);
+                Warm::start(project, sandbox, source, &modules, token, started).await
+            })
+            .await;
+        let (result, halt) = match run {
+            Ok(run) => (run.result, run.halt),
+            Err(Halt::Memory) => {
+                self.env.warm.turn_off(Some(why::NO_MEMORY));
+                return Ok(false);
+            }
+            Err(halt) => return Err(halt),
+        };
+        match (result, halt) {
+            (Err(SessionError::StillRunning { processes }), _) => {
+                Err(Halt::Failed(Failure::StillRunning { processes }))
+            }
+            (Ok(WarmStart::Ready(warm)), None) => {
+                self.warm = Some(warm);
+                Ok(true)
+            }
+            (Ok(WarmStart::Ready(warm)), Some(halt)) => {
+                let _ = warm.close_or_stop(&self.env.stop).await;
+                self.halted_warm(halt)
+            }
+            (Ok(WarmStart::Unusable(why)), _) => {
+                self.env.warm.turn_off(Some(why));
+                Ok(false)
+            }
+            (_, Some(halt)) => self.halted_warm(halt),
+            (Ok(WarmStart::Failed(_) | WarmStart::Stopped) | Err(_), None) => {
+                self.env.warm.turn_off(Some(why::NOT_STARTED));
+                Ok(false)
+            }
+        }
+    }
+
+    fn halted_warm(&self, halt: Halt) -> Result<bool, Halt> {
+        match halt {
+            Halt::Memory => {
+                self.env.warm.turn_off(Some(why::NO_MEMORY));
+                Ok(false)
+            }
+            halt => Err(halt),
+        }
+    }
+
+    /// What the open session with nothing active had imported from outside the project.
+    pub fn imported_modules(&self) -> Option<Vec<u8>> {
+        let opened = self.session.as_ref().filter(|_| self.has_shared_open())?;
+        opened.session.imported_modules()
     }
 
     /// The tests in the session that is open, which a mutant can change.
@@ -430,7 +550,7 @@ impl<'a> Lane<'a> {
                 return Ok(Ended::Failed);
             }
         }
-        self.run_in_open(job, limit).await
+        self.run_open(job, limit).await
     }
 
     /// Whether the session with nothing active is open.
@@ -444,7 +564,8 @@ impl<'a> Lane<'a> {
             .is_some_and(|opened| opened.active == active && !opened.session.ended())
     }
 
-    async fn run_in_open(&mut self, job: Job, limit: Duration) -> Result<Ended, Halt> {
+    /// Runs a job in the session that is open, whichever it is.
+    pub async fn run_open(&mut self, job: Job, limit: Duration) -> Result<Ended, Halt> {
         // The session has ended everything that the job before this one had started.
         self.copy_states(CopyStates::put_back_loaded).await?;
         let Some(opened) = &self.session else {
@@ -531,9 +652,24 @@ impl<'a> Lane<'a> {
         Ok(good >= upto)
     }
 
+    /// Closes the session and the waiting process. The lane can be used again.
     pub async fn close(&mut self) {
+        self.close_session().await;
+        self.close_warm().await;
+    }
+
+    pub async fn close_session(&mut self) {
         if let Some(opened) = self.session.take() {
             let closed = opened.session.close_or_stop(&self.env.stop).await;
+            if let Err(SessionError::StillRunning { processes }) = closed {
+                self.env.left.lock().unwrap().extend(processes);
+            }
+        }
+    }
+
+    pub async fn close_warm(&mut self) {
+        if let Some(warm) = self.warm.take() {
+            let closed = warm.close_or_stop(&self.env.stop).await;
             if let Err(SessionError::StillRunning { processes }) = closed {
                 self.env.left.lock().unwrap().extend(processes);
             }

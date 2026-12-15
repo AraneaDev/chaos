@@ -21,6 +21,11 @@ impl Process {
         Some(Process { pid, start })
     }
 
+    /// Whether it is there and has not ended.
+    pub fn runs(self) -> bool {
+        system::info(self.pid).is_some_and(|info| info.start == self.start && !info.ended)
+    }
+
     pub(super) fn kill(self) {
         self.signal(libc::SIGKILL);
     }
@@ -236,10 +241,14 @@ fn runs(processes: &Processes, process: Process) -> bool {
 /// Ends these processes, everything in the groups of `leaders`, and everything that was
 /// started with `folder` in its environment. For when the process that kept track of them is
 /// gone. Returns what is still there. Blocking.
+///
+/// `warm` is for a process that was forked from a waiting one: its folder, which what was
+/// forked below it still has in its environment, and the waiting process, which stays.
 pub(crate) fn end_strays(
     processes: &[Process],
     leaders: &[Process],
     folder: &std::path::Path,
+    warm: Option<(&std::path::Path, Process)>,
 ) -> Vec<Process> {
     let of_group = |info: &Info, all: &Processes| {
         leaders.iter().any(|leader| {
@@ -250,7 +259,12 @@ pub(crate) fn end_strays(
     };
     let add = |found: &mut HashSet<Process>, all: &Processes| {
         for (&pid, info) in all {
-            let named = || system::has_in_environment(pid, folder);
+            let forked = || {
+                warm.is_some_and(|(folder, waiting)| {
+                    pid != waiting.pid && system::has_in_environment(pid, folder)
+                })
+            };
+            let named = || system::has_in_environment(pid, folder) || forked();
             if pid > 1 && pid != own_id() && !info.ended && (of_group(info, all) || named()) {
                 let start = info.start;
                 found.insert(Process { pid, start });

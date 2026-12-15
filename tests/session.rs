@@ -7,7 +7,7 @@ use chaos::project::Project;
 use chaos::python::find::{FindOptions, find_mutants};
 use chaos::python::instrument::{Instrumented, instrument};
 use chaos::python::session::{
-    Job, JobEnd, JobResult, Session, SessionError, TestResult, Unfinished,
+    Job, JobEnd, JobResult, Session, SessionError, TestResult, Unfinished, Warm, WarmStart,
 };
 use chaos::sandbox::Sandbox;
 use std::collections::BTreeMap;
@@ -1159,18 +1159,36 @@ async fn holds_a_session() {
     let world = files.world();
     println!("\nfolder {}", world.repo.parent().unwrap().display());
     let pids = world.sandboxed("pids");
+    let warm = if moment == "warm" {
+        Some(world.warm().await)
+    } else {
+        None
+    };
+    let waiting = warm.as_ref().map(|warm| format!(" {}", warm.pid()));
     tokio::join!(
         async {
-            let session = world.start().await;
+            let session = match &warm {
+                Some(warm) => world.fork(warm, 0).await,
+                None => world.start().await,
+            };
             end_of(&session, 0, &["test_endless"]).await;
         },
-        async { println!("pids {}", wait_for_file(&pids).await.trim()) }
+        async {
+            let pids = wait_for_file(&pids).await;
+            println!("pids {}{}", pids.trim(), waiting.unwrap_or_default());
+        }
     );
 }
 
 #[tokio::test]
 async fn kill_dash_nine_during_a_job_leaves_nothing_running() {
     kill_dash_nine("job", 4).await;
+}
+
+#[tokio::test]
+async fn kill_dash_nine_with_a_waiting_process_leaves_nothing_running() {
+    // The four of a job in a forked session, and the waiting process.
+    kill_dash_nine("warm", 5).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -2302,6 +2320,163 @@ async fn cost_of_200_small_jobs() {
         println!("200 jobs, {side_by_side} at a time: {:?}", began.elapsed());
     }
     session.close().await;
+}
+
+// --- Sessions forked from a waiting process --------------------------------------------
+
+impl World {
+    /// A waiting process with the modules that a session with nothing active imported.
+    async fn warm(&self) -> Warm {
+        let usual = self.start().await;
+        let modules = usual
+            .imported_modules()
+            .expect("a session notes its modules");
+        usual.close().await;
+        let stop = CancellationToken::new();
+        let (p, s, i) = (&self.project, &self.sandbox, &self.instrumented);
+        match Warm::start(p, s, i, &modules, stop, |_| {}).await {
+            Ok(WarmStart::Ready(warm)) => *warm,
+            Ok(WarmStart::Unusable(why)) => panic!("unusable: {why}"),
+            Ok(WarmStart::Failed(why)) => panic!("failed: {why}"),
+            Ok(WarmStart::Stopped) => panic!("stopped"),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    async fn fork(&self, warm: &Warm, active: u32) -> Session {
+        let (p, s, i) = (&self.project, &self.sandbox, &self.instrumented);
+        let files = [PathBuf::from("tests")];
+        let stop = CancellationToken::new();
+        match Session::fork_and_tell(warm, p, s, i, (&files, active), stop, |_| {}).await {
+            Ok(session) => session,
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+/// What a result says about the code, without times.
+#[cfg(target_os = "linux")]
+fn reach(result: &JobResult) -> Vec<(String, bool, Vec<u32>)> {
+    let tests = result.tests.iter();
+    let mut all: Vec<_> = tests
+        .map(|t| (t.id.clone(), t.passed, t.reached.clone()))
+        .collect();
+    all.push(("loading".to_string(), true, result.loading.clone()));
+    all
+}
+
+#[cfg(target_os = "linux")]
+fn parent_of(pid: i32) -> i32 {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let fields: Vec<&str> = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .collect();
+    fields[1].parse().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn session_forked_from_a_waiting_process_gives_the_same_results() {
+    let world = Files::basic().world();
+    let constant = world.ids_in("<module>")[0];
+    let usual = world.start().await;
+    let expected = reach(&run(&usual, 0, &[]).await);
+    usual.close().await;
+
+    let warm = world.warm().await;
+    let session = world.fork(&warm, 0).await;
+    assert_eq!(parent_of(session.pytest()), warm.pid(), "it was forked");
+    assert_eq!(reach(&run(&session, 0, &[]).await), expected);
+    let first = session.pytest();
+    session.close().await;
+    wait_until_gone(&[first]).await;
+
+    // A mutant that works while the project loads is switched on in the forked session.
+    let session = world.fork(&warm, constant).await;
+    assert_eq!(failed(&run(&session, constant, &[]).await), ["test_tax"]);
+    session.close().await;
+    let pid = warm.pid();
+    warm.close_or_stop(&CancellationToken::new()).await.unwrap();
+    assert!(!alive(pid));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn killed_forked_session_leaves_nothing_running() {
+    let world = Files::with_tests(ENDLESS).world();
+    let warm = world.warm().await;
+    let session = world.fork(&warm, 0).await;
+    let path = world.sandboxed("pids");
+    let (end, pids) = tokio::join!(end_of(&session, 0, &["test_endless"]), async {
+        let pids = numbers(&wait_for_file(&path).await);
+        // SAFETY: a plain system call on a process this test has started.
+        unsafe { libc::kill(pids[0], libc::SIGKILL) };
+        pids
+    });
+    assert!(matches!(end, JobEnd::Failed { .. }), "{end:?}");
+    session.close().await;
+    assert!(alive(warm.pid()), "the waiting process stays");
+    assert!(!pids[2..].iter().any(|&pid| alive(pid)));
+    wait_until_gone(&pids).await;
+    warm.close_or_stop(&CancellationToken::new()).await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn forked_process_of_a_killed_forked_session_is_ended() {
+    // Forked and not started anew, it has the environment of the waiting process, and
+    // nobody is left that knows it.
+    let world = Files::with_tests(
+        r#"
+import os, threading, time
+import shop.cart
+
+def test_endless():
+    read, write = os.pipe()
+    if os.fork() == 0:
+        os.setsid()
+        if os.fork() == 0:
+            os.write(write, str(os.getpid()).encode())
+            time.sleep(600)
+        os._exit(0)
+    os.wait()
+    with open("pids.new", "w") as file:
+        print(os.getppid(), os.read(read, 20).decode(), file=file)
+    os.rename("pids.new", "pids")
+    threading.Event().wait()
+"#,
+    )
+    .world();
+    let warm = world.warm().await;
+    let session = world.fork(&warm, 0).await;
+    let path = world.sandboxed("pids");
+    let (end, pids) = tokio::join!(end_of(&session, 0, &["test_endless"]), async {
+        let pids = numbers(&wait_for_file(&path).await);
+        // SAFETY: a plain system call on a process this test has started.
+        unsafe { libc::kill(pids[0], libc::SIGKILL) };
+        pids
+    });
+    assert!(matches!(end, JobEnd::Failed { .. }), "{end:?}");
+    session.close().await;
+    assert!(
+        !alive(pids[1]),
+        "the forked process is ended with the session"
+    );
+    warm.close_or_stop(&CancellationToken::new()).await.unwrap();
+}
+
+#[tokio::test]
+async fn dropped_waiting_process_leaves_nothing_running() {
+    let world = Files::basic().world();
+    let warm = world.warm().await;
+    let session = world.fork(&warm, 0).await;
+    let pids = [warm.pid(), session.pytest()];
+    drop(session);
+    drop(warm);
+    wait_until_gone(&pids).await;
 }
 
 /// Runs futures side by side, in the order of the list.

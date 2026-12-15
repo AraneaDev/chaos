@@ -91,6 +91,11 @@ impl Waiting {
     pub fn memory(&self) -> u64 {
         self.memory
     }
+
+    /// How many processes it had started and kept running.
+    pub fn helpers(&self) -> usize {
+        self.helpers.as_ref().map_or(0, HashSet::len)
+    }
 }
 
 /// A place among what runs, until it is dropped.
