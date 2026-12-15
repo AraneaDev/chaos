@@ -56,10 +56,19 @@ pub enum SetupError {
     #[error("{} is not a regular file, so Chaos will not read it.", .0.display())]
     NotRegularFile(PathBuf),
     #[error(
-        "{} cannot be audited because no folder is allowed. By default Chaos allows only the git root of the folder you start it in, and never your home folder, a parent of it, or /. Set `allowed_folders` in your own settings file ({config}), for example allowed_folders = [\"~/code\"].",
+        "{} cannot be audited because no folder is allowed. By default Chaos allows only the git root of the folder you start it in, or that folder outside git, and never /, your home folder or a parent of it, a system temporary folder or a folder of another user. Set `allowed_folders` in your own settings file ({config}), for example allowed_folders = [\"~/code\"].",
         .file.display()
     )]
     NoAllowedFolder { file: PathBuf, config: String },
+    #[error(
+        "{} cannot be audited: its project would be {}, and Chaos never copies that folder, because {why}. Move the file into a project folder.",
+        .file.display(), .folder.display()
+    )]
+    FolderTooWide {
+        file: PathBuf,
+        folder: PathBuf,
+        why: &'static str,
+    },
     #[error("{} is a broken link: what it points to does not exist.", .0.display())]
     BrokenLink(PathBuf),
     #[error("{} is not a Python file. Chaos audits files that end in .py.", .0.display())]
@@ -125,13 +134,108 @@ pub struct Environment {
     pub fallback_python: Option<PathBuf>,
 }
 
-/// The nearest folder at or above `start` that holds `.git`, a folder, or a file in a
-/// worktree. Git itself is never started.
+/// The nearest folder at or above `start` that holds a real git repository: a `.git`
+/// folder with `HEAD` in it, or a `.git` file that starts with `gitdir:` as in a worktree.
+/// An empty `.git` left by something else is no repository and is passed over. Git itself
+/// is never started.
 pub(crate) fn git_root(start: &Path) -> Option<PathBuf> {
     start
         .ancestors()
-        .find(|dir| dir.join(".git").exists())
+        .find(|dir| is_repository(&dir.join(".git")))
         .map(Path::to_path_buf)
+}
+
+fn is_repository(dot_git: &Path) -> bool {
+    match fs::metadata(dot_git) {
+        Ok(meta) if meta.is_dir() => dot_git.join("HEAD").is_file(),
+        Ok(meta) if meta.is_file() => {
+            let mut start = [0u8; 7];
+            fs::File::open(dot_git)
+                .and_then(|mut f| f.read_exact(&mut start))
+                .is_ok()
+                && &start == b"gitdir:"
+        }
+        _ => false,
+    }
+}
+
+/// The `.git` entries between `start` and `top` that are no repository, for the report.
+fn stray_git_entries(start: &Path, top: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    for dir in start.ancestors() {
+        let dot_git = dir.join(".git");
+        if fs::symlink_metadata(&dot_git).is_ok() && !is_repository(&dot_git) {
+            found.push(dot_git);
+        }
+        if dir == top {
+            break;
+        }
+    }
+    found
+}
+
+/// Folders that hold far more than one project, so Chaos never copies everything below
+/// them and never allows them by default: `/`, the home folder and its parents, the
+/// system temporary folders, and folders of another user.
+pub(crate) struct WideFolders {
+    /// `None` when the home folder is not known: then no folder can be called safe.
+    home: Option<PathBuf>,
+    temp: Vec<PathBuf>,
+    uid: u32,
+}
+
+impl WideFolders {
+    /// For this process, with the home folder as given (already from `HOME` or the user
+    /// database).
+    pub(crate) fn with_home(home: Option<&Path>) -> WideFolders {
+        let mut temp: Vec<PathBuf> = [
+            Some(PathBuf::from("/tmp")),
+            Some(PathBuf::from("/var/tmp")),
+            std::env::var_os("TMPDIR").map(PathBuf::from),
+            Some(std::env::temp_dir()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|p| p.is_absolute())
+        .filter_map(|p| p.canonicalize().ok())
+        .collect();
+        temp.dedup();
+        WideFolders {
+            home: home.and_then(|h| h.canonicalize().ok()),
+            temp,
+            // SAFETY: geteuid cannot fail and touches no memory of ours.
+            uid: unsafe { libc::geteuid() },
+        }
+    }
+
+    /// For this process, with the home folder from `HOME`, else the user database.
+    pub(crate) fn of_this_process() -> WideFolders {
+        let home = crate::config::home_folder().or_else(crate::config::passwd_home);
+        WideFolders::with_home(home.as_deref())
+    }
+
+    /// Why `folder` (a real path) is too wide, or `None` when it is not.
+    pub(crate) fn why(&self, folder: &Path) -> Option<&'static str> {
+        use std::os::unix::fs::MetadataExt;
+        if folder.parent().is_none() {
+            return Some("it is /");
+        }
+        match &self.home {
+            None => return Some("the home folder is not known, so no folder can be called safe"),
+            Some(home) if home.starts_with(folder) => {
+                return Some("it is your home folder or a folder above it");
+            }
+            Some(_) => {}
+        }
+        if self.temp.iter().any(|t| t == folder) {
+            return Some("it is a system temporary folder");
+        }
+        match fs::metadata(folder) {
+            Ok(meta) if meta.uid() == self.uid => None,
+            Ok(_) => Some("it belongs to another user"),
+            Err(_) => Some("it cannot be read"),
+        }
+    }
 }
 
 /// Where a file sits: checked against the allowed folders, nothing of the project read.
@@ -143,11 +247,22 @@ pub struct Location {
     pub root: PathBuf,
     /// Everything below this folder is copied to the sandbox.
     pub copy_root: PathBuf,
+    /// What was decided about the folders that the person should know, one sentence each.
+    pub notes: Vec<String>,
 }
 
 /// Checks the file against the allowed folders and finds the project folders. Only paths
 /// are looked at here, so nothing from the project is read before this has said yes.
 pub fn locate(file: &Path, user: &UserSettings) -> Result<Location, SetupError> {
+    locate_with(file, user, &WideFolders::of_this_process())
+}
+
+/// As `locate`, with the too-wide folders given, so tests can name a home folder.
+pub(crate) fn locate_with(
+    file: &Path,
+    user: &UserSettings,
+    wide: &WideFolders,
+) -> Result<Location, SetupError> {
     let real = real_python_file(file)?;
     // Entries that cannot be resolved are dropped, so an empty or relative path can
     // never match anything.
@@ -183,19 +298,56 @@ pub fn locate(file: &Path, user: &UserSettings) -> Result<Location, SetupError> 
             }
         })?;
     let file_dir = real.parent().unwrap_or(&real);
-    let git = git_root(file_dir);
-    let git_usable = git
-        .as_ref()
-        .filter(|g| allowed.iter().any(|a| g.starts_with(a)));
+    let mut notes = vec![];
+    let git = git_root(file_dir).filter(|g| allowed.iter().any(|a| g.starts_with(a)));
+    let git_usable = git.as_ref().filter(|g| match wide.why(g) {
+        None => true,
+        Some(why) => {
+            notes.push(format!(
+                "The git repository at {} is not used as the project, because {why}.",
+                g.display()
+            ));
+            false
+        }
+    });
+    for stray in stray_git_entries(file_dir, git_usable.map_or(boundary, |g| g.as_path())) {
+        notes.push(format!(
+            "{} is not a git repository (no HEAD, and no gitdir line), so Chaos ignored it.",
+            stray.display()
+        ));
+    }
     // A project file above the repository belongs to something else, and would pull every
     // sibling project into the copy.
     let found = project_file_dir(file_dir, git_usable.map_or(boundary, |g| g.as_path()));
-    let (root, copy_root) = match (found, git_usable) {
+    let (mut root, mut copy_root) = match (found, git_usable) {
         (Some(found), Some(git)) if found.starts_with(git) => (found, git.clone()),
         (Some(found), _) => (found.clone(), found),
         (None, Some(git)) => (git.clone(), git.clone()),
         (None, None) => (file_dir.to_path_buf(), file_dir.to_path_buf()),
     };
+    // The project file can sit in the home folder or in /tmp itself. Then only the audited
+    // file's folder is copied, and when that is too wide as well, nothing is.
+    if let Some(why) = wide.why(&copy_root) {
+        let narrower = [root.clone(), file_dir.to_path_buf()]
+            .into_iter()
+            .find(|dir| dir.starts_with(&copy_root) && wide.why(dir).is_none());
+        let Some(narrower) = narrower else {
+            return Err(SetupError::FolderTooWide {
+                file: real.clone(),
+                folder: copy_root,
+                why,
+            });
+        };
+        notes.push(format!(
+            "Only {} is copied, not {}, because {why}.",
+            narrower.display(),
+            copy_root.display()
+        ));
+        if !root.starts_with(&narrower) {
+            root = narrower.clone();
+        }
+        copy_root = narrower;
+    }
     if is_test_file(&real) {
         let shown = real.strip_prefix(&root).unwrap_or(&real);
         return Err(SetupError::TestFile(shown.display().to_string()));
@@ -204,6 +356,7 @@ pub fn locate(file: &Path, user: &UserSettings) -> Result<Location, SetupError> 
         file: real,
         root,
         copy_root,
+        notes,
     })
 }
 

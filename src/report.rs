@@ -150,6 +150,9 @@ pub struct Report {
     pub not_reached_mutants: Vec<Unreached>,
     /// Set when the copy of the project could not be deleted: where it is still.
     pub sandbox_left_behind: Option<String>,
+    /// What Chaos decided about the project's folders that you should know, such as a
+    /// folder it would not copy. One sentence each.
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -327,6 +330,7 @@ impl Report {
             survivors_hidden: survived - shown,
             not_reached_mutants,
             sandbox_left_behind: None,
+            notes: vec![],
         }
     }
 
@@ -399,6 +403,9 @@ impl Report {
     }
 
     fn extra_lines(&self, out: &mut String) {
+        for note in &self.notes {
+            let _ = writeln!(out, "{note}");
+        }
         if let Some(path) = &self.sandbox_left_behind {
             let _ = writeln!(
                 out,
@@ -590,7 +597,24 @@ mod tests {
             survivors_hidden: 9,
             not_reached_mutants: Vec::new(),
             sandbox_left_behind: None,
+            notes: vec![],
         }
+    }
+
+    #[test]
+    fn notes_are_in_the_text_and_the_data() {
+        let mut report = full();
+        report.notes = vec!["Only /a/b is copied, not /a, because it is /.".into()];
+        assert!(
+            report.text().contains("Only /a/b is copied, not /a"),
+            "{}",
+            report.text()
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["notes"][0],
+            "Only /a/b is copied, not /a, because it is /."
+        );
     }
 
     #[test]

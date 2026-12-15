@@ -173,6 +173,9 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
     }
     match result {
         Ok(report) => {
+            for note in &report.notes {
+                eprintln!("chaos: {note}");
+            }
             let text = if args.json {
                 match serde_json::to_string_pretty(&report) {
                     Ok(json) => json + "\n",

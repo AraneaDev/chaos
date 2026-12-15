@@ -1,7 +1,7 @@
 //! `chaos.toml` and the user's own settings file.
 
 use crate::mutant::Mutator;
-use crate::project::{SetupError, git_root};
+use crate::project::{SetupError, WideFolders, git_root};
 use serde::Deserialize;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -354,9 +354,11 @@ fn load_user_settings_with(
     })
 }
 
-/// Without a setting only the repository the user works in is open to Chaos. A folder
-/// that is `/`, the home folder or a parent of it would open far more than a repository,
-/// so then nothing is allowed until the user's file says what is.
+/// Without a setting only the repository the user works in is open to Chaos, or the
+/// working folder when that is in no repository. A folder that is too wide (`/`, the home
+/// folder or a parent of it, a system temporary folder, another user's folder) would open
+/// far more than a project: a repository like that is passed over for the working folder,
+/// and when that is too wide as well, nothing is allowed until the user's file says what is.
 fn default_user_settings(
     working_dir: &Path,
     home: Option<&Path>,
@@ -368,14 +370,17 @@ fn default_user_settings(
             file: working_dir.to_path_buf(),
             source,
         })?;
-    let folder = git_root(&real).unwrap_or(real);
     // With no home folder to compare against, nothing can be called safe.
     let home = home
         .and_then(|h| h.canonicalize().ok())
         .or_else(|| lookup().and_then(|h| h.canonicalize().ok()));
-    let too_wide = folder.parent().is_none() || home.is_none_or(|h| h.starts_with(&folder));
+    let wide = WideFolders::with_home(home.as_deref());
+    let folder = git_root(&real)
+        .into_iter()
+        .chain([real])
+        .find(|folder| wide.why(folder).is_none());
     Ok(UserSettings {
-        allowed_folders: if too_wide { vec![] } else { vec![folder] },
+        allowed_folders: folder.into_iter().collect(),
         allow_project_commands: false,
     })
 }

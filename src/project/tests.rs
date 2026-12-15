@@ -100,6 +100,7 @@ fn message(result: Result<Project, SetupError>) -> String {
 fn finds_root_by_project_file_and_copy_root_by_git() {
     let f = Fixture::new();
     fs::create_dir_all(f.base.join("repo/.git")).unwrap();
+    fs::write(f.base.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
     f.write("repo/service/pyproject.toml", "");
     let file = f.write("repo/service/pkg/mod.py", "x = 1\n");
     let project = f.open(&file, &f.allow("repo")).unwrap();
@@ -133,6 +134,7 @@ fn every_kind_of_project_file_alone_makes_a_root() {
         // Without the file the answer would be the git root, so only the file explains it.
         let f = Fixture::new();
         fs::create_dir_all(f.base.join("repo/.git")).unwrap();
+        fs::write(f.base.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
         f.write(&format!("repo/svc/{name}"), "");
         let file = f.write("repo/svc/deep/er/a.py", "");
         let project = f.open(&file, &f.allow("repo")).unwrap();
@@ -157,6 +159,7 @@ fn nearest_project_file_wins() {
 fn a_narrower_allowed_folder_does_not_change_the_root() {
     let f = Fixture::new();
     fs::create_dir_all(f.base.join("repo/.git")).unwrap();
+    fs::write(f.base.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
     f.write("repo/service/pyproject.toml", "");
     let file = f.write("repo/service/pkg/a.py", "");
     let wide = f.open(&file, &f.allow("repo")).unwrap();
@@ -174,6 +177,7 @@ fn a_narrower_allowed_folder_does_not_change_the_root() {
 fn without_a_project_file_root_is_the_git_root() {
     let f = Fixture::new();
     fs::create_dir_all(f.base.join("repo/.git")).unwrap();
+    fs::write(f.base.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let file = f.write("repo/pkg/a.py", "");
     let project = f.open(&file, &f.allow("repo")).unwrap();
     assert_eq!(project.root, f.base.join("repo"));
@@ -193,6 +197,7 @@ fn without_a_project_file_or_git_root_is_the_files_folder() {
 fn copy_root_is_never_wider_than_an_allowed_folder() {
     let f = Fixture::new();
     fs::create_dir_all(f.base.join("repo/.git")).unwrap();
+    fs::write(f.base.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
     f.write("repo/service/pyproject.toml", "");
     let file = f.write("repo/service/a.py", "");
     let project = f.open(&file, &f.allow("repo/service")).unwrap();
@@ -205,6 +210,7 @@ fn a_project_file_above_the_allowed_folder_is_not_used() {
     let f = Fixture::new();
     f.write("pyproject.toml", "");
     fs::create_dir_all(f.base.join("repo/.git")).unwrap();
+    fs::write(f.base.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let file = f.write("repo/pkg/a.py", "");
     let project = f.open(&file, &f.allow("repo/pkg")).unwrap();
     assert_eq!(project.root, f.base.join("repo/pkg"));
@@ -288,6 +294,7 @@ fn conftest_is_refused() {
 fn finds_venv_below_the_git_root() {
     let f = Fixture::new();
     fs::create_dir_all(f.base.join("repo/.git")).unwrap();
+    fs::write(f.base.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
     f.write("repo/service/pyproject.toml", "");
     let venv = fake_python(
         &f.base.join("repo/.venv/bin"),
@@ -306,6 +313,7 @@ fn finds_venv_below_the_git_root() {
 fn venv_in_root_beats_venv_in_copy_root() {
     let f = Fixture::new();
     fs::create_dir_all(f.base.join("repo/.git")).unwrap();
+    fs::write(f.base.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
     f.write("repo/service/pyproject.toml", "");
     fake_python(
         &f.base.join("repo/.venv/bin"),
@@ -675,8 +683,91 @@ fn a_stray_project_file_above_the_git_root_is_not_used() {
     let f = Fixture::new();
     f.write("code/pyproject.toml", "");
     fs::create_dir_all(f.base.join("code/repo/.git")).unwrap();
+    fs::write(f.base.join("code/repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let file = f.write("code/repo/pkg/a.py", "");
     let project = f.open(&file, &f.allow("code")).unwrap();
     assert_eq!(project.root, f.base.join("code/repo"));
     assert_eq!(project.copy_root, f.base.join("code/repo"));
+}
+
+#[test]
+fn a_project_file_in_the_home_folder_copies_only_the_file_folder() {
+    let f = Fixture::new();
+    f.write("home/pyproject.toml", "");
+    let file = f.write("home/scripts/tool.py", "x = 1\n");
+    let wide = WideFolders::with_home(Some(&f.base.join("home")));
+    let location = locate_with(&file, &f.allow("home"), &wide).unwrap();
+    assert_eq!(location.copy_root, f.base.join("home/scripts"));
+    assert_eq!(location.root, f.base.join("home/scripts"));
+    let notes = location.notes.join("\n");
+    assert!(notes.contains("Only "), "{notes}");
+    assert!(notes.contains("your home folder"), "{notes}");
+}
+
+#[test]
+fn a_file_directly_in_the_home_folder_is_refused() {
+    let f = Fixture::new();
+    let file = f.write("home/tool.py", "x = 1\n");
+    let wide = WideFolders::with_home(Some(&f.base.join("home")));
+    let text = locate_with(&file, &f.allow("home"), &wide)
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains("Chaos never copies that folder"), "{text}");
+}
+
+#[test]
+fn a_git_repository_that_is_the_home_folder_is_not_the_copy_root() {
+    let f = Fixture::new();
+    f.write("home/.git/HEAD", "ref: refs/heads/main\n");
+    f.write("home/code/proj/pyproject.toml", "");
+    let file = f.write("home/code/proj/mod.py", "x = 1\n");
+    let wide = WideFolders::with_home(Some(&f.base.join("home")));
+    let location = locate_with(&file, &f.allow("home"), &wide).unwrap();
+    assert_eq!(location.copy_root, f.base.join("home/code/proj"));
+    let notes = location.notes.join("\n");
+    assert!(notes.contains("is not used as the project"), "{notes}");
+}
+
+#[test]
+fn a_stray_git_folder_is_named_in_the_notes() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.base.join("outer/.git")).unwrap();
+    f.write("outer/proj/pyproject.toml", "");
+    let file = f.write("outer/proj/mod.py", "x = 1\n");
+    let location = locate(&file, &f.allow("outer")).unwrap();
+    assert_eq!(location.copy_root, f.base.join("outer/proj"));
+    let notes = location.notes.join("\n");
+    assert!(notes.contains("is not a git repository"), "{notes}");
+}
+
+#[test]
+fn wide_folders_are_root_home_parents_and_temp() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.base.join("home/code")).unwrap();
+    let wide = WideFolders::with_home(Some(&f.base.join("home")));
+    assert!(wide.why(Path::new("/")).is_some());
+    assert!(wide.why(&f.base.join("home")).is_some());
+    assert!(wide.why(&f.base).is_some());
+    let tmp = Path::new("/tmp").canonicalize().unwrap();
+    assert!(wide.why(&tmp).is_some());
+    assert_eq!(wide.why(&f.base.join("home/code")), None);
+    // Unknown home: nothing can be called safe.
+    let blind = WideFolders::with_home(None);
+    assert!(blind.why(&f.base.join("home/code")).is_some());
+}
+
+#[test]
+fn a_folder_of_another_user_is_wide() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    fs::create_dir_all(f.base.join("home")).unwrap();
+    let wide = WideFolders::with_home(Some(&f.base.join("home")));
+    // /usr belongs to root on Linux and macOS, and is no parent of the test's home.
+    assert_eq!(
+        wide.why(Path::new("/usr")),
+        Some("it belongs to another user")
+    );
 }

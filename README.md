@@ -64,7 +64,7 @@ Other clients take the same command in their config:
 { "mcpServers": { "chaos": { "command": "chaos", "args": ["mcp"] } } }
 ```
 
-The server runs in the folder your client starts it in, and a relative `file` is resolved from there. The allowed folders are the same as for `chaos audit`: without `allowed_folders` in your settings file, only the git root of that folder.
+The server runs in the folder your client starts it in, and a relative `file` is resolved from there. The allowed folders are the same as for `chaos audit`: without `allowed_folders` in your settings file, only the git root of that folder, or the folder itself outside git.
 
 The tool is called `audit`. Its inputs use the same limits as the command line:
 
@@ -113,7 +113,9 @@ allowed_folders = ["~/code"]
 allow_project_commands = false
 ```
 
-Without `allowed_folders`, Chaos only allows the git root of the folder you start it in, and never your home folder or `/`.
+Without `allowed_folders`, Chaos only allows the git root of the folder you start it in, or that folder itself outside git.
+
+Some folders hold far more than one project, so Chaos never copies everything below them and never allows them by default: `/`, your home folder and the folders above it, the system temporary folders (`/tmp`, `/var/tmp`, `$TMPDIR`) and folders of another user. A `.git` only counts when it is a real repository: a folder with `HEAD`, or a file that starts with `gitdir:`. When the repository or the folder with the project file is one of those wide folders, Chaos copies only the folder of the audited file and says so in the report and on stderr.
 
 ## Limits
 

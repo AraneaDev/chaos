@@ -94,6 +94,7 @@ pub async fn audit(
     // The limit covers everything, so the clock starts here.
     let began = Instant::now();
     let location = locate(&request.file, user)?;
+    let notes = location.notes.clone();
     let mut settings = load_settings(&location.root)?;
     if let Some(strings) = request.strings {
         settings.strings = strings;
@@ -160,7 +161,9 @@ pub async fn audit(
     if found.mutants.is_empty() {
         // Nothing to switch, so there is nothing to copy or run.
         progress(Progress { done: 0, total: 0 });
-        return Ok(Report::build(&facts!(None, &[], began.elapsed().as_secs())));
+        let mut report = Report::build(&facts!(None, &[], began.elapsed().as_secs()));
+        report.notes = notes;
+        return Ok(report);
     }
 
     let sandbox = blocking({
@@ -207,6 +210,7 @@ pub async fn audit(
     match (outcome, sandbox.delete()) {
         (Ok(mut report), left) => {
             report.sandbox_left_behind = left.map(|folder| folder.display().to_string());
+            report.notes = notes;
             Ok(report)
         }
         (Err(error), Some(folder)) => Err(AuditError::CopyLeft {
