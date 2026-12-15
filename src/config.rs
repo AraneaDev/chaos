@@ -22,8 +22,18 @@ pub struct Settings {
     /// Relative to the project root: copied in a git repository although git ignores them.
     pub copy_also: Vec<String>,
     /// Sessions for mutants that work while the file loads are forked from a process that
-    /// has imported the installed modules. No setting of its own: off only to compare.
-    pub warm_start: bool,
+    /// has imported the installed modules. No setting of its own: the others only to compare
+    /// and to test.
+    pub warm_start: WarmStart,
+}
+
+/// When sessions are forked from a process that has imported the installed modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmStart {
+    Never,
+    /// When its import time says that it saves more than its check costs.
+    WhenItPays,
+    Always,
 }
 
 impl Default for Settings {
@@ -39,7 +49,7 @@ impl Default for Settings {
             max_survivors: 20,
             python: None,
             copy_also: Vec::new(),
-            warm_start: true,
+            warm_start: WarmStart::WhenItPays,
         }
     }
 }

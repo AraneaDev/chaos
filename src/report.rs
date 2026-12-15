@@ -143,6 +143,8 @@ pub struct Report {
     pub one_worker_reason: Option<String>,
     /// Why each mutant that works while loading got a new pytest after all.
     pub warm_off: Option<String>,
+    /// Packages that the process for those sessions did not import ahead.
+    pub warm_left_out: Vec<String>,
     /// The survivors that are shown, worst first.
     pub survivors: Vec<Survivor>,
     /// Survivors that are not in `survivors`, because of `max_survivors`.
@@ -329,6 +331,7 @@ impl Report {
             workers: results.map_or(0, |r| r.workers),
             one_worker_reason: results.and_then(|r| r.one_worker_reason.map(str::to_string)),
             warm_off: results.and_then(|r| r.warm_off.map(str::to_string)),
+            warm_left_out: results.map_or_else(Vec::new, |r| r.warm_left_out.clone()),
             survivors,
             survivors_hidden: survived.saturating_sub(shown),
             not_reached_mutants,
@@ -467,6 +470,14 @@ impl Report {
             let _ = writeln!(
                 out,
                 "Started pytest anew for each mutant that works while the file loads: {why}."
+            );
+        }
+        if !self.warm_left_out.is_empty() {
+            let _ = writeln!(
+                out,
+                "Not imported ahead for mutants that work while the file loads, as they start \
+                 a thread, keep a file open or need a package that does: {}.",
+                self.warm_left_out.join(", ")
             );
         }
         if self.score.is_none() {
@@ -608,6 +619,7 @@ mod tests {
             workers: 1,
             one_worker_reason: None,
             warm_off: None,
+            warm_left_out: Vec::new(),
             survivors: vec![survivor(
                 42,
                 Mutator::Boundary,
@@ -718,6 +730,24 @@ Survived, worst first (10 of 10):
         report.not_scored.total = 21;
         let text = report.text();
         assert!(text.contains("Partial: stopped at the time limit, 14 mutants not run.\n"));
+    }
+
+    #[test]
+    fn packages_left_out_of_the_waiting_process_take_one_line() {
+        let mut report = full();
+        assert!(!report.text().contains("imported ahead"));
+        report.warm_left_out = vec!["numpy".to_string(), "pandas".to_string()];
+        let text = report.text();
+        let lines: Vec<&str> = (text.lines())
+            .filter(|line| line.contains("imported ahead"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Not imported ahead for mutants that work while the file loads, as they start a \
+                 thread, keep a file open or need a package that does: numpy, pandas."
+            ]
+        );
     }
 
     #[test]
@@ -854,6 +884,7 @@ Survived, worst first (10 of 10):
             confirm_jobs: 0,
             warm_sessions: 0,
             warm_off: None,
+            warm_left_out: Vec::new(),
         };
         let report = Report::build(&Facts {
             file: "a.py".into(),
@@ -903,6 +934,7 @@ Survived, worst first (10 of 10):
             confirm_jobs: 0,
             warm_sessions: 0,
             warm_off: None,
+            warm_left_out: Vec::new(),
         };
         let report = Report::build(&Facts {
             file: "a.py".into(),

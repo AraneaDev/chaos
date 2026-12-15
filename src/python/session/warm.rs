@@ -13,7 +13,7 @@ use crate::project::Project;
 use crate::python::instrument::Instrumented;
 use crate::sandbox::Sandbox;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -36,7 +36,14 @@ pub mod unusable {
         "a module the tests import starts a thread, and such a process cannot be forked safely";
     pub const PROCESSES: &str = "a module the tests import starts a process";
     pub const AUDITED: &str = "the audited file is loaded together with the installed modules";
+    pub const FILES: &str = "a session left files in the temporary folder of the process that \
+         had imported the installed modules";
+    pub const AGAIN: &str = "a module the tests import did something else when it was imported \
+         again";
 }
+
+/// What a fork gets back when a session before it left files where the next would see them.
+pub const LEFT_FILES: &str = "files";
 
 /// How starting it went.
 pub enum WarmStart {
@@ -52,15 +59,20 @@ pub enum WarmStart {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Message {
-    /// With how many modules it has imported.
-    Ready(serde::de::IgnoredAny),
+    Ready(Ready),
     Unusable(String),
     Started(libc::pid_t),
     Failed(String),
-    Ended {
-        pid: libc::pid_t,
-        status: String,
-    },
+    Ended { pid: libc::pid_t, status: String },
+}
+
+#[derive(Debug, Deserialize)]
+struct Ready {
+    /// Processor time of the imports.
+    seconds: f64,
+    /// Packages left out, with the reason.
+    #[serde(default)]
+    left_out: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -88,6 +100,11 @@ struct Replies {
 }
 
 pub struct Warm {
+    /// Processor time it took to import, which each forked session saves.
+    pub import_time: Duration,
+    /// Packages it has not imported: they start a thread, keep a file open or load native
+    /// code where threads cannot be seen, or need such a package. With the reason.
+    pub left_out: BTreeMap<String, String>,
     process: Pytest,
     write: tokio::sync::Mutex<OwnedWriteHalf>,
     replies: Arc<Replies>,
@@ -96,12 +113,13 @@ pub struct Warm {
 
 impl Warm {
     /// Starts the process, which imports the modules of `modules` (written by a session
-    /// with nothing active, see `Session::imported_modules`) and then waits.
+    /// with nothing active, see `Session::imported_modules`) and then waits. It leaves out
+    /// the packages of `left_out` from the start, which another one found.
     pub async fn start(
         p: &Project,
         s: &Sandbox,
         i: &Instrumented,
-        modules: &[u8],
+        (modules, left_out): (&[u8], &BTreeMap<String, String>),
         stop: CancellationToken,
         started: impl FnOnce(libc::pid_t),
     ) -> Result<WarmStart, SessionError> {
@@ -120,6 +138,10 @@ impl Warm {
         command
             .args(["-m".as_ref(), "chaos_warm".as_ref(), socket.as_os_str()])
             .arg(&listing)
+            .args(
+                (!left_out.is_empty())
+                    .then(|| serde_json::json!({"left_out": left_out, "last": false}).to_string()),
+            )
             .current_dir(s.root())
             // No job, and the folder of no session: nothing here may count for one.
             .envs(environment(s, &temporary, &folder, 0));
@@ -150,13 +172,15 @@ impl Warm {
         };
         drop(listener);
         let failed = match answer {
-            Some(Ok((lines, write, Some(Message::Ready(_))))) => {
+            Some(Ok((lines, write, Some(Message::Ready(ready))))) => {
                 let id = process.id;
                 let waiting = tokio::task::spawn_blocking(move || Waiting::look(id)).await;
                 if waiting.unwrap_or_default().helpers() == 0 {
                     let replies = Arc::new(Replies::default());
                     let reader = tokio::spawn(read(lines, Arc::clone(&replies)));
                     return Ok(WarmStart::Ready(Box::new(Warm {
+                        import_time: Duration::try_from_secs_f64(ready.seconds).unwrap_or_default(),
+                        left_out: ready.left_out,
                         process,
                         write: tokio::sync::Mutex::new(write),
                         replies,
@@ -167,6 +191,7 @@ impl Warm {
             }
             Some(Ok((_, _, Some(Message::Unusable(why))))) => WarmStart::Unusable(match &*why {
                 "threads" => unusable::THREADS,
+                "again" => unusable::AGAIN,
                 _ => unusable::AUDITED,
             }),
             _ if stop.is_cancelled() => WarmStart::Stopped,
@@ -323,6 +348,8 @@ async fn read(mut lines: Lines<BufReader<OwnedReadHalf>>, replies: Arc<Replies>)
                     tell.send_replace(Some(status));
                 }
             }
+            // Asked for a fork, after a session left files behind.
+            Message::Unusable(why) if why == LEFT_FILES => reply(Err(why)),
             Message::Ready(_) | Message::Unusable(_) => {}
         }
     }

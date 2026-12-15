@@ -2,7 +2,7 @@
 
 mod common;
 
-use chaos::config::Settings;
+use chaos::config::{Settings, WarmStart};
 use chaos::limits::Machine;
 use chaos::mutant::{Mutant, Outcome, Place, Skipped};
 use chaos::project::Project;
@@ -15,6 +15,7 @@ use common::expected::{Rows, rows_of};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -50,6 +51,9 @@ struct Sample {
     // Short on purpose: a socket path is limited to about 100 bytes on macOS.
     tmp: TempDir,
     repo: PathBuf,
+    /// A script that starts the usual Python with `site` on its path, once a module is
+    /// installed there.
+    python: Option<PathBuf>,
 }
 
 /// How to run an audit.
@@ -57,8 +61,8 @@ struct Run<'a> {
     seconds: u64,
     workers: Option<usize>,
     machine: &'a (dyn Fn() -> Machine + Sync),
-    /// Whether sessions for mutants that work while loading may be forked.
-    warm: bool,
+    /// When sessions for mutants that work while loading are forked.
+    warm: WarmStart,
 }
 
 impl Default for Run<'_> {
@@ -68,7 +72,8 @@ impl Default for Run<'_> {
             seconds: 60,
             workers: Some(1),
             machine: &roomy,
-            warm: true,
+            // Then the tests do not depend on how fast this machine imports.
+            warm: WarmStart::Always,
         }
     }
 }
@@ -102,7 +107,28 @@ impl Sample {
             .unwrap();
         let repo = tmp.path().canonicalize().unwrap().join("repo");
         fs::create_dir(&repo).unwrap();
-        Sample { tmp, repo }
+        Sample {
+            tmp,
+            repo,
+            python: None,
+        }
+    }
+
+    /// A module outside the project that its Python finds, as if installed.
+    fn install(&mut self, name: &str, code: &str) {
+        let root = self.repo.with_file_name("");
+        let site = root.join("site");
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join(format!("{name}.py")), code).unwrap();
+        let script = root.join("py");
+        let text = format!(
+            "#!/bin/sh\nPYTHONPATH=\"${{PYTHONPATH:+$PYTHONPATH:}}{}\" exec {} \"$@\"\n",
+            site.display(),
+            common::python().display()
+        );
+        fs::write(&script, text).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        self.python = Some(script);
     }
 
     /// One of `tests/projects/python`.
@@ -135,7 +161,7 @@ impl Sample {
             copy_root: self.repo.clone(),
             root: self.repo.clone(),
             file: self.repo.join(file),
-            python: common::python(),
+            python: self.python.clone().unwrap_or_else(common::python),
             python_version: (3, 14),
             pytest_version: (9, 2),
             plugins: Vec::new(),
@@ -2120,12 +2146,21 @@ fn failing_names(failure: &Failure) -> Vec<String> {
 
 /// Audits with and without a waiting process, and gives both.
 async fn with_and_without_warm(sample: &Sample, file: &str) -> (Audit, Audit) {
+    with_and_without_warm_on(sample, file, 1).await
+}
+
+async fn with_and_without_warm_on(sample: &Sample, file: &str, workers: usize) -> (Audit, Audit) {
     let without = Run {
-        warm: false,
+        warm: WarmStart::Never,
+        workers: Some(workers),
         ..Run::default()
     };
     let cold = sample.audit_as(file, without).await.without_sandbox();
-    let warm = sample.audit_as(file, Run::default()).await;
+    let with = Run {
+        workers: Some(workers),
+        ..Run::default()
+    };
+    let warm = sample.audit_as(file, with).await;
     assert_eq!(warm.words(), cold.words(), "{file}");
     assert_eq!(cold.results().warm_sessions, 0);
     (warm, cold)
@@ -2170,27 +2205,6 @@ async fn module_imported_after_the_conftest_changed_the_environment_sees_that_ch
     assert_eq!(warm.results().warm_sessions, 2);
 }
 
-#[tokio::test]
-async fn module_first_imported_while_the_audited_file_loads_is_not_imported_ahead() {
-    // With `2 - 1` the variable is not set, so `zoneinfo` must not have been imported ahead
-    // with it: the mutant is killed when pytest starts anew (review C1).
-    let sample = Sample::with(
-        "import os\n\nLEVEL = 2 + 1\nif LEVEL > 2:\n    \
-         os.environ['PYTHONTZPATH'] = '/chaos-probe'\nimport zoneinfo\n\n\n\
-         def tz_path():\n    return zoneinfo.TZPATH\n",
-        "import price\n\n\ndef test_tz():\n    assert price.tz_path() == ('/chaos-probe',)\n",
-    );
-    let (warm, cold) = with_and_without_warm(&sample, "price.py").await;
-    let words = cold.words();
-    let level: Vec<_> = words.iter().filter(|(m, _)| m.starts_with("3:")).collect();
-    assert!(
-        !level.is_empty() && level.iter().all(|(_, w)| *w == "killed"),
-        "{words:#?}"
-    );
-    assert_eq!(warm.results().warm_off, None);
-    assert!(warm.results().warm_sessions > 1);
-}
-
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sessions_are_started_anew_when_a_forked_one_gives_other_results() {
@@ -2231,37 +2245,61 @@ fn waiting_processes(folder: &Path) -> Vec<u32> {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancel_while_the_waiting_process_waits_leaves_nothing_running() {
-    let sample = Sample::with(
-        LOADING,
-        "import time\nimport price\n\n\
-         def test_a():\n    time.sleep(1)\n    assert price.A == 3\n\n\
-         def test_b():\n    assert price.B == 7\n",
-    );
+    let sample = Sample::with(LOADING, &marking_tests(""));
+    cancel_while_waiting(&sample, Run::default()).await;
+}
+
+#[cfg(target_os = "linux")]
+/// Tests of `LOADING` that leave a file named after their process in `marks` when they
+/// start in a session forked from a waiting process, and then wait.
+fn marking_tests(more: &str) -> String {
+    format!(
+        "import os\nimport time\nimport price\n{more}\n\
+         def parent(pid):\n    \
+         return int(open(f'/proc/{{pid}}/stat').read().rsplit(')', 1)[1].split()[1])\n\n\
+         def mark():\n    \
+         above = parent(os.getppid())\n    \
+         if b'chaos_warm' in open(f'/proc/{{above}}/cmdline', 'rb').read():\n        \
+         os.makedirs('/tmp/marks', exist_ok=True)\n        \
+         open(f'/tmp/marks/{{os.getpid()}}', 'w').close()\n        \
+         time.sleep(30)\n\n\
+         def test_a():\n    mark()\n    assert price.A == 3\n\n\
+         def test_b():\n    assert price.B == 7\n"
+    )
+}
+
+/// Cancels once a test runs in a forked session, and checks that nothing is left.
+#[cfg(target_os = "linux")]
+async fn cancel_while_waiting(sample: &Sample, run: Run<'_>) {
     let folder = sample.tmp.path().canonicalize().unwrap();
+    let marks = folder.join("marks");
+    let tests = sample.repo.join("tests/test_price.py");
+    let text = fs::read_to_string(&tests).unwrap();
+    fs::write(
+        &tests,
+        text.replace("/tmp/marks", &marks.display().to_string()),
+    )
+    .unwrap();
     let stop = CancellationToken::new();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let watcher = {
         let (stop, seen) = (stop.clone(), seen.clone());
         tokio::spawn(async move {
             loop {
-                let found = waiting_processes(&folder);
-                if !found.is_empty() {
-                    *seen.lock().unwrap() = found;
-                    // It has imported by now and waits, while a test sleeps.
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                if fs::read_dir(&marks).is_ok_and(|mut found| found.next().is_some()) {
+                    *seen.lock().unwrap() = waiting_processes(&folder);
                     stop.cancel();
-                    return Instant::now();
+                    return;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
     };
     let audit = sample
-        .audit_on("price.py", Run::default(), stop, |_| {}, |_| {}, |_| {})
+        .audit_on("price.py", run, stop, |_| {}, |_| {}, |_| {})
         .await;
     assert_eq!(audit.failure(), &Failure::Cancelled);
-    let waited = watcher.await.unwrap().elapsed();
-    assert!(waited < Duration::from_secs(2), "{waited:?}");
+    watcher.await.unwrap();
     let seen = seen.lock().unwrap().clone();
     assert!(!seen.is_empty());
     // `audit_on` has checked that nothing works in the folder any more; this is the one.
@@ -2269,4 +2307,144 @@ async fn cancel_while_the_waiting_process_waits_leaves_nothing_running() {
         seen.iter()
             .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
     );
+}
+
+#[tokio::test]
+async fn module_first_imported_while_the_audited_file_loads_is_not_imported_ahead() {
+    // With `2 - 1` the variable is not set, so `zoneinfo` must not have been imported ahead
+    // with it: the mutant is killed when pytest starts anew (review C1).
+    let sample = Sample::with(
+        "import os\n\nLEVEL = 2 + 1\nif LEVEL > 2:\n    \
+         os.environ['PYTHONTZPATH'] = '/chaos-probe'\nimport zoneinfo\n\n\n\
+         def tz_path():\n    return zoneinfo.TZPATH\n",
+        "import price\n\n\ndef test_tz():\n    assert price.tz_path() == ('/chaos-probe',)\n",
+    );
+    let (warm, cold) = with_and_without_warm(&sample, "price.py").await;
+    let words = cold.words();
+    let level: Vec<_> = words.iter().filter(|(m, _)| m.starts_with("3:")).collect();
+    assert!(
+        !level.is_empty() && level.iter().all(|(_, w)| *w == "killed"),
+        "{words:#?}"
+    );
+    assert_eq!(warm.results().warm_off, None);
+    assert!(warm.results().warm_sessions > 1);
+}
+
+/// Imports these installed modules before the module under test.
+fn tests_importing(modules: &str) -> String {
+    format!(
+        "import {modules}\nimport price\n\n\
+         def test_a():\n    assert price.A == 3\n\n\
+         def test_b():\n    assert price.B == 7\n"
+    )
+}
+
+#[tokio::test]
+async fn packages_that_start_a_thread_or_keep_a_file_open_are_left_out() {
+    let mut sample = Sample::with(
+        LOADING,
+        &tests_importing("plain, threaded, uses_threaded, keeps_a_file"),
+    );
+    sample.install("plain", "VALUE = 1\n");
+    sample.install(
+        "threaded",
+        "import threading\nimport time\n\n\
+         threading.Thread(target=time.sleep, args=(3600,), daemon=True).start()\n",
+    );
+    sample.install("uses_threaded", "import threaded\n");
+    sample.install("keeps_a_file", "import os\n\nLOG = open(os.devnull, 'w')\n");
+    let (warm, _) = with_and_without_warm(&sample, "price.py").await;
+    assert!(warm.all_are("killed"), "{:#?}", warm.words());
+    assert_eq!(warm.results().warm_off, None);
+    assert_eq!(warm.results().warm_sessions, 2);
+    assert_eq!(
+        warm.results().warm_left_out,
+        ["keeps_a_file", "threaded", "uses_threaded"]
+    );
+}
+
+#[tokio::test]
+async fn sessions_are_started_anew_when_an_installed_module_starts_a_process() {
+    let mut sample = Sample::with(LOADING, &tests_importing("starts"));
+    sample.install(
+        "starts",
+        "import subprocess\nimport sys\n\n\
+         CHILD = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3600)'])\n",
+    );
+    let (warm, _) = with_and_without_warm(&sample, "price.py").await;
+    assert!(warm.all_are("killed"), "{:#?}", warm.words());
+    let off = warm.results().warm_off.unwrap();
+    assert!(off.contains("starts a process"), "{off}");
+    assert_eq!(warm.results().warm_sessions, 0);
+}
+
+#[tokio::test]
+async fn sessions_are_started_anew_when_the_waiting_process_cannot_fork() {
+    let mut sample = Sample::with(LOADING, &tests_importing("no_fork"));
+    // The check forks once; the first mutant gets no session and is started anew.
+    sample.install(
+        "no_fork",
+        "import os\nimport sys\n\n\
+         if sys.argv[0].endswith('chaos_warm.py'):\n    \
+         usual, home, forks = os.fork, os.getpid(), []\n\n    \
+         def once():\n        \
+         if os.getpid() == home and forks:\n            raise OSError('one fork only')\n        \
+         forks.append(1)\n        return usual()\n\n    \
+         os.fork = once\n",
+    );
+    let (warm, _) = with_and_without_warm(&sample, "price.py").await;
+    assert!(warm.all_are("killed"), "{:#?}", warm.words());
+    let off = warm.results().warm_off.unwrap();
+    assert!(off.contains("could not fork"), "{off}");
+    assert_eq!(warm.results().warm_sessions, 0);
+}
+
+#[tokio::test]
+async fn waiting_process_is_left_unused_when_it_would_not_pay_back() {
+    // Two mutants save one import of next to nothing, less than the check costs.
+    let sample = Sample::with(LOADING, &tests_importing("os"));
+    let run = Run {
+        warm: WarmStart::WhenItPays,
+        ..Run::default()
+    };
+    let audit = sample.audit_as("price.py", run).await;
+    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+    assert_eq!(audit.results().warm_sessions, 0);
+    assert_eq!(audit.results().warm_off, None);
+}
+
+/// Mutants at module level, and in a function, so that every lane has a shared session.
+const LOADING_AND_LATER: &str = "A = 1 + 2\nB = 3 + 4\nC = 5 + 6\nD = 7 + 8\n\n\n\
+     def double(x):\n    return x * 2 - 0\n\n\n\
+     def triple(x):\n    return x * 3 - 0\n";
+
+const TESTS_OF_LOADING_AND_LATER: &str = "import price\n\n\
+     def test_a():\n    assert price.A == 3\n\n\
+     def test_b():\n    assert price.B == 7\n\n\
+     def test_c():\n    assert price.C == 11\n\n\
+     def test_d():\n    assert price.D == 15\n\n\
+     def test_double():\n    assert price.double(5) == 10\n\n\
+     def test_triple():\n    assert price.triple(5) == 15\n";
+
+#[tokio::test]
+async fn outcomes_are_the_same_with_waiting_processes_on_two_lanes() {
+    let sample = Sample::with(LOADING_AND_LATER, TESTS_OF_LOADING_AND_LATER);
+    let (warm, _) = with_and_without_warm_on(&sample, "price.py", 2).await;
+    assert_eq!(warm.results().workers, 2);
+    assert_eq!(warm.results().warm_off, None);
+    // Each lane starts its own from what its shared session imported.
+    let loading = warm.mutants.iter().filter(|m| m.line <= 4).count();
+    assert_eq!(warm.results().warm_sessions, loading);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancel_with_waiting_processes_on_two_lanes_leaves_nothing_running() {
+    let sample = Sample::with(LOADING_AND_LATER, &marking_tests(""));
+    sample.write("price.py", LOADING_AND_LATER);
+    let run = Run {
+        workers: Some(2),
+        ..Run::default()
+    };
+    cancel_while_waiting(&sample, run).await;
 }

@@ -9,7 +9,7 @@ mod trial;
 mod warm;
 mod workers;
 
-use crate::config::Settings;
+use crate::config::{Settings, WarmStart};
 use crate::limits::{Machine, Process};
 use crate::mutant::{Mutant, Outcome};
 use crate::project::Project;
@@ -79,6 +79,8 @@ pub struct Results {
     pub warm_sessions: usize,
     /// Why the audit went on without such a process although it had planned to use one.
     pub warm_off: Option<&'static str>,
+    /// Packages that such a process did not import, by name.
+    pub warm_left_out: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -229,6 +231,7 @@ async fn audit<'a, P: Fn(Progress)>(
             confirm_jobs: 0,
             warm_sessions: 0,
             warm_off: None,
+            warm_left_out: Vec::new(),
         });
     }
     let began = Instant::now();
@@ -257,8 +260,9 @@ async fn audit<'a, P: Fn(Progress)>(
     test_all(env, lane, others, &seen, board, shared).await?;
     // While the session for it is still open.
     let shared_confirmed = confirm(env, lane, board).await?;
-    let warm_lanes = warm::lanes(env.ctx.settings.warm_start, own.len(), others.len() + 1);
-    if warm_lanes > 0 && warm::prepare(lane, &seen).await? {
+    let warm_on = env.ctx.settings.warm_start != WarmStart::Never;
+    let warm_lanes = warm::lanes(warm_on, own.len(), others.len() + 1);
+    if warm_lanes > 0 && warm::prepare(lane, &seen, own.len(), warm_lanes).await? {
         // Each lane pays for its own waiting process.
         let fewer = others.len().min(warm_lanes - 1);
         close_all(&mut others[fewer..]).await;
@@ -307,6 +311,7 @@ async fn audit<'a, P: Fn(Progress)>(
         confirm_jobs: board.confirm_jobs(),
         warm_sessions: env.warm.sessions(),
         warm_off: env.warm.off_reason(),
+        warm_left_out: env.warm.left_out_names(),
     })
 }
 

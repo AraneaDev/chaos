@@ -7,7 +7,7 @@ and it forks one.
 
 Two parts. `record` and `save` run in a pytest session with nothing active: which modules
 were imported from where, and in which environment. `serve` is the waiting process, started
-as `python -m chaos_warm SOCKET MODULES`.
+as `python -m chaos_warm SOCKET MODULES [LEFT_OUT]`.
 """
 
 import json
@@ -98,24 +98,39 @@ def save(path, in_project):
     Only those that had been imported completely before the audited file began to load.
     A module goes along only when its parent package does, and only under its own name: an
     entry that a package put in `sys.modules` under another name is no module to import.
+    `early` tells whether it came before the first module of the project, which is what
+    pytest loads first of the project, before any conftest.
     """
+    import types
+
     if _start is None:
         return
     kept = set()
     modules = []
+    # What a test or conftest put in `sys.modules` in place of a module.
+    stubs = []
+    early = True
     for name, module in list(sys.modules.items()):
-        parent = name.rpartition(".")[0]
-        if parent and parent not in kept:
+        if not isinstance(module, types.ModuleType):
+            stubs.append(name)
             continue
         place = _place(name, module)
-        if place is None or any(map(in_project, _paths(place))):
+        if place is None:
+            continue
+        if any(map(in_project, _paths(place))):
+            early = False
+            continue
+        parent = name.rpartition(".")[0]
+        if parent and parent not in kept:
             continue
         if name not in _state_of or (_before_audited is not None and name not in _before_audited):
             continue
         kept.add(name)
-        modules.append({"name": name, "place": place, "state": _state_of[name]})
+        modules.append(
+            {"name": name, "place": place, "state": _state_of[name], "early": early}
+        )
     with open(path, "w", encoding="utf-8") as file:
-        json.dump({"states": _states, "modules": modules}, file)
+        json.dump({"states": _states, "modules": modules, "stubs": stubs}, file)
 
 
 def _place(name, module):
@@ -147,13 +162,32 @@ def _paths(place):
 
 # Reasons that Chaos knows, for when the process cannot be used.
 _THREADS = "threads"
+_FILES = "files"
 _AUDITED = "audited"
+_AGAIN = "again"
+
+# Why a package is left out, for the report. Chaos shows the names only.
+_STARTS_A_THREAD = "thread"
+_KEEPS_A_FILE = "file"
+_NATIVE = "native"
+_NEEDS_ANOTHER = "needs"
+
+
+class _LeftOut(BaseException):
+    """Stops the import of a package that has to be left out, and of every package that
+    imports it. Not an ImportError, which a package could catch to go on without it."""
+
+    def __init__(self, name, why):
+        super().__init__(name)
+        self.why = why
 
 
 class _NoProject:
-    """Refuses every module of the project: those belong to the session, which has a mutant."""
+    """Refuses every module of the project, which belongs to the session that has the
+    mutant, and the packages that are left out."""
 
     in_project = None
+    left_out = set()
     # The finder of `chaos_imports` asks every other finder, this one too.
     _asking = False
 
@@ -161,6 +195,8 @@ class _NoProject:
     def find_spec(cls, name, path=None, target=None):
         if cls._asking:
             return None
+        if name.partition(".")[0] in cls.left_out or name in cls.left_out:
+            raise _LeftOut(name, _NEEDS_ANOTHER)
         cls._asking = True
         try:
             for finder in list(sys.meta_path):
@@ -171,7 +207,7 @@ class _NoProject:
                 if spec is None:
                     continue
                 if any(map(cls.in_project, _paths(_place_of(spec)))):
-                    raise ImportError(f"{name} is part of the project", name=name)
+                    raise _LeftOut(name, _NEEDS_ANOTHER)
                 return spec
             return None
         finally:
@@ -201,51 +237,140 @@ def _changed(environment, changes):
     return result
 
 
-def _import_all(listing):
-    """Imports each module in the environment it had in the session. Returns the count.
+class _Traces:
+    """What a process has that a fork shares or loses: threads, open files, files in its
+    temporary folder and, where threads of native code cannot be seen, native code."""
 
-    What a module itself changes in the environment while it is imported stays, as it would
-    in a session; the rest is put back.
+    def __init__(self, temporary):
+        import importlib.machinery
+        import sysconfig
+
+        self.temporary = temporary
+        self.linux = sys.platform.startswith("linux")
+        self.native_suffixes = tuple(importlib.machinery.EXTENSION_SUFFIXES)
+        self.standard = tuple(
+            os.path.join(os.path.realpath(folder), "")
+            for folder in {sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib")}
+            if folder
+        )
+        self.now = self.look()
+
+    def look(self):
+        return (_threads(self.linux), _open_files(self.linux), _listing(self.temporary))
+
+    def new_since(self, modules_before):
+        """Why what happened since the last look cannot be forked, or None."""
+        threads, files, listing = self.now
+        self.now = self.look()
+        if self.now[0] - threads:
+            return _STARTS_A_THREAD
+        if self.now[1] - files or self.now[2] != listing:
+            return _KEEPS_A_FILE
+        if not self.linux:
+            for name in set(sys.modules) - modules_before:
+                origin = getattr(getattr(sys.modules[name], "__spec__", None), "origin", None)
+                if (
+                    isinstance(origin, str)
+                    and origin.endswith(self.native_suffixes)
+                    and not os.path.realpath(origin).startswith(self.standard)
+                ):
+                    return _NATIVE
+        return None
+
+
+def _threads(linux):
+    if linux:
+        try:
+            return set(os.listdir("/proc/self/task"))
+        except OSError:
+            pass
+    import threading
+
+    return {thread.ident for thread in threading.enumerate()}
+
+
+def _open_files(linux):
+    found = set()
+    try:
+        numbers = os.listdir("/proc/self/fd" if linux else "/dev/fd")
+    except OSError:
+        return found
+    for number in numbers:
+        try:
+            status = os.fstat(int(number))
+        except (OSError, ValueError):
+            # The folder that was listed, closed by now.
+            continue
+        found.add((number, status.st_dev, status.st_ino))
+    return found
+
+
+def _listing(folder):
+    try:
+        return sorted(os.listdir(folder))
+    except OSError:
+        return None
+
+
+def _forget(modules_before):
+    for name in set(sys.modules) - modules_before:
+        del sys.modules[name]
+
+
+def _import_all(listing, temporary):
+    """Imports the packages one by one, each module in the environment it had in the
+    session. Gives the count, and the packages left out with the reason.
+
+    A package that starts a thread, keeps a file open or writes to the temporary folder
+    while it is imported is left out, and so is every package that imports one. Its modules
+    are forgotten again, but what it started stays. What the earliest modules change in the
+    environment stays, as pytest has it before it loads the project; the rest is put back.
     """
     import importlib
     import importlib.util
 
     base = dict(os.environ)
-    own_changes = {}
+    early_changes = {}
+    traces = _Traces(temporary)
+    left_out = {}
     count = 0
     for entry in listing["modules"]:
         name = entry["name"]
         parent = name.rpartition(".")[0]
+        if name.partition(".")[0] in _NoProject.left_out:
+            continue
         if name in sys.modules or (parent and parent not in sys.modules):
             continue
-        wanted = _changed(_changed(base, listing["states"][entry["state"]]), own_changes)
+        wanted = _changed(base, listing["states"][entry["state"]])
         _set_environment(wanted)
+        modules_before = set(sys.modules)
+        why = None
         try:
             spec = importlib.util.find_spec(name)
             if spec is None or _place_of(spec) != entry["place"]:
                 continue
             importlib.import_module(name)
             count += 1
-        except BaseException as error:
-            if isinstance(error, KeyboardInterrupt):
-                raise
-            continue
+        except _LeftOut as left:
+            why = left.why
+        except KeyboardInterrupt:
+            raise
+        except BaseException:
+            pass
         finally:
             after = dict(os.environ)
-            for variable in set(after) | set(wanted):
-                if after.get(variable) != wanted.get(variable):
-                    own_changes[variable] = after.get(variable)
-    _set_environment(_changed(base, own_changes))
-    return count
-
-
-def _thread_count():
-    try:
-        return len(os.listdir("/proc/self/task"))
-    except OSError:
-        import threading
-
-        return threading.active_count()
+            if entry.get("early"):
+                for variable in set(after) | set(wanted):
+                    if after.get(variable) != wanted.get(variable):
+                        early_changes[variable] = after.get(variable)
+        why = why or traces.new_since(modules_before)
+        if why is not None:
+            top = name.partition(".")[0]
+            _forget(modules_before)
+            _NoProject.left_out.add(top)
+            left_out[top] = why
+    _set_environment(_changed(base, early_changes))
+    return count, left_out
 
 
 class _Waiting:
@@ -273,28 +398,57 @@ class _Waiting:
         return [json.loads(line) for line in lines]
 
 
-def serve(socket_path, modules_path):
+
+def serve(socket_path, modules_path, given=None):
     """Imports, then forks a session for every request. Returns the request in the child,
-    and never in this process."""
+    and never in this process.
+
+    When a package has to be left out, what it started stays in this process, so it starts
+    anew without that package, once: `given` holds what is known to be left out by then.
+    """
     global _prctl
     import select
     import signal
+    import time
 
     import chaos_imports
     import chaos_runtime
 
-    waiting = _Waiting(socket_path)
+    given = json.loads(given) if given else {"left_out": {}, "last": False}
+    known = dict(given["left_out"])
+    base = dict(os.environ)
+    temporary = base.get("TMPDIR")
     with open(modules_path, encoding="utf-8") as file:
         listing = json.load(file)
     _NoProject.in_project = chaos_imports.in_project
+    _NoProject.left_out = set(known) | set(listing.get("stubs", ()))
     sys.meta_path.insert(0, _NoProject)
-    count = _import_all(listing)
-    if chaos_runtime.tokens:
-        waiting.send({"unusable": _AUDITED})
-        os._exit(0)
-    if _thread_count() > 1:
+    began = time.process_time()
+    count, found = _import_all(listing, temporary)
+    seconds = time.process_time() - began
+    if found and not given["last"]:
+        known.update(found)
+        again = json.dumps({"left_out": known, "last": True})
+        arguments = [sys.executable, "-m", "chaos_warm", socket_path, modules_path, again]
+        os.execve(sys.executable, arguments, base)
+    try:
+        # It can hold values from a `.env` file of the project.
+        os.unlink(modules_path)
+    except OSError:
+        pass
+    waiting = _Waiting(socket_path)
+    if found:
+        # A package did something else the second time.
+        unusable = _AGAIN
+    elif chaos_runtime.tokens:
+        unusable = _AUDITED
+    elif len(_threads(sys.platform.startswith("linux"))) > 1:
         # A fork would take only this thread along, and what the others held stays held.
-        waiting.send({"unusable": _THREADS})
+        unusable = _THREADS
+    else:
+        unusable = None
+    if unusable is not None:
+        waiting.send({"unusable": unusable})
         os._exit(0)
 
     _prctl = _find_prctl()
@@ -306,7 +460,10 @@ def serve(socket_path, modules_path):
     poll = select.poll()
     poll.register(waiting.socket, select.POLLIN)
     poll.register(woken, select.POLLIN)
-    waiting.send({"ready": count})
+    # A forked session gets a temporary folder of its own, but a module may have kept the
+    # path of this one. What one session leaves there, the next would see.
+    temporary_files = _listing(temporary)
+    waiting.send({"ready": {"modules": count, "seconds": seconds, "left_out": known}})
     while True:
         ready = {file for file, _ in poll.poll()}
         if woken in ready:
@@ -324,6 +481,9 @@ def serve(socket_path, modules_path):
         if requests is None:
             _stop(waiting)
         for request in requests:
+            if _listing(temporary) != temporary_files:
+                waiting.send({"unusable": _FILES})
+                continue
             pid = _fork(waiting, request)
             if pid == 0:
                 signal.set_wakeup_fd(-1)
@@ -343,6 +503,9 @@ def _fork(waiting, request):
             stream.flush()
         except (AttributeError, ValueError, OSError):
             pass
+    # Python seeds `random` anew in a forked child. A package may have seeded it on import.
+    random = sys.modules.get("random")
+    seeded = random.getstate() if random is not None else None
     parent = os.getpid()
     try:
         pid = os.fork()
@@ -354,6 +517,8 @@ def _fork(waiting, request):
         try:
             os.setpgid(0, 0)
             _die_with(parent)
+            if seeded is not None:
+                random.setstate(seeded)
             os.dup2(output, 1)
             os.dup2(output, 2)
             os.close(output)
@@ -459,7 +624,7 @@ def become_session(request):
 
 
 if __name__ == "__main__":
-    _request = serve(sys.argv[1], sys.argv[2])
+    _request = serve(*sys.argv[1:4])
     try:
         become_session(_request)
     except SystemExit:

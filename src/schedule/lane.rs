@@ -5,7 +5,9 @@ use super::warm::{Plan, why};
 use super::{Context, Failure};
 use crate::limits::{Process, Slot, Waiting, Watch};
 use crate::python::instrument::Instrumented;
-use crate::python::session::{Job, JobEnd, Session, SessionError, Warm, WarmStart};
+use crate::python::session::{
+    Job, JobEnd, LEFT_FILES, Session, SessionError, Warm, WarmStart, unusable,
+};
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -338,8 +340,13 @@ impl<'a> Lane<'a> {
         let (result, halt) = (run.result, run.halt);
         let took = began.elapsed();
         let was_forked = warm.is_some();
-        if let Err(SessionError::NotForked(_)) = &result {
-            self.env.warm.turn_off(Some(why::NOT_FORKED));
+        if let Err(SessionError::NotForked(text)) = &result {
+            let reason = if text == LEFT_FILES {
+                unusable::FILES
+            } else {
+                why::NOT_FORKED
+            };
+            self.env.warm.turn_off(Some(reason));
             self.close_warm().await;
             return Box::pin(self.start(files, active, limit, false)).await;
         }
@@ -472,18 +479,25 @@ impl<'a> Lane<'a> {
         self.start_warm().await
     }
 
-    /// Starts the waiting process of this lane. Tells whether it can be used; when it
-    /// cannot, the audit goes on without them.
+    /// Starts the waiting process of this lane, from what the shared session of this lane
+    /// imported: the files of each lane are in a sandbox of its own. Tells whether it can be
+    /// used; when it cannot, the audit goes on without them. Without a shared session open
+    /// this lane goes on without one.
     pub async fn start_warm(&mut self) -> Result<bool, Halt> {
-        let Some(modules) = self.env.warm.modules() else {
+        if !self.env.warm.is_on() {
+            return Ok(false);
+        }
+        let Some(modules) = self.imported_modules() else {
             return Ok(false);
         };
+        let left_out = self.env.warm.left_out();
         let (project, sandbox, source) = (self.env.ctx.project, self.sandbox, self.source);
         let run = self
             .env
             .limited(self.start_limit(), None, async |token, slot| {
                 let started = |pid| slot.set_pytest(pid);
-                Warm::start(project, sandbox, source, &modules, token, started).await
+                let wanted = (&modules[..], &left_out);
+                Warm::start(project, sandbox, source, wanted, token, started).await
             })
             .await;
         let (result, halt) = match run {
@@ -499,6 +513,7 @@ impl<'a> Lane<'a> {
                 Err(Halt::Failed(Failure::StillRunning { processes }))
             }
             (Ok(WarmStart::Ready(warm)), None) => {
+                self.env.warm.add_left_out(&warm.left_out);
                 self.warm = Some(warm);
                 Ok(true)
             }
@@ -528,8 +543,14 @@ impl<'a> Lane<'a> {
         }
     }
 
+    /// How long the waiting process of this lane took to import, which each session forked
+    /// from it saves.
+    pub fn warm_import_time(&self) -> Option<Duration> {
+        self.warm.as_ref().map(|warm| warm.import_time)
+    }
+
     /// What the open session with nothing active had imported from outside the project.
-    pub fn imported_modules(&self) -> Option<Vec<u8>> {
+    fn imported_modules(&self) -> Option<Vec<u8>> {
         let opened = self.session.as_ref().filter(|_| self.has_shared_open())?;
         opened.session.imported_modules()
     }

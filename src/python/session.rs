@@ -26,7 +26,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-pub use warm::{Warm, WarmStart};
+pub use warm::{LEFT_FILES, Warm, WarmStart, unusable};
 use wire::{Jobs, MainConnection, MainMessage, Orphans};
 
 /// The files Python needs, under the names they get in the runtime folder.
@@ -358,8 +358,13 @@ impl Session {
 
     /// What `Warm::start` needs: the modules pytest had imported from outside the project
     /// once it was ready. Only a session with nothing active from the start notes them.
+    /// Once: the file can hold values from a `.env` file of the project, and goes as soon as
+    /// it is read.
     pub fn imported_modules(&self) -> Option<Vec<u8>> {
-        std::fs::read(self.pytest.folder.join(MODULES)).ok()
+        let path = self.pytest.folder.join(MODULES);
+        let modules = std::fs::read(&path).ok()?;
+        let _ = std::fs::remove_file(&path);
+        Some(modules)
     }
 
     /// Runs one job. Calls may overlap, every job has its own process. When `stop` is

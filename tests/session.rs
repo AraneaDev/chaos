@@ -2331,10 +2331,13 @@ impl World {
         let modules = usual
             .imported_modules()
             .expect("a session notes its modules");
+        // It can hold values from a `.env` file, and goes once it is read.
+        assert!(usual.imported_modules().is_none());
         usual.close().await;
         let stop = CancellationToken::new();
         let (p, s, i) = (&self.project, &self.sandbox, &self.instrumented);
-        match Warm::start(p, s, i, &modules, stop, |_| {}).await {
+        let none = std::collections::BTreeMap::new();
+        match Warm::start(p, s, i, (&modules, &none), stop, |_| {}).await {
             Ok(WarmStart::Ready(warm)) => *warm,
             Ok(WarmStart::Unusable(why)) => panic!("unusable: {why}"),
             Ok(WarmStart::Failed(why)) => panic!("failed: {why}"),
