@@ -104,7 +104,7 @@ pub enum SetupError {
     UnsupportedPython { python: PathBuf, found: String },
     #[error("The interpreter {} answered with too much output.", .python.display())]
     TooMuchOutput { python: PathBuf },
-    #[error("Cannot copy {} to the sandbox: {source}", .path.display())]
+    #[error("Cannot copy {} to the sandbox: {source}. If the tests do not need it, list it in `exclude` in chaos.toml.", .path.display())]
     CopyFailed {
         path: PathBuf,
         source: std::io::Error,

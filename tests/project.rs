@@ -129,6 +129,7 @@ fn a_project_tracked_in_a_repository_gets_the_whole_repository() {
     let (project, files) = copy_below_outer(|outer| {
         fs::create_dir_all(outer.join("shared")).unwrap();
         fs::write(outer.join("shared/util.py"), "u = 1\n").unwrap();
+        fs::write(outer.join(".gitignore"), "someone-else/\n").unwrap();
         common::git(outer, &["init", "-q"]);
         common::git(outer, &["add", "-A"]);
         common::git(outer, &["commit", "-q", "-m", "start"]);
@@ -141,6 +142,13 @@ fn a_project_tracked_in_a_repository_gets_the_whole_repository() {
     );
     assert!(
         files.iter().any(|f| f.ends_with("mid/proj/mod.py")),
+        "{files:?}"
+    );
+    // Inside the repository that tracks the project, ignored files are part of the copy.
+    assert!(
+        files
+            .iter()
+            .any(|f| f.ends_with("someone-else/.aws/credentials")),
         "{files:?}"
     );
 }
@@ -370,4 +378,76 @@ fn an_untracked_nested_repository_is_copied_whole_and_named() {
         notes.contains("vendor/lib is a git repository that"),
         "{notes}"
     );
+}
+
+/// A folder the copy cannot read, ignored by git or not, stops the audit, and the message
+/// names it and says how to leave it out. Skipping it silently would bring back the
+/// missing file nobody notices.
+#[test]
+fn an_unreadable_folder_is_named_with_the_way_to_leave_it_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = GitWorld::new();
+    w.write("repo/pyproject.toml", "");
+    w.write("repo/mod.py", "x = 1\n");
+    w.write("repo/.gitignore", "dump/\n");
+    w.write("repo/dump/a.bin", "1\n");
+    common::git(&w.base.join("repo"), &["init", "-q"]);
+    common::git(&w.base.join("repo"), &["add", "-A"]);
+    common::git(&w.base.join("repo"), &["commit", "-q", "-m", "start"]);
+    let dump = w.base.join("repo/dump");
+    fs::set_permissions(&dump, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read_dir(&dump).is_ok();
+
+    let user = UserSettings {
+        allowed_folders: vec![w.base.join("repo")],
+        allow_project_commands: true,
+    };
+    let settings = Settings {
+        python: Some(common::python()),
+        ..Settings::default()
+    };
+    let location = locate(&w.base.join("repo/mod.py"), &user).unwrap();
+    let project = open_project(location, &settings, &user).unwrap();
+    let failed = chaos::sandbox::Sandbox::create_in(&project, &[], &w.base.join("k"));
+    let skipped =
+        chaos::sandbox::Sandbox::create_in(&project, &["dump".to_string()], &w.base.join("k2"));
+    fs::set_permissions(&dump, fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return; // running as root: nothing is unreadable
+    }
+    let message = failed.err().expect("the copy must fail").to_string();
+    assert!(message.contains("dump"), "{message}");
+    assert!(message.contains("`exclude`"), "{message}");
+    assert!(
+        skipped.is_ok(),
+        "excluding the folder lets the copy through"
+    );
+}
+
+/// The copy counts its bytes per top folder, so a large one can be named. The limit is
+/// lowered here instead of writing 500 MB.
+#[test]
+fn a_large_copy_is_named_after_its_biggest_folders() {
+    let w = GitWorld::new();
+    w.write("repo/pyproject.toml", "");
+    w.write("repo/mod.py", "x = 1\n");
+    w.write("repo/data/big.bin", &"x".repeat(3 * 1024 * 1024));
+    w.write("repo/small/a.txt", "1\n");
+    let user = UserSettings {
+        allowed_folders: vec![w.base.join("repo")],
+        allow_project_commands: true,
+    };
+    let settings = Settings {
+        python: Some(common::python()),
+        ..Settings::default()
+    };
+    let location = locate(&w.base.join("repo/mod.py"), &user).unwrap();
+    let project = open_project(location, &settings, &user).unwrap();
+    let sandbox = chaos::sandbox::Sandbox::create_in(&project, &[], &w.base.join("k")).unwrap();
+    assert_eq!(sandbox.large_copy_note(), None);
+    let note = sandbox
+        .copy_note_over(1024 * 1024)
+        .expect("a note above the limit");
+    assert!(note.contains("data (3 MB)"), "{note}");
+    assert!(note.contains("small ("), "{note}");
 }

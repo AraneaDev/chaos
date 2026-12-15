@@ -258,7 +258,12 @@ impl Sandbox {
     /// A line for the person when the copy is large, naming its biggest folders, so that
     /// they can list what the tests do not need in `exclude`.
     pub fn large_copy_note(&self) -> Option<String> {
-        self.contents.note(LARGE_COPY)
+        self.copy_note_over(LARGE_COPY)
+    }
+
+    /// As `large_copy_note`, for a copy above `limit` bytes. Tests lower the limit.
+    pub fn copy_note_over(&self, limit: u64) -> Option<String> {
+        self.contents.note(limit)
     }
 
     /// How many bytes can still be written where the sandboxes are.
