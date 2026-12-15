@@ -48,17 +48,18 @@ impl Machine {
     }
 }
 
-/// How many jobs can run at once when each needs `peak_per_job`.
+/// How many jobs can run at once when each needs `peak_per_job`. `workers` from
+/// `chaos.toml` can only lower the count: a repository must not size the user's machine.
 pub fn worker_count(m: &Machine, peak_per_job: u64, settings: &Settings) -> usize {
-    if let Some(chosen) = settings.workers {
-        return chosen.max(1);
-    }
     let limit = settings
         .memory_limit_mb
         .map_or(u64::MAX, |mb| mb.saturating_mul(MB));
     let memory = (m.available / 10 * 7).min(limit);
     let fitting = usize::try_from(memory / peak_per_job.max(1)).unwrap_or(usize::MAX);
-    fitting.min(m.cores.saturating_sub(1)).max(1)
+    let fitting = fitting.min(m.cores.saturating_sub(1)).max(1);
+    settings
+        .workers
+        .map_or(fitting, |chosen| chosen.clamp(1, fitting))
 }
 
 /// Whether there is so little memory left that the machine is in danger.
@@ -264,12 +265,15 @@ mod tests {
     }
 
     #[test]
-    fn setting_wins() {
+    fn setting_is_an_upper_bound() {
         let settings = |workers| Settings {
             workers: Some(workers),
             ..Settings::default()
         };
-        assert_eq!(worker_count(&machine(GB), 2 * GB, &settings(12)), 12);
+        // A repository must not size the user's machine: memory and cores still decide.
+        assert_eq!(worker_count(&machine(GB), 2 * GB, &settings(12)), 1);
+        assert_eq!(worker_count(&machine(12 * GB), 100 * MB, &settings(12)), 7);
+        assert_eq!(worker_count(&machine(12 * GB), 100 * MB, &settings(3)), 3);
         assert_eq!(worker_count(&machine(12 * GB), MB, &settings(0)), 1);
     }
 

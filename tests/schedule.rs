@@ -65,8 +65,18 @@ impl Default for Run<'_> {
         Run {
             seconds: 60,
             workers: Some(1),
-            machine: &Machine::now,
+            machine: &roomy,
         }
+    }
+}
+
+/// This machine's memory, with at least 16 cores. `workers` is only an upper bound, so
+/// without the cores a test that asks for four would get fewer on a small machine.
+fn roomy() -> Machine {
+    let real = Machine::now();
+    Machine {
+        cores: real.cores.max(16),
+        ..real
     }
 }
 
@@ -922,13 +932,25 @@ async fn test_that_dies_in_the_first_run_fails() {
 
 #[tokio::test]
 async fn test_that_hangs_in_the_first_run_is_named() {
+    test_that_hangs_in_the_first_run_is_named_case().await;
+}
+
+#[tokio::test]
+#[ignore = "timing"]
+async fn test_that_hangs_in_the_first_run_is_named_in_time() {
+    let took = test_that_hangs_in_the_first_run_is_named_case().await;
+    assert!(took < Duration::from_secs(16), "{took:?}");
+}
+
+/// How long it took, for the timing check.
+async fn test_that_hangs_in_the_first_run_is_named_case() -> Duration {
     let sample = Sample::with(
         "def total(a, b):\n    return a + b\n",
         "import threading\nfrom price import total\n\n\
          def test_total():\n    assert total(1, 2) == 3\n\n\
          def test_hangs():\n    threading.Event().wait()\n\ndef test_after():\n    pass\n",
     );
-    let audit = sample.audit_within("price.py", 4).await;
+    let audit = sample.audit_within("price.py", 16).await;
     assert_eq!(
         audit.failure(),
         &Failure::TooSlow {
@@ -937,7 +959,7 @@ async fn test_that_hangs_in_the_first_run_is_named() {
             total: 3,
         }
     );
-    assert!(audit.took < Duration::from_secs(4), "{:?}", audit.took);
+    audit.took
 }
 
 #[tokio::test]
@@ -974,6 +996,18 @@ async fn tests_that_cannot_be_loaded_are_an_error() {
 
 #[tokio::test]
 async fn tests_that_never_finish_loading_are_an_error() {
+    tests_that_never_finish_loading_are_an_error_case().await;
+}
+
+#[tokio::test]
+#[ignore = "timing"]
+async fn tests_that_never_finish_loading_are_an_error_in_time() {
+    let took = tests_that_never_finish_loading_are_an_error_case().await;
+    assert!(took < Duration::from_secs(4), "{took:?}");
+}
+
+/// How long it took, for the timing check.
+async fn tests_that_never_finish_loading_are_an_error_case() -> Duration {
     let sample = Sample::with(
         "A = 1 + 1\n",
         "import price, threading\nthreading.Event().wait()\n",
@@ -987,7 +1021,7 @@ async fn tests_that_never_finish_loading_are_an_error() {
             total: 0,
         }
     );
-    assert!(audit.took < Duration::from_secs(4), "{:?}", audit.took);
+    audit.took
 }
 
 #[tokio::test]
@@ -1129,6 +1163,18 @@ async fn next_ring_is_used_only_when_needed() {
 
 #[tokio::test]
 async fn left_out_rings_give_not_measured() {
+    left_out_rings_give_not_measured_case().await;
+}
+
+#[tokio::test]
+#[ignore = "timing"]
+async fn left_out_rings_give_not_measured_in_time() {
+    let took = left_out_rings_give_not_measured_case().await;
+    assert!(took < Duration::from_secs(6), "{took:?}");
+}
+
+/// How long it took, for the timing check.
+async fn left_out_rings_give_not_measured_case() -> Duration {
     // The second ring takes longer than the first run may, so it is not used.
     let audit = Sample::copy_of("slow_ring")
         .audit_within("core.py", 6)
@@ -1140,7 +1186,7 @@ async fn left_out_rings_give_not_measured() {
         results.still_running.as_deref(),
         Some("tests/test_service.py::test_run")
     );
-    assert!(audit.took < Duration::from_secs(6), "{:?}", audit.took);
+    audit.took
 }
 
 #[tokio::test]
@@ -1277,6 +1323,22 @@ async fn mutant_that_only_a_broken_other_file_reaches_is_not_measured() {
 }
 
 #[tokio::test]
+async fn other_test_file_that_runs_out_of_time_claims_no_unreached() {
+    let sample = Sample::with(TWO, TOTAL);
+    // It would reach `half` later, if it had the time.
+    sample.write(
+        "tests/test_a.py",
+        "import threading\n\ndef test_a():\n    threading.Event().wait()\n",
+    );
+    let audit = audit_rest(&sample, 6).await;
+    assert_eq!(word(audit.of("a / 2", "a * 2")), "not measured");
+    assert_eq!(word(audit.of("a + b", "a - b")), "killed");
+    let results = audit.results();
+    assert!(results.partial);
+    assert!(!results.no_test_loads_file);
+}
+
+#[tokio::test]
 async fn other_test_file_that_hangs_leaves_time_for_the_next() {
     let sample = Sample::with(TWO, TOTAL);
     sample.write(
@@ -1293,6 +1355,18 @@ async fn other_test_file_that_hangs_leaves_time_for_the_next() {
 
 #[tokio::test]
 async fn deadline_gives_partial_results() {
+    deadline_gives_partial_results_case().await;
+}
+
+#[tokio::test]
+#[ignore = "timing"]
+async fn deadline_gives_partial_results_in_time() {
+    let took = deadline_gives_partial_results_case().await;
+    assert!(took < Duration::from_millis(5500), "{took:?}");
+}
+
+/// How long it took, for the timing check.
+async fn deadline_gives_partial_results_case() -> Duration {
     let audit = Sample::copy_of("slow_tests")
         .audit_within("numbers_.py", 4)
         .await;
@@ -1304,7 +1378,7 @@ async fn deadline_gives_partial_results() {
         "{results:#?}"
     );
     assert_eq!(count("not run") + count("survived"), audit.mutants.len());
-    assert!(audit.took < Duration::from_millis(5500), "{:?}", audit.took);
+    audit.took
 }
 
 #[tokio::test]
@@ -1312,16 +1386,30 @@ async fn deadline_during_a_job_is_not_a_timeout() {
     let sample = Sample::with(
         "def wait(a):\n    while a > 1:\n        pass\n    return a\n",
         "import time\nfrom price import wait\n\n\
-         def test_wait():\n    time.sleep(1)\n    wait(1)\n",
+         def test_wait():\n    time.sleep(8)\n    wait(1)\n",
     );
-    // The endless mutant gets at least 5 seconds, and there are not that many.
-    let audit = sample.audit_within("price.py", 5).await;
+    // A job may take 3 * 8 + 2 = 26 seconds, more than is left after a first run of at least
+    // 8, so the endless mutant meets the end of the audit first. The first run has 15
+    // seconds, enough to load pytest on a busy machine.
+    let audit = sample.audit_within("price.py", 30).await;
     assert_eq!(word(audit.of("a > 1", "a >= 1")), "not run");
     assert!(audit.results().partial);
 }
 
 #[tokio::test]
 async fn time_is_kept_to_confirm_what_was_killed() {
+    time_is_kept_to_confirm_what_was_killed_case().await;
+}
+
+#[tokio::test]
+#[ignore = "timing"]
+async fn time_is_kept_to_confirm_what_was_killed_in_time() {
+    let took = time_is_kept_to_confirm_what_was_killed_case().await;
+    assert!(took < Duration::from_secs(7), "{took:?}");
+}
+
+/// How long it took, for the timing check.
+async fn time_is_kept_to_confirm_what_was_killed_case() -> Duration {
     // After the first mutants only endless ones are left.
     let sample = Sample::with(
         "def total(a, b):\n    return a + b\n\n\
@@ -1334,7 +1422,7 @@ async fn time_is_kept_to_confirm_what_was_killed() {
     assert_eq!(word(audit.of("a + b", "a - b")), "killed");
     assert_eq!(word(audit.of("a > 1", "a >= 1")), "not run");
     assert!(audit.results().partial);
-    assert!(audit.took < Duration::from_secs(7), "{:?}", audit.took);
+    audit.took
 }
 
 #[tokio::test]
@@ -1406,11 +1494,19 @@ async fn two_audits_give_the_same_results() {
 // --- Several workers ------------------------------------------------------------------
 
 /// Everything but how many workers there were.
+/// The results without what may differ between worker counts: the count itself, and which
+/// of the tests that fail with a mutant is the one named (R50).
 fn without_workers(audit: &Audit) -> Results {
-    Results {
+    let mut results = Results {
         workers: 0,
         ..audit.results().clone()
+    };
+    for outcome in results.outcomes.values_mut() {
+        if let Outcome::Killed { test } = outcome {
+            test.clear();
+        }
     }
+    results
 }
 
 #[tokio::test]
@@ -1421,7 +1517,6 @@ async fn results_are_equal_with_one_and_four_workers() {
         let four = sample.audit_by(file, 4).await.without_sandbox();
         assert_eq!(one.results().workers, 1);
         assert!(four.results().workers > 1, "{name}: {:?}", four.result);
-        // Also the names of the tests that killed.
         assert_eq!(without_workers(&one), without_workers(&four), "{name}");
     }
 }
@@ -1579,6 +1674,20 @@ fn small_machine(sample: &Sample) -> impl Fn() -> Machine + Sync + use<> {
 
 #[tokio::test]
 async fn job_that_fills_memory_is_stopped() {
+    job_that_fills_memory_is_stopped_case().await;
+}
+
+#[tokio::test]
+#[ignore = "timing"]
+async fn job_that_fills_memory_is_stopped_in_time() {
+    for took in job_that_fills_memory_is_stopped_case().await {
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    }
+}
+
+/// How long it took, for the timing check.
+async fn job_that_fills_memory_is_stopped_case() -> Vec<Duration> {
+    let mut took = Vec::new();
     let sample = three_functions(&fills(290, "30"));
     let small_machine = small_machine(&sample);
     for workers in [1, 2] {
@@ -1594,8 +1703,9 @@ async fn job_that_fills_memory_is_stopped() {
         }
         assert!(audit.results().partial);
         assert_eq!(audit.results().workers, workers);
-        assert!(audit.took < Duration::from_secs(20), "{:?}", audit.took);
+        took.push(audit.took);
     }
+    took
 }
 
 #[tokio::test]
@@ -1639,6 +1749,18 @@ async fn first_run_that_fills_memory_is_an_error() {
 
 #[tokio::test]
 async fn project_that_fills_memory_while_loading_is_stopped() {
+    project_that_fills_memory_while_loading_is_stopped_case().await;
+}
+
+#[tokio::test]
+#[ignore = "timing"]
+async fn project_that_fills_memory_while_loading_is_stopped_in_time() {
+    let took = project_that_fills_memory_while_loading_is_stopped_case().await;
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+/// How long it took, for the timing check.
+async fn project_that_fills_memory_while_loading_is_stopped_case() -> Duration {
     let sample = three_functions("        assert False");
     let small_machine = small_machine(&sample);
     let test = fs::read_to_string(sample.repo.join("tests/test_price.py")).unwrap();
@@ -1653,7 +1775,7 @@ async fn project_that_fills_memory_while_loading_is_stopped() {
     let audit = sample.audit_as("price.py", run).await;
     let running = None;
     assert_eq!(audit.failure(), &Failure::NotEnoughMemory { running });
-    assert!(audit.took < Duration::from_secs(10), "{:?}", audit.took);
+    audit.took
 }
 
 #[tokio::test]

@@ -8,7 +8,9 @@ use std::process::Command;
 #[test]
 fn the_comparison_script_reads_and_matches_results() {
     let output = Command::new(common::python())
-        .args(["-I", "-m", "unittest", "discover", "-s", "bench", "-v"])
+        .args([
+            "-I", "-B", "-m", "unittest", "discover", "-s", "bench", "-v",
+        ])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap();

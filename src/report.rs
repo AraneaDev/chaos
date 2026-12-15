@@ -444,7 +444,9 @@ impl Report {
         if self.no_test_loads_file {
             out.push_str("No test loads this file.\n");
         } else if self.killed + self.timed_out == 0 && self.score.is_some() {
-            out.push_str("Nothing was caught. Check that the tests assert something.\n");
+            out.push_str(
+                "Nothing was caught. Check that the tests assert something. The setup can be the cause too: tests that do not reach this code, or a copy of the project that lacks a file they need.\n",
+            );
         }
         if !self.unreliable_tests.is_empty() {
             let n = self.unreliable_tests.len();
@@ -459,7 +461,15 @@ impl Report {
             let _ = writeln!(out, "Ran on 1 worker: {why}.");
         }
         if self.score.is_none() {
-            out.push_str("No score: there was nothing to test.\n");
+            if self.mutants == 0 {
+                out.push_str("No score: there was nothing to test.\n");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "No score: none of the {} mutants could be scored, for the reasons above.",
+                    self.mutants
+                );
+            }
         }
     }
 
@@ -726,12 +736,41 @@ Survived, worst first (10 of 10):
     fn nothing_to_test_has_no_score() {
         let mut report = full();
         report.score = None;
+        report.mutants = 0;
         report.survived = 0;
         report.survivors.clear();
         let text = report.text();
-        assert!(text.starts_with("src/pricing.py   no score   "));
+        assert!(text.starts_with("src/pricing.py   no score   0 mutants"));
         assert!(text.contains("No score: there was nothing to test."));
         assert!(!text.contains("Survived, worst first"));
+    }
+
+    #[test]
+    fn mutants_that_could_not_be_scored_are_not_nothing_to_test() {
+        let mut report = full();
+        report.score = None;
+        report.killed = 0;
+        report.timed_out = 0;
+        report.survived = 0;
+        report.not_reached = 0;
+        report.survivors.clear();
+        let text = report.text();
+        assert!(!text.contains("nothing to test"), "{text}");
+        assert!(
+            text.contains("No score: none of the 62 mutants could be scored"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn nothing_caught_names_the_setup_as_a_cause() {
+        let mut report = full();
+        report.killed = 0;
+        report.timed_out = 0;
+        report.score = Some(0);
+        let text = report.text();
+        assert!(text.contains("Nothing was caught."), "{text}");
+        assert!(text.contains("The setup can be the cause"), "{text}");
     }
 
     fn mutant(id: u32, mutator: Mutator, line: u32) -> Mutant {

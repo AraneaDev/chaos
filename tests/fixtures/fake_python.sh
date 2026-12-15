@@ -3,7 +3,7 @@
 # test executes a file it has just written. Tests link to it and put their answers in
 # files beside the link, named after the link ($0 is the link's path).
 me="$0"
-echo "$1 $PWD" > "$me.args"
+echo "$1 $2 $PWD" > "$me.args"
 if [ -f "$me.oldpython" ]; then
     echo "Unknown option: -I" >&2
     exit 2

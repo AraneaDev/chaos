@@ -594,8 +594,15 @@ fn interpreter_runs_isolated_and_outside_the_project() {
     let file = f.write("project/a.py", "");
     f.open(&file, &f.allow("project")).unwrap();
     let seen = fs::read_to_string(flag(&spy, "args")).unwrap();
-    let (first, cwd) = seen.trim().split_once(' ').unwrap();
+    let mut parts = seen.trim().splitn(3, ' ');
+    let (first, second, cwd) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
     assert_eq!(first, "-I");
+    // Without -B the probe could write __pycache__ into the project's own environment.
+    assert_eq!(second, "-B");
     assert!(!Path::new(cwd).starts_with(&f.base), "{cwd}");
 }
 

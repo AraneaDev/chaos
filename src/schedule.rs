@@ -255,12 +255,22 @@ async fn audit<'a, P: Fn(Progress)>(
 
     let unreached: BTreeSet<u32> = written.difference(&reached).copied().collect();
     let rest = try_rest(env, lane, &mut seen, board, unreached).await?;
+    // A file of the others that ran out of time may well reach these: saying that no test
+    // does would claim more than was measured.
     for &id in &rest.unreached {
-        board.set(id, seen.unreached(id));
+        let outcome = if rest.files_cut_short {
+            Outcome::NotMeasured {
+                reason: reason::RINGS_LEFT_OUT,
+            }
+        } else {
+            seen.unreached(id)
+        };
+        board.set(id, outcome);
     }
-    let no_test_loads_file = !seen.loaded && seen.knows_all();
+    let no_test_loads_file = !seen.loaded && seen.knows_all() && !rest.files_cut_short;
     let outcomes = board.take_outcomes();
     let partial = rest.out_of_time
+        || (rest.files_cut_short && !rest.unreached.is_empty())
         || !all_confirmed
         || (outcomes.values()).any(|outcome| matches!(outcome, Outcome::NotRun { .. }));
     Ok(Results {

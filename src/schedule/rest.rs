@@ -19,6 +19,9 @@ pub struct Rest {
     pub files_not_tried: usize,
     /// A mutant was reached, and then there was no time to test it.
     pub out_of_time: bool,
+    /// A file was not tried to its end because of time: it took too long, or no time was
+    /// left. Then a mutant it did not reach may still be one it reaches.
+    pub files_cut_short: bool,
 }
 
 /// What one file adds.
@@ -51,6 +54,7 @@ pub async fn try_rest<P: Fn(Progress)>(
     }
     while let Some(group) = groups.pop_front() {
         if rest.unreached.is_empty() || env.left().is_zero() {
+            rest.files_cut_short |= !rest.unreached.is_empty();
             rest.files_not_tried += group.len();
             continue;
         }
@@ -58,9 +62,12 @@ pub async fn try_rest<P: Fn(Progress)>(
         match lane.open(&group, env.left() / 2, true).await {
             Ok(Open::Ready { skipped }) => rest.files_not_tried += skipped.len(),
             Err(Halt::Failed(failure)) => return Err(failure),
-            Ok(Open::Broken { .. } | Open::TimedOut) | Err(Halt::Deadline | Halt::Memory) => {
+            opened @ (Ok(Open::Broken { .. } | Open::TimedOut)
+            | Err(Halt::Deadline | Halt::Memory)) => {
                 // pytest did not say which file it is, so look for it in each half.
                 if group.len() == 1 {
+                    rest.files_cut_short |=
+                        matches!(opened, Ok(Open::TimedOut) | Err(Halt::Deadline));
                     rest.files_not_tried += 1;
                 } else {
                     let (one, other) = group.split_at(group.len() / 2);
@@ -72,13 +79,19 @@ pub async fn try_rest<P: Fn(Progress)>(
         }
         for file in lane.files().to_vec() {
             if rest.unreached.is_empty() || env.left().is_zero() {
+                rest.files_cut_short |= !rest.unreached.is_empty();
                 rest.files_not_tried += 1;
                 continue;
             }
             let targets = rest.unreached.union(&survived).copied().collect();
             let tried = match try_file(env, lane, seen, &file, &targets).await {
-                Ok(tried) => tried,
+                Ok(Ok(tried)) => Some(tried),
+                Ok(Err(Untried { timed_out })) => {
+                    rest.files_cut_short |= timed_out;
+                    None
+                }
                 Err(Halt::Deadline) => {
+                    rest.files_cut_short = true;
                     rest.out_of_time |= !seen.unreliably_reached.is_disjoint(&rest.unreached);
                     None
                 }
@@ -155,13 +168,19 @@ fn with_earlier(earlier: Option<&Outcome>, outcome: Outcome) -> Outcome {
 /// Runs a file in one job. Only when that reaches one of `targets`, its tests run one by
 /// one as in the first run, because in one job they hide from each other what they reach.
 /// `None` when the file cannot be used: it fails or hangs with nothing active.
+/// Why a file gave nothing to use.
+struct Untried {
+    /// Its tests took too long, rather than failing.
+    timed_out: bool,
+}
+
 async fn try_file(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
     seen: &mut Seen,
     file: &Path,
     targets: &BTreeSet<u32>,
-) -> Result<Option<Tried>, Halt> {
+) -> Result<Result<Tried, Untried>, Halt> {
     let path = lane.in_sandbox(file);
     let ids: Vec<String> = lane
         .tests()
@@ -171,9 +190,10 @@ async fn try_file(
         .collect();
     let mut tried = Tried::default();
     if ids.is_empty() {
-        return Ok(Some(tried));
+        return Ok(Ok(tried));
     }
     let end = lane.run(plain_job(ids.clone()), env.left() / 2).await?;
+    let timed_out = matches!(end, Ended::TimedOut(_));
     let (usable, loading) = match &end {
         Ended::Done(result) => {
             seen.note(result, env.ctx.token);
@@ -188,11 +208,11 @@ async fn try_file(
     // Whatever happens now, these are not mutants that nothing reaches.
     seen.unreliably_reached.extend(&reached);
     if !usable {
-        return Ok(None);
+        return Ok(Err(Untried { timed_out }));
     }
     tried.reached = targets.intersection(&reached).copied().collect();
     if tried.reached.is_empty() {
-        return Ok(Some(tried));
+        return Ok(Ok(tried));
     }
     for id in &ids {
         match run_alone(env, lane, seen, id, env.left() / 2).await? {
@@ -200,8 +220,9 @@ async fn try_file(
                 tried.loading.extend(&measured.loading);
                 tried.tests.push(measured);
             }
-            Alone::Failed { .. } | Alone::TimedOut => return Ok(None),
+            Alone::Failed { .. } => return Ok(Err(Untried { timed_out: false })),
+            Alone::TimedOut => return Ok(Err(Untried { timed_out: true })),
         }
     }
-    Ok(Some(tried))
+    Ok(Ok(tried))
 }

@@ -76,7 +76,7 @@ The tool is called `audit`. Its inputs use the same limits as the command line:
 | `maxSurvivors` | Show at most this many survivors. |
 | `timeLimit` | Seconds for the whole audit, 1 to 86400. |
 
-Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
+Inputs that are left out come from the project's `chaos.toml`, else the defaults: no string changes, 20 survivors, 300 seconds. Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
 
 - Calls run one after the other. A call that waits for another one does not use up its `timeLimit` while it waits.
 - Progress is sent when the client asks for it with a progress token, at most four times a second.
@@ -95,7 +95,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `strings` | Change string literals | `false` |
 | `mutations_off` | Kinds of change to skip, such as `"number"` or `"call"` | none |
 | `time_limit` | Seconds for the whole audit, 1 to 86400 | 300 |
-| `workers` | How many mutants are tested at once | chosen from free memory and cores |
+| `workers` | At most how many mutants are tested at once; free memory and cores can lower it | chosen from free memory and cores |
 | `memory_limit` | Megabytes that all workers together may use, which limits how many run at once | none |
 | `max_survivors` | How many survivors are shown | 20 |
 | `runner` | The test runner; only `"pytest"` is accepted | `"pytest"` |
@@ -130,7 +130,10 @@ Some folders hold far more than one project, so Chaos never copies everything be
 
 ## Limits
 
-- Tests run as normal programs, so only audit code you trust. A project's own `.venv/bin/python` is started without asking.
+- Tests run as normal programs, so only audit code you trust. A project's own `.venv/bin/python` is started without asking. The copy keeps tests from changing your project by accident; it does not stop a test that means harm. For code you do not trust, run Chaos in a container or a virtual machine.
+- A virtual environment in the project is used where it is, not copied, and so is `node_modules`. A test that writes into either changes the original.
+- The copies live in `$XDG_CACHE_HOME/chaos/sandboxes`, else `~/.cache/chaos/sandboxes`, and are deleted at the end. Every worker has its own copy, so a 1 GB project with four workers needs about 4 GB there, less on a file system that shares blocks between copies. Chaos makes no extra copies once less than 512 MB would be left.
+- A Unix socket path is limited to about 100 bytes, and the sockets live in that cache folder. When its path is too long, Chaos says so: set `XDG_CACHE_HOME` to a shorter folder.
 - On macOS, some processes that tests start can escape being stopped.
 - An `exclude` entry matches consecutive path parts anywhere, so `data` also leaves out `src/data`.
 - An editable install plus a test that starts Python with an empty environment loads the original file, and Chaos does not notice.

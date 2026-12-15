@@ -628,11 +628,12 @@ fn has_exited(pid: u32) -> std::io::Result<bool> {
 }
 
 /// Asks the interpreter once. `-I` ignores the environment and the current folder, and the
-/// working directory is outside the project, so nothing of the project can load. The
+/// working directory is outside the project, so nothing of the project can load. `-B`
+/// keeps it from writing `__pycache__` into the project's own environment. The
 /// interpreter gets its own process group and one deadline covers running and reading.
 fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
     let mut child = Command::new(python)
-        .args(["-I", "-c", PROBE_SCRIPT])
+        .args(["-I", "-B", "-c", PROBE_SCRIPT])
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

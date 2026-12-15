@@ -125,9 +125,11 @@ async fn copy(env: &Env<'_>, count: usize) -> Result<Vec<(Sandbox, Instrumented)
     let exclude = env.ctx.settings.exclude.clone();
     let cache = env.ctx.sandbox.cache().to_path_buf();
     let stop = env.stop.clone();
+    let deadline = env.ctx.deadline;
     let copying = move || -> Vec<Sandbox> {
+        // A copy of a large project takes a while, and the time limit covers it too.
         let copies = (0..count).map_while(|_| {
-            let go_on = !stop.is_cancelled();
+            let go_on = !stop.is_cancelled() && std::time::Instant::now() < deadline;
             go_on.then(|| Sandbox::create_in(&project, &exclude, &cache).ok())?
         });
         copies.collect()
