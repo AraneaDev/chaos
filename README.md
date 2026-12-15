@@ -90,6 +90,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | Key | Meaning | Default |
 |---|---|---|
 | `exclude` | Paths that are not copied and not used as tests | none |
+| `copy_also` | Paths below the project root that git ignores and the tests need, copied anyway | none |
 | `tests` | Test paths to run, instead of choosing the test files that import the audited file | chosen from imports |
 | `strings` | Change string literals | `false` |
 | `mutations_off` | Kinds of change to skip, such as `"number"` or `"call"` | none |
@@ -105,6 +106,16 @@ The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, 
 `logic` also swaps `any` and `all`, and `min` and `max`, when they are the built-ins and not a name the file defines itself. `branch` also turns a `continue` into a `break`, except on a line shared with other code and in a `finally` block.
 
 Chaos uses a `.venv` or `venv` in the project if there is one, else the active `VIRTUAL_ENV`, else `python3` from your path. The `python` key only works when `allow_project_commands = true` is set in your own settings file.
+
+### What is copied
+
+In a git repository Chaos copies only the files git keeps: tracked files, the tracked files of checked-out submodules, and untracked files that are not ignored. It asks git with your own git configuration, and switches off the file system monitor, the one setting of a repository that could make `git ls-files` run a command. Outside git, or when git is missing or fails, it copies the whole project folder and says so. Virtual environments are never copied: Chaos uses them where they are.
+
+A test that needs a file git ignores, such as a local fixture, fails in the copy. When its output names such a file, the message says which, and you can list it in `copy_also`:
+
+```toml
+copy_also = ["data/fixtures.json", "local_settings"]
+```
 
 Two settings cannot be set in a project, because a project must not decide what Chaos may copy or run. They go in `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`:
 

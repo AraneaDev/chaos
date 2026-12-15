@@ -63,7 +63,12 @@ pub fn select_tests(project: &Project, settings: &Settings) -> Result<Selection,
     let pytest = pytest_config::load(&project.root, &project.copy_root)?;
     // The whole copy takes part in the graph, since `root` can be a folder inside it. Test
     // files are only those below `root`, where pytest runs.
-    let tree = Tree::walk(&project.copy_root, &settings.exclude, &project.file);
+    let tree = Tree::walk(
+        &project.copy_root,
+        &settings.exclude,
+        project.kept.clone(),
+        &project.file,
+    );
     if let Some(entries) = &settings.tests {
         return fixed(project, &tree, &pytest, entries);
     }

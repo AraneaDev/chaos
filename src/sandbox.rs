@@ -14,6 +14,7 @@ mod remove;
 mod restore;
 
 use crate::config::{home_folder, passwd_home};
+use crate::project::git::Kept;
 use crate::project::{Project, SetupError};
 pub use remove::JobFolders;
 use remove::{
@@ -162,10 +163,10 @@ impl Sandbox {
                 copy_root.display()
             ))
         })?;
-        let rules = Rules::new(exclude);
+        let rules = Rules::new(exclude, project.kept.clone());
         if rules.excludes_path(&copy_root, &file_rel) {
             return Err(problem(format!(
-                "{} is the file to audit, but it would not be copied: it lies in a folder Chaos always leaves out ({}), or it matches `exclude` [{}]. Change `exclude` or audit another file.",
+                "{} is the file to audit, but it would not be copied: it lies in a folder Chaos always leaves out ({}), it matches `exclude` [{}], or git ignores it (then name it in `copy_also`). Change the setting or audit another file.",
                 project.file.display(),
                 NOT_COPIED.join(", "),
                 exclude.join(", ")
@@ -416,10 +417,12 @@ fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
 pub(crate) struct Rules {
     /// `exclude` entries, each split into its path parts.
     exclude: Vec<Vec<OsString>>,
+    /// In a git repository: only these are copied.
+    kept: Option<Arc<Kept>>,
 }
 
 impl Rules {
-    pub(crate) fn new(exclude: &[String]) -> Rules {
+    pub(crate) fn new(exclude: &[String], kept: Option<Arc<Kept>>) -> Rules {
         let exclude = exclude
             .iter()
             .map(|entry| {
@@ -431,14 +434,16 @@ impl Rules {
             })
             .filter(|parts| !parts.is_empty())
             .collect();
-        Rules { exclude }
+        Rules { exclude, kept }
     }
 
     /// True when the copy leaves this entry out: `rel` is its path below the copied folder
     /// and `path` the real one. A virtual environment or build folder is recognised by what
     /// it holds, so that check needs the real path.
     pub(crate) fn skips(&self, rel: &Path, path: &Path, is_dir: bool) -> bool {
-        self.excludes_names(rel) || (is_dir && is_environment_folder(path))
+        self.excludes_names(rel)
+            || (is_dir && is_environment_folder(path))
+            || self.kept.as_ref().is_some_and(|k| !k.keeps(rel, is_dir))
     }
 
     /// True when a part of the path is one of the fixed names, or the parts of an `exclude`
@@ -461,7 +466,7 @@ impl Rules {
     /// As `excludes_names`, and also true when a folder on the way is a virtual environment
     /// or a build folder. `root` is where `rel` starts.
     fn excludes_path(&self, root: &Path, rel: &Path) -> bool {
-        if self.excludes_names(rel) {
+        if self.excludes_names(rel) || self.kept.as_ref().is_some_and(|k| !k.keeps(rel, false)) {
             return true;
         }
         let mut folder = root.to_path_buf();

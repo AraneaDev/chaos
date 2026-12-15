@@ -420,6 +420,8 @@ fn every_test_file_that_really_loads_the_file_is_in_a_ring() {
                 python_version: (3, 14),
                 pytest_version: (9, 2),
                 plugins: Vec::new(),
+                kept: None,
+                notes: vec![],
             };
             let selection = select_tests(&project, &Settings::default()).unwrap();
             let chosen: Vec<&PathBuf> = selection.rings.iter().flatten().collect();

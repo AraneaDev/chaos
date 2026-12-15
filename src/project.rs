@@ -1,8 +1,11 @@
 //! Finds the project a file belongs to, enforces which folders Chaos may copy and
 //! picks the interpreter that runs the tests.
 
+pub mod git;
+
 use crate::config::{Settings, UserSettings};
 use crate::limits::stop_tree;
+use git::Kept;
 use std::fs;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
@@ -124,6 +127,11 @@ pub struct Project {
     pub python_version: (u8, u8),
     pub pytest_version: (u16, u16),
     pub plugins: Vec<String>,
+    /// In a git repository, the files the copy is limited to. `None`: everything below
+    /// `copy_root`.
+    pub kept: Option<Arc<Kept>>,
+    /// What was decided about the folders that the person should know, one sentence each.
+    pub notes: Vec<String>,
 }
 
 /// What the process environment contributes, replaceable in tests.
@@ -247,6 +255,9 @@ pub struct Location {
     pub root: PathBuf,
     /// Everything below this folder is copied to the sandbox.
     pub copy_root: PathBuf,
+    /// Whether `copy_root` is the top of a git repository, so that only what git keeps
+    /// is copied.
+    pub in_git: bool,
     /// What was decided about the folders that the person should know, one sentence each.
     pub notes: Vec<String>,
 }
@@ -348,6 +359,7 @@ pub(crate) fn locate_with(
         }
         copy_root = narrower;
     }
+    let in_git = git_usable.is_some_and(|g| *g == copy_root);
     if is_test_file(&real) {
         let shown = real.strip_prefix(&root).unwrap_or(&real);
         return Err(SetupError::TestFile(shown.display().to_string()));
@@ -356,6 +368,7 @@ pub(crate) fn locate_with(
         file: real,
         root,
         copy_root,
+        in_git,
         notes,
     })
 }
@@ -383,6 +396,12 @@ pub fn open_project_with(
 ) -> Result<Project, SetupError> {
     let python = choose_python(settings, user, env, &location.root, &location.copy_root)?;
     let info = probe(&python, probe_timeout)?;
+    let mut notes = location.notes.clone();
+    let kept = if location.in_git {
+        files_git_keeps(&location, settings, &mut notes)
+    } else {
+        None
+    };
     Ok(Project {
         copy_root: location.copy_root,
         root: location.root,
@@ -391,7 +410,39 @@ pub fn open_project_with(
         python_version: info.python,
         pytest_version: info.pytest,
         plugins: info.plugins,
+        kept,
+        notes,
     })
+}
+
+/// What git keeps, plus `copy_also`. When git cannot tell, everything is copied, and the
+/// notes say why.
+fn files_git_keeps(
+    location: &Location,
+    settings: &Settings,
+    notes: &mut Vec<String>,
+) -> Option<Arc<Kept>> {
+    match git::kept_files(&location.copy_root) {
+        Ok(files) => {
+            let root_rel = location
+                .root
+                .strip_prefix(&location.copy_root)
+                .unwrap_or(Path::new(""));
+            let also = settings
+                .copy_also
+                .iter()
+                .map(|entry| root_rel.join(entry))
+                .collect();
+            Some(Arc::new(Kept::new(files, also)))
+        }
+        Err(git::GitFailed(why)) => {
+            notes.push(format!(
+                "Chaos copies everything below {}, not only the files git keeps, because {why}.",
+                location.copy_root.display()
+            ));
+            None
+        }
+    }
 }
 
 /// The real path of a Python file, with a message for each way that can fail.

@@ -55,6 +55,8 @@ impl World {
             python_version: (3, 14),
             pytest_version: (9, 0),
             plugins: vec![],
+            kept: None,
+            notes: vec![],
         };
         let sandbox = Sandbox::create_in(&project, &[], &base.join("k")).unwrap();
         World {
@@ -621,6 +623,8 @@ mod mounts_of_tests {
                 python_version: (3, 14),
                 pytest_version: (9, 0),
                 plugins: vec![],
+                kept: None,
+                notes: vec![],
             };
             let sandbox = Sandbox::create_in(&project, &[], &cache).unwrap();
             let folder = sandbox.runtime_dir().parent().unwrap().to_path_buf();

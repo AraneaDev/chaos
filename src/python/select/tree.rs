@@ -1,9 +1,11 @@
 //! The Python files of the project, found with the same rules as the sandbox copy.
 
 use super::pattern::{glob_match, is_magic};
+use crate::project::git::Kept;
 use crate::sandbox::Rules;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub(super) struct Tree {
     /// Sorted, so every later step is stable. Links to files are in here as files of their
@@ -36,8 +38,13 @@ impl Tree {
     /// Reads `copy_root` and everything below it, never following a link to a folder.
     /// `exclude` entries are relative to it. `always` is added even when the rules would
     /// leave it out.
-    pub(super) fn walk(copy_root: &Path, exclude: &[String], always: &Path) -> Tree {
-        let rules = Rules::new(exclude);
+    pub(super) fn walk(
+        copy_root: &Path,
+        exclude: &[String],
+        kept: Option<Arc<Kept>>,
+        always: &Path,
+    ) -> Tree {
+        let rules = Rules::new(exclude, kept);
         let mut files = Vec::new();
         let mut dirs = HashSet::new();
         let mut links = Vec::new();

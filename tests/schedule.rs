@@ -126,6 +126,8 @@ impl Sample {
             python_version: (3, 14),
             pytest_version: (9, 2),
             plugins: Vec::new(),
+            kept: None,
+            notes: vec![],
         }
     }
 
@@ -899,10 +901,8 @@ fn names(tests: &[&str]) -> Vec<String> {
 async fn failing_suite_names_the_tests() {
     let audit = Sample::copy_of("failing_suite").audit("price.py").await;
     assert_eq!(
-        audit.failure(),
-        &Failure::TestsFail {
-            names: names(&["test_wrong", "test_also_wrong"])
-        }
+        failing_names(audit.failure()),
+        names(&["test_wrong", "test_also_wrong"])
     );
 }
 
@@ -915,10 +915,8 @@ async fn test_that_dies_in_the_first_run_fails() {
     );
     let audit = sample.audit("price.py").await;
     assert_eq!(
-        audit.failure(),
-        &Failure::TestsFail {
-            names: names(&["test_dies", "test_kills"])
-        }
+        failing_names(audit.failure()),
+        names(&["test_dies", "test_kills"])
     );
 }
 
@@ -1154,10 +1152,8 @@ async fn later_ring_that_fails_is_an_error_too() {
     );
     let audit = sample.audit("extra.py").await;
     assert_eq!(
-        audit.failure(),
-        &Failure::TestsFail {
-            names: vec!["tests/test_service.py::test_run".to_string()]
-        }
+        failing_names(audit.failure()),
+        vec!["tests/test_service.py::test_run".to_string()]
     );
     sample.write("tests/test_service.py", "import service, does_not_exist\n");
     let audit = sample.audit("extra.py").await;
@@ -1961,4 +1957,12 @@ async fn test_that_fails_alone_costs_only_its_own_kills() {
     assert_eq!(word(audit.of("a + b", "a - b")), "killed");
     assert_eq!(word(audit.of("a > 100", "a >= 100")), "not measured");
     assert_eq!(audit.results().confirm_jobs, 3);
+}
+
+/// The names in a `TestsFail`, which also carries pytest's output for hints.
+fn failing_names(failure: &Failure) -> Vec<String> {
+    match failure {
+        Failure::TestsFail { names, .. } => names.clone(),
+        other => panic!("expected failing tests, got {other:?}"),
+    }
 }

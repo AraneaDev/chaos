@@ -78,7 +78,12 @@ pub struct Results {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Failure {
     #[error("These tests fail without any change to the code: {}", .names.join(", "))]
-    TestsFail { names: Vec<String> },
+    TestsFail {
+        names: Vec<String>,
+        /// The end of pytest's description of each failure. Not in the message; it is
+        /// searched for files the copy left out.
+        output: String,
+    },
     #[error(
         "These tests pass on the original file and fail on the copy Chaos has prepared: {}. \
          A possible cause is that they look at the names in the module, because Chaos adds \

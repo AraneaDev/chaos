@@ -95,6 +95,8 @@ impl Files {
             python_version: (3, 14),
             pytest_version: (9, 2),
             plugins: ["xdist", "pytest_cov", "randomly"].map(String::from).into(),
+            kept: None,
+            notes: vec![],
         };
         let cache = self.repo.with_file_name("k");
         let sandbox = Sandbox::create_in(&project, &[], &cache).unwrap();

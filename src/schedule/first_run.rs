@@ -416,21 +416,25 @@ async fn blame(
     lane.close().await;
     match result {
         // What is known is that they fail. Nothing points to Chaos.
-        Err(Halt::Deadline | Halt::Memory) => Failure::TestsFail { names: failing },
+        Err(Halt::Deadline | Halt::Memory) => Failure::TestsFail {
+            names: failing,
+            output: String::new(),
+        },
         Err(Halt::Failed(failure)) => failure,
-        Ok(names) if names.is_empty() => Failure::BrokenByChaos { names: failing },
-        Ok(names) => Failure::TestsFail { names },
+        Ok((names, _)) if names.is_empty() => Failure::BrokenByChaos { names: failing },
+        Ok((names, output)) => Failure::TestsFail { names, output },
     }
 }
 
-/// Those of `failing` that fail in this lane too, both alone and when `all` run together.
+/// Those of `failing` that fail in this lane too, both alone and when `all` run together,
+/// and pytest's description of their failures alone.
 async fn failing_in(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
     files: &[PathBuf],
     failing: &[String],
     all: &[String],
-) -> Result<Vec<String>, Halt> {
+) -> Result<(Vec<String>, String), Halt> {
     match lane.open(files, env.left(), false).await? {
         Open::Ready { .. } => {}
         Open::Broken { text, .. } => return Err(Halt::Failed(Failure::CannotCollect { text })),
@@ -445,11 +449,17 @@ async fn failing_in(
     };
     let (failing, all) = (there(failing), there(all));
     let mut alone = Vec::new();
+    let mut output = String::new();
     for id in failing {
         let end = lane
             .run(plain_job(vec![id.clone()]), env.left() / 2)
             .await?;
-        if !end.results().iter().any(|test| test.passed) {
+        let results = end.results();
+        if !results.iter().any(|test| test.passed) {
+            for test in &results {
+                output.push_str(&test.message);
+                output.push('\n');
+            }
             alone.push(id);
         }
     }
@@ -458,7 +468,7 @@ async fn failing_in(
         let results = end.results();
         alone.retain(|id| !results.iter().any(|test| test.passed && test.id == *id));
     }
-    Ok(alone)
+    Ok((alone, output))
 }
 
 /// The audited file without switches, in the form a session takes.

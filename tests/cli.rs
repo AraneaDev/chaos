@@ -349,3 +349,34 @@ fn cancelling_during_setup_leaves_nothing() {
     assert!(!marker.exists(), "pytest had started: the test is too slow");
     assert_eq!(project.sandboxes(), 0);
 }
+
+#[test]
+fn an_ignored_file_a_test_needs_is_named_with_copy_also() {
+    let project = Project::priced();
+    project.write(".gitignore", "data/\n");
+    project.write("data/rate.txt", "3\n");
+    project.write(
+        "tests/test_rate.py",
+        "from pathlib import Path\nfrom price import total\n\n\ndef test_rate():\n    \
+         rate = (Path(__file__).parent.parent / 'data' / 'rate.txt').read_text()\n    \
+         assert total(int(rate), 1) == 4\n",
+    );
+    common::git(&project.repo, &["init", "-q"]);
+    common::git(&project.repo, &["add", "-A"]);
+    common::git(&project.repo, &["commit", "-q", "-m", "start"]);
+
+    let (code, _, err) = run(&project, &["audit", "price.py"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("test_rate"), "{err}");
+    assert!(err.contains("copy_also = [\"data\"]"), "{err}");
+
+    project.write(
+        "chaos.toml",
+        &format!(
+            "python = {:?}\ncopy_also = [\"data\"]\n",
+            common::python().display().to_string()
+        ),
+    );
+    let (code, out, err) = run(&project, &["audit", "price.py"]);
+    assert_eq!(code, 0, "{out}{err}");
+}
