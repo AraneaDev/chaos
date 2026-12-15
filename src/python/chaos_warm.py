@@ -414,6 +414,9 @@ def serve(socket_path, modules_path, given=None):
     import chaos_imports
     import chaos_runtime
 
+    # Chaos gives only 0 to 2. A file that a left-out package opened without closing it on
+    # `execve` would otherwise be shared by every forked session.
+    os.closerange(3, min(os.sysconf("SC_OPEN_MAX"), 1 << 16))
     given = json.loads(given) if given else {"left_out": {}, "last": False}
     known = dict(given["left_out"])
     base = dict(os.environ)
@@ -482,6 +485,9 @@ def serve(socket_path, modules_path, given=None):
             _stop(waiting)
         for request in requests:
             if _listing(temporary) != temporary_files:
+                if waiting.handles:
+                    # The output of the session that will not be: no later one may get it.
+                    os.close(waiting.handles.pop(0))
                 waiting.send({"unusable": _FILES})
                 continue
             pid = _fork(waiting, request)

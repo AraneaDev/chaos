@@ -2448,3 +2448,48 @@ async fn cancel_with_waiting_processes_on_two_lanes_leaves_nothing_running() {
     };
     cancel_while_waiting(&sample, run).await;
 }
+
+#[tokio::test]
+async fn sessions_are_started_anew_once_a_forked_one_left_files_for_the_next() {
+    // The module keeps the temporary folder of the waiting process, so the check session
+    // writes there, where the next forked session would see it.
+    let mut sample = Sample::with(
+        LOADING,
+        "import os\nimport keeps_folder\nimport price\n\n\
+         def test_a():\n    \
+         open(os.path.join(keeps_folder.FOLDER, str(os.getpid())), 'w').close()\n    \
+         assert price.A == 3\n\n\
+         def test_b():\n    assert price.B == 7\n",
+    );
+    sample.install(
+        "keeps_folder",
+        "import tempfile\n\nFOLDER = tempfile.gettempdir()\n",
+    );
+    let (warm, _) = with_and_without_warm(&sample, "price.py").await;
+    assert!(warm.all_are("killed"), "{:#?}", warm.words());
+    let off = warm.results().warm_off.unwrap();
+    assert!(off.contains("temporary folder"), "{off}");
+    assert_eq!(warm.results().warm_sessions, 0);
+}
+
+#[tokio::test]
+async fn sessions_are_started_anew_when_a_package_does_something_else_the_second_time() {
+    let mut sample = Sample::with(LOADING, &tests_importing("threaded, second"));
+    sample.install(
+        "threaded",
+        "import threading\nimport time\n\n\
+         threading.Thread(target=time.sleep, args=(3600,), daemon=True).start()\n",
+    );
+    // Keeps a file open only in the waiting process that started anew without `threaded`.
+    sample.install(
+        "second",
+        "import os\nimport sys\n\n\
+         if len(sys.argv) > 3 and sys.argv[0].endswith('chaos_warm.py'):\n    \
+         LOG = open(os.devnull)\n",
+    );
+    let (warm, _) = with_and_without_warm(&sample, "price.py").await;
+    assert!(warm.all_are("killed"), "{:#?}", warm.words());
+    let off = warm.results().warm_off.unwrap();
+    assert!(off.contains("imported again"), "{off}");
+    assert_eq!(warm.results().warm_sessions, 0);
+}
