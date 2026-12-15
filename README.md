@@ -109,7 +109,7 @@ Chaos uses a `.venv` or `venv` in the project if there is one, else the active `
 
 ### What is copied
 
-In a git repository Chaos copies only the files git keeps: tracked files, the tracked files of checked-out submodules, and untracked files that are not ignored. It asks git with your own git configuration, and switches off the file system monitor, the one setting of a repository that could make `git ls-files` run a command. Outside git, or when git is missing or fails, it copies the whole project folder and says so. Virtual environments are never copied: Chaos uses them where they are.
+In a git repository Chaos copies only the files git keeps: tracked files, the tracked files of checked-out submodules, and untracked files that are not ignored. It asks git with your own git configuration, and switches off the file system monitor, the one setting of a repository that could make `git ls-files` run a command. A repository above the project's own folder (the one with its project file) is used only when it tracks that project file or the audited file; a stray `git init` higher up tracks nothing, so then only the project folder is copied. A monorepo whose project file is not committed yet therefore gets the narrower copy. Outside git, or when git is missing or fails, Chaos copies only the project folder and says so. An untracked repository inside the copy, such as a cloned dependency, is copied whole, ignored files included, and named in the report. Virtual environments are never copied: Chaos uses them where they are.
 
 A test that needs a file git ignores, such as a local fixture, fails in the copy. When its output names such a file, the message says which, and you can list it in `copy_also`:
 
@@ -126,7 +126,7 @@ allow_project_commands = false
 
 Without `allowed_folders`, Chaos only allows the git root of the folder you start it in, or that folder itself outside git.
 
-Some folders hold far more than one project, so Chaos never copies everything below them and never allows them by default: `/`, your home folder and the folders above it, the system temporary folders (`/tmp`, `/var/tmp`, `$TMPDIR`) and folders of another user. A `.git` only counts when it is a real repository: a folder with `HEAD`, or a file that starts with `gitdir:`. When the repository or the folder with the project file is one of those wide folders, Chaos copies only the folder of the audited file and says so in the report and on stderr.
+Some folders hold far more than one project, so Chaos never copies everything below them and never allows them by default: `/`, your home folder and the folders above it (both `$HOME` and the home in the user database, when they differ), the system temporary folders (`/tmp`, `/var/tmp`, `$TMPDIR`) and folders of another user. A `.git` only counts when git itself accepts it as a repository. When the repository or the folder with the project file is one of those wide folders, Chaos copies only the folder of the audited file and says so in the report and on stderr.
 
 ## Limits
 

@@ -63,15 +63,38 @@ impl Kept {
 #[derive(Debug)]
 pub struct GitFailed(pub String);
 
-/// Lists what git keeps in the repository whose top is `top`: tracked files, those of
-/// checked-out submodules too, and untracked files that are not ignored.
-pub fn kept_files(top: &Path) -> Result<Vec<PathBuf>, GitFailed> {
-    let mut files = run_git(top, &["ls-files", "-z", "--cached", "--recurse-submodules"])?;
-    files.extend(run_git(
+/// What git keeps below the top of a repository.
+#[derive(Debug, Default)]
+pub struct Listing {
+    /// Tracked files, those of checked-out submodules too, and untracked files that are
+    /// not ignored.
+    pub files: Vec<PathBuf>,
+    /// Untracked folders that are repositories of their own. Git names only the folder,
+    /// so they are copied whole.
+    pub nested: Vec<PathBuf>,
+}
+
+/// Lists what git keeps in the repository whose top is `top`.
+pub fn kept_files(top: &Path) -> Result<Listing, GitFailed> {
+    let mut files = paths(&run_git(
+        top,
+        &["ls-files", "-z", "--cached", "--recurse-submodules"],
+        None,
+    )?);
+    let others = run_git(
         top,
         &["ls-files", "-z", "--others", "--exclude-standard"],
-    )?);
-    Ok(files)
+        None,
+    )?;
+    // Without `--directory`, the only folders git lists are repositories it does not
+    // enter, written with a slash at the end.
+    let (nested, loose): (Vec<&[u8]>, Vec<&[u8]>) = others
+        .split(|b| *b == 0)
+        .filter(|part| !part.is_empty())
+        .partition(|part| part.ends_with(b"/"));
+    files.extend(paths(&loose.join(&0u8)));
+    let nested = paths(&nested.join(&0u8));
+    Ok(Listing { files, nested })
 }
 
 /// Files and folders below `top` that git ignores, folders as one entry each. For the
@@ -87,20 +110,66 @@ pub fn ignored_files(top: &Path) -> Result<Vec<PathBuf>, GitFailed> {
             "--exclude-standard",
             "--directory",
         ],
+        None,
     )
+    .map(|out| paths(&out))
 }
 
-/// Runs git in `top` and reads the NUL separated paths it prints. A path that could leave
-/// the folder is dropped.
-fn run_git(top: &Path, args: &[&str]) -> Result<Vec<PathBuf>, GitFailed> {
+/// The top of the repository that git itself finds from `dir`, looking no higher than
+/// `ceiling`. `None` when git finds none, refuses the one it finds, or is missing: a
+/// `.git` that git does not accept is no repository.
+pub fn toplevel(dir: &Path, ceiling: Option<&Path>) -> Option<PathBuf> {
+    let out = run_git(dir, &["rev-parse", "--show-toplevel"], ceiling).ok()?;
+    let text = std::str::from_utf8(&out).ok()?.trim_end_matches('\n');
+    let top = PathBuf::from(text).canonicalize().ok()?;
+    // The folder git names must hold the `.git` itself.
+    std::fs::symlink_metadata(top.join(".git")).ok()?;
+    Some(top)
+}
+
+/// Whether the repository at `top` tracks any of `files` (real paths below it).
+pub fn tracks(top: &Path, files: &[PathBuf]) -> Result<bool, GitFailed> {
+    let mut args = vec![
+        "ls-files".to_string(),
+        "-z".to_string(),
+        "--cached".to_string(),
+        "--".to_string(),
+    ];
+    for file in files {
+        let Some(rel) = file.strip_prefix(top).ok().and_then(Path::to_str) else {
+            continue;
+        };
+        // Literal, so a name with `*` or `?` is not a pattern.
+        args.push(format!(":(literal){rel}"));
+    }
+    if args.len() == 4 {
+        return Ok(false);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    Ok(!run_git(top, &args, None)?.is_empty())
+}
+
+/// The NUL separated paths git printed. A path that could leave the folder is dropped.
+fn paths(out: &[u8]) -> Vec<PathBuf> {
+    out.split(|b| *b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| PathBuf::from(OsStr::from_bytes(part)))
+        .map(|path| strip_trailing_slash(&path))
+        .filter(|path| path.components().all(|c| matches!(c, Component::Normal(_))))
+        .collect()
+}
+
+/// Runs git in `dir` and gives what it printed. With `ceiling`, git looks for a repository
+/// no higher than it, as well as no higher than the user's own `GIT_CEILING_DIRECTORIES`.
+fn run_git(dir: &Path, args: &[&str], ceiling: Option<&Path>) -> Result<Vec<u8>, GitFailed> {
     let mut command = Command::new("git");
     command
         // Of all a repository's configuration, the file system monitor is what ls-files
-        // could run. Hooks do not run for ls-files.
+        // and rev-parse could run. Hooks do not run for them.
         .args(["-c", "core.fsmonitor=false", "-C"])
-        .arg(top)
+        .arg(dir)
         .args(args)
-        // Variables that point git at another repository than the one at `top`.
+        // Variables that point git at another repository than the one at `dir`.
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -112,6 +181,18 @@ fn run_git(top: &Path, args: &[&str]) -> Result<Vec<PathBuf>, GitFailed> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    // A ceiling with a colon cannot be written in the list; then git looks up to the
+    // user's own ceilings, and the caller checks the answer against its boundary anyway.
+    if let Some(ceiling) = ceiling.and_then(Path::to_str).filter(|c| !c.contains(':')) {
+        let mut list = ceiling.to_string();
+        if let Some(own) =
+            std::env::var_os("GIT_CEILING_DIRECTORIES").and_then(|o| o.into_string().ok())
+            && !own.is_empty()
+        {
+            list = format!("{own}:{list}");
+        }
+        command.env("GIT_CEILING_DIRECTORIES", list);
+    }
     let mut child = command
         .spawn()
         .map_err(|e| GitFailed(format!("git could not be started: {e}")))?;
@@ -151,14 +232,7 @@ fn run_git(top: &Path, args: &[&str]) -> Result<Vec<PathBuf>, GitFailed> {
     if stdout.1 {
         return Err(GitFailed("git listed too many files".to_string()));
     }
-    Ok(stdout
-        .0
-        .split(|b| *b == 0)
-        .filter(|part| !part.is_empty())
-        .map(|part| PathBuf::from(OsStr::from_bytes(part)))
-        .map(|path| strip_trailing_slash(&path))
-        .filter(|path| path.components().all(|c| matches!(c, Component::Normal(_))))
-        .collect())
+    Ok(stdout.0)
 }
 
 fn strip_trailing_slash(path: &Path) -> PathBuf {
@@ -221,6 +295,39 @@ fn mentions(output: &str, text: &str) -> bool {
         let after = output[at + text.len()..].chars().next();
         before.is_none_or(|c| !part(c)) && after.is_none_or(|c| c == '/' || !part(c))
     })
+}
+
+/// For tests: makes `dir` a repository that tracks everything in it, with no config of
+/// the machine's user involved.
+#[cfg(test)]
+pub(crate) fn commit_everything(dir: &Path) {
+    test_git(dir, &["init", "-q"]);
+    test_git(dir, &["add", "-A"]);
+    test_git(dir, &["commit", "-q", "--allow-empty", "-m", "start"]);
+}
+
+/// For tests: runs git in `dir` without the machine's user config.
+#[cfg(test)]
+pub(crate) fn test_git(dir: &Path, args: &[&str]) {
+    {
+        let status = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
 }
 
 #[cfg(test)]

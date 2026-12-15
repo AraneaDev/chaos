@@ -142,37 +142,19 @@ pub struct Environment {
     pub fallback_python: Option<PathBuf>,
 }
 
-/// The nearest folder at or above `start` that holds a real git repository: a `.git`
-/// folder with `HEAD` in it, or a `.git` file that starts with `gitdir:` as in a worktree.
-/// An empty `.git` left by something else is no repository and is passed over. Git itself
-/// is never started.
-pub(crate) fn git_root(start: &Path) -> Option<PathBuf> {
-    start
-        .ancestors()
-        .find(|dir| is_repository(&dir.join(".git")))
-        .map(Path::to_path_buf)
+/// The top of the git repository that holds `start`, as git itself finds and accepts it,
+/// looking no higher than `ceiling`. A `.git` that git does not accept (a folder with only
+/// `HEAD`, a `gitdir:` line that points nowhere, a repository git calls dubious) is none.
+pub(crate) fn git_root(start: &Path, ceiling: Option<&Path>) -> Option<PathBuf> {
+    git::toplevel(start, ceiling)
 }
 
-fn is_repository(dot_git: &Path) -> bool {
-    match fs::metadata(dot_git) {
-        Ok(meta) if meta.is_dir() => dot_git.join("HEAD").is_file(),
-        Ok(meta) if meta.is_file() => {
-            let mut start = [0u8; 7];
-            fs::File::open(dot_git)
-                .and_then(|mut f| f.read_exact(&mut start))
-                .is_ok()
-                && &start == b"gitdir:"
-        }
-        _ => false,
-    }
-}
-
-/// The `.git` entries between `start` and `top` that are no repository, for the report.
-fn stray_git_entries(start: &Path, top: &Path) -> Vec<PathBuf> {
+/// The `.git` entries from `start` up to `top`, for the notes.
+fn git_entries(start: &Path, top: &Path) -> Vec<PathBuf> {
     let mut found = vec![];
     for dir in start.ancestors() {
         let dot_git = dir.join(".git");
-        if fs::symlink_metadata(&dot_git).is_ok() && !is_repository(&dot_git) {
+        if fs::symlink_metadata(&dot_git).is_ok() {
             found.push(dot_git);
         }
         if dir == top {
@@ -186,16 +168,16 @@ fn stray_git_entries(start: &Path, top: &Path) -> Vec<PathBuf> {
 /// them and never allows them by default: `/`, the home folder and its parents, the
 /// system temporary folders, and folders of another user.
 pub(crate) struct WideFolders {
-    /// `None` when the home folder is not known: then no folder can be called safe.
-    home: Option<PathBuf>,
+    /// `$HOME` and the home in the user database, when they differ both. Empty when
+    /// neither is known: then no folder can be called safe.
+    homes: Vec<PathBuf>,
     temp: Vec<PathBuf>,
     uid: u32,
 }
 
 impl WideFolders {
-    /// For this process, with the home folder as given (already from `HOME` or the user
-    /// database).
-    pub(crate) fn with_home(home: Option<&Path>) -> WideFolders {
+    /// For this process, with the home folders as given.
+    pub(crate) fn with_homes(homes: &[&Path]) -> WideFolders {
         let mut temp: Vec<PathBuf> = [
             Some(PathBuf::from("/tmp")),
             Some(PathBuf::from("/var/tmp")),
@@ -209,21 +191,23 @@ impl WideFolders {
         .collect();
         temp.dedup();
         WideFolders {
-            home: home.and_then(|h| h.canonicalize().ok()),
+            homes: homes
+                .iter()
+                .filter(|h| h.is_absolute())
+                .filter_map(|h| h.canonicalize().ok())
+                .collect(),
             temp,
             // SAFETY: geteuid cannot fail and touches no memory of ours.
             uid: unsafe { libc::geteuid() },
         }
     }
 
-    /// For this process, with the home folder from `HOME`, else the user database.
+    /// For this process. `HOME` can point elsewhere than the user's real home, as in CI or
+    /// a tool that runs Chaos, so the home in the user database counts too.
     pub(crate) fn of_this_process() -> WideFolders {
-        // A `HOME` that does not exist would leave no folder safe, so the user database
-        // gets its turn then too.
-        let home = crate::config::home_folder()
-            .filter(|h| h.canonicalize().is_ok())
-            .or_else(crate::config::passwd_home);
-        WideFolders::with_home(home.as_deref())
+        let homes = [crate::config::home_folder(), crate::config::passwd_home()];
+        let homes: Vec<&Path> = homes.iter().flatten().map(PathBuf::as_path).collect();
+        WideFolders::with_homes(&homes)
     }
 
     /// Why `folder` (a real path) is too wide, or `None` when it is not.
@@ -232,12 +216,11 @@ impl WideFolders {
         if folder.parent().is_none() {
             return Some("it is /");
         }
-        match &self.home {
-            None => return Some("the home folder is not known, so no folder can be called safe"),
-            Some(home) if home.starts_with(folder) => {
-                return Some("it is your home folder or a folder above it");
-            }
-            Some(_) => {}
+        if self.homes.is_empty() {
+            return Some("the home folder is not known, so no folder can be called safe");
+        }
+        if self.homes.iter().any(|home| home.starts_with(folder)) {
+            return Some("it is your home folder or a folder above it");
         }
         if self.temp.iter().any(|t| t == folder) {
             return Some("it is a system temporary folder");
@@ -314,8 +297,9 @@ pub(crate) fn locate_with(
         })?;
     let file_dir = real.parent().unwrap_or(&real);
     let mut notes = vec![];
-    let git = git_root(file_dir).filter(|g| allowed.iter().any(|a| g.starts_with(a)));
-    let git_usable = git.as_ref().filter(|g| match wide.why(g) {
+    let git =
+        git_root(file_dir, boundary.parent()).filter(|g| allowed.iter().any(|a| g.starts_with(a)));
+    let git_usable = git.clone().filter(|g| match wide.why(g) {
         None => true,
         Some(why) => {
             notes.push(format!(
@@ -325,16 +309,41 @@ pub(crate) fn locate_with(
             false
         }
     });
-    for stray in stray_git_entries(file_dir, git_usable.map_or(boundary, |g| g.as_path())) {
-        notes.push(format!(
-            "{} is not a git repository (no HEAD, and no gitdir line), so Chaos ignored it.",
-            stray.display()
-        ));
-    }
     // A project file above the repository belongs to something else, and would pull every
     // sibling project into the copy.
-    let found = project_file_dir(file_dir, git_usable.map_or(boundary, |g| g.as_path()));
-    let (mut root, mut copy_root) = match (found, git_usable) {
+    let found = project_file_dir(file_dir, git_usable.as_deref().unwrap_or(boundary));
+    // A repository above the project's own folder is the copy root only when it holds the
+    // project. A stray `git init` higher up tracks nothing of it.
+    let git_usable = git_usable.filter(|g| {
+        let project_dir = found.as_deref().unwrap_or(file_dir);
+        if project_dir == g.as_path() {
+            return true;
+        }
+        let mut asked = vec![real.clone()];
+        if let Some(found) = &found {
+            asked.extend(PROJECT_FILES.map(|n| found.join(n)).into_iter().filter(|f| f.is_file()));
+        }
+        let why = match git::tracks(g, &asked) {
+            Ok(true) => return true,
+            Ok(false) => "it does not track this project".to_string(),
+            Err(git::GitFailed(why)) => why,
+        };
+        notes.push(format!(
+            "The git repository at {} is not used as the project, because {why}. Only {} is copied.",
+            g.display(),
+            project_dir.display()
+        ));
+        false
+    });
+    for entry in git_entries(file_dir, git_usable.as_deref().unwrap_or(boundary)) {
+        if entry.parent() != git.as_deref() {
+            notes.push(format!(
+                "{} is not a repository that git accepts, so Chaos ignored it.",
+                entry.display()
+            ));
+        }
+    }
+    let (mut root, mut copy_root) = match (found, git_usable.as_ref()) {
         (Some(found), Some(git)) if found.starts_with(git) => (found, git.clone()),
         (Some(found), _) => (found.clone(), found),
         (None, Some(git)) => (git.clone(), git.clone()),
@@ -363,7 +372,7 @@ pub(crate) fn locate_with(
         }
         copy_root = narrower;
     }
-    let in_git = git_usable.is_some_and(|g| *g == copy_root);
+    let in_git = git_usable.as_ref().is_some_and(|g| *g == copy_root);
     if is_test_file(&real) {
         let shown = real.strip_prefix(&root).unwrap_or(&real);
         return Err(SetupError::TestFile(shown.display().to_string()));
@@ -400,12 +409,18 @@ pub fn open_project_with(
 ) -> Result<Project, SetupError> {
     let python = choose_python(settings, user, env, &location.root, &location.copy_root)?;
     let info = probe(&python, probe_timeout)?;
-    let mut notes = location.notes.clone();
+    let mut location = location;
+    let mut notes = std::mem::take(&mut location.notes);
     let kept = if location.in_git {
         files_git_keeps(&location, settings, &mut notes)
     } else {
         None
     };
+    // Without git's list, everything below the repository could hold anything: only the
+    // project's own folder is copied then.
+    if location.in_git && kept.is_none() {
+        location.copy_root = location.root.clone();
+    }
     Ok(Project {
         copy_root: location.copy_root,
         root: location.root,
@@ -419,30 +434,38 @@ pub fn open_project_with(
     })
 }
 
-/// What git keeps, plus `copy_also`. When git cannot tell, everything is copied, and the
-/// notes say why.
+/// What git keeps, plus `copy_also` and untracked nested repositories, which are named in
+/// the notes. `None` when git cannot tell, and the notes say why.
 fn files_git_keeps(
     location: &Location,
     settings: &Settings,
     notes: &mut Vec<String>,
 ) -> Option<Arc<Kept>> {
     match git::kept_files(&location.copy_root) {
-        Ok(files) => {
+        Ok(listing) => {
             let root_rel = location
                 .root
                 .strip_prefix(&location.copy_root)
                 .unwrap_or(Path::new(""));
-            let also = settings
+            let mut also: Vec<PathBuf> = settings
                 .copy_also
                 .iter()
                 .map(|entry| root_rel.join(entry))
                 .collect();
-            Some(Arc::new(Kept::new(files, also)))
+            for nested in &listing.nested {
+                notes.push(format!(
+                    "{} is a git repository that {} does not track. Chaos copies it whole, ignored files included.",
+                    location.copy_root.join(nested).display(),
+                    location.copy_root.display()
+                ));
+            }
+            also.extend(listing.nested);
+            Some(Arc::new(Kept::new(listing.files, also)))
         }
         Err(git::GitFailed(why)) => {
             notes.push(format!(
-                "Chaos copies everything below {}, not only the files git keeps, because {why}.",
-                location.copy_root.display()
+                "Only {} is copied, without git's list of the files it keeps, because {why}.",
+                location.root.display()
             ));
             None
         }

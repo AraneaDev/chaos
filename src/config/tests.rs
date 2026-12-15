@@ -117,9 +117,8 @@ fn user_file(dir: &Path, text: &str) -> PathBuf {
 fn without_a_user_file_only_the_git_root_is_allowed() {
     let tmp = TempDir::new().unwrap();
     let base = tmp.path().canonicalize().unwrap();
-    fs::create_dir_all(base.join("repo/.git")).unwrap();
-    fs::write(base.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
     fs::create_dir_all(base.join("repo/sub")).unwrap();
+    crate::project::git::commit_everything(&base.join("repo"));
     fs::create_dir_all(base.join("home")).unwrap();
     let user = load_user_settings_at(
         &base.join("repo/sub"),
@@ -323,8 +322,7 @@ fn the_default_is_never_the_home_folder() {
 #[test]
 fn a_git_root_that_is_the_home_folder_gives_way_to_the_working_folder() {
     let (_tmp, base, home) = home_layout();
-    fs::create_dir(home.join(".git")).unwrap();
-    fs::write(home.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    crate::project::git::commit_everything(&home);
     let user =
         load_user_settings_at(&home.join("notes"), &base.join("absent.toml"), Some(&home)).unwrap();
     assert_eq!(user.allowed_folders, [home.join("notes")]);
@@ -345,13 +343,28 @@ fn an_empty_git_folder_is_no_repository() {
 }
 
 #[test]
-fn a_gitdir_file_marks_a_worktree() {
+fn a_gitdir_file_that_points_nowhere_is_no_repository() {
     let (_tmp, base, home) = home_layout();
     fs::create_dir_all(home.join("wt/sub")).unwrap();
-    fs::write(home.join("wt/.git"), "gitdir: /elsewhere\n").unwrap();
+    fs::write(home.join("wt/.git"), "gitdir: /nonexistent\n").unwrap();
     let user = load_user_settings_at(&home.join("wt/sub"), &base.join("absent.toml"), Some(&home))
         .unwrap();
-    assert_eq!(user.allowed_folders, [home.join("wt")]);
+    assert_eq!(user.allowed_folders, [home.join("wt/sub")]);
+}
+
+/// `HOME` can point elsewhere; a repository at the home in the user database is still
+/// never the default.
+#[test]
+fn a_repository_at_the_database_home_is_not_the_default_when_home_points_elsewhere() {
+    let (_tmp, base, home) = home_layout();
+    crate::project::git::commit_everything(&home);
+    fs::create_dir_all(base.join("other-home")).unwrap();
+    let user =
+        super::default_user_settings(&home.join("notes"), Some(&base.join("other-home")), || {
+            Some(home.clone())
+        })
+        .unwrap();
+    assert_eq!(user.allowed_folders, [home.join("notes")]);
 }
 
 #[test]

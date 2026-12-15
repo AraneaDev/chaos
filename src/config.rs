@@ -376,12 +376,12 @@ fn default_user_settings(
             file: working_dir.to_path_buf(),
             source,
         })?;
-    // With no home folder to compare against, nothing can be called safe.
-    let home = home
-        .and_then(|h| h.canonicalize().ok())
-        .or_else(|| lookup().and_then(|h| h.canonicalize().ok()));
-    let wide = WideFolders::with_home(home.as_deref());
-    let folder = git_root(&real)
+    // Both the given home and the one in the user database count; with neither known,
+    // nothing can be called safe.
+    let homes = [home.map(Path::to_path_buf), lookup()];
+    let homes: Vec<&Path> = homes.iter().flatten().map(PathBuf::as_path).collect();
+    let wide = WideFolders::with_homes(&homes);
+    let folder = git_root(&real, None)
         .into_iter()
         .chain([real])
         .find(|folder| wide.why(folder).is_none());

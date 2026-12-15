@@ -36,27 +36,27 @@ fn real_interpreter_reports_versions_and_plugins() {
     assert_eq!(project.root, base.join("repo"));
 }
 
-/// A stray `.git` two folders up, which is no repository, once made that folder the copy
-/// root, so a sibling folder with someone's credentials was copied next to the tests.
-#[test]
-fn a_stray_git_folder_above_the_project_widens_nothing() {
+/// Builds `outer/mid/proj` with a sibling `outer/someone-else/.aws/credentials`, lets
+/// `make_git` put something at `outer`, and audits `proj/mod.py` with the default user
+/// settings. Gives the project and the files copied, relative to the sandbox copy of
+/// `outer`.
+fn copy_below_outer(
+    make_git: impl FnOnce(&std::path::Path),
+) -> (chaos::project::Project, Vec<String>) {
     let tmp = tempfile::Builder::new()
         .prefix("c")
         .tempdir_in("/tmp")
         .unwrap();
     let base = tmp.path().canonicalize().unwrap();
-    fs::create_dir_all(base.join("outer/.git")).unwrap();
-    fs::create_dir_all(base.join("outer/someone-else/.aws")).unwrap();
-    fs::write(
-        base.join("outer/someone-else/.aws/credentials"),
-        "[default]\n",
-    )
-    .unwrap();
-    let project_dir = base.join("outer/mid/proj");
+    let outer = base.join("outer");
+    fs::create_dir_all(outer.join("someone-else/.aws")).unwrap();
+    fs::write(outer.join("someone-else/.aws/credentials"), "[default]\n").unwrap();
+    let project_dir = outer.join("mid/proj");
     fs::create_dir_all(&project_dir).unwrap();
     fs::write(project_dir.join("pyproject.toml"), "").unwrap();
     fs::write(project_dir.join("mod.py"), "x = 1\n").unwrap();
     fs::create_dir_all(base.join("home")).unwrap();
+    make_git(&outer);
 
     // No settings file of the user: the defaults decide what is allowed.
     let user = chaos::config::load_user_settings_at(
@@ -65,39 +65,90 @@ fn a_stray_git_folder_above_the_project_widens_nothing() {
         Some(&base.join("home")),
     )
     .unwrap();
-    assert_eq!(user.allowed_folders, std::slice::from_ref(&project_dir));
     let location = locate(&project_dir.join("mod.py"), &user).unwrap();
-    assert_eq!(location.copy_root, project_dir);
-
-    let project = chaos::project::Project {
-        copy_root: location.copy_root,
-        root: location.root,
-        file: location.file,
-        python: std::path::PathBuf::from("python3"),
-        python_version: (3, 14),
-        pytest_version: (9, 0),
-        plugins: vec![],
-        kept: None,
-        notes: vec![],
+    let settings = Settings {
+        python: Some(common::python()),
+        ..Settings::default()
     };
+    let user = UserSettings {
+        allow_project_commands: true,
+        ..user
+    };
+    let project = open_project(location, &settings, &user).unwrap();
     let sandbox = chaos::sandbox::Sandbox::create_in(&project, &[], &base.join("k")).unwrap();
-    let mut found = vec![];
-    let mut stack = vec![base.join("k")];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path.clone());
-            }
-            found.push(path);
-        }
-    }
-    assert!(
-        !found.iter().any(|p| p.ends_with("credentials")),
-        "the sandbox holds files outside the project: {found:?}"
-    );
-    assert!(found.iter().any(|p| p.ends_with("mod.py")), "{found:?}");
+    let files = files_below(&base.join("k"));
     drop(sandbox);
+    (project, files)
+}
+
+fn assert_only_the_project(project: &chaos::project::Project, files: &[String]) {
+    assert!(
+        !files.iter().any(|f| f.ends_with("credentials")),
+        "the sandbox holds files outside the project: {files:?}"
+    );
+    assert!(files.iter().any(|f| f.ends_with("mod.py")), "{files:?}");
+    assert!(project.copy_root.ends_with("outer/mid/proj"), "{project:?}");
+}
+
+/// A stray `.git` two folders up, which is no repository, once made that folder the copy
+/// root, so a sibling folder with someone's credentials was copied next to the tests.
+#[test]
+fn a_stray_git_folder_above_the_project_widens_nothing() {
+    let (project, files) =
+        copy_below_outer(|outer| fs::create_dir_all(outer.join(".git")).unwrap());
+    assert_only_the_project(&project, &files);
+}
+
+#[test]
+fn a_git_folder_with_only_head_above_the_project_widens_nothing() {
+    let (project, files) = copy_below_outer(|outer| {
+        fs::create_dir_all(outer.join(".git")).unwrap();
+        fs::write(outer.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    });
+    assert_only_the_project(&project, &files);
+}
+
+#[test]
+fn a_gitdir_file_that_points_nowhere_widens_nothing() {
+    let (project, files) =
+        copy_below_outer(|outer| fs::write(outer.join(".git"), "gitdir: /nonexistent\n").unwrap());
+    assert_only_the_project(&project, &files);
+}
+
+/// A real repository that tracks nothing of the project is not the project's repository.
+#[test]
+fn a_stray_git_init_above_the_project_widens_nothing() {
+    let (project, files) = copy_below_outer(|outer| common::git(outer, &["init", "-q"]));
+    assert_only_the_project(&project, &files);
+    let notes = project.notes.join("\n");
+    assert!(notes.contains("it does not track this project"), "{notes}");
+}
+
+#[test]
+fn a_project_tracked_in_a_repository_gets_the_whole_repository() {
+    let (project, files) = copy_below_outer(|outer| {
+        fs::create_dir_all(outer.join("shared")).unwrap();
+        fs::write(outer.join("shared/util.py"), "u = 1\n").unwrap();
+        fs::write(outer.join(".gitignore"), "someone-else/\n").unwrap();
+        common::git(outer, &["init", "-q"]);
+        common::git(outer, &["add", "-A"]);
+        common::git(outer, &["commit", "-q", "-m", "start"]);
+    });
+    assert!(project.copy_root.ends_with("outer"), "{project:?}");
+    assert!(project.root.ends_with("outer/mid/proj"), "{project:?}");
+    assert!(project.kept.is_some());
+    assert!(
+        files.iter().any(|f| f.ends_with("shared/util.py")),
+        "{files:?}"
+    );
+    assert!(
+        files.iter().any(|f| f.ends_with("mid/proj/mod.py")),
+        "{files:?}"
+    );
+    assert!(
+        !files.iter().any(|f| f.ends_with("credentials")),
+        "{files:?}"
+    );
 }
 
 /// Every file below `dir`, relative to it, sorted.
@@ -235,22 +286,64 @@ fn the_tracked_files_of_a_submodule_are_copied() {
     );
 }
 
+/// When git finds the repository but cannot list it, only the project's own folder is
+/// copied, never everything below the repository.
 #[test]
-fn a_repository_git_cannot_read_is_copied_whole_and_said_so() {
+fn a_repository_git_cannot_list_narrows_to_the_project_and_says_so() {
     let w = GitWorld::new();
-    // HEAD makes it a repository for Chaos, but git finds nothing it can use.
-    w.write("repo/.git/HEAD", "ref: refs/heads/main\n");
-    w.write("repo/pyproject.toml", "");
-    w.write("repo/mod.py", "x = 1\n");
-    w.write("repo/.gitignore", "secret.env\n");
-    w.write("repo/secret.env", "TOKEN=1\n");
+    w.write("repo/svc/pyproject.toml", "");
+    w.write("repo/svc/mod.py", "x = 1\n");
+    w.write("repo/other/.env", "TOKEN=1\n");
+    common::git(&w.base.join("repo"), &["init", "-q"]);
+    common::git(&w.base.join("repo"), &["add", "-A"]);
+    common::git(&w.base.join("repo"), &["commit", "-q", "-m", "start"]);
+    // rev-parse still finds the repository; ls-files cannot read the index.
+    fs::write(w.base.join("repo/.git/index"), "broken").unwrap();
 
-    let (project, files) = w.copy(Settings::default());
-    assert!(project.kept.is_none());
-    assert!(files.contains(&"secret.env".to_string()), "{files:?}");
+    let user = UserSettings {
+        allowed_folders: vec![w.base.join("repo")],
+        allow_project_commands: true,
+    };
+    let location = locate(&w.base.join("repo/svc/mod.py"), &user).unwrap();
+    let settings = Settings {
+        python: Some(common::python()),
+        ..Settings::default()
+    };
+    let project = open_project(location, &settings, &user).unwrap();
+    assert_eq!(project.copy_root, w.base.join("repo/svc"));
     let notes = project.notes.join("\n");
     assert!(
-        notes.contains("not only the files git keeps, because git failed"),
+        notes.contains("is not used as the project, because git failed"),
+        "{notes}"
+    );
+}
+
+/// Git names an untracked repository inside the copy as one folder; all of it is copied,
+/// and the person is told.
+#[test]
+fn an_untracked_nested_repository_is_copied_whole_and_named() {
+    let w = GitWorld::new();
+    w.write("repo/pyproject.toml", "");
+    w.write("repo/mod.py", "x = 1\n");
+    common::git(&w.base.join("repo"), &["init", "-q"]);
+    common::git(&w.base.join("repo"), &["add", "-A"]);
+    common::git(&w.base.join("repo"), &["commit", "-q", "-m", "start"]);
+    w.write("repo/vendor/lib/helper.py", "z = 3\n");
+    w.write("repo/vendor/lib/deep/more.py", "m = 4\n");
+    common::git(&w.base.join("repo/vendor/lib"), &["init", "-q"]);
+
+    let (project, files) = w.copy(Settings::default());
+    assert!(
+        files.contains(&"vendor/lib/helper.py".to_string()),
+        "{files:?}"
+    );
+    assert!(
+        files.contains(&"vendor/lib/deep/more.py".to_string()),
+        "{files:?}"
+    );
+    let notes = project.notes.join("\n");
+    assert!(
+        notes.contains("vendor/lib is a git repository that"),
         "{notes}"
     );
 }

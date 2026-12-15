@@ -144,10 +144,12 @@ async fn a_file_that_is_not_copied_is_refused_with_its_name() {
 #[tokio::test]
 async fn a_project_below_the_root_of_the_repository() {
     let copy = Copy::empty_named("repo");
-    copy.write(".git/HEAD", "ref: refs/heads/main\n");
     copy.write("docs/notes.md", "not code\n");
     let service = copy.repo.join("service");
     common::sample::copy_folder(&sample_folder("outcomes"), &service);
+    common::git(&copy.repo, &["init", "-q"]);
+    common::git(&copy.repo, &["add", "-A"]);
+    common::git(&copy.repo, &["commit", "-q", "-m", "start"]);
     let location = chaos::project::locate(
         &copy.repo.join("service/price.py"),
         &chaos::config::UserSettings {
