@@ -2170,6 +2170,27 @@ async fn module_imported_after_the_conftest_changed_the_environment_sees_that_ch
     assert_eq!(warm.results().warm_sessions, 2);
 }
 
+#[tokio::test]
+async fn module_first_imported_while_the_audited_file_loads_is_not_imported_ahead() {
+    // With `2 - 1` the variable is not set, so `zoneinfo` must not have been imported ahead
+    // with it: the mutant is killed when pytest starts anew (review C1).
+    let sample = Sample::with(
+        "import os\n\nLEVEL = 2 + 1\nif LEVEL > 2:\n    \
+         os.environ['PYTHONTZPATH'] = '/chaos-probe'\nimport zoneinfo\n\n\n\
+         def tz_path():\n    return zoneinfo.TZPATH\n",
+        "import price\n\n\ndef test_tz():\n    assert price.tz_path() == ('/chaos-probe',)\n",
+    );
+    let (warm, cold) = with_and_without_warm(&sample, "price.py").await;
+    let words = cold.words();
+    let level: Vec<_> = words.iter().filter(|(m, _)| m.starts_with("3:")).collect();
+    assert!(
+        !level.is_empty() && level.iter().all(|(_, w)| *w == "killed"),
+        "{words:#?}"
+    );
+    assert_eq!(warm.results().warm_off, None);
+    assert!(warm.results().warm_sessions > 1);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sessions_are_started_anew_when_a_forked_one_gives_other_results() {

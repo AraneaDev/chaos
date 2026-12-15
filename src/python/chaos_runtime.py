@@ -32,6 +32,9 @@ _reported = set()
 # the project loads.
 _tied_to_loading = False
 _registered = False
+# Called once, at the first line of the audited file. `chaos_warm` notes there which modules
+# had been imported before any code of the file ran.
+at_first_load = None
 
 
 def read_job():
@@ -78,7 +81,10 @@ def on(number):
 
 def begin(token, path):
     """The first line of the audited file."""
-    global _loading_depth
+    global _loading_depth, at_first_load
+    if at_first_load is not None:
+        first, at_first_load = at_first_load, None
+        first()
     tokens[path] = token
     _loading_depth += 1
     if _job_report is None:

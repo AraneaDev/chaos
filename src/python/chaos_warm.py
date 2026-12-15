@@ -23,6 +23,9 @@ _states = [{}]
 _state_of = {}
 _start = None
 _last = None
+# The modules that had been imported completely when the audited file began to load; None
+# while it has not. A mutant can change what any later import sees.
+_before_audited = None
 
 
 def _plain(environment):
@@ -67,22 +70,37 @@ class _Recorder:
         pass
 
 
+def _finished(module):
+    return not getattr(getattr(module, "__spec__", None), "_initializing", False)
+
+
+def _at_audited():
+    global _before_audited
+    _before_audited = {name for name, module in list(sys.modules.items()) if _finished(module)}
+
+
 def record():
     """Called before anything of pytest or the project is imported."""
     global _start, _last
+    import chaos_runtime
+
     _last = dict(_raw())
     _start = _plain(_last)
     for name in sys.modules:
         _state_of[name] = 0
     sys.meta_path.insert(0, _Recorder)
+    chaos_runtime.at_first_load = _at_audited
 
 
 def save(path, in_project):
     """Writes the modules from outside the project, in the order they were imported.
 
+    Only those that had been imported completely before the audited file began to load.
     A module goes along only when its parent package does, and only under its own name: an
     entry that a package put in `sys.modules` under another name is no module to import.
     """
+    if _start is None:
+        return
     kept = set()
     modules = []
     for name, module in list(sys.modules.items()):
@@ -90,7 +108,9 @@ def save(path, in_project):
         if parent and parent not in kept:
             continue
         place = _place(name, module)
-        if place is None or name not in _state_of or any(map(in_project, _paths(place))):
+        if place is None or any(map(in_project, _paths(place))):
+            continue
+        if name not in _state_of or (_before_audited is not None and name not in _before_audited):
             continue
         kept.add(name)
         modules.append({"name": name, "place": place, "state": _state_of[name]})
