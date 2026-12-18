@@ -3,7 +3,7 @@
 
 use crate::audit::{AuditError, AuditRequest, audit, line_range, list, time_limit};
 use crate::config::{UserSettings, load_user_settings};
-use crate::report::list_text;
+use crate::report::{list_json, list_text};
 use crate::schedule::Progress;
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
@@ -49,11 +49,11 @@ struct AuditArgs {
     /// Stop after this many seconds, for the whole audit
     #[arg(long, value_name = "SECONDS", value_parser = parse_time_limit)]
     time_limit: Option<Duration>,
-    /// Print the report as JSON
+    /// Print the report, or the list, as JSON
     #[arg(long)]
     json: bool,
     /// Only print the mutants the audit would make; no test runs
-    #[arg(long, conflicts_with_all = ["json", "max_survivors", "time_limit"])]
+    #[arg(long, conflicts_with_all = ["max_survivors", "time_limit"])]
     list: bool,
 }
 
@@ -227,16 +227,19 @@ fn request_of(args: AuditArgs) -> AuditRequest {
 }
 
 fn run_list(args: AuditArgs, user: &UserSettings) -> ExitCode {
+    let json = args.json;
     let listing = match list(&request_of(args), user) {
         Ok(listing) => listing,
         Err(error) => return fail(&error.to_string()),
     };
-    let text = list_text(
-        &listing.file,
-        &listing.mutants,
-        &listing.skipped,
-        listing.left_out,
-    );
+    let text = if json {
+        match list_json(&listing) {
+            Ok(json) => json + "\n",
+            Err(error) => return fail(&format!("cannot write the list as JSON: {error}")),
+        }
+    } else {
+        list_text(&listing)
+    };
     let mut out = std::io::stdout().lock();
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Ok(()) => ExitCode::SUCCESS,

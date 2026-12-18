@@ -2,6 +2,7 @@
 //!
 //! Both forms come from the same `Report`, so they never disagree about a number.
 
+use crate::audit::Listing;
 use crate::mutant::{Mutant, Mutator, Outcome, Skipped};
 use crate::python::instrument::LeftOut;
 use crate::schedule::{Results, reason};
@@ -577,7 +578,13 @@ fn entries(mut missed: Vec<&Mutant>) -> Vec<Survivor> {
 }
 
 /// The text of `chaos audit --list`: every mutant an audit would make, in id order.
-pub fn list_text(file: &str, mutants: &[Mutant], skipped: &[Skipped], left_out: usize) -> String {
+pub fn list_text(listing: &Listing) -> String {
+    let Listing {
+        file,
+        mutants,
+        skipped,
+        left_out,
+    } = listing;
     let word = if mutants.len() == 1 {
         "mutant"
     } else {
@@ -607,10 +614,68 @@ pub fn list_text(file: &str, mutants: &[Mutant], skipped: &[Skipped], left_out: 
             skipped.len()
         );
     }
-    if left_out > 0 {
-        let _ = writeln!(out, "Left out {left_out} that could not be switched.");
+    if !left_out.is_empty() {
+        let _ = writeln!(
+            out,
+            "Left out {} that could not be switched.",
+            left_out.len()
+        );
     }
     out
+}
+
+/// A mutant in `--list --json`.
+#[derive(Serialize)]
+struct Listed<'a> {
+    line: u32,
+    column: u32,
+    /// The bytes of the file that the replacement takes the place of, the end not included.
+    start: usize,
+    end: usize,
+    function: &'a str,
+    mutator: Mutator,
+    original: &'a str,
+    replacement: &'a str,
+    /// Why an audit would not test it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ListedSkip {
+    line: u32,
+    mutator: Mutator,
+    reason: &'static str,
+}
+
+/// The same list for a program, with the place of each mutant in the file.
+pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
+    fn listed<'a>(m: &'a Mutant, reason: Option<&'a str>) -> Listed<'a> {
+        Listed {
+            line: m.line,
+            column: m.column,
+            start: m.span.start,
+            end: m.span.end,
+            function: &m.function,
+            mutator: m.mutator,
+            original: &m.original,
+            replacement: &m.replacement,
+            reason,
+        }
+    }
+    let skipped = |s: &Skipped| ListedSkip {
+        line: s.line,
+        mutator: s.mutator,
+        reason: s.reason,
+    };
+    serde_json::to_string_pretty(&serde_json::json!({
+        "file": listing.file,
+        "mutants": listing.mutants.iter().map(|m| listed(m, None)).collect::<Vec<_>>(),
+        "left_out": (listing.left_out.iter())
+            .map(|(m, reason)| listed(m, Some(reason)))
+            .collect::<Vec<_>>(),
+        "skipped": listing.skipped.iter().map(skipped).collect::<Vec<_>>(),
+    }))
 }
 
 const SWITCH: &str = "could not be switched";

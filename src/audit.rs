@@ -12,6 +12,7 @@ use crate::python::select::select_tests;
 use crate::report::{Facts, LineRange, Report};
 use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, test_mutants};
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -112,8 +113,8 @@ pub struct Listing {
     pub file: String,
     pub mutants: Vec<Mutant>,
     pub skipped: Vec<Skipped>,
-    /// How many were found but could not be switched, so an audit would not test them.
-    pub left_out: usize,
+    /// Found but impossible to switch, so an audit would not test them, with the reason.
+    pub left_out: Vec<(Mutant, &'static str)>,
 }
 
 /// What `chaos audit --list` shows. Settings come from `chaos.toml` like for an audit, but
@@ -128,16 +129,20 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     // Whether a mutant can be switched depends on the source alone, so writing the switches
     // in memory tells which ones an audit would leave out, without running anything.
     let written = instrument(&source, &found.mutants, "list", Path::new("/"))?;
-    let left_out: Vec<u32> = written.left_out.iter().map(|l| l.id).collect();
-    let (out, mutants): (Vec<Mutant>, Vec<Mutant>) = found
-        .mutants
-        .into_iter()
-        .partition(|m| left_out.contains(&m.id));
+    let reasons: HashMap<u32, &'static str> =
+        (written.left_out.iter().map(|l| (l.id, l.reason))).collect();
+    let (mut mutants, mut left_out) = (Vec::new(), Vec::new());
+    for mutant in found.mutants {
+        match reasons.get(&mutant.id) {
+            Some(reason) => left_out.push((mutant, *reason)),
+            None => mutants.push(mutant),
+        }
+    }
     Ok(Listing {
         file: shown_name(&location.file, &location.root),
         mutants,
         skipped: found.skipped,
-        left_out: out.len(),
+        left_out,
     })
 }
 

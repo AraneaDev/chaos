@@ -473,9 +473,49 @@ fn list_leaves_out_what_an_audit_could_not_switch() {
 }
 
 #[test]
+fn list_as_json_has_the_place_of_each_mutant_and_why_others_are_not_made() {
+    let project = Project::priced();
+    let deep = "a - ".repeat(150);
+    let source = format!("\"é\"; x = b + c\nif x: x += 1\ny = [{deep}a]\n");
+    project.write("odd.py", &source);
+    let (code, out, err) = run(&project, &["audit", "odd.py", "--list", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["file"], "odd.py");
+    let mutants = json["mutants"].as_array().unwrap();
+    for m in mutants {
+        let at = |key: &str| m[key].as_u64().unwrap() as usize;
+        assert_eq!(&source[at("start")..at("end")], m["original"], "{m}");
+        assert!(m["reason"].is_null(), "{m}");
+    }
+    let sum = mutants
+        .iter()
+        .find(|m| m["replacement"] == "b - c")
+        .unwrap();
+    assert_eq!((&sum["line"], &sum["column"]), (&1.into(), &10.into()));
+    assert_eq!(sum["mutator"], "arithmetic");
+    let skipped = &json["skipped"][0];
+    assert_eq!(
+        (&skipped["line"], &skipped["mutator"]),
+        (&2.into(), &"assignment".into())
+    );
+    assert!(
+        skipped["reason"].as_str().unwrap().contains("line"),
+        "{skipped}"
+    );
+    let left_out = json["left_out"].as_array().unwrap();
+    assert!(
+        left_out
+            .iter()
+            .all(|m| m["reason"].as_str().unwrap().contains("deep"))
+    );
+    assert!(!left_out.is_empty());
+}
+
+#[test]
 fn list_cannot_be_combined_with_what_only_a_run_has() {
     let project = Project::priced();
-    for flag in ["--json", "--max-survivors=3", "--time-limit=9"] {
+    for flag in ["--max-survivors=3", "--time-limit=9"] {
         let (code, out, err) = run(&project, &["audit", "price.py", "--list", flag]);
         assert_eq!(code, 1, "{flag}: {out}");
         assert!(err.contains("--list"), "{flag}: {err}");
