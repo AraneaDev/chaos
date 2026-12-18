@@ -104,7 +104,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 
 The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `exception`, `arithmetic`, `sign`, `call`, `decorator`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`.
 
-`number` adds one to a number, so `0` becomes `1`, wherever it is code that runs. Numbers in type annotations, in a `Literal[...]` and in the value of a `TypeAlias` are types and are left alone; numbers in a `match` pattern cannot be switched there and are listed as skipped.
+`number` adds one to a number, so `0` becomes `1`, wherever it is code that runs. Numbers in type annotations, in a `Literal[...]` and in the value of a `TypeAlias` are types and are left alone; numbers in a `match` pattern cannot be switched there and are listed as skipped. A number that is a statement by itself, or whose value only counts as true or false and cannot turn with one added (`while 1:`, `not 4`, or a `0` that is the whole test of an `if`, which `condition` already makes true), is left alone too.
 
 `loop` makes a `for` loop run zero times, as if it went over `[]`. Comprehensions, `async for` and loops over an empty `[]` or `()` are left alone.
 

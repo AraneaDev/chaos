@@ -182,6 +182,8 @@ struct Finder<'a> {
     default_value: bool,
     mutants: Vec<Mutant>,
     skipped: Vec<Skipped>,
+    /// Numbers whose truth alone counts and that one more cannot change: see `truth_only`.
+    truth_only: HashSet<TextRange>,
 }
 
 impl<'a> Finder<'a> {
@@ -200,6 +202,7 @@ impl<'a> Finder<'a> {
             default_value: false,
             mutants: Vec::new(),
             skipped: Vec::new(),
+            truth_only: HashSet::new(),
         }
     }
 
@@ -411,6 +414,7 @@ impl<'a> Finder<'a> {
     // Mutators.
 
     fn condition(&mut self, test: &Expr, only_false: bool) {
+        self.truth_only(test, !only_false);
         if !only_false {
             self.emit(Mutator::Condition, test.range(), "True".to_string());
         }
@@ -680,6 +684,34 @@ impl<'a> Finder<'a> {
         self.visit_body(orelse);
     }
 
+    /// Notes the numbers in `test` whose value only counts as true or false and that a
+    /// mutant cannot turn: a number above 0 stays true with one added, and a 0 that is the
+    /// whole test already becomes true through `condition`, when `made_true` says it does.
+    /// The operands of `and` and `or` count only as true or false here, since the whole
+    /// is only tested; elsewhere their value is used.
+    fn truth_only(&mut self, test: &Expr, made_true: bool) {
+        match test {
+            Expr::BoolOp(node) => {
+                for value in &node.values {
+                    self.truth_only(value, false);
+                }
+            }
+            Expr::UnaryOp(node) if node.op == UnaryOp::Not => {
+                self.truth_only(&node.operand, false);
+            }
+            Expr::UnaryOp(node)
+                if matches!(node.op, UnaryOp::USub | UnaryOp::UAdd)
+                    && matches!(&*node.operand, Expr::NumberLiteral(_)) =>
+            {
+                self.truth_only(&node.operand, made_true);
+            }
+            Expr::NumberLiteral(number) if made_true || !is_zero(&number.value) => {
+                self.truth_only.insert(test.range());
+            }
+            _ => {}
+        }
+    }
+
     /// Leaves a decorator out by putting a function in its place that changes nothing.
     fn decorator(&mut self, decorator: &ast::Decorator) {
         let expression = &decorator.expression;
@@ -836,7 +868,8 @@ impl<'a> Visitor<'a> for Finder<'a> {
             }
             Stmt::Assert(_) | Stmt::TypeAlias(_) => {}
             Stmt::Expr(node) => {
-                if is_string_statement(stmt) {
+                // A number by itself is thrown away, so changing it changes nothing.
+                if is_string_statement(stmt) || is_signed_number(&node.value) {
                     return;
                 }
                 let call = match &*node.value {
@@ -879,6 +912,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
             }
             Expr::UnaryOp(node) => {
                 if node.op == UnaryOp::Not {
+                    self.truth_only(&node.operand, false);
                     let replacement = self.splice(node.operand.range(), &[]);
                     self.emit(Mutator::Logic, expr.range(), replacement);
                 }
@@ -902,6 +936,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 let replacement = if node.value { "False" } else { "True" };
                 self.emit(Mutator::Boolean, expr.range(), replacement.to_string());
             }
+            Expr::NumberLiteral(_) if self.truth_only.contains(&expr.range()) => {}
             Expr::NumberLiteral(_) => {
                 let replacement = format!("{} + 1", self.text(expr.range()));
                 self.emit(Mutator::Number, expr.range(), replacement);
@@ -980,6 +1015,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
         );
         self.while_skipping(IN_PATTERN, |this| this.visit_pattern(&case.pattern));
         if let Some(guard) = &case.guard {
+            self.truth_only(guard, false);
             self.visit_expr(guard);
         }
         self.visit_body(&case.body);
@@ -1016,6 +1052,14 @@ fn is_named(expr: &Expr, wanted: &str) -> bool {
 
 fn is_type_alias(annotation: &Expr) -> bool {
     is_named(annotation, "TypeAlias")
+}
+
+fn is_zero(number: &ast::Number) -> bool {
+    match number {
+        ast::Number::Int(int) => *int == ast::Int::ZERO,
+        ast::Number::Float(float) => *float == 0.0,
+        ast::Number::Complex { real, imag } => *real == 0.0 && *imag == 0.0,
+    }
 }
 
 /// `[]` or `()`, over which a loop already runs zero times.
@@ -1684,10 +1728,27 @@ mod tests {
     }
     #[test]
     fn numbers_everywhere_else_are_mutated() {
-        let src = "def f(a):\n    if a % 2:\n        pass\n    while a & 4:\n        a -= 1\n    yield 5\n    lambda: 6\n    7\n    print(8)\n";
+        let src = "def f(a):\n    if a % 2:\n        pass\n    while a & 4:\n        a -= 1\n    yield 5\n    g = lambda: 6\n    print(8)\n";
         assert_eq!(
             replacements(src, Number),
-            ["2 + 1", "4 + 1", "1 + 1", "5 + 1", "6 + 1", "7 + 1"]
+            ["2 + 1", "4 + 1", "1 + 1", "5 + 1", "6 + 1"]
+        );
+    }
+    #[test]
+    fn numbers_whose_truth_alone_counts_are_left_alone() {
+        // Any number above 0 stays true with one added, and a 0 that is the whole test of
+        // an `if` already becomes true through the condition mutator.
+        let src = "while 1:\n    pass\nif 0:\n    pass\nelif 2.5:\n    pass\nx = a if 3 else b\ny = not 4\nif a and (5 or -6):\n    pass\nz = [c for c in d if 7]\nmatch e:\n    case _ if 8:\n        pass\n9\n-10\n";
+        assert!(none(src, Number), "{:?}", pairs(src, Number));
+    }
+    #[test]
+    fn numbers_whose_truth_counts_and_that_can_turn_false_or_true_are_mutated() {
+        // `while 0` gets only the false condition, `not 0` and `a or 0` are not the whole
+        // test, and a value of `or` or `and` that is used is a value.
+        let src = "while 0:\n    pass\ny = not 0\nif a or 0:\n    pass\nx = a or 1\nw = 2 and a\n";
+        assert_eq!(
+            replacements(src, Number),
+            ["0 + 1", "0 + 1", "0 + 1", "1 + 1", "2 + 1"]
         );
     }
     #[test]
