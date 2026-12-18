@@ -6,6 +6,7 @@
 //! those. A replacement of an expression is shown without brackets around the whole, so
 //! whoever writes it into a file puts them there.
 
+mod blocks;
 mod calls;
 mod conditions;
 mod operators;
@@ -18,6 +19,7 @@ use crate::find::{
 };
 use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
+use blocks::{Around, gives_values};
 use conditions::{Role, Steps, is_signed_number};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
@@ -65,6 +67,12 @@ struct Finder<'s> {
     operators: usize,
     /// Set just before the walk goes to an expression.
     role: Role,
+    /// The loops and switches around, the nearest last.
+    around: Vec<Around>,
+    /// Whether the class at hand gives values to its fields.
+    class_gives_values: bool,
+    /// The body of a constructor that cannot be emptied.
+    kept_body: Option<Range>,
     /// The call that is taken away together with its statement.
     removed: Option<Range>,
     /// Of the numbers whose truth alone counts, by where they start, the changes that matter.
@@ -88,6 +96,9 @@ impl<'s> Finder<'s> {
             name: None,
             operators: 0,
             role: Role::Value,
+            around: Vec::new(),
+            class_gives_values: false,
+            kept_body: None,
             removed: None,
             truth_only: HashMap::new(),
             default_value: false,
@@ -245,7 +256,10 @@ impl<'s> Finder<'s> {
     fn scoped(&mut self, name: Option<String>, walk: impl FnOnce(&mut Self)) {
         let named = name.is_some();
         self.scope.extend(name);
+        // No jump leaves a function.
+        let around = std::mem::take(&mut self.around);
         self.apart(walk);
+        self.around = around;
         if named {
             self.scope.pop();
         }
@@ -365,11 +379,23 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_while_statement(&mut self, it: &WhileStatement<'a>) {
         self.tested(&it.test, true);
-        self.visit_statement(&it.body);
+        self.inside(Around::Loop, |this| this.visit_statement(&it.body));
+    }
+
+    fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        self.visit_for_statement_left(&it.left);
+        self.visit_expression(&it.right);
+        self.inside(Around::Loop, |this| this.visit_statement(&it.body));
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        self.visit_for_statement_left(&it.left);
+        self.visit_expression(&it.right);
+        self.inside(Around::Loop, |this| this.visit_statement(&it.body));
     }
 
     fn visit_do_while_statement(&mut self, it: &DoWhileStatement<'a>) {
-        self.visit_statement(&it.body);
+        self.inside(Around::Loop, |this| this.visit_statement(&it.body));
         self.tested(&it.test, true);
     }
 
@@ -386,7 +412,7 @@ impl<'a> Visit<'a> for Finder<'_> {
         if let Some(update) = &it.update {
             self.visit_expression(update);
         }
-        self.visit_statement(&it.body);
+        self.inside(Around::Loop, |this| this.visit_statement(&it.body));
     }
 
     fn visit_boolean_literal(&mut self, it: &BooleanLiteral) {
@@ -415,6 +441,45 @@ impl<'a> Visit<'a> for Finder<'_> {
             self.lone_call(it);
             walk::walk_expression_statement(self, it);
         }
+    }
+
+    // Blocks and jumps.
+
+    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+        self.function_body(it);
+        self.visit_statements(&it.statements);
+    }
+
+    fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
+        self.block(it);
+        self.visit_statements(&it.body);
+    }
+
+    fn visit_static_block(&mut self, it: &StaticBlock<'a>) {
+        self.static_block(it);
+        self.visit_statements(&it.body);
+    }
+
+    fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
+        self.visit_expression(&it.discriminant);
+        self.inside(Around::Switch, |this| this.visit_switch_cases(&it.cases));
+    }
+
+    fn visit_switch_case(&mut self, it: &SwitchCase<'a>) {
+        self.case(it);
+        walk::walk_switch_case(self, it);
+    }
+
+    fn visit_labeled_statement(&mut self, it: &LabeledStatement<'a>) {
+        self.labeled(it);
+    }
+
+    fn visit_break_statement(&mut self, it: &BreakStatement<'a>) {
+        self.jump(it.span, it.label.as_ref(), "break");
+    }
+
+    fn visit_continue_statement(&mut self, it: &ContinueStatement<'a>) {
+        self.jump(it.span, it.label.as_ref(), "continue");
     }
 
     // Calls.
@@ -496,6 +561,7 @@ impl<'a> Visit<'a> for Finder<'_> {
         self.visit_decorators(&it.decorators);
         self.visit_property_key(&it.key);
         self.name = key_name(&it.key);
+        self.constructor(it);
         self.visit_function(&it.value, ScopeFlags::Function);
         self.name = None;
     }
@@ -534,7 +600,9 @@ impl<'a> Visit<'a> for Finder<'_> {
             self.visit_expression(&heritage.expression);
         }
         let own = it.id.as_ref().map(|id| id.name.to_string());
+        let before = std::mem::replace(&mut self.class_gives_values, gives_values(it));
         self.scoped(own.or(around), |this| this.visit_class_body(&it.body));
+        self.class_gives_values = before;
     }
 
     fn visit_arguments(&mut self, it: &oxc_allocator::Vec<'a, Argument<'a>>) {

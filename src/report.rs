@@ -69,10 +69,13 @@ fn hint_of(mutant: &Mutant) -> &'static str {
             "No test tells one matching item from all of them being needed."
         }
         (Mutator::Logic, "min" | "max") => "No test tells the smallest from the largest here.",
-        (Mutator::Branch, "continue") => {
+        // In TypeScript a label can follow.
+        (Mutator::Branch, jump) if jump.split(' ').next() == Some("continue") => {
             "No test notices when this loop stops instead of going on with the next item."
         }
-        (Mutator::Branch, "break") => "No test notices when this loop goes on instead of stopping.",
+        (Mutator::Branch, jump) if jump.split(' ').next() == Some("break") => {
+            "No test notices when this loop goes on instead of stopping."
+        }
         (Mutator::Number, _) if mutant.default_value => "No test depends on this default value.",
         _ => match mutant.compared {
             Some(("<" | ">", "!=") | ("<=" | ">=", "==")) => {
