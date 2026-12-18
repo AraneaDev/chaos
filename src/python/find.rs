@@ -106,6 +106,19 @@ const IN_PATTERN: &str = "inside a match pattern";
 const IN_FINALLY: &str =
     "leaves a finally block, where break and continue are a warning from Python 3.14";
 
+/// Decorators that are never removed: without them the file, the class or its uses mostly
+/// fail to load, which says nothing about the tests. Matched on the last name, so
+/// `functools.wraps(f)` and `wraps(f)` are both kept.
+const KEPT_DECORATORS: [&str; 7] = [
+    "property",
+    "staticmethod",
+    "classmethod",
+    "overload",
+    "abstractmethod",
+    "dataclass",
+    "wraps",
+];
+
 /// The built-ins that a call can swap for their partner.
 const PARTNERS: [(&str, &str); 4] = [
     ("any", "all"),
@@ -654,6 +667,28 @@ impl<'a> Finder<'a> {
         self.visit_body(orelse);
     }
 
+    /// Leaves a decorator out by putting a function in its place that changes nothing.
+    fn decorator(&mut self, decorator: &ast::Decorator) {
+        let expression = &decorator.expression;
+        let named = match expression {
+            Expr::Call(call) => &*call.func,
+            other => other,
+        };
+        let name = match named {
+            Expr::Name(name) => name.id.as_str(),
+            Expr::Attribute(attribute) => attribute.attr.as_str(),
+            _ => "",
+        };
+        if KEPT_DECORATORS.contains(&name) {
+            return;
+        }
+        self.emit(
+            Mutator::Decorator,
+            expression.range(),
+            "lambda f: f".to_string(),
+        );
+    }
+
     fn with_numbers(&mut self, walk: impl FnOnce(&mut Self)) {
         self.number_depth += 1;
         walk(self);
@@ -677,6 +712,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
         match stmt {
             Stmt::FunctionDef(function) => {
                 for decorator in &function.decorator_list {
+                    self.decorator(decorator);
                     self.visit_decorator(decorator);
                 }
                 self.visit_parameters(&function.parameters);
@@ -689,6 +725,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
             }
             Stmt::ClassDef(class) => {
                 for decorator in &class.decorator_list {
+                    self.decorator(decorator);
                     self.visit_decorator(decorator);
                 }
                 if let Some(arguments) = &class.arguments {
@@ -1158,7 +1195,7 @@ mod tests {
     use Mutator::String as Text;
     use Mutator::{
         Arithmetic, Assignment, Block, Boolean, Boundary, Branch, Call, Collection, Condition,
-        Equality, Logic, Loop, Number, Return,
+        Decorator, Equality, Logic, Loop, Number, Return,
     };
     use ruff_python_ast::Expr;
 
@@ -1593,6 +1630,36 @@ mod tests {
     fn comprehensions_async_loops_and_empty_loops_are_left_alone() {
         let src = "y = [x for x in items]\nfor z in []:\n    pass\nasync def f(a):\n    async for x in a:\n        pass\n";
         assert!(none(src, Loop));
+    }
+
+    // Decorators.
+
+    #[test]
+    fn each_decorator_is_left_out_on_its_own() {
+        let src = "@cache\n@app.route('/x')\ndef f():\n    return g()\n@register\nclass A:\n    @retry(3)\n    def m(self):\n        pass\n";
+        assert_eq!(
+            found(src)
+                .into_iter()
+                .filter(|(_, m, _, _)| *m == Decorator)
+                .collect::<Vec<_>>(),
+            rows(&[
+                (1, Decorator, "cache", "lambda f: f"),
+                (2, Decorator, "app.route('/x')", "lambda f: f"),
+                (5, Decorator, "register", "lambda f: f"),
+                (7, Decorator, "retry(3)", "lambda f: f"),
+            ])
+        );
+    }
+    #[test]
+    fn decorators_that_loading_needs_are_kept() {
+        let src = "class A:\n    @property\n    def a(self): pass\n    @staticmethod\n    def b(): pass\n    @classmethod\n    def c(cls): pass\n    @abc.abstractmethod\n    def d(self): pass\n@overload\ndef e(): pass\n@typing.overload\ndef e(): pass\n@dataclass\nclass B: pass\n@dataclasses.dataclass(frozen=True)\nclass C: pass\ndef g(f):\n    @functools.wraps(f)\n    def h(): pass\n    @wraps(f)\n    def i(): pass\n";
+        assert!(none(src, Decorator), "{:?}", of(src, Decorator));
+    }
+    #[test]
+    fn what_a_decorator_is_called_with_is_still_mutated() {
+        let src = "@retry(times=3)\ndef f():\n    pass\n";
+        assert_eq!(replacements(src, Number), ["3 + 1"]);
+        assert_eq!(replacements(src, Decorator), ["lambda f: f"]);
     }
 
     // Return, call and block.

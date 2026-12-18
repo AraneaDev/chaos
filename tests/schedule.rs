@@ -818,7 +818,17 @@ async fn cache_that_one_test_fills_does_not_hide_a_mutant_from_the_next() {
         audit.of("a * 2", "a / 2"),
         &killed("tests/test_price.py::test_checks")
     );
-    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+    // Without the cache every value is the same, so no test can notice it is gone.
+    assert!(matches!(
+        audit.of("lru_cache", "lambda f: f"),
+        Outcome::Survived { .. }
+    ));
+    let words = audit.words();
+    let rest: Vec<_> = words
+        .iter()
+        .filter(|(m, _)| !m.contains("lru_cache"))
+        .collect();
+    assert!(rest.iter().all(|(_, w)| *w == "killed"), "{words:#?}");
 }
 
 #[tokio::test]

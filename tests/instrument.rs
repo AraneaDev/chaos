@@ -381,6 +381,27 @@ fn number_defaults_switch_to_one_more() {
 }
 
 #[test]
+fn a_switched_decorator_is_left_out() {
+    let src = "def loud(f):\n    return lambda: f().upper()\n\n\
+               def twice(f):\n    return lambda: f() + f()\n\n\
+               @loud\n@twice\ndef hi():\n    return 'hi'\n\n\
+               @twice\nclass A:\n    pass\n\nprint(hi(), type(A).__name__)\n";
+    let twice: Vec<u32> = mutants(src)
+        .iter()
+        .filter(|m| m.mutator == Mutator::Decorator && m.original == "twice")
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(run(src, 0), "HIHI function\n");
+    assert_eq!(
+        run(src, id_in(src, Mutator::Decorator, "loud")),
+        "hihi function\n"
+    );
+    assert_eq!(run(src, twice[0]), "HI function\n");
+    // Without its decorator the class stays a class.
+    assert_eq!(run(src, twice[1]), "HIHI type\n");
+}
+
+#[test]
 fn each_switch_changes_only_itself() {
     // `print` arguments are never mutated, so the value is computed first.
     let src = "x = (6 + 2) * 3\nprint(x)\n";
