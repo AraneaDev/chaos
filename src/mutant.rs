@@ -86,6 +86,8 @@ impl Mutant {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
     pub line: u32,
+    /// The code that would have changed.
+    pub span: Span,
     pub mutator: Mutator,
     pub reason: &'static str,
 }

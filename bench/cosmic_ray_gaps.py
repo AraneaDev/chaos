@@ -7,7 +7,9 @@ list their changes. Each changed file is read as a syntax tree, and two changes 
 when their trees are, after `simplified` has taken away differences that no program can
 notice. A change of cosmic-ray that Chaos does not make is printed, unless it changes
 nothing, does not compile, or is one of the exceptions that the README names: those are
-counted by their reason. The exit code is 1 when anything is printed.
+counted by their reason. A change of Chaos is read as it is written into the file, which can
+differ from how it is shown, and one that does not compile there is printed too. The exit code
+is 1 when anything is printed.
 
 VariableReplacer and VariableInserter are left out. They only run when a configuration names
 a variable for them.
@@ -25,7 +27,11 @@ import sys
 import warnings
 
 COSMIC_NEVER_RAISED = "CosmicRayTestingException"
-CHAOS_NEVER_RAISED = "_chaos_rt.NeverRaised"
+CHAOS_NEVER_RAISED = "NeverRaised"
+# What the copy of a file that Chaos makes imports.
+RUNTIME = "_chaos_rt"
+# As in src/python/instrument.rs, which a test compares.
+NOT_VALID = "its change is not valid Python here"
 
 # As in src/python/find.rs, which a test compares.
 TYPES = {
@@ -78,6 +84,25 @@ def same(left, right):
 
 class Simplifier(ast.NodeTransformer):
     """Writes code that means the same in the same way."""
+
+    def visit_Name(self, node):
+        """How cosmic-ray writes one more than a float that is infinite."""
+        return ast.Constant(float("inf")) if node.id == "inf" else node
+
+    def visit_Call(self, node):
+        """Chaos hides a constant from the compiler in a function that gives it back."""
+        self.generic_visit(node)
+        function = node.func
+        if isinstance(function, ast.Attribute) and function.attr == "itself":
+            if last_name(function.value) == RUNTIME:
+                return node.args[0]
+        return node
+
+    def visit_For(self, node):
+        self.generic_visit(node)
+        if isinstance(node.iter, ast.Tuple) and not node.iter.elts:
+            node.iter = ast.List([], ast.Load())
+        return node
 
     def visit_UnaryOp(self, node):
         self.generic_visit(node)
@@ -162,7 +187,7 @@ class Simplifier(ast.NodeTransformer):
 
 
 def never_raised(node):
-    return last_name(node) in (COSMIC_NEVER_RAISED, CHAOS_NEVER_RAISED.split(".")[1])
+    return last_name(node) in (COSMIC_NEVER_RAISED, CHAOS_NEVER_RAISED)
 
 
 def covers(broad, narrow):
@@ -297,7 +322,8 @@ class Places(ast.NodeVisitor):
 
     def visit_BinOp(self, node):
         if is_union(node):
-            self.add_type(node)
+            # Its operands are types by themselves, or code such as any other.
+            self.types.append((self.span(node.left)[1], self.span(node.right)[0]))
         self.operators.append((self.span(node.left)[1], self.span(node.right)[0], node))
         self.generic_visit(node)
 
@@ -403,10 +429,36 @@ def chaos_source(source, mutant):
     if mutant["mutator"] in NOT_WRITTEN or mutant["replacement"] == "never matches":
         return None
     data = source.encode()
-    new = mutant["replacement"].replace(CHAOS_NEVER_RAISED, COSMIC_NEVER_RAISED)
+    new = mutant["written"]
     if mutant["mutator"] not in ("branch", "assignment"):
         new = f"({new})"
     return (data[: mutant["start"]] + new.encode() + data[mutant["end"] :]).decode()
+
+
+def names(text):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return {each.id for each in ast.walk(ast.parse(text)) if isinstance(each, ast.Name)}
+
+
+def known_names(source):
+    return names(source) | set(dir(builtins)) | {RUNTIME, "f", "inf", COSMIC_NEVER_RAISED}
+
+
+def broken(source, listing):
+    """The changes of Chaos that do not work in the file, as `compare` gives them. Where
+    nothing is written between two words they can also become one, a name the file lacks."""
+    known = known_names(source)
+    for each in listing["mutants"] + listing["left_out"]:
+        text = chaos_source(source, each)
+        if each.get("reason") == NOT_VALID or text and simplified(text) is None:
+            fault = "does not compile"
+        elif text and not names(text) <= known:
+            fault = "uses a name that the file does not have"
+        else:
+            continue
+        operator = f"{each['mutator']} of Chaos {fault}"
+        yield each["line"], operator, f"{each['original']} -> {each['written']}"
 
 
 def chaos_list(chaos, file):
@@ -447,9 +499,10 @@ def compare(source, listing, changes):
     others there were of each sort."""
     places = Places(source)
     unchanged = simplified(source)
+    known = known_names(source)
     made = {simplified(text) for m in listing["mutants"] if (text := chaos_source(source, m))}
     counts = collections.Counter()
-    gaps = []
+    gaps = list(broken(source, listing))
     for operator, start, changed in changes:
         tree = simplified(changed)
         line = start[0]
@@ -460,9 +513,12 @@ def compare(source, listing, changes):
             counts["changes nothing"] += 1
         elif tree in made:
             counts["made by Chaos"] += 1
+        elif not names(changed) <= known:
+            # cosmic-ray types `is not` over the operator of `a==b`, which gives `a is notb`.
+            counts["two words that cosmic-ray ran together"] += 1
         elif reason := places.reason(operator, at):
             counts[f"exception: {reason}"] += 1
-        elif reason := not_made(listing, operator, line, at):
+        elif reason := not_made(listing, operator, at):
             counts[f"reported as skipped: {reason}"] += 1
         else:
             # A line fewer when a decorator is gone.
@@ -471,16 +527,36 @@ def compare(source, listing, changes):
     return gaps, counts
 
 
-def not_made(listing, operator, line, at):
+def not_made(listing, operator, at):
     """Why Chaos says itself that it could not make a change of this kind here."""
     kinds = kinds_of(operator)
-    for each in listing["left_out"]:
+    for each in listing["left_out"] + listing["skipped"]:
         if each["mutator"] in kinds and each["start"] <= at < each["end"]:
             return each["reason"]
-    for each in listing["skipped"]:
-        if each["mutator"] in kinds and each["line"] == line:
-            return each["reason"]
     return None
+
+
+MARK = b"\xef\xbb\xbf"
+
+
+def read(data):
+    """The text of a file as cosmic-ray works on it: no mark, and one kind of line ending."""
+    return re.sub("\r\n?", "\n", data.removeprefix(MARK).decode())
+
+
+def in_source(data, listing):
+    """The same list with the places, which count in the file as it is, moved to where they
+    are in `read(data)`."""
+
+    def moved(at):
+        before = data[:at]
+        return at - before.count(b"\r\n") - (len(MARK) if before.startswith(MARK) else 0)
+
+    return {
+        kind: [{**each, "start": moved(each["start"]), "end": moved(each["end"])} for each in some]
+        for kind, some in listing.items()
+        if isinstance(some, list)
+    }
 
 
 def main():
@@ -492,8 +568,9 @@ def main():
     total = 0
     for file in options.files:
         with open(file, "rb") as opened:
-            source = re.sub("\r\n?", "\n", opened.read().decode("utf-8-sig"))
-        listing = chaos_list(chaos, file)
+            data = opened.read()
+        source = read(data)
+        listing = in_source(data, chaos_list(chaos, file))
         gaps, counts = compare(source, listing, cosmic_changes(source))
         for line, operator, text in gaps:
             print(f"{file}:{line}: {operator}: {text}")

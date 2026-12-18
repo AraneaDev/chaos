@@ -668,6 +668,8 @@ struct Listed<'a> {
     mutator: Mutator,
     original: &'a str,
     replacement: &'a str,
+    /// What an audit puts into its copy of the file for it.
+    written: &'a str,
     /// Why an audit would not test it.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'a str>,
@@ -676,6 +678,9 @@ struct Listed<'a> {
 #[derive(Serialize)]
 struct ListedSkip {
     line: u32,
+    /// The bytes of the code that an audit leaves as it is.
+    start: usize,
+    end: usize,
     mutator: Mutator,
     reason: &'static str,
 }
@@ -692,11 +697,14 @@ pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
             mutator: m.mutator,
             original: &m.original,
             replacement: &m.replacement,
+            written: m.code(),
             reason,
         }
     }
     let skipped = |s: &Skipped| ListedSkip {
         line: s.line,
+        start: s.span.start,
+        end: s.span.end,
         mutator: s.mutator,
         reason: s.reason,
     };
@@ -1164,6 +1172,7 @@ Survived, worst first (10 of 10 places):
         ];
         let skipped = [Skipped {
             line: 5,
+            span: Span { start: 0, end: 1 },
             mutator: Mutator::Block,
             reason: "shared line",
         }];
@@ -1291,6 +1300,29 @@ Survived, worst first (10 of 10 places):
             assert_eq!(text.matches(hint.as_str()).count(), 1, "{text}");
         }
         assert!(text.contains("worst first (1 of 1 place):"), "{text}");
+    }
+
+    #[test]
+    fn a_list_for_a_program_says_what_is_written_and_where_something_is_skipped() {
+        let source = "x = a == 'b'\ny = f'{c + d=}'\n";
+        let found = find_mutants(source, &FindOptions::default()).unwrap();
+        let listing = Listing {
+            file: "a.py".into(),
+            mutants: found.mutants,
+            skipped: found.skipped,
+            left_out: Vec::new(),
+        };
+        let json: serde_json::Value = serde_json::from_str(&list_json(&listing).unwrap()).unwrap();
+        let listed = json["mutants"].as_array().unwrap();
+        let written = |replacement: &str| {
+            let one = listed.iter().find(|m| m["replacement"] == replacement);
+            one.unwrap()["written"].clone()
+        };
+        assert_eq!(written("a is 'b'"), "a is _chaos_rt.itself('b')");
+        assert_eq!(written("a != 'b'"), "a != 'b'");
+        let skipped = &json["skipped"][0];
+        let at = |key: &str| usize::try_from(skipped[key].as_u64().unwrap()).unwrap();
+        assert_eq!(&source[at("start")..at("end")], "c + d");
     }
 
     #[test]

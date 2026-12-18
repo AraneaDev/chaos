@@ -537,6 +537,7 @@ impl<'a> Finder<'a> {
         if let Some(reason) = self.skip {
             self.skipped.push(Skipped {
                 line,
+                span: span_of(range),
                 mutator,
                 reason,
             });
@@ -559,10 +560,7 @@ impl<'a> Finder<'a> {
             },
             original,
             replacement,
-            span: Span {
-                start,
-                end: range.end().to_usize(),
-            },
+            span: span_of(range),
             place,
             default_value: self.default_value,
             compared: self.compared,
@@ -570,11 +568,12 @@ impl<'a> Finder<'a> {
         });
     }
 
-    fn skip_here(&mut self, mutator: Mutator, offset: usize, reason: &'static str) {
-        let line = self.lines.line_of(offset);
+    fn skip_here(&mut self, mutator: Mutator, range: TextRange, reason: &'static str) {
+        let line = self.lines.line_of(range.start().to_usize());
         if self.wanted(mutator, line) {
             self.skipped.push(Skipped {
                 line,
+                span: span_of(range),
                 mutator,
                 reason,
             });
@@ -709,15 +708,16 @@ impl<'a> Finder<'a> {
         if is_trivial_body(rest) {
             return;
         }
+        let body_range = TextRange::new(first.start(), last.end());
         let start = first.start().to_usize();
         if self.code_before(start) {
-            self.skip_here(Mutator::Block, start, SHARED_LINE);
+            self.skip_here(Mutator::Block, body_range, SHARED_LINE);
             return;
         }
         let original = format!("{} ...", normalise(self.text(first.range())));
         self.emit_full(
             Mutator::Block,
-            TextRange::new(first.start(), last.end()),
+            body_range,
             original,
             "return None".to_string(),
             Place::FunctionBody { insert_at: start },
@@ -739,7 +739,7 @@ impl<'a> Finder<'a> {
         let range = stmt.range();
         let start = range.start().to_usize();
         if self.code_before(start) || self.code_after(range.end().to_usize()) {
-            self.skip_here(Mutator::Assignment, start, SHARED_LINE);
+            self.skip_here(Mutator::Assignment, range, SHARED_LINE);
             return;
         }
         let word = format!("{}=", stmt.op.as_str());
@@ -783,7 +783,7 @@ impl<'a> Finder<'a> {
             return;
         }
         if self.operators > MAX_OPERATORS {
-            self.skip_here(Mutator::Arithmetic, expr.start().to_usize(), TOO_DEEP);
+            self.skip_here(Mutator::Arithmetic, expr.range(), TOO_DEEP);
             return;
         }
         let Some(at) =
@@ -840,7 +840,7 @@ impl<'a> Finder<'a> {
     /// it.
     fn sign(&mut self, expr: &Expr, node: &ast::ExprUnaryOp) {
         if self.operators > MAX_OPERATORS {
-            self.skip_here(Mutator::Sign, expr.start().to_usize(), TOO_DEEP);
+            self.skip_here(Mutator::Sign, expr.range(), TOO_DEEP);
             return;
         }
         let made = self.signs_to_make(node);
@@ -939,7 +939,7 @@ impl<'a> Finder<'a> {
 
     fn compare(&mut self, expr: &Expr, node: &ast::ExprCompare) {
         if self.operators > MAX_OPERATORS {
-            self.skip_here(Mutator::Equality, expr.start().to_usize(), TOO_DEEP);
+            self.skip_here(Mutator::Equality, expr.range(), TOO_DEEP);
             return;
         }
         let mut found = Vec::new();
@@ -995,7 +995,7 @@ impl<'a> Finder<'a> {
         let replacement = self.splice(expr.range(), &edits);
         self.emit(Mutator::Logic, expr.range(), replacement);
         if edits.len() > MAX_OPERATORS {
-            self.skip_here(Mutator::Logic, expr.start().to_usize(), LONG_CHAIN);
+            self.skip_here(Mutator::Logic, expr.range(), LONG_CHAIN);
         } else if edits.len() > 1 {
             // As typed, so in `a or b and c` the `and` goes first.
             for edit in &edits {
@@ -1082,13 +1082,13 @@ impl<'a> Finder<'a> {
         let range = stmt.range();
         let (start, end) = (range.start().to_usize(), range.end().to_usize());
         if self.code_before(start) || self.code_after(end) {
-            self.skip_here(Mutator::Branch, start, SHARED_LINE);
+            self.skip_here(Mutator::Branch, range, SHARED_LINE);
             return;
         }
         // Python 3.14 warns about both, so the one this would write is one more warning in
         // what the file says on that version.
         if self.in_finally {
-            self.skip_here(Mutator::Branch, start, IN_FINALLY);
+            self.skip_here(Mutator::Branch, range, IN_FINALLY);
             return;
         }
         self.emit_full(
@@ -1592,6 +1592,13 @@ fn comparisons_for(op: CmpOp, left: &Expr, right: &Expr) -> Vec<&'static str> {
     (all.into_iter())
         .filter(|swap| !(by_chance && swap.starts_with("is")))
         .collect()
+}
+
+fn span_of(range: TextRange) -> Span {
+    Span {
+        start: range.start().to_usize(),
+        end: range.end().to_usize(),
+    }
 }
 
 /// Adds `text`, after a space when Python would read the two sides as one word. A quote
