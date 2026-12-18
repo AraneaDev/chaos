@@ -9,6 +9,7 @@
 mod blocks;
 mod calls;
 mod conditions;
+mod literals;
 mod operators;
 #[cfg(test)]
 mod testing;
@@ -21,6 +22,7 @@ use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
 use blocks::{Around, gives_values};
 use conditions::{Role, Steps, is_signed_number};
+use literals::{is_string, takes_name};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -436,8 +438,8 @@ impl<'a> Visit<'a> for Finder<'_> {
     }
 
     fn visit_expression_statement(&mut self, it: &ExpressionStatement<'a>) {
-        // A number by itself is thrown away, so changing it changes nothing.
-        if !is_signed_number(&it.expression) {
+        // A number or a text by itself is thrown away, so changing it changes nothing.
+        if !is_signed_number(&it.expression) && !is_string(&it.expression) {
             self.lone_call(it);
             walk::walk_expression_statement(self, it);
         }
@@ -489,8 +491,17 @@ impl<'a> Visit<'a> for Finder<'_> {
             self.chain(it.span, it.callee.span(), "");
         }
         self.call(it);
+        self.array_call(it.span, "", &it.callee, &it.arguments);
         self.operand(|this| this.visit_expression(&it.callee));
-        self.visit_arguments(&it.arguments);
+        if takes_name(it) {
+            let others = (it.arguments.iter())
+                .filter(|argument| !argument.as_expression().is_some_and(is_string));
+            for argument in others {
+                self.apart(|this| this.visit_argument(argument));
+            }
+        } else {
+            self.visit_arguments(&it.arguments);
+        }
     }
 
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
@@ -532,6 +543,52 @@ impl<'a> Visit<'a> for Finder<'_> {
             self.returned(value);
         }
         walk::walk_arrow_function_body(self, it);
+    }
+
+    // Literals.
+
+    fn visit_array_expression(&mut self, it: &ArrayExpression<'a>) {
+        self.array(it);
+        walk::walk_array_expression(self, it);
+    }
+
+    fn visit_object_expression(&mut self, it: &ObjectExpression<'a>) {
+        self.object(it);
+        walk::walk_object_expression(self, it);
+    }
+
+    fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
+        self.array_call(it.span, "new ", &it.callee, &it.arguments);
+        self.visit_expression(&it.callee);
+        self.visit_arguments(&it.arguments);
+    }
+
+    fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
+        self.string(it);
+    }
+
+    fn visit_template_literal(&mut self, it: &TemplateLiteral<'a>) {
+        self.template(it);
+        walk::walk_template_literal(self, it);
+    }
+
+    fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+        if !is_string(&it.source) {
+            self.visit_expression(&it.source);
+        }
+    }
+
+    fn visit_export_default_declaration(&mut self, it: &ExportDefaultDeclaration<'a>) {
+        let value = it.declaration.as_expression();
+        if !value.is_some_and(is_string) {
+            walk::walk_export_default_declaration(self, it);
+        }
+    }
+
+    fn visit_jsx_attribute_value(&mut self, it: &JSXAttributeValue<'a>) {
+        if !matches!(it, JSXAttributeValue::StringLiteral(_)) {
+            walk::walk_jsx_attribute_value(self, it);
+        }
     }
 
     // Names.
@@ -619,7 +676,7 @@ impl<'a> Visit<'a> for Finder<'_> {
     /// A key is only changed when it is worked out, as in `{ [a + b]: c }`.
     fn visit_property_key(&mut self, it: &PropertyKey<'a>) {
         if let Some(key) = it.as_expression()
-            && !matches!(key.without_parentheses(), Expression::StringLiteral(_))
+            && !is_string(key)
         {
             self.visit_expression(key);
         }
