@@ -43,6 +43,9 @@ pub fn changes(pattern: &str, flags: Option<&str>, written: Written) -> Vec<Stri
                 &pattern[..range.start as usize],
                 &pattern[range.end as usize..],
             );
+            // `\1+2` without its `+` is not `\12`, which is another back reference.
+            let joins = text.is_empty() && ends_in_reference(before) && starts_with_digit(after);
+            let text = if joins { "(?:)" } else { text };
             match format!("{before}{text}{after}") {
                 // Two slashes would start a comment.
                 empty if empty.is_empty() => "(?:)".to_string(),
@@ -51,6 +54,16 @@ pub fn changes(pattern: &str, flags: Option<&str>, written: Written) -> Vec<Stri
         })
         .filter(|changed| parse(&Allocator::default(), changed, flags, written).is_some())
         .collect()
+}
+
+fn starts_with_digit(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Whether `text` ends in a backslash with digits.
+fn ends_in_reference(text: &str) -> bool {
+    let before = text.trim_end_matches(|c: char| c.is_ascii_digit());
+    before.len() < text.len() && before.ends_with('\\')
 }
 
 fn parse<'a>(
@@ -263,5 +276,14 @@ mod tests {
         assert!(text("'\\x5c\\x64'", None).is_empty());
         assert!(text("'\\p{L}'", None).is_empty());
         assert!(text("'('", None).is_empty());
+    }
+
+    #[test]
+    fn a_back_reference_stays_apart_from_the_digit_after_it() {
+        assert!(changes("(a)\\1+2", None, Written::Literal).contains(&"(a)\\1(?:)2".to_string()));
+        assert!(changes("(a)\\1$2", None, Written::Literal).contains(&"(a)\\1(?:)2".to_string()));
+        let text = changes("'(a)\\\\1+2'", None, Written::Text);
+        assert!(text.contains(&"'(a)\\\\1(?:)2'".to_string()), "{text:?}");
+        assert!(changes("(a)\\1+b", None, Written::Literal).contains(&"(a)\\1b".to_string()));
     }
 }
