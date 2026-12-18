@@ -78,6 +78,29 @@ fn binds(op: BinaryOperator) -> u8 {
     }
 }
 
+/// Whether an operand ends in a type or in a `<`, so that some operators after it would be
+/// read as part of a type: `a as T & b`, `a < b > (c)`.
+fn can_run_into_type(left: &Expression<'_>) -> bool {
+    match left {
+        Expression::TSAsExpression(_) | Expression::TSSatisfiesExpression(_) => true,
+        Expression::BinaryExpression(node) => {
+            node.operator == BinaryOperator::LessThan || can_run_into_type(&node.right)
+        }
+        Expression::LogicalExpression(node) => can_run_into_type(&node.right),
+        _ => false,
+    }
+}
+
+fn can_be_in_type(op: BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::LessThan
+            | BinaryOperator::GreaterThan
+            | BinaryOperator::BitwiseAnd
+            | BinaryOperator::BitwiseOR
+    )
+}
+
 /// A text as it is written, also when it is a template.
 fn is_text(expr: &Expression<'_>) -> bool {
     matches!(
@@ -176,7 +199,8 @@ impl Finder<'_> {
                     (binds(*new), binds(*new) + 1)
                 };
                 let loose = [
-                    expr_binds(&node.left) < left,
+                    expr_binds(&node.left) < left
+                        || can_be_in_type(*new) && can_run_into_type(&node.left),
                     expr_binds(&node.right) < right,
                 ];
                 let sides = [node.left.span(), node.right.span()];
@@ -204,7 +228,11 @@ impl Finder<'_> {
             } else {
                 binds(BinaryOperator::Equality)
             };
-            let loose = [expr_binds(&node.left) < new, expr_binds(&node.right) <= new];
+            let in_type = matches!(swap, "<" | ">") && can_run_into_type(&node.left);
+            let loose = [
+                expr_binds(&node.left) < new || in_type,
+                expr_binds(&node.right) <= new,
+            ];
             let sides = [node.left.span(), node.right.span()];
             if let Some(text) = self.typed(node.span, sides, op, swap, loose) {
                 self.compared = Some((op, swap));
@@ -263,11 +291,16 @@ impl Finder<'_> {
         Some(self.splice(range, &edits))
     }
 
-    /// `to` in the place of `at`, with a space where it would join what follows: `a+-b` becomes
-    /// `a- -b`.
+    /// `to` in the place of `at`, with a space where it would join what stands around it:
+    /// `a+-b` becomes `a- -b`, and `a!<b` becomes `a! ==b`. In a script `<!--` is a comment.
     fn apart_from(&self, at: Range, to: &str) -> String {
-        let joins = self.source[at.end as usize..].starts_with(['+', '-', '/', '*']);
-        format!("{to}{}", if joins { " " } else { "" })
+        let before = &self.source[..at.start as usize];
+        let after = &self.source[at.end as usize..];
+        let joins_before = before.ends_with('!') && to.starts_with('=');
+        let joins_after = after.starts_with(['+', '-', '/', '*'])
+            || to == "<" && (after.starts_with('<') || after.starts_with("!--"));
+        let space = |joins: bool| if joins { " " } else { "" };
+        format!("{}{to}{}", space(joins_before), space(joins_after))
     }
 
     pub(super) fn assignment(&mut self, node: &AssignmentExpression<'_>) {
@@ -638,5 +671,164 @@ mod tests {
         // One note for each operator, not for each change.
         assert_eq!(found.skipped.len(), 500 - MAX_OPERATORS - 1);
         assert_eq!(found.skipped[0].reason, LONG_CHAIN);
+    }
+
+    /// The operator of an expression and the text of what it works on, without brackets
+    /// around that.
+    type Shape = (String, Vec<String>);
+
+    /// The shape of the last statement of `src`, if it is `x = ..` or an assignment itself.
+    fn shape(src: &str, path: &str) -> Option<Shape> {
+        let allocator = Allocator::default();
+        let program = parse(&allocator, src, Path::new(path)).ok()?;
+        // With a comment in it something else is read than what was meant.
+        if !program.comments.is_empty() || program.body.len() != 1 {
+            return None;
+        }
+        let Statement::ExpressionStatement(statement) = &program.body[0] else {
+            return None;
+        };
+        let text = |range: Range| src[range.start as usize..range.end as usize].to_string();
+        let side = |expr: &Expression<'_>| text(expr.without_parentheses().span());
+        match statement.expression.without_parentheses() {
+            Expression::AssignmentExpression(node) if node.operator.as_str() != "=" => Some((
+                node.operator.as_str().into(),
+                vec![text(node.left.span()), side(&node.right)],
+            )),
+            Expression::BinaryExpression(node) => Some((
+                node.operator.as_str().into(),
+                vec![side(&node.left), side(&node.right)],
+            )),
+            Expression::LogicalExpression(node) => Some((
+                node.operator.as_str().into(),
+                vec![side(&node.left), side(&node.right)],
+            )),
+            Expression::UnaryExpression(node) => {
+                Some((node.operator.as_str().into(), vec![side(&node.argument)]))
+            }
+            _ => None,
+        }
+    }
+
+    /// Checks that each change of the outer operator of `src` is read as the operator that
+    /// was meant, on the same operands. False when `src` is not `op` on `sides`.
+    fn reads_as_meant(src: &str, path: &str, op: &str, sides: &[&str], group: &[&str]) -> bool {
+        let sides: Vec<String> = sides.iter().map(|side| side.to_string()).collect();
+        if shape(src, path) != Some((op.to_string(), sides.clone())) {
+            return false;
+        }
+        let found = find_mutants(src, Path::new(path), &FindOptions::default()).unwrap();
+        let kinds = [Arithmetic, Assignment, Boundary, Equality, Logic, Sign];
+        let mut read = Vec::new();
+        for m in &found.mutants {
+            let whole = m.span.start == 0 && m.span.end == src.len();
+            if !whole || !kinds.contains(&m.mutator) {
+                continue;
+            }
+            // Without its sign.
+            if m.replacement == sides[0] && sides.len() == 1 {
+                continue;
+            }
+            let shape = shape(&format!("({})", m.replacement), path);
+            let Some((new, operands)) = shape else {
+                panic!("{path}: {} is not read as one operator", shown(m));
+            };
+            assert_eq!(operands, sides, "{path}: {}", shown(m));
+            if let Some((_, to)) = m.compared {
+                assert_eq!(new, to, "{path}: {}", shown(m));
+            }
+            read.push(new);
+        }
+        let mut meant: Vec<String> = (group.iter().filter(|other| **other != op))
+            .map(|other| other.to_string())
+            .collect();
+        meant.sort();
+        read.sort();
+        assert_eq!(read, meant, "{path}: {src}");
+        true
+    }
+
+    #[test]
+    fn every_change_without_spaces_is_read_as_the_operator_that_was_meant() {
+        let groups: [&[&str]; 4] = [
+            &["+", "-", "*", "/", "%", "**"],
+            &["&", "|", "^", "<<", ">>", ">>>"],
+            &["<", "<=", ">", ">=", "==", "!=", "===", "!=="],
+            &["&&", "||", "??"],
+        ];
+        let lefts = [
+            "a",
+            "a!",
+            "a++",
+            "a--",
+            "/r/",
+            "a.b!",
+            "a as T",
+            "a satisfies T",
+            "!a",
+            "a<c",
+            "c&a<d",
+            "c^a<d",
+            "c&a as T",
+            "c^a as T",
+            "c<a as T",
+            "await a",
+            "(a,b)",
+            "a<c!",
+        ];
+        let rights = [
+            "b", "-b", "+b", "--b", "++b", "!b", "!--b", "~b", "/r/", "<T>b", "<b/>", "(b)",
+            "c>(d)", "(c>d)", "c+b", "c*b", "c as T", "a!", "await b", "!!b",
+        ];
+        let mut checked = 0;
+        for path in ["a.ts", "a.tsx", "a.cjs"] {
+            for group in groups {
+                for op in group {
+                    for left in lefts {
+                        for right in rights {
+                            let bare = |side: &str| {
+                                let inner =
+                                    side.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+                                inner.unwrap_or(side).to_string()
+                            };
+                            let sides = [bare(left), bare(right)];
+                            let sides = [sides[0].as_str(), sides[1].as_str()];
+                            let src = format!("{left}{op}{right}");
+                            checked += reads_as_meant(&src, path, op, &sides, group) as usize;
+                        }
+                    }
+                }
+            }
+            for group in ASSIGNMENTS {
+                for op in group {
+                    for left in ["a", "a!", "a.b!", "a[0]"] {
+                        for right in rights.iter().filter(|right| !right.contains('(')) {
+                            let src = format!("{left}{op}{right}");
+                            checked +=
+                                reads_as_meant(&src, path, op, &[left, right], group) as usize;
+                        }
+                    }
+                }
+            }
+            for op in ["+", "-", "~"] {
+                for side in rights.iter().filter(|side| !side.contains('(')) {
+                    let src = format!("{op}{side}");
+                    checked += reads_as_meant(&src, path, op, &[side], &["+", "-", "~"]) as usize;
+                }
+            }
+        }
+        assert!(checked > 5_000, "{checked}");
+    }
+
+    #[test]
+    fn an_operator_does_not_join_what_stands_around_it() {
+        has(
+            "x = a!<b",
+            Boundary,
+            &["1:5 a!<b -> a! ===b", "1:5 a!<b -> a!<=b"],
+        );
+        has("x = a<=<T>b", Boundary, &["1:5 a<=<T>b -> a< <T>b"]);
+        let script = made_with("x = a<=!--b", "a.cjs", &FindOptions::default(), Boundary);
+        assert_eq!(script[0], "1:5 a<=!--b -> a< !--b");
     }
 }
