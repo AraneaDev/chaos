@@ -231,7 +231,12 @@ fn run_list(args: AuditArgs, user: &UserSettings) -> ExitCode {
         Ok(listing) => listing,
         Err(error) => return fail(&error.to_string()),
     };
-    let text = list_text(&listing.file, &listing.mutants, &listing.skipped);
+    let text = list_text(
+        &listing.file,
+        &listing.mutants,
+        &listing.skipped,
+        listing.left_out,
+    );
     let mut out = std::io::stdout().lock();
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Ok(()) => ExitCode::SUCCESS,

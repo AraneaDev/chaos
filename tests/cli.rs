@@ -446,6 +446,27 @@ fn list_follows_the_lines_and_the_project_settings() {
 }
 
 #[test]
+fn list_leaves_out_what_an_audit_could_not_switch() {
+    let project = Project::priced();
+    // Nested deeper than Python allows once every operator has its switch.
+    let chain = format!("a = b\nx = [{}a]\n", "a - ".repeat(150));
+    project.write("deep.py", &chain);
+    let (code, out, err) = run(&project, &["audit", "deep.py", "--list"]);
+    assert_eq!(code, 0, "{err}");
+    let shown: usize = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let rows = out.lines().filter(|l| l.starts_with(" line ")).count();
+    assert_eq!(rows, shown, "{out}");
+    let last = out.lines().last().unwrap();
+    assert!(
+        last.starts_with("Left out ") && last.ends_with(" that could not be switched."),
+        "{out}"
+    );
+    let left: usize = last.split_whitespace().nth(2).unwrap().parse().unwrap();
+    // The list and the outermost operators are kept, the innermost ones are not.
+    assert!(left > 0 && shown > 0 && shown + left == 151, "{out}");
+}
+
+#[test]
 fn list_cannot_be_combined_with_what_only_a_run_has() {
     let project = Project::priced();
     for flag in ["--json", "--max-survivors=3", "--time-limit=9"] {

@@ -18,9 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-/// Whether a number that is the default value of a parameter is mutated. A default at
-/// module or class level needs its own pytest start, which is paid for so that Chaos finds
-/// the weak spots other tools find there too. Not a setting, so one line switches it.
+/// Whether a number that is the default value of a parameter is marked as one, for its own
+/// hint in the report. The number is mutated either way. Not a setting.
 const NUMBER_DEFAULTS: bool = true;
 
 /// What to audit. Anything that is `None` comes from `chaos.toml`, else the defaults.
@@ -113,6 +112,8 @@ pub struct Listing {
     pub file: String,
     pub mutants: Vec<Mutant>,
     pub skipped: Vec<Skipped>,
+    /// How many were found but could not be switched, so an audit would not test them.
+    pub left_out: usize,
 }
 
 /// What `chaos audit --list` shows. Settings come from `chaos.toml` like for an audit, but
@@ -123,11 +124,20 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     if let Some(strings) = request.strings {
         settings.strings = strings;
     }
-    let (_, found) = read_and_find(&location.file, &settings, request.lines.clone())?;
+    let (source, found) = read_and_find(&location.file, &settings, request.lines.clone())?;
+    // Whether a mutant can be switched depends on the source alone, so writing the switches
+    // in memory tells which ones an audit would leave out, without running anything.
+    let written = instrument(&source, &found.mutants, "list", Path::new("/"))?;
+    let left_out: Vec<u32> = written.left_out.iter().map(|l| l.id).collect();
+    let (out, mutants): (Vec<Mutant>, Vec<Mutant>) = found
+        .mutants
+        .into_iter()
+        .partition(|m| left_out.contains(&m.id));
     Ok(Listing {
         file: shown_name(&location.file, &location.root),
-        mutants: found.mutants,
+        mutants,
         skipped: found.skipped,
+        left_out: out.len(),
     })
 }
 

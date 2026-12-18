@@ -541,7 +541,7 @@ impl Report {
 }
 
 /// The text of `chaos audit --list`: every mutant an audit would make, in id order.
-pub fn list_text(file: &str, mutants: &[Mutant], skipped: &[Skipped]) -> String {
+pub fn list_text(file: &str, mutants: &[Mutant], skipped: &[Skipped], left_out: usize) -> String {
     let word = if mutants.len() == 1 {
         "mutant"
     } else {
@@ -570,6 +570,9 @@ pub fn list_text(file: &str, mutants: &[Mutant], skipped: &[Skipped]) -> String 
             "Skipped {}, which an audit counts but does not make.",
             skipped.len()
         );
+    }
+    if left_out > 0 {
+        let _ = writeln!(out, "Left out {left_out} that could not be switched.");
     }
     out
 }
