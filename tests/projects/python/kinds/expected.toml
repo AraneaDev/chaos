@@ -274,6 +274,30 @@ mutator = "sign"
 replacement = "amount"
 outcome = "killed"
 
+# test_refund: assert 5 == -5
+[[mutant]]
+file = "orders.py"
+line = 40
+mutator = "sign"
+replacement = "+amount"
+outcome = "killed"
+
+# test_refund: assert -6 == -5
+[[mutant]]
+file = "orders.py"
+line = 40
+mutator = "sign"
+replacement = "~amount"
+outcome = "killed"
+
+# test_refund: assert False == -5
+[[mutant]]
+file = "orders.py"
+line = 40
+mutator = "sign"
+replacement = "not amount"
+outcome = "killed"
+
 # last gives None, not 3
 [[mutant]]
 file = "orders.py"
@@ -296,6 +320,14 @@ file = "orders.py"
 line = 44
 mutator = "number"
 replacement = "1 - 1"
+outcome = "killed"
+
+# test_last: assert 2 == 3
+[[mutant]]
+file = "orders.py"
+line = 44
+mutator = "sign"
+replacement = "1"
 outcome = "killed"
 
 # first_two gives None, not [1, 2]

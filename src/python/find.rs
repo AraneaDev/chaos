@@ -13,6 +13,7 @@ use ruff_python_ast::{
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
@@ -181,6 +182,13 @@ const BOTH: Steps = Steps {
     down: true,
 };
 
+/// What takes the place of one sign.
+struct Signs {
+    signs: Vec<&'static str>,
+    not: bool,
+    nothing: bool,
+}
+
 /// The constants that the condition mutator puts in the place of a whole test.
 #[derive(Debug, Clone, Copy, Default)]
 struct Constants {
@@ -316,6 +324,8 @@ struct Finder<'a> {
     skipped: Vec<Skipped>,
     /// Numbers whose truth alone counts, with the changes that matter: see `truth_only`.
     truth_only: HashMap<TextRange, Steps>,
+    /// Of those, the ones that nothing else makes false.
+    never_false: HashSet<TextRange>,
 }
 
 impl<'a> Finder<'a> {
@@ -338,6 +348,7 @@ impl<'a> Finder<'a> {
             mutants: Vec::new(),
             skipped: Vec::new(),
             truth_only: HashMap::new(),
+            never_false: HashSet::new(),
         }
     }
 
@@ -703,6 +714,96 @@ impl<'a> Finder<'a> {
         }
     }
 
+    /// Each of the other two signs, `not` and nothing in the place of a sign, as if typed over
+    /// it.
+    fn sign(&mut self, expr: &Expr, node: &ast::ExprUnaryOp) {
+        if self.operators > MAX_OPERATORS {
+            self.skip_here(Mutator::Sign, expr.start().to_usize(), TOO_DEEP);
+            return;
+        }
+        let made = self.signs_to_make(node);
+        let at = TextRange::at(expr.start(), TextSize::new(1));
+        let typed = |sign: &str| [(at, sign.to_string())];
+        for sign in made.signs {
+            let replacement = self.splice(expr.range(), &typed(sign));
+            self.emit(Mutator::Sign, expr.range(), replacement);
+        }
+        // `not` binds looser than every operator and comparison, so in front of one it takes
+        // all of it. Behind an operator Python does not allow it without brackets.
+        let leading = (self.slots.iter()).all(|slot| slot.range.start() == expr.start());
+        if let Some(outermost) = self.slots.first().filter(|_| leading) {
+            let range = outermost.range;
+            let replacement = self.splice(range, &typed("not "));
+            self.emit(Mutator::Sign, range, replacement);
+        }
+        if made.not {
+            let replacement = self.splice(expr.range(), &typed("not "));
+            self.emit(Mutator::Sign, expr.range(), replacement);
+        }
+        if made.nothing {
+            let replacement = self.splice(node.operand.range(), &[]);
+            self.emit(Mutator::Sign, expr.range(), replacement);
+        }
+    }
+
+    /// Before a number, some of the changes are what `number` does or change nothing.
+    fn signs_to_make(&self, node: &ast::ExprUnaryOp) -> Signs {
+        let mut made = Signs {
+            signs: (["+", "-", "~"].into_iter())
+                .filter(|sign| *sign != node.op.as_str())
+                .collect(),
+            not: true,
+            nothing: true,
+        };
+        let Expr::NumberLiteral(number) = &*node.operand else {
+            return made;
+        };
+        let range = node.operand.range();
+        if self.truth_only.contains_key(&range) {
+            // With any sign it stays true or false.
+            return Signs {
+                signs: Vec::new(),
+                not: self.never_false.contains(&range),
+                nothing: false,
+            };
+        }
+        let by_number = !self.options.off.contains(&Mutator::Number);
+        let whole = matches!(number.value, ast::Number::Int(_));
+        let zero = whole && is_zero(&number.value);
+        // `+5` is `5`, and a whole 0 has no sign.
+        made.signs
+            .retain(|sign| *sign != "+" && !(zero && *sign == "-"));
+        made.nothing = node.op != UnaryOp::UAdd && !(zero && node.op == UnaryOp::USub);
+        if by_number && whole {
+            if node.op == UnaryOp::USub || zero {
+                // `~5` is `-(5 + 1)`.
+                made.signs.retain(|sign| *sign != "~");
+            }
+            // `not 1` counts as 0, which is `1 - 1`.
+            made.not = !(is_one(&number.value) && node.op != UnaryOp::Invert);
+        }
+        made
+    }
+
+    /// One less than a number below 1 is below 0, and typed in front of `**` its minus then
+    /// applies to the power.
+    fn small_power(&mut self, expr: &Expr, node: &ast::ExprBinOp) {
+        let Expr::NumberLiteral(number) = &*node.left else {
+            return;
+        };
+        let small = match number.value {
+            ast::Number::Float(float) => float < 1.0,
+            _ => is_zero(&number.value),
+        };
+        if node.op != Operator::Pow || !small || self.parenthesized(node.left.range()) {
+            return;
+        }
+        let range = node.left.range();
+        let power = format!("-(1 - {})", self.text(range));
+        let replacement = self.splice(expr.range(), &[(range, power)]);
+        self.emit(Mutator::Number, expr.range(), replacement);
+    }
+
     /// Walks to an operand, which keeps the operator expressions around it when it has no
     /// brackets of its own.
     fn visit_operand(&mut self, operand: &'a Expr, slot: Slot) {
@@ -921,7 +1022,12 @@ impl<'a> Finder<'a> {
                     down: is_one(&number.value) && !made.always_false,
                 };
                 // The whole test comes first and knows more than a `not` inside it.
-                self.truth_only.entry(test.range()).or_insert(steps);
+                if let Entry::Vacant(entry) = self.truth_only.entry(test.range()) {
+                    entry.insert(steps);
+                    if !made.always_false && !steps.down {
+                        self.never_false.insert(test.range());
+                    }
+                }
             }
             _ => {}
         }
@@ -988,6 +1094,9 @@ impl<'a> Finder<'a> {
     fn parameter_default(&mut self, default: &'a Expr) {
         if self.options.number_defaults && is_signed_number(default) {
             self.default_value = true;
+            if let Expr::UnaryOp(node) = default {
+                self.sign(default, node);
+            }
             self.number(default, BOTH);
             self.default_value = false;
             return;
@@ -1011,6 +1120,7 @@ impl<'a> Finder<'a> {
             }
             Expr::BinOp(node) => {
                 self.bin_op(expr, node);
+                self.small_power(expr, node);
                 let slot = |least, same| Slot {
                     range: expr.range(),
                     least,
@@ -1029,15 +1139,10 @@ impl<'a> Finder<'a> {
                     let replacement = self.splice(node.operand.range(), &[]);
                     self.emit(Mutator::Logic, expr.range(), replacement);
                 }
-                // A minus before a number is the number's own business.
-                let number = matches!(&*node.operand, Expr::NumberLiteral(_));
-                if node.op == UnaryOp::USub && !number {
-                    let replacement = self.splice(node.operand.range(), &[]);
-                    self.emit(Mutator::Sign, expr.range(), replacement);
-                }
                 if node.op == UnaryOp::Not {
                     visitor::walk_expr(self, expr);
                 } else {
+                    self.sign(expr, node);
                     let slot = Slot {
                         range: expr.range(),
                         least: SIGN_BINDS,
@@ -1049,7 +1154,14 @@ impl<'a> Finder<'a> {
             }
             Expr::Compare(node) => {
                 self.compare(expr, node);
-                visitor::walk_expr(self, expr);
+                for operand in &node.operands {
+                    let slot = Slot {
+                        range: expr.range(),
+                        least: binds(Operator::BitOr),
+                        same: None,
+                    };
+                    self.visit_operand(operand, slot);
+                }
             }
             Expr::If(node) => {
                 self.condition(&node.test, false);
@@ -2484,34 +2596,93 @@ mod tests {
     // Signs.
 
     #[test]
-    fn a_minus_before_a_name_or_a_call_is_dropped() {
-        let src = "y = -x\nz = -self.rate\nw = -abs(v)\n";
+    fn a_sign_becomes_each_other_sign_and_not_and_nothing() {
+        for (op, others) in [("-", ["+", "~"]), ("+", ["-", "~"]), ("~", ["+", "-"])] {
+            for operand in ["x", "abs(v)", "a[0]", "(end - start)", "x ** y"] {
+                let original = format!("{op}{operand}");
+                let dropped = operand.trim_start_matches('(').trim_end_matches(')');
+                let dropped = if operand.starts_with('(') { dropped } else { operand };
+                let mut expected: Vec<_> = others
+                    .iter()
+                    .map(|other| pair(&original, &format!("{other}{operand}")))
+                    .collect();
+                expected.push(pair(&original, &format!("not {operand}")));
+                expected.push(pair(&original, dropped));
+                assert_eq!(pairs(&format!("y = {original}\n"), Sign), expected);
+            }
+        }
         assert_eq!(
-            pairs(src, Sign),
+            replacements("q = -(-x)\n", Sign),
+            ["+(-x)", "~(-x)", "not (-x)", "-x", "+x", "~x", "not x", "x"]
+        );
+    }
+    #[test]
+    fn not_typed_over_a_sign_takes_all_that_follows() {
+        // `not` binds looser than every operator and comparison.
+        has(
+            "y = -a * b < c\n",
+            Sign,
+            &[("-a", "not a"), ("-a * b < c", "not a * b < c")],
+        );
+        // It cannot stand behind an operator, and brackets keep it in.
+        let src = "y = a * -b < c\nz = (-a) * b\nw = a < -b * c\nv = -f(-a * b, d) and e\n";
+        let nots: Vec<_> = (pairs(src, Sign).into_iter())
+            .filter(|(_, replacement)| replacement.starts_with("not"))
+            .collect();
+        assert_eq!(
+            nots,
             [
-                pair("-x", "x"),
-                pair("-self.rate", "self.rate"),
-                pair("-abs(v)", "abs(v)")
+                pair("-b", "not b"),
+                pair("-a", "not a"),
+                pair("-b", "not b"),
+                pair("-f(-a * b, d)", "not f(-a * b, d)"),
+                pair("-a * b", "not a * b"),
+                pair("-a", "not a"),
             ]
         );
     }
     #[test]
-    fn a_minus_before_anything_else_is_left_alone() {
-        let src = "y = -1\nz = -2.5\nv = +x\n";
-        assert!(none(src, Sign));
+    fn a_sign_before_a_number_leaves_out_what_number_does() {
+        // `~5` is -6, as `-(5 + 1)` is. `+5` is `5`. `not 1` is 0, as `1 - 1` is.
+        assert_eq!(replacements("y = -5\n", Sign), ["not 5", "5"]);
+        assert_eq!(replacements("y = -1\n", Sign), ["1"]);
+        assert_eq!(replacements("y = +1\n", Sign), ["-1", "~1"]);
+        assert_eq!(replacements("y = ~1\n", Sign), ["-1", "not 1", "1"]);
+        assert_eq!(replacements("y = -0\n", Sign), ["not 0"]);
+        assert_eq!(replacements("y = -2.5\n", Sign), ["~2.5", "not 2.5", "2.5"]);
+        // Nobody else does it then.
+        let options = FindOptions {
+            off: vec![Number],
+            ..FindOptions::default()
+        };
+        let made = find_mutants("y = -1\n", &options).unwrap().mutants;
+        let made: Vec<_> = made.iter().map(|m| m.replacement.as_str()).collect();
+        assert_eq!(made, ["~1", "not 1", "1"]);
     }
     #[test]
-    fn a_minus_before_a_subscript_or_a_compound_expression_is_dropped() {
-        let src = "w = -a[0]\nz = -(end - start)\nq = -(-x)\n";
+    fn the_sign_of_a_default_value_is_changed_too() {
+        let src = "def f(a=-5, *, b=-c):\n    pass\n";
         assert_eq!(
-            pairs(src, Sign),
-            [
-                pair("-a[0]", "a[0]"),
-                pair("-(end - start)", "end - start"),
-                pair("-(-x)", "-x"),
-                pair("-x", "x"),
-            ]
+            pairs(src, Sign)[..2],
+            [pair("-5", "not 5"), pair("-5", "5")]
         );
+        assert!(of(src, Sign)[..2].iter().all(|m| m.default_value));
+        assert_eq!(of(src, Sign).len(), 6);
+    }
+    #[test]
+    fn the_sign_of_a_number_that_is_only_true_or_false_matters_little() {
+        // Every other sign keeps it true, and `condition` makes the whole test false.
+        assert!(none("if -5:\n    f()\n", Sign));
+        assert_eq!(replacements("if a or -5:\n    f()\n", Sign), ["not 5"]);
+    }
+    #[test]
+    fn a_small_number_to_a_power_also_goes_below_zero_as_it_is_typed() {
+        // `-1 ** b` is `-(1 ** b)`.
+        has("y = 0 ** b\n", Number, &[("0 ** b", "-(1 - 0) ** b")]);
+        has("y = 0.5 ** b\n", Number, &[("0.5 ** b", "-(1 - 0.5) ** b")]);
+        for src in ["y = 1 ** b\n", "y = (0) ** b\n", "y = 0 * b\n"] {
+            assert_eq!(of(src, Number).len(), 2, "{src}");
+        }
     }
 
     // Return, call and block.

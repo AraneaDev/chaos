@@ -442,12 +442,29 @@ fn a_switched_handler_no_longer_catches_its_type() {
 }
 
 #[test]
-fn a_switched_minus_is_dropped() {
+fn a_switched_sign_is_changed_or_dropped() {
     // Not in the `print` itself, whose arguments are never mutated.
     let src = "x = 3\ny = (-x, -abs(x))\nprint(*y)\n";
     assert_eq!(run(src, 0), "-3 -3\n");
-    assert_eq!(run(src, id_in(src, Mutator::Sign, "-x")), "3 -3\n");
-    assert_eq!(run(src, id_in(src, Mutator::Sign, "-abs(x)")), "-3 3\n");
+    for (original, replacement, printed) in [
+        ("-x", "x", "3 -3\n"),
+        ("-x", "~x", "-4 -3\n"),
+        ("-x", "not x", "False -3\n"),
+        ("-abs(x)", "abs(x)", "-3 3\n"),
+        ("-abs(x)", "+abs(x)", "-3 3\n"),
+    ] {
+        assert_eq!(run(src, id_of(src, original, replacement)), printed);
+    }
+    // `not` takes all that follows it, and stays on its own behind an operator.
+    let src = "x = 3\ny = (-x * 2 < 0, 5 * -x)\nprint(*y)\n";
+    assert_eq!(run(src, 0), "True -15\n");
+    let whole = id_of(src, "-x * 2 < 0", "not x * 2 < 0");
+    assert_eq!(run(src, whole), "True -15\n");
+    let own = mutants(src);
+    let own: Vec<_> = own.iter().filter(|m| m.replacement == "not x").collect();
+    assert_eq!(own.len(), 2);
+    assert_eq!(run(src, own[0].id), "False -15\n");
+    assert_eq!(run(src, own[1].id), "True 0\n");
 }
 
 #[test]
