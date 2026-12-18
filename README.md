@@ -127,11 +127,19 @@ Next to `None` only the opposite is made, since there is one `None` and it has n
 
 `decorator` leaves out one decorator at a time. `@property` and its `.setter`, `.getter` and `.deleter`, `@cached_property`, `@staticmethod`, `@classmethod`, `@overload`, `@abstractmethod`, `@dataclass`, `@functools.wraps(...)`, `@singledispatch` and `@singledispatchmethod` are kept: without them the file or its classes mostly stop loading or working at all, which every test notices and which says nothing about what the tests check. `@override`, `@final`, `@no_type_check` and `@type_check_only` are kept too, because only type checkers read them.
 
-`exception` makes an `except` stop catching its type: `except ValueError:` then catches only a private class of Chaos that nothing raises, so the handler never runs. In a tuple, one type at a time is taken out. A bare `except:`, `except Exception` and `except BaseException` are left alone, and so are the other types in a tuple that also holds one of those two, since it still catches them.
+`exception` makes an `except` stop catching its type: `except ValueError:` then catches only a private class of Chaos that nothing raises, so the handler never runs. In a tuple, one type at a time is taken out. A bare `except:` is left alone, and so is a type in a tuple that another one there surely covers: anything next to `BaseException`, and a built-in type such as `ValueError` next to `Exception`.
 
 `arithmetic` puts each of the other eleven in the place of one of `+`, `-`, `*`, `/`, `//`, `%`, `**`, `>>`, `<<`, `|`, `&` and `^`, as if it were typed over it. An operator that binds looser or tighter can then take other operands, as in `a + b * c` to `a + b - c`; one of the eleven is also made with the operands the original had, as in `a / b ** c` to `a / (b * c)`. After a text, `%` fills in values, so there it only becomes `+` and `*`. A `|` between types, such as `int | None`, makes a type and is left alone; when Chaos cannot tell that both sides are types it changes the `|`. `+=` and the like belong to `assignment`. A power can ask for more memory or time than there is, and is then stopped as any other mutant is.
 
 `sign` turns each of `-x`, `+x` and `~x` into the other two, into `not x` and into `x`. Before a number it leaves out what `number` already does, such as `~5`, which is `-(5 + 1)`, and what changes nothing, such as `+5` to `5`. In front of other operators `not` also takes all that follows, as it does when it is typed there: `-a * b` becomes `(not a) * b` and `not a * b`.
+
+`collection` empties a list, a dict or a set. A dict made of one other dict, `{**a}`, also becomes `{*a}`, the set of its keys.
+
+Left out altogether:
+
+- Annotations, `Literal[...]`, the value of a `TypeAlias` and what stands under `if TYPE_CHECKING:` are types, not code that runs. So are the `*` and `/` in a signature and a `|` between types.
+- A `print`, a `warnings.warn` and a call on a logger are never left out by `call`, and their texts are never changed. What they work out is changed like any other code. The same holds for the names in `__all__`.
+- Places that cannot hold a switch: `match` patterns, `{x=}` fields of f-strings, template strings, statements that share a line, `break` and `continue` in a `finally` block, and code nested too deeply for Python. The report counts them as skipped.
 
 `logic` also swaps `any` and `all`, and `min` and `max`, when they are the built-ins and not a name the file defines itself. In a chain of three or more it changes each `and` or `or` by itself and all of them at once. `branch` also turns `continue` and `break` into each other, except on a line shared with other code and in a `finally` block.
 

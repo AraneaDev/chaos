@@ -141,6 +141,16 @@ const KEPT_DECORATORS: [&str; 17] = [
 /// whole text of its operator, which adds up in a long chain.
 const MAX_OPERATORS: usize = 200;
 
+/// Not made in the arguments of a call that prints or logs: nobody tests those texts.
+const NO_TEXT: [Mutator; 1] = [Mutator::String];
+/// Not made for the value of `__all__`, where a name more or less says nothing.
+const NAMES_ONLY: [Mutator; 4] = [
+    Mutator::String,
+    Mutator::Collection,
+    Mutator::Call,
+    Mutator::Assignment,
+];
+
 /// The built-in types, whose names say that a `|` between them makes a type.
 const TYPES: [&str; 14] = [
     "int",
@@ -162,6 +172,61 @@ const TYPES: [&str; 14] = [
 /// What a handler catches once its type is taken away: a class of the runtime that nothing
 /// raises. The instrumented file imports the runtime under this name.
 const NEVER_RAISED: &str = "_chaos_rt.NeverRaised";
+
+/// The built-in types that are an `Exception`. `KeyboardInterrupt` and the like are not.
+const COMMON_EXCEPTIONS: [&str; 51] = [
+    "ArithmeticError",
+    "AssertionError",
+    "AttributeError",
+    "BlockingIOError",
+    "BrokenPipeError",
+    "BufferError",
+    "ChildProcessError",
+    "ConnectionAbortedError",
+    "ConnectionError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "EOFError",
+    "EnvironmentError",
+    "ExceptionGroup",
+    "FileExistsError",
+    "FileNotFoundError",
+    "FloatingPointError",
+    "IOError",
+    "ImportError",
+    "IndentationError",
+    "IndexError",
+    "InterruptedError",
+    "IsADirectoryError",
+    "KeyError",
+    "LookupError",
+    "MemoryError",
+    "ModuleNotFoundError",
+    "NameError",
+    "NotADirectoryError",
+    "NotImplementedError",
+    "OSError",
+    "OverflowError",
+    "PermissionError",
+    "ProcessLookupError",
+    "RecursionError",
+    "ReferenceError",
+    "RuntimeError",
+    "StopAsyncIteration",
+    "StopIteration",
+    "SyntaxError",
+    "SystemError",
+    "TabError",
+    "TimeoutError",
+    "TypeError",
+    "UnboundLocalError",
+    "UnicodeDecodeError",
+    "UnicodeEncodeError",
+    "UnicodeError",
+    "UnicodeTranslateError",
+    "ValueError",
+    "ZeroDivisionError",
+];
 
 /// Gives back what it gets. Only written into the file, never shown.
 const ITSELF: &str = "_chaos_rt.itself";
@@ -305,6 +370,8 @@ struct Finder<'a> {
     options: &'a FindOptions,
     lines: LineStarts,
     scope: Vec<String>,
+    /// What is not mutated at all here: texts in a log, or the list that `__all__` gets.
+    quiet: &'static [Mutator],
     /// While set, mutants are recorded as skipped instead.
     skip: Option<&'static str>,
     /// The operator expressions around the one at hand that no bracket separates from it,
@@ -340,6 +407,7 @@ impl<'a> Finder<'a> {
             options,
             lines: line_starts(source),
             scope: Vec::new(),
+            quiet: &[],
             skip: None,
             slots: Vec::new(),
             to_operand: false,
@@ -384,6 +452,7 @@ impl<'a> Finder<'a> {
 
     fn wanted(&self, mutator: Mutator, line: u32) -> bool {
         !self.options.off.contains(&mutator)
+            && !self.quiet.contains(&mutator)
             && self
                 .options
                 .lines
@@ -514,6 +583,16 @@ impl<'a> Finder<'a> {
                 reason,
             });
         }
+    }
+
+    /// Walks without these mutators.
+    fn without(&mut self, quiet: &'static [Mutator], walk: impl FnOnce(&mut Self)) {
+        let before = self.quiet;
+        if before.len() < quiet.len() {
+            self.quiet = quiet;
+        }
+        walk(self);
+        self.quiet = before;
     }
 
     fn while_skipping(&mut self, reason: &'static str, walk: impl FnOnce(&mut Self)) {
@@ -959,6 +1038,19 @@ impl<'a> Finder<'a> {
             _ => return,
         };
         self.emit(Mutator::Collection, expr.range(), replacement.to_string());
+        // One star less makes it a set of the keys, which looks the same to `in` and `for`.
+        if let Expr::Dict(dict) = expr
+            && let [item] = dict.items.as_slice()
+            && item.key.is_none()
+        {
+            let value = self.splice(item.value.range(), &[]);
+            let inner = if self.parenthesized(item.value.range()) {
+                format!("{{*({value})}}")
+            } else {
+                format!("{{*{value}}}")
+            };
+            self.emit(Mutator::Collection, expr.range(), inner);
+        }
     }
 
     /// `any(..)` to `all(..)`, `min(..)` to `max(..)` and back, for the built-ins only.
@@ -1111,36 +1203,31 @@ impl<'a> Finder<'a> {
     }
 
     /// Takes the type of an `except` away, or in a tuple one type at a time, so that the
-    /// handler no longer runs for it. A bare `except:` and the broad types catch nearly
-    /// everything and are left alone.
+    /// handler no longer runs for it. A bare `except:` has none.
     fn caught(&mut self, caught: &Expr) {
         let Expr::Tuple(tuple) = caught else {
-            if !is_broad_exception(caught) {
-                self.emit(Mutator::Exception, caught.range(), NEVER_RAISED.to_string());
-            }
+            self.emit(Mutator::Exception, caught.range(), NEVER_RAISED.to_string());
             return;
         };
-        if tuple.elts.iter().any(Expr::is_starred_expr) {
-            return;
-        }
-        // Next to a broad type, taking a narrower one away changes nothing: the broad one
-        // still catches it.
-        let has_broad = tuple.elts.iter().any(is_broad_exception);
         for (index, left_out) in tuple.elts.iter().enumerate() {
-            if has_broad && !is_broad_exception(left_out) {
+            let others = || {
+                let others = tuple.elts.iter().enumerate();
+                others.filter(|(at, _)| *at != index).map(|(_, kept)| kept)
+            };
+            if others().any(|other| also_catches(other, left_out)) {
                 continue;
             }
-            let rest: Vec<String> = tuple
-                .elts
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| *other != index)
-                .map(|(_, kept)| self.splice(kept.range(), &[]))
+            let rest: Vec<(String, bool)> = others()
+                .map(|kept| (self.splice(kept.range(), &[]), kept.is_starred_expr()))
                 .collect();
             let replacement = match rest.as_slice() {
                 [] => NEVER_RAISED.to_string(),
-                [one] => one.clone(),
-                more => format!("({})", more.join(", ")),
+                [(one, false)] => one.clone(),
+                [(one, true)] => format!("({one},)"),
+                more => {
+                    let more: Vec<&str> = more.iter().map(|(text, _)| text.as_str()).collect();
+                    format!("({})", more.join(", "))
+                }
             };
             self.emit(Mutator::Exception, caught.range(), replacement);
         }
@@ -1162,12 +1249,16 @@ impl<'a> Finder<'a> {
     fn expression(&mut self, expr: &'a Expr) {
         match expr {
             Expr::Call(call) => {
-                if is_ignored_call(call) {
-                    return;
-                }
                 self.partner_call(call);
                 self.visit_expr(&call.func);
-                self.visit_arguments(&call.arguments);
+                let quiet: &[Mutator] = if is_call_on_dunder_all(call) {
+                    &NAMES_ONLY
+                } else if is_ignored_call(call) {
+                    &NO_TEXT
+                } else {
+                    &[]
+                };
+                self.without(quiet, |this| this.visit_arguments(&call.arguments));
             }
             Expr::BoolOp(node) => {
                 self.bool_op(expr, node);
@@ -1273,9 +1364,8 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 self.scope.pop();
             }
             Stmt::If(node) => {
-                if is_main_guard(&node.test) || is_type_checking(&node.test) {
-                    // Only the else branches are code that runs: a main guard's else
-                    // runs on import.
+                if is_type_checking(&node.test) {
+                    // Only the else branches are code that runs.
                     for clause in &node.elif_else_clauses {
                         self.visit_elif_else_clause(clause);
                     }
@@ -1316,18 +1406,29 @@ impl<'a> Visitor<'a> for Finder<'a> {
                     self.visit_expr(value);
                 }
             }
-            Stmt::Assign(node) if node.targets.iter().any(is_dunder_all) => {}
-            Stmt::AnnAssign(node) if is_dunder_all(&node.target) => {}
+            Stmt::Assign(node) if node.targets.iter().any(is_dunder_all) => {
+                self.without(&NAMES_ONLY, |this| this.visit_expr(&node.value));
+            }
+            Stmt::AnnAssign(node) if is_dunder_all(&node.target) => {
+                if let Some(value) = &node.value {
+                    self.without(&NAMES_ONLY, |this| this.visit_expr(value));
+                }
+            }
             // A type alias in the older spelling: its value is a type, like an annotation.
             Stmt::AnnAssign(node) if is_type_alias(&node.annotation) => {}
             Stmt::AugAssign(node) => {
                 if is_dunder_all(&node.target) {
+                    self.without(&NAMES_ONLY, |this| this.visit_expr(&node.value));
                     return;
                 }
                 self.aug_assign(node);
                 visitor::walk_stmt(self, stmt);
             }
-            Stmt::Assert(_) | Stmt::TypeAlias(_) => {}
+            Stmt::Assert(node) => {
+                self.condition(&node.test, false);
+                visitor::walk_stmt(self, stmt);
+            }
+            Stmt::TypeAlias(_) => {}
             Stmt::Expr(node) => {
                 // A number by itself is thrown away, so changing it changes nothing.
                 if is_string_statement(stmt) || is_signed_number(&node.value) {
@@ -1341,10 +1442,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
                     },
                     _ => None,
                 };
-                if let Some(call) = call {
-                    if is_ignored_call(call) {
-                        return;
-                    }
+                if call.is_some_and(|call| !is_ignored_call(call)) {
                     self.emit(Mutator::Call, node.value.range(), "None".to_string());
                 }
                 visitor::walk_stmt(self, stmt);
@@ -1553,14 +1651,19 @@ fn is_empty_sequence(expr: &Expr) -> bool {
     }
 }
 
-/// `Exception` or `BaseException`, also as an attribute such as `builtins.Exception`.
-fn is_broad_exception(expr: &Expr) -> bool {
-    let name = match expr {
-        Expr::Name(name) => name.id.as_str(),
-        Expr::Attribute(attribute) => attribute.attr.as_str(),
-        _ => return false,
+/// Whether a handler for `broad` surely runs for everything that `narrow` is for. Names are
+/// taken for the built-in types they look like, also as in `builtins.Exception`.
+fn also_catches(broad: &Expr, narrow: &Expr) -> bool {
+    let name = |expr: &Expr| match expr {
+        Expr::Name(name) => name.id.to_string(),
+        Expr::Attribute(attribute) => attribute.attr.to_string(),
+        _ => String::new(),
     };
-    matches!(name, "Exception" | "BaseException")
+    match name(broad).as_str() {
+        "BaseException" => name(narrow) != "BaseException",
+        "Exception" => COMMON_EXCEPTIONS.contains(&name(narrow).as_str()),
+        _ => false,
+    }
 }
 
 /// A number, with a sign or without.
@@ -1734,28 +1837,17 @@ fn is_dunder_all(expr: &Expr) -> bool {
     matches!(expr, Expr::Name(name) if name.id.as_str() == "__all__")
 }
 
+/// `__all__.append(..)` and the like.
+fn is_call_on_dunder_all(call: &ast::ExprCall) -> bool {
+    matches!(&*call.func, Expr::Attribute(attribute) if is_dunder_all(&attribute.value))
+}
+
 fn is_type_checking(test: &Expr) -> bool {
     match test {
         Expr::Name(name) => name.id.as_str() == "TYPE_CHECKING",
         Expr::Attribute(attribute) => attribute.attr.as_str() == "TYPE_CHECKING",
         _ => false,
     }
-}
-
-/// `__name__ == "__main__"`, in either order.
-fn is_main_guard(test: &Expr) -> bool {
-    let Expr::Compare(compare) = test else {
-        return false;
-    };
-    let [CmpOp::Eq] = &*compare.ops else {
-        return false;
-    };
-    let [left, right] = &*compare.operands else {
-        return false;
-    };
-    let is_name = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == "__name__");
-    let is_main = |e: &Expr| matches!(e, Expr::StringLiteral(s) if s.value.to_str() == "__main__");
-    (is_name(left) && is_main(right)) || (is_main(left) && is_name(right))
 }
 
 /// A body with nothing worth removing: only `pass`, `...`, one `return` or
@@ -1778,8 +1870,8 @@ fn is_trivial_body(body: &[Stmt]) -> bool {
     }
 }
 
-/// `print`, `warnings.warn`, calls on a logger and calls on `__all__`. Their arguments are
-/// not mutated either. A logger is the direct receiver only: `self.logger.info` is one,
+/// `print`, `warnings.warn`, calls on a logger and calls on `__all__`, which are never left
+/// out. A logger is the direct receiver only: `self.logger.info` is one,
 /// `self.logger.child.info` is not.
 fn is_ignored_call(call: &ast::ExprCall) -> bool {
     match &*call.func {
@@ -1790,7 +1882,7 @@ fn is_ignored_call(call: &ast::ExprCall) -> bool {
             {
                 return true;
             }
-            if is_dunder_all(&attribute.value) {
+            if is_call_on_dunder_all(call) {
                 return true;
             }
             let receiver = match &*attribute.value {
@@ -2524,7 +2616,10 @@ mod tests {
     #[test]
     fn numbers_everywhere_else_are_mutated() {
         let src = "def f(a):\n    if a % 2:\n        pass\n    while a & 4:\n        a -= 1\n    yield 5\n    g = lambda: 6\n    print(8)\n";
-        assert_eq!(replacements(src, Number), both(&["2", "4", "1", "5", "6"]));
+        assert_eq!(
+            replacements(src, Number),
+            both(&["2", "4", "1", "5", "6", "8"])
+        );
     }
     #[test]
     fn numbers_whose_truth_alone_counts_are_left_alone() {
@@ -2751,16 +2846,46 @@ mod tests {
         );
     }
     #[test]
-    fn bare_and_broad_handlers_are_left_alone() {
+    fn a_broad_type_is_taken_away_too_and_a_bare_handler_is_left_alone() {
         let src = "try:\n    f()\nexcept Exception:\n    pass\nexcept BaseException as e:\n    pass\nexcept builtins.Exception:\n    pass\nexcept:\n    pass\n";
-        assert!(none(src, Exception));
-    }
-    #[test]
-    fn next_to_a_broad_type_only_the_broad_one_is_taken_away() {
-        let src = "try:\n    f()\nexcept (ValueError, Exception):\n    pass\nexcept (*errors,):\n    pass\n";
         assert_eq!(
             pairs(src, Exception),
-            [pair("(ValueError, Exception)", "ValueError")]
+            [
+                pair("Exception", never()),
+                pair("BaseException", never()),
+                pair("builtins.Exception", never()),
+            ]
+        );
+    }
+    #[test]
+    fn next_to_a_broad_type_what_it_also_catches_stays() {
+        let left = |types: &str| -> Vec<String> {
+            let src = format!("try:\n    f()\nexcept ({types}):\n    pass\n");
+            replacements(&src, Exception)
+        };
+        // Every ValueError is an Exception. Nobody knows that of Missing, and a
+        // KeyboardInterrupt is none.
+        assert_eq!(left("ValueError, Exception"), ["ValueError"]);
+        assert_eq!(left("Missing, Exception"), ["Exception", "Missing"]);
+        assert_eq!(
+            left("KeyboardInterrupt, builtins.Exception"),
+            ["builtins.Exception", "KeyboardInterrupt"]
+        );
+        // Everything is a BaseException.
+        assert_eq!(left("Missing, BaseException"), ["Missing"]);
+        assert_eq!(left("Exception, BaseException"), ["Exception"]);
+    }
+    #[test]
+    fn a_starred_group_of_types_is_taken_away_as_one() {
+        let src =
+            "try:\n    f()\nexcept (*errors, KeyError):\n    pass\nexcept (*errors,):\n    pass\n";
+        assert_eq!(
+            pairs(src, Exception),
+            [
+                pair("(*errors, KeyError)", "KeyError"),
+                pair("(*errors, KeyError)", "(*errors,)"),
+                pair("(*errors,)", never()),
+            ]
         );
     }
     #[test]
@@ -2896,8 +3021,18 @@ mod tests {
         assert_eq!(pairs(src, Call), [pair("run()", "None")]);
     }
     #[test]
-    fn nothing_inside_an_ignored_call_is_mutated() {
-        assert!(all("print(a + 1)\nlogger.info('x', b < 2)\n").is_empty());
+    fn the_arguments_of_an_ignored_call_are_mutated_and_its_texts_are_not() {
+        let src =
+            "print(a + 1)\nlogger.info('x', b < 2)\nawait log.info(not c)\nwarnings.warn(-d)\n";
+        let made = with_strings(src);
+        let kinds = |line| -> HashSet<Mutator> {
+            let here = made.iter().filter(|m| m.line == line);
+            here.map(|m| m.mutator).collect()
+        };
+        assert_eq!(kinds(1), HashSet::from([Arithmetic, Number]));
+        assert_eq!(kinds(2), HashSet::from([Boundary, Number]));
+        assert_eq!(kinds(3), HashSet::from([Logic]));
+        assert_eq!(kinds(4), HashSet::from([Sign]));
     }
     #[test]
     fn block_empties_a_body_and_keeps_the_docstring() {
@@ -3016,8 +3151,35 @@ mod tests {
 
     #[test]
     fn untouchable_code() {
-        let src = "from typing import TYPE_CHECKING\n__all__ = ['a', 'b'] + c\n__all__ += ['d']\nif TYPE_CHECKING:\n    x = a + b\nif __name__ == '__main__':\n    main(1 + 2)\nassert a + b == 3, 'msg'\ny: int\n";
+        let src = "from typing import TYPE_CHECKING\n__all__ = ['a', 'b']\n__all__ += ['d']\nif TYPE_CHECKING:\n    x = a + b\ny: int\n";
         assert!(all(src).is_empty(), "{:?}", all(src));
+    }
+    #[test]
+    fn what_an_assert_checks_is_code() {
+        let src = "assert a + b == 3, c - d\n";
+        assert_eq!(replacements(src, Condition), ["True", "False"]);
+        assert_eq!(of(src, Arithmetic).len(), 2 * 11);
+        assert_eq!(of(src, Equality).len(), 5);
+        assert_eq!(
+            replacements("assert a\n", Condition),
+            ["True", "False", "not a"]
+        );
+    }
+    #[test]
+    fn a_main_guard_is_an_if_like_any_other() {
+        let src = "if __name__ == '__main__':\n    main(1 + 2)\n";
+        assert_eq!(replacements(src, Condition), ["True", "False"]);
+        assert_eq!(of(src, Equality).len(), 7);
+        assert_eq!(replacements(src, Call), ["None"]);
+        assert_eq!(of(src, Arithmetic).len(), 11);
+    }
+    #[test]
+    fn an_unpacked_dict_also_becomes_a_set_of_its_keys() {
+        assert_eq!(replacements("x = {**a}\n", Collection), ["{}", "{*a}"]);
+        for src in ["x = {**a, **b}\n", "x = {**a, 'b': 1}\n", "x = f(**a)\n"] {
+            let made = replacements(src, Collection);
+            assert!(made.iter().all(|r| r == "{}"), "{made:?}");
+        }
     }
     #[test]
     fn else_of_a_type_checking_guard_is_still_code() {
@@ -3285,7 +3447,7 @@ mod tests {
     #[test]
     fn only_a_direct_logger_receiver_is_ignored() {
         let ignored = "self.logger.info(a + 1)\naudit_log.warning(a + 1)\nLOG.info(a + 1)\nlogging.info(a + 1)\nlog.info(a + 1)\nlogger.info(a + 1)\nself.app_logger.debug(a + 1)\n";
-        assert!(all(ignored).is_empty(), "{:?}", all(ignored));
+        assert!(none(ignored, Call), "{:?}", all(ignored));
         let mutated = "catalog.price(a + b)\ndialog.open()\nself.catalog.items.append(a + b)\nblog.post(a + b)\nself.logger.child.info(a + b)\n";
         assert_eq!(of(mutated, Call).len(), 5);
         assert_eq!(of(mutated, Arithmetic).len(), 4 * 11);
@@ -3293,12 +3455,22 @@ mod tests {
 
     #[test]
     fn print_and_warn_stay_ignored() {
-        assert!(all("print(a + b)\nwarnings.warn(a + b)\n").is_empty());
+        assert!(none("print(a + b)\nwarnings.warn(a + b)\n", Call));
     }
 
     #[test]
-    fn calls_on_dunder_all_are_left_alone() {
-        assert!(all("__all__.extend(['a'] + b)\n__all__.append('c')\n").is_empty());
+    fn only_what_is_worked_out_for_dunder_all_is_mutated() {
+        let lists = "__all__ = ['a']\n__all__: list[str] = ['a']\n__all__ += ['a']\n__all__.extend(['a'])\n";
+        assert_eq!(with_strings(lists), []);
+        for src in [
+            "__all__ = ['a'] + b\n",
+            "__all__ += ['a'] + b\n",
+            "__all__.extend(['a'] + b)\n",
+        ] {
+            let made = with_strings(src);
+            assert!(made.iter().all(|m| m.mutator == Arithmetic), "{made:?}");
+            assert_eq!(made.len(), 11);
+        }
     }
 
     #[test]
@@ -3339,12 +3511,6 @@ mod tests {
             .collect();
         assert_eq!(order[..2], [Block, Return]);
         assert_eq!(order[2..], [Arithmetic; 11]);
-    }
-
-    #[test]
-    fn the_else_of_a_main_guard_runs_on_import() {
-        let src = "if __name__ == '__main__':\n    x = a + b\nelse:\n    y = c + d\n";
-        assert_eq!(replacements(src, Arithmetic), others("c", "+", "d"));
     }
 
     // any, all, min, max.

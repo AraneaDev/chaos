@@ -73,6 +73,13 @@ async fn limits_that_no_test_goes_past_survive() {
     assert_eq!(audited.results.tests_used, 5);
 }
 
+/// An assert, a broad handler, a main guard, a break, an unpacked dict and a chain of `and`
+/// and `or`, with tests that miss something about most of them.
+#[tokio::test]
+async fn asserts_guards_and_broad_handlers_are_changed_too() {
+    check("leftovers", "desk.py").await;
+}
+
 #[tokio::test]
 async fn code_that_shares_its_line_is_listed_as_skipped() {
     let audited = check("shared_lines", "shared.py").await;

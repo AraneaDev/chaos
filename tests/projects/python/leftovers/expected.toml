@@ -1,0 +1,355 @@
+# Worked out by hand from the code and its tests. The comment on each row says why that
+# outcome follows. The sample has the places that were left alone at first: an assert, a
+# broad handler, a main guard, a break, an unpacked dict and a chain of and and or.
+
+# test_allowed: assert False is True
+[[mutant]]
+file = "desk.py"
+line = 2
+mutator = "return"
+replacement = "not (member and open_now or invited)"
+outcome = "killed"
+
+# test_allowed: assert False is True
+[[mutant]]
+file = "desk.py"
+line = 2
+mutator = "logic"
+replacement = "member and open_now and invited"
+outcome = "killed"
+
+# the tests give both the same value
+[[mutant]]
+file = "desk.py"
+line = 2
+mutator = "logic"
+replacement = "member or open_now"
+outcome = "survived"
+
+# test_first_free: assert None == 2
+[[mutant]]
+file = "desk.py"
+line = 6
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# test_first_free: assert None == 2
+[[mutant]]
+file = "desk.py"
+line = 7
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+# test_first_free: assert 1 == 2
+[[mutant]]
+file = "desk.py"
+line = 8
+mutator = "condition"
+replacement = "True"
+outcome = "killed"
+
+# test_first_free: assert None == 2
+[[mutant]]
+file = "desk.py"
+line = 8
+mutator = "condition"
+replacement = "False"
+outcome = "killed"
+
+# test_first_free: assert 1 == 2
+[[mutant]]
+file = "desk.py"
+line = 8
+mutator = "logic"
+replacement = "taken"
+outcome = "killed"
+
+# the free seat of the test is the last one, so going on finds no other
+[[mutant]]
+file = "desk.py"
+line = 10
+mutator = "branch"
+replacement = "continue"
+outcome = "survived"
+
+# test_first_free: assert None == 2
+[[mutant]]
+file = "desk.py"
+line = 11
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# test_paid: assert None == 5
+[[mutant]]
+file = "desk.py"
+line = 15
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# no test pays too little
+[[mutant]]
+file = "desk.py"
+line = 15
+mutator = "condition"
+replacement = "True"
+outcome = "survived"
+
+# test_paid: AssertionError: an amount is needed
+[[mutant]]
+file = "desk.py"
+line = 15
+mutator = "condition"
+replacement = "False"
+outcome = "killed"
+
+# test_paid: AssertionError: an amount is needed
+[[mutant]]
+file = "desk.py"
+line = 15
+mutator = "condition"
+replacement = "not amount > 0"
+outcome = "killed"
+
+# no test pays 0 or less
+[[mutant]]
+file = "desk.py"
+line = 15
+mutator = "boundary"
+replacement = "amount >= 0"
+outcome = "survived"
+
+# no test pays 0 or less
+[[mutant]]
+file = "desk.py"
+line = 15
+mutator = "boundary"
+replacement = "amount != 0"
+outcome = "survived"
+
+# test_paid: AssertionError: an amount is needed
+[[mutant]]
+file = "desk.py"
+line = 15
+mutator = "boundary"
+replacement = "amount == 0"
+outcome = "killed"
+
+# test_paid: AssertionError: an amount is needed
+[[mutant]]
+file = "desk.py"
+line = 15
+mutator = "boundary"
+replacement = "amount < 0"
+outcome = "killed"
+
+# test_paid: AssertionError: an amount is needed
+[[mutant]]
+file = "desk.py"
+line = 15
+mutator = "boundary"
+replacement = "amount <= 0"
+outcome = "killed"
+
+# the test pays 5, which is above 1 and above -1 too
+[[mutant]]
+file = "desk.py"
+line = 15
+mutator = "number"
+replacement = "0 + 1"
+outcome = "survived"
+
+# the test pays 5, which is above 1 and above -1 too
+[[mutant]]
+file = "desk.py"
+line = 15
+mutator = "number"
+replacement = "0 - 1"
+outcome = "survived"
+
+# test_paid: assert None == 5
+[[mutant]]
+file = "desk.py"
+line = 16
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# test_copied: TypeError: argument of type 'NoneType' is not a container or iterable
+[[mutant]]
+file = "desk.py"
+line = 20
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# test_copied: AssertionError: assert 'lamp' in {}
+[[mutant]]
+file = "desk.py"
+line = 20
+mutator = "collection"
+replacement = "{}"
+outcome = "killed"
+
+# the test only asks whether a key is there, which a set of the keys answers too
+[[mutant]]
+file = "desk.py"
+line = 20
+mutator = "collection"
+replacement = "{*options}"
+outcome = "survived"
+
+# test_read: assert None == 4
+[[mutant]]
+file = "desk.py"
+line = 24
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# test_read: assert None == 4
+[[mutant]]
+file = "desk.py"
+line = 25
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# the source of the test never raises
+[[mutant]]
+file = "desk.py"
+line = 26
+mutator = "exception"
+replacement = "_chaos_rt.NeverRaised"
+outcome = "not_reached"
+
+# test_mirrored: assert None == -4
+[[mutant]]
+file = "desk.py"
+line = 31
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# test_mirrored: assert 3 == -4
+[[mutant]]
+file = "desk.py"
+line = 31
+mutator = "sign"
+replacement = "+bits"
+outcome = "killed"
+
+# test_mirrored: assert -3 == -4
+[[mutant]]
+file = "desk.py"
+line = 31
+mutator = "sign"
+replacement = "-bits"
+outcome = "killed"
+
+# test_mirrored: assert False == -4
+[[mutant]]
+file = "desk.py"
+line = 31
+mutator = "sign"
+replacement = "not bits"
+outcome = "killed"
+
+# test_mirrored: assert 3 == -4
+[[mutant]]
+file = "desk.py"
+line = 31
+mutator = "sign"
+replacement = "bits"
+outcome = "killed"
+
+# printing the amount, or not, makes no difference to the tests
+[[mutant]]
+file = "desk.py"
+line = 34
+mutator = "condition"
+replacement = "True"
+outcome = "survived"
+
+# printing the amount, or not, makes no difference to the tests
+[[mutant]]
+file = "desk.py"
+line = 34
+mutator = "condition"
+replacement = "False"
+outcome = "survived"
+
+# printing the amount, or not, makes no difference to the tests
+[[mutant]]
+file = "desk.py"
+line = 34
+mutator = "equality"
+replacement = "__name__ != \"__main__\""
+outcome = "survived"
+
+# printing the amount, or not, makes no difference to the tests
+[[mutant]]
+file = "desk.py"
+line = 34
+mutator = "equality"
+replacement = "__name__ >= \"__main__\""
+outcome = "survived"
+
+# printing the amount, or not, makes no difference to the tests
+[[mutant]]
+file = "desk.py"
+line = 34
+mutator = "equality"
+replacement = "__name__ <= \"__main__\""
+outcome = "survived"
+
+# printing the amount, or not, makes no difference to the tests
+[[mutant]]
+file = "desk.py"
+line = 34
+mutator = "equality"
+replacement = "__name__ > \"__main__\""
+outcome = "survived"
+
+# printing the amount, or not, makes no difference to the tests
+[[mutant]]
+file = "desk.py"
+line = 34
+mutator = "equality"
+replacement = "__name__ < \"__main__\""
+outcome = "survived"
+
+# printing the amount, or not, makes no difference to the tests
+[[mutant]]
+file = "desk.py"
+line = 34
+mutator = "equality"
+replacement = "__name__ is \"__main__\""
+outcome = "survived"
+
+# printing the amount, or not, makes no difference to the tests
+[[mutant]]
+file = "desk.py"
+line = 34
+mutator = "equality"
+replacement = "__name__ is not \"__main__\""
+outcome = "survived"
+
+# the tests import the file, so its name is desk and this does not run
+[[mutant]]
+file = "desk.py"
+line = 35
+mutator = "number"
+replacement = "3 + 1"
+outcome = "not_reached"
+
+# the tests import the file, so its name is desk and this does not run
+[[mutant]]
+file = "desk.py"
+line = 35
+mutator = "number"
+replacement = "3 - 1"
+outcome = "not_reached"

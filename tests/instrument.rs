@@ -376,6 +376,17 @@ fn break_switches_to_continue_and_then_the_else_runs() {
 }
 
 #[test]
+fn code_in_asserts_prints_and_broad_handlers_is_switched() {
+    let src = "a, d = 2, {'k': 1}\ntry:\n    assert a - 2, 'no'\nexcept Exception:\n    print(a + 1, {**d})\n";
+    assert_eq!(run(src, 0), "3 {'k': 1}\n");
+    assert_eq!(run(src, id_of(src, "a - 2", "True")), "");
+    assert_eq!(run(src, id_of(src, "a + 1", "a * 1")), "2 {'k': 1}\n");
+    assert_eq!(run(src, id_of(src, "{**d}", "{*d}")), "3 {'k'}\n");
+    let uncaught = id_of(src, "Exception", "_chaos_rt.NeverRaised");
+    assert_eq!(traceback_line(src, uncaught), 3);
+}
+
+#[test]
 fn a_not_goes_where_it_is_typed() {
     let src = "a, b, c = 0, 0, 1\ny = [b if a and b or c else 5]\nprint(*y)\n";
     assert_eq!(run(src, 0), "0\n");
