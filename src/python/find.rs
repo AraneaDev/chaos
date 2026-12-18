@@ -414,7 +414,10 @@ impl<'a> Finder<'a> {
     // Mutators.
 
     fn condition(&mut self, test: &Expr, only_false: bool) {
-        self.truth_only(test, !only_false);
+        // Only a condition mutator that is on makes a 0 test true; without it the number
+        // is the one mutant that does.
+        let made_true = !only_false && !self.options.off.contains(&Mutator::Condition);
+        self.truth_only(test, made_true);
         if !only_false {
             self.emit(Mutator::Condition, test.range(), "True".to_string());
         }
@@ -1740,6 +1743,21 @@ mod tests {
         // an `if` already becomes true through the condition mutator.
         let src = "while 1:\n    pass\nif 0:\n    pass\nelif 2.5:\n    pass\nx = a if 3 else b\ny = not 4\nif a and (5 or -6):\n    pass\nz = [c for c in d if 7]\nmatch e:\n    case _ if 8:\n        pass\n9\n-10\n";
         assert!(none(src, Number), "{:?}", pairs(src, Number));
+    }
+    #[test]
+    fn a_zero_test_keeps_its_number_when_the_condition_mutator_is_off() {
+        let src = "if 0:\n    pass\nx = a if 0 else b\n";
+        let options = FindOptions {
+            off: vec![Condition],
+            ..FindOptions::default()
+        };
+        let found: Vec<String> = find_mutants(src, &options)
+            .unwrap()
+            .mutants
+            .into_iter()
+            .map(|m| m.replacement)
+            .collect();
+        assert_eq!(found, ["0 + 1", "0 + 1"]);
     }
     #[test]
     fn numbers_whose_truth_counts_and_that_can_turn_false_or_true_are_mutated() {
