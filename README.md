@@ -43,18 +43,18 @@ Used 1 test file.
 
 Survived, worst first (3 of 3 places):
  line 6  discount   boundary     amount > 100  ->  amount >= 100
-          No test uses a value exactly on this limit.
+          No test notices what happens exactly on this limit.
  line 2  total      arithmetic   a + b  ->  a | b
                                         ->  a ^ b
-          No test checks the result of this calculation.
+          No test tells the result of this calculation from the changed one.
  line 6  discount   number       100  ->  100 + 1
                                       ->  100 - 1
-          No test depends on this exact number.
+          No test tells this number from the changed one.
 ```
 
 The score is caught divided by caught plus missed, rounded down, so 100 means nothing was missed. It counts every change by itself, also where the report shows several as one entry. Caught is killed plus timed out. Missed is survived plus not reached by any test. Mutants that could not be switched, were not measured or were not run are not scored, and the report counts them. A file with nothing to score has no score. A file that no test loads scores 0 and the report says so.
 
-The report only claims what was measured. When some test files were not tried, it says how many instead of saying "not reached by any test". When the time limit stops the audit, the report is marked partial and the score covers only what ran.
+The report only claims what was measured. The line under a place says what no test notices, and not that nothing is checked there: the tests may well catch the other changes at that place. When some test files were not tried, it says how many instead of saying "not reached by any test". When the time limit stops the audit, the report is marked partial and the score covers only what ran.
 
 ## MCP server
 

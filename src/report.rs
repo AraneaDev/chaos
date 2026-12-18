@@ -34,33 +34,51 @@ const ORDER: [Mutator; 18] = [
 ];
 
 /// The one hint for each mutator. Fixed text: nothing here is guessed from the code.
+///
+/// The tests ran with the change and passed, so all a hint can say is that they do not notice
+/// it. They may use the value, check the result and catch every other change at that place.
 fn hint(mutator: Mutator) -> &'static str {
     match mutator {
-        Mutator::Condition => "No test depends on this condition being true or false.",
-        Mutator::Equality => "No test tells equal values from different ones here.",
-        Mutator::Boundary => "No test uses a value exactly on this limit.",
-        Mutator::Logic => "No test needs both sides of this and/or.",
-        Mutator::Return => "No test checks the value this returns.",
+        Mutator::Condition => "No test notices when a `not` goes in front of this condition.",
+        Mutator::Equality => "No test notices when this comparison is turned around.",
+        Mutator::Boundary => "No test notices what happens exactly on this limit.",
+        Mutator::Logic => "No test tells this and, or or not from the changed one.",
+        Mutator::Return => "No test tells the value this returns from the changed one.",
         Mutator::Block => "No test notices when this code does not run.",
-        Mutator::Arithmetic => "No test checks the result of this calculation.",
+        Mutator::Arithmetic => "No test tells the result of this calculation from the changed one.",
         Mutator::Call => "No test notices when this call is left out.",
-        Mutator::Assignment => "No test checks the value stored here.",
-        Mutator::Branch => "No test takes this branch and checks what follows.",
-        Mutator::Boolean => "No test depends on this being True or False.",
-        Mutator::Number => "No test depends on this exact number.",
-        Mutator::Collection => "No test depends on what this collection holds.",
-        Mutator::String => "No test checks this text.",
-        Mutator::Loop => "No test notices when this loop runs zero times.",
+        Mutator::Assignment => "No test tells the value stored here from the changed one.",
+        Mutator::Branch => "No test notices when this case never matches.",
+        Mutator::Boolean => "No test tells this True or False from its opposite.",
+        Mutator::Number => "No test tells this number from the changed one.",
+        Mutator::Collection => "No test notices when this collection is empty.",
+        Mutator::String => "No test tells this text from the changed one.",
+        Mutator::Loop => "No test notices when this loop has nothing to go over.",
         Mutator::Decorator => "No test notices when this decorator is left out.",
-        Mutator::Exception => "No test raises this exception here and checks how it is handled.",
-        Mutator::Sign => "No test checks the sign of this value.",
+        Mutator::Exception => "No test notices when this exception is no longer caught here.",
+        Mutator::Sign => "No test tells this value from the changed one.",
     }
 }
 
 /// The hint for one mutant: the one of its mutator, except for the changes that mean
 /// something else than the rest of their mutator.
 fn hint_of(mutant: &Mutant) -> &'static str {
+    let replacement = mutant.replacement.as_str();
     match (mutant.mutator, mutant.original.as_str()) {
+        (Mutator::Condition, _) if replacement == "True" => {
+            "No test notices when this condition is always true."
+        }
+        (Mutator::Condition, _) if replacement == "False" => {
+            "No test notices when this condition is always false."
+        }
+        (Mutator::Collection, _) if replacement.starts_with("{*") => {
+            "No test notices when only the keys of this dict are left."
+        }
+        (Mutator::Collection, _)
+            if replacement.starts_with("{+") || replacement.starts_with("{-") =>
+        {
+            "No test notices when this raises a TypeError."
+        }
         (Mutator::Logic, "any" | "all") => {
             "No test tells one matching item from all of them being needed."
         }
@@ -69,27 +87,31 @@ fn hint_of(mutant: &Mutant) -> &'static str {
             "No test notices when this loop stops instead of going on with the next item."
         }
         (Mutator::Branch, "break") => "No test notices when this loop goes on instead of stopping.",
-        (Mutator::Number, _) if mutant.default_value => "No test depends on this default value.",
+        (Mutator::Number, _) if mutant.default_value => {
+            "No test tells this default value from the changed one."
+        }
         _ => match mutant.compared {
             Some(("<" | ">", "!=") | ("<=" | ">=", "==")) => {
-                "No test uses values on both sides of this limit."
+                "No test notices what happens on one of the two sides of this limit."
             }
             // Each differs from the original only for a value on one side.
             Some(("==", ">=") | ("!=", "<")) => {
-                "No test uses a value above the one it is compared with."
+                "No test notices what happens with a value above the one it is compared with."
             }
             Some(("==", "<=") | ("!=", ">")) => {
-                "No test uses a value below the one it is compared with."
+                "No test notices what happens with a value below the one it is compared with."
             }
             Some(("==", "is") | ("!=", "is not") | ("is", "==") | ("is not", "!=")) => {
-                "No test uses an equal value that is another object."
+                "No test notices what happens with an equal value that is another object."
             }
             // Those that tell the limit itself are left to the hint of the mutator.
             Some(("==", "!=") | ("!=", "==") | ("is", "is not") | ("is not", "is")) => {
                 hint(mutant.mutator)
             }
             Some(("<", "<=") | ("<=", "<") | (">", ">=") | (">=", ">")) => hint(mutant.mutator),
-            Some((from, _)) if !from.ends_with("in") => "No test depends on how these two compare.",
+            Some((from, _)) if !from.ends_with("in") => {
+                "No test tells this comparison from the changed one."
+            }
             _ => hint(mutant.mutator),
         },
     }
@@ -229,7 +251,7 @@ pub struct Survivor {
     pub original: String,
     /// One for each mutant that survived here.
     pub replacements: Vec<String>,
-    /// What the tests lack. Fewer than `replacements` when changes share a hint.
+    /// What the tests do not notice. Fewer than `replacements` when changes share a hint.
     pub hints: Vec<String>,
 }
 
@@ -718,6 +740,84 @@ mod tests {
         }
     }
 
+    /// Tests that were all run and all passed show one thing: that they do not notice the change.
+    /// They may well use the value, or check the result, and catch another change there.
+    #[test]
+    fn a_hint_claims_no_more_than_that_the_change_goes_unnoticed() {
+        let source = "import a\n@a.b\ndef f(x, y=1):\n    x += 1\n    run(x)\n    if x < y and not x == y or x is y:\n        return -x\n    for i in x:\n        if i:\n            continue\n        break\n    try:\n        t = min(x), any(x), x in y, True\n    except ValueError:\n        u = x - 1, {**x}, [x], 'text'\n    match x:\n        case 1:\n            pass\n    return u\nasync def g(x):\n    async for y in x:\n        pass\n    return x == 1 and 'text'\n";
+        let options = FindOptions {
+            strings: true,
+            ..FindOptions::default()
+        };
+        let found = find_mutants(source, &options).unwrap();
+        let kinds: BTreeSet<Mutator> = found.mutants.iter().map(|m| m.mutator).collect();
+        assert_eq!(kinds.len(), ORDER.len());
+        for m in &found.mutants {
+            let hint = hint_of(m);
+            assert!(
+                hint.starts_with("No test notices ") || hint.starts_with("No test tells "),
+                "{} -> {}: {hint}",
+                m.original,
+                m.replacement
+            );
+        }
+    }
+
+    #[test]
+    fn a_hint_fits_the_change_that_survived_whatever_else_was_caught() {
+        let changed = "No test tells the result of this calculation from the changed one.";
+        for (expression, replacement, hint) in [
+            // f(3) == 2 checks `x - 1` and leaves this one.
+            ("x - 1", "x ^ 1", changed),
+            // (1, 2) and (1, 1) catch each of `<=`, `==`, `>` and `>=` and leave this one.
+            (
+                "a < b",
+                "a is not b",
+                "No test tells this comparison from the changed one.",
+            ),
+            (
+                "a if b else c",
+                "True",
+                "No test notices when this condition is always true.",
+            ),
+            (
+                "a if b else c",
+                "False",
+                "No test notices when this condition is always false.",
+            ),
+            (
+                "a if b else c",
+                "not b",
+                "No test notices when a `not` goes in front of this condition.",
+            ),
+            (
+                "not a",
+                "a",
+                "No test tells this and, or or not from the changed one.",
+            ),
+            (
+                "{**a}",
+                "{}",
+                "No test notices when this collection is empty.",
+            ),
+            (
+                "{**a}",
+                "{*a}",
+                "No test notices when only the keys of this dict are left.",
+            ),
+            (
+                "{**a}",
+                "{+a}",
+                "No test notices when this raises a TypeError.",
+            ),
+        ] {
+            let source = format!("x = {expression}\n");
+            let found = find_mutants(&source, &FindOptions::default()).unwrap();
+            let mutant = (found.mutants.iter()).find(|m| m.replacement == replacement);
+            assert_eq!(hint_of(mutant.unwrap()), hint, "{expression}");
+        }
+    }
+
     #[test]
     fn the_new_changes_have_hints_of_their_own() {
         let with = |mutator, original: &str, default_value| Mutant {
@@ -754,7 +854,7 @@ mod tests {
         let sides = hints("a > b", Mutator::Boundary)[1];
         assert_ne!(sides, exact);
         // The others differ for nearly every value.
-        let other = "No test depends on how these two compare.";
+        let other = "No test tells this comparison from the changed one.";
         let all = [&[exact, sides][..], &[other; 5]].concat();
         assert_eq!(hints("a >= b", Mutator::Boundary), all);
         assert_eq!(hints("a == b < c", Mutator::Boundary), all);
@@ -766,11 +866,11 @@ mod tests {
     #[test]
     fn an_equality_that_got_a_side_says_which_value_is_missing() {
         let equal = hint(Mutator::Equality);
-        let above = "No test uses a value above the one it is compared with.";
-        let below = "No test uses a value below the one it is compared with.";
+        let above = "No test notices what happens with a value above the one it is compared with.";
+        let below = "No test notices what happens with a value below the one it is compared with.";
         // `a >= b` and `a < b` differ from the original only when `a` is above `b`.
-        let other = "No test depends on how these two compare.";
-        let object = "No test uses an equal value that is another object.";
+        let other = "No test tells this comparison from the changed one.";
+        let object = "No test notices what happens with an equal value that is another object.";
         let all = [equal, above, below, other, other, object, other];
         assert_eq!(hints("a == b", Mutator::Equality), all);
         assert_eq!(hints("a != b", Mutator::Equality), all);
@@ -911,7 +1011,7 @@ Used 3 test files. 12 more can load this file and were not used.
 
 Survived, worst first (10 of 10 places):
  line 42  apply_discount   boundary   total > 100  ->  total >= 100
-          No test uses a value exactly on this limit.
+          No test notices what happens exactly on this limit.
 ",
         );
         for line in 50..59 {
