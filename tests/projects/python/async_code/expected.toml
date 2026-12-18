@@ -162,3 +162,29 @@ line = 22
 mutator = "number"
 replacement = "1 + 1"
 outcome = "killed"
+
+# Loops that run zero times
+
+# fetch never asks the source and gives None, not "A"
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+# fetch_all gives {}, not both names
+[[mutant]]
+file = "stream.py"
+line = 11
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+# publish sends nothing and gives 0, not 2
+[[mutant]]
+file = "stream.py"
+line = 18
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"

@@ -102,9 +102,11 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `runner` | The test runner; only `"pytest"` is accepted | `"pytest"` |
 | `python` | The interpreter that runs the tests | see below |
 
-The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `arithmetic`, `call`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`.
+The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `arithmetic`, `call`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`.
 
 `number` adds one to a number, so `0` becomes `1`, in comparisons, return values, call arguments, assignments, subscripts and slices, collection literals and parameter defaults, never in a type annotation.
+
+`loop` makes a `for` loop run zero times, as if it went over `[]`. Comprehensions and `async for` are left alone.
 
 `logic` also swaps `any` and `all`, and `min` and `max`, when they are the built-ins and not a name the file defines itself. `branch` also turns a `continue` into a `break`, except on a line shared with other code and in a `finally` block.
 

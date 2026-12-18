@@ -234,3 +234,13 @@ line = 16
 mutator = "number"
 replacement = "0 + 1"
 outcome = "killed"
+
+# Loops that run zero times
+
+# the subtotal is 0, not 45
+[[mutant]]
+file = "cart.py"
+line = 17
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"

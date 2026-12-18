@@ -11,13 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 /// Worst first: the mutators whose survival says most about the tests come first.
-const ORDER: [Mutator; 14] = [
+const ORDER: [Mutator; 15] = [
     Mutator::Condition,
     Mutator::Equality,
     Mutator::Boundary,
     Mutator::Logic,
     Mutator::Return,
     Mutator::Block,
+    Mutator::Loop,
     Mutator::Arithmetic,
     Mutator::Call,
     Mutator::Assignment,
@@ -45,6 +46,7 @@ fn hint(mutator: Mutator) -> &'static str {
         Mutator::Number => "No test depends on this exact number.",
         Mutator::Collection => "No test depends on what this collection holds.",
         Mutator::String => "No test checks this text.",
+        Mutator::Loop => "No test notices when this loop runs zero times.",
     }
 }
 
@@ -80,6 +82,7 @@ fn name(mutator: Mutator) -> &'static str {
         Mutator::Branch => "branch",
         Mutator::Collection => "collection",
         Mutator::String => "string",
+        Mutator::Loop => "loop",
     }
 }
 

@@ -718,6 +718,10 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 self.loop_bodies(&node.body, &node.orelse);
             }
             Stmt::For(node) => {
+                // An `async for` needs an asynchronous iterable, which `[]` is not.
+                if !node.is_async {
+                    self.emit(Mutator::Loop, node.iter.range(), "[]".to_string());
+                }
                 self.visit_expr(&node.target);
                 self.visit_expr(&node.iter);
                 self.loop_bodies(&node.body, &node.orelse);
@@ -1154,7 +1158,7 @@ mod tests {
     use Mutator::String as Text;
     use Mutator::{
         Arithmetic, Assignment, Block, Boolean, Boundary, Branch, Call, Collection, Condition,
-        Equality, Logic, Number, Return,
+        Equality, Logic, Loop, Number, Return,
     };
     use ruff_python_ast::Expr;
 
@@ -1572,6 +1576,23 @@ mod tests {
             replacements("def f(a):\n    return a * 2\n", Number),
             ["2 + 1"]
         );
+    }
+
+    // Loops.
+
+    #[test]
+    fn a_for_loop_runs_zero_times() {
+        let src =
+            "for x in items:\n    use(x)\nelse:\n    done()\nfor a, b in pairs(c):\n    pass\n";
+        assert_eq!(
+            pairs(src, Loop),
+            [pair("items", "[]"), pair("pairs(c)", "[]")]
+        );
+    }
+    #[test]
+    fn comprehensions_async_loops_and_empty_loops_are_left_alone() {
+        let src = "y = [x for x in items]\nfor z in []:\n    pass\nasync def f(a):\n    async for x in a:\n        pass\n";
+        assert!(none(src, Loop));
     }
 
     // Return, call and block.

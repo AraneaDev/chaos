@@ -23,6 +23,7 @@ pub enum Mutator {
     Branch,
     Collection,
     String,
+    Loop,
 }
 
 /// A byte range in the source text, end exclusive.
