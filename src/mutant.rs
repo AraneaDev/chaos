@@ -69,6 +69,8 @@ pub struct Mutant {
     /// A number that is the default value of a parameter. The function is made while the
     /// file loads when it sits at module or class level.
     pub default_value: bool,
+    /// The comparison operator that this changes, and what it becomes.
+    pub compared: Option<(&'static str, &'static str)>,
 }
 
 /// Something Chaos could have mutated but chose not to, so the report can say so.

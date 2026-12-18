@@ -199,6 +199,8 @@ struct Finder<'a> {
     in_finally: bool,
     /// True while a default value of a parameter is recorded.
     default_value: bool,
+    /// As in `Mutant`, for the comparison at hand.
+    compared: Option<(&'static str, &'static str)>,
     mutants: Vec<Mutant>,
     skipped: Vec<Skipped>,
     /// Numbers whose truth alone counts, with the changes that matter: see `truth_only`.
@@ -219,6 +221,7 @@ impl<'a> Finder<'a> {
             shadowed: HashSet::new(),
             in_finally: false,
             default_value: false,
+            compared: None,
             mutants: Vec::new(),
             skipped: Vec::new(),
             truth_only: HashMap::new(),
@@ -368,6 +371,7 @@ impl<'a> Finder<'a> {
             },
             place,
             default_value: self.default_value,
+            compared: self.compared,
         });
     }
 
@@ -575,11 +579,17 @@ impl<'a> Finder<'a> {
         for (index, op) in node.ops.iter().enumerate() {
             // An ordered comparison has a limit and a side. Tests can use the limit itself
             // and never go past it, so the second change gives up the side: `>=` to `==`.
-            let (mutator, swaps): (Mutator, &[&str]) = match op {
+            let (left, right) = (&node.operands[index], &node.operands[index + 1]);
+            let ordered = !has_no_order(left) && !has_no_order(right);
+            let (mutator, swaps): (Mutator, &[&'static str]) = match op {
                 CmpOp::Lt => (Mutator::Boundary, &["<=", "!="]),
                 CmpOp::LtE => (Mutator::Boundary, &["<", "=="]),
                 CmpOp::Gt => (Mutator::Boundary, &[">=", "!="]),
                 CmpOp::GtE => (Mutator::Boundary, &[">", "=="]),
+                // Tests can use other values on one side only, so each side is let in too,
+                // where the values can have an order.
+                CmpOp::Eq if ordered => (Mutator::Equality, &["!=", ">=", "<="]),
+                CmpOp::NotEq if ordered => (Mutator::Equality, &["==", "<", ">"]),
                 CmpOp::Eq => (Mutator::Equality, &["!="]),
                 CmpOp::NotEq => (Mutator::Equality, &["=="]),
                 CmpOp::Is => (Mutator::Equality, &["is not"]),
@@ -588,23 +598,21 @@ impl<'a> Finder<'a> {
                 CmpOp::NotIn => (Mutator::Equality, &["in"]),
             };
             let words: Vec<&str> = op.as_str().split(' ').collect();
-            let (left, right) = (
-                node.operands[index].range(),
-                node.operands[index + 1].range(),
-            );
-            let Some(at) = self.operator_between(left, right, &words) else {
+            let Some(at) = self.operator_between(left.range(), right.range(), &words) else {
                 continue;
             };
-            for swap in swaps {
+            for &swap in swaps {
                 let replacement = self.splice(expr.range(), &[(at, swap.to_string())]);
-                found.push((mutator, replacement));
+                found.push((mutator, (op.as_str(), swap), replacement));
             }
         }
         // Among the mutants of one node, the Mutator order decides. The sort is stable,
         // so operators of the same family stay left to right.
-        found.sort_by_key(|(mutator, _)| *mutator);
-        for (mutator, replacement) in found {
+        found.sort_by_key(|(mutator, ..)| *mutator);
+        for (mutator, compared, replacement) in found {
+            self.compared = Some(compared);
             self.emit(mutator, expr.range(), replacement);
+            self.compared = None;
         }
     }
 
@@ -714,9 +722,17 @@ impl<'a> Finder<'a> {
         self.visit_body(orelse);
     }
 
-    /// One more and one less than the number at `range`, which can have a sign.
-    fn number(&mut self, range: TextRange, steps: Steps) {
+    /// One more and one less than `expr`, a number that can have a sign. A float so large
+    /// that one more is rounded away stays the same, so that is not a change.
+    fn number(&mut self, expr: &Expr, steps: Steps) {
+        let range = expr.range();
         let number = self.text(range);
+        let float = float_of(expr);
+        let changes = |by: f64| float.is_none_or(|float| float + by != float);
+        let steps = Steps {
+            up: steps.up && changes(1.0),
+            down: steps.down && changes(-1.0),
+        };
         if steps.up {
             self.emit(Mutator::Number, range, format!("{number} + 1"));
         }
@@ -727,19 +743,31 @@ impl<'a> Finder<'a> {
 
     /// Notes the numbers in `test` whose value only counts as true or false, with the
     /// changes that can turn them. One more turns a 0 true, and one less would do the same,
-    /// so it is not made. One less turns a 1 false. Any other number stays true. When the
-    /// number is the whole test, `made` says which of these `condition` already makes.
+    /// so it is not made. One less turns a 1 false. Any other number stays true. `made` says
+    /// for which of the two `condition` already makes what the whole test then always is.
     /// The operands of `and` and `or` count only as true or false here, since the whole
     /// is only tested; elsewhere their value is used.
     fn truth_only(&mut self, test: &Expr, made: Constants) {
         match test {
             Expr::BoolOp(node) => {
+                // One false operand makes an `and` false, one true operand an `or` true. A
+                // constant also leaves out what runs before that operand.
+                let mut nothing_ran = true;
                 for value in &node.values {
-                    self.truth_only(value, Constants::default());
+                    let made = Constants {
+                        always_true: made.always_true && node.op == BoolOp::Or && nothing_ran,
+                        always_false: made.always_false && node.op == BoolOp::And && nothing_ran,
+                    };
+                    self.truth_only(value, made);
+                    nothing_ran &= value.is_name_expr() || value.is_literal_expr();
                 }
             }
             Expr::UnaryOp(node) if node.op == UnaryOp::Not => {
-                self.truth_only(&node.operand, Constants::default());
+                let made = Constants {
+                    always_true: made.always_false,
+                    always_false: made.always_true,
+                };
+                self.truth_only(&node.operand, made);
             }
             Expr::UnaryOp(node)
                 if matches!(node.op, UnaryOp::USub | UnaryOp::UAdd)
@@ -752,7 +780,8 @@ impl<'a> Finder<'a> {
                     up: is_zero(&number.value) && !made.always_true,
                     down: is_one(&number.value) && !made.always_false,
                 };
-                self.truth_only.insert(test.range(), steps);
+                // The whole test comes first and knows more than a `not` inside it.
+                self.truth_only.entry(test.range()).or_insert(steps);
             }
             _ => {}
         }
@@ -819,7 +848,7 @@ impl<'a> Finder<'a> {
     fn parameter_default(&mut self, default: &'a Expr) {
         if self.options.number_defaults && is_signed_number(default) {
             self.default_value = true;
-            self.number(default.range(), BOTH);
+            self.number(default, BOTH);
             self.default_value = false;
             return;
         }
@@ -983,7 +1012,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
             }
             Expr::NumberLiteral(_) => {
                 let steps = self.truth_only.get(&expr.range()).copied();
-                self.number(expr.range(), steps.unwrap_or(BOTH));
+                self.number(expr, steps.unwrap_or(BOTH));
             }
             Expr::StringLiteral(node) => self.string_literal(expr, node),
             Expr::List(_) | Expr::Dict(_) | Expr::Set(_) | Expr::Tuple(_) => {
@@ -1096,6 +1125,32 @@ fn is_named(expr: &Expr, wanted: &str) -> bool {
 
 fn is_type_alias(annotation: &Expr) -> bool {
     is_named(annotation, "TypeAlias")
+}
+
+/// None, True, False, Ellipsis, a list, a dict and a set have no order that a program means.
+fn has_no_order(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::NoneLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::EllipsisLiteral(_)
+            | Expr::List(_)
+            | Expr::Dict(_)
+            | Expr::Set(_)
+    )
+}
+
+/// The value of a float as it is written, with its sign.
+fn float_of(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::NumberLiteral(number) => match number.value {
+            ast::Number::Float(float) => Some(float),
+            _ => None,
+        },
+        Expr::UnaryOp(node) if node.op == UnaryOp::USub => float_of(&node.operand).map(|f| -f),
+        Expr::UnaryOp(node) if node.op == UnaryOp::UAdd => float_of(&node.operand),
+        _ => None,
+    }
 }
 
 fn is_zero(number: &ast::Number) -> bool {
@@ -1651,22 +1706,57 @@ mod tests {
     }
     #[test]
     fn equality_operators_swap() {
-        let table = [
-            ("==", "!="),
-            ("!=", "=="),
-            ("is", "is not"),
-            ("is not", "is"),
-            ("in", "not in"),
-            ("not in", "in"),
+        let table: [(&str, &[&str]); 6] = [
+            ("==", &["!=", ">=", "<="]),
+            ("!=", &["==", "<", ">"]),
+            ("is", &["is not"]),
+            ("is not", &["is"]),
+            ("in", &["not in"]),
+            ("not in", &["in"]),
         ];
         for (op, want) in table {
             let got = pairs(&format!("x = a {op} b\n"), Equality);
-            assert_eq!(
-                got,
-                [pair(&format!("a {op} b"), &format!("a {want} b"))],
-                "for {op}"
-            );
+            let want: Vec<_> = want
+                .iter()
+                .map(|to| pair(&format!("a {op} b"), &format!("a {to} b")))
+                .collect();
+            assert_eq!(got, want, "for {op}");
         }
+    }
+
+    #[test]
+    fn an_equality_gets_no_order_next_to_a_value_without_one() {
+        for value in [
+            "None", "True", "False", "...", "[]", "[1]", "{}", "{1: 2}", "{1}", "(None)",
+        ] {
+            for src in [format!("x = a == {value}\n"), format!("x = {value} == a\n")] {
+                assert_eq!(replacements(&src, Equality).len(), 1, "for {src}");
+            }
+        }
+        for value in [
+            "b",
+            "'b'",
+            "b.c",
+            "0",
+            "-1",
+            "f()",
+            "(1, 2)",
+            "[c for c in d]",
+        ] {
+            for src in [format!("x = a != {value}\n"), format!("x = {value} != a\n")] {
+                assert_eq!(replacements(&src, Equality).len(), 3, "for {src}");
+            }
+        }
+        // In a chain it goes by the two operands of the operator itself.
+        assert_eq!(
+            replacements("x = a == b == None\n", Equality),
+            [
+                "a != b == None",
+                "a >= b == None",
+                "a <= b == None",
+                "a == b != None"
+            ]
+        );
     }
     #[test]
     fn two_word_operators_survive_parentheses_and_line_breaks() {
@@ -1694,7 +1784,10 @@ mod tests {
             replacements("x = a < b == c\n", Boundary),
             ["a <= b == c", "a != b == c"]
         );
-        assert_eq!(replacements("x = a < b == c\n", Equality), ["a < b != c"]);
+        assert_eq!(
+            replacements("x = a < b == c\n", Equality),
+            ["a < b != c", "a < b >= c", "a < b <= c"]
+        );
     }
     #[test]
     fn and_or_swap() {
@@ -1836,9 +1929,9 @@ mod tests {
     }
     #[test]
     fn numbers_whose_truth_counts_and_that_can_turn_false_or_true_are_mutated() {
-        // `while 0` gets only the false condition, `not 0` and `a or 0` are not the whole
-        // test, and a value of `or` or `and` that is used is a value.
-        let src = "while 0:\n    pass\ny = not 0\nif a or 0:\n    pass\nx = a or 1\nw = 2 and a\n";
+        // `while 0` gets only the false condition, `a and 0` with a 1 is `a` and not a
+        // constant, and a value of `or` or `and` that is used is a value.
+        let src = "while 0:\n    pass\ny = not 0\nif a and 0:\n    pass\nx = a or 1\nw = 2 and a\n";
         assert_eq!(
             replacements(src, Number),
             [
@@ -1850,12 +1943,74 @@ mod tests {
     fn a_one_whose_truth_alone_counts_is_only_lowered() {
         // One more stays true. One less is 0, which is false. `1.0` is a 1 too, `0.5` with
         // one less is -0.5 and stays true.
-        let src = "y = not 1\nif a and (b or -1):\n    pass\nif a and 1.0:\n    pass\nif a and 0.5:\n    pass\nmatch e:\n    case _ if 1:\n        pass\n";
+        let src = "y = not 1\nif a and (b or -1):\n    pass\nif a or 1.0:\n    pass\nif a or 0.5:\n    pass\nmatch e:\n    case _ if 1:\n        pass\n";
         assert_eq!(
             replacements(src, Number),
             ["1 - 1", "1 - 1", "1.0 - 1", "1 - 1"]
         );
     }
+    #[test]
+    fn a_number_that_settles_the_whole_test_is_the_business_of_the_condition_mutator() {
+        let numbers = |test: &str, off: &[Mutator]| -> Vec<String> {
+            let options = FindOptions {
+                off: off.to_vec(),
+                ..FindOptions::default()
+            };
+            let src = format!("if {test}:\n    pass\n");
+            let found = find_mutants(&src, &options).unwrap().mutants;
+            let numbers = found.into_iter().filter(|m| m.mutator == Number);
+            numbers.map(|m| m.replacement).collect()
+        };
+        // With the other number the whole test is always true or always false.
+        for (test, change) in [
+            ("not 1", "1 - 1"),
+            ("not 0", "0 + 1"),
+            ("not not 1", "1 - 1"),
+            ("a and 1", "1 - 1"),
+            ("1 and f()", "1 - 1"),
+            ("a or 0", "0 + 1"),
+            ("not (a or 0)", "0 + 1"),
+            ("not (a and 1)", "1 - 1"),
+            ("a and (b and 1)", "1 - 1"),
+        ] {
+            assert!(numbers(test, &[]).is_empty(), "for {test}");
+            assert_eq!(numbers(test, &[Condition]), [change], "for {test}");
+        }
+        // Here it is `a` that decides then, or a call that the constant would leave out.
+        for (test, change) in [
+            ("a and 0", "0 + 1"),
+            ("a or 1", "1 - 1"),
+            ("not (a or 1)", "1 - 1"),
+            ("a or (b and 1)", "1 - 1"),
+            ("f() and 1", "1 - 1"),
+            ("f() or 0", "0 + 1"),
+        ] {
+            assert_eq!(numbers(test, &[]), [change], "for {test}");
+        }
+        // `while` gets no condition that is always true.
+        assert_eq!(replacements("while a or 0:\n    pass\n", Number), ["0 + 1"]);
+        assert_eq!(replacements("while not 1:\n    pass\n", Number), ["1 - 1"]);
+        assert!(none("while not 0:\n    pass\n", Number));
+    }
+
+    #[test]
+    fn a_float_too_large_for_one_more_to_show_is_left_alone() {
+        assert!(none("x = 1e20\ny = -1e300\nz = 1e999\n", Number));
+        assert!(none("def f(a=-1e20):\n    return a\n", Number));
+        // 2 to the power 53: one more is rounded back to it, one less is not. Below a
+        // minus it is the other way round when the minus is part of the number.
+        assert_eq!(
+            replacements("x = 9007199254740992.0\n", Number),
+            ["9007199254740992.0 - 1"]
+        );
+        assert_eq!(
+            replacements("def f(a=-9007199254740992.0):\n    return a\n", Number),
+            ["-9007199254740992.0 + 1"]
+        );
+        // A whole number has no such limit.
+        assert_eq!(replacements("x = 100000000000000000000\n", Number).len(), 2);
+    }
+
     #[test]
     fn a_one_that_is_the_whole_test_is_the_business_of_the_condition_mutator() {
         // `condition` makes every whole test false, so a 1 is only lowered when it is off.
@@ -2472,7 +2627,7 @@ mod tests {
             .into_iter()
             .map(|m| m.mutator)
             .collect();
-        assert_eq!(order, [Boundary, Boundary, Equality]);
+        assert_eq!(order, [Boundary, Boundary, Equality, Equality, Equality]);
         // Outer before inner wins over mutator order: Return is declared after Arithmetic.
         let order: Vec<Mutator> = all("def f(a, b):\n    x = a\n    return a + b\n")
             .into_iter()

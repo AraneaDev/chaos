@@ -65,11 +65,12 @@ async fn loops_decorators_caught_types_and_signs_are_switched() {
 }
 
 /// The tests of this sample use each limit exactly and never go past it, which only the
-/// second change of a comparison or a number one lower shows.
+/// second change of a comparison or a number one lower shows. They compare no value below
+/// zero with `==` and `!=`, which only their change into an order shows.
 #[tokio::test]
 async fn limits_that_no_test_goes_past_survive() {
     let audited = check("limits", "limits.py").await;
-    assert_eq!(audited.results.tests_used, 3);
+    assert_eq!(audited.results.tests_used, 5);
 }
 
 #[tokio::test]

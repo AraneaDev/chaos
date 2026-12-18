@@ -1,4 +1,4 @@
-from limits import has_left, is_full, seats_left
+from limits import has_left, is_full, is_open, is_sold_out, seats_left
 
 
 def test_full_at_the_limit():
@@ -14,3 +14,13 @@ def test_has_left():
 def test_seats_left():
     assert seats_left(5, 2) == 3
     assert seats_left(5, 5) == 0
+
+
+def test_is_sold_out():
+    assert is_sold_out(0) is True
+    assert is_sold_out(3) is False
+
+
+def test_is_open():
+    assert is_open(0) is False
+    assert is_open(5) is True

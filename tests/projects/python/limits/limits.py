@@ -8,3 +8,11 @@ def has_left(remaining):
 
 def seats_left(seats, taken):
     return max(0, seats - taken)
+
+
+def is_sold_out(left):
+    return left == 0
+
+
+def is_open(balance):
+    return balance != 0

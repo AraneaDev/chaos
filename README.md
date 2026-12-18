@@ -115,9 +115,18 @@ The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, 
 | `a > b` | `a >= b` | `a != b` |
 | `a >= b` | `a > b` | `a == b` |
 
-The first survives when no test uses the limit itself, the second when no test goes past it on the side that then no longer counts.
+The first survives when no test uses the limit itself, the second when no test uses a value on both sides of the limit.
 
-`number` adds one to a number and takes one off it, two separate changes, so `0` becomes `1` and `-1`, wherever it is code that runs. Numbers in type annotations, in a `Literal[...]` and in the value of a `TypeAlias` are types and are left alone; numbers in a `match` pattern cannot be switched there and are listed as skipped. A number that is a statement by itself is left alone too. Where a number only counts as true or false, only a change that turns it is made: a `0` becomes `1`, a `1` becomes `0`, and any other number, such as the one in `not 4`, is left alone. A `0` or `1` that is the whole test of an `if` is left alone too, because `condition` already makes that test true and false, unless `condition` is switched off. For the test of a `while`, which `condition` only makes false, that holds for a `1`.
+`equality` turns `==` and `!=` into each other, and does the same with `is` and `is not` and with `in` and `not in`. It also lets in or leaves out one side of `==` and `!=`:
+
+| Original | Differs for `a` above `b` | Differs for `a` below `b` |
+|---|---|---|
+| `a == b` | `a >= b` | `a <= b` |
+| `a != b` | `a < b` | `a > b` |
+
+The first survives when no test uses an `a` above `b`, the second when no test uses one below it. Both are left out where an operand is written as `None`, `True`, `False`, `...`, a list, a dict or a set, because order means nothing there.
+
+`number` adds one to a number and takes one off it, two separate changes, so `0` becomes `1` and `-1`, wherever it is code that runs. Numbers in type annotations, in a `Literal[...]` and in the value of a `TypeAlias` are types and are left alone; numbers in a `match` pattern cannot be switched there and are listed as skipped. A number that is a statement by itself is left alone too. Where a number only counts as true or false, only a change that turns it is made: a `0` becomes `1`, a `1` becomes `0`, and any other number, such as the one in `not 4`, is left alone. When the other number would make the whole test of an `if` always true or always false, as in `if 1`, `if not 0` or `if a and 1`, it is left alone too, because `condition` already does that, unless `condition` is switched off. The test of a `while` is only made false by `condition`, so there a number that would make it always true is changed. A float so large that one more or one less is rounded away, such as `1e20`, is left alone as well.
 
 `loop` makes a `for` loop run zero times, as if it went over `[]`. Comprehensions, `async for` and loops over an empty `[]` or `()` are left alone.
 
@@ -154,6 +163,7 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - A virtual environment in the project is used where it is, not copied, and so is `node_modules`. A test that writes into either changes the original.
 - The copies live in `$XDG_CACHE_HOME/chaos/sandboxes`, else `~/.cache/chaos/sandboxes`, and are deleted at the end. Every worker has its own copy, so a 1 GB project with four workers needs about 4 GB there, less on a file system that shares blocks between copies. Chaos makes no extra copies once less than 512 MB would be left.
 - A Unix socket path is limited to about 100 bytes, and the sockets live in that cache folder. When its path is too long, Chaos says so: set `XDG_CACHE_HOME` to a shorter folder.
+- A mutant that takes far longer than usual counts as timed out. On Linux, time in which it waits for a processor because other programs use them all does not count. On macOS it does, so leave the machine some room there.
 - On macOS, some processes that tests start can escape being stopped.
 - An `exclude` entry matches consecutive path parts anywhere, so `data` also leaves out `src/data`.
 - An editable install plus a test that starts Python with an empty environment loads the original file, and Chaos does not notice.

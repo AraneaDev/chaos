@@ -1,6 +1,7 @@
 # Worked out by hand from the code and its tests. The comment on each row says why that
 # outcome follows. The tests use every limit exactly, and never a value past it. Only the
-# changes that give up the far side of a limit show that.
+# changes that give up the far side of a limit show that. Likewise, the values that are
+# compared with `==` and `!=` are never below zero.
 
 # is_full(2, 3) is True
 [[mutant]]
@@ -104,4 +105,100 @@ file = "limits.py"
 line = 10
 mutator = "arithmetic"
 replacement = "seats + taken"
+outcome = "killed"
+
+# is_sold_out(0) is False
+[[mutant]]
+file = "limits.py"
+line = 14
+mutator = "return"
+replacement = "not (left == 0)"
+outcome = "killed"
+
+# is_sold_out(0) is False
+[[mutant]]
+file = "limits.py"
+line = 14
+mutator = "equality"
+replacement = "left != 0"
+outcome = "killed"
+
+# is_sold_out(3) is True
+[[mutant]]
+file = "limits.py"
+line = 14
+mutator = "equality"
+replacement = "left >= 0"
+outcome = "killed"
+
+# no test goes below zero
+[[mutant]]
+file = "limits.py"
+line = 14
+mutator = "equality"
+replacement = "left <= 0"
+outcome = "survived"
+
+# is_sold_out(0) is False
+[[mutant]]
+file = "limits.py"
+line = 14
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+# is_sold_out(0) is False
+[[mutant]]
+file = "limits.py"
+line = 14
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+# is_open(0) is True
+[[mutant]]
+file = "limits.py"
+line = 18
+mutator = "return"
+replacement = "not (balance != 0)"
+outcome = "killed"
+
+# is_open(0) is True
+[[mutant]]
+file = "limits.py"
+line = 18
+mutator = "equality"
+replacement = "balance == 0"
+outcome = "killed"
+
+# is_open(5) is False
+[[mutant]]
+file = "limits.py"
+line = 18
+mutator = "equality"
+replacement = "balance < 0"
+outcome = "killed"
+
+# no test goes below zero
+[[mutant]]
+file = "limits.py"
+line = 18
+mutator = "equality"
+replacement = "balance > 0"
+outcome = "survived"
+
+# is_open(0) is True
+[[mutant]]
+file = "limits.py"
+line = 18
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+# is_open(0) is True
+[[mutant]]
+file = "limits.py"
+line = 18
+mutator = "number"
+replacement = "0 - 1"
 outcome = "killed"

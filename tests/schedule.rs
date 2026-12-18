@@ -2734,12 +2734,15 @@ fn runs_that_never_ended(sample: &Sample) -> usize {
 /// that load.
 fn assert_endless_loop_that_also_loads(audit: &Audit, what: &str) {
     let words = audit.words();
-    assert_eq!(words.len(), 7, "{what}: {words:#?}");
+    assert_eq!(words.len(), 9, "{what}: {words:#?}");
     let timed_out: Vec<_> = words.iter().filter(|(_, w)| *w == "timed out").collect();
     assert_eq!(timed_out.len(), 1, "{what}: {words:#?}");
     assert!(timed_out[0].0.starts_with("3:"), "{what}: {words:#?}");
     let killed = words.iter().filter(|(_, w)| *w == "killed").count();
-    assert_eq!(killed, 6, "{what}: {words:#?}");
+    assert_eq!(killed, 7, "{what}: {words:#?}");
+    // `n > 0` for `n != 0`: the countdown never starts below zero.
+    let survived = words.iter().filter(|(_, w)| *w == "survived").count();
+    assert_eq!(survived, 1, "{what}: {words:#?}");
 }
 
 #[tokio::test]
@@ -2768,9 +2771,9 @@ async fn every_mutant_is_in_the_results_once_with_any_workers_and_waiting_proces
             };
             let audit = sample.audit_as("countdown.py", run).await.without_sandbox();
             let results = audit.result.as_ref().unwrap();
-            assert_eq!(audit.mutants.len(), 7, "{what}");
+            assert_eq!(audit.mutants.len(), 9, "{what}");
             assert_eq!(results.outcomes.len(), audit.mutants.len(), "{what}");
-            assert_eq!(audit.progress.last().unwrap().done, 7, "{what}");
+            assert_eq!(audit.progress.last().unwrap().done, 9, "{what}");
             assert_endless_loop_that_also_loads(&audit, &what);
             // The mutant that never ends ran, and once more at most: alone, after it ran
             // beside another job or an import.

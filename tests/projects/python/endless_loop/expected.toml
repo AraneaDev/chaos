@@ -23,6 +23,22 @@ mutator = "equality"
 replacement = "n == 0"
 outcome = "killed"
 
+# 3 is above 0, so the loop does not run and 3 comes back
+[[mutant]]
+file = "countdown.py"
+line = 2
+mutator = "equality"
+replacement = "n < 0"
+outcome = "killed"
+
+# n goes 3, 2, 1, 0, which is the same without a start below zero
+[[mutant]]
+file = "countdown.py"
+line = 2
+mutator = "equality"
+replacement = "n > 0"
+outcome = "survived"
+
 [[mutant]]
 file = "countdown.py"
 line = 2

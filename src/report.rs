@@ -68,18 +68,20 @@ fn hint_of(mutant: &Mutant) -> &'static str {
             "No test notices when this loop stops instead of going on with the next item."
         }
         (Mutator::Number, _) if mutant.default_value => "No test depends on this default value.",
-        (Mutator::Boundary, _) if became_equality(mutant) => {
-            "No test uses values on both sides of this limit."
-        }
-        _ => hint(mutant.mutator),
+        _ => match mutant.compared {
+            Some(("<" | "<=" | ">" | ">=", "==" | "!=")) => {
+                "No test uses values on both sides of this limit."
+            }
+            // Each differs from the original only for a value on one side.
+            Some(("==", ">=") | ("!=", "<")) => {
+                "No test uses a value above the one it is compared with."
+            }
+            Some(("==", "<=") | ("!=", ">")) => {
+                "No test uses a value below the one it is compared with."
+            }
+            _ => hint(mutant.mutator),
+        },
     }
-}
-
-/// True for a comparison with a limit that became `==` or `!=`. A chain can hold one of
-/// those already, so it is the number of them that tells.
-fn became_equality(mutant: &Mutant) -> bool {
-    let equalities = |text: &str| text.matches("==").count() + text.matches("!=").count();
-    equalities(&mutant.replacement) > equalities(&mutant.original)
 }
 
 fn name(mutator: Mutator) -> &'static str {
@@ -600,6 +602,7 @@ fn files(n: usize) -> String {
 mod tests {
     use super::*;
     use crate::mutant::{Place, Span};
+    use crate::python::find::{FindOptions, find_mutants};
 
     fn killed() -> Outcome {
         Outcome::Killed { test: "t".into() }
@@ -646,20 +649,33 @@ mod tests {
 
     #[test]
     fn a_limit_that_became_an_equality_has_a_hint_of_its_own() {
-        let hint_for = |original: &str, replacement: &str| {
-            hint_of(&Mutant {
-                original: original.into(),
-                replacement: replacement.into(),
-                ..mutant(1, Mutator::Boundary, 1)
-            })
-        };
         let exact = hint(Mutator::Boundary);
-        assert_eq!(hint_for("a > b", "a >= b"), exact);
-        assert_eq!(hint_for("a == b < c", "a == b <= c"), exact);
-        let sides = hint_for("a > b", "a != b");
+        assert_eq!(hints("a > b", Mutator::Boundary)[0], exact);
+        let sides = hints("a > b", Mutator::Boundary)[1];
         assert_ne!(sides, exact);
-        assert_eq!(hint_for("a >= b", "a == b"), sides);
-        assert_eq!(hint_for("a == b < c", "a == b != c"), sides);
+        assert_eq!(hints("a >= b", Mutator::Boundary), [exact, sides]);
+        assert_eq!(hints("a == b < c", Mutator::Boundary), [exact, sides]);
+        // What a comment in the comparison says does not matter.
+        let commented = "(a >  # not a == b\n    b)";
+        assert_eq!(hints(commented, Mutator::Boundary), [exact, sides]);
+    }
+
+    #[test]
+    fn an_equality_that_got_a_side_says_which_value_is_missing() {
+        let equal = hint(Mutator::Equality);
+        let above = "No test uses a value above the one it is compared with.";
+        let below = "No test uses a value below the one it is compared with.";
+        // `a >= b` and `a < b` differ from the original only when `a` is above `b`.
+        assert_eq!(hints("a == b", Mutator::Equality), [equal, above, below]);
+        assert_eq!(hints("a != b", Mutator::Equality), [equal, above, below]);
+        assert_eq!(hints("a is b", Mutator::Equality), [equal]);
+    }
+
+    fn hints(expression: &str, mutator: Mutator) -> Vec<&'static str> {
+        let source = format!("x = {expression}\n");
+        let found = find_mutants(&source, &FindOptions::default()).unwrap();
+        let made = found.mutants.iter().filter(|m| m.mutator == mutator);
+        made.map(hint_of).collect()
     }
 
     fn full() -> Report {
@@ -920,6 +936,7 @@ Survived, worst first (10 of 10):
             span: Span { start: 0, end: 1 },
             place: Place::Expression,
             default_value: false,
+            compared: None,
         }
     }
 
