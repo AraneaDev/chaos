@@ -6,6 +6,7 @@
 //! those. A replacement of an expression is shown without brackets around the whole, so
 //! whoever writes it into a file puts them there.
 
+mod conditions;
 mod operators;
 #[cfg(test)]
 mod testing;
@@ -16,11 +17,13 @@ use crate::find::{
 };
 use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
+use conditions::{Role, Steps, is_signed_number};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span as Range};
 use oxc_syntax::scope::ScopeFlags;
+use std::collections::HashMap;
 use std::path::Path;
 
 pub fn find_mutants(source: &str, path: &Path, options: &FindOptions) -> Result<Found, FindError> {
@@ -59,6 +62,12 @@ struct Finder<'s> {
     name: Option<String>,
     /// How many operators and calls the walk is inside of, brackets or not.
     operators: usize,
+    /// Set just before the walk goes to an expression.
+    role: Role,
+    /// Of the numbers whose truth alone counts, by where they start, the changes that matter.
+    truth_only: HashMap<u32, Steps>,
+    /// True while a default value of a parameter is recorded.
+    default_value: bool,
     /// As in `Mutant`, for the comparison at hand.
     compared: Option<(&'static str, &'static str)>,
     mutants: Vec<Mutant>,
@@ -75,6 +84,9 @@ impl<'s> Finder<'s> {
             scope: Vec::new(),
             name: None,
             operators: 0,
+            role: Role::Value,
+            truth_only: HashMap::new(),
+            default_value: false,
             compared: None,
             mutants: Vec::new(),
             skipped: Vec::new(),
@@ -202,7 +214,7 @@ impl<'s> Finder<'s> {
             replacement,
             span: span_of(range),
             place,
-            default_value: false,
+            default_value: self.default_value,
             compared: self.compared,
             written: None,
         });
@@ -277,6 +289,24 @@ fn key_name(key: &PropertyKey<'_>) -> Option<String> {
 }
 
 impl<'a> Visit<'a> for Finder<'_> {
+    fn visit_expression(&mut self, it: &Expression<'a>) {
+        let role = std::mem::take(&mut self.role);
+        match it {
+            // Brackets change nothing about what an expression is for.
+            Expression::ParenthesizedExpression(_) => self.role = role,
+            Expression::LogicalExpression(node) => self.constants(node.span, role),
+            Expression::BinaryExpression(node)
+                if node.operator.is_compare()
+                    || node.operator.is_equality()
+                    || node.operator.is_relational() =>
+            {
+                self.constants(node.span, role);
+            }
+            _ => {}
+        }
+        walk::walk_expression(self, it);
+    }
+
     fn visit_binary_expression(&mut self, it: &BinaryExpression<'a>) {
         self.binary(it);
         self.operand(|this| walk::walk_binary_expression(this, it));
@@ -284,11 +314,20 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
         self.logical(it);
-        self.operand(|this| walk::walk_logical_expression(this, it));
+        let role = match it.operator {
+            LogicalOperator::Or => Role::OrSide,
+            LogicalOperator::And => Role::AndSide,
+            LogicalOperator::Coalesce => Role::Value,
+        };
+        for side in [&it.left, &it.right] {
+            self.role = role;
+            self.operand(|this| this.visit_expression(side));
+        }
     }
 
     fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
         self.unary(it);
+        self.not(it);
         self.operand(|this| walk::walk_unary_expression(this, it));
     }
 
@@ -302,6 +341,75 @@ impl<'a> Visit<'a> for Finder<'_> {
         self.visit_assignment_target(&it.left);
         let name = it.left.get_identifier_name().map(|name| name.to_string());
         self.named(name, &it.right, |this| this.visit_expression(&it.right));
+    }
+
+    // Tests and values.
+
+    fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
+        self.tested(&it.test, false);
+        self.visit_statement(&it.consequent);
+        if let Some(alternate) = &it.alternate {
+            self.visit_statement(alternate);
+        }
+    }
+
+    fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
+        self.tested(&it.test, false);
+        self.visit_expression(&it.consequent);
+        self.visit_expression(&it.alternate);
+    }
+
+    fn visit_while_statement(&mut self, it: &WhileStatement<'a>) {
+        self.tested(&it.test, true);
+        self.visit_statement(&it.body);
+    }
+
+    fn visit_do_while_statement(&mut self, it: &DoWhileStatement<'a>) {
+        self.visit_statement(&it.body);
+        self.tested(&it.test, true);
+    }
+
+    fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+        if it.test.is_none() {
+            self.endless_for(it);
+        }
+        if let Some(init) = &it.init {
+            self.visit_for_statement_init(init);
+        }
+        if let Some(test) = &it.test {
+            self.tested(test, true);
+        }
+        if let Some(update) = &it.update {
+            self.visit_expression(update);
+        }
+        self.visit_statement(&it.body);
+    }
+
+    fn visit_boolean_literal(&mut self, it: &BooleanLiteral) {
+        self.emit(Mutator::Boolean, it.span, (!it.value).to_string());
+    }
+
+    fn visit_numeric_literal(&mut self, it: &NumericLiteral<'a>) {
+        self.number(it);
+    }
+
+    fn visit_big_int_literal(&mut self, it: &BigIntLiteral<'a>) {
+        self.big_number(it);
+    }
+
+    fn visit_formal_parameter(&mut self, it: &FormalParameter<'a>) {
+        self.visit_decorators(&it.decorators);
+        self.visit_binding_pattern(&it.pattern);
+        if let Some(default) = &it.initializer {
+            self.parameter_default(default);
+        }
+    }
+
+    fn visit_expression_statement(&mut self, it: &ExpressionStatement<'a>) {
+        // A number by itself is thrown away, so changing it changes nothing.
+        if !is_signed_number(&it.expression) {
+            walk::walk_expression_statement(self, it);
+        }
     }
 
     // Names.
