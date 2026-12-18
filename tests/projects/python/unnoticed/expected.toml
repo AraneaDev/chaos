@@ -5,7 +5,7 @@
 # with both, not urgent or paid is paid, and with only paid it stays true
 [[mutant]]
 file = "inbox.py"
-line = 3
+line = 6
 mutator = "condition"
 replacement = "not urgent or paid"
 outcome = "survived"
@@ -13,7 +13,7 @@ outcome = "survived"
 # test_folder: AssertionError: assert 'back' == 'front'
 [[mutant]]
 file = "inbox.py"
-line = 3
+line = 6
 mutator = "branch"
 replacement = "never matches"
 outcome = "killed"
@@ -21,7 +21,7 @@ outcome = "killed"
 # test_folder: AssertionError: assert 'back' == 'front'
 [[mutant]]
 file = "inbox.py"
-line = 3
+line = 6
 mutator = "logic"
 replacement = "urgent and paid"
 outcome = "killed"
@@ -29,7 +29,7 @@ outcome = "killed"
 # test_folder: AssertionError: assert None == 'front'
 [[mutant]]
 file = "inbox.py"
-line = 2
+line = 5
 mutator = "block"
 replacement = "return None"
 outcome = "killed"
@@ -37,7 +37,7 @@ outcome = "killed"
 # test_folder: AssertionError: assert None == 'front'
 [[mutant]]
 file = "inbox.py"
-line = 4
+line = 7
 mutator = "return"
 replacement = "None"
 outcome = "killed"
@@ -45,7 +45,103 @@ outcome = "killed"
 # test_folder: AssertionError: assert None == 'back'
 [[mutant]]
 file = "inbox.py"
-line = 5
+line = 8
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# subject does the same, and no test looks at its name
+[[mutant]]
+file = "inbox.py"
+line = 12
+mutator = "decorator"
+replacement = "lambda f: f"
+outcome = "survived"
+
+# test_subject: TypeError: 'NoneType' object is not callable
+[[mutant]]
+file = "inbox.py"
+line = 12
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# test_subject: AssertionError: assert None == 'hello'
+[[mutant]]
+file = "inbox.py"
+line = 14
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# test_subject: TypeError: 'NoneType' object is not callable
+[[mutant]]
+file = "inbox.py"
+line = 16
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# traced only passes the call on
+[[mutant]]
+file = "inbox.py"
+line = 19
+mutator = "decorator"
+replacement = "lambda f: f"
+outcome = "survived"
+
+# test_subject: AssertionError: assert None == 'hello'
+[[mutant]]
+file = "inbox.py"
+line = 21
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# called on the class, a plain function gets the same arguments
+[[mutant]]
+file = "inbox.py"
+line = 25
+mutator = "decorator"
+replacement = "lambda f: f"
+outcome = "survived"
+
+# test_sender: AssertionError: assert None == 'ANN'
+[[mutant]]
+file = "inbox.py"
+line = 27
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# a plain function has no register, so the file does not load
+[[mutant]]
+file = "inbox.py"
+line = 30
+mutator = "decorator"
+replacement = "lambda f: f"
+outcome = "killed"
+
+# the only test gives a number, which the other one is for
+[[mutant]]
+file = "inbox.py"
+line = 32
+mutator = "return"
+replacement = "None"
+outcome = "not_reached"
+
+# test_label: AssertionError: assert 'thing' == 'number'
+[[mutant]]
+file = "inbox.py"
+line = 35
+mutator = "decorator"
+replacement = "lambda f: f"
+outcome = "killed"
+
+# test_label: AssertionError: assert None == 'number'
+[[mutant]]
+file = "inbox.py"
+line = 37
 mutator = "return"
 replacement = "None"
 outcome = "killed"

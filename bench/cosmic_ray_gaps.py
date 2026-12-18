@@ -28,25 +28,6 @@ COSMIC_NEVER_RAISED = "CosmicRayTestingException"
 CHAOS_NEVER_RAISED = "_chaos_rt.NeverRaised"
 
 # As in src/python/find.rs, which a test compares.
-KEPT_DECORATORS = {
-    "property",
-    "setter",
-    "getter",
-    "deleter",
-    "cached_property",
-    "singledispatch",
-    "singledispatchmethod",
-    "override",
-    "final",
-    "no_type_check",
-    "type_check_only",
-    "staticmethod",
-    "classmethod",
-    "overload",
-    "abstractmethod",
-    "dataclass",
-    "wraps",
-}
 TYPES = {
     "int",
     "float",
@@ -263,7 +244,6 @@ class Places(ast.NodeVisitor):
         self.signatures = []
         self.not_signature = []
         self.async_loops = []
-        self.kept_decorators = []
         self.operators = []
         self.unpacked = []
         self.visit(ast.parse(source))
@@ -286,24 +266,10 @@ class Places(ast.NodeVisitor):
 
     def visit_FunctionDef(self, node):
         self.add_type(node.returns)
-        for decorator in node.decorator_list:
-            self.decorator(decorator)
         self.function(node, self.span(node)[0], self.span(node.body[0])[0])
         self.generic_visit(node)
 
     visit_AsyncFunctionDef = visit_FunctionDef
-
-    def visit_ClassDef(self, node):
-        for decorator in node.decorator_list:
-            self.decorator(decorator)
-        self.generic_visit(node)
-
-    def decorator(self, node):
-        called = node.func if isinstance(node, ast.Call) else node
-        if last_name(called) in KEPT_DECORATORS:
-            start, end = self.span(node)
-            # With the `@`, which cosmic-ray takes away too.
-            self.kept_decorators.append((start - 1, end))
 
     def visit_Lambda(self, node):
         self.function(node, self.span(node)[0], self.span(node.body)[0])
@@ -363,8 +329,6 @@ class Places(ast.NodeVisitor):
             return "a type"
         if inside(self.signatures) and not inside(self.not_signature):
             return "the signature of a function"
-        if "RemoveDecorator" in operator and inside(self.kept_decorators):
-            return "a decorator without which the file mostly does not work"
         if "ZeroIteration" in operator and inside(self.async_loops):
             return "an async for over [], which only fails"
         if any(start - 2 <= at < start for start, _ in self.unpacked):

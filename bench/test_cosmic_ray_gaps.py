@@ -109,9 +109,15 @@ class Comparing(unittest.TestCase):
         ]:
             found, counts = gaps.compare(source, listing(), [changed(source, "Any", old, new)])
             self.assertEqual((found, dict(counts)), ([], {f"exception: {reason}": 1}))
-        source = "@property\ndef f(a): pass\n"
-        change = ("RemoveDecorator", (1, 0), "def f(a): pass\n")
-        self.assertEqual(gaps.compare(source, listing(), [change])[0], [])
+
+    def test_every_decorator_has_to_be_left_out(self):
+        for name in ["property", "functools.wraps(g)", "staticmethod", "typing.override"]:
+            source = f"@{name}\ndef f(a): pass\n"
+            change = ("RemoveDecorator", (1, 0), "def f(a): pass\n")
+            found, _ = gaps.compare(source, listing(), [change])
+            self.assertEqual(found, [(1, "RemoveDecorator", "def f(a): pass")])
+            chaos = listing(mutant(source, "decorator", name, "lambda f: f"))
+            self.assertEqual(gaps.compare(source, chaos, [change])[0], [])
 
     def test_next_to_an_exception_everything_is_still_listed(self):
         for source, old, new in [
@@ -136,13 +142,12 @@ class Comparing(unittest.TestCase):
 
 
 class SharedWithChaos(unittest.TestCase):
-    def test_the_lists_are_those_of_the_finder(self):
+    def test_the_types_are_those_of_the_finder(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../src/python/find.rs")
         with open(path, encoding="utf-8") as file:
             finder = file.read()
-        for name, ours in [("KEPT_DECORATORS", gaps.KEPT_DECORATORS), ("TYPES", gaps.TYPES)]:
-            body = re.search(rf"const {name}: .*?= \[(.*?)\];", finder, re.S).group(1)
-            self.assertEqual(set(re.findall(r'"(\w+)"', body)), ours, name)
+        body = re.search(r"const TYPES: .*?= \[(.*?)\];", finder, re.S).group(1)
+        self.assertEqual(set(re.findall(r'"(\w+)"', body)), gaps.TYPES)
 
 
 if __name__ == "__main__":

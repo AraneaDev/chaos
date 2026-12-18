@@ -128,7 +128,7 @@ Next to `None` only the opposite is made, since there is one `None` and it has n
 
 `loop` makes a `for` loop run zero times, as if it went over `[]`. Comprehensions, `async for` and loops over an empty `[]` or `()` are left alone.
 
-`decorator` leaves out one decorator at a time. `@property` and its `.setter`, `.getter` and `.deleter`, `@cached_property`, `@staticmethod`, `@classmethod`, `@overload`, `@abstractmethod`, `@dataclass`, `@functools.wraps(...)`, `@singledispatch` and `@singledispatchmethod` are kept: without them the file or its classes mostly stop loading or working at all, which every test notices and which says nothing about what the tests check. `@override`, `@final`, `@no_type_check` and `@type_check_only` are kept too, because only type checkers read them.
+`decorator` leaves out one decorator at a time, every one of them. Much can seem to depend on a decorator that no test notices: without `@staticmethod` a call on the class still works, without `@property` `if cart.empty` is always true, and `@functools.wraps` only keeps a name. `@override`, `@final` and `@overload` do nothing when the code runs, so those always survive where a test reaches them. Switch `decorator` off if that bothers you. Where the file no longer loads without a decorator, such as a `@property` that has a `.setter`, the change counts as caught.
 
 `exception` makes an `except` stop catching its type: `except ValueError:` then catches only a private class of Chaos that nothing raises, so the handler never runs. In a tuple, one type at a time is taken out. A bare `except:` is left alone, and so is a type in a tuple that another one there surely covers: anything next to `BaseException`, and a built-in type such as `ValueError` next to `Exception`.
 
@@ -148,7 +148,7 @@ Left out altogether:
 
 Every change that cosmic-ray 8.9 makes by default, Chaos makes too, except:
 
-- the places above that are left out, and the decorators that are kept;
+- the places above that are left out;
 - next to `None`, an order and the swap of `is` and `==`;
 - after a text, any operator for `%` but `+` and `*`;
 - `[]` in an `async for`, and `+` or `-` in front of an unpacked dict as in `{+a}`, which only fail with a TypeError;

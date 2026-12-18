@@ -636,3 +636,11 @@ line = 17
 mutator = "loop"
 replacement = "[]"
 outcome = "killed"
+
+# no test reads `empty`, and the class loads with a plain method as well
+[[mutant]]
+file = "cart.py"
+line = 27
+mutator = "decorator"
+replacement = "lambda f: f"
+outcome = "survived"

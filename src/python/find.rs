@@ -111,31 +111,6 @@ const IN_PATTERN: &str = "inside a match pattern";
 const IN_FINALLY: &str =
     "leaves a finally block, where break and continue are a warning from Python 3.14";
 
-/// Decorators that are never removed: without them the file, the class or its uses mostly
-/// fail to load or work at all, which says nothing about the tests, or only type checkers
-/// read them. Matched on the last name, so
-/// `functools.wraps(f)` and `wraps(f)` are both kept.
-const KEPT_DECORATORS: [&str; 17] = [
-    "property",
-    "setter",
-    "getter",
-    "deleter",
-    "cached_property",
-    "singledispatch",
-    "singledispatchmethod",
-    // Only for type checkers: nothing at run time depends on them.
-    "override",
-    "final",
-    "no_type_check",
-    "type_check_only",
-    "staticmethod",
-    "classmethod",
-    "overload",
-    "abstractmethod",
-    "dataclass",
-    "wraps",
-];
-
 /// How many operators around another one still let it have mutants. A switch takes two of the
 /// 200 brackets that Python allows, so no switch fits deeper than this. Each mutant holds the
 /// whole text of its operator, which adds up in a long chain.
@@ -1186,24 +1161,14 @@ impl<'a> Finder<'a> {
         }
     }
 
-    /// Leaves a decorator out by putting a function in its place that changes nothing.
+    /// Leaves a decorator out by putting a function in its place that changes nothing. Every
+    /// decorator, also one that all seems to depend on: without `@property` a truth test still
+    /// passes, and without `@staticmethod` a call on the class does. Where the file no longer
+    /// loads without it, the first test tells.
     fn decorator(&mut self, decorator: &ast::Decorator) {
-        let expression = &decorator.expression;
-        let named = match expression {
-            Expr::Call(call) => &*call.func,
-            other => other,
-        };
-        let name = match named {
-            Expr::Name(name) => name.id.as_str(),
-            Expr::Attribute(attribute) => attribute.attr.as_str(),
-            _ => "",
-        };
-        if KEPT_DECORATORS.contains(&name) {
-            return;
-        }
         self.emit(
             Mutator::Decorator,
-            expression.range(),
+            decorator.expression.range(),
             "lambda f: f".to_string(),
         );
     }
@@ -2829,14 +2794,14 @@ mod tests {
         );
     }
     #[test]
-    fn decorators_that_loading_needs_are_kept() {
+    fn decorators_that_much_depends_on_are_left_out_too() {
         let src = "class A:\n    @property\n    def a(self): pass\n    @staticmethod\n    def b(): pass\n    @classmethod\n    def c(cls): pass\n    @abc.abstractmethod\n    def d(self): pass\n@overload\ndef e(): pass\n@typing.overload\ndef e(): pass\n@dataclass\nclass B: pass\n@dataclasses.dataclass(frozen=True)\nclass C: pass\ndef g(f):\n    @functools.wraps(f)\n    def h(): pass\n    @wraps(f)\n    def i(): pass\n";
-        assert!(none(src, Decorator), "{:?}", of(src, Decorator));
+        assert_eq!(of(src, Decorator).len(), src.matches('@').count());
     }
     #[test]
-    fn decorators_only_for_type_checkers_or_that_break_the_class_are_kept() {
+    fn decorators_for_type_checkers_and_for_properties_are_left_out_too() {
         let src = "class A:\n    @override\n    def a(self): pass\n    @property\n    def p(self): pass\n    @p.setter\n    def p(self, v): pass\n    @p.getter\n    def p(self): pass\n    @p.deleter\n    def p(self): pass\n    @functools.cached_property\n    def c(self): pass\n    @singledispatchmethod\n    def s(self, x): pass\n@typing.final\nclass B: pass\n@no_type_check\ndef f(): pass\n@type_check_only\ndef g(): pass\n@functools.singledispatch\ndef h(x): pass\n";
-        assert!(none(src, Decorator), "{:?}", of(src, Decorator));
+        assert_eq!(of(src, Decorator).len(), src.matches('@').count());
     }
     #[test]
     fn what_a_decorator_is_called_with_is_still_mutated() {

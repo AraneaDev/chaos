@@ -74,6 +74,14 @@ mutator = "block"
 replacement = "return None"
 outcome = "killed"
 
+# no test looks at the name or the doc of a counted function
+[[mutant]]
+file = "orders.py"
+line = 8
+mutator = "decorator"
+replacement = "lambda f: f"
+outcome = "survived"
+
 # the wrapper gives None, not the total
 [[mutant]]
 file = "orders.py"

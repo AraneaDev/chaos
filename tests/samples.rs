@@ -80,7 +80,8 @@ async fn asserts_guards_and_broad_handlers_are_changed_too() {
     check("leftovers", "desk.py").await;
 }
 
-/// A `not` in front of a guard, with tests that do not notice it.
+/// A `not` in front of a guard, and decorators that nothing seems to work without, with tests
+/// that do not notice them.
 #[tokio::test]
 async fn changes_that_seem_to_break_everything_are_made_too() {
     check("unnoticed", "inbox.py").await;
