@@ -65,7 +65,19 @@ struct Sample {
 /// the same one, such as `1 | 2` for `1 + 2`.
 fn is_usual(m: &Mutant) -> bool {
     let usual: &[(&str, &str)] = match m.mutator {
-        Mutator::Arithmetic => &[("+", "-"), ("-", "+"), ("*", "/"), ("/", "*")],
+        Mutator::Arithmetic => &[
+            ("+", "-"),
+            ("-", "+"),
+            ("*", "/"),
+            ("/", "*"),
+            ("//", "*"),
+            ("%", "*"),
+            ("**", "*"),
+            ("&", "|"),
+            ("|", "&"),
+            ("<<", ">>"),
+            (">>", "<<"),
+        ],
         Mutator::Boundary | Mutator::Equality => {
             return matches!(
                 m.compared,
@@ -88,6 +100,29 @@ fn is_usual(m: &Mutant) -> bool {
             == m.original
                 .replacen(&format!(" {from} "), &format!(" {to} "), 1)
     })
+}
+
+#[test]
+fn the_usual_changes_have_one_for_every_operator_that_had_one() {
+    for (from, to) in [
+        ("+", "-"),
+        ("-", "+"),
+        ("*", "/"),
+        ("/", "*"),
+        ("//", "*"),
+        ("%", "*"),
+        ("**", "*"),
+        ("&", "|"),
+        ("|", "&"),
+        ("<<", ">>"),
+        (">>", "<<"),
+    ] {
+        let source = format!("x = a {from} b\n");
+        let found = find_mutants(&source, &FindOptions::default()).unwrap();
+        let usual = found.mutants.iter().filter(|m| is_usual(m));
+        let usual: Vec<&str> = usual.map(|m| m.replacement.as_str()).collect();
+        assert_eq!(usual, [format!("a {to} b")]);
+    }
 }
 
 /// How to run an audit.
