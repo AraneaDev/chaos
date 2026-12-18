@@ -22,6 +22,7 @@ use crate::find::{
 use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
 use blocks::{Around, gives_values};
+use calls::dot_after;
 use conditions::{Role, Steps, is_signed_number};
 use literals::{is_named, is_string, takes_name};
 use oxc_allocator::Allocator;
@@ -508,14 +509,14 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
         if it.optional {
-            self.chain(it.span, it.object.span(), ".");
+            self.chain(it.span, it.object.span(), dot_after(&it.object));
         }
         self.operand(|this| this.visit_expression(&it.object));
     }
 
     fn visit_private_field_expression(&mut self, it: &PrivateFieldExpression<'a>) {
         if it.optional {
-            self.chain(it.span, it.object.span(), ".");
+            self.chain(it.span, it.object.span(), dot_after(&it.object));
         }
         self.operand(|this| this.visit_expression(&it.object));
     }

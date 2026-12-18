@@ -43,6 +43,22 @@ fn partner(name: &str) -> Option<&'static str> {
     })
 }
 
+/// The member that a call calls, also when it is a chain in brackets: `(a?.b)()`.
+fn method_of<'b, 'a>(callee: &'b Expression<'a>) -> Option<&'b MemberExpression<'a>> {
+    match callee.without_parentheses() {
+        Expression::ChainExpression(chain) => chain.expression.as_member_expression(),
+        other => other.as_member_expression(),
+    }
+}
+
+/// A dot for after `object`. Right after a number it would be part of that.
+pub(super) fn dot_after(object: &Expression<'_>) -> &'static str {
+    match object {
+        Expression::NumericLiteral(_) => " .",
+        _ => ".",
+    }
+}
+
 /// The call that a statement consists of, also behind an `await`.
 fn lone_call<'b, 'a>(expr: &'b Expression<'a>) -> Option<&'b CallExpression<'a>> {
     let expr = expr.without_parentheses();
@@ -96,18 +112,48 @@ impl Finder<'_> {
         if self.removed != Some(node.span) {
             self.emit(Mutator::Call, node.span, "undefined".to_string());
         }
-        let Expression::StaticMemberExpression(method) = node.callee.without_parentheses() else {
+        let Some(method) = method_of(&node.callee) else {
             return;
         };
-        let name = method.property.name.as_str();
-        if LEFT_OUT.contains(&name) && !method.object.is_super() {
-            let object = method.object.without_parentheses().span();
-            let text = self.splice(object, &[]);
+        let object = method.object().without_parentheses();
+        let name = match method {
+            MemberExpression::StaticMemberExpression(method) => method.property.name.as_str(),
+            // A variable between brackets is taken for the name of the method, as Stryker does.
+            MemberExpression::ComputedMemberExpression(method) => match &method.expression {
+                Expression::Identifier(name) => name.name.as_str(),
+                _ => return,
+            },
+            MemberExpression::PrivateFieldExpression(_) => return,
+        };
+        if LEFT_OUT.contains(&name) && !object.is_super() {
+            let text = self.splice(object.span(), &[]);
             self.emit(Mutator::Call, node.span, text);
-        } else if let Some(other) = partner(name) {
-            let text = self.splice(node.span, &[(method.property.span, other.to_string())]);
+        } else if let Some(other) = partner(name)
+            && let Some(edit) = self.renamed(method, other)
+        {
+            let text = self.splice(node.span, &[edit]);
             self.emit(Mutator::Logic, node.span, text);
         }
+    }
+
+    /// The edit that makes `method` be called `name`.
+    fn renamed(&self, method: &MemberExpression<'_>, name: &str) -> Option<(Range, String)> {
+        let computed = match method {
+            MemberExpression::StaticMemberExpression(method) => {
+                return Some((method.property.span, name.to_string()));
+            }
+            other => other.span(),
+        };
+        // The `?.` in front of a bracket is the dot already.
+        let object = method.object();
+        let (after, dot) = if method.optional() {
+            (self.word_after(object.span().end, "?.")?.end, "")
+        } else {
+            (object.span().end, dot_after(object))
+        };
+        let open = self.word_after(after, "[")?;
+        let range = Range::new(open.start, computed.end);
+        Some((range, format!("{dot}{name}")))
     }
 
     /// A value that a function gives back becomes `undefined`.
@@ -209,7 +255,7 @@ mod tests {
             &["1:5 (a + b).trim() -> a + b"],
         );
         has("x = a?.b?.trim().c;", Call, &["1:5 a?.b?.trim() -> a?.b"]);
-        assert_eq!(made("x = trim(); y = a[trim]();", Call).len(), 2);
+        assert_eq!(made("x = trim(); y = a['trim']();", Call).len(), 2);
         // There is no `super` by itself.
         assert!(made("class A extends B { c() { return super.trim(); } }", Call).is_empty());
     }
@@ -297,5 +343,34 @@ mod tests {
         );
         assert_eq!(made("delete a?.b;", Chain).len(), 1);
         assert!(made("x = a.b ? c.d : e;", Chain).is_empty());
+    }
+
+    #[test]
+    fn a_method_is_seen_through_brackets_around_a_chain() {
+        has("x = (a?.trim)();", Call, &["1:5 (a?.trim)() -> a"]);
+        has("x = (a?.b.trim)();", Call, &["1:5 (a?.b.trim)() -> a?.b"]);
+        has(
+            "x = (a?.min)(b);",
+            Logic,
+            &["1:5 (a?.min)(b) -> (a?.max)(b)"],
+        );
+    }
+
+    #[test]
+    fn a_variable_between_brackets_counts_as_the_name_of_a_method() {
+        has("x = a[trim]();", Call, &["1:5 a[trim]() -> a"]);
+        has("x = a[min](b);", Logic, &["1:5 a[min](b) -> a.max(b)"]);
+        has("x = a?.[min](b);", Logic, &["1:5 a?.[min](b) -> a?.max(b)"]);
+        has("x = 1[min](b);", Logic, &["1:5 1[min](b) -> 1 .max(b)"]);
+        assert!(made("x = a['min'](b) + a[b.min](c) + a[(b, min)](c);", Logic).is_empty());
+    }
+
+    #[test]
+    fn a_number_stays_apart_from_the_dot_after_it() {
+        assert_eq!(
+            made("x = 1?.toFixed();", Chain),
+            ["1:5 1?.toFixed -> 1 .toFixed"]
+        );
+        assert_eq!(made("x = 1?.[a];", Chain), ["1:5 1?.[a] -> 1[a]"]);
     }
 }
