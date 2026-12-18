@@ -24,6 +24,30 @@ mutator = "boundary"
 replacement = "code != 0"
 outcome = "survived"
 
+# leave(0) ends the process before the tests do
+[[mutant]]
+file = "program.py"
+line = 6
+mutator = "boundary"
+replacement = "code == 0"
+outcome = "killed"
+
+# the tests leave with 0 only
+[[mutant]]
+file = "program.py"
+line = 6
+mutator = "boundary"
+replacement = "code < 0"
+outcome = "survived"
+
+# leave(0) ends the process before the tests do
+[[mutant]]
+file = "program.py"
+line = 6
+mutator = "boundary"
+replacement = "code <= 0"
+outcome = "killed"
+
 [[mutant]]
 file = "program.py"
 line = 6
@@ -88,6 +112,30 @@ line = 12
 mutator = "boundary"
 replacement = "code != 0"
 outcome = "survived"
+
+# test_stop: SystemExit: 0
+[[mutant]]
+file = "program.py"
+line = 12
+mutator = "boundary"
+replacement = "code == 0"
+outcome = "killed"
+
+# the tests stop with 0 only
+[[mutant]]
+file = "program.py"
+line = 12
+mutator = "boundary"
+replacement = "code < 0"
+outcome = "survived"
+
+# test_stop: SystemExit: 0
+[[mutant]]
+file = "program.py"
+line = 12
+mutator = "boundary"
+replacement = "code <= 0"
+outcome = "killed"
 
 [[mutant]]
 file = "program.py"

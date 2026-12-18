@@ -70,7 +70,7 @@ fn hint_of(mutant: &Mutant) -> &'static str {
         }
         (Mutator::Number, _) if mutant.default_value => "No test depends on this default value.",
         _ => match mutant.compared {
-            Some(("<" | "<=" | ">" | ">=", "==" | "!=")) => {
+            Some(("<" | ">", "!=") | ("<=" | ">=", "==")) => {
                 "No test uses values on both sides of this limit."
             }
             // Each differs from the original only for a value on one side.
@@ -80,6 +80,15 @@ fn hint_of(mutant: &Mutant) -> &'static str {
             Some(("==", "<=") | ("!=", ">")) => {
                 "No test uses a value below the one it is compared with."
             }
+            Some(("==", "is") | ("!=", "is not") | ("is", "==") | ("is not", "!=")) => {
+                "No test uses an equal value that is another object."
+            }
+            // Those that tell the limit itself are left to the hint of the mutator.
+            Some(("==", "!=") | ("!=", "==") | ("is", "is not") | ("is not", "is")) => {
+                hint(mutant.mutator)
+            }
+            Some(("<", "<=") | ("<=", "<") | (">", ">=") | (">=", ">")) => hint(mutant.mutator),
+            Some((from, _)) if !from.ends_with("in") => "No test depends on how these two compare.",
             _ => hint(mutant.mutator),
         },
     }
@@ -742,11 +751,14 @@ mod tests {
         assert_eq!(hints("a > b", Mutator::Boundary)[0], exact);
         let sides = hints("a > b", Mutator::Boundary)[1];
         assert_ne!(sides, exact);
-        assert_eq!(hints("a >= b", Mutator::Boundary), [exact, sides]);
-        assert_eq!(hints("a == b < c", Mutator::Boundary), [exact, sides]);
+        // The others differ for nearly every value.
+        let other = "No test depends on how these two compare.";
+        let all = [&[exact, sides][..], &[other; 5]].concat();
+        assert_eq!(hints("a >= b", Mutator::Boundary), all);
+        assert_eq!(hints("a == b < c", Mutator::Boundary), all);
         // What a comment in the comparison says does not matter.
         let commented = "(a >  # not a == b\n    b)";
-        assert_eq!(hints(commented, Mutator::Boundary), [exact, sides]);
+        assert_eq!(hints(commented, Mutator::Boundary), all);
     }
 
     #[test]
@@ -755,9 +767,15 @@ mod tests {
         let above = "No test uses a value above the one it is compared with.";
         let below = "No test uses a value below the one it is compared with.";
         // `a >= b` and `a < b` differ from the original only when `a` is above `b`.
-        assert_eq!(hints("a == b", Mutator::Equality), [equal, above, below]);
-        assert_eq!(hints("a != b", Mutator::Equality), [equal, above, below]);
-        assert_eq!(hints("a is b", Mutator::Equality), [equal]);
+        let other = "No test depends on how these two compare.";
+        let object = "No test uses an equal value that is another object.";
+        let all = [equal, above, below, other, other, object, other];
+        assert_eq!(hints("a == b", Mutator::Equality), all);
+        assert_eq!(hints("a != b", Mutator::Equality), all);
+        let all = [&[equal, object][..], &[other; 5]].concat();
+        assert_eq!(hints("a is b", Mutator::Equality), all);
+        assert_eq!(hints("a is not b", Mutator::Equality), all);
+        assert_eq!(hints("a is None", Mutator::Equality), [equal]);
     }
 
     fn hints(expression: &str, mutator: Mutator) -> Vec<&'static str> {
@@ -1030,6 +1048,7 @@ Survived, worst first (10 of 10 places):
             place: Place::Expression,
             default_value: false,
             compared: None,
+            written: None,
         }
     }
 

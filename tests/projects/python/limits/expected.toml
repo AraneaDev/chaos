@@ -27,6 +27,46 @@ mutator = "boundary"
 replacement = "current == limit"
 outcome = "survived"
 
+# test_full_at_the_limit: assert True is False
+[[mutant]]
+file = "limits.py"
+line = 2
+mutator = "boundary"
+replacement = "current != limit"
+outcome = "killed"
+
+# test_full_at_the_limit: assert True is False
+[[mutant]]
+file = "limits.py"
+line = 2
+mutator = "boundary"
+replacement = "current < limit"
+outcome = "killed"
+
+# test_full_at_the_limit: assert True is False
+[[mutant]]
+file = "limits.py"
+line = 2
+mutator = "boundary"
+replacement = "current <= limit"
+outcome = "killed"
+
+# the tests use the limit itself and never more, and Python keeps one object for such a small number
+[[mutant]]
+file = "limits.py"
+line = 2
+mutator = "boundary"
+replacement = "current is limit"
+outcome = "survived"
+
+# test_full_at_the_limit: assert True is False
+[[mutant]]
+file = "limits.py"
+line = 2
+mutator = "boundary"
+replacement = "current is not limit"
+outcome = "killed"
+
 # has_left(0) is True
 [[mutant]]
 file = "limits.py"
@@ -50,6 +90,30 @@ line = 6
 mutator = "boundary"
 replacement = "remaining != 0"
 outcome = "survived"
+
+# test_has_left: assert True is False
+[[mutant]]
+file = "limits.py"
+line = 6
+mutator = "boundary"
+replacement = "remaining == 0"
+outcome = "killed"
+
+# test_has_left: assert False is True
+[[mutant]]
+file = "limits.py"
+line = 6
+mutator = "boundary"
+replacement = "remaining < 0"
+outcome = "killed"
+
+# test_has_left: assert True is False
+[[mutant]]
+file = "limits.py"
+line = 6
+mutator = "boundary"
+replacement = "remaining <= 0"
+outcome = "killed"
 
 # has_left(1) is False
 [[mutant]]
@@ -219,6 +283,22 @@ mutator = "equality"
 replacement = "left <= 0"
 outcome = "survived"
 
+# test_is_sold_out: assert False is True
+[[mutant]]
+file = "limits.py"
+line = 14
+mutator = "equality"
+replacement = "left > 0"
+outcome = "killed"
+
+# test_is_sold_out: assert False is True
+[[mutant]]
+file = "limits.py"
+line = 14
+mutator = "equality"
+replacement = "left < 0"
+outcome = "killed"
+
 # is_sold_out(0) is False
 [[mutant]]
 file = "limits.py"
@@ -266,6 +346,22 @@ line = 18
 mutator = "equality"
 replacement = "balance > 0"
 outcome = "survived"
+
+# test_is_open: assert True is False
+[[mutant]]
+file = "limits.py"
+line = 18
+mutator = "equality"
+replacement = "balance <= 0"
+outcome = "killed"
+
+# test_is_open: assert True is False
+[[mutant]]
+file = "limits.py"
+line = 18
+mutator = "equality"
+replacement = "balance >= 0"
+outcome = "killed"
 
 # is_open(0) is True
 [[mutant]]

@@ -49,6 +49,30 @@ mutator = "boundary"
 replacement = "quantity != 1"
 outcome = "killed"
 
+# test_subtotal: ==================================== ERRORS ====================================
+[[mutant]]
+file = "cart.py"
+line = 11
+mutator = "boundary"
+replacement = "quantity == 1"
+outcome = "killed"
+
+# test_subtotal: ==================================== ERRORS ====================================
+[[mutant]]
+file = "cart.py"
+line = 11
+mutator = "boundary"
+replacement = "quantity > 1"
+outcome = "killed"
+
+# test_subtotal: ==================================== ERRORS ====================================
+[[mutant]]
+file = "cart.py"
+line = 11
+mutator = "boundary"
+replacement = "quantity >= 1"
+outcome = "killed"
+
 # quantity < 2 raises for the book
 [[mutant]]
 file = "cart.py"
@@ -311,6 +335,46 @@ file = "cart.py"
 line = 23
 mutator = "boundary"
 replacement = "amount != self.FREE_SHIPPING"
+outcome = "killed"
+
+# test_total_is_free_above_the_limit: assert 85 == 80
+[[mutant]]
+file = "cart.py"
+line = 23
+mutator = "boundary"
+replacement = "amount == self.FREE_SHIPPING"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 45 == 50
+[[mutant]]
+file = "cart.py"
+line = 23
+mutator = "boundary"
+replacement = "amount < self.FREE_SHIPPING"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 45 == 50
+[[mutant]]
+file = "cart.py"
+line = 23
+mutator = "boundary"
+replacement = "amount <= self.FREE_SHIPPING"
+outcome = "killed"
+
+# test_total_is_free_above_the_limit: assert 85 == 80
+[[mutant]]
+file = "cart.py"
+line = 23
+mutator = "boundary"
+replacement = "amount is self.FREE_SHIPPING"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 45 == 50
+[[mutant]]
+file = "cart.py"
+line = 23
+mutator = "boundary"
+replacement = "amount is not self.FREE_SHIPPING"
 outcome = "killed"
 
 # the 80 cart gives None

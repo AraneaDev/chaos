@@ -105,25 +105,19 @@ Put a `chaos.toml` in the project root. Every key is optional.
 
 The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `exception`, `arithmetic`, `sign`, `call`, `decorator`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`.
 
-`boundary` changes a comparison with a limit in two ways, in a chained comparison one operator at a time:
+`boundary` and `equality` put each of the other seven in the place of one of `<`, `<=`, `>`, `>=`, `==`, `!=`, `is` and `is not`, in a chained comparison one operator at a time. `boundary` does so for `<`, `<=`, `>` and `>=`, `equality` for the rest. These survive when no test uses the one value that tells them apart:
 
-| Original | Limit moved to the other side | Equality instead of a side |
+| Original | Becomes | Needs a test where |
 |---|---|---|
-| `a < b` | `a <= b` | `a != b` |
-| `a <= b` | `a < b` | `a == b` |
-| `a > b` | `a >= b` | `a != b` |
-| `a >= b` | `a > b` | `a == b` |
+| `a < b`, `a >= b` | `a <= b`, `a > b` | `a` is exactly `b` |
+| `a < b`, `a >= b` | `a != b`, `a == b` | `a` is above `b` |
+| `a <= b`, `a > b` | `a < b`, `a >= b` | `a` is exactly `b` |
+| `a <= b`, `a > b` | `a == b`, `a != b` | `a` is below `b` |
+| `a == b`, `a != b` | `a >= b`, `a < b` | `a` is above `b` |
+| `a == b`, `a != b` | `a <= b`, `a > b` | `a` is below `b` |
+| `a == b`, `a != b` | `a is b`, `a is not b` | `a` equals `b` and is another object |
 
-The first survives when no test uses the limit itself, the second when no test uses a value on both sides of the limit.
-
-`equality` turns `==` and `!=` into each other, and does the same with `is` and `is not` and with `in` and `not in`. It also lets in or leaves out one side of `==` and `!=`:
-
-| Original | Differs for `a` above `b` | Differs for `a` below `b` |
-|---|---|---|
-| `a == b` | `a >= b` | `a <= b` |
-| `a != b` | `a < b` | `a > b` |
-
-The first survives when no test uses an `a` above `b`, the second when no test uses one below it. Both are left out where an operand is written as `None`, `True`, `False`, `...`, a list, a dict or a set, because order means nothing there.
+Next to `None` only the opposite is made, since there is one `None` and it has no order. Nothing becomes `is` in front of a number, where the answer is up to Python. The last row can also survive in front of a short text, for the same reason: Python often keeps equal texts as one object, and then no test can tell. `equality` also turns `in` and `not in` into each other.
 
 `number` adds one to a number and takes one off it, two separate changes, so `0` becomes `1` and `-1`, wherever it is code that runs. Numbers in type annotations, in a `Literal[...]` and in the value of a `TypeAlias` are types and are left alone; numbers in a `match` pattern cannot be switched there and are listed as skipped. A number that is a statement by itself is left alone too. Where a number only counts as true or false, only a change that turns it is made: a `0` becomes `1`, a `1` becomes `0`, and any other number, such as the one in `not 4`, is left alone. When the other number would make the whole test of an `if` always true or always false, as in `if 1`, `if not 0` or `if a and 1`, it is left alone too, because `condition` already does that, unless `condition` is switched off. The test of a `while` is only made false by `condition`, so there a number that would make it always true is changed. A float so large that one more or one less is rounded away, such as `1e20`, is left alone as well. A number below 1 in front of `**` gets a third change: `0.5 ** n` also becomes `-0.5 ** n`, which is the power below zero.
 

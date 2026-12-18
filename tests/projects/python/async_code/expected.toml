@@ -201,6 +201,46 @@ mutator = "boundary"
 replacement = "sent == limit"
 outcome = "survived"
 
+# test_publish_stops_at_the_limit: assert 0 == 2
+[[mutant]]
+file = "stream.py"
+line = 19
+mutator = "boundary"
+replacement = "sent != limit"
+outcome = "killed"
+
+# test_publish_stops_at_the_limit: assert 0 == 2
+[[mutant]]
+file = "stream.py"
+line = 19
+mutator = "boundary"
+replacement = "sent < limit"
+outcome = "killed"
+
+# test_publish_stops_at_the_limit: assert 0 == 2
+[[mutant]]
+file = "stream.py"
+line = 19
+mutator = "boundary"
+replacement = "sent <= limit"
+outcome = "killed"
+
+# the test stops at 2, and Python keeps one object for such a small number
+[[mutant]]
+file = "stream.py"
+line = 19
+mutator = "boundary"
+replacement = "sent is limit"
+outcome = "survived"
+
+# test_publish_stops_at_the_limit: assert 0 == 2
+[[mutant]]
+file = "stream.py"
+line = 19
+mutator = "boundary"
+replacement = "sent is not limit"
+outcome = "killed"
+
 # the queue stays empty, qsize is 0
 [[mutant]]
 file = "stream.py"

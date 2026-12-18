@@ -433,6 +433,46 @@ mutator = "boundary"
 replacement = "amount == FREE_FROM"
 outcome = "killed"
 
+# test_shipping_by_country: AssertionError: assert 0 == 5
+[[mutant]]
+file = "src/shop/rates.py"
+line = 15
+mutator = "boundary"
+replacement = "amount != FREE_FROM"
+outcome = "killed"
+
+# test_shipping_is_free_from_the_limit_up: AssertionError: assert 5 == 0
+[[mutant]]
+file = "src/shop/rates.py"
+line = 15
+mutator = "boundary"
+replacement = "amount < FREE_FROM"
+outcome = "killed"
+
+# test_shipping_is_free_from_the_limit_up: AssertionError: assert 5 == 0
+[[mutant]]
+file = "src/shop/rates.py"
+line = 15
+mutator = "boundary"
+replacement = "amount <= FREE_FROM"
+outcome = "killed"
+
+# test_shipping_is_free_from_the_limit_up: AssertionError: assert 5 == 0
+[[mutant]]
+file = "src/shop/rates.py"
+line = 15
+mutator = "boundary"
+replacement = "amount is FREE_FROM"
+outcome = "killed"
+
+# test_shipping_by_country: AssertionError: assert 0 == 5
+[[mutant]]
+file = "src/shop/rates.py"
+line = 15
+mutator = "boundary"
+replacement = "amount is not FREE_FROM"
+outcome = "killed"
+
 # free shipping gives None, not 0
 [[mutant]]
 file = "src/shop/rates.py"

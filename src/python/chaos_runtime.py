@@ -42,6 +42,11 @@ class NeverRaised(Exception):
     handler never runs."""
 
 
+def itself(value):
+    """Hides a constant from the compiler, which warns about `is` next to one."""
+    return value
+
+
 def read_job():
     """Finds the job of a started process. Also called in a session that was forked from the
     waiting process of `chaos_warm`, which had no job.

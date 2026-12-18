@@ -71,6 +71,15 @@ pub struct Mutant {
     pub default_value: bool,
     /// The comparison operator that this changes, and what it becomes.
     pub compared: Option<(&'static str, &'static str)>,
+    /// What goes into the file when that is not `replacement` as it is shown.
+    pub written: Option<String>,
+}
+
+impl Mutant {
+    /// The text that a switch puts into the file.
+    pub fn code(&self) -> &str {
+        self.written.as_deref().unwrap_or(&self.replacement)
+    }
 }
 
 /// Something Chaos could have mutated but chose not to, so the report can say so.

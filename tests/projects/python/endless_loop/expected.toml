@@ -39,6 +39,22 @@ mutator = "equality"
 replacement = "n > 0"
 outcome = "survived"
 
+# test_countdown: assert 3 == 0
+[[mutant]]
+file = "countdown.py"
+line = 2
+mutator = "equality"
+replacement = "n <= 0"
+outcome = "killed"
+
+# test_countdown: assert -1 == 0
+[[mutant]]
+file = "countdown.py"
+line = 2
+mutator = "equality"
+replacement = "n >= 0"
+outcome = "killed"
+
 [[mutant]]
 file = "countdown.py"
 line = 2

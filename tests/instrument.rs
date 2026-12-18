@@ -23,6 +23,8 @@ def end(token):
     assert token == 'tok'
     if len(sys.argv) > 2:
         print('ended')
+def itself(value):
+    return value
 class NeverRaised(Exception):
     pass
 ";
@@ -468,6 +470,22 @@ fn a_switched_sign_is_changed_or_dropped() {
 }
 
 #[test]
+fn a_comparison_that_becomes_is_gives_no_warning() {
+    let src = "a = 'x y'\nb = ''.join(list(a))\ny = b == 'x y' and -1 != a != (1, 2)\nprint(y)\n";
+    for (original, replacement, printed) in [
+        ("b == 'x y'", "b is 'x y'", "False\n"),
+        ("-1 != a != (1, 2)", "-1 is not a != (1, 2)", "True\n"),
+        ("-1 != a != (1, 2)", "-1 != a is (1, 2)", "False\n"),
+    ] {
+        let id = id_of(src, original, replacement).to_string();
+        let (output, result) = output_in(src, &[&id], "runtime");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(error, "", "{}", result.source);
+        assert_eq!(output.stdout, printed.as_bytes());
+    }
+}
+
+#[test]
 fn each_switch_changes_only_itself() {
     // `print` arguments are never mutated, so the value is computed first.
     let src = "x = (6 + 2) * 3\nprint(x)\n";
@@ -479,8 +497,8 @@ fn each_switch_changes_only_itself() {
 fn switches_are_written_exactly() {
     let cases = [
         (
-            "x = a < b\n",
-            "x = ((a < b) if _chaos_rt.none(1, 2) else (a <= b) if _chaos_rt.on(1) else (a != b))\n",
+            "x = 5\n",
+            "x = ((5) if _chaos_rt.none(1, 2) else (5 + 1) if _chaos_rt.on(1) else (5 - 1))\n",
         ),
         (
             "if a:\n    pass\n",

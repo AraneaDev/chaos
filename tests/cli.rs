@@ -403,7 +403,7 @@ fn list_prints_the_mutants_and_runs_no_test() {
     let (code, out, err) = run(&project, &["audit", "price.py", "--list"]);
     assert_eq!(code, 0, "{err}");
     assert!(
-        out.starts_with("price.py   34 mutants, no test run\n"),
+        out.starts_with("price.py   37 mutants, no test run\n"),
         "{out}"
     );
     let others = |line: u32, a: &str, op: &str, b: &str| -> Vec<String> {
@@ -425,6 +425,9 @@ fn list_prints_the_mutants_and_runs_no_test() {
             "line 6 condition amount > 100 -> False",
             "line 6 boundary amount > 100 -> amount >= 100",
             "line 6 boundary amount > 100 -> amount != 100",
+            "line 6 boundary amount > 100 -> amount == 100",
+            "line 6 boundary amount > 100 -> amount < 100",
+            "line 6 boundary amount > 100 -> amount <= 100",
             "line 6 number 100 -> 100 + 1",
             "line 6 number 100 -> 100 - 1",
             "line 7 return amount - 10 -> None",
@@ -453,7 +456,7 @@ fn list_follows_the_lines_and_the_project_settings() {
     let (code, out, err) = run(&project, &["audit", "price.py", "--list", "--lines", "6"]);
     assert_eq!(code, 0, "{err}");
     assert!(
-        out.starts_with("price.py   5 mutants, no test run\n"),
+        out.starts_with("price.py   8 mutants, no test run\n"),
         "{out}"
     );
     assert!(

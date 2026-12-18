@@ -162,6 +162,9 @@ const TYPES: [&str; 14] = [
 /// raises. The instrumented file imports the runtime under this name.
 const NEVER_RAISED: &str = "_chaos_rt.NeverRaised";
 
+/// Gives back what it gets. Only written into the file, never shown.
+const ITSELF: &str = "_chaos_rt.itself";
+
 /// The built-ins that a call can swap for their partner.
 const PARTNERS: [(&str, &str); 4] = [
     ("any", "all"),
@@ -497,6 +500,7 @@ impl<'a> Finder<'a> {
             place,
             default_value: self.default_value,
             compared: self.compared,
+            written: None,
         });
     }
 
@@ -816,44 +820,47 @@ impl<'a> Finder<'a> {
     }
 
     fn compare(&mut self, expr: &Expr, node: &ast::ExprCompare) {
+        if self.operators > MAX_OPERATORS {
+            self.skip_here(Mutator::Equality, expr.start().to_usize(), TOO_DEEP);
+            return;
+        }
         let mut found = Vec::new();
         for (index, op) in node.ops.iter().enumerate() {
-            // An ordered comparison has a limit and a side. Tests can use the limit itself
-            // and never go past it, so the second change gives up the side: `>=` to `==`.
             let (left, right) = (&node.operands[index], &node.operands[index + 1]);
-            let ordered = !has_no_order(left) && !has_no_order(right);
-            let (mutator, swaps): (Mutator, &[&'static str]) = match op {
-                CmpOp::Lt => (Mutator::Boundary, &["<=", "!="]),
-                CmpOp::LtE => (Mutator::Boundary, &["<", "=="]),
-                CmpOp::Gt => (Mutator::Boundary, &[">=", "!="]),
-                CmpOp::GtE => (Mutator::Boundary, &[">", "=="]),
-                // Tests can use other values on one side only, so each side is let in too,
-                // where the values can have an order.
-                CmpOp::Eq if ordered => (Mutator::Equality, &["!=", ">=", "<="]),
-                CmpOp::NotEq if ordered => (Mutator::Equality, &["==", "<", ">"]),
-                CmpOp::Eq => (Mutator::Equality, &["!="]),
-                CmpOp::NotEq => (Mutator::Equality, &["=="]),
-                CmpOp::Is => (Mutator::Equality, &["is not"]),
-                CmpOp::IsNot => (Mutator::Equality, &["is"]),
-                CmpOp::In => (Mutator::Equality, &["not in"]),
-                CmpOp::NotIn => (Mutator::Equality, &["in"]),
-            };
             let words: Vec<&str> = op.as_str().split(' ').collect();
             let Some(at) = self.operator_between(left.range(), right.range(), &words) else {
                 continue;
             };
-            for &swap in swaps {
-                let replacement = self.splice(expr.range(), &[(at, swap.to_string())]);
-                found.push((mutator, (op.as_str(), swap), replacement));
+            let mutator = match op {
+                CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE => Mutator::Boundary,
+                _ => Mutator::Equality,
+            };
+            for swap in comparisons_for(*op, left, right) {
+                let mut edits = vec![(at, swap.to_string())];
+                let replacement = self.splice(expr.range(), &edits);
+                // Python warns about `is` next to a literal, unless it cannot see it.
+                if swap.starts_with("is") {
+                    for operand in [left, right].into_iter().filter(|e| warns_after_is(e)) {
+                        let (start, end) = (operand.start(), operand.end());
+                        edits.push((TextRange::empty(start), format!("{ITSELF}(")));
+                        edits.push((TextRange::empty(end), ")".to_string()));
+                    }
+                }
+                let written = (edits.len() > 1).then(|| self.splice(expr.range(), &edits));
+                found.push((mutator, (op.as_str(), swap), replacement, written));
             }
         }
         // Among the mutants of one node, the Mutator order decides. The sort is stable,
         // so operators of the same family stay left to right.
         found.sort_by_key(|(mutator, ..)| *mutator);
-        for (mutator, compared, replacement) in found {
+        for (mutator, compared, replacement, written) in found {
+            let before = self.mutants.len();
             self.compared = Some(compared);
             self.emit(mutator, expr.range(), replacement);
             self.compared = None;
+            if let Some(mutant) = self.mutants.get_mut(before) {
+                mutant.written = written;
+            }
         }
     }
 
@@ -1410,17 +1417,52 @@ fn is_type_alias(annotation: &Expr) -> bool {
     is_named(annotation, "TypeAlias")
 }
 
-/// None, True, False, Ellipsis, a list, a dict and a set have no order that a program means.
-fn has_no_order(expr: &Expr) -> bool {
-    matches!(
-        expr,
+/// What takes the place of `op`, the changes that tell most first. An ordered comparison has
+/// a limit and a side. Tests can use the limit itself and never go past it, so the second
+/// change gives up the side: `>=` to `==`. Tests of `==` can use other values on one side
+/// only, so each side is let in too.
+fn comparisons_for(op: CmpOp, left: &Expr, right: &Expr) -> Vec<&'static str> {
+    let all = match op {
+        CmpOp::Lt => ["<=", "!=", "==", ">", ">=", "is", "is not"],
+        CmpOp::LtE => ["<", "==", "!=", ">", ">=", "is", "is not"],
+        CmpOp::Gt => [">=", "!=", "==", "<", "<=", "is", "is not"],
+        CmpOp::GtE => [">", "==", "!=", "<", "<=", "is", "is not"],
+        CmpOp::Eq => ["!=", ">=", "<=", ">", "<", "is", "is not"],
+        CmpOp::NotEq => ["==", "<", ">", "<=", ">=", "is not", "is"],
+        CmpOp::Is => ["is not", "==", "!=", "<", "<=", ">", ">="],
+        CmpOp::IsNot => ["is", "!=", "==", "<", "<=", ">", ">="],
+        CmpOp::In => return vec!["not in"],
+        CmpOp::NotIn => return vec!["in"],
+    };
+    let ordered = all[0].contains(['<', '>']);
+    if left.is_none_literal_expr() || right.is_none_literal_expr() {
+        // There is one `None`, so `==` and `is` are the same, and it has no order.
+        return all[..if ordered { 2 } else { 1 }].to_vec();
+    }
+    // Whether two equal numbers are one object is up to Python, not to the program.
+    // With an `is` that was there already, `is not` is as good.
+    let by_chance = right.is_number_literal_expr() && !matches!(op, CmpOp::Is | CmpOp::IsNot);
+    (all.into_iter())
+        .filter(|swap| !(by_chance && swap.starts_with("is")))
+        .collect()
+}
+
+/// Whether Python can work out this operand of `is` while it compiles, and then warns about
+/// it. Anything but the shapes that cannot be a constant counts.
+fn warns_after_is(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subscript(node) => warns_after_is(&node.value),
         Expr::NoneLiteral(_)
-            | Expr::BooleanLiteral(_)
-            | Expr::EllipsisLiteral(_)
-            | Expr::List(_)
-            | Expr::Dict(_)
-            | Expr::Set(_)
-    )
+        | Expr::BooleanLiteral(_)
+        | Expr::EllipsisLiteral(_)
+        | Expr::Name(_)
+        | Expr::Attribute(_)
+        | Expr::Call(_)
+        | Expr::List(_)
+        | Expr::Dict(_)
+        | Expr::Set(_) => false,
+        _ => true,
+    }
 }
 
 /// The value of a float as it is written, with its sign.
@@ -1844,10 +1886,10 @@ mod tests {
     }
     #[test]
     fn comparison_in_if() {
-        // condition true, condition false, boundary twice, number twice
+        // condition true, condition false, boundary to the five others, number twice
         assert_eq!(
             kinds_on_line("if a < 3:\n    b()\n", 1),
-            [Condition, Condition, Boundary, Boundary, Number, Number]
+            [&[Condition; 2][..], &[Boundary; 5], &[Number; 2]].concat()
         );
     }
     #[test]
@@ -2130,108 +2172,117 @@ mod tests {
     // Comparisons and logic.
 
     #[test]
-    fn boundary_operators_swap() {
-        // The limit itself moves to the other side, and then one whole side does.
-        let table = [
-            ("<", "<=", "!="),
-            ("<=", "<", "=="),
-            (">", ">=", "!="),
-            (">=", ">", "=="),
+    fn every_comparison_becomes_each_of_the_others() {
+        // The order in which an entry shows them: first what tells most.
+        let table: [(&str, Mutator, [&str; 7]); 8] = [
+            ("<", Boundary, ["<=", "!=", "==", ">", ">=", "is", "is not"]),
+            ("<=", Boundary, ["<", "==", "!=", ">", ">=", "is", "is not"]),
+            (">", Boundary, [">=", "!=", "==", "<", "<=", "is", "is not"]),
+            (">=", Boundary, [">", "==", "!=", "<", "<=", "is", "is not"]),
+            ("==", Equality, ["!=", ">=", "<=", ">", "<", "is", "is not"]),
+            ("!=", Equality, ["==", "<", ">", "<=", ">=", "is not", "is"]),
+            ("is", Equality, ["is not", "==", "!=", "<", "<=", ">", ">="]),
+            ("is not", Equality, ["is", "!=", "==", "<", "<=", ">", ">="]),
         ];
-        for (op, limit, side) in table {
-            let original = format!("a {op} b");
-            assert_eq!(
-                pairs(&format!("x = a {op} b\n"), Boundary),
-                [
-                    pair(&original, &format!("a {limit} b")),
-                    pair(&original, &format!("a {side} b"))
-                ]
-            );
-        }
-    }
-    #[test]
-    fn equality_operators_swap() {
-        let table: [(&str, &[&str]); 6] = [
-            ("==", &["!=", ">=", "<="]),
-            ("!=", &["==", "<", ">"]),
-            ("is", &["is not"]),
-            ("is not", &["is"]),
-            ("in", &["not in"]),
-            ("not in", &["in"]),
-        ];
-        for (op, want) in table {
-            let got = pairs(&format!("x = a {op} b\n"), Equality);
-            let want: Vec<_> = want
-                .iter()
-                .map(|to| pair(&format!("a {op} b"), &format!("a {to} b")))
-                .collect();
-            assert_eq!(got, want, "for {op}");
-        }
-    }
-
-    #[test]
-    fn an_equality_gets_no_order_next_to_a_value_without_one() {
-        for value in [
-            "None", "True", "False", "...", "[]", "[1]", "{}", "{1: 2}", "{1}", "(None)",
-        ] {
-            for src in [format!("x = a == {value}\n"), format!("x = {value} == a\n")] {
-                assert_eq!(replacements(&src, Equality).len(), 1, "for {src}");
+        for (op, mutator, want) in table {
+            for right in [
+                "b", "True", "...", "[]", "{1: 2}", "{1}", "'b'", "-1", "(1, 2)",
+            ] {
+                let original = format!("a {op} {right}");
+                let want = want.map(|to| pair(&original, &format!("a {to} {right}")));
+                assert_eq!(pairs(&format!("x = {original}\n"), mutator), want);
             }
         }
-        for value in [
-            "b",
-            "'b'",
-            "b.c",
-            "0",
-            "-1",
-            "f()",
-            "(1, 2)",
-            "[c for c in d]",
+        assert_eq!(replacements("x = a in b\n", Equality), ["a not in b"]);
+        assert_eq!(replacements("x = a not in b\n", Equality), ["a in b"]);
+    }
+    #[test]
+    fn next_to_none_only_the_changes_that_can_differ_are_made() {
+        for (op, to) in [
+            ("==", "!="),
+            ("!=", "=="),
+            ("is", "is not"),
+            ("is not", "is"),
         ] {
-            for src in [format!("x = a != {value}\n"), format!("x = {value} != a\n")] {
-                assert_eq!(replacements(&src, Equality).len(), 3, "for {src}");
+            for (src, want) in [
+                (format!("x = a {op} None\n"), format!("a {to} None")),
+                (format!("x = None {op} a\n"), format!("None {to} a")),
+                (format!("x = a {op} (None)\n"), format!("a {to} (None)")),
+            ] {
+                assert_eq!(replacements(&src, Equality), [want]);
             }
         }
         // In a chain it goes by the two operands of the operator itself.
+        let chain = replacements("x = a == b == None\n", Equality);
+        assert_eq!(chain.len(), 8);
+        assert_eq!(chain[7], "a == b != None");
+    }
+    #[test]
+    fn a_comparison_with_a_number_does_not_become_is() {
         assert_eq!(
-            replacements("x = a == b == None\n", Equality),
-            [
-                "a != b == None",
-                "a >= b == None",
-                "a <= b == None",
-                "a == b != None"
-            ]
+            replacements("x = a == 5\n", Equality),
+            ["a != 5", "a >= 5", "a <= 5", "a > 5", "a < 5"]
         );
+        assert_eq!(replacements("x = a < 0.5\n", Boundary).len(), 5);
+        // Someone meant this one.
+        assert_eq!(replacements("x = a is 5\n", Equality).len(), 7);
+    }
+    #[test]
+    fn is_next_to_a_constant_is_hidden_from_python_which_warns_about_it() {
+        let code = |src: &str, shown: &str| -> String {
+            let all = all(src);
+            let mutant = all.iter().find(|m| m.replacement == shown);
+            mutant.unwrap().code().to_string()
+        };
+        let hidden = "a is _chaos_rt.itself('b')";
+        assert_eq!(code("x = a == 'b'\n", "a is 'b'"), hidden);
+        assert_eq!(code("x = a == 'b'\n", "a != 'b'"), "a != 'b'");
+        let src = "x = (-1) == a < (2, 3)\n";
+        assert_eq!(
+            code(src, "(-1) is a < (2, 3)"),
+            "(_chaos_rt.itself(-1)) is a < (2, 3)"
+        );
+        let hidden = "(-1) == a is not _chaos_rt.itself((2, 3))";
+        assert_eq!(code(src, "(-1) == a is not (2, 3)"), hidden);
+        for plain in ["b", "b.c", "f()", "b[0]", "[]", "{}", "{1}", "True", "..."] {
+            let shown = format!("a is {plain}");
+            assert_eq!(code(&format!("x = a == {plain}\n"), &shown), shown);
+        }
     }
     #[test]
     fn two_word_operators_survive_parentheses_and_line_breaks() {
         assert_eq!(
-            replacements("x = (a) is   not (b)\n", Equality),
-            ["(a) is (b)"]
+            replacements("x = (a) is   not (b)\n", Equality)[0],
+            "(a) is (b)"
         );
         assert_eq!(replacements("x = (a not\n in b)\n", Equality), ["a in b"]);
     }
     #[test]
     fn comparison_chain_changes_one_operator_at_a_time() {
+        let changed = |at: usize| {
+            ["<=", "!=", "==", ">", ">=", "is", "is not"].map(|to| {
+                let ops = if at == 0 { [to, "<"] } else { ["<", to] };
+                format!("a {} b {} c", ops[0], ops[1])
+            })
+        };
         assert_eq!(
-            pairs("x = a < b < c\n", Boundary),
-            [
-                pair("a < b < c", "a <= b < c"),
-                pair("a < b < c", "a != b < c"),
-                pair("a < b < c", "a < b <= c"),
-                pair("a < b < c", "a < b != c")
-            ]
+            replacements("x = a < b < c\n", Boundary),
+            [changed(0), changed(1)].concat()
         );
     }
     #[test]
     fn mixed_chain_mutates_each_family_by_its_own_rule() {
-        assert_eq!(
-            replacements("x = a < b == c\n", Boundary),
-            ["a <= b == c", "a != b == c"]
+        let boundary = replacements("x = a < b == c\n", Boundary);
+        assert_eq!(boundary.len(), 7);
+        assert!(
+            boundary.iter().all(|r| r.ends_with("b == c")),
+            "{boundary:?}"
         );
-        assert_eq!(
-            replacements("x = a < b == c\n", Equality),
-            ["a < b != c", "a < b >= c", "a < b <= c"]
+        let equality = replacements("x = a < b == c\n", Equality);
+        assert_eq!(equality.len(), 7);
+        assert!(
+            equality.iter().all(|r| r.starts_with("a < b")),
+            "{equality:?}"
         );
     }
     #[test]
@@ -2601,7 +2652,11 @@ mod tests {
             for operand in ["x", "abs(v)", "a[0]", "(end - start)", "x ** y"] {
                 let original = format!("{op}{operand}");
                 let dropped = operand.trim_start_matches('(').trim_end_matches(')');
-                let dropped = if operand.starts_with('(') { dropped } else { operand };
+                let dropped = if operand.starts_with('(') {
+                    dropped
+                } else {
+                    operand
+                };
                 let mut expected: Vec<_> = others
                     .iter()
                     .map(|other| pair(&original, &format!("{other}{operand}")))
@@ -2941,8 +2996,8 @@ mod tests {
             ["a in b"]
         );
         assert_eq!(
-            replacements("x = (a is  # why\n  not b)\n", Equality),
-            ["a is b"]
+            replacements("x = (a is  # why\n  not b)\n", Equality)[0],
+            "a is b"
         );
         assert_eq!(
             normalise(&replacements("x = (a and  # why\n  b)\n", Logic)[0]),
@@ -3150,7 +3205,7 @@ mod tests {
             .into_iter()
             .map(|m| m.mutator)
             .collect();
-        assert_eq!(order, [Boundary, Boundary, Equality, Equality, Equality]);
+        assert_eq!(order, [[Boundary; 7], [Equality; 7]].concat());
         // Outer before inner wins over mutator order: Return is declared after Arithmetic.
         let order: Vec<Mutator> = all("def f(a, b):\n    x = a\n    return a + b\n")
             .into_iter()

@@ -169,9 +169,9 @@ fn switch(span: Span, chain: &[&Mutant]) -> Edit {
     )];
     for (index, m) in chain.iter().enumerate() {
         close.push(if m.mutator == Mutator::Call {
-            m.replacement.clone()
+            m.code().to_string()
         } else {
-            format!("({})", m.replacement)
+            format!("({})", m.code())
         });
         if index + 1 < chain.len() {
             close.push(format!(" if _chaos_rt.on({}) else ", m.id));
@@ -196,7 +196,7 @@ fn statement_edit(source: &str, m: &Mutant) -> Option<Edit> {
             layer: Layer::Assignment,
             open: vec![
                 format!("if _chaos_rt.on({id}): "),
-                m.replacement.clone(),
+                m.code().to_string(),
                 format!("\n{}else: ", indentation(source, statement.start)),
             ],
             close: Vec::new(),
@@ -375,7 +375,7 @@ impl Fields {
                 };
                 let text = &source[field.span.start..field.span.end];
                 // A field that already has one of these only runs on newer versions.
-                let adds = |part: &str| m.replacement.contains(part) && !text.contains(part);
+                let adds = |part: &str| m.code().contains(part) && !text.contains(part);
                 let one_line = quote.len() == 1;
                 (adds("\\") || adds("#") || adds(quote) || one_line && adds("\n"))
                     .then_some(OLD_F_STRING)
