@@ -188,7 +188,7 @@ def chaos_problems(report, expected_test_files):
         found.append(f"{report['survivors_hidden']} survivors are hidden by a limit")
     if report["sandbox_left_behind"]:
         found.append(f"Chaos left a sandbox behind: {report['sandbox_left_behind']}")
-    if len(report["survivors"]) != report["survived"]:
+    if len(each_survivor(report)) != report["survived"]:
         found.append("the survivors listed are not as many as the survived count")
     if len(report.get("not_reached_mutants", [])) != report["not_reached"]:
         found.append("the not reached mutants listed are not as many as the not reached count")
@@ -213,6 +213,16 @@ def cosmic_problems(mutants):
     elif not any(m["verdict"] in ("killed", "timed_out") for m in mutants):
         found.append("nothing was caught: the tests may not load the changed copy")
     return found
+
+
+def each_survivor(report):
+    """The survivors of a Chaos report one by one. An entry there holds every change that
+    survived at one place."""
+    return [
+        {**{k: v for k, v in entry.items() if k != "replacements"}, "replacement": replacement}
+        for entry in report["survivors"]
+        for replacement in entry["replacements"]
+    ]
 
 
 def chaos_survivor_id(survivor):
@@ -669,7 +679,7 @@ def run_chaos(args, work, use_git):
             return run
         run["report"] = report
         run["counts"] = chaos_counts(report)
-        run["survivors"] = report["survivors"]
+        run["survivors"] = each_survivor(report)
         run["not_reached_mutants"] = report.get("not_reached_mutants", [])
         run["problems"] += chaos_problems(report, expected)
         return run
@@ -690,7 +700,7 @@ def summarize_probe(report):
         "not_reached": report["not_reached"],
         "skipped": report["not_scored"]["total"],
         "skipped_reasons": report["not_scored"]["reasons"],
-        "survivors": report["survivors"],
+        "survivors": each_survivor(report),
         "not_reached_mutants": report.get("not_reached_mutants", []),
     }
 

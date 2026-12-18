@@ -232,7 +232,9 @@ async fn audit_returns_text_and_structured_data() {
         "{text}"
     );
     assert_eq!(data["survivors"].as_array().unwrap().len(), 1);
-    assert_eq!(number("survivors_hidden"), number("survived") - 1);
+    // The first entry holds every change of that comparison that survived.
+    assert_eq!(data["survivors"][0]["replacements"][0], "amount >= 100");
+    assert!(number("survivors_hidden") > 0);
     assert_eq!(project.sandboxes(), 0);
 }
 

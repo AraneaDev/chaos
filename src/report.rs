@@ -169,9 +169,10 @@ pub struct Report {
     pub warm_off: Option<String>,
     /// Packages that the process for those sessions did not import ahead.
     pub warm_left_out: Vec<String>,
-    /// The survivors that are shown, worst first.
+    /// The places with survivors that are shown, worst first. One entry can hold several of
+    /// the mutants that `survived` counts.
     pub survivors: Vec<Survivor>,
-    /// Survivors that are not in `survivors`, because of `max_survivors`.
+    /// Entries that are not in `survivors`, because of `max_survivors`.
     pub survivors_hidden: usize,
     /// The mutants no test reaches, by line. One entry for each of `not_reached`. They are
     /// not in the text, which only counts them.
@@ -208,14 +209,17 @@ pub struct ReasonCount {
     pub count: usize,
 }
 
+/// One place in the file and one kind of change, with every change there that survived.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Survivor {
     pub line: u32,
     pub function: String,
     pub mutator: Mutator,
     pub original: String,
-    pub replacement: String,
-    pub hint: String,
+    /// One for each mutant that survived here.
+    pub replacements: Vec<String>,
+    /// What the tests lack. Fewer than `replacements` when changes share a hint.
+    pub hints: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -257,7 +261,7 @@ impl Report {
             count(SWITCH, l.reason);
         }
         let (mut killed, mut timed_out, mut survived, mut not_reached) = (0, 0, 0, 0);
-        let mut missed: Vec<(&Mutant, usize)> = Vec::new();
+        let mut missed: Vec<&Mutant> = Vec::new();
         let mut unreached: Vec<&Mutant> = Vec::new();
         let by_id: BTreeMap<u32, &Mutant> = facts.mutants.iter().map(|m| (m.id, m)).collect();
         for (id, outcome) in outcomes {
@@ -268,11 +272,9 @@ impl Report {
                     not_reached += 1;
                     unreached.extend(by_id.get(id));
                 }
-                Outcome::Survived { tests_run } => {
+                Outcome::Survived { .. } => {
                     survived += 1;
-                    if let Some(m) = by_id.get(id) {
-                        missed.push((m, *tests_run));
-                    }
+                    missed.extend(by_id.get(id));
                 }
                 // Already counted from `left_out`, with its own reason.
                 Outcome::NotMeasured { .. } if left_out.contains(id) => {}
@@ -303,19 +305,9 @@ impl Report {
             not_run: of_kind(NOT_RUN),
             reasons,
         };
-        missed.sort_by_key(|(m, _)| (rank(m.mutator), m.line, m.column, m.id));
-        let shown = missed.len().min(facts.max_survivors);
-        let survivors = missed[..shown]
-            .iter()
-            .map(|(m, _)| Survivor {
-                line: m.line,
-                function: m.function.clone(),
-                mutator: m.mutator,
-                original: m.original.clone(),
-                replacement: m.replacement.clone(),
-                hint: hint_of(m).to_string(),
-            })
-            .collect();
+        let mut survivors = entries(missed);
+        let survivors_hidden = survivors.len().saturating_sub(facts.max_survivors);
+        survivors.truncate(facts.max_survivors);
         unreached.sort_by_key(|m| (m.line, m.column, m.id));
         let not_reached_mutants = unreached
             .iter()
@@ -357,7 +349,7 @@ impl Report {
             warm_off: results.and_then(|r| r.warm_off.map(str::to_string)),
             warm_left_out: results.map_or_else(Vec::new, |r| r.warm_left_out.clone()),
             survivors,
-            survivors_hidden: survived.saturating_sub(shown),
+            survivors_hidden,
             not_reached_mutants,
             sandbox_left_behind: None,
             notes: vec![],
@@ -522,10 +514,11 @@ impl Report {
             return;
         }
         let shown = self.survivors.len();
+        let places = shown + self.survivors_hidden;
+        let word = if places == 1 { "place" } else { "places" };
         let _ = write!(
             out,
-            "\nSurvived, worst first ({shown} of {}):\n",
-            self.survived
+            "\nSurvived, worst first ({shown} of {places} {word}):\n"
         );
         let lines: Vec<String> = self
             .survivors
@@ -539,17 +532,48 @@ impl Report {
         );
         let w_kind = width(|s| name(s.mutator).len());
         for (s, line) in self.survivors.iter().zip(&lines) {
-            let _ = writeln!(
-                out,
-                " {line:<w_line$}  {:<w_fn$}   {:<w_kind$}   {}  ->  {}",
+            let start = format!(
+                " {line:<w_line$}  {:<w_fn$}   {:<w_kind$}   {}",
                 s.function,
                 name(s.mutator),
-                s.original,
-                s.replacement
+                s.original
             );
-            let _ = writeln!(out, "          {}", s.hint);
+            // The first change stands behind the original, the others below it.
+            let below = " ".repeat(start.chars().count());
+            for (index, replacement) in s.replacements.iter().enumerate() {
+                let before = if index == 0 { &start } else { &below };
+                let _ = writeln!(out, "{before}  ->  {replacement}");
+            }
+            for hint in &s.hints {
+                let _ = writeln!(out, "          {hint}");
+            }
         }
     }
+}
+
+/// The survivors as entries, worst first: one for each place and mutator.
+fn entries(mut missed: Vec<&Mutant>) -> Vec<Survivor> {
+    let place = |m: &Mutant| (rank(m.mutator), m.line, m.column, m.span.start, m.span.end);
+    missed.sort_by_key(|m| (place(m), m.id));
+    missed
+        .chunk_by(|a, b| place(a) == place(b))
+        .map(|here| {
+            let mut hints: Vec<String> = Vec::new();
+            for hint in here.iter().map(|m| hint_of(m)) {
+                if !hints.iter().any(|h| h == hint) {
+                    hints.push(hint.to_string());
+                }
+            }
+            Survivor {
+                line: here[0].line,
+                function: here[0].function.clone(),
+                mutator: here[0].mutator,
+                original: here[0].original.clone(),
+                replacements: here.iter().map(|m| m.replacement.clone()).collect(),
+                hints,
+            }
+        })
+        .collect()
 }
 
 /// The text of `chaos audit --list`: every mutant an audit would make, in id order.
@@ -614,8 +638,8 @@ mod tests {
             function: "apply_discount".into(),
             mutator,
             original: original.into(),
-            replacement: replacement.into(),
-            hint: hint(mutator).into(),
+            replacements: vec![replacement.into()],
+            hints: vec![hint(mutator).into()],
         }
     }
 
@@ -800,7 +824,7 @@ src/pricing.py   score 78   62 mutants   21s
 7 not scored: 7 could not be switched. String mutations are off.
 Used 3 test files. 12 more can load this file and were not used.
 
-Survived, worst first (10 of 10):
+Survived, worst first (10 of 10 places):
  line 42  apply_discount   boundary   total > 100  ->  total >= 100
           No test uses a value exactly on this limit.
 ",
@@ -867,7 +891,11 @@ Survived, worst first (10 of 10):
         report.survived = 34;
         report.survivors = vec![survivor(1, Mutator::Number, "1", "2"); 20];
         report.survivors_hidden = 14;
-        assert!(report.text().contains("Survived, worst first (20 of 34):"));
+        assert!(
+            report
+                .text()
+                .contains("Survived, worst first (20 of 34 places):")
+        );
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["survivors_hidden"], 14);
         assert_eq!(json["survived"], 34);
@@ -1000,6 +1028,93 @@ Survived, worst first (10 of 10):
         let lines: Vec<u32> = report.survivors.iter().map(|s| s.line).collect();
         assert_eq!(lines, [3, 9]);
         assert_eq!(report.survivors_hidden, 1);
+    }
+
+    /// The report of an audit of `source` in which every mutant has survived.
+    fn all_survived(source: &str, max_survivors: usize) -> Report {
+        let found = find_mutants(source, &FindOptions::default()).unwrap();
+        let outcomes = (found.mutants.iter())
+            .map(|m| (m.id, Outcome::Survived { tests_run: 1 }))
+            .collect();
+        Report::build(&Facts {
+            file: "a.py".into(),
+            seconds: 1,
+            strings: true,
+            lines: None,
+            max_survivors,
+            mutants: &found.mutants,
+            skipped: &found.skipped,
+            left_out: &[],
+            results: Some(&Results {
+                outcomes,
+                tests_used: 1,
+                files_used: 1,
+                files_left_out: 0,
+                other_files_not_tried: 0,
+                unreliable_tests: Vec::new(),
+                no_test_loads_file: false,
+                still_running: None,
+                partial: false,
+                workers: 1,
+                one_worker_reason: None,
+                confirm_jobs: 0,
+                warm_sessions: 0,
+                warm_lanes: 0,
+                warm_off: None,
+                warm_left_out: Vec::new(),
+            }),
+        })
+    }
+
+    #[test]
+    fn survivors_of_one_mutator_at_one_place_are_one_entry() {
+        let report = all_survived("x = 5 + 5\n", 20);
+        let numbers: Vec<&Survivor> = (report.survivors.iter())
+            .filter(|s| s.mutator == Mutator::Number)
+            .collect();
+        // Two numbers on one line are two places, with two changes each.
+        assert_eq!(numbers.len(), 2);
+        for entry in &numbers {
+            assert_eq!(entry.replacements, ["5 + 1", "5 - 1"]);
+            assert_eq!(entry.hints, [hint(Mutator::Number)]);
+        }
+        // Every mutant still counts, one by one.
+        let listed: usize = report.survivors.iter().map(|s| s.replacements.len()).sum();
+        assert_eq!(report.survived, listed);
+        assert_eq!(report.mutants, listed);
+        assert!(report.survivors.len() < listed);
+        assert_eq!(report.score, Some(0));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["survivors"][1]["replacements"][1], "5 - 1");
+    }
+
+    #[test]
+    fn an_entry_puts_each_change_on_its_own_line_and_each_hint_once() {
+        let report = all_survived("x = a > b\n", 1);
+        assert_eq!(report.survivors_hidden, 0);
+        let boundary = &report.survivors[0];
+        assert!(boundary.replacements.len() > 1);
+        let text = report.text();
+        let start = " line 1  <module>   boundary   a > b";
+        assert!(text.contains(&format!("{start}  ->  a >= b\n")), "{text}");
+        for other in &boundary.replacements[1..] {
+            let below = format!("\n{}  ->  {other}\n", " ".repeat(start.len()));
+            assert!(text.contains(&below), "{text}");
+        }
+        for hint in &boundary.hints {
+            assert_eq!(text.matches(hint.as_str()).count(), 1, "{text}");
+        }
+        assert!(text.contains("worst first (1 of 1 place):"), "{text}");
+    }
+
+    #[test]
+    fn the_limit_on_survivors_counts_entries() {
+        let all = all_survived("x = a > 5\n", 20);
+        assert_eq!(all.survivors.len(), 2, "the comparison and the number");
+        let one = all_survived("x = a > 5\n", 1);
+        assert_eq!(one.survivors, all.survivors[..1]);
+        assert_eq!((one.survivors_hidden, one.survived), (1, all.survived));
+        assert!(one.text().contains("worst first (1 of 2 places):"));
     }
 
     #[test]

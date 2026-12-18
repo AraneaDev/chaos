@@ -98,12 +98,15 @@ fn json_has_the_same_numbers() {
         text.contains(&format!("   {} mutants   ", number("mutants"))),
         "{text}"
     );
-    // Only one survivor is shown, and the others are counted.
+    // Only one entry is shown, and the others are counted.
     let shown = json["survivors"].as_array().unwrap().len() as u64;
     assert_eq!(shown, 1);
-    assert_eq!(number("survivors_hidden"), number("survived") - shown);
+    assert!(number("survivors_hidden") > 0);
     assert!(
-        text.contains(&format!("({shown} of {})", number("survived"))),
+        text.contains(&format!(
+            "({shown} of {} places)",
+            shown + number("survivors_hidden")
+        )),
         "{text}"
     );
     assert_eq!(
@@ -496,14 +499,22 @@ fn a_cap_on_survivors_says_how_many_there_are() {
     let project = Project::priced();
     let (code, all, err) = run(&project, &["audit", "price.py", "--json"]);
     assert_eq!(code, 0, "{err}");
-    let survived = serde_json::from_str::<serde_json::Value>(&all).unwrap()["survived"]
-        .as_u64()
-        .unwrap();
-    assert!(survived > 1);
+    let all = serde_json::from_str::<serde_json::Value>(&all).unwrap();
+    let entries = all["survivors"].as_array().unwrap();
+    assert!(entries.len() > 1);
+    // Every survivor is in one of the entries, and they are not one entry each.
+    let listed: usize = (entries.iter())
+        .map(|e| e["replacements"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(listed as u64, all["survived"].as_u64().unwrap());
+    assert!(entries.len() < listed);
     let (code, out, err) = run(&project, &["audit", "price.py", "--max-survivors", "1"]);
     assert_eq!(code, 0, "{err}");
     assert!(
-        out.contains(&format!("Survived, worst first (1 of {survived}):")),
+        out.contains(&format!(
+            "Survived, worst first (1 of {} places):",
+            entries.len()
+        )),
         "{out}"
     );
 }

@@ -52,7 +52,7 @@ struct AuditInput {
     lines: Option<Lines>,
     /// Also change string literals. Off unless chaos.toml turns it on.
     strings: Option<bool>,
-    /// Show at most this many survivors.
+    /// Show at most this many places with survivors. One place can have several changes.
     max_survivors: Option<usize>,
     /// Stop after this many seconds, 1 to 86400, for the whole audit. It starts when the
     /// audit starts, not while the call waits for an audit that is already running.

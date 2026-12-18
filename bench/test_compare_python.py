@@ -84,7 +84,7 @@ class ChaosReports(unittest.TestCase):
             "strings": False, "test_files_used": 2, "test_files_left_out": 0,
             "test_files_not_tried": 0, "no_test_loads_file": False, "partial": False,
             "stopped_at_time_limit": False, "workers": 1, "survivors_hidden": 0,
-            "sandbox_left_behind": None, "survivors": [{}, {}], "not_reached_mutants": [{}],
+            "sandbox_left_behind": None, "survivors": [{"replacements": ["a", "b"]}], "not_reached_mutants": [{}],
         }  # fmt: skip
         return {**base, **changes}
 
@@ -95,6 +95,12 @@ class ChaosReports(unittest.TestCase):
         self.assertEqual((counts["caught"], counts["survived"]), (13, 3))
         self.assertEqual(counts["skipped"], 4)
         self.assertAlmostEqual(counts["skipped_share"], 0.2)
+
+    def test_an_entry_with_several_changes_is_several_survivors(self):
+        entry = {"line": 3, "mutator": "number", "original": "1", "replacements": ["2", "0"], "hints": ["h"]}
+        one_by_one = cp.each_survivor(self.report(survivors=[entry]))
+        self.assertEqual([s["replacement"] for s in one_by_one], ["2", "0"])
+        self.assertEqual([cp.chaos_survivor_id(s)[:2] for s in one_by_one], [(3, "number")] * 2)
 
     def test_counts_that_do_not_add_up_are_a_problem(self):
         problems = cp.chaos_problems(self.report(mutants=21), 2)

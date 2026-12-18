@@ -25,10 +25,10 @@ chaos audit <file> --list [--lines 10-40] [--strings | --no-strings]
 
 - `--lines 10-40` only changes code on those lines. `--lines 12` is one line.
 - `--strings` also changes string literals. They are left alone by default, because most of those changes are noise. `--no-strings` leaves them alone also when `chaos.toml` says `strings = true`.
-- `--max-survivors N` shows at most N survivors. The rest are counted.
+- `--max-survivors N` shows at most N places with survivors. The rest are counted. Changes of one kind at one place that survived are one entry.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
 - `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit. Nothing is copied and no test runs.
-- `--json` prints the same numbers as structured output. It also lists the mutants that no test reaches (`not_reached_mutants`, with line, function, mutator and the change), which the text only counts.
+- `--json` prints the same numbers as structured output, with the changes of an entry in `replacements`. It also lists the mutants that no test reaches (`not_reached_mutants`, with line, function, mutator and the change), which the text only counts.
 
 Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends, and the copy stays until the next audit.
 
@@ -41,16 +41,15 @@ price.py   score 78   14 mutants   1s
 String mutations are off.
 Used 1 test file.
 
-Survived, worst first (3 of 3):
+Survived, worst first (2 of 2 places):
  line 6  discount   boundary   amount > 100  ->  amount >= 100
           No test uses a value exactly on this limit.
  line 6  discount   number     100  ->  100 + 1
-          No test depends on this exact number.
- line 6  discount   number     100  ->  100 - 1
+                                    ->  100 - 1
           No test depends on this exact number.
 ```
 
-The score is caught divided by caught plus missed, rounded down, so 100 means nothing was missed. Caught is killed plus timed out. Missed is survived plus not reached by any test. Mutants that could not be switched, were not measured or were not run are not scored, and the report counts them. A file with nothing to score has no score. A file that no test loads scores 0 and the report says so.
+The score is caught divided by caught plus missed, rounded down, so 100 means nothing was missed. It counts every change by itself, also where the report shows several as one entry. Caught is killed plus timed out. Missed is survived plus not reached by any test. Mutants that could not be switched, were not measured or were not run are not scored, and the report counts them. A file with nothing to score has no score. A file that no test loads scores 0 and the report says so.
 
 The report only claims what was measured. When some test files were not tried, it says how many instead of saying "not reached by any test". When the time limit stops the audit, the report is marked partial and the score covers only what ran.
 
@@ -77,10 +76,10 @@ The tool is called `audit`. Its inputs use the same limits as the command line:
 | `file` | The Python file to audit. Required. |
 | `lines` | `{"start": 10, "end": 40}`. Both start at 1, and `end` is not before `start`. |
 | `strings` | Also change string literals. |
-| `maxSurvivors` | Show at most this many survivors. |
+| `maxSurvivors` | Show at most this many places with survivors. |
 | `timeLimit` | Seconds for the whole audit, 1 to 86400. |
 
-Inputs that are left out come from the project's `chaos.toml`, else the defaults: no string changes, 20 survivors, 300 seconds. Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
+Inputs that are left out come from the project's `chaos.toml`, else the defaults: no string changes, 20 places with survivors, 300 seconds. Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
 
 - Calls run one after the other. A call that waits for another one does not use up its `timeLimit` while it waits.
 - Progress is sent when the client asks for it with a progress token, at most four times a second.
@@ -100,7 +99,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `time_limit` | Seconds for the whole audit, 1 to 86400 | 300 |
 | `workers` | At most how many mutants are tested at once; free memory and cores can lower it | chosen from free memory and cores |
 | `memory_limit` | Megabytes that all workers together may use, which limits how many run at once | none |
-| `max_survivors` | How many survivors are shown | 20 |
+| `max_survivors` | How many places with survivors are shown | 20 |
 | `runner` | The test runner; only `"pytest"` is accepted | `"pytest"` |
 | `python` | The interpreter that runs the tests | see below |
 
