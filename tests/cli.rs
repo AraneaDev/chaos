@@ -381,6 +381,80 @@ fn lines_limit_the_mutants() {
     assert_eq!(json["lines"]["to"], 2);
 }
 
+/// The rows of a `--list` output, with the runs of spaces that align them as one.
+fn listed(text: &str) -> Vec<String> {
+    text.lines()
+        .skip(1)
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+#[test]
+fn list_prints_the_mutants_and_runs_no_test() {
+    let project = Project::priced();
+    // A suite that fails would stop an audit, so a list that works ran none of it.
+    project.write(
+        "tests/test_price.py",
+        "def test_fails():\n    assert False\n",
+    );
+    let (code, out, err) = run(&project, &["audit", "price.py", "--list"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("price.py   11 mutants, no test run\n"),
+        "{out}"
+    );
+    assert_eq!(
+        listed(&out),
+        [
+            "line 2 return a + b -> None",
+            "line 2 arithmetic a + b -> a - b",
+            "line 6 block if amount > 100: return amount - 10 ... -> return None",
+            "line 6 condition amount > 100 -> True",
+            "line 6 condition amount > 100 -> False",
+            "line 6 boundary amount > 100 -> amount >= 100",
+            "line 6 number 100 -> 100 + 1",
+            "line 7 return amount - 10 -> None",
+            "line 7 arithmetic amount - 10 -> amount + 10",
+            "line 7 number 10 -> 10 + 1",
+            "line 8 return amount -> None",
+        ]
+    );
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[test]
+fn list_follows_the_lines_and_the_project_settings() {
+    let project = Project::priced();
+    project.write(
+        "chaos.toml",
+        &format!(
+            "python = {:?}\nmutations_off = [\"number\"]\n",
+            common::python().display().to_string()
+        ),
+    );
+    let (code, out, err) = run(&project, &["audit", "price.py", "--list", "--lines", "6"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("price.py   4 mutants, no test run\n"),
+        "{out}"
+    );
+    assert!(
+        listed(&out).iter().all(|row| row.starts_with("line 6 ")),
+        "{out}"
+    );
+    assert!(!out.contains("number"), "{out}");
+}
+
+#[test]
+fn list_cannot_be_combined_with_what_only_a_run_has() {
+    let project = Project::priced();
+    for flag in ["--json", "--max-survivors=3", "--time-limit=9"] {
+        let (code, out, err) = run(&project, &["audit", "price.py", "--list", flag]);
+        assert_eq!(code, 1, "{flag}: {out}");
+        assert!(err.contains("--list"), "{flag}: {err}");
+    }
+}
+
 #[test]
 fn a_flag_without_its_value_is_refused() {
     let project = Project::priced();

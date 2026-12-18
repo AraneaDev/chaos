@@ -20,12 +20,14 @@ Chaos supports Linux and macOS, Python 3.11 and newer, and pytest 9. Other versi
 
 ```text
 chaos audit <file> [--lines 10-40] [--strings | --no-strings] [--max-survivors N] [--time-limit SECONDS] [--json]
+chaos audit <file> --list [--lines 10-40] [--strings | --no-strings]
 ```
 
 - `--lines 10-40` only changes code on those lines. `--lines 12` is one line.
 - `--strings` also changes string literals. They are left alone by default, because most of those changes are noise. `--no-strings` leaves them alone also when `chaos.toml` says `strings = true`.
 - `--max-survivors N` shows at most N survivors. The rest are counted.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
+- `--list` only prints the mutants an audit would make: line, kind of change, the original and what it becomes. Nothing is copied and no test runs.
 - `--json` prints the same numbers as structured output. It also lists the mutants that no test reaches (`not_reached_mutants`, with line, function, mutator and the change), which the text only counts.
 
 Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends, and the copy stays until the next audit.

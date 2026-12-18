@@ -2,9 +2,10 @@
 //! instrument, select, test, report. It prints nothing, so a command and a tool can both
 //! use it.
 
-use crate::config::{UserSettings, load_settings};
+use crate::config::{Settings, UserSettings, load_settings};
+use crate::mutant::{Mutant, Skipped};
 use crate::project::{SetupError, locate, open_project};
-use crate::python::find::{FindError, FindOptions, find_mutants};
+use crate::python::find::{FindError, FindOptions, Found, find_mutants};
 use crate::python::instrument::{DecodeError, decode_source, instrument};
 use crate::python::parse::NoStack;
 use crate::python::select::select_tests;
@@ -12,7 +13,7 @@ use crate::report::{Facts, LineRange, Report};
 use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, test_mutants};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -105,6 +106,65 @@ impl AuditError {
     }
 }
 
+/// The mutants an audit of a file would make, found the same way, with nothing copied or run.
+#[derive(Debug)]
+pub struct Listing {
+    /// The file as the report names it, relative to the project.
+    pub file: String,
+    pub mutants: Vec<Mutant>,
+    pub skipped: Vec<Skipped>,
+}
+
+/// What `chaos audit --list` shows. Settings come from `chaos.toml` like for an audit, but
+/// no interpreter is looked for, because nothing runs.
+pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, AuditError> {
+    let location = locate(&request.file, user)?;
+    let mut settings = load_settings(&location.root)?;
+    if let Some(strings) = request.strings {
+        settings.strings = strings;
+    }
+    let (_, found) = read_and_find(&location.file, &settings, request.lines.clone())?;
+    Ok(Listing {
+        file: shown_name(&location.file, &location.root),
+        mutants: found.mutants,
+        skipped: found.skipped,
+    })
+}
+
+fn shown_name(file: &Path, root: &Path) -> String {
+    file.strip_prefix(root)
+        .unwrap_or(file)
+        .display()
+        .to_string()
+}
+
+/// Reads the file and finds its mutants, the one way both an audit and a list do it.
+fn read_and_find(
+    file: &Path,
+    settings: &Settings,
+    lines: Option<RangeInclusive<u32>>,
+) -> Result<(String, Found), AuditError> {
+    let bytes = std::fs::read(file).map_err(|source| AuditError::Read {
+        file: file.to_path_buf(),
+        source,
+    })?;
+    let source = decode_source(&bytes).map_err(|error| AuditError::Decode {
+        file: file.to_path_buf(),
+        error,
+    })?;
+    let options = FindOptions {
+        strings: settings.strings,
+        off: settings.mutations_off.clone(),
+        lines,
+        number_defaults: NUMBER_DEFAULTS,
+    };
+    let found = find_mutants(&source, &options).map_err(|error| AuditError::Find {
+        file: file.to_path_buf(),
+        error,
+    })?;
+    Ok((source, found))
+}
+
 pub async fn audit(
     request: AuditRequest,
     user: &UserSettings,
@@ -149,32 +209,10 @@ async fn audit_located(
     })
     .await??;
     notes.clone_from(&project.notes);
-    let bytes = std::fs::read(&project.file).map_err(|source| AuditError::Read {
-        file: project.file.clone(),
-        source,
-    })?;
-    let source = decode_source(&bytes).map_err(|error| AuditError::Decode {
-        file: project.file.clone(),
-        error,
-    })?;
-    let options = FindOptions {
-        strings: settings.strings,
-        off: settings.mutations_off.clone(),
-        lines: request.lines.clone(),
-        number_defaults: NUMBER_DEFAULTS,
-    };
-    let found = find_mutants(&source, &options).map_err(|error| AuditError::Find {
-        file: project.file.clone(),
-        error,
-    })?;
+    let (source, found) = read_and_find(&project.file, &settings, request.lines.clone())?;
     check(&stop)?;
 
-    let shown = project
-        .file
-        .strip_prefix(&project.root)
-        .unwrap_or(&project.file)
-        .display()
-        .to_string();
+    let shown = shown_name(&project.file, &project.root);
     let lines = request.lines.as_ref().map(|r| LineRange {
         from: *r.start(),
         to: *r.end(),

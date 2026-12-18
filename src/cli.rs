@@ -1,8 +1,9 @@
 //! `chaos audit`: reads the arguments, shows progress and prints the report. The audit
 //! itself is in `audit.rs`.
 
-use crate::audit::{AuditError, AuditRequest, audit, line_range, time_limit};
-use crate::config::load_user_settings;
+use crate::audit::{AuditError, AuditRequest, audit, line_range, list, time_limit};
+use crate::config::{UserSettings, load_user_settings};
+use crate::report::list_text;
 use crate::schedule::Progress;
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
@@ -51,6 +52,9 @@ struct AuditArgs {
     /// Print the report as JSON
     #[arg(long)]
     json: bool,
+    /// Only print the mutants the audit would make; no test runs
+    #[arg(long, conflicts_with_all = ["json", "max_survivors", "time_limit"])]
+    list: bool,
 }
 
 fn parse_lines(text: &str) -> Result<RangeInclusive<u32>, String> {
@@ -132,6 +136,9 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
         Ok(user) => user,
         Err(error) => return fail(&error.to_string()),
     };
+    if args.list {
+        return run_list(args, &user);
+    }
     // Ctrl-C, SIGTERM and SIGHUP end the audit the same way, so the copy is deleted either
     // way. A closed terminal sends SIGHUP.
     let stop = CancellationToken::new();
@@ -161,17 +168,8 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
         }
     });
 
-    let request = AuditRequest {
-        file: args.file,
-        lines: args.lines,
-        strings: match (args.strings, args.no_strings) {
-            (true, _) => Some(true),
-            (_, true) => Some(false),
-            _ => None,
-        },
-        max_survivors: args.max_survivors,
-        time_limit: args.time_limit,
-    };
+    let json = args.json;
+    let request = request_of(args);
     let show = std::io::stderr().is_terminal();
     let result = audit(request, &user, stop, |progress: Progress| {
         if show {
@@ -188,7 +186,7 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
             for note in &report.notes {
                 eprintln!("chaos: {note}");
             }
-            let text = if args.json {
+            let text = if json {
                 match serde_json::to_string_pretty(&report) {
                     Ok(json) => json + "\n",
                     Err(error) => {
@@ -211,5 +209,32 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
             fail(&error.to_string())
         }
         Err(error) => fail(&error.to_string()),
+    }
+}
+
+fn request_of(args: AuditArgs) -> AuditRequest {
+    AuditRequest {
+        file: args.file,
+        lines: args.lines,
+        strings: match (args.strings, args.no_strings) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        },
+        max_survivors: args.max_survivors,
+        time_limit: args.time_limit,
+    }
+}
+
+fn run_list(args: AuditArgs, user: &UserSettings) -> ExitCode {
+    let listing = match list(&request_of(args), user) {
+        Ok(listing) => listing,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let text = list_text(&listing.file, &listing.mutants, &listing.skipped);
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&format!("cannot write the list: {error}")),
     }
 }

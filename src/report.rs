@@ -528,6 +528,40 @@ impl Report {
     }
 }
 
+/// The text of `chaos audit --list`: every mutant an audit would make, in id order.
+pub fn list_text(file: &str, mutants: &[Mutant], skipped: &[Skipped]) -> String {
+    let word = if mutants.len() == 1 {
+        "mutant"
+    } else {
+        "mutants"
+    };
+    let mut out = format!("{file}   {} {word}, no test run\n", mutants.len());
+    let lines: Vec<String> = mutants.iter().map(|m| format!("line {}", m.line)).collect();
+    let w_line = lines.iter().map(String::len).max().unwrap_or(0);
+    let w_kind = mutants
+        .iter()
+        .map(|m| name(m.mutator).len())
+        .max()
+        .unwrap_or(0);
+    for (m, line) in mutants.iter().zip(&lines) {
+        let _ = writeln!(
+            out,
+            " {line:<w_line$}  {:<w_kind$}   {}  ->  {}",
+            name(m.mutator),
+            m.original,
+            m.replacement
+        );
+    }
+    if !skipped.is_empty() {
+        let _ = writeln!(
+            out,
+            "Skipped {}, which an audit counts but does not make.",
+            skipped.len()
+        );
+    }
+    out
+}
+
 const SWITCH: &str = "could not be switched";
 const NOT_MEASURED: &str = "not measured";
 const NOT_RUN: &str = "not run";
