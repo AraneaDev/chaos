@@ -78,10 +78,19 @@ def _job_above():
 
 def on(number):
     """Notes that mutant `number` is reached, and tells whether it is the active one."""
-    (loading if _loading_depth else _reached).add(number)
-    if _report is not None and number not in _reported:
-        _write_report(number)
-    return number == _active
+    return not none(number, number)
+
+
+def none(first, last):
+    """Notes that the mutants `first` to `last`, which are all at one place, are reached, and
+    tells whether none of them is the active one."""
+    # They are always noted together, so the first one tells whether that was done.
+    seen = loading if _loading_depth else _reached
+    if first not in seen:
+        seen.update(range(first, last + 1))
+    if _report is not None and first not in _reported:
+        _write_report(range(first, last + 1))
+    return not first <= _active <= last
 
 
 def begin(token, path):
@@ -139,15 +148,15 @@ def swap_reached(new):
     return old
 
 
-def _write_report(number):
+def _write_report(numbers):
     # Written at once and not at exit, because tests often kill the processes they start.
     # One small append is never mixed with that of another process.
-    _reported.add(number)
+    _reported.update(numbers)
     _register()
     try:
         file = os.open(_report, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            os.write(file, b"%d\n" % number)
+            os.write(file, b"".join(b"%d\n" % number for number in numbers))
         finally:
             os.close(file)
     except OSError:

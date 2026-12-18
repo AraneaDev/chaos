@@ -17,6 +17,8 @@ def begin(token, path):
     assert token == 'tok'
 def on(number):
     return number == ACTIVE
+def none(first, last):
+    return not first <= ACTIVE <= last
 def end(token):
     assert token == 'tok'
     if len(sys.argv) > 2:
@@ -453,20 +455,20 @@ fn switches_are_written_exactly() {
     let cases = [
         (
             "x = a < b\n",
-            "x = ((a <= b) if _chaos_rt.on(1) else (a != b) if _chaos_rt.on(2) else (a < b))\n",
+            "x = ((a < b) if _chaos_rt.none(1, 2) else (a <= b) if _chaos_rt.on(1) else (a != b))\n",
         ),
         (
             "if a:\n    pass\n",
-            "if ((True) if _chaos_rt.on(1) else (False) if _chaos_rt.on(2) else (a)):\n    pass\n",
+            "if ((a) if _chaos_rt.none(1, 2) else (True) if _chaos_rt.on(1) else (False)):\n    pass\n",
         ),
-        ("run(x)\n", "(None if _chaos_rt.on(1) else (run(x)))\n"),
+        ("run(x)\n", "((run(x)) if _chaos_rt.none(1, 1) else None)\n"),
         (
             "async def f():\n    await run(x)\n",
-            "async def f():\n    if _chaos_rt.on(1): return\n    (None if _chaos_rt.on(2) else (await run(x)))\n",
+            "async def f():\n    if _chaos_rt.on(1): return\n    ((await run(x)) if _chaos_rt.none(2, 2) else None)\n",
         ),
         (
             "if c:\n\tt += v\n",
-            "if ((True) if _chaos_rt.on(1) else (False) if _chaos_rt.on(2) else (c)):\n\tif _chaos_rt.on(3): t -= v\n\telse: t += v\n",
+            "if ((c) if _chaos_rt.none(1, 2) else (True) if _chaos_rt.on(1) else (False)):\n\tif _chaos_rt.on(3): t -= v\n\telse: t += v\n",
         ),
         (
             "match v:\n    case X:\n        pass\n    case Y if g:\n        pass\n",
@@ -474,7 +476,7 @@ fn switches_are_written_exactly() {
         ),
         (
             "x = a - b - c\n",
-            "x = ((a - b + c) if _chaos_rt.on(1) else (((a + b) if _chaos_rt.on(2) else (a - b)) - c))\n",
+            "x = ((((a - b) if _chaos_rt.none(2, 2) else (a + b)) - c) if _chaos_rt.none(1, 1) else (a - b + c))\n",
         ),
     ];
     for (src, expected) in cases {
@@ -578,8 +580,8 @@ fn original_lines_for_every_new_line() {
     assert_eq!(
         lines[3..],
         [
-            (2, "x = (((a -"),
-            (2, "     b) if _chaos_rt.on(1) else (a +"),
+            (2, "x = (((a +"),
+            (3, "     b) if _chaos_rt.none(1, 1) else (a -"),
             (3, "     b)))"),
             (4, "y = c"),
             (5, "if _chaos_rt.on(2): z -= c"),
@@ -700,7 +702,7 @@ fn f_strings_stay_valid_before_python_3_12() {
     let i = instr(src);
     assert!(i.left_out.is_empty());
     let field = i.source.split("f\"{((a").nth(1).unwrap();
-    assert!(field.contains("(('') if _chaos_rt.on("));
+    assert!(field.contains(") else (''))"));
     assert!(!field.contains('\\'));
     assert_compiles(&[i.source]);
 }
@@ -716,7 +718,7 @@ fn alternatives_that_cannot_stand_in_an_f_string_are_left_out() {
         let ids: Vec<u32> = i.left_out.iter().map(|l| l.id).collect();
         assert_eq!(ids, [in_field[0].id], "{bad}");
         assert!(i.source.contains("f\"{a + b}\""));
-        assert!(i.source.contains("f'''{((a - c)"));
+        assert!(i.source.contains("f'''{((a + c) if"));
     }
     // Fine between triple quotes.
     let mut all = in_field;
@@ -738,7 +740,7 @@ fn template_strings_show_their_source_so_they_are_left_alone() {
     assert!(i.source.contains("x = t\"{a + b} {f'{b - c}'}\"\n"));
     assert!(
         i.source
-            .contains("y = ((a - b) if _chaos_rt.on(3) else (a + b))\n")
+            .contains("y = ((a + b) if _chaos_rt.none(3, 3) else (a - b))\n")
     );
 }
 

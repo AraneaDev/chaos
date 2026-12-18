@@ -95,7 +95,7 @@ struct Edit {
     span: Span,
     layer: Layer,
     open: Vec<String>,
-    close: &'static str,
+    close: Vec<String>,
 }
 
 /// The order of edits that start at the same offset, outermost first.
@@ -157,23 +157,32 @@ fn expression_chains<'a>(
     (chains, left_out)
 }
 
+/// Puts the original first, behind one question about all mutants of the span. So code
+/// without an active mutant asks once, and switches inside the original are not nested in
+/// every alternative.
 fn switch(span: Span, chain: &[&Mutant]) -> Edit {
-    let mut open = vec!["(".to_string()];
-    for m in chain {
-        let alternative = if m.mutator == Mutator::Call {
+    let ids = |m: Option<&&Mutant>| m.map_or(0, |m| m.id);
+    let mut close = vec![format!(
+        ") if _chaos_rt.none({}, {}) else ",
+        ids(chain.first()),
+        ids(chain.last())
+    )];
+    for (index, m) in chain.iter().enumerate() {
+        close.push(if m.mutator == Mutator::Call {
             m.replacement.clone()
         } else {
             format!("({})", m.replacement)
-        };
-        open.push(alternative);
-        open.push(format!(" if _chaos_rt.on({}) else ", m.id));
+        });
+        if index + 1 < chain.len() {
+            close.push(format!(" if _chaos_rt.on({}) else ", m.id));
+        }
     }
-    open.push("(".to_string());
+    close.push(")".to_string());
     Edit {
         span,
         layer: Layer::Expression,
-        open,
-        close: "))",
+        open: vec!["((".to_string()],
+        close,
     }
 }
 
@@ -190,7 +199,7 @@ fn statement_edit(source: &str, m: &Mutant) -> Option<Edit> {
                 m.replacement.clone(),
                 format!("\n{}else: ", indentation(source, statement.start)),
             ],
-            close: "",
+            close: Vec::new(),
         },
         // No value: `return None` is a syntax error in an async generator.
         Place::FunctionBody { insert_at } => Edit {
@@ -203,7 +212,7 @@ fn statement_edit(source: &str, m: &Mutant) -> Option<Edit> {
                 "if _chaos_rt.on({id}): return\n{}",
                 indentation(source, insert_at)
             )],
-            close: "",
+            close: Vec::new(),
         },
         Place::MatchCase {
             guard: Some(guard), ..
@@ -211,7 +220,7 @@ fn statement_edit(source: &str, m: &Mutant) -> Option<Edit> {
             span: guard,
             layer: Layer::Guard,
             open: vec![format!("not _chaos_rt.on({id}) and (")],
-            close: ")",
+            close: vec![")".to_string()],
         },
         Place::MatchCase { guard: None, colon } => Edit {
             span: Span {
@@ -220,7 +229,7 @@ fn statement_edit(source: &str, m: &Mutant) -> Option<Edit> {
             },
             layer: Layer::Guard,
             open: vec![format!(" if not _chaos_rt.on({id})")],
-            close: "",
+            close: Vec::new(),
         },
     })
 }
@@ -269,7 +278,7 @@ fn header_edit(source: &str, suite: &[Stmt], tokens: &Tokens, header: String) ->
         span: Span { start: at, end: at },
         layer: Layer::Header,
         open: vec![format!("{line_break}{header}")],
-        close: "",
+        close: Vec::new(),
     }
 }
 
@@ -426,10 +435,11 @@ impl<'a> Writer<'a> {
 
     /// Writes the whole source with `edits`, which are sorted outer before inner.
     fn apply(&mut self, edits: &[Edit]) {
-        let mut open: Vec<&Edit> = Vec::new();
+        // With the line each one starts on.
+        let mut open: Vec<(&Edit, u32)> = Vec::new();
         for edit in edits {
-            while let Some(inner) = open.pop_if(|e| e.span.end <= edit.span.start) {
-                self.close(inner);
+            while let Some((inner, line)) = open.pop_if(|(e, _)| e.span.end <= edit.span.start) {
+                self.close(inner, line);
             }
             self.copy_until(edit.span.start);
             let more_lines = split_lines(&self.source[edit.span.start..edit.span.end])
@@ -438,17 +448,21 @@ impl<'a> Writer<'a> {
             for piece in &edit.open {
                 self.insert(piece, more_lines);
             }
-            open.push(edit);
+            open.push((edit, self.line));
         }
-        while let Some(inner) = open.pop() {
-            self.close(inner);
+        while let Some((inner, line)) = open.pop() {
+            self.close(inner, line);
         }
         self.copy_until(self.source.len());
     }
 
-    fn close(&mut self, edit: &Edit) {
+    /// Each piece stands for the same text of the span, which starts on `first_line`.
+    fn close(&mut self, edit: &Edit, first_line: u32) {
         self.copy_until(edit.span.end);
-        self.insert(edit.close, 0);
+        let more_lines = self.line - first_line;
+        for piece in &edit.close {
+            self.insert_at(first_line, piece, more_lines);
+        }
     }
 
     fn copy_until(&mut self, end: usize) {
@@ -467,8 +481,12 @@ impl<'a> Writer<'a> {
     /// Writes text that is not in the source. Its lines follow the original ones from
     /// here, at most `more_lines` further.
     fn insert(&mut self, text: &str, more_lines: u32) {
+        self.insert_at(self.line, text, more_lines);
+    }
+
+    fn insert_at(&mut self, first_line: u32, text: &str, more_lines: u32) {
         for (index, (text, ends)) in split_lines(text).enumerate() {
-            let line = (self.line + more_lines.min(index as u32)).min(self.last_line);
+            let line = (first_line + more_lines.min(index as u32)).min(self.last_line);
             // The last one wins: when an alternative ends and the next switch begins on one
             // new line, the code that runs is the latter. White space is not code.
             if self.from_insert.is_none() || !text.trim().is_empty() {

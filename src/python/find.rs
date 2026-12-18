@@ -12,6 +12,7 @@ use ruff_python_ast::{
     self as ast, BoolOp, CmpOp, Expr, InterpolatedStringElement, Operator, Stmt, UnaryOp,
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
@@ -230,14 +231,15 @@ impl<'a> Finder<'a> {
 
     fn finish(self) -> Found {
         // Two mutants with the same span and replacement are one mutant. The first one
-        // in walk order is the outer one, so it wins.
+        // in walk order is the outer one, so it wins. The ids of one span follow each other,
+        // which the switches count on.
         let mut seen = HashSet::new();
         let mut mutants: Vec<Mutant> = self
             .mutants
             .into_iter()
             .filter(|m| seen.insert((m.span, m.replacement.clone())))
             .collect();
-        mutants.sort_by_key(|m| m.span.start);
+        mutants.sort_by_key(|m| (m.span.start, Reverse(m.span.end)));
         for (index, mutant) in mutants.iter_mut().enumerate() {
             mutant.id = index as u32 + 1;
         }
