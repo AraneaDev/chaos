@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 /// Worst first: the mutators whose survival says most about the tests come first.
-const ORDER: [Mutator; 18] = [
+const ORDER: [Mutator; 20] = [
     Mutator::Condition,
     Mutator::Equality,
     Mutator::Boundary,
@@ -23,6 +23,8 @@ const ORDER: [Mutator; 18] = [
     Mutator::Exception,
     Mutator::Arithmetic,
     Mutator::Sign,
+    Mutator::Chain,
+    Mutator::Regex,
     Mutator::Call,
     Mutator::Decorator,
     Mutator::Assignment,
@@ -54,6 +56,8 @@ fn hint(mutator: Mutator) -> &'static str {
         Mutator::Decorator => "No test notices when this decorator is left out.",
         Mutator::Exception => "No test raises this exception here and checks how it is handled.",
         Mutator::Sign => "No test checks the sign of this value.",
+        Mutator::Chain => "No test comes here with null or undefined.",
+        Mutator::Regex => "No test uses a text that this part of the expression decides about.",
     }
 }
 
@@ -115,6 +119,8 @@ fn name(mutator: Mutator) -> &'static str {
         Mutator::Decorator => "decorator",
         Mutator::Exception => "exception",
         Mutator::Sign => "sign",
+        Mutator::Chain => "chain",
+        Mutator::Regex => "regex",
     }
 }
 

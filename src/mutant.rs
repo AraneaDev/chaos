@@ -27,6 +27,8 @@ pub enum Mutator {
     Decorator,
     Exception,
     Sign,
+    Chain,
+    Regex,
 }
 
 /// A byte range in the source text, end exclusive.
@@ -41,12 +43,14 @@ pub struct Span {
 pub enum Place {
     /// The span is an expression that can be replaced in place.
     Expression,
-    /// The span is a whole simple statement: an augmented assignment or a `continue`.
+    /// The span is a whole simple statement: an augmented assignment or a `continue`. In
+    /// TypeScript `statement` can also be a block, or the `for` whose header is the span.
     Statement { statement: Span },
-    /// The span is a function body. `insert_at` is where its first replaced statement starts.
+    /// The span is a function body, in TypeScript with its braces. `insert_at` is where its first replaced statement starts.
     FunctionBody { insert_at: usize },
     /// The span is the pattern of a `match` case. `guard` is the span of its guard, if it
-    /// has one, and `colon` is the offset of the colon that ends the case header.
+    /// has one, and `colon` is the offset of the colon that ends the case header. In
+    /// TypeScript the span is a whole `case` of a `switch`, without a guard.
     MatchCase { guard: Option<Span>, colon: usize },
 }
 

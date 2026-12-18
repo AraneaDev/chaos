@@ -6,6 +6,7 @@
 //! those. A replacement of an expression is shown without brackets around the whole, so
 //! whoever writes it into a file puts them there.
 
+mod calls;
 mod conditions;
 mod operators;
 #[cfg(test)]
@@ -64,6 +65,8 @@ struct Finder<'s> {
     operators: usize,
     /// Set just before the walk goes to an expression.
     role: Role,
+    /// The call that is taken away together with its statement.
+    removed: Option<Range>,
     /// Of the numbers whose truth alone counts, by where they start, the changes that matter.
     truth_only: HashMap<u32, Steps>,
     /// True while a default value of a parameter is recorded.
@@ -85,6 +88,7 @@ impl<'s> Finder<'s> {
             name: None,
             operators: 0,
             role: Role::Value,
+            removed: None,
             truth_only: HashMap::new(),
             default_value: false,
             compared: None,
@@ -408,8 +412,61 @@ impl<'a> Visit<'a> for Finder<'_> {
     fn visit_expression_statement(&mut self, it: &ExpressionStatement<'a>) {
         // A number by itself is thrown away, so changing it changes nothing.
         if !is_signed_number(&it.expression) {
+            self.lone_call(it);
             walk::walk_expression_statement(self, it);
         }
+    }
+
+    // Calls.
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if it.optional {
+            self.chain(it.span, it.callee.span(), "");
+        }
+        self.call(it);
+        self.operand(|this| this.visit_expression(&it.callee));
+        self.visit_arguments(&it.arguments);
+    }
+
+    fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+        if it.optional {
+            self.chain(it.span, it.object.span(), ".");
+        }
+        self.operand(|this| this.visit_expression(&it.object));
+    }
+
+    fn visit_private_field_expression(&mut self, it: &PrivateFieldExpression<'a>) {
+        if it.optional {
+            self.chain(it.span, it.object.span(), ".");
+        }
+        self.operand(|this| this.visit_expression(&it.object));
+    }
+
+    fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
+        if it.optional {
+            self.chain(it.span, it.object.span(), "");
+        }
+        self.operand(|this| this.visit_expression(&it.object));
+        self.apart(|this| this.visit_expression(&it.expression));
+    }
+
+    fn visit_throw_statement(&mut self, it: &ThrowStatement<'a>) {
+        self.throw(it);
+        walk::walk_throw_statement(self, it);
+    }
+
+    fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
+        if let Some(value) = &it.argument {
+            self.returned(value);
+            self.visit_expression(value);
+        }
+    }
+
+    fn visit_arrow_function_body(&mut self, it: &ArrowFunctionBody<'a>) {
+        if let Some(value) = it.as_expression() {
+            self.returned(value);
+        }
+        walk::walk_arrow_function_body(self, it);
     }
 
     // Names.
