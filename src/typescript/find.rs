@@ -1,0 +1,430 @@
+//! Finds the places in TypeScript and JavaScript source where a mutant can be made.
+//!
+//! The walk is a pre-order walk, so a node emits its own mutants before those of its
+//! children, as in `python::find`. Each family of mutators has its own file. A change to an
+//! operator keeps the operands it had, with brackets around them where the new operator needs
+//! those. A replacement of an expression is shown without brackets around the whole, so
+//! whoever writes it into a file puts them there.
+
+mod operators;
+#[cfg(test)]
+mod testing;
+
+use super::parse::{STACK_BYTES, parse};
+use crate::find::{
+    FindError, FindOptions, Found, LineStarts, SyntaxFailure, line_starts, normalise, numbered,
+};
+use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
+use crate::stack::on_stack;
+use oxc_allocator::Allocator;
+use oxc_ast::ast::*;
+use oxc_ast_visit::{Visit, walk};
+use oxc_span::{GetSpan, Span as Range};
+use oxc_syntax::scope::ScopeFlags;
+use std::path::Path;
+
+pub fn find_mutants(source: &str, path: &Path, options: &FindOptions) -> Result<Found, FindError> {
+    on_stack(STACK_BYTES, || find_in(source, path, options))
+        .map_err(|_| FindError::NoThread)?
+        .map_err(FindError::Syntax)
+}
+
+fn find_in(source: &str, path: &Path, options: &FindOptions) -> Result<Found, SyntaxFailure> {
+    let allocator = Allocator::default();
+    let program = parse(&allocator, source, path)?;
+    let mut finder = Finder::new(source, &program, options);
+    finder.visit_program(&program);
+    Ok(Found {
+        mutants: numbered(finder.mutants),
+        skipped: finder.skipped,
+    })
+}
+
+const LONG_CHAIN: &str = "one of more than 200 operators or calls in a row";
+
+/// How many operators and calls around another one still let it have mutants. Each mutant
+/// holds the whole text of its operator, which adds up in a long chain.
+const MAX_OPERATORS: usize = 200;
+
+/// A byte order mark is no part of the first line.
+const BOM: &str = "\u{feff}";
+
+struct Finder<'s> {
+    source: &'s str,
+    comments: Vec<Range>,
+    options: &'s FindOptions,
+    lines: LineStarts,
+    scope: Vec<String>,
+    /// The name that the function or class at hand gets from what it is assigned to.
+    name: Option<String>,
+    /// How many operators and calls the walk is inside of, brackets or not.
+    operators: usize,
+    /// As in `Mutant`, for the comparison at hand.
+    compared: Option<(&'static str, &'static str)>,
+    mutants: Vec<Mutant>,
+    skipped: Vec<Skipped>,
+}
+
+impl<'s> Finder<'s> {
+    fn new(source: &'s str, program: &Program<'_>, options: &'s FindOptions) -> Self {
+        Finder {
+            source,
+            comments: program.comments.iter().map(|c| c.span).collect(),
+            options,
+            lines: line_starts(source),
+            scope: Vec::new(),
+            name: None,
+            operators: 0,
+            compared: None,
+            mutants: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    // Source helpers.
+
+    fn text(&self, range: Range) -> &'s str {
+        &self.source[range.start as usize..range.end as usize]
+    }
+
+    /// The offset of the first code at or after `at`: past white space and comments.
+    fn code_from(&self, mut at: u32) -> u32 {
+        loop {
+            let rest = &self.source[at as usize..];
+            at += (rest.len() - rest.trim_start_matches(is_space).len()) as u32;
+            match self.comments.binary_search_by_key(&at, |c| c.start) {
+                Ok(index) => at = self.comments[index].end,
+                Err(_) => return at,
+            }
+        }
+    }
+
+    /// The range of `word`, which is the first code after `after`.
+    fn word_after(&self, after: u32, word: &str) -> Option<Range> {
+        let start = self.code_from(after);
+        self.source[start as usize..]
+            .starts_with(word)
+            .then(|| Range::sized(start, word.len() as u32))
+    }
+
+    /// The text of `range` with `edits` applied and comments removed.
+    fn splice(&self, range: Range, edits: &[(Range, String)]) -> String {
+        let mut changes: Vec<(Range, &str)> =
+            edits.iter().map(|(r, text)| (*r, text.as_str())).collect();
+        let first = self.comments.partition_point(|c| c.start < range.start);
+        changes.extend(
+            (self.comments[first..].iter())
+                .take_while(|c| c.end <= range.end)
+                .filter(|c| {
+                    !edits
+                        .iter()
+                        .any(|(r, _)| c.start < r.end && r.start < c.end)
+                })
+                .map(|c| (*c, self.instead_of_comment(*c))),
+        );
+        changes.sort_by_key(|(r, _)| (r.start, r.end));
+        let mut out = String::new();
+        let mut at = range.start;
+        for (r, text) in changes {
+            out.push_str(self.text(Range::new(at, r.start)));
+            out.push_str(text);
+            at = r.end;
+        }
+        out.push_str(self.text(Range::new(at, range.end)));
+        out
+    }
+
+    /// A comment keeps what stands around it apart, and a line end in it can end a statement.
+    fn instead_of_comment(&self, comment: Range) -> &'static str {
+        let before = self.source[..comment.start as usize].ends_with(is_space);
+        let after = self.source[comment.end as usize..].starts_with(is_space);
+        if self.text(comment).contains('\n') {
+            "\n"
+        } else if before || after {
+            ""
+        } else {
+            " "
+        }
+    }
+
+    // Recording.
+
+    /// Whether a chain is too long for mutants at this place, which is then noted.
+    fn too_long(&mut self, mutator: Mutator, range: Range) -> bool {
+        let long = self.operators > MAX_OPERATORS;
+        let line = self.lines.line_of(range.start as usize);
+        if long && self.wanted(mutator, line) {
+            self.skipped.push(Skipped {
+                line,
+                mutator,
+                reason: LONG_CHAIN,
+            });
+        }
+        long
+    }
+
+    fn wanted(&self, mutator: Mutator, line: u32) -> bool {
+        let in_lines = (self.options.lines.as_ref()).is_none_or(|lines| lines.contains(&line));
+        in_lines && !self.options.off.contains(&mutator)
+    }
+
+    fn emit(&mut self, mutator: Mutator, range: Range, replacement: String) {
+        let original = normalise(self.text(range));
+        self.emit_full(mutator, range, original, replacement, Place::Expression);
+    }
+
+    fn emit_full(
+        &mut self,
+        mutator: Mutator,
+        range: Range,
+        original: String,
+        replacement: String,
+        place: Place,
+    ) {
+        let start = range.start as usize;
+        let line = self.lines.line_of(start);
+        if !self.wanted(mutator, line) || replacement == self.text(range) {
+            return;
+        }
+        let before = &self.source[self.lines.start_of(line)..start];
+        let before = before.strip_prefix(BOM).unwrap_or(before);
+        self.mutants.push(Mutant {
+            id: 0,
+            mutator,
+            line,
+            column: before.chars().count() as u32 + 1,
+            function: if self.scope.is_empty() {
+                "<module>".to_string()
+            } else {
+                self.scope.join(".")
+            },
+            original,
+            replacement,
+            span: span_of(range),
+            place,
+            default_value: false,
+            compared: self.compared,
+            written: None,
+        });
+    }
+
+    // Walking.
+
+    /// Walks to what an operator or a call works on.
+    fn operand(&mut self, walk: impl FnOnce(&mut Self)) {
+        self.operators += 1;
+        walk(self);
+        self.operators -= 1;
+    }
+
+    /// Walks to code that is no part of the operators around it, such as the body of a
+    /// function.
+    fn apart(&mut self, walk: impl FnOnce(&mut Self)) {
+        let before = std::mem::take(&mut self.operators);
+        walk(self);
+        self.operators = before;
+    }
+
+    /// Walks inside a function or class of this name, if it has one.
+    fn scoped(&mut self, name: Option<String>, walk: impl FnOnce(&mut Self)) {
+        let named = name.is_some();
+        self.scope.extend(name);
+        self.apart(walk);
+        if named {
+            self.scope.pop();
+        }
+    }
+
+    /// Walks `value`, which gets its name from what it is assigned to when it is a function or
+    /// a class.
+    fn named(
+        &mut self,
+        name: Option<String>,
+        value: &Expression<'_>,
+        walk: impl FnOnce(&mut Self),
+    ) {
+        if matches!(
+            value.get_inner_expression(),
+            Expression::FunctionExpression(_)
+                | Expression::ArrowFunctionExpression(_)
+                | Expression::ClassExpression(_)
+        ) {
+            self.name = name;
+        }
+        walk(self);
+        self.name = None;
+    }
+}
+
+fn is_space(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
+fn span_of(range: Range) -> Span {
+    Span {
+        start: range.start as usize,
+        end: range.end as usize,
+    }
+}
+
+fn key_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::StaticIdentifier(name) => Some(name.name.to_string()),
+        PropertyKey::PrivateIdentifier(name) => Some(format!("#{}", name.name)),
+        PropertyKey::StaticStringLiteral(name) => name.value.as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
+impl<'a> Visit<'a> for Finder<'_> {
+    fn visit_binary_expression(&mut self, it: &BinaryExpression<'a>) {
+        self.binary(it);
+        self.operand(|this| walk::walk_binary_expression(this, it));
+    }
+
+    fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
+        self.logical(it);
+        self.operand(|this| walk::walk_logical_expression(this, it));
+    }
+
+    fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
+        self.unary(it);
+        self.operand(|this| walk::walk_unary_expression(this, it));
+    }
+
+    fn visit_update_expression(&mut self, it: &UpdateExpression<'a>) {
+        self.update(it);
+        walk::walk_update_expression(self, it);
+    }
+
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        self.assignment(it);
+        self.visit_assignment_target(&it.left);
+        let name = it.left.get_identifier_name().map(|name| name.to_string());
+        self.named(name, &it.right, |this| this.visit_expression(&it.right));
+    }
+
+    // Names.
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        self.visit_binding_pattern(&it.id);
+        if let Some(init) = &it.init {
+            let name = it.id.get_identifier_name().map(|name| name.to_string());
+            self.named(name, init, |this| this.visit_expression(init));
+        }
+    }
+
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        self.visit_property_key(&it.key);
+        self.named(key_name(&it.key), &it.value, |this| {
+            this.visit_expression(&it.value)
+        });
+    }
+
+    fn visit_object_method_property(&mut self, it: &ObjectMethodProperty<'a>) {
+        self.visit_property_key(&it.key);
+        self.name = key_name(&it.key);
+        self.visit_function(&it.value, ScopeFlags::Function);
+    }
+
+    fn visit_method_definition(&mut self, it: &MethodDefinition<'a>) {
+        self.visit_decorators(&it.decorators);
+        self.visit_property_key(&it.key);
+        self.name = key_name(&it.key);
+        self.visit_function(&it.value, ScopeFlags::Function);
+        self.name = None;
+    }
+
+    fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+        self.visit_decorators(&it.decorators);
+        self.visit_property_key(&it.key);
+        if let Some(value) = &it.value {
+            self.named(key_name(&it.key), value, |this| {
+                this.visit_expression(value)
+            });
+        }
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        let around = self.name.take();
+        // An overload or a declaration has no code.
+        if it.body.is_some() {
+            let own = it.id.as_ref().map(|id| id.name.to_string());
+            self.scoped(own.or(around), |this| walk::walk_function(this, it, flags));
+        }
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        let name = self.name.take();
+        self.scoped(name, |this| walk::walk_arrow_function_expression(this, it));
+    }
+
+    fn visit_class(&mut self, it: &Class<'a>) {
+        let around = self.name.take();
+        if it.declare {
+            return;
+        }
+        self.visit_decorators(&it.decorators);
+        if let Some(heritage) = &it.heritage {
+            self.visit_expression(&heritage.expression);
+        }
+        let own = it.id.as_ref().map(|id| id.name.to_string());
+        self.scoped(own.or(around), |this| this.visit_class_body(&it.body));
+    }
+
+    fn visit_arguments(&mut self, it: &oxc_allocator::Vec<'a, Argument<'a>>) {
+        self.apart(|this| walk::walk_arguments(this, it));
+    }
+
+    /// The name of a decorator is never changed, only what it is called with.
+    fn visit_decorator(&mut self, it: &Decorator<'a>) {
+        if let Expression::CallExpression(call) = it.expression.without_parentheses() {
+            self.visit_arguments(&call.arguments);
+        }
+    }
+
+    /// A key is only changed when it is worked out, as in `{ [a + b]: c }`.
+    fn visit_property_key(&mut self, it: &PropertyKey<'a>) {
+        if let Some(key) = it.as_expression()
+            && !matches!(key.without_parentheses(), Expression::StringLiteral(_))
+        {
+            self.visit_expression(key);
+        }
+    }
+
+    // Types are not code that runs, and neither is what is only declared. A value in an enum
+    // that is worked out later is not allowed everywhere, so enums are left alone.
+
+    fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+        if !it.declare {
+            walk::walk_variable_declaration(self, it);
+        }
+    }
+
+    fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'a>) {
+        if !it.declare {
+            walk::walk_ts_namespace_declaration(self, it);
+        }
+    }
+
+    fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+    fn visit_ts_type_annotation(&mut self, _: &TSTypeAnnotation<'a>) {}
+    fn visit_ts_type_parameter_declaration(&mut self, _: &TSTypeParameterDeclaration<'a>) {}
+    fn visit_ts_type_parameter_instantiation(&mut self, _: &TSTypeParameterInstantiation<'a>) {}
+    fn visit_ts_this_parameter(&mut self, _: &TSThisParameter<'a>) {}
+    fn visit_ts_index_signature(&mut self, _: &TSIndexSignature<'a>) {}
+    fn visit_ts_interface_declaration(&mut self, _: &TSInterfaceDeclaration<'a>) {}
+    fn visit_ts_type_alias_declaration(&mut self, _: &TSTypeAliasDeclaration<'a>) {}
+    fn visit_ts_enum_declaration(&mut self, _: &TSEnumDeclaration<'a>) {}
+    fn visit_ts_external_module_declaration(&mut self, _: &TSExternalModuleDeclaration<'a>) {}
+    fn visit_ts_global_declaration(&mut self, _: &TSGlobalDeclaration<'a>) {}
+    fn visit_ts_import_equals_declaration(&mut self, _: &TSImportEqualsDeclaration<'a>) {}
+    fn visit_import_declaration(&mut self, _: &ImportDeclaration<'a>) {}
+    fn visit_export_all_declaration(&mut self, _: &ExportAllDeclaration<'a>) {}
+    fn visit_export_from_declaration(&mut self, _: &ExportFromDeclaration<'a>) {}
+    fn visit_export_named_declaration(&mut self, _: &ExportNamedDeclaration<'a>) {}
+    fn visit_directive(&mut self, _: &Directive<'a>) {}
+}
+
+#[cfg(test)]
+mod tests;

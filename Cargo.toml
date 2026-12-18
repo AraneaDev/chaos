@@ -11,6 +11,13 @@ publish = false
 ruff_python_parser = "=0.0.24"
 ruff_python_ast = "=0.0.24"
 ruff_text_size = "=0.0.24"
+oxc_allocator = "=0.163.0"
+oxc_ast = "=0.163.0"
+oxc_ast_visit = "=0.163.0"
+oxc_parser = { version = "=0.163.0", default-features = false }
+oxc_regular_expression = "=0.163.0"
+oxc_span = "=0.163.0"
+oxc_syntax = "=0.163.0"
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
 thiserror = "2.0.21"
