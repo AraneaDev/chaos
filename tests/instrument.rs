@@ -21,6 +21,8 @@ def end(token):
     assert token == 'tok'
     if len(sys.argv) > 2:
         print('ended')
+class NeverRaised(Exception):
+    pass
 ";
 
 /// Runs each mutant twice in one process, switched on and written by hand, and compares
@@ -399,6 +401,23 @@ fn a_switched_decorator_is_left_out() {
     assert_eq!(run(src, twice[0]), "HI function\n");
     // Without its decorator the class stays a class.
     assert_eq!(run(src, twice[1]), "HIHI type\n");
+}
+
+#[test]
+fn a_switched_handler_no_longer_catches_its_type() {
+    let src = "def parse(x):\n    try:\n        return int(x)\n    except (ValueError, TypeError):\n        return None\n\n\
+               def run(v):\n    try:\n        print(parse(v))\n    except Exception as e:\n        print(type(e).__name__)\n\n\
+               run('a')\nrun(None)\n";
+    let left = |replacement: &str| {
+        mutants(src)
+            .into_iter()
+            .find(|m| m.mutator == Mutator::Exception && m.replacement == replacement)
+            .unwrap()
+            .id
+    };
+    assert_eq!(run(src, 0), "None\nNone\n");
+    assert_eq!(run(src, left("TypeError")), "ValueError\nNone\n");
+    assert_eq!(run(src, left("ValueError")), "None\nTypeError\n");
 }
 
 #[test]

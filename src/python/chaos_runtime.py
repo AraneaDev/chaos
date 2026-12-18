@@ -37,6 +37,11 @@ _registered = False
 at_first_load = None
 
 
+class NeverRaised(Exception):
+    """What a mutated `except` catches instead of its own type. Nothing raises it, so the
+    handler never runs."""
+
+
 def read_job():
     """Finds the job of a started process. Also called in a session that was forked from the
     waiting process of `chaos_warm`, which had no job.

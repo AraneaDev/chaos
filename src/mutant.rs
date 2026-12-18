@@ -25,6 +25,7 @@ pub enum Mutator {
     String,
     Loop,
     Decorator,
+    Exception,
 }
 
 /// A byte range in the source text, end exclusive.

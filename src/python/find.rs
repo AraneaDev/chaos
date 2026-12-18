@@ -119,6 +119,10 @@ const KEPT_DECORATORS: [&str; 7] = [
     "wraps",
 ];
 
+/// What a handler catches once its type is taken away: a class of the runtime that nothing
+/// raises. The instrumented file imports the runtime under this name.
+const NEVER_RAISED: &str = "_chaos_rt.NeverRaised";
+
 /// The built-ins that a call can swap for their partner.
 const PARTNERS: [(&str, &str); 4] = [
     ("any", "all"),
@@ -689,6 +693,42 @@ impl<'a> Finder<'a> {
         );
     }
 
+    /// Takes the type of an `except` away, or in a tuple one type at a time, so that the
+    /// handler no longer runs for it. A bare `except:` and the broad types catch nearly
+    /// everything and are left alone.
+    fn caught(&mut self, caught: &Expr) {
+        let Expr::Tuple(tuple) = caught else {
+            if !is_broad_exception(caught) {
+                self.emit(Mutator::Exception, caught.range(), NEVER_RAISED.to_string());
+            }
+            return;
+        };
+        if tuple.elts.iter().any(Expr::is_starred_expr) {
+            return;
+        }
+        // Next to a broad type, taking a narrower one away changes nothing: the broad one
+        // still catches it.
+        let has_broad = tuple.elts.iter().any(is_broad_exception);
+        for (index, left_out) in tuple.elts.iter().enumerate() {
+            if has_broad && !is_broad_exception(left_out) {
+                continue;
+            }
+            let rest: Vec<String> = tuple
+                .elts
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, kept)| self.splice(kept.range(), &[]))
+                .collect();
+            let replacement = match rest.as_slice() {
+                [] => NEVER_RAISED.to_string(),
+                [one] => one.clone(),
+                more => format!("({})", more.join(", ")),
+            };
+            self.emit(Mutator::Exception, caught.range(), replacement);
+        }
+    }
+
     fn with_numbers(&mut self, walk: impl FnOnce(&mut Self)) {
         self.number_depth += 1;
         walk(self);
@@ -893,6 +933,14 @@ impl<'a> Visitor<'a> for Finder<'a> {
         }
     }
 
+    fn visit_except_handler(&mut self, handler: &'a ast::ExceptHandler) {
+        let ast::ExceptHandler::ExceptHandler(node) = handler;
+        if let Some(caught) = &node.type_ {
+            self.caught(caught);
+        }
+        visitor::walk_except_handler(self, handler);
+    }
+
     fn visit_comprehension(&mut self, comprehension: &'a ast::Comprehension) {
         for test in &comprehension.ifs {
             self.condition(test, false);
@@ -954,6 +1002,16 @@ impl<'a> Visitor<'a> for Finder<'a> {
     // Types are not code that runs, so they are never mutated.
     fn visit_annotation(&mut self, _annotation: &'a Expr) {}
     fn visit_type_params(&mut self, _type_params: &'a ast::TypeParams) {}
+}
+
+/// `Exception` or `BaseException`, also as an attribute such as `builtins.Exception`.
+fn is_broad_exception(expr: &Expr) -> bool {
+    let name = match expr {
+        Expr::Name(name) => name.id.as_str(),
+        Expr::Attribute(attribute) => attribute.attr.as_str(),
+        _ => return false,
+    };
+    matches!(name, "Exception" | "BaseException")
 }
 
 /// A number, with a sign or without.
@@ -1195,7 +1253,7 @@ mod tests {
     use Mutator::String as Text;
     use Mutator::{
         Arithmetic, Assignment, Block, Boolean, Boundary, Branch, Call, Collection, Condition,
-        Decorator, Equality, Logic, Loop, Number, Return,
+        Decorator, Equality, Exception, Logic, Loop, Number, Return,
     };
     use ruff_python_ast::Expr;
 
@@ -1660,6 +1718,48 @@ mod tests {
         let src = "@retry(times=3)\ndef f():\n    pass\n";
         assert_eq!(replacements(src, Number), ["3 + 1"]);
         assert_eq!(replacements(src, Decorator), ["lambda f: f"]);
+    }
+
+    // Caught exception types.
+
+    fn never() -> &'static str {
+        NEVER_RAISED
+    }
+    #[test]
+    fn a_caught_type_is_taken_away_one_at_a_time() {
+        let src = "try:\n    f()\nexcept ValueError:\n    pass\nexcept (KeyError, TypeError) as e:\n    pass\nexcept (OSError,):\n    pass\nexcept (A, B, C):\n    pass\nexcept errors.Missing:\n    pass\n";
+        assert_eq!(
+            pairs(src, Exception),
+            [
+                pair("ValueError", never()),
+                pair("(KeyError, TypeError)", "TypeError"),
+                pair("(KeyError, TypeError)", "KeyError"),
+                pair("(OSError,)", never()),
+                pair("(A, B, C)", "(B, C)"),
+                pair("(A, B, C)", "(A, C)"),
+                pair("(A, B, C)", "(A, B)"),
+                pair("errors.Missing", never()),
+            ]
+        );
+    }
+    #[test]
+    fn bare_and_broad_handlers_are_left_alone() {
+        let src = "try:\n    f()\nexcept Exception:\n    pass\nexcept BaseException as e:\n    pass\nexcept builtins.Exception:\n    pass\nexcept:\n    pass\n";
+        assert!(none(src, Exception));
+    }
+    #[test]
+    fn next_to_a_broad_type_only_the_broad_one_is_taken_away() {
+        let src = "try:\n    f()\nexcept (ValueError, Exception):\n    pass\nexcept (*errors,):\n    pass\n";
+        assert_eq!(
+            pairs(src, Exception),
+            [pair("(ValueError, Exception)", "ValueError")]
+        );
+    }
+    #[test]
+    fn star_handlers_and_handlers_in_functions_are_mutated() {
+        let src = "def f():\n    try:\n        g()\n    except* ValueError:\n        pass\n";
+        assert_eq!(pairs(src, Exception), [pair("ValueError", never())]);
+        assert_eq!(function_of(src, Exception), "f");
     }
 
     // Return, call and block.
