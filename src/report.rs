@@ -91,6 +91,10 @@ fn hint_of(mutant: &Mutant) -> &'static str {
             Some(("==", "is") | ("!=", "is not") | ("is", "==") | ("is not", "!=")) => {
                 "No test uses an equal value that is another object."
             }
+            Some(("==", "===") | ("!=", "!==") | ("===", "==") | ("!==", "!=")) => {
+                "No test uses a value of another type that counts as equal."
+            }
+            Some(("===", "!==") | ("!==", "===")) => hint(mutant.mutator),
             // Those that tell the limit itself are left to the hint of the mutator.
             Some(("==", "!=") | ("!=", "==") | ("is", "is not") | ("is not", "is")) => {
                 hint(mutant.mutator)
@@ -754,6 +758,19 @@ mod tests {
             assert!(!hints.contains(&other));
         }
         assert!(hints.iter().all(|h| !h.contains('\u{2014}')));
+    }
+
+    #[test]
+    fn a_comparison_without_the_type_has_a_hint_of_its_own() {
+        let of = |from, to| {
+            hint_of(&Mutant {
+                compared: Some((from, to)),
+                ..mutant(1, Mutator::Equality, 1)
+            })
+        };
+        assert_eq!(of("===", "!=="), hint(Mutator::Equality));
+        assert_eq!(of("===", "=="), of("!=", "!=="));
+        assert!(of("==", "===").contains("another type"));
     }
 
     #[test]
