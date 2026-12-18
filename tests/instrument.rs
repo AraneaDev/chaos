@@ -168,6 +168,14 @@ fn id_in(src: &str, mutator: Mutator, original: &str) -> u32 {
         .id
 }
 
+fn id_of(src: &str, original: &str, replacement: &str) -> u32 {
+    mutants(src)
+        .iter()
+        .find(|m| m.original == original && m.replacement == replacement)
+        .unwrap_or_else(|| panic!("no mutant {original} -> {replacement}"))
+        .id
+}
+
 fn instrument_in(src: &str, runtime_dir: &Path) -> Instrumented {
     instrument(src, &mutants(src), "tok", runtime_dir).unwrap()
 }
@@ -475,8 +483,8 @@ fn switches_are_written_exactly() {
             "match v:\n    case X if not _chaos_rt.on(1):\n        pass\n    case Y if not _chaos_rt.on(2) and (g):\n        pass\n",
         ),
         (
-            "x = a - b - c\n",
-            "x = ((((a - b) if _chaos_rt.none(2, 2) else (a + b)) - c) if _chaos_rt.none(1, 1) else (a - b + c))\n",
+            "x = a and (b or c)\n",
+            "x = ((a and (((b or c) if _chaos_rt.none(2, 2) else (b and c)))) if _chaos_rt.none(1, 1) else (a or (b or c)))\n",
         ),
     ];
     for (src, expected) in cases {
@@ -487,10 +495,16 @@ fn switches_are_written_exactly() {
 #[test]
 fn alternatives_keep_their_grouping() {
     let src = "x = 2 ** 3 ** 2\ny = 7 ^ 3 & 5\nprint(x, y)\n";
-    let power = id_in(src, Mutator::Arithmetic, "3 ** 2");
-    let and = id_in(src, Mutator::Arithmetic, "3 & 5");
+    let id = |original, replacement| id_of(src, original, replacement);
+    let power = id("3 ** 2", "3 * 2");
+    let and = id("3 & 5", "3 | 5");
     assert_eq!(run(src, power), format!("{} {}\n", 2u64.pow(6), 7 ^ 1));
     assert_eq!(run(src, and), format!("512 {}\n", 7 ^ (3 | 5)));
+    // Typed over the old operator, where Python gives the new one other operands.
+    let power = id("2 ** 3 ** 2", "2 ** 3 * 2");
+    let and = id("7 ^ 3 & 5", "7 ^ 3 | 5");
+    assert_eq!(run(src, power), format!("16 {}\n", 7 ^ 1));
+    assert_eq!(run(src, and), format!("512 {}\n", (7 ^ 3) | 5));
 }
 
 #[test]
@@ -575,13 +589,13 @@ fn original_lines_for_every_new_line() {
         }
     }
     assert!(checked > 20, "{checked}");
-    let i = instr("\"\"\"d\"\"\"\nx = (a +\n     b)\ny = c\nz += c\n");
+    let i = instr("\"\"\"d\"\"\"\nx = (a and\n     b)\ny = c\nz += c\n");
     let lines: Vec<(u32, &str)> = i.line_map.iter().copied().zip(i.source.lines()).collect();
     assert_eq!(
         lines[3..],
         [
-            (2, "x = (((a +"),
-            (3, "     b) if _chaos_rt.none(1, 1) else (a -"),
+            (2, "x = (((a and"),
+            (3, "     b) if _chaos_rt.none(1, 1) else (a or"),
             (3, "     b)))"),
             (4, "y = c"),
             (5, "if _chaos_rt.on(2): z -= c"),
@@ -711,6 +725,8 @@ fn f_strings_stay_valid_before_python_3_12() {
 fn alternatives_that_cannot_stand_in_an_f_string_are_left_out() {
     let src = "x = f\"{a + b}\"\ny = f'''{a + c}'''\n";
     let mut all = mutants(src);
+    // One in each string.
+    all.retain(|m| ["a - b", "a - c"].contains(&m.replacement.as_str()));
     let in_field: Vec<Mutant> = all.clone();
     for bad in ["\"\"", "'\\n'", "1 # c\n", "(1\n)"] {
         all[0].replacement = bad.to_string();
@@ -734,13 +750,13 @@ fn alternatives_that_cannot_stand_in_an_f_string_are_left_out() {
 #[test]
 fn template_strings_show_their_source_so_they_are_left_alone() {
     // `t"{a + 1}"` keeps the text `a + 1` as a value the program can read.
-    let src = "x = t\"{a + b} {f'{b - c}'}\"\ny = a + b\n";
+    let src = "x = t\"{a and b} {f'{b or c}'}\"\ny = a and b\n";
     let i = instr(src);
     assert_eq!(i.left_out.len(), 2);
-    assert!(i.source.contains("x = t\"{a + b} {f'{b - c}'}\"\n"));
+    assert!(i.source.contains("x = t\"{a and b} {f'{b or c}'}\"\n"));
     assert!(
         i.source
-            .contains("y = ((a + b) if _chaos_rt.none(3, 3) else (a - b))\n")
+            .contains("y = ((a and b) if _chaos_rt.none(3, 3) else (a or b))\n")
     );
 }
 
@@ -749,7 +765,7 @@ fn nesting_deeper_than_python_allows_is_left_out() {
     let chain = format!("a = 1\nx = [{}a]\nprint(x)\n", "a - ".repeat(150));
     let i = instr(&chain);
     assert!(
-        !i.left_out.is_empty() && i.left_out.len() < 100,
+        !i.left_out.is_empty() && i.left_out.len() < 100 * 11,
         "{}",
         i.left_out.len()
     );

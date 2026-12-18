@@ -403,14 +403,23 @@ fn list_prints_the_mutants_and_runs_no_test() {
     let (code, out, err) = run(&project, &["audit", "price.py", "--list"]);
     assert_eq!(code, 0, "{err}");
     assert!(
-        out.starts_with("price.py   14 mutants, no test run\n"),
+        out.starts_with("price.py   34 mutants, no test run\n"),
         "{out}"
     );
-    assert_eq!(
-        listed(&out),
+    let others = |line: u32, a: &str, op: &str, b: &str| -> Vec<String> {
         [
-            "line 2 return a + b -> None",
-            "line 2 arithmetic a + b -> a - b",
+            "+", "-", "*", "/", "//", "%", "**", ">>", "<<", "|", "&", "^",
+        ]
+        .iter()
+        .filter(|other| **other != op)
+        .map(|other| format!("line {line} arithmetic {a} {op} {b} -> {a} {other} {b}"))
+        .collect()
+    };
+    let rows = |rows: &[&str]| -> Vec<String> { rows.iter().map(|r| r.to_string()).collect() };
+    let expected = [
+        rows(&["line 2 return a + b -> None"]),
+        others(2, "a", "+", "b"),
+        rows(&[
             "line 6 block if amount > 100: return amount - 10 ... -> return None",
             "line 6 condition amount > 100 -> True",
             "line 6 condition amount > 100 -> False",
@@ -419,12 +428,15 @@ fn list_prints_the_mutants_and_runs_no_test() {
             "line 6 number 100 -> 100 + 1",
             "line 6 number 100 -> 100 - 1",
             "line 7 return amount - 10 -> None",
-            "line 7 arithmetic amount - 10 -> amount + 10",
+        ]),
+        others(7, "amount", "-", "10"),
+        rows(&[
             "line 7 number 10 -> 10 + 1",
             "line 7 number 10 -> 10 - 1",
             "line 8 return amount -> None",
-        ]
-    );
+        ]),
+    ];
+    assert_eq!(listed(&out), expected.concat());
     assert_eq!(project.sandboxes(), 0);
 }
 
@@ -468,8 +480,12 @@ fn list_leaves_out_what_an_audit_could_not_switch() {
         "{out}"
     );
     let left: usize = last.split_whitespace().nth(2).unwrap().parse().unwrap();
-    // The list and the outermost operators are kept, the innermost ones are not.
-    assert!(left > 0 && shown > 0 && shown + left == 151, "{out}");
+    // The list and the outermost operators are kept, the innermost ones are not. Each of the
+    // 150 operators has the eleven others.
+    assert!(
+        left > 0 && shown > 0 && shown + left == 1 + 150 * 11,
+        "{out}"
+    );
 }
 
 #[test]

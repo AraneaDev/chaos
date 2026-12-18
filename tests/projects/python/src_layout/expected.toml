@@ -25,6 +25,166 @@ mutator = "arithmetic"
 replacement = "24 / 60"
 outcome = "killed"
 
+# test_delivery_seconds: assert 3000 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 * 60 + 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 2760 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 * 60 - 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 48 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 * 60 // 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 0 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 * 60 % 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 234593654307308435...0000000000000000000 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 * 60 ** 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 0 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 * 60 >> 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 3320413933267719290880 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 * 60 << 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 2936 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 * 60 | 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 64 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 * 60 & 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 2872 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 * 60 ^ 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 7248 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 + 60 * 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert -7152 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 - 60 * 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 0 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 >> 60 * 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 245033592688413388...4029978792635138048 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 << 60 * 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 7216 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 | 60 * 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 32 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 & 60 * 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 7184 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 ^ 60 * 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 0 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 // 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 2880 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 % 60"
+outcome = "killed"
+
+# test_delivery_seconds: assert 779571132346907472...4923347486829445120 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "24 ** 60"
+outcome = "killed"
+
 # describe prints and gives the same text, nothing looks at the output
 [[mutant]]
 file = "src/shop/rates.py"
@@ -55,6 +215,166 @@ file = "src/shop/rates.py"
 line = 11
 mutator = "arithmetic"
 replacement = "amount / TAX_RATE"
+outcome = "killed"
+
+# test_tax: assert 4300 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount * TAX_RATE + 100"
+outcome = "killed"
+
+# test_tax: assert 4100 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount * TAX_RATE - 100"
+outcome = "killed"
+
+# 200 * 21 is exactly 42 times 100, so nothing is rounded
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount * TAX_RATE // 100"
+outcome = "survived"
+
+# test_tax: assert 0 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount * TAX_RATE % 100"
+outcome = "killed"
+
+# test_tax: assert 333395296879267471...2526241271116400200 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount * TAX_RATE ** 100"
+outcome = "killed"
+
+# test_tax: assert 0 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount * TAX_RATE >> 100"
+outcome = "killed"
+
+# test_tax: assert 5324132520958563486286153462579200 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount * TAX_RATE << 100"
+outcome = "killed"
+
+# test_tax: assert 4204 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount * TAX_RATE | 100"
+outcome = "killed"
+
+# test_tax: assert 96 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount * TAX_RATE & 100"
+outcome = "killed"
+
+# test_tax: assert 4108 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount * TAX_RATE ^ 100"
+outcome = "killed"
+
+# test_tax: assert 200.21 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount + TAX_RATE / 100"
+outcome = "killed"
+
+# test_tax: assert 199.79 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount - TAX_RATE / 100"
+outcome = "killed"
+
+# test_tax: TypeError: unsupported operand type(s) for >>: 'int' and 'float'
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount >> TAX_RATE / 100"
+outcome = "killed"
+
+# test_tax: TypeError: unsupported operand type(s) for <<: 'int' and 'float'
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount << TAX_RATE / 100"
+outcome = "killed"
+
+# test_tax: TypeError: unsupported operand type(s) for |: 'int' and 'float'
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount | TAX_RATE / 100"
+outcome = "killed"
+
+# test_tax: TypeError: unsupported operand type(s) for &: 'int' and 'float'
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount & TAX_RATE / 100"
+outcome = "killed"
+
+# test_tax: TypeError: unsupported operand type(s) for ^: 'int' and 'float'
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount ^ TAX_RATE / 100"
+outcome = "killed"
+
+# test_tax: assert 0.09 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount // TAX_RATE"
+outcome = "killed"
+
+# test_tax: assert 0.11 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount % TAX_RATE"
+outcome = "killed"
+
+# test_tax: assert 2.097152e+46 == 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "arithmetic"
+replacement = "amount ** TAX_RATE"
 outcome = "killed"
 
 # 41.58, not 42
@@ -159,6 +479,86 @@ file = "src/shop/rates.py"
 line = 21
 mutator = "arithmetic"
 replacement = "days / SECONDS_PER_DAY"
+outcome = "killed"
+
+# test_delivery_seconds: assert 86402 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 21
+mutator = "arithmetic"
+replacement = "days + SECONDS_PER_DAY"
+outcome = "killed"
+
+# test_delivery_seconds: assert -86398 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 21
+mutator = "arithmetic"
+replacement = "days - SECONDS_PER_DAY"
+outcome = "killed"
+
+# test_delivery_seconds: assert 0 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 21
+mutator = "arithmetic"
+replacement = "days // SECONDS_PER_DAY"
+outcome = "killed"
+
+# test_delivery_seconds: assert 2 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 21
+mutator = "arithmetic"
+replacement = "days % SECONDS_PER_DAY"
+outcome = "killed"
+
+# test_delivery_seconds: assert <int instance with roughly 26009 digits (limit at 4300)> == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 21
+mutator = "arithmetic"
+replacement = "days ** SECONDS_PER_DAY"
+outcome = "killed"
+
+# test_delivery_seconds: assert 0 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 21
+mutator = "arithmetic"
+replacement = "days >> SECONDS_PER_DAY"
+outcome = "killed"
+
+# test_delivery_seconds: assert <int instance with roughly 26010 digits (limit at 4300)> == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 21
+mutator = "arithmetic"
+replacement = "days << SECONDS_PER_DAY"
+outcome = "killed"
+
+# test_delivery_seconds: assert 86402 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 21
+mutator = "arithmetic"
+replacement = "days | SECONDS_PER_DAY"
+outcome = "killed"
+
+# test_delivery_seconds: assert 0 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 21
+mutator = "arithmetic"
+replacement = "days & SECONDS_PER_DAY"
+outcome = "killed"
+
+# test_delivery_seconds: assert 86402 == 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 21
+mutator = "arithmetic"
+replacement = "days ^ SECONDS_PER_DAY"
 outcome = "killed"
 
 # describe gives None, not NL: 5

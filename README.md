@@ -133,6 +133,8 @@ The first survives when no test uses an `a` above `b`, the second when no test u
 
 `exception` makes an `except` stop catching its type: `except ValueError:` then catches only a private class of Chaos that nothing raises, so the handler never runs. In a tuple, one type at a time is taken out. A bare `except:`, `except Exception` and `except BaseException` are left alone, and so are the other types in a tuple that also holds one of those two, since it still catches them.
 
+`arithmetic` puts each of the other eleven in the place of one of `+`, `-`, `*`, `/`, `//`, `%`, `**`, `>>`, `<<`, `|`, `&` and `^`, as if it were typed over it. An operator that binds looser or tighter can then take other operands, as in `a + b * c` to `a + b - c`; one of the eleven is also made with the operands the original had, as in `a / b ** c` to `a / (b * c)`. After a text, `%` fills in values, so there it only becomes `+` and `*`. A `|` between types, such as `int | None`, makes a type and is left alone; when Chaos cannot tell that both sides are types it changes the `|`. `+=` and the like belong to `assignment`. A power can ask for more memory or time than there is, and is then stopped as any other mutant is.
+
 `sign` drops a minus, so `-x` becomes `x` and `-(a - b)` becomes `a - b`. A minus before a number belongs to `number`.
 
 `logic` also swaps `any` and `all`, and `min` and `max`, when they are the built-ins and not a name the file defines itself. `branch` also turns a `continue` into a `break`, except on a line shared with other code and in a `finally` block.

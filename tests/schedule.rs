@@ -56,6 +56,37 @@ struct Sample {
     python: Option<PathBuf>,
     /// Mutators that are switched off, so that a test can keep to the mutants it is about.
     off: Vec<Mutator>,
+    /// False to keep one change or two of each operator, see `is_usual`.
+    every_change: bool,
+}
+
+/// Whether this is one of the changes that a test about the schedule counts on. Its values
+/// are chosen so that these give another result; with the other operators some of them give
+/// the same one, such as `1 | 2` for `1 + 2`.
+fn is_usual(m: &Mutant) -> bool {
+    let usual: &[(&str, &str)] = match m.mutator {
+        Mutator::Arithmetic => &[("+", "-"), ("-", "+"), ("*", "/"), ("/", "*")],
+        Mutator::Boundary | Mutator::Equality => {
+            return matches!(
+                m.compared,
+                Some(
+                    ("<", "<=" | "!=")
+                        | ("<=", "<" | "==")
+                        | (">", ">=" | "!=")
+                        | (">=", ">" | "==")
+                        | ("==", "!=" | ">=" | "<=")
+                        | ("!=", "==" | "<" | ">")
+                )
+            );
+        }
+        _ => return true,
+    };
+    // Not looking at where it is: none of these tests has the same operator twice.
+    usual.iter().any(|(from, to)| {
+        m.replacement
+            == m.original
+                .replacen(&format!(" {from} "), &format!(" {to} "), 1)
+    })
 }
 
 /// How to run an audit.
@@ -114,6 +145,7 @@ impl Sample {
             repo,
             python: None,
             off: Vec::new(),
+            every_change: false,
         }
     }
 
@@ -136,7 +168,8 @@ impl Sample {
 
     /// One of `tests/projects/python`.
     fn copy_of(name: &str) -> Sample {
-        let sample = Sample::empty();
+        let mut sample = Sample::empty();
+        sample.every_change = true;
         copy_folder(&folder_of(name), &sample.repo);
         sample
     }
@@ -248,7 +281,8 @@ impl Sample {
             ..FindOptions::default()
         };
         let found = find_mutants(&source, &options).unwrap();
-        let (mutants, skipped) = (found.mutants, found.skipped);
+        let (mut mutants, skipped) = (found.mutants, found.skipped);
+        mutants.retain(|m| self.every_change || is_usual(m));
         let sandbox = Sandbox::create_in(&project, &[], &self.repo.with_file_name("k")).unwrap();
         let mut instrumented = instrument(&source, &mutants, TOKEN, sandbox.runtime_dir()).unwrap();
         prepare(&mut instrumented.left_out);
@@ -1567,7 +1601,9 @@ fn without_workers(audit: &Audit) -> Results {
 #[tokio::test]
 async fn results_are_equal_with_one_and_four_workers() {
     for (name, file) in COMPARED {
-        let sample = Sample::copy_of(name);
+        let mut sample = Sample::copy_of(name);
+        // Each is tested twice, and one project takes seconds for every mutant.
+        sample.every_change = false;
         let one = sample.audit_by(file, 1).await.without_sandbox();
         let four = sample.audit_by(file, 4).await.without_sandbox();
         assert_eq!(one.results().workers, 1);
@@ -1877,6 +1913,74 @@ async fn job_that_fills_memory_is_stopped_case() -> Vec<Duration> {
     took
 }
 
+/// `*` becomes `**` too, which can take all memory or never end. Nothing in the project
+/// stops it: both happen inside one operation of Python.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn power_that_takes_too_much_memory_or_time_is_stopped() {
+    let mut sample = Sample::with(
+        // The last one is 10 to the power 10,000,000,000, while the file loads.
+        "def table(a, b):\n    return [0] * (a * b)\n\n\
+         def area(a, b):\n    return a * b\n\n\
+         LIMIT = 10 * 10 ** 10\n",
+        // 33 to the power 5 is a list of 313 MB, and then it waits to be seen.
+        "import time\nfrom price import LIMIT, area, table\n\n\
+         def test_table():\n    rows = table(33, 5)\n    \
+         time.sleep(0 if len(rows) < 10_000_000 else 30)\n    assert len(rows) == 165\n\n\
+         def test_area():\n    assert area(9, 100_000_000) == 900_000_000\n\n\
+         def test_limit():\n    assert LIMIT == 100_000_000_000\n",
+    );
+    sample.every_change = true;
+    sample.off = vec![Mutator::Number, Mutator::Return, Mutator::Collection];
+    let folder = sample.tmp.path().canonicalize().unwrap();
+    // 250 MB more than must stay free, less what the processes of the audit really use.
+    let machine = move || {
+        let used = fs::read_dir("/proc").unwrap().filter_map(|entry| {
+            let process = entry.ok()?.path();
+            let cwd = fs::read_link(process.join("cwd")).ok()?;
+            let sizes = fs::read_to_string(process.join("statm")).ok()?;
+            let (resident, shared) = (sizes.split(' ').nth(1)?, sizes.split(' ').nth(2)?);
+            let own = resident.parse::<u64>().ok()? - shared.parse::<u64>().ok()?;
+            cwd.starts_with(&folder).then_some(own * 4096)
+        });
+        Machine {
+            cores: 8,
+            total: 8 << 30,
+            available: ((512 + 250_u64) << 20).saturating_sub(used.sum()),
+        }
+    };
+    let run = Run {
+        machine: &machine,
+        ..Run::default()
+    };
+    let audit = sample.audit_as("price.py", run).await;
+    let reason = "not enough memory";
+    assert_eq!(
+        audit.of("[0] * (a * b)", "[0] ** (a * b)"),
+        &killed("tests/test_price.py::test_table")
+    );
+    let tables: Vec<&Outcome> = (audit.mutants.iter())
+        .filter(|m| m.function == "table" && m.replacement == "a ** b")
+        .map(|m| &audit.results().outcomes[&m.id])
+        .collect();
+    assert_eq!(tables, [&Outcome::NotRun { reason }]);
+    let areas: Vec<&Outcome> = (audit.mutants.iter())
+        .filter(|m| m.function == "area" && m.replacement == "a ** b")
+        .map(|m| &audit.results().outcomes[&m.id])
+        .collect();
+    assert_eq!(areas, [&Outcome::TimedOut]);
+    assert_eq!(
+        audit.of("10 * 10 ** 10", "10 ** 10 ** 10"),
+        &Outcome::TimedOut
+    );
+    // The rest of the audit goes on.
+    assert!(!audit.words().values().any(|word| word == "survived"));
+    assert_eq!(
+        audit.of("10 * 10 ** 10", "10 - 10 ** 10"),
+        &killed("tests/test_price.py::test_limit")
+    );
+}
+
 #[tokio::test]
 async fn job_that_takes_more_than_its_share_runs_again_alone() {
     let count = "        os.write(os.open(os.environ['RUNS'], \
@@ -2084,7 +2188,8 @@ fn plain_pytest_fails(name: &str, file: &str, source: &str) -> bool {
 
 /// `unknown` are the labels of the mutants that cannot be measured in an honest way.
 async fn compare_with_plain_pytest(name: &str, file: &str, unknown: &[&str]) {
-    let audit = Sample::copy_of(name).audit(file).await;
+    // One of them needs seconds for every mutant.
+    let audit = Sample::copy_of(name).audit_within(file, 240).await;
     let source = fs::read_to_string(folder_of(name).join(file)).unwrap();
     assert!(!plain_pytest_fails(name, file, &source), "the tests pass");
     // Four at a time, to keep the machine usable.
@@ -2306,8 +2411,8 @@ async fn with_and_without_warm_on(sample: &Sample, file: &str, workers: usize) -
 #[tokio::test]
 async fn outcomes_are_the_same_with_sessions_forked_from_a_waiting_process() {
     for (name, file, forked) in [
-        ("constant", "rates.py", 10),
-        ("src_layout", "src/shop/rates.py", 20),
+        ("constant", "rates.py", 30),
+        ("src_layout", "src/shop/rates.py", 40),
     ] {
         let sample = Sample::copy_of(name);
         let (warm, cold) = with_and_without_warm(&sample, file).await;
@@ -2712,8 +2817,10 @@ async fn waiting_process_that_fills_memory_while_it_imports_is_stopped() {
 /// wanted and imports in the background while the mutant that never ends is tested.
 fn endless_loop_that_also_loads() -> Sample {
     let mut sample = Sample::copy_of("endless_loop");
-    // Without numbers, so that one mutant is the only one that never ends.
+    // Without numbers and the rarer operators, so that one mutant is the only one that
+    // never ends.
     sample.off = vec![Mutator::Number];
+    sample.every_change = false;
     let source = fs::read_to_string(sample.repo.join("countdown.py")).unwrap();
     sample.write(
         "countdown.py",

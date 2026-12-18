@@ -9,11 +9,171 @@ mutator = "arithmetic"
 replacement = "10 / 2"
 outcome = "killed"
 
+# test_tax: assert 6.0 == 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "arithmetic"
+replacement = "10 + 2"
+outcome = "killed"
+
+# test_tax: assert 4.0 == 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "arithmetic"
+replacement = "10 - 2"
+outcome = "killed"
+
+# test_tax: assert 2.5 == 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "arithmetic"
+replacement = "10 // 2"
+outcome = "killed"
+
+# test_tax: assert 0.0 == 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "arithmetic"
+replacement = "10 % 2"
+outcome = "killed"
+
+# test_tax: assert 50.0 == 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "arithmetic"
+replacement = "10 ** 2"
+outcome = "killed"
+
+# test_tax: assert 1.0 == 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "arithmetic"
+replacement = "10 >> 2"
+outcome = "killed"
+
+# test_tax: assert 20.0 == 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "arithmetic"
+replacement = "10 << 2"
+outcome = "killed"
+
+# test_tax: assert 5.0 == 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "arithmetic"
+replacement = "10 | 2"
+outcome = "killed"
+
+# test_tax: assert 1.0 == 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "arithmetic"
+replacement = "10 & 2"
+outcome = "killed"
+
+# test_tax: assert 4.0 == 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "arithmetic"
+replacement = "10 ^ 2"
+outcome = "killed"
+
 [[mutant]]
 file = "rates.py"
 line = 2
 mutator = "arithmetic"
 replacement = "3 - 4"
+outcome = "survived"
+
+# the test only asks whether SPARE is true, and this is not 0
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "arithmetic"
+replacement = "3 * 4"
+outcome = "survived"
+
+# the test only asks whether SPARE is true, and this is not 0
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "arithmetic"
+replacement = "3 / 4"
+outcome = "survived"
+
+# test_spare: assert 0
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "arithmetic"
+replacement = "3 // 4"
+outcome = "killed"
+
+# the test only asks whether SPARE is true, and this is not 0
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "arithmetic"
+replacement = "3 % 4"
+outcome = "survived"
+
+# the test only asks whether SPARE is true, and this is not 0
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "arithmetic"
+replacement = "3 ** 4"
+outcome = "survived"
+
+# test_spare: assert 0
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "arithmetic"
+replacement = "3 >> 4"
+outcome = "killed"
+
+# the test only asks whether SPARE is true, and this is not 0
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "arithmetic"
+replacement = "3 << 4"
+outcome = "survived"
+
+# the test only asks whether SPARE is true, and this is not 0
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "arithmetic"
+replacement = "3 | 4"
+outcome = "survived"
+
+# test_spare: assert 0
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "arithmetic"
+replacement = "3 & 4"
+outcome = "killed"
+
+# the test only asks whether SPARE is true, and this is not 0
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "arithmetic"
+replacement = "3 ^ 4"
 outcome = "survived"
 
 [[mutant]]
@@ -28,6 +188,166 @@ file = "rates.py"
 line = 6
 mutator = "arithmetic"
 replacement = "amount / RATE"
+outcome = "killed"
+
+# test_tax: assert 1100 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount * RATE + 100"
+outcome = "killed"
+
+# test_tax: assert 900 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount * RATE - 100"
+outcome = "killed"
+
+# 50 * 20 is exactly 10 times 100, so nothing is rounded
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount * RATE // 100"
+outcome = "survived"
+
+# test_tax: assert 0 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount * RATE % 100"
+outcome = "killed"
+
+# test_tax: assert 633825300114114700...0000000000000000000 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount * RATE ** 100"
+outcome = "killed"
+
+# test_tax: assert 0 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount * RATE >> 100"
+outcome = "killed"
+
+# test_tax: assert 1267650600228229401496703205376000 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount * RATE << 100"
+outcome = "killed"
+
+# test_tax: assert 1004 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount * RATE | 100"
+outcome = "killed"
+
+# test_tax: assert 96 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount * RATE & 100"
+outcome = "killed"
+
+# test_tax: assert 908 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount * RATE ^ 100"
+outcome = "killed"
+
+# test_tax: assert 50.2 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount + RATE / 100"
+outcome = "killed"
+
+# test_tax: assert 49.8 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount - RATE / 100"
+outcome = "killed"
+
+# test_tax: TypeError: unsupported operand type(s) for >>: 'int' and 'float'
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount >> RATE / 100"
+outcome = "killed"
+
+# test_tax: TypeError: unsupported operand type(s) for <<: 'int' and 'float'
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount << RATE / 100"
+outcome = "killed"
+
+# test_tax: TypeError: unsupported operand type(s) for |: 'int' and 'float'
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount | RATE / 100"
+outcome = "killed"
+
+# test_tax: TypeError: unsupported operand type(s) for &: 'int' and 'float'
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount & RATE / 100"
+outcome = "killed"
+
+# test_tax: TypeError: unsupported operand type(s) for ^: 'int' and 'float'
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount ^ RATE / 100"
+outcome = "killed"
+
+# test_tax: assert 0.02 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount // RATE"
+outcome = "killed"
+
+# test_tax: assert 0.1 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount % RATE"
+outcome = "killed"
+
+# test_tax: assert 9.5367431640625e+31 == 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "arithmetic"
+replacement = "amount ** RATE"
 outcome = "killed"
 
 [[mutant]]

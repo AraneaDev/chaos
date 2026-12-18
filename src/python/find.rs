@@ -104,6 +104,7 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> 
 
 const DEBUG_FIELD: &str = "f-string debug field (`{x=}`)";
 const SHARED_LINE: &str = "shares its line with other code";
+const TOO_DEEP: &str = "nested too deeply for Python";
 const IN_PATTERN: &str = "inside a match pattern";
 const IN_FINALLY: &str =
     "leaves a finally block, where break and continue are a warning from Python 3.14";
@@ -131,6 +132,29 @@ const KEPT_DECORATORS: [&str; 17] = [
     "abstractmethod",
     "dataclass",
     "wraps",
+];
+
+/// How many operators around another one still let it have mutants. A switch takes two of the
+/// 200 brackets that Python allows, so no switch fits deeper than this. Each mutant holds the
+/// whole text of its operator, which adds up in a long chain.
+const MAX_OPERATORS: usize = 200;
+
+/// The built-in types, whose names say that a `|` between them makes a type.
+const TYPES: [&str; 14] = [
+    "int",
+    "float",
+    "complex",
+    "bool",
+    "str",
+    "bytes",
+    "bytearray",
+    "list",
+    "tuple",
+    "dict",
+    "set",
+    "frozenset",
+    "type",
+    "object",
 ];
 
 /// What a handler catches once its type is taken away: a class of the runtime that nothing
@@ -164,6 +188,87 @@ struct Constants {
     always_false: bool,
 }
 
+/// The twelve operators that take each other's place. Not `@`.
+const BINARY: [Operator; 12] = [
+    Operator::Add,
+    Operator::Sub,
+    Operator::Mult,
+    Operator::Div,
+    Operator::FloorDiv,
+    Operator::Mod,
+    Operator::Pow,
+    Operator::RShift,
+    Operator::LShift,
+    Operator::BitOr,
+    Operator::BitAnd,
+    Operator::BitXor,
+];
+
+/// How tightly an operator binds, as in the table of the Python reference.
+fn binds(op: Operator) -> u8 {
+    match op {
+        Operator::BitOr => 1,
+        Operator::BitXor => 2,
+        Operator::BitAnd => 3,
+        Operator::LShift | Operator::RShift => 4,
+        Operator::Add | Operator::Sub => 5,
+        Operator::Mult | Operator::Div | Operator::FloorDiv | Operator::Mod | Operator::MatMult => {
+            6
+        }
+        Operator::Pow => 8,
+    }
+}
+
+/// `-x`, `+x` and `~x`, between `*` and `**`.
+const SIGN_BINDS: u8 = 7;
+/// Names, calls and everything else that no operator can pull apart.
+const ATOM_BINDS: u8 = 9;
+
+/// The same for an operand that has no brackets of its own.
+fn expr_binds(expr: &Expr) -> u8 {
+    match expr {
+        Expr::BinOp(node) => binds(node.op),
+        Expr::UnaryOp(_) => SIGN_BINDS,
+        _ => ATOM_BINDS,
+    }
+}
+
+/// What the left operand of `op` has to bind at least, to need no brackets.
+fn least_left(op: Operator) -> u8 {
+    if op == Operator::Pow {
+        ATOM_BINDS
+    } else {
+        binds(op)
+    }
+}
+
+fn least_right(op: Operator) -> u8 {
+    if op == Operator::Pow {
+        SIGN_BINDS
+    } else {
+        binds(op) + 1
+    }
+}
+
+/// Whether `a op (b op c)` is `a op b op c`.
+fn associates(op: Operator) -> bool {
+    matches!(
+        op,
+        Operator::Add | Operator::Mult | Operator::BitOr | Operator::BitAnd | Operator::BitXor
+    )
+}
+
+/// The place of an operand in the operator expression around it.
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    /// Of the whole expression around it.
+    range: TextRange,
+    /// What the operand has to bind at least.
+    least: u8,
+    /// The operator that means the same here with and without brackets around the operand.
+    same: Option<Operator>,
+}
+
 struct LineStarts(Vec<usize>);
 
 fn line_starts(source: &str) -> LineStarts {
@@ -190,8 +295,13 @@ struct Finder<'a> {
     scope: Vec<String>,
     /// While set, mutants are recorded as skipped instead.
     skip: Option<&'static str>,
-    /// `+` operations that belong to a chain containing a string.
-    concatenations: HashSet<TextRange>,
+    /// The operator expressions around the one at hand that no bracket separates from it,
+    /// the nearest last.
+    slots: Vec<Slot>,
+    /// Set just before the walk goes to an operand, so that it keeps `slots`.
+    to_operand: bool,
+    /// How many operators the walk is inside of, brackets or not.
+    operators: usize,
     /// Above zero while inside the expression of an f-string field.
     f_string_depth: u32,
     /// Of `PARTNERS`, the names the file binds itself, so they are not the built-ins.
@@ -217,7 +327,9 @@ impl<'a> Finder<'a> {
             lines: line_starts(source),
             scope: Vec::new(),
             skip: None,
-            concatenations: HashSet::new(),
+            slots: Vec::new(),
+            to_operand: false,
+            operators: 0,
             f_string_depth: 0,
             shadowed: HashSet::new(),
             in_finally: false,
@@ -530,50 +642,76 @@ impl<'a> Finder<'a> {
         self.emit(Mutator::Return, value.range(), replacement);
     }
 
+    /// Each of the other eleven operators in the place of this one, as if it were typed over
+    /// it. An operator that binds tighter or looser can then take other operands:
+    /// `a + b * c` becomes `a + b - c`, which takes `b` away from `c`.
     fn bin_op(&mut self, expr: &Expr, node: &ast::ExprBinOp) {
-        let swap = match node.op {
-            Operator::Add => "-",
-            Operator::Sub => "+",
-            Operator::Mult => "/",
-            Operator::Div | Operator::FloorDiv | Operator::Mod | Operator::Pow => "*",
-            Operator::BitAnd => "|",
-            Operator::BitOr => "&",
-            Operator::LShift => ">>",
-            Operator::RShift => "<<",
-            Operator::MatMult | Operator::BitXor => return,
-        };
-        if node.op == Operator::Add {
-            // The first `+` of a chain is visited before the rest, so it marks them all.
-            if concatenates_strings(expr) {
-                mark_plus_chain(expr, &mut self.concatenations);
-            }
-            if self.concatenations.contains(&expr.range()) {
-                return;
-            }
+        if node.op == Operator::MatMult || is_union_of_types(node) {
+            return;
         }
-        let Some(op) =
+        if self.operators > MAX_OPERATORS {
+            self.skip_here(Mutator::Arithmetic, expr.start().to_usize(), TOO_DEEP);
+            return;
+        }
+        let Some(at) =
             self.operator_between(node.left.range(), node.right.range(), &[node.op.as_str()])
         else {
             return;
         };
-        let mut edits = vec![(op, swap.to_string())];
-        if node.op == Operator::BitOr {
-            // `&` binds tighter than `^` and `|`, so those operands need parentheses
-            // to keep their grouping.
-            for operand in [&*node.left, &*node.right] {
-                let loose = matches!(
-                    operand,
-                    Expr::BinOp(inner) if matches!(inner.op, Operator::BitOr | Operator::BitXor)
-                );
-                if loose && !self.parenthesized(operand.range()) {
-                    let (start, end) = (operand.start(), operand.end());
-                    edits.push((TextRange::empty(start), "(".to_string()));
-                    edits.push((TextRange::empty(end), ")".to_string()));
+        for new in BINARY {
+            let fits_text = matches!(new, Operator::Add | Operator::Mult);
+            if new == node.op
+                || node.op == Operator::Mod && is_string_like(&node.left) && !fits_text
+            {
+                continue;
+            }
+            let typed = (at, new.as_str().to_string());
+            let loose = |operand: &Expr, least: u8| {
+                expr_binds(operand) < least && !self.parenthesized(operand.range())
+            };
+            let loose_left = loose(&node.left, least_left(new));
+            let loose_right = loose(&node.right, least_right(new));
+            let torn: Vec<Slot> = (self.slots.iter().rev())
+                .take_while(|slot| slot.least > binds(new))
+                .copied()
+                .collect();
+            let range = torn.last().map_or(expr.range(), |slot| slot.range);
+            let replacement = self.splice(range, std::slice::from_ref(&typed));
+            self.emit(Mutator::Arithmetic, range, replacement);
+
+            // The nearest operator is also made with the operands it had.
+            let same = match (torn.as_slice(), loose_left, loose_right) {
+                ([slot], false, false) => slot.same == Some(new),
+                ([], false, true) => {
+                    associates(new) && matches!(&*node.right, Expr::BinOp(n) if n.op == new)
+                }
+                ([], false, false) => true,
+                _ => false,
+            };
+            if same || new != nearest(node.op) {
+                continue;
+            }
+            let mut edits = vec![typed];
+            for (operand, loose) in [(&node.left, loose_left), (&node.right, loose_right)] {
+                if loose {
+                    edits.push((TextRange::empty(operand.start()), "(".to_string()));
+                    edits.push((TextRange::empty(operand.end()), ")".to_string()));
                 }
             }
+            let replacement = self.splice(expr.range(), &edits);
+            self.emit(Mutator::Arithmetic, expr.range(), replacement);
         }
-        let replacement = self.splice(expr.range(), &edits);
-        self.emit(Mutator::Arithmetic, expr.range(), replacement);
+    }
+
+    /// Walks to an operand, which keeps the operator expressions around it when it has no
+    /// brackets of its own.
+    fn visit_operand(&mut self, operand: &'a Expr, slot: Slot) {
+        self.slots.push(slot);
+        self.operators += 1;
+        self.to_operand = true;
+        self.visit_expr(operand);
+        self.operators -= 1;
+        self.slots.pop();
     }
 
     fn compare(&mut self, expr: &Expr, node: &ast::ExprCompare) {
@@ -856,6 +994,85 @@ impl<'a> Finder<'a> {
         }
         self.visit_expr(default);
     }
+
+    fn expression(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Call(call) => {
+                if is_ignored_call(call) {
+                    return;
+                }
+                self.partner_call(call);
+                self.visit_expr(&call.func);
+                self.visit_arguments(&call.arguments);
+            }
+            Expr::BoolOp(node) => {
+                self.bool_op(expr, node);
+                visitor::walk_expr(self, expr);
+            }
+            Expr::BinOp(node) => {
+                self.bin_op(expr, node);
+                let slot = |least, same| Slot {
+                    range: expr.range(),
+                    least,
+                    same,
+                };
+                self.visit_operand(&node.left, slot(least_left(node.op), None));
+                let right = slot(
+                    least_right(node.op),
+                    Some(node.op).filter(|op| associates(*op)),
+                );
+                self.visit_operand(&node.right, right);
+            }
+            Expr::UnaryOp(node) => {
+                if node.op == UnaryOp::Not {
+                    self.truth_only(&node.operand, Constants::default());
+                    let replacement = self.splice(node.operand.range(), &[]);
+                    self.emit(Mutator::Logic, expr.range(), replacement);
+                }
+                // A minus before a number is the number's own business.
+                let number = matches!(&*node.operand, Expr::NumberLiteral(_));
+                if node.op == UnaryOp::USub && !number {
+                    let replacement = self.splice(node.operand.range(), &[]);
+                    self.emit(Mutator::Sign, expr.range(), replacement);
+                }
+                if node.op == UnaryOp::Not {
+                    visitor::walk_expr(self, expr);
+                } else {
+                    let slot = Slot {
+                        range: expr.range(),
+                        least: SIGN_BINDS,
+                        // `-(a * b)` is `-a * b`.
+                        same: (node.op == UnaryOp::USub).then_some(Operator::Mult),
+                    };
+                    self.visit_operand(&node.operand, slot);
+                }
+            }
+            Expr::Compare(node) => {
+                self.compare(expr, node);
+                visitor::walk_expr(self, expr);
+            }
+            Expr::If(node) => {
+                self.condition(&node.test, false);
+                visitor::walk_expr(self, expr);
+            }
+            Expr::BooleanLiteral(node) => {
+                let replacement = if node.value { "False" } else { "True" };
+                self.emit(Mutator::Boolean, expr.range(), replacement.to_string());
+            }
+            Expr::NumberLiteral(_) => {
+                let steps = self.truth_only.get(&expr.range()).copied();
+                self.number(expr, steps.unwrap_or(BOTH));
+            }
+            Expr::StringLiteral(node) => self.string_literal(expr, node),
+            Expr::List(_) | Expr::Dict(_) | Expr::Set(_) | Expr::Tuple(_) => {
+                self.collection(expr);
+                visitor::walk_expr(self, expr);
+            }
+            // `Literal[1, 2]` is a type, also outside an annotation.
+            Expr::Subscript(node) if is_named(&node.value, "Literal") => {}
+            _ => visitor::walk_expr(self, expr),
+        }
+    }
 }
 
 impl<'a> Visitor<'a> for Finder<'a> {
@@ -969,61 +1186,13 @@ impl<'a> Visitor<'a> for Finder<'a> {
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
-        match expr {
-            Expr::Call(call) => {
-                if is_ignored_call(call) {
-                    return;
-                }
-                self.partner_call(call);
-                self.visit_expr(&call.func);
-                self.visit_arguments(&call.arguments);
-            }
-            Expr::BoolOp(node) => {
-                self.bool_op(expr, node);
-                visitor::walk_expr(self, expr);
-            }
-            Expr::BinOp(node) => {
-                self.bin_op(expr, node);
-                visitor::walk_expr(self, expr);
-            }
-            Expr::UnaryOp(node) => {
-                if node.op == UnaryOp::Not {
-                    self.truth_only(&node.operand, Constants::default());
-                    let replacement = self.splice(node.operand.range(), &[]);
-                    self.emit(Mutator::Logic, expr.range(), replacement);
-                }
-                // A minus before a number is the number's own business.
-                let number = matches!(&*node.operand, Expr::NumberLiteral(_));
-                if node.op == UnaryOp::USub && !number {
-                    let replacement = self.splice(node.operand.range(), &[]);
-                    self.emit(Mutator::Sign, expr.range(), replacement);
-                }
-                visitor::walk_expr(self, expr);
-            }
-            Expr::Compare(node) => {
-                self.compare(expr, node);
-                visitor::walk_expr(self, expr);
-            }
-            Expr::If(node) => {
-                self.condition(&node.test, false);
-                visitor::walk_expr(self, expr);
-            }
-            Expr::BooleanLiteral(node) => {
-                let replacement = if node.value { "False" } else { "True" };
-                self.emit(Mutator::Boolean, expr.range(), replacement.to_string());
-            }
-            Expr::NumberLiteral(_) => {
-                let steps = self.truth_only.get(&expr.range()).copied();
-                self.number(expr, steps.unwrap_or(BOTH));
-            }
-            Expr::StringLiteral(node) => self.string_literal(expr, node),
-            Expr::List(_) | Expr::Dict(_) | Expr::Set(_) | Expr::Tuple(_) => {
-                self.collection(expr);
-                visitor::walk_expr(self, expr);
-            }
-            // `Literal[1, 2]` is a type, also outside an annotation.
-            Expr::Subscript(node) if is_named(&node.value, "Literal") => {}
-            _ => visitor::walk_expr(self, expr),
+        let operand = std::mem::take(&mut self.to_operand) && !self.parenthesized(expr.range());
+        if operand {
+            self.expression(expr);
+        } else {
+            let around = std::mem::take(&mut self.slots);
+            self.expression(expr);
+            self.slots = around;
         }
     }
 
@@ -1320,25 +1489,37 @@ fn is_string_like(expr: &Expr) -> bool {
     )
 }
 
-/// True when the `+` chain that `expr` heads has a string or template literal anywhere in
-/// it, on either side of any of its `+`.
-fn concatenates_strings(expr: &Expr) -> bool {
-    match expr {
-        Expr::BinOp(node) if node.op == Operator::Add => {
-            concatenates_strings(&node.left) || concatenates_strings(&node.right)
-        }
-        other => is_string_like(other),
+/// The one change of an operator that Chaos makes with and without other operands.
+fn nearest(op: Operator) -> Operator {
+    match op {
+        Operator::Add => Operator::Sub,
+        Operator::Sub => Operator::Add,
+        Operator::Mult => Operator::Div,
+        Operator::LShift => Operator::RShift,
+        Operator::RShift => Operator::LShift,
+        Operator::BitAnd | Operator::BitXor => Operator::BitOr,
+        Operator::BitOr => Operator::BitAnd,
+        _ => Operator::Mult,
     }
 }
 
-/// Records every `+` operation of the chain that `expr` heads.
-fn mark_plus_chain(expr: &Expr, marked: &mut HashSet<TextRange>) {
-    if let Expr::BinOp(node) = expr
-        && node.op == Operator::Add
-    {
-        marked.insert(expr.range());
-        mark_plus_chain(&node.left, marked);
-        mark_plus_chain(&node.right, marked);
+/// `int | str` or `Text | None` as a value, which is a type and not a calculation. `None` goes
+/// together with a type only, and other names can be anything.
+fn is_union_of_types(node: &ast::ExprBinOp) -> bool {
+    node.op == Operator::BitOr
+        && (node.left.is_none_literal_expr()
+            || node.right.is_none_literal_expr()
+            || is_type(&node.left) && is_type(&node.right))
+}
+
+/// A built-in type, also with its parameters as in `list[int]`, or a union of types.
+fn is_type(expr: &Expr) -> bool {
+    match expr {
+        Expr::NoneLiteral(_) => true,
+        Expr::Name(name) => TYPES.contains(&name.id.as_str()),
+        Expr::Subscript(node) => is_type(&node.value),
+        Expr::BinOp(node) => is_union_of_types(node),
+        _ => false,
     }
 }
 
@@ -1531,13 +1712,22 @@ mod tests {
     fn arithmetic_and_return() {
         assert_eq!(
             found("def f(a, b):\n    x = 1\n    return a + b\n"),
-            rows(&[
-                (2, Block, "x = 1 ...", "return None"),
-                (2, Number, "1", "1 + 1"),
-                (2, Number, "1", "1 - 1"),
-                (3, Return, "a + b", "None"),
-                (3, Arithmetic, "a + b", "a - b"),
-            ])
+            rows(
+                &[
+                    (2, Block, "x = 1 ...", "return None"),
+                    (2, Number, "1", "1 + 1"),
+                    (2, Number, "1", "1 - 1"),
+                    (3, Return, "a + b", "None"),
+                ]
+                .into_iter()
+                .chain(BINARY[1..].iter().map(|op| (
+                    3,
+                    Arithmetic,
+                    "a + b",
+                    ["a ", op.as_str(), " b"].concat().leak() as &str
+                )))
+                .collect::<Vec<_>>()
+            )
         );
     }
     #[test]
@@ -1553,8 +1743,11 @@ mod tests {
         assert_eq!(replacements("while a:\n    b()\n", Condition), ["False"]);
     }
     #[test]
-    fn string_concat_is_left_alone() {
-        assert!(none("x = 'a' + b\n", Arithmetic));
+    fn string_concat_is_changed_like_any_other_plus() {
+        assert_eq!(
+            replacements("x = 'a' + b\n", Arithmetic),
+            others("'a'", "+", "b")
+        );
     }
     #[test]
     fn logger_calls_are_left_alone() {
@@ -1574,7 +1767,7 @@ mod tests {
     }
     #[test]
     fn debug_fields_are_skipped() {
-        assert_eq!(skipped("f'{a + b=}'\n"), [(1, Arithmetic)]);
+        assert_eq!(skipped("f'{a + b=}'\n"), [(1, Arithmetic); 11]);
     }
     #[test]
     fn one_line_body_is_skipped() {
@@ -1583,7 +1776,7 @@ mod tests {
     #[test]
     fn lines_filter() {
         let got = in_lines("a = b + c\nd = e + f\n", 2..=2);
-        assert_eq!(got.len(), 1);
+        assert_eq!(got.len(), 11);
         assert!(got.iter().all(|m| m.line == 2));
     }
     #[test]
@@ -1599,7 +1792,134 @@ mod tests {
     // Arithmetic and assignment.
 
     #[test]
-    fn arithmetic_operators_swap() {
+    fn every_operator_becomes_each_of_the_others() {
+        let all = [
+            "+", "-", "*", "/", "//", "%", "**", ">>", "<<", "|", "&", "^",
+        ];
+        for op in all {
+            let others: Vec<_> = (all.iter().filter(|other| **other != op))
+                .map(|other| pair(&format!("a {op} b"), &format!("a {other} b")))
+                .collect();
+            let src = format!("x = a {op} b\n");
+            assert_eq!(pairs(&src, Arithmetic), others, "for {op}");
+        }
+    }
+    /// The changes of the one operator between `a` and `b`, in the order they are made.
+    fn others(a: &str, op: &str, b: &str) -> Vec<String> {
+        BINARY
+            .iter()
+            .map(|other| other.as_str())
+            .filter(|other| *other != op)
+            .map(|other| format!("{a} {other} {b}"))
+            .collect()
+    }
+    /// Whether these changes are among the ones made.
+    fn has(src: &str, mutator: Mutator, expected: &[(&str, &str)]) {
+        let made = pairs(src, mutator);
+        for (original, replacement) in expected {
+            assert!(
+                made.contains(&pair(original, replacement)),
+                "no {original} -> {replacement} in {made:?}"
+            );
+        }
+    }
+    #[test]
+    fn an_operator_typed_over_another_takes_the_operands_that_python_gives_it() {
+        // Looser than the operator around it, so the whole expression is what changes.
+        let src = "x = a + b * c\n";
+        has(
+            src,
+            Arithmetic,
+            &[
+                ("a + b * c", "a + b - c"),
+                ("a + b * c", "a + b << c"),
+                ("b * c", "b / c"),
+                ("b * c", "b ** c"),
+                ("a + b * c", "a ** b * c"),
+            ],
+        );
+        // Through every operator up to the one that is loose enough, and never out of brackets.
+        has(
+            "x = a | b + c * -d ** e\n",
+            Arithmetic,
+            &[
+                ("b + c * -d ** e", "b + c * -d - e"),
+                ("a | b + c * -d ** e", "a | b + c * -d | e"),
+                ("b + c * -d ** e", "b + c * -d >> e"),
+            ],
+        );
+        has(
+            "x = a * (b * c)\n",
+            Arithmetic,
+            &[("b * c", "b - c"), ("a * (b * c)", "a - (b * c)")],
+        );
+        has(
+            "x = a * f(b * c)\n",
+            Arithmetic,
+            &[("b * c", "b - c"), ("a * f(b * c)", "a - f(b * c)")],
+        );
+        // `**` groups to the right, and what stands before it needs brackets soonest.
+        has(
+            "x = a ** b ** c\n",
+            Arithmetic,
+            &[
+                ("a ** b ** c", "a * b ** c"),
+                ("a ** b ** c", "a ** b * c"),
+                ("b ** c", "b * c"),
+            ],
+        );
+        has("x = -a * b\n", Arithmetic, &[("-a * b", "-a ** b")]);
+    }
+    #[test]
+    fn the_nearest_operator_also_keeps_its_operands() {
+        assert_eq!(nearest(Operator::BitOr), Operator::BitAnd);
+        has(
+            "x = a | b | c\n",
+            Arithmetic,
+            &[("a | b | c", "a | b & c"), ("a | b | c", "(a | b) & c")],
+        );
+        // Not where it means the same: `a * (b * c)` is `a * b * c`.
+        let src = "x = a * b ** c\n";
+        has(src, Arithmetic, &[("a * b ** c", "a * b * c")]);
+        assert!(!pairs(src, Arithmetic).contains(&pair("b ** c", "b * c")));
+        let src = "x = -a ** b\n";
+        has(src, Arithmetic, &[("-a ** b", "-a * b")]);
+        assert!(!pairs(src, Arithmetic).contains(&pair("a ** b", "a * b")));
+        let src = "x = a | b & c\n";
+        assert!(!pairs(src, Arithmetic).contains(&pair("a | b & c", "a & (b & c)")));
+        assert!(!pairs(src, Arithmetic).contains(&pair("b & c", "b | c")));
+    }
+    #[test]
+    fn a_union_of_types_is_not_a_calculation() {
+        for union in [
+            "int | str",
+            "Text | None",
+            "None | a.Text",
+            "int | list[str] | None",
+            "dict[str, int] | bool",
+        ] {
+            let src = format!("x = {union}\ny = isinstance(z, {union})\n");
+            assert!(none(&src, Arithmetic), "{:?}", pairs(&src, Arithmetic));
+        }
+        for calculation in [
+            "int | flag",
+            "Color.RED | Color.BLUE",
+            "a | b",
+            "a[0] | int",
+        ] {
+            let src = format!("x = {calculation}\n");
+            assert_eq!(of(&src, Arithmetic).len(), 11, "{calculation}");
+        }
+    }
+    #[test]
+    fn an_operator_too_deep_for_a_switch_has_no_mutants_and_is_counted() {
+        let src = format!("x = a{}\n", " + a".repeat(MAX_OPERATORS + 5));
+        let found = find(&src).unwrap();
+        assert_eq!(found.skipped.len(), 4);
+        assert!(found.skipped.iter().all(|s| s.reason == TOO_DEEP));
+    }
+    #[test]
+    fn the_first_change_of_each_operator() {
         let table = [
             ("a + b", "a - b"),
             ("a - b", "a + b"),
@@ -1614,32 +1934,43 @@ mod tests {
             ("a >> b", "a << b"),
         ];
         for (src, want) in table {
-            assert_eq!(
-                pairs(&format!("x = {src}\n"), Arithmetic),
-                [pair(src, want)],
-                "for {src}"
-            );
+            has(&format!("x = {src}\n"), Arithmetic, &[(src, want)]);
         }
     }
     #[test]
     fn operators_without_a_rule_are_left_alone() {
-        assert!(none("x = a @ b\ny = a ^ b\nz = -a\n", Arithmetic));
+        assert!(none("x = a @ b\nz = -a\n", Arithmetic));
     }
     #[test]
-    fn string_on_either_side_blocks_plus() {
-        assert!(none("x = a + 'b'\ny = f'{a}' + b\n", Arithmetic));
-        assert_eq!(replacements("x = a + 1\n", Arithmetic), ["a - 1"]);
+    fn only_plus_and_times_can_follow_a_text_in_the_place_of_a_percent() {
+        // Any other operator after a text is an error in every test that reaches it.
+        for text in ["'%s'", "b'%d'", "f'%{b}'"] {
+            assert_eq!(
+                replacements(&format!("x = {text} % a\n"), Arithmetic),
+                [format!("{text} + a"), format!("{text} * a")]
+            );
+        }
+        assert_eq!(
+            replacements("x = a % '%s'\n", Arithmetic),
+            others("a", "%", "'%s'")
+        );
     }
     #[test]
     fn operator_between_parenthesized_operands_is_found() {
-        assert_eq!(replacements("x = (a) + (b)\n", Arithmetic), ["(a) - (b)"]);
+        assert_eq!(
+            replacements("x = (a) + (b)\n", Arithmetic),
+            others("(a)", "+", "(b)")
+        );
     }
     #[test]
     fn nested_arithmetic_gives_outer_then_inner() {
-        assert_eq!(
-            pairs("x = a + b * c\n", Arithmetic),
-            [pair("a + b * c", "a - b * c"), pair("b * c", "b / c")]
-        );
+        let made = pairs("x = a + b * c\n", Arithmetic);
+        let at = |original, replacement| {
+            let wanted = pair(original, replacement);
+            made.iter().position(|p| *p == wanted).unwrap()
+        };
+        assert!(at("a + b * c", "a - b * c") < at("a + b * c", "a + b - c"));
+        assert!(at("a + b * c", "a + b - c") < at("b * c", "b / c"));
     }
     #[test]
     fn augmented_assignment_swaps() {
@@ -2283,17 +2614,10 @@ mod tests {
     fn expressions_in_patterns_are_skipped() {
         let src = "match x:\n    case 1 + 2j:\n        pass\n";
         assert!(none(src, Arithmetic));
-        // Both changes of both numbers.
-        assert_eq!(
-            skipped(src),
-            [
-                (2, Arithmetic),
-                (2, Number),
-                (2, Number),
-                (2, Number),
-                (2, Number)
-            ]
-        );
+        // Every change of the operator, and both changes of both numbers.
+        let skipped = skipped(src);
+        assert_eq!(skipped[..11], [(2, Arithmetic); 11]);
+        assert_eq!(skipped[11..], [(2, Number); 4]);
     }
 
     // Collections and strings.
@@ -2346,13 +2670,13 @@ mod tests {
     #[test]
     fn else_of_a_type_checking_guard_is_still_code() {
         let src = "if TYPE_CHECKING:\n    x = a + b\nelse:\n    y = c + d\n";
-        assert_eq!(pairs(src, Arithmetic), [pair("c + d", "c - d")]);
+        assert_eq!(replacements(src, Arithmetic), others("c", "+", "d"));
     }
     #[test]
     fn annotated_assignment_value_is_mutated_but_not_its_annotation() {
         assert_eq!(
-            pairs("x: list[int | str] = a + b\n", Arithmetic),
-            [pair("a + b", "a - b")]
+            replacements("x: list[int | str] = a + b\n", Arithmetic),
+            others("a", "+", "b")
         );
     }
 
@@ -2360,7 +2684,10 @@ mod tests {
 
     #[test]
     fn ordinary_f_string_fields_are_mutated() {
-        assert_eq!(replacements("x = f'{a + b}'\n", Arithmetic), ["a - b"]);
+        assert_eq!(
+            replacements("x = f'{a + b}'\n", Arithmetic),
+            others("a", "+", "b")
+        );
     }
 
     // Options, ordering, spans.
@@ -2382,8 +2709,8 @@ mod tests {
             ..FindOptions::default()
         };
         let got = find_mutants("f'{a + b=}'\nf'{a + b=}'\n", &options).unwrap();
-        assert_eq!(got.skipped.len(), 1);
-        assert_eq!(got.skipped[0].line, 2);
+        assert_eq!(got.skipped.len(), 11);
+        assert!(got.skipped.iter().all(|s| s.line == 2));
     }
     #[test]
     fn ids_start_at_one_and_follow_source_order() {
@@ -2452,20 +2779,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bitwise_swaps_keep_the_grouping() {
-        assert_eq!(
-            replacements("x = a | b | c\n", Arithmetic),
-            ["(a | b) & c", "a & b"]
-        );
-        assert_eq!(replacements("x = a | b ^ c\n", Arithmetic), ["a & (b ^ c)"]);
-        assert_eq!(replacements("x = a ^ b | c\n", Arithmetic), ["(a ^ b) & c"]);
-        assert_eq!(
-            replacements("x = (a | b) | c\n", Arithmetic)[0],
-            "(a | b) & c"
-        );
-    }
-
     struct Nodes(Vec<Expr>);
     impl<'a> ruff_python_ast::visitor::Visitor<'a> for Nodes {
         fn visit_expr(&mut self, expr: &'a Expr) {
@@ -2474,10 +2787,23 @@ mod tests {
         }
     }
 
-    /// Every arithmetic, logic, boundary and equality mutant of `expr` parses to the
-    /// original node with only its operator changed.
+    /// The two texts differ in one token, which is an operator in both.
+    fn one_operator_typed_over(original: &str, replacement: &str) {
+        let words = |text: &str| -> Vec<String> { text.split(' ').map(str::to_string).collect() };
+        let (before, after) = (words(original), words(replacement));
+        assert_eq!(before.len(), after.len(), "{original} -> {replacement}");
+        let changed: Vec<_> = before.iter().zip(&after).filter(|(a, b)| a != b).collect();
+        assert_eq!(changed.len(), 1, "{original} -> {replacement}");
+        for word in [changed[0].0, changed[0].1] {
+            assert!(BINARY.iter().any(|op| op.as_str() == word), "{word}");
+        }
+    }
+
+    /// Every logic, boundary and equality mutant of `expr` parses to the original node with
+    /// only its operator changed. An arithmetic one is what Python reads when only the
+    /// operator is typed over.
     fn only_the_operator_changes(expr: &str) {
-        use ruff_python_ast::comparable::ComparableExpr;
+        use ruff_python_ast::comparable::{ComparableExpr, ComparableStmt};
         use ruff_python_ast::visitor::Visitor;
         let src = format!("x = {expr}\n");
         let module = ruff_python_parser::parse_module(&src).unwrap();
@@ -2494,14 +2820,33 @@ mod tests {
                 .iter()
                 .find(|n| n.start().to_usize() == m.span.start && n.end().to_usize() == m.span.end)
                 .unwrap_or_else(|| panic!("no node at {:?} for {expr}", m.span));
-            if matches!(node, Expr::UnaryOp(_)) {
+            if matches!(node, Expr::UnaryOp(_)) && m.mutator != Arithmetic {
                 continue; // `not x` to `x` is not an operator swap
             }
             let replaced = ruff_python_parser::parse_expression(&m.replacement)
                 .unwrap_or_else(|e| panic!("{} does not parse: {e}", m.replacement))
                 .into_expr();
             let expected = match (node, &replaced) {
-                (Expr::BinOp(before), Expr::BinOp(after)) => {
+                (Expr::BinOp(_) | Expr::UnaryOp(_), _) if m.mutator == Arithmetic => {
+                    let (before, after) = (&src[..m.span.start], &src[m.span.end..]);
+                    let same = |one: &str, other: &str| {
+                        let one = ruff_python_parser::parse_module(one).unwrap();
+                        let other = ruff_python_parser::parse_module(other).unwrap();
+                        let mut pairs = one.suite().iter().zip(other.suite());
+                        pairs.all(|(a, b)| ComparableStmt::from(a) == ComparableStmt::from(b))
+                    };
+                    if same(
+                        &format!("{before}{}{after}", m.replacement),
+                        &format!("{before}({}){after}", m.replacement),
+                    ) && m.replacement.matches('(').count() == m.original.matches('(').count()
+                    {
+                        one_operator_typed_over(&m.original, &m.replacement);
+                        continue;
+                    }
+                    // Not as typed: the same operands under another operator.
+                    let (Expr::BinOp(before), Expr::BinOp(after)) = (node, &replaced) else {
+                        panic!("{expr}: {}", m.replacement);
+                    };
                     assert_ne!(before.op, after.op, "for {expr}");
                     let mut changed = before.clone();
                     changed.op = after.op;
@@ -2575,6 +2920,11 @@ mod tests {
             "a // b * c",
             "a - b + c",
             "a ** -b",
+            "-a ** b * c",
+            "-a * ~b ** c - d",
+            "a ^ b - c | d << e & f",
+            "a ** b ** c * d",
+            "a * (b + c) ** d",
         ] {
             only_the_operator_changes(expr);
         }
@@ -2586,7 +2936,7 @@ mod tests {
         assert!(all(ignored).is_empty(), "{:?}", all(ignored));
         let mutated = "catalog.price(a + b)\ndialog.open()\nself.catalog.items.append(a + b)\nblog.post(a + b)\nself.logger.child.info(a + b)\n";
         assert_eq!(of(mutated, Call).len(), 5);
-        assert_eq!(of(mutated, Arithmetic).len(), 4);
+        assert_eq!(of(mutated, Arithmetic).len(), 4 * 11);
     }
 
     #[test]
@@ -2635,30 +2985,14 @@ mod tests {
             .into_iter()
             .map(|m| m.mutator)
             .collect();
-        assert_eq!(order, [Block, Return, Arithmetic]);
+        assert_eq!(order[..2], [Block, Return]);
+        assert_eq!(order[2..], [Arithmetic; 11]);
     }
 
     #[test]
     fn the_else_of_a_main_guard_runs_on_import() {
         let src = "if __name__ == '__main__':\n    x = a + b\nelse:\n    y = c + d\n";
-        assert_eq!(pairs(src, Arithmetic), [pair("c + d", "c - d")]);
-    }
-
-    #[test]
-    fn concatenation_chains_with_a_string_are_left_alone() {
-        assert!(none("x = 'a' + b + c\n", Arithmetic));
-        assert!(none("x = a + 'b' + c\n", Arithmetic));
-        assert!(none("x = t'a' + b\n", Arithmetic));
-        assert!(none("w = a + b + 'c'\n", Arithmetic));
-        assert!(none("w = a + (b + 'c')\n", Arithmetic));
-        assert!(none("w = (a + b) + c + 'd'\n", Arithmetic));
-        // Operations outside the chain are still mutated.
-        assert_eq!(replacements("w = f(a + b) + 'c'\n", Arithmetic), ["a - b"]);
-        assert_eq!(replacements("w = x * y + 'c'\n", Arithmetic), ["x / y"]);
-        assert_eq!(
-            replacements("w = a + b\nv = a + 'c' + b * d\n", Arithmetic),
-            ["a - b", "b / d"]
-        );
+        assert_eq!(replacements(src, Arithmetic), others("c", "+", "d"));
     }
 
     // any, all, min, max.

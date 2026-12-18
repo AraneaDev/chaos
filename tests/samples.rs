@@ -76,8 +76,8 @@ async fn limits_that_no_test_goes_past_survive() {
 #[tokio::test]
 async fn code_that_shares_its_line_is_listed_as_skipped() {
     let audited = check("shared_lines", "shared.py").await;
-    // Six places, and the number at one of them would have had two mutants.
-    assert_eq!(audited.rows.skipped.len(), 7);
+    // Six places. The number at one of them would have had two mutants, the operator eleven.
+    assert_eq!(audited.rows.skipped.len(), 17);
 }
 
 // --- Cases from fixes that Chaos-MCP, the tool before this one, needed ----------------

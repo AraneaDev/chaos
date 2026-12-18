@@ -97,6 +97,86 @@ mutator = "arithmetic"
 replacement = "price / quantity"
 outcome = "killed"
 
+# test_subtotal: assert 38 == 45
+[[mutant]]
+file = "cart.py"
+line = 18
+mutator = "arithmetic"
+replacement = "price + quantity"
+outcome = "killed"
+
+# test_subtotal: assert 32 == 45
+[[mutant]]
+file = "cart.py"
+line = 18
+mutator = "arithmetic"
+replacement = "price - quantity"
+outcome = "killed"
+
+# test_subtotal: assert 30 == 45
+[[mutant]]
+file = "cart.py"
+line = 18
+mutator = "arithmetic"
+replacement = "price // quantity"
+outcome = "killed"
+
+# test_subtotal: assert 0 == 45
+[[mutant]]
+file = "cart.py"
+line = 18
+mutator = "arithmetic"
+replacement = "price % quantity"
+outcome = "killed"
+
+# test_subtotal: assert 125 == 45
+[[mutant]]
+file = "cart.py"
+line = 18
+mutator = "arithmetic"
+replacement = "price ** quantity"
+outcome = "killed"
+
+# test_subtotal: assert 14 == 45
+[[mutant]]
+file = "cart.py"
+line = 18
+mutator = "arithmetic"
+replacement = "price >> quantity"
+outcome = "killed"
+
+# test_subtotal: assert 90 == 45
+[[mutant]]
+file = "cart.py"
+line = 18
+mutator = "arithmetic"
+replacement = "price << quantity"
+outcome = "killed"
+
+# test_subtotal: assert 35 == 45
+[[mutant]]
+file = "cart.py"
+line = 18
+mutator = "arithmetic"
+replacement = "price | quantity"
+outcome = "killed"
+
+# test_subtotal: assert 3 == 45
+[[mutant]]
+file = "cart.py"
+line = 18
+mutator = "arithmetic"
+replacement = "price & quantity"
+outcome = "killed"
+
+# test_subtotal: assert 32 == 45
+[[mutant]]
+file = "cart.py"
+line = 18
+mutator = "arithmetic"
+replacement = "price ^ quantity"
+outcome = "killed"
+
 # subtotal gives None
 [[mutant]]
 file = "cart.py"
@@ -119,6 +199,86 @@ file = "cart.py"
 line = 22
 mutator = "arithmetic"
 replacement = "self.subtotal() + self.discount"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 5 == 50
+[[mutant]]
+file = "cart.py"
+line = 22
+mutator = "arithmetic"
+replacement = "self.subtotal() * self.discount"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: ZeroDivisionError: division by zero
+[[mutant]]
+file = "cart.py"
+line = 22
+mutator = "arithmetic"
+replacement = "self.subtotal() / self.discount"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: ZeroDivisionError: division by zero
+[[mutant]]
+file = "cart.py"
+line = 22
+mutator = "arithmetic"
+replacement = "self.subtotal() // self.discount"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: ZeroDivisionError: division by zero
+[[mutant]]
+file = "cart.py"
+line = 22
+mutator = "arithmetic"
+replacement = "self.subtotal() % self.discount"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 6 == 50
+[[mutant]]
+file = "cart.py"
+line = 22
+mutator = "arithmetic"
+replacement = "self.subtotal() ** self.discount"
+outcome = "killed"
+
+# test_discount_comes_off_the_subtotal: assert 5 == 70
+[[mutant]]
+file = "cart.py"
+line = 22
+mutator = "arithmetic"
+replacement = "self.subtotal() >> self.discount"
+outcome = "killed"
+
+# test_discount_comes_off_the_subtotal: assert 81920 == 70
+[[mutant]]
+file = "cart.py"
+line = 22
+mutator = "arithmetic"
+replacement = "self.subtotal() << self.discount"
+outcome = "killed"
+
+# test_discount_comes_off_the_subtotal: assert 90 == 70
+[[mutant]]
+file = "cart.py"
+line = 22
+mutator = "arithmetic"
+replacement = "self.subtotal() | self.discount"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 5 == 50
+[[mutant]]
+file = "cart.py"
+line = 22
+mutator = "arithmetic"
+replacement = "self.subtotal() & self.discount"
+outcome = "killed"
+
+# test_discount_comes_off_the_subtotal: assert 90 == 70
+[[mutant]]
+file = "cart.py"
+line = 22
+mutator = "arithmetic"
+replacement = "self.subtotal() ^ self.discount"
 outcome = "killed"
 
 # 45 is returned without shipping, not 50
@@ -175,6 +335,86 @@ file = "cart.py"
 line = 25
 mutator = "arithmetic"
 replacement = "amount - 5"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 225 == 50
+[[mutant]]
+file = "cart.py"
+line = 25
+mutator = "arithmetic"
+replacement = "amount * 5"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 9.0 == 50
+[[mutant]]
+file = "cart.py"
+line = 25
+mutator = "arithmetic"
+replacement = "amount / 5"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 9 == 50
+[[mutant]]
+file = "cart.py"
+line = 25
+mutator = "arithmetic"
+replacement = "amount // 5"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 0 == 50
+[[mutant]]
+file = "cart.py"
+line = 25
+mutator = "arithmetic"
+replacement = "amount % 5"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 184528125 == 50
+[[mutant]]
+file = "cart.py"
+line = 25
+mutator = "arithmetic"
+replacement = "amount ** 5"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 1 == 50
+[[mutant]]
+file = "cart.py"
+line = 25
+mutator = "arithmetic"
+replacement = "amount >> 5"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 1440 == 50
+[[mutant]]
+file = "cart.py"
+line = 25
+mutator = "arithmetic"
+replacement = "amount << 5"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 45 == 50
+[[mutant]]
+file = "cart.py"
+line = 25
+mutator = "arithmetic"
+replacement = "amount | 5"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 5 == 50
+[[mutant]]
+file = "cart.py"
+line = 25
+mutator = "arithmetic"
+replacement = "amount & 5"
+outcome = "killed"
+
+# test_total_pays_shipping_below_the_limit: assert 40 == 50
+[[mutant]]
+file = "cart.py"
+line = 25
+mutator = "arithmetic"
+replacement = "amount ^ 5"
 outcome = "killed"
 
 # 51, not 50

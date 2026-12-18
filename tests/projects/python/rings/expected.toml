@@ -9,6 +9,86 @@ mutator = "arithmetic"
 replacement = "a / 2"
 outcome = "killed"
 
+# test_double: assert 5 == 6
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a + 2"
+outcome = "killed"
+
+# test_double: assert 1 == 6
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a - 2"
+outcome = "killed"
+
+# test_double: assert 1 == 6
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a // 2"
+outcome = "killed"
+
+# test_double: assert 1 == 6
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a % 2"
+outcome = "killed"
+
+# test_double: assert 9 == 6
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a ** 2"
+outcome = "killed"
+
+# test_double: assert 0 == 6
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a >> 2"
+outcome = "killed"
+
+# test_double: assert 12 == 6
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a << 2"
+outcome = "killed"
+
+# test_double: assert 3 == 6
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a | 2"
+outcome = "killed"
+
+# test_double: assert 2 == 6
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a & 2"
+outcome = "killed"
+
+# test_double: assert 1 == 6
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a ^ 2"
+outcome = "killed"
+
 [[mutant]]
 file = "core.py"
 line = 2
@@ -30,7 +110,6 @@ line = 2
 mutator = "return"
 replacement = "None"
 outcome = "killed"
-
 
 [[mutant]]
 file = "extra.py"
@@ -39,6 +118,86 @@ mutator = "arithmetic"
 replacement = "a / 2"
 outcome = "killed"
 
+# test_double: assert 5 == 6
+[[mutant]]
+file = "extra.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a + 2"
+outcome = "killed"
+
+# test_double: assert 1 == 6
+[[mutant]]
+file = "extra.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a - 2"
+outcome = "killed"
+
+# test_double: assert 1 == 6
+[[mutant]]
+file = "extra.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a // 2"
+outcome = "killed"
+
+# test_double: assert 1 == 6
+[[mutant]]
+file = "extra.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a % 2"
+outcome = "killed"
+
+# test_double: assert 9 == 6
+[[mutant]]
+file = "extra.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a ** 2"
+outcome = "killed"
+
+# test_double: assert 0 == 6
+[[mutant]]
+file = "extra.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a >> 2"
+outcome = "killed"
+
+# test_double: assert 12 == 6
+[[mutant]]
+file = "extra.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a << 2"
+outcome = "killed"
+
+# test_double: assert 3 == 6
+[[mutant]]
+file = "extra.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a | 2"
+outcome = "killed"
+
+# test_double: assert 2 == 6
+[[mutant]]
+file = "extra.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a & 2"
+outcome = "killed"
+
+# test_double: assert 1 == 6
+[[mutant]]
+file = "extra.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a ^ 2"
+outcome = "killed"
+
 [[mutant]]
 file = "extra.py"
 line = 2
@@ -61,14 +220,12 @@ mutator = "return"
 replacement = "None"
 outcome = "killed"
 
-
 [[mutant]]
 file = "extra.py"
 line = 6
 mutator = "return"
 replacement = "None"
 outcome = "killed"
-
 
 [[mutant]]
 file = "extra.py"
@@ -77,6 +234,85 @@ mutator = "arithmetic"
 replacement = "a / 3"
 outcome = "killed"
 
+# test_run: assert 12 == 15
+[[mutant]]
+file = "extra.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a + 3"
+outcome = "killed"
+
+# test_run: assert 6 == 15
+[[mutant]]
+file = "extra.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a - 3"
+outcome = "killed"
+
+# test_run: assert 7 == 15
+[[mutant]]
+file = "extra.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a // 3"
+outcome = "killed"
+
+# test_run: assert 6 == 15
+[[mutant]]
+file = "extra.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a % 3"
+outcome = "killed"
+
+# test_run: assert 33 == 15
+[[mutant]]
+file = "extra.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a ** 3"
+outcome = "killed"
+
+# test_run: assert 6 == 15
+[[mutant]]
+file = "extra.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a >> 3"
+outcome = "killed"
+
+# test_run: assert 30 == 15
+[[mutant]]
+file = "extra.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a << 3"
+outcome = "killed"
+
+# test_run: assert 9 == 15
+[[mutant]]
+file = "extra.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a | 3"
+outcome = "killed"
+
+# test_run: assert 9 == 15
+[[mutant]]
+file = "extra.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a & 3"
+outcome = "killed"
+
+# test_run: assert 6 == 15
+[[mutant]]
+file = "extra.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a ^ 3"
+outcome = "killed"
 
 [[mutant]]
 file = "extra.py"

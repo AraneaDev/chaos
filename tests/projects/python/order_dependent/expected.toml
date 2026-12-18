@@ -9,6 +9,86 @@ mutator = "arithmetic"
 replacement = "a / 2"
 outcome = "killed"
 
+# the test doubles 2, and 2 + 2, 2 ** 2 and 2 * 2 are all 4
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a + 2"
+outcome = "survived"
+
+# test_first: assert 0 == 4
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a - 2"
+outcome = "killed"
+
+# test_first: assert 1 == 4
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a // 2"
+outcome = "killed"
+
+# test_first: assert 0 == 4
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a % 2"
+outcome = "killed"
+
+# the test doubles 2, and 2 + 2, 2 ** 2 and 2 * 2 are all 4
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a ** 2"
+outcome = "survived"
+
+# test_first: assert 0 == 4
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a >> 2"
+outcome = "killed"
+
+# test_first: assert 8 == 4
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a << 2"
+outcome = "killed"
+
+# test_first: assert 2 == 4
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a | 2"
+outcome = "killed"
+
+# test_first: assert 2 == 4
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a & 2"
+outcome = "killed"
+
+# test_first: assert 0 == 4
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "arithmetic"
+replacement = "a ^ 2"
+outcome = "killed"
+
 [[mutant]]
 file = "store.py"
 line = 2
@@ -39,6 +119,96 @@ replacement = "a - b"
 outcome = "not_measured"
 reason = "only reached by tests that could not be used"
 
+# test_second fails by itself, so it is not used
+[[mutant]]
+file = "store.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a * b"
+outcome = "not_measured"
+reason = "only reached by tests that could not be used"
+
+# test_second fails by itself, so it is not used
+[[mutant]]
+file = "store.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a / b"
+outcome = "not_measured"
+reason = "only reached by tests that could not be used"
+
+# test_second fails by itself, so it is not used
+[[mutant]]
+file = "store.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a // b"
+outcome = "not_measured"
+reason = "only reached by tests that could not be used"
+
+# test_second fails by itself, so it is not used
+[[mutant]]
+file = "store.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a % b"
+outcome = "not_measured"
+reason = "only reached by tests that could not be used"
+
+# test_second fails by itself, so it is not used
+[[mutant]]
+file = "store.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a ** b"
+outcome = "not_measured"
+reason = "only reached by tests that could not be used"
+
+# test_second fails by itself, so it is not used
+[[mutant]]
+file = "store.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a >> b"
+outcome = "not_measured"
+reason = "only reached by tests that could not be used"
+
+# test_second fails by itself, so it is not used
+[[mutant]]
+file = "store.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a << b"
+outcome = "not_measured"
+reason = "only reached by tests that could not be used"
+
+# test_second fails by itself, so it is not used
+[[mutant]]
+file = "store.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a | b"
+outcome = "not_measured"
+reason = "only reached by tests that could not be used"
+
+# test_second fails by itself, so it is not used
+[[mutant]]
+file = "store.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a & b"
+outcome = "not_measured"
+reason = "only reached by tests that could not be used"
+
+# test_second fails by itself, so it is not used
+[[mutant]]
+file = "store.py"
+line = 6
+mutator = "arithmetic"
+replacement = "a ^ b"
+outcome = "not_measured"
+reason = "only reached by tests that could not be used"
+
 [[mutant]]
 file = "store.py"
 line = 6
@@ -53,6 +223,86 @@ line = 10
 mutator = "arithmetic"
 replacement = "a + 1"
 outcome = "killed"
+
+# test_third: assert 3 == 2
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "arithmetic"
+replacement = "a * 1"
+outcome = "killed"
+
+# test_third: assert 3.0 == 2
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "arithmetic"
+replacement = "a / 1"
+outcome = "killed"
+
+# test_third: assert 3 == 2
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "arithmetic"
+replacement = "a // 1"
+outcome = "killed"
+
+# test_third: assert 0 == 2
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "arithmetic"
+replacement = "a % 1"
+outcome = "killed"
+
+# test_third: assert 3 == 2
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "arithmetic"
+replacement = "a ** 1"
+outcome = "killed"
+
+# test_third: assert 1 == 2
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "arithmetic"
+replacement = "a >> 1"
+outcome = "killed"
+
+# test_third: assert 6 == 2
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "arithmetic"
+replacement = "a << 1"
+outcome = "killed"
+
+# test_third: assert 3 == 2
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "arithmetic"
+replacement = "a | 1"
+outcome = "killed"
+
+# test_third: assert 1 == 2
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "arithmetic"
+replacement = "a & 1"
+outcome = "killed"
+
+# 3 ^ 1 is 2, as 3 - 1 is
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "arithmetic"
+replacement = "a ^ 1"
+outcome = "survived"
 
 [[mutant]]
 file = "store.py"

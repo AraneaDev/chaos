@@ -578,9 +578,10 @@ mod mounts_of_tests {
         if std::env::var_os("CHAOS_NS_CHILD").is_none() {
             return;
         }
+        // No other operator between 3 and 1 gives 4.
         // One fails before it unmounts. The other passes, and then pytest deletes its folder.
-        let fails = "assert total(1, 2) == 3\n    umount(tmp_path)";
-        let passes = "if total(1, 2) == 3:\n        umount(tmp_path)";
+        let fails = "assert total(3, 1) == 4\n    umount(tmp_path)";
+        let passes = "if total(3, 1) == 4:\n        umount(tmp_path)";
         for (end, noticed) in [(fails, true), (passes, false)] {
             let tmp = TempDir::with_prefix_in("c", "/tmp").unwrap();
             let base = tmp.path().canonicalize().unwrap();

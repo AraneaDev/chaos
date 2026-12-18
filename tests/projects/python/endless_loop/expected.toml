@@ -61,6 +61,86 @@ mutator = "arithmetic"
 replacement = "n + 1"
 outcome = "timed_out"
 
+# n never gets below 1, so the loop does not end
+[[mutant]]
+file = "countdown.py"
+line = 3
+mutator = "arithmetic"
+replacement = "n * 1"
+outcome = "timed_out"
+
+# n never gets below 1, so the loop does not end
+[[mutant]]
+file = "countdown.py"
+line = 3
+mutator = "arithmetic"
+replacement = "n / 1"
+outcome = "timed_out"
+
+# n never gets below 1, so the loop does not end
+[[mutant]]
+file = "countdown.py"
+line = 3
+mutator = "arithmetic"
+replacement = "n // 1"
+outcome = "timed_out"
+
+# 3 gets to 0 this way too
+[[mutant]]
+file = "countdown.py"
+line = 3
+mutator = "arithmetic"
+replacement = "n % 1"
+outcome = "survived"
+
+# n never gets below 1, so the loop does not end
+[[mutant]]
+file = "countdown.py"
+line = 3
+mutator = "arithmetic"
+replacement = "n ** 1"
+outcome = "timed_out"
+
+# 3 gets to 0 this way too
+[[mutant]]
+file = "countdown.py"
+line = 3
+mutator = "arithmetic"
+replacement = "n >> 1"
+outcome = "survived"
+
+# n only grows, so the loop does not end
+[[mutant]]
+file = "countdown.py"
+line = 3
+mutator = "arithmetic"
+replacement = "n << 1"
+outcome = "timed_out"
+
+# n never gets below 1, so the loop does not end
+[[mutant]]
+file = "countdown.py"
+line = 3
+mutator = "arithmetic"
+replacement = "n | 1"
+outcome = "timed_out"
+
+# 3 & 1 is 1 and stays 1, so the loop does not end
+[[mutant]]
+file = "countdown.py"
+line = 3
+mutator = "arithmetic"
+replacement = "n & 1"
+outcome = "timed_out"
+
+# 3, 2, 3, 2: the loop does not end
+[[mutant]]
+file = "countdown.py"
+line = 3
+mutator = "arithmetic"
+replacement = "n ^ 1"
+outcome = "timed_out"
+
 [[mutant]]
 file = "countdown.py"
 line = 4

@@ -68,6 +68,66 @@ reason = "f-string debug field (`{x=}`)"
 [[skipped]]
 file = "shared.py"
 line = 11
+mutator = "arithmetic"
+reason = "f-string debug field (`{x=}`)"
+
+[[skipped]]
+file = "shared.py"
+line = 11
+mutator = "arithmetic"
+reason = "f-string debug field (`{x=}`)"
+
+[[skipped]]
+file = "shared.py"
+line = 11
+mutator = "arithmetic"
+reason = "f-string debug field (`{x=}`)"
+
+[[skipped]]
+file = "shared.py"
+line = 11
+mutator = "arithmetic"
+reason = "f-string debug field (`{x=}`)"
+
+[[skipped]]
+file = "shared.py"
+line = 11
+mutator = "arithmetic"
+reason = "f-string debug field (`{x=}`)"
+
+[[skipped]]
+file = "shared.py"
+line = 11
+mutator = "arithmetic"
+reason = "f-string debug field (`{x=}`)"
+
+[[skipped]]
+file = "shared.py"
+line = 11
+mutator = "arithmetic"
+reason = "f-string debug field (`{x=}`)"
+
+[[skipped]]
+file = "shared.py"
+line = 11
+mutator = "arithmetic"
+reason = "f-string debug field (`{x=}`)"
+
+[[skipped]]
+file = "shared.py"
+line = 11
+mutator = "arithmetic"
+reason = "f-string debug field (`{x=}`)"
+
+[[skipped]]
+file = "shared.py"
+line = 11
+mutator = "arithmetic"
+reason = "f-string debug field (`{x=}`)"
+
+[[skipped]]
+file = "shared.py"
+line = 11
 mutator = "number"
 reason = "f-string debug field (`{x=}`)"
 

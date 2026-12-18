@@ -17,6 +17,86 @@ mutator = "arithmetic"
 replacement = "retries - 1"
 outcome = "killed"
 
+# test_fetch_tries_again_after_nothing: AssertionError: assert None == 'A'
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "arithmetic"
+replacement = "retries * 1"
+outcome = "killed"
+
+# test_fetch_returns_the_first_value: TypeError: 'float' object cannot be interpreted as an integer
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "arithmetic"
+replacement = "retries / 1"
+outcome = "killed"
+
+# test_fetch_tries_again_after_nothing: AssertionError: assert None == 'A'
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "arithmetic"
+replacement = "retries // 1"
+outcome = "killed"
+
+# test_fetch_returns_the_first_value: AssertionError: assert None == 'A'
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "arithmetic"
+replacement = "retries % 1"
+outcome = "killed"
+
+# test_fetch_tries_again_after_nothing: AssertionError: assert None == 'A'
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "arithmetic"
+replacement = "retries ** 1"
+outcome = "killed"
+
+# test_fetch_tries_again_after_nothing: AssertionError: assert None == 'A'
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "arithmetic"
+replacement = "retries >> 1"
+outcome = "killed"
+
+# the tests use 1 and 2 retries: one or two tries more than are needed, none of which a test counts
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "arithmetic"
+replacement = "retries << 1"
+outcome = "survived"
+
+# gives 3 for 2 retries, as + does, and for 1 retry every try gives nothing anyway
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "arithmetic"
+replacement = "retries | 1"
+outcome = "survived"
+
+# test_fetch_returns_the_first_value: AssertionError: assert None == 'A'
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "arithmetic"
+replacement = "retries & 1"
+outcome = "killed"
+
+# gives 3 for 2 retries, as + does, and for 1 retry every try gives nothing anyway
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "arithmetic"
+replacement = "retries ^ 1"
+outcome = "survived"
+
 # one try too many is never noticed: the giving-up test ends with None either way
 [[mutant]]
 file = "stream.py"
