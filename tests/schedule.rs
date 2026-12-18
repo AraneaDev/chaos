@@ -1779,6 +1779,29 @@ async fn time_without_a_processor_is_not_the_mutant_hanging() {
     assert!(audit.all_are("survived"), "{:#?}", audit.words());
 }
 
+/// A mutant that never ends in many processes waits for a processor all the time too, but it
+/// is the mutant itself that has them.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn processes_that_wait_for_each_other_are_the_mutant_hanging() {
+    // On one processor, so that the other tests and the machine keep the rest.
+    let mut sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        "import os\nfrom price import total\n\n\
+         def test_total():\n    if total(1, 2) != 3:\n        \
+         os.sched_setaffinity(0, {max(os.sched_getaffinity(0))})\n        \
+         for _ in range(40):\n            \
+         if os.fork() == 0:\n                break\n        \
+         while True:\n            pass\n",
+    );
+    sample.off = vec![Mutator::Return];
+    let audit = sample.audit("price.py").await;
+    assert_eq!(audit.words().len(), 1);
+    assert!(audit.all_are("timed out"), "{:#?}", audit.words());
+    // Its limit is about 2 seconds, the audit had 60.
+    assert!(audit.took < Duration::from_secs(30), "{:?}", audit.took);
+}
+
 /// A mistake that takes this much memory, never more than 300 MB, and then stays a while.
 /// It tells `SmallMachine` about it.
 fn fills(megabytes: usize, seconds: &str) -> String {

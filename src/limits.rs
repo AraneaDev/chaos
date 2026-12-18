@@ -1,10 +1,12 @@
 //! How many jobs can run at once, and what ends them when memory runs out.
 
 mod processes;
+mod starved;
 mod watch;
 
 pub use processes::{Process, stop_tree};
 pub(crate) use processes::{end_strays, end_tree};
+pub use starved::Starved;
 pub use watch::{Slot, Waiting, Watch};
 
 use crate::config::Settings;

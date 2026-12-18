@@ -1,8 +1,6 @@
 //! Watches the memory of everything that runs, and stops a job before the machine runs out.
 
-use super::processes::{
-    ForProcessor, Info, Lister, Process, Processes, below, below_without, exact_memory,
-};
+use super::processes::{Info, Lister, Process, Processes, below, below_without, exact_memory};
 use super::{Machine, end_tree, least_ceiling, must_stop_one};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -63,7 +61,6 @@ struct Watched {
     exact: bool,
     /// What is below pytest and did not wait there before this job.
     processes: Vec<Process>,
-    for_processor: ForProcessor,
     stop: CancellationToken,
     stopped: bool,
     others_ran: bool,
@@ -184,7 +181,6 @@ impl<'a> Watch<'a> {
                 used: 0,
                 exact: false,
                 processes: Vec::new(),
-                for_processor: ForProcessor::default(),
                 stop,
                 stopped: false,
                 others_ran: importing.is_none() && others > 0,
@@ -405,14 +401,11 @@ impl Slot<'_> {
         self.with(|job| job.stopped)
     }
 
-    /// How long this has waited for a processor since the last call, because other programs
-    /// had them all. Only the system knows that of processes that are still there, so ask
-    /// often.
-    pub fn waited_for_processor(&self) -> Duration {
+    /// The processes of the job as last listed, a moment ago, and pytest itself.
+    pub fn pids(&self) -> Vec<libc::pid_t> {
         self.with(|job| {
             let own = job.processes.iter().map(|process| process.pid);
-            let pids: Vec<libc::pid_t> = own.chain(job.pytest).collect();
-            job.for_processor.look(&pids)
+            own.chain(job.pytest).collect()
         })
     }
 

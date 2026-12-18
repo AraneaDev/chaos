@@ -163,7 +163,7 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - A virtual environment in the project is used where it is, not copied, and so is `node_modules`. A test that writes into either changes the original.
 - The copies live in `$XDG_CACHE_HOME/chaos/sandboxes`, else `~/.cache/chaos/sandboxes`, and are deleted at the end. Every worker has its own copy, so a 1 GB project with four workers needs about 4 GB there, less on a file system that shares blocks between copies. Chaos makes no extra copies once less than 512 MB would be left.
 - A Unix socket path is limited to about 100 bytes, and the sockets live in that cache folder. When its path is too long, Chaos says so: set `XDG_CACHE_HOME` to a shorter folder.
-- A mutant that takes far longer than usual counts as timed out. On Linux, time in which it waits for a processor because other programs use them all does not count. On macOS it does, so leave the machine some room there.
+- A mutant that takes far longer than usual counts as timed out. On Linux, time in which other programs kept it from running does not count, up to 60 seconds. On macOS it does count, so leave the machine some room there.
 - On macOS, some processes that tests start can escape being stopped.
 - An `exclude` entry matches consecutive path parts anywhere, so `data` also leaves out `src/data`.
 - An editable install plus a test that starts Python with an empty environment loads the original file, and Chaos does not notice.

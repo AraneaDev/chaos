@@ -3,7 +3,7 @@
 use super::trial::{self, Ended, KnownTest};
 use super::warm::{Plan, why};
 use super::{Context, Failure};
-use crate::limits::{Process, Slot, Waiting, Watch};
+use crate::limits::{Process, Slot, Starved, Waiting, Watch};
 use crate::python::instrument::Instrumented;
 use crate::python::session::{
     Job, JobEnd, LEFT_FILES, Pending, Session, SessionError, Warm, WarmStart, unusable,
@@ -123,20 +123,15 @@ impl<'a> Env<'a> {
     }
 
     /// Waits for `limit` or the deadline. What is kept free can grow while other workers go
-    /// on, so it looks again now and then. Time in which the work had no processor does not
-    /// count for `limit`: a mutant that is slow only because of other programs would be taken
-    /// for one that never ends, and so a weak spot for one that the tests notice.
+    /// on, so it looks again now and then. Time in which other programs kept the work from
+    /// running does not count for `limit`: a mutant that is slow only because of them would be
+    /// taken for one that never ends, and so a weak spot for one that the tests notice.
     async fn time_up(&self, limit: Duration, slot: &Slot<'_>) -> Option<Halt> {
         let began = Instant::now();
-        // What the session had waited before this.
-        slot.waited_for_processor();
-        let mut looked = began;
-        let mut waited = Duration::ZERO;
+        let mut starved = Starved::new(&slot.pids());
         loop {
-            let now = Instant::now();
-            waited += slot.waited_for_processor().min(now - looked);
-            looked = now;
-            let (rest, left) = ((limit + waited).saturating_sub(now - began), self.left());
+            let limit = limit + starved.so_far(&slot.pids());
+            let (rest, left) = (limit.saturating_sub(began.elapsed()), self.left());
             if left.is_zero() {
                 return Some(Halt::Deadline);
             }
