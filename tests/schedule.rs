@@ -2192,8 +2192,8 @@ async fn with_and_without_warm_on(sample: &Sample, file: &str, workers: usize) -
 #[tokio::test]
 async fn outcomes_are_the_same_with_sessions_forked_from_a_waiting_process() {
     for (name, file, forked) in [
-        ("constant", "rates.py", 6),
-        ("src_layout", "src/shop/rates.py", 12),
+        ("constant", "rates.py", 10),
+        ("src_layout", "src/shop/rates.py", 20),
     ] {
         let sample = Sample::copy_of(name);
         let (warm, cold) = with_and_without_warm(&sample, file).await;
@@ -2204,8 +2204,8 @@ async fn outcomes_are_the_same_with_sessions_forked_from_a_waiting_process() {
     }
 }
 
-/// Six mutants at module level, two operators and their four numbers, which only a
-/// session of their own can test.
+/// Ten mutants at module level, two operators and two for each of their four numbers,
+/// which only a session of their own can test.
 const LOADING: &str = "A = 1 + 2\nB = 3 + 4\n";
 
 #[tokio::test]
@@ -2226,7 +2226,7 @@ async fn module_imported_after_the_conftest_changed_the_environment_sees_that_ch
     let (warm, _) = with_and_without_warm(&sample, "price.py").await;
     assert!(warm.all_are("killed"), "{:#?}", warm.words());
     assert_eq!(warm.results().warm_off, None);
-    assert_eq!(warm.results().warm_sessions, 6);
+    assert_eq!(warm.results().warm_sessions, 10);
 }
 
 #[cfg(target_os = "linux")]
@@ -2403,7 +2403,7 @@ async fn packages_that_start_a_thread_or_keep_a_file_open_are_left_out() {
     let (warm, _) = with_and_without_warm(&sample, "price.py").await;
     assert!(warm.all_are("killed"), "{:#?}", warm.words());
     assert_eq!(warm.results().warm_off, None);
-    assert_eq!(warm.results().warm_sessions, 6);
+    assert_eq!(warm.results().warm_sessions, 10);
     assert_eq!(
         warm.results().warm_left_out,
         ["keeps_a_file", "threaded", "uses_threaded"]

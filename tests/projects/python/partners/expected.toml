@@ -48,6 +48,14 @@ mutator = "number"
 replacement = "0 + 1"
 outcome = "survived"
 
+# -2 is below -1 too, and no value is -1
+[[mutant]]
+file = "scan.py"
+line = 4
+mutator = "number"
+replacement = "0 - 1"
+outcome = "survived"
+
 # `break` stops at -2 and keeps only the 1.
 [[mutant]]
 file = "scan.py"
@@ -109,6 +117,14 @@ file = "scan.py"
 line = 2
 mutator = "number"
 replacement = "0 + 1"
+outcome = "killed"
+
+# the total starts at -1 and is 3, not 4
+[[mutant]]
+file = "scan.py"
+line = 2
+mutator = "number"
+replacement = "0 - 1"
 outcome = "killed"
 
 # Loops that run zero times

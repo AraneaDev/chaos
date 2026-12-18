@@ -16,6 +16,14 @@ mutator = "number"
 replacement = "2 + 1"
 outcome = "killed"
 
+# double(3) is 3, not 6
+[[mutant]]
+file = "core.py"
+line = 2
+mutator = "number"
+replacement = "2 - 1"
+outcome = "killed"
+
 [[mutant]]
 file = "core.py"
 line = 2
@@ -36,6 +44,15 @@ file = "core.py"
 line = 6
 mutator = "number"
 replacement = "3 + 1"
+outcome = "not_measured"
+reason = "not reached by the tests that were run, and there was no time for the others"
+
+# the only test that reaches it sleeps past the time limit
+[[mutant]]
+file = "core.py"
+line = 6
+mutator = "number"
+replacement = "3 - 1"
 outcome = "not_measured"
 reason = "not reached by the tests that were run, and there was no time for the others"
 

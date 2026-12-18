@@ -30,6 +30,14 @@ mutator = "number"
 replacement = "0 + 1"
 outcome = "killed"
 
+# n goes down to -1, not 0
+[[mutant]]
+file = "countdown.py"
+line = 2
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
 [[mutant]]
 file = "countdown.py"
 line = 3
@@ -52,4 +60,12 @@ file = "countdown.py"
 line = 3
 mutator = "number"
 replacement = "1 + 1"
+outcome = "timed_out"
+
+# n stays 3 and never reaches 0
+[[mutant]]
+file = "countdown.py"
+line = 3
+mutator = "number"
+replacement = "1 - 1"
 outcome = "timed_out"

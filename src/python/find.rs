@@ -12,7 +12,7 @@ use ruff_python_ast::{
     self as ast, BoolOp, CmpOp, Expr, InterpolatedStringElement, Operator, Stmt, UnaryOp,
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 #[derive(Debug, Clone)]
@@ -144,6 +144,25 @@ const PARTNERS: [(&str, &str); 4] = [
     ("max", "min"),
 ];
 
+/// Which of the two changes of a number are made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Steps {
+    up: bool,
+    down: bool,
+}
+
+const BOTH: Steps = Steps {
+    up: true,
+    down: true,
+};
+
+/// The constants that the condition mutator puts in the place of a whole test.
+#[derive(Debug, Clone, Copy, Default)]
+struct Constants {
+    always_true: bool,
+    always_false: bool,
+}
+
 struct LineStarts(Vec<usize>);
 
 fn line_starts(source: &str) -> LineStarts {
@@ -182,8 +201,8 @@ struct Finder<'a> {
     default_value: bool,
     mutants: Vec<Mutant>,
     skipped: Vec<Skipped>,
-    /// Numbers whose truth alone counts and that one more cannot change: see `truth_only`.
-    truth_only: HashSet<TextRange>,
+    /// Numbers whose truth alone counts, with the changes that matter: see `truth_only`.
+    truth_only: HashMap<TextRange, Steps>,
 }
 
 impl<'a> Finder<'a> {
@@ -202,7 +221,7 @@ impl<'a> Finder<'a> {
             default_value: false,
             mutants: Vec::new(),
             skipped: Vec::new(),
-            truth_only: HashSet::new(),
+            truth_only: HashMap::new(),
         }
     }
 
@@ -414,10 +433,14 @@ impl<'a> Finder<'a> {
     // Mutators.
 
     fn condition(&mut self, test: &Expr, only_false: bool) {
-        // Only a condition mutator that is on makes a 0 test true; without it the number
-        // is the one mutant that does.
-        let made_true = !only_false && !self.options.off.contains(&Mutator::Condition);
-        self.truth_only(test, made_true);
+        // Only a condition mutator that is on makes a 0 test true or a 1 test false;
+        // without it the number is the one mutant that does.
+        let on = !self.options.off.contains(&Mutator::Condition);
+        let made = Constants {
+            always_true: on && !only_false,
+            always_false: on,
+        };
+        self.truth_only(test, made);
         if !only_false {
             self.emit(Mutator::Condition, test.range(), "True".to_string());
         }
@@ -691,29 +714,45 @@ impl<'a> Finder<'a> {
         self.visit_body(orelse);
     }
 
-    /// Notes the numbers in `test` whose value only counts as true or false and that a
-    /// mutant cannot turn: a number above 0 stays true with one added, and a 0 that is the
-    /// whole test already becomes true through `condition`, when `made_true` says it does.
+    /// One more and one less than the number at `range`, which can have a sign.
+    fn number(&mut self, range: TextRange, steps: Steps) {
+        let number = self.text(range);
+        if steps.up {
+            self.emit(Mutator::Number, range, format!("{number} + 1"));
+        }
+        if steps.down {
+            self.emit(Mutator::Number, range, format!("{number} - 1"));
+        }
+    }
+
+    /// Notes the numbers in `test` whose value only counts as true or false, with the
+    /// changes that can turn them. One more turns a 0 true, and one less would do the same,
+    /// so it is not made. One less turns a 1 false. Any other number stays true. When the
+    /// number is the whole test, `made` says which of these `condition` already makes.
     /// The operands of `and` and `or` count only as true or false here, since the whole
     /// is only tested; elsewhere their value is used.
-    fn truth_only(&mut self, test: &Expr, made_true: bool) {
+    fn truth_only(&mut self, test: &Expr, made: Constants) {
         match test {
             Expr::BoolOp(node) => {
                 for value in &node.values {
-                    self.truth_only(value, false);
+                    self.truth_only(value, Constants::default());
                 }
             }
             Expr::UnaryOp(node) if node.op == UnaryOp::Not => {
-                self.truth_only(&node.operand, false);
+                self.truth_only(&node.operand, Constants::default());
             }
             Expr::UnaryOp(node)
                 if matches!(node.op, UnaryOp::USub | UnaryOp::UAdd)
                     && matches!(&*node.operand, Expr::NumberLiteral(_)) =>
             {
-                self.truth_only(&node.operand, made_true);
+                self.truth_only(&node.operand, made);
             }
-            Expr::NumberLiteral(number) if made_true || !is_zero(&number.value) => {
-                self.truth_only.insert(test.range());
+            Expr::NumberLiteral(number) => {
+                let steps = Steps {
+                    up: is_zero(&number.value) && !made.always_true,
+                    down: is_one(&number.value) && !made.always_false,
+                };
+                self.truth_only.insert(test.range(), steps);
             }
             _ => {}
         }
@@ -779,9 +818,8 @@ impl<'a> Finder<'a> {
 
     fn parameter_default(&mut self, default: &'a Expr) {
         if self.options.number_defaults && is_signed_number(default) {
-            let replacement = format!("{} + 1", self.text(default.range()));
             self.default_value = true;
-            self.emit(Mutator::Number, default.range(), replacement);
+            self.number(default.range(), BOTH);
             self.default_value = false;
             return;
         }
@@ -919,7 +957,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
             }
             Expr::UnaryOp(node) => {
                 if node.op == UnaryOp::Not {
-                    self.truth_only(&node.operand, false);
+                    self.truth_only(&node.operand, Constants::default());
                     let replacement = self.splice(node.operand.range(), &[]);
                     self.emit(Mutator::Logic, expr.range(), replacement);
                 }
@@ -943,10 +981,9 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 let replacement = if node.value { "False" } else { "True" };
                 self.emit(Mutator::Boolean, expr.range(), replacement.to_string());
             }
-            Expr::NumberLiteral(_) if self.truth_only.contains(&expr.range()) => {}
             Expr::NumberLiteral(_) => {
-                let replacement = format!("{} + 1", self.text(expr.range()));
-                self.emit(Mutator::Number, expr.range(), replacement);
+                let steps = self.truth_only.get(&expr.range()).copied();
+                self.number(expr.range(), steps.unwrap_or(BOTH));
             }
             Expr::StringLiteral(node) => self.string_literal(expr, node),
             Expr::List(_) | Expr::Dict(_) | Expr::Set(_) | Expr::Tuple(_) => {
@@ -1022,7 +1059,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
         );
         self.while_skipping(IN_PATTERN, |this| this.visit_pattern(&case.pattern));
         if let Some(guard) = &case.guard {
-            self.truth_only(guard, false);
+            self.truth_only(guard, Constants::default());
             self.visit_expr(guard);
         }
         self.visit_body(&case.body);
@@ -1066,6 +1103,15 @@ fn is_zero(number: &ast::Number) -> bool {
         ast::Number::Int(int) => *int == ast::Int::ZERO,
         ast::Number::Float(float) => *float == 0.0,
         ast::Number::Complex { real, imag } => *real == 0.0 && *imag == 0.0,
+    }
+}
+
+fn is_one(number: &ast::Number) -> bool {
+    match number {
+        ast::Number::Int(int) => *int == ast::Int::ONE,
+        ast::Number::Float(float) => *float == 1.0,
+        // Written as `1j`, so never the number 1.
+        ast::Number::Complex { .. } => false,
     }
 }
 
@@ -1431,6 +1477,7 @@ mod tests {
             rows(&[
                 (2, Block, "x = 1 ...", "return None"),
                 (2, Number, "1", "1 + 1"),
+                (2, Number, "1", "1 - 1"),
                 (3, Return, "a + b", "None"),
                 (3, Arithmetic, "a + b", "a - b"),
             ])
@@ -1438,10 +1485,10 @@ mod tests {
     }
     #[test]
     fn comparison_in_if() {
-        // condition true, condition false, boundary twice, number
+        // condition true, condition false, boundary twice, number twice
         assert_eq!(
             kinds_on_line("if a < 3:\n    b()\n", 1),
-            [Condition, Condition, Boundary, Boundary, Number]
+            [Condition, Condition, Boundary, Boundary, Number, Number]
         );
     }
     #[test]
@@ -1706,11 +1753,28 @@ mod tests {
 
     // Numbers.
 
+    /// Both changes of each number: one more and one less.
+    fn both(numbers: &[&str]) -> Vec<String> {
+        numbers
+            .iter()
+            .flat_map(|n| [format!("{n} + 1"), format!("{n} - 1")])
+            .collect()
+    }
+    /// `both`, with the number itself.
+    fn both_pairs(numbers: &[&str]) -> Vec<(String, String)> {
+        numbers
+            .iter()
+            .flat_map(|n| [pair(n, &format!("{n} + 1")), pair(n, &format!("{n} - 1"))])
+            .collect()
+    }
     #[test]
     fn numbers_inside_comparison_return_or_call() {
-        assert_eq!(replacements("if a == 1:\n    pass\n", Number), ["1 + 1"]);
-        assert_eq!(replacements("def f():\n    return 5\n", Number), ["5 + 1"]);
-        assert_eq!(replacements("f(2, k=3.5)\n", Number), ["2 + 1", "3.5 + 1"]);
+        assert_eq!(replacements("if a == 1:\n    pass\n", Number), both(&["1"]));
+        assert_eq!(
+            replacements("def f():\n    return 5\n", Number),
+            both(&["5"])
+        );
+        assert_eq!(replacements("f(2, k=3.5)\n", Number), both(&["2", "3.5"]));
         assert!(none("return_value = f(a)\n", Number));
     }
     #[test]
@@ -1718,45 +1782,34 @@ mod tests {
         let src = "x = 1\ny = 2 * 3\nz += 4\nw: int = 5\na[6] = b\n";
         assert_eq!(
             replacements(src, Number),
-            ["1 + 1", "2 + 1", "3 + 1", "4 + 1", "5 + 1", "6 + 1"]
+            both(&["1", "2", "3", "4", "5", "6"])
         );
     }
     #[test]
     fn numbers_in_subscripts_and_slices() {
         // The callee of a call is not an argument, so only the subscript reaches these.
         let src = "items[0].strip()\ndel rows[1:-2:3]\n";
-        assert_eq!(
-            pairs(src, Number),
-            [
-                pair("0", "0 + 1"),
-                pair("1", "1 + 1"),
-                pair("2", "2 + 1"),
-                pair("3", "3 + 1")
-            ]
-        );
+        assert_eq!(pairs(src, Number), both_pairs(&["0", "1", "2", "3"]));
     }
     #[test]
     fn numbers_in_collection_literals() {
         let src = "for x in [1, (2, 3), {4}, {5: 6}]:\n    pass\n";
         assert_eq!(
             replacements(src, Number),
-            ["1 + 1", "2 + 1", "3 + 1", "4 + 1", "5 + 1", "6 + 1"]
+            both(&["1", "2", "3", "4", "5", "6"])
         );
     }
     #[test]
     fn numbers_in_the_keyword_arguments_of_a_class() {
         assert_eq!(
             replacements("class A(Base, size=3):\n    pass\n", Number),
-            ["3 + 1"]
+            both(&["3"])
         );
     }
     #[test]
     fn numbers_everywhere_else_are_mutated() {
         let src = "def f(a):\n    if a % 2:\n        pass\n    while a & 4:\n        a -= 1\n    yield 5\n    g = lambda: 6\n    print(8)\n";
-        assert_eq!(
-            replacements(src, Number),
-            ["2 + 1", "4 + 1", "1 + 1", "5 + 1", "6 + 1"]
-        );
+        assert_eq!(replacements(src, Number), both(&["2", "4", "1", "5", "6"]));
     }
     #[test]
     fn numbers_whose_truth_alone_counts_are_left_alone() {
@@ -1778,6 +1831,7 @@ mod tests {
             .into_iter()
             .map(|m| m.replacement)
             .collect();
+        // One less makes the 0 true as well, which is the same change.
         assert_eq!(found, ["0 + 1", "0 + 1"]);
     }
     #[test]
@@ -1787,8 +1841,38 @@ mod tests {
         let src = "while 0:\n    pass\ny = not 0\nif a or 0:\n    pass\nx = a or 1\nw = 2 and a\n";
         assert_eq!(
             replacements(src, Number),
-            ["0 + 1", "0 + 1", "0 + 1", "1 + 1", "2 + 1"]
+            [
+                "0 + 1", "0 + 1", "0 + 1", "1 + 1", "1 - 1", "2 + 1", "2 - 1"
+            ]
         );
+    }
+    #[test]
+    fn a_one_whose_truth_alone_counts_is_only_lowered() {
+        // One more stays true. One less is 0, which is false. `1.0` is a 1 too, `0.5` with
+        // one less is -0.5 and stays true.
+        let src = "y = not 1\nif a and (b or -1):\n    pass\nif a and 1.0:\n    pass\nif a and 0.5:\n    pass\nmatch e:\n    case _ if 1:\n        pass\n";
+        assert_eq!(
+            replacements(src, Number),
+            ["1 - 1", "1 - 1", "1.0 - 1", "1 - 1"]
+        );
+    }
+    #[test]
+    fn a_one_that_is_the_whole_test_is_the_business_of_the_condition_mutator() {
+        // `condition` makes every whole test false, so a 1 is only lowered when it is off.
+        let src = "while 1:\n    pass\nif 1:\n    pass\nelif 1.0:\n    pass\nx = a if -1 else b\nz = [c for c in d if 1]\n";
+        assert!(none(src, Number), "{:?}", pairs(src, Number));
+        let options = FindOptions {
+            off: vec![Condition],
+            ..FindOptions::default()
+        };
+        let found: Vec<String> = find_mutants(src, &options)
+            .unwrap()
+            .mutants
+            .into_iter()
+            .filter(|m| m.mutator == Number)
+            .map(|m| m.replacement)
+            .collect();
+        assert_eq!(found, ["1 - 1", "1 - 1", "1.0 - 1", "1 - 1", "1 - 1"]);
     }
     #[test]
     fn numbers_in_a_match_pattern_are_skipped_with_a_reason() {
@@ -1799,19 +1883,19 @@ mod tests {
     #[test]
     fn numbers_in_type_expressions_are_never_mutated() {
         let src = "Mode: TypeAlias = Literal[0, 1]\nKind: typing.TypeAlias = int\nM = Literal[2]\nN = typing.Literal[3, 'x']\nx = cast(Literal[4], y)\nz = [5]\n";
-        assert_eq!(replacements(src, Number), ["5 + 1"]);
+        assert_eq!(replacements(src, Number), both(&["5"]));
     }
     #[test]
     fn numbers_in_annotations_are_never_mutated() {
         let src =
             "x: Annotated[int, 3] = 4\ndef f(a: Literal[1] = g(2)) -> Literal[5]:\n    pass\n";
-        assert_eq!(replacements(src, Number), ["4 + 1", "2 + 1"]);
+        assert_eq!(replacements(src, Number), both(&["4", "2"]));
     }
     #[test]
     fn numbers_nested_in_a_return_expression_count() {
         assert_eq!(
             replacements("def f(a):\n    return a * 2\n", Number),
-            ["2 + 1"]
+            both(&["2"])
         );
     }
 
@@ -1863,7 +1947,7 @@ mod tests {
     #[test]
     fn what_a_decorator_is_called_with_is_still_mutated() {
         let src = "@retry(times=3)\ndef f():\n    pass\n";
-        assert_eq!(replacements(src, Number), ["3 + 1"]);
+        assert_eq!(replacements(src, Number), both(&["3"]));
         assert_eq!(replacements(src, Decorator), ["lambda f: f"]);
     }
 
@@ -2042,7 +2126,17 @@ mod tests {
     fn expressions_in_patterns_are_skipped() {
         let src = "match x:\n    case 1 + 2j:\n        pass\n";
         assert!(none(src, Arithmetic));
-        assert_eq!(skipped(src), [(2, Arithmetic), (2, Number), (2, Number)]);
+        // Both changes of both numbers.
+        assert_eq!(
+            skipped(src),
+            [
+                (2, Arithmetic),
+                (2, Number),
+                (2, Number),
+                (2, Number),
+                (2, Number)
+            ]
+        );
     }
 
     // Collections and strings.
@@ -2589,41 +2683,25 @@ mod tests {
         };
         let without: Vec<Mutant> = find_mutants(src, &options).unwrap().mutants;
         // Every number is mutated either way; only the option marks them as defaults.
-        assert_eq!(without.len(), 3);
+        assert_eq!(without.len(), 6);
         assert!(without.iter().all(|m| !m.default_value));
         assert!(with_defaults(src).iter().all(|m| m.default_value));
-        assert_eq!(with_defaults(src).len(), 3);
+        assert_eq!(with_defaults(src).len(), 6);
     }
     #[test]
-    fn numbers_as_defaults_get_one_added() {
+    fn numbers_as_defaults_get_one_added_and_one_taken_off() {
         let src =
             "def f(a, limit=20, ratio=0.5, off=-1, big=1_000, z=0, *, k=3, w=+2):\n    pass\n";
         assert_eq!(
             default_pairs(src),
-            [
-                pair("20", "20 + 1"),
-                pair("0.5", "0.5 + 1"),
-                pair("-1", "-1 + 1"),
-                pair("1_000", "1_000 + 1"),
-                pair("0", "0 + 1"),
-                pair("3", "3 + 1"),
-                pair("+2", "+2 + 1"),
-            ]
+            both_pairs(&["20", "0.5", "-1", "1_000", "0", "3", "+2"])
         );
         assert!(with_defaults(src).iter().all(|m| m.default_value));
     }
     #[test]
     fn positional_only_and_lambda_defaults_are_found() {
         let src = "def f(a=1, /, b=2):\n    pass\ng = lambda x, y=7, *, z=-2: x\n";
-        assert_eq!(
-            default_pairs(src),
-            [
-                pair("1", "1 + 1"),
-                pair("2", "2 + 1"),
-                pair("7", "7 + 1"),
-                pair("-2", "-2 + 1")
-            ]
-        );
+        assert_eq!(default_pairs(src), both_pairs(&["1", "2", "7", "-2"]));
     }
     #[test]
     fn only_a_number_by_itself_is_a_default_mutant() {
@@ -2631,31 +2709,26 @@ mod tests {
             "def f(a=None, b=True, c='x', d=1 + 2, e=(3), g=[1], h=len(x), i=-x):\n    pass\n";
         // `(3)` is still the number 3. The numbers of `1 + 2` and `[1]` are numbers in
         // an expression, not a default value by themselves.
-        assert_eq!(
-            default_pairs(src),
-            [
-                pair("1", "1 + 1"),
-                pair("2", "2 + 1"),
-                pair("3", "3 + 1"),
-                pair("1", "1 + 1")
-            ]
-        );
+        assert_eq!(default_pairs(src), both_pairs(&["1", "2", "3", "1"]));
         let defaults: Vec<bool> = with_defaults(src).iter().map(|m| m.default_value).collect();
-        assert_eq!(defaults, [false, false, true, false]);
+        assert_eq!(
+            defaults,
+            [false, false, false, false, true, true, false, false]
+        );
     }
     #[test]
     fn a_number_in_a_default_call_is_not_a_default_value() {
         // That is an argument, and the number rule for arguments is its own.
         let src = "def f(a=g(5)):\n    pass\n";
         let got = with_defaults(src);
-        assert_eq!(got.len(), 1);
-        assert!(!got[0].default_value);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|m| !m.default_value));
     }
     #[test]
     fn a_number_that_is_not_a_default_is_not_one() {
         let got = of("def f(a):\n    return a < 3\n", Number);
-        assert_eq!(got.len(), 1);
-        assert!(!got[0].default_value);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|m| !m.default_value));
     }
     #[test]
     fn number_defaults_follow_the_off_list_and_the_line_filter() {
@@ -2672,13 +2745,13 @@ mod tests {
             ..FindOptions::default()
         };
         let found = find_mutants(src, &options).unwrap().mutants;
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].original, "2");
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|m| m.original == "2"));
     }
     #[test]
-    fn a_default_in_a_call_argument_lambda_is_one_mutant() {
+    fn a_default_in_a_call_argument_lambda_is_changed_as_a_whole() {
         let src = "f(lambda n=-3: n)\n";
-        assert_eq!(default_pairs(src), [pair("-3", "-3 + 1")]);
+        assert_eq!(default_pairs(src), both_pairs(&["-3"]));
     }
     #[test]
     fn number_defaults_belong_to_the_outer_scope() {

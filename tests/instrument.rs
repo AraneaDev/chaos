@@ -51,7 +51,8 @@ for number in range(1, count + 1):
 print(count, "compared")
 "#;
 
-/// Every kind of place, several levels deep, with alternatives that span lines.
+/// Every kind of place, several levels deep, with alternatives that span lines. Only 20
+/// items are taken from `gen`, which never ends when its `n -= 1` takes off nothing.
 const SRC: &str = r#""""A module."""
 from __future__ import annotations
 import asyncio
@@ -140,7 +141,7 @@ def scan(items, limit=20):
 print(price(2), price(5), price(3, 7))
 print(scan([3, -1, 40]))
 print(kind(1), kind(5), kind([4]), kind(None), kind("s"))
-print(list(gen(3)), list(map(lambda v, w=2 - 1: v + w, [1, 2])))
+print([n for n, _ in zip(gen(3), range(20))], list(map(lambda v, w=2 - 1: v + w, [1, 2])))
 print(asyncio.run(main()))
 print(Box().items, Box.size, price.__doc__, __doc__)
 total = len(TABLE["a"]) \
@@ -752,8 +753,9 @@ fn nesting_deeper_than_python_allows_is_left_out() {
     );
     assert!(i.left_out.is_sorted_by_key(|l| l.id));
     assert_eq!(run(&chain, 0), run_plain(&chain));
-    // The outermost is kept. Before it come the number in `a = 1` and the list.
-    assert_eq!(run(&chain, 3), "[-147]\n");
+    // The outermost is kept. Before it come the two mutants of the number in `a = 1` and
+    // the list.
+    assert_eq!(run(&chain, 4), "[-147]\n");
 }
 
 #[test]

@@ -45,6 +45,14 @@ mutator = "number"
 replacement = "0 + 1"
 outcome = "survived"
 
+# 0 is above -1, so the process ends in the middle of the test
+[[mutant]]
+file = "program.py"
+line = 6
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
 [[mutant]]
 file = "program.py"
 line = 7
@@ -101,6 +109,14 @@ line = 12
 mutator = "number"
 replacement = "0 + 1"
 outcome = "survived"
+
+# 0 is above -1, so the test exits
+[[mutant]]
+file = "program.py"
+line = 12
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
 
 [[mutant]]
 file = "program.py"

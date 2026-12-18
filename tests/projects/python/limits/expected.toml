@@ -57,3 +57,51 @@ line = 6
 mutator = "number"
 replacement = "0 + 1"
 outcome = "killed"
+
+# has_left(0) is True
+[[mutant]]
+file = "limits.py"
+line = 6
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+# None, not 3
+[[mutant]]
+file = "limits.py"
+line = 10
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# the smaller one is 0, not 3
+[[mutant]]
+file = "limits.py"
+line = 10
+mutator = "logic"
+replacement = "min"
+outcome = "killed"
+
+# seats_left(5, 5) is 1, not 0
+[[mutant]]
+file = "limits.py"
+line = 10
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+# no test takes more seats than there are, so the floor is never needed
+[[mutant]]
+file = "limits.py"
+line = 10
+mutator = "number"
+replacement = "0 - 1"
+outcome = "survived"
+
+# 7, not 3
+[[mutant]]
+file = "limits.py"
+line = 10
+mutator = "arithmetic"
+replacement = "seats + taken"
+outcome = "killed"

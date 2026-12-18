@@ -36,15 +36,17 @@ Example, on a small project:
 
 ```text
 $ chaos audit price.py
-price.py   score 83   12 mutants   0s
-10 caught, 0 timed out, 2 survived, 0 not reached by any test
+price.py   score 78   14 mutants   1s
+11 caught, 0 timed out, 3 survived, 0 not reached by any test
 String mutations are off.
 Used 1 test file.
 
-Survived, worst first (2 of 2):
+Survived, worst first (3 of 3):
  line 6  discount   boundary   amount > 100  ->  amount >= 100
           No test uses a value exactly on this limit.
  line 6  discount   number     100  ->  100 + 1
+          No test depends on this exact number.
+ line 6  discount   number     100  ->  100 - 1
           No test depends on this exact number.
 ```
 
@@ -115,7 +117,7 @@ The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, 
 
 The first survives when no test uses the limit itself, the second when no test goes past it on the side that then no longer counts.
 
-`number` adds one to a number, so `0` becomes `1`, wherever it is code that runs. Numbers in type annotations, in a `Literal[...]` and in the value of a `TypeAlias` are types and are left alone; numbers in a `match` pattern cannot be switched there and are listed as skipped. A number that is a statement by itself, or whose value only counts as true or false and cannot turn with one added (`while 1:`, `not 4`, or a `0` that is the whole test of an `if`, which `condition` already makes true, unless `condition` is switched off), is left alone too.
+`number` adds one to a number and takes one off it, two separate changes, so `0` becomes `1` and `-1`, wherever it is code that runs. Numbers in type annotations, in a `Literal[...]` and in the value of a `TypeAlias` are types and are left alone; numbers in a `match` pattern cannot be switched there and are listed as skipped. A number that is a statement by itself is left alone too. Where a number only counts as true or false, only a change that turns it is made: a `0` becomes `1`, a `1` becomes `0`, and any other number, such as the one in `not 4`, is left alone. A `0` or `1` that is the whole test of an `if` is left alone too, because `condition` already makes that test true and false, unless `condition` is switched off. For the test of a `while`, which `condition` only makes false, that holds for a `1`.
 
 `loop` makes a `for` loop run zero times, as if it went over `[]`. Comprehensions, `async for` and loops over an empty `[]` or `()` are left alone.
 

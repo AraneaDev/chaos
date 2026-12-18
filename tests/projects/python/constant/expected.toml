@@ -37,6 +37,14 @@ mutator = "number"
 replacement = "100 + 1"
 outcome = "killed"
 
+# 1000 / 99 is not 10
+[[mutant]]
+file = "rates.py"
+line = 6
+mutator = "number"
+replacement = "100 - 1"
+outcome = "killed"
+
 [[mutant]]
 file = "rates.py"
 line = 6
@@ -54,12 +62,28 @@ mutator = "number"
 replacement = "10 + 1"
 outcome = "killed"
 
+# RATE is 18, tax(50) is 9, not 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "number"
+replacement = "10 - 1"
+outcome = "killed"
+
 # RATE is 30, tax(50) is 15, not 10
 [[mutant]]
 file = "rates.py"
 line = 1
 mutator = "number"
 replacement = "2 + 1"
+outcome = "killed"
+
+# RATE is 10, tax(50) is 5, not 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "number"
+replacement = "2 - 1"
 outcome = "killed"
 
 # SPARE is 8, test_spare only checks that it is true
@@ -70,10 +94,26 @@ mutator = "number"
 replacement = "3 + 1"
 outcome = "survived"
 
+# SPARE is 6, which is still true
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "number"
+replacement = "3 - 1"
+outcome = "survived"
+
 # SPARE is 8, test_spare only checks that it is true
 [[mutant]]
 file = "rates.py"
 line = 2
 mutator = "number"
 replacement = "4 + 1"
+outcome = "survived"
+
+# SPARE is 6, which is still true
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "number"
+replacement = "4 - 1"
 outcome = "survived"

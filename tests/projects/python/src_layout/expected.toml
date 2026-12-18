@@ -65,6 +65,14 @@ mutator = "number"
 replacement = "100 + 1"
 outcome = "killed"
 
+# 4200 / 99 is not 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 11
+mutator = "number"
+replacement = "100 - 1"
+outcome = "killed"
+
 # shipping gives None, not 0
 [[mutant]]
 file = "src/shop/rates.py"
@@ -119,6 +127,14 @@ file = "src/shop/rates.py"
 line = 16
 mutator = "number"
 replacement = "0 + 1"
+outcome = "killed"
+
+# free shipping is -1, not 0
+[[mutant]]
+file = "src/shop/rates.py"
+line = 16
+mutator = "number"
+replacement = "0 - 1"
 outcome = "killed"
 
 # shipping gives None
@@ -185,6 +201,14 @@ mutator = "number"
 replacement = "0 + 1"
 outcome = "survived"
 
+# nl is in the table, so the value for a missing country is not used
+[[mutant]]
+file = "src/shop/rates.py"
+line = 27
+mutator = "number"
+replacement = "0 - 1"
+outcome = "survived"
+
 # Numbers in assignments
 
 # tax(200) is 44, not 42
@@ -195,12 +219,28 @@ mutator = "number"
 replacement = "21 + 1"
 outcome = "killed"
 
+# the tax on 200 is 40, not 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 3
+mutator = "number"
+replacement = "21 - 1"
+outcome = "killed"
+
 # shipping to nl is 6, not 5
 [[mutant]]
 file = "src/shop/rates.py"
 line = 4
 mutator = "number"
 replacement = "5 + 1"
+outcome = "killed"
+
+# nl costs 4, not 5
+[[mutant]]
+file = "src/shop/rates.py"
+line = 4
+mutator = "number"
+replacement = "5 - 1"
 outcome = "killed"
 
 # shipping to de is 8, not 7
@@ -211,12 +251,28 @@ mutator = "number"
 replacement = "7 + 1"
 outcome = "killed"
 
+# de costs 6, not 7
+[[mutant]]
+file = "src/shop/rates.py"
+line = 4
+mutator = "number"
+replacement = "7 - 1"
+outcome = "killed"
+
 # shipping to fr is 16, not 15
 [[mutant]]
 file = "src/shop/rates.py"
 line = 4
 mutator = "number"
 replacement = "15 + 1"
+outcome = "killed"
+
+# the other countries cost 14, not 15
+[[mutant]]
+file = "src/shop/rates.py"
+line = 4
+mutator = "number"
+replacement = "15 - 1"
 outcome = "killed"
 
 # no test has an amount of 100: 150 is free either way and 10 is not
@@ -227,6 +283,14 @@ mutator = "number"
 replacement = "100 + 1"
 outcome = "survived"
 
+# no test has an amount of exactly 99
+[[mutant]]
+file = "src/shop/rates.py"
+line = 5
+mutator = "number"
+replacement = "100 - 1"
+outcome = "survived"
+
 # a day has 90000 seconds, two are not 172800
 [[mutant]]
 file = "src/shop/rates.py"
@@ -235,12 +299,12 @@ mutator = "number"
 replacement = "24 + 1"
 outcome = "killed"
 
-# a day has 87840 seconds, two are not 172800
+# two days are 165600 seconds, not 172800
 [[mutant]]
 file = "src/shop/rates.py"
 line = 6
 mutator = "number"
-replacement = "60 + 1"
+replacement = "24 - 1"
 outcome = "killed"
 
 # a day has 87840 seconds, two are not 172800
@@ -249,4 +313,28 @@ file = "src/shop/rates.py"
 line = 6
 mutator = "number"
 replacement = "60 + 1"
+outcome = "killed"
+
+# two days are 169920 seconds, not 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "number"
+replacement = "60 - 1"
+outcome = "killed"
+
+# a day has 87840 seconds, two are not 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "number"
+replacement = "60 + 1"
+outcome = "killed"
+
+# two days are 169920 seconds, not 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "number"
+replacement = "60 - 1"
 outcome = "killed"

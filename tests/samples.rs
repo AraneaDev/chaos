@@ -30,7 +30,7 @@ async fn check(name: &str, file: &str) -> Audited {
 #[tokio::test]
 async fn plain_functions() {
     let audited = check("outcomes", "price.py").await;
-    // `unused` has no test, so its three mutants are not reached.
+    // `unused` has no test, so its four mutants are not reached.
     assert_eq!(audited.results.tests_used, 2);
 }
 
@@ -65,17 +65,18 @@ async fn loops_decorators_caught_types_and_signs_are_switched() {
 }
 
 /// The tests of this sample use each limit exactly and never go past it, which only the
-/// second change of a comparison shows.
+/// second change of a comparison or a number one lower shows.
 #[tokio::test]
 async fn limits_that_no_test_goes_past_survive() {
     let audited = check("limits", "limits.py").await;
-    assert_eq!(audited.results.tests_used, 2);
+    assert_eq!(audited.results.tests_used, 3);
 }
 
 #[tokio::test]
 async fn code_that_shares_its_line_is_listed_as_skipped() {
     let audited = check("shared_lines", "shared.py").await;
-    assert_eq!(audited.rows.skipped.len(), 6);
+    // Six places, and the number at one of them would have had two mutants.
+    assert_eq!(audited.rows.skipped.len(), 7);
 }
 
 // --- Cases from fixes that Chaos-MCP, the tool before this one, needed ----------------

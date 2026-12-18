@@ -38,6 +38,14 @@ mutator = "number"
 replacement = "100 + 1"
 outcome = "survived"
 
+# the only test uses 500, which is above 99 too
+[[mutant]]
+file = "price.py"
+line = 6
+mutator = "number"
+replacement = "100 - 1"
+outcome = "survived"
+
 [[mutant]]
 file = "price.py"
 line = 6
@@ -57,6 +65,14 @@ file = "price.py"
 line = 10
 mutator = "number"
 replacement = "2 + 1"
+outcome = "not_reached"
+
+# no test calls unused
+[[mutant]]
+file = "price.py"
+line = 10
+mutator = "number"
+replacement = "2 - 1"
 outcome = "not_reached"
 
 [[mutant]]

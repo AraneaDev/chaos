@@ -16,6 +16,14 @@ mutator = "number"
 replacement = "2 + 1"
 outcome = "killed"
 
+# double(2) is 2, not 4
+[[mutant]]
+file = "store.py"
+line = 2
+mutator = "number"
+replacement = "2 - 1"
+outcome = "killed"
+
 [[mutant]]
 file = "store.py"
 line = 2
@@ -51,6 +59,14 @@ file = "store.py"
 line = 10
 mutator = "number"
 replacement = "1 + 1"
+outcome = "killed"
+
+# alone(3) is 3, not 2
+[[mutant]]
+file = "store.py"
+line = 10
+mutator = "number"
+replacement = "1 - 1"
 outcome = "killed"
 
 [[mutant]]

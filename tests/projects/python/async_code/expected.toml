@@ -25,6 +25,14 @@ mutator = "number"
 replacement = "1 + 1"
 outcome = "survived"
 
+# two attempts with the default, not three, so the value is None
+[[mutant]]
+file = "stream.py"
+line = 2
+mutator = "number"
+replacement = "1 - 1"
+outcome = "killed"
+
 # the first None is returned, not A
 [[mutant]]
 file = "stream.py"
@@ -147,12 +155,28 @@ mutator = "number"
 replacement = "2 + 1"
 outcome = "survived"
 
+# two attempts are not enough after two misses, the value is None
+[[mutant]]
+file = "stream.py"
+line = 1
+mutator = "number"
+replacement = "2 - 1"
+outcome = "killed"
+
 # the only test of publish passes limit=2
 [[mutant]]
 file = "stream.py"
 line = 16
 mutator = "number"
 replacement = "3 + 1"
+outcome = "survived"
+
+# the only test passes its own limit
+[[mutant]]
+file = "stream.py"
+line = 16
+mutator = "number"
+replacement = "3 - 1"
 outcome = "survived"
 
 # sent starts at 1, so publish stops after one item and the queue holds 1, not 2
@@ -163,12 +187,28 @@ mutator = "number"
 replacement = "0 + 1"
 outcome = "killed"
 
+# sent starts at -1, so three items go in, not two
+[[mutant]]
+file = "stream.py"
+line = 17
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
 # sent counts 2 after the first item, the queue holds 1, not 2
 [[mutant]]
 file = "stream.py"
 line = 22
 mutator = "number"
 replacement = "1 + 1"
+outcome = "killed"
+
+# sent stays 0, so it never reaches the limit and the result is 0, not 2
+[[mutant]]
+file = "stream.py"
+line = 22
+mutator = "number"
+replacement = "1 - 1"
 outcome = "killed"
 
 # Loops that run zero times
