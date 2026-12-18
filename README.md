@@ -36,16 +36,19 @@ Example, on a small project:
 
 ```text
 $ chaos audit price.py
-price.py   score 78   14 mutants   1s
-11 caught, 0 timed out, 3 survived, 0 not reached by any test
+price.py   score 86   38 mutants   2s
+33 caught, 0 timed out, 5 survived, 0 not reached by any test
 String mutations are off.
 Used 1 test file.
 
-Survived, worst first (2 of 2 places):
- line 6  discount   boundary   amount > 100  ->  amount >= 100
+Survived, worst first (3 of 3 places):
+ line 6  discount   boundary     amount > 100  ->  amount >= 100
           No test uses a value exactly on this limit.
- line 6  discount   number     100  ->  100 + 1
-                                    ->  100 - 1
+ line 2  total      arithmetic   a + b  ->  a | b
+                                        ->  a ^ b
+          No test checks the result of this calculation.
+ line 6  discount   number       100  ->  100 + 1
+                                      ->  100 - 1
           No test depends on this exact number.
 ```
 
@@ -142,6 +145,16 @@ Left out altogether:
 - Places that cannot hold a switch: `match` patterns, `{x=}` fields of f-strings, template strings, statements that share a line, `break` and `continue` in a `finally` block, and code nested too deeply for Python. The report counts them as skipped.
 
 `logic` also swaps `any` and `all`, and `min` and `max`, when they are the built-ins and not a name the file defines itself. In a chain of three or more it changes each `and` or `or` by itself and all of them at once. `branch` also turns `continue` and `break` into each other, except on a line shared with other code and in a `finally` block.
+
+Every change that cosmic-ray 8.9 makes by default, Chaos makes too, except:
+
+- the places above that are left out, and the decorators that are kept;
+- next to `None`, an order and the swap of `is` and `==`;
+- after a text, any operator for `%` but `+` and `*`;
+- `[]` in an `async for`, and `+` or `-` in front of an unpacked dict as in `{+a}`, which only fail with a TypeError;
+- changes that no program can notice, such as 5 to 6 in `if 5`.
+
+VariableReplacer and VariableInserter are no part of that: they only run for a name that you configure. `bench/cosmic_ray_gaps.py` checks all this for any file and prints what is missing.
 
 Chaos uses a `.venv` or `venv` in the project if there is one, else the active `VIRTUAL_ENV`, else `python3` from your path. The `python` key only works when `allow_project_commands = true` is set in your own settings file.
 

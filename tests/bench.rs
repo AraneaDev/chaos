@@ -1,5 +1,6 @@
-//! The pure parts of `bench/compare_python.py`: reading results, matching lines, ratio and
-//! middle run. The comparison itself needs cosmic-ray and takes minutes, so it is not run.
+//! The pure parts of `bench/cosmic_ray_gaps.py` and `bench/compare_python.py`: reading
+//! results, comparing changes, matching lines, ratio and middle run. The comparisons
+//! themselves need cosmic-ray, so they are not run.
 
 mod common;
 
