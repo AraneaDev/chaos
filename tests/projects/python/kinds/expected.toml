@@ -1,0 +1,251 @@
+# Worked out by hand from the code and its tests. The comment on each row says why that
+# outcome follows. The sample has every kind of change that Task 16 added: numbers in
+# assignments, subscripts and collections, a loop, a decorator, caught types and a sign.
+
+# test_limit only checks that the limit is above 0
+[[mutant]]
+file = "orders.py"
+line = 3
+mutator = "number"
+replacement = "3 + 1"
+outcome = "survived"
+
+# no test uses SIZES
+[[mutant]]
+file = "orders.py"
+line = 4
+mutator = "number"
+replacement = "1 + 1"
+outcome = "survived"
+
+# no test uses SIZES
+[[mutant]]
+file = "orders.py"
+line = 4
+mutator = "number"
+replacement = "2 + 1"
+outcome = "survived"
+
+# no test uses SIZES
+[[mutant]]
+file = "orders.py"
+line = 4
+mutator = "number"
+replacement = "5 + 1"
+outcome = "survived"
+
+# counted gives None, so total is None and cannot be called
+[[mutant]]
+file = "orders.py"
+line = 8
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# the wrapper gives None, not the total
+[[mutant]]
+file = "orders.py"
+line = 10
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# calls is -1 after one call, not at least 1
+[[mutant]]
+file = "orders.py"
+line = 10
+mutator = "assignment"
+replacement = "wrapper.calls -= 1"
+outcome = "killed"
+
+# calls is 2 after one call, and the test only wants at least 1
+[[mutant]]
+file = "orders.py"
+line = 10
+mutator = "number"
+replacement = "1 + 1"
+outcome = "survived"
+
+# the wrapper gives None, not the total
+[[mutant]]
+file = "orders.py"
+line = 11
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# calls starts at 1 and is still at least 1 after a call
+[[mutant]]
+file = "orders.py"
+line = 13
+mutator = "number"
+replacement = "0 + 1"
+outcome = "survived"
+
+# counted gives None, so total is None and cannot be called
+[[mutant]]
+file = "orders.py"
+line = 14
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# total is the plain function, which has no calls attribute
+[[mutant]]
+file = "orders.py"
+line = 17
+mutator = "decorator"
+replacement = "lambda f: f"
+outcome = "killed"
+
+# total gives None, not 3
+[[mutant]]
+file = "orders.py"
+line = 19
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# the total starts at 1 and is 4, not 3
+[[mutant]]
+file = "orders.py"
+line = 19
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+# the loop adds nothing, the total is 0, not 3
+[[mutant]]
+file = "orders.py"
+line = 20
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+# the total is -3, not 3
+[[mutant]]
+file = "orders.py"
+line = 21
+mutator = "assignment"
+replacement = "result -= price"
+outcome = "killed"
+
+# total gives None, not 3
+[[mutant]]
+file = "orders.py"
+line = 22
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# parse("4") gives None, not 4
+[[mutant]]
+file = "orders.py"
+line = 26
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# parse("4") gives None, not 4
+[[mutant]]
+file = "orders.py"
+line = 27
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# parse("x") raises ValueError instead of giving None
+[[mutant]]
+file = "orders.py"
+line = 28
+mutator = "exception"
+replacement = "_chaos_rt.NeverRaised"
+outcome = "killed"
+
+# parse_all gives None, not [1, 2]
+[[mutant]]
+file = "orders.py"
+line = 33
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# parse_all gives None, not [1, 2]
+[[mutant]]
+file = "orders.py"
+line = 34
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# "x" raises a ValueError that is no longer caught
+[[mutant]]
+file = "orders.py"
+line = 35
+mutator = "exception"
+replacement = "TypeError"
+outcome = "killed"
+
+# no test passes something that raises a TypeError, such as None
+[[mutant]]
+file = "orders.py"
+line = 35
+mutator = "exception"
+replacement = "ValueError"
+outcome = "survived"
+
+# parse_all of a bad text gives None, not []
+[[mutant]]
+file = "orders.py"
+line = 36
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# refund gives None, not -5
+[[mutant]]
+file = "orders.py"
+line = 40
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# refund(5) is 5, not -5
+[[mutant]]
+file = "orders.py"
+line = 40
+mutator = "sign"
+replacement = "amount"
+outcome = "killed"
+
+# last gives None, not 3
+[[mutant]]
+file = "orders.py"
+line = 44
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# items[-2] is 2, not 3
+[[mutant]]
+file = "orders.py"
+line = 44
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+# first_two gives None, not [1, 2]
+[[mutant]]
+file = "orders.py"
+line = 48
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# three items, not [1, 2]
+[[mutant]]
+file = "orders.py"
+line = 48
+mutator = "number"
+replacement = "2 + 1"
+outcome = "killed"

@@ -383,6 +383,16 @@ fn number_defaults_switch_to_one_more() {
 }
 
 #[test]
+fn a_switched_loop_runs_zero_times() {
+    let src = "out = []\nfor i in range(3):\n    out.append(i)\nelse:\n    out.append('else')\nprint(out)\n";
+    assert_eq!(run(src, 0), "[0, 1, 2, 'else']\n");
+    assert_eq!(
+        run(src, id_in(src, Mutator::Loop, "range(3)")),
+        "['else']\n"
+    );
+}
+
+#[test]
 fn a_switched_decorator_is_left_out() {
     let src = "def loud(f):\n    return lambda: f().upper()\n\n\
                def twice(f):\n    return lambda: f() + f()\n\n\
