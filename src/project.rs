@@ -14,13 +14,64 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const USER_FILE: &str = "$XDG_CONFIG_HOME/chaos/config.toml, else ~/.config/chaos/config.toml";
-const PROJECT_FILES: [&str; 5] = [
-    "pyproject.toml",
-    "pytest.ini",
-    "setup.cfg",
-    "setup.py",
-    "tox.ini",
-];
+
+/// The languages that Chaos reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    Python,
+    /// JavaScript too: it is read the same way.
+    TypeScript,
+}
+
+impl Language {
+    /// Chosen by the file extension alone. A `.d.ts` file holds types and no code.
+    pub fn of(path: &Path) -> Option<Language> {
+        match path.extension()?.to_str()? {
+            "py" => Some(Language::Python),
+            "ts" | "mts" | "cts" if is_declaration(path) => None,
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => {
+                Some(Language::TypeScript)
+            }
+            _ => None,
+        }
+    }
+
+    /// The files that mark the folder of a project.
+    fn project_files(self) -> &'static [&'static str] {
+        match self {
+            Language::Python => &[
+                "pyproject.toml",
+                "pytest.ini",
+                "setup.cfg",
+                "setup.py",
+                "tox.ini",
+            ],
+            Language::TypeScript => &["package.json"],
+        }
+    }
+
+    fn is_test_file(self, file: &Path) -> bool {
+        let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        match self {
+            Language::Python => {
+                name == "conftest.py" || name.ends_with("_test.py") || name.starts_with("test_")
+            }
+            Language::TypeScript => {
+                let stem = file.file_stem().and_then(|n| n.to_str()).unwrap_or(name);
+                stem.ends_with(".test") || stem.ends_with(".spec")
+            }
+        }
+    }
+}
+
+/// `index.d.ts`, and `index.d.mts` and `index.d.cts`.
+fn is_declaration(path: &Path) -> bool {
+    path.file_stem()
+        .is_some_and(|stem| Path::new(stem).extension().is_some_and(|ext| ext == "d"))
+}
+
 const SUPPORTED: &str = "Chaos supports Python 3.11 to 3.15 and pytest 9";
 
 /// Everything that can stop an audit before it starts. The messages are for the person
@@ -53,7 +104,7 @@ pub enum SetupError {
     },
     #[error("{} does not exist.", .0.display())]
     FileMissing(PathBuf),
-    #[error("{} is a folder. Give one Python file.", .0.display())]
+    #[error("{} is a folder. Give one file.", .0.display())]
     FileIsFolder(PathBuf),
     #[error("{} is not a regular file, so Chaos will not read it.", .0.display())]
     NotRegularFile(PathBuf),
@@ -73,8 +124,8 @@ pub enum SetupError {
     },
     #[error("{} is a broken link: what it points to does not exist.", .0.display())]
     BrokenLink(PathBuf),
-    #[error("{} is not a Python file. Chaos audits files that end in .py.", .0.display())]
-    NotPython(PathBuf),
+    #[error("{} is not a Python file, and not a TypeScript or JavaScript file either. Chaos reads files that end in .py, .ts, .tsx, .mts, .cts, .js, .jsx, .mjs or .cjs, but no .d.ts files, which hold only types.", .0.display())]
+    UnknownLanguage(PathBuf),
     #[error("{0} is a test file. Audit the code it tests instead.")]
     TestFile(String),
     #[error(
@@ -234,6 +285,7 @@ impl WideFolders {
 pub struct Location {
     /// The real path of the file to audit.
     pub file: PathBuf,
+    pub language: Language,
     /// Where pytest runs from, inside `copy_root`.
     pub root: PathBuf,
     /// Everything below this folder is copied to the sandbox.
@@ -256,7 +308,7 @@ pub(crate) fn locate_with(
     user: &UserSettings,
     wide: &WideFolders,
 ) -> Result<Location, SetupError> {
-    let real = real_python_file(file)?;
+    let (real, language) = real_source_file(file)?;
     // Entries that cannot be resolved are dropped, so an empty or relative path can
     // never match anything.
     let allowed: Vec<PathBuf> = user
@@ -306,7 +358,11 @@ pub(crate) fn locate_with(
     });
     // A project file above the repository belongs to something else, and would pull every
     // sibling project into the copy.
-    let found = project_file_dir(file_dir, git_usable.as_deref().unwrap_or(boundary));
+    let found = project_file_dir(
+        file_dir,
+        git_usable.as_deref().unwrap_or(boundary),
+        language.project_files(),
+    );
     // A repository above the project's own folder is the copy root only when it holds the
     // project. A stray `git init` higher up tracks nothing of it.
     let git_usable = git_usable.filter(|g| {
@@ -316,7 +372,8 @@ pub(crate) fn locate_with(
         }
         let mut asked = vec![real.clone()];
         if let Some(found) = &found {
-            asked.extend(PROJECT_FILES.map(|n| found.join(n)).into_iter().filter(|f| f.is_file()));
+            let names = language.project_files().iter();
+            asked.extend(names.map(|n| found.join(n)).filter(|f| f.is_file()));
         }
         let why = match git::tracks(g, &asked) {
             Ok(true) => return true,
@@ -368,12 +425,13 @@ pub(crate) fn locate_with(
         copy_root = narrower;
     }
     let in_git = git_usable.as_ref().is_some_and(|g| *g == copy_root);
-    if is_test_file(&real) {
+    if language.is_test_file(&real) {
         let shown = real.strip_prefix(&root).unwrap_or(&real);
         return Err(SetupError::TestFile(shown.display().to_string()));
     }
     Ok(Location {
         file: real,
+        language,
         root,
         copy_root,
         in_git,
@@ -447,8 +505,9 @@ fn nested_repositories_noted(location: &Location, notes: &mut Vec<String>) -> bo
     }
 }
 
-/// The real path of a Python file, with a message for each way that can fail.
-fn real_python_file(file: &Path) -> Result<PathBuf, SetupError> {
+/// The real path of a file that Chaos can read and its language, with a message for each way
+/// that can fail.
+fn real_source_file(file: &Path) -> Result<(PathBuf, Language), SetupError> {
     let meta = fs::symlink_metadata(file).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => SetupError::FileMissing(file.to_path_buf()),
         _ => SetupError::ReadFile {
@@ -472,16 +531,16 @@ fn real_python_file(file: &Path) -> Result<PathBuf, SetupError> {
     if !real.metadata().is_ok_and(|m| m.is_file()) {
         return Err(SetupError::NotRegularFile(file.to_path_buf()));
     }
-    if real.extension().is_none_or(|ext| ext != "py") {
-        return Err(SetupError::NotPython(file.to_path_buf()));
+    match Language::of(&real) {
+        Some(language) => Ok((real, language)),
+        None => Err(SetupError::UnknownLanguage(file.to_path_buf())),
     }
-    Ok(real)
 }
 
 /// The nearest folder with a project file, looking no further up than `boundary`.
-fn project_file_dir(start: &Path, boundary: &Path) -> Option<PathBuf> {
+fn project_file_dir(start: &Path, boundary: &Path, names: &[&str]) -> Option<PathBuf> {
     for dir in start.ancestors() {
-        if PROJECT_FILES.iter().any(|name| dir.join(name).is_file()) {
+        if names.iter().any(|name| dir.join(name).is_file()) {
             return Some(dir.to_path_buf());
         }
         if dir == boundary {
@@ -489,13 +548,6 @@ fn project_file_dir(start: &Path, boundary: &Path) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn is_test_file(file: &Path) -> bool {
-    let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    name == "conftest.py" || name.ends_with("_test.py") || name.starts_with("test_")
 }
 
 fn venv_python(dir: &Path) -> Option<PathBuf> {

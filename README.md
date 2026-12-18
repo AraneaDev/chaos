@@ -27,7 +27,7 @@ chaos audit <file> --list [--lines 10-40] [--strings | --no-strings] [--json]
 - `--strings` also changes string literals. They are left alone by default, because most of those changes are noise. `--no-strings` leaves them alone also when `chaos.toml` says `strings = true`.
 - `--max-survivors N` shows at most N places with survivors. The rest are counted. Changes of one kind at one place that survived are one entry.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
-- `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit. Nothing is copied and no test runs. With `--json` each mutant has the bytes of the file it replaces, and the places that were skipped or left out have their reason.
+- `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit. Nothing is copied and no test runs. It also reads TypeScript and JavaScript files, see below. With `--json` each mutant has the bytes of the file it replaces, and the places that were skipped or left out have their reason.
 - `--json` prints the same numbers as structured output, with the changes of an entry in `replacements`. It also lists the mutants that no test reaches (`not_reached_mutants`, with line, function, mutator and the change), which the text only counts.
 
 Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends, and the copy stays until the next audit.
@@ -106,7 +106,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `runner` | The test runner; only `"pytest"` is accepted | `"pytest"` |
 | `python` | The interpreter that runs the tests | see below |
 
-The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `exception`, `arithmetic`, `sign`, `call`, `decorator`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`.
+The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `exception`, `arithmetic`, `sign`, `call`, `decorator`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`. For TypeScript there are also `chain` and `regex`.
 
 `boundary` and `equality` put each of the other seven in the place of one of `<`, `<=`, `>`, `>=`, `==`, `!=`, `is` and `is not`, in a chained comparison one operator at a time. `boundary` does so for `<`, `<=`, `>` and `>=`, `equality` for the rest. These survive when no test uses the one value that tells them apart:
 
@@ -155,6 +155,32 @@ Every change that cosmic-ray 8.9 makes by default, Chaos makes too, except:
 - changes that no program can notice, such as 5 to 6 in `if 5`.
 
 VariableReplacer and VariableInserter are no part of that: they only run for a name that you configure. `bench/cosmic_ray_gaps.py` checks all this for any file and prints what is missing.
+
+### TypeScript and JavaScript
+
+Chaos cannot test changes in TypeScript and JavaScript yet, but `chaos audit file.ts --list` prints them. It reads `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` and `.cjs`, and no `.d.ts` files, which hold only types. The project folder is the nearest one with a `package.json`, else as for Python. The kinds of change have the same names as for Python:
+
+| Kind | Change |
+|---|---|
+| `arithmetic` | Each of `+`, `-`, `*`, `/`, `%` and `**` into the others, and each of `&`, `\|`, `^`, `<<`, `>>` and `>>>` into the others. The operands stay the same, with brackets where the new operator needs them. A `+` next to a text is left alone. |
+| `assignment` | The same for `+=` and the like, `&&=`, `\|\|=` and `??=` into each other, and `++` into `--` and back. A `+=` of a text is left alone. |
+| `boundary`, `equality` | Each of `<`, `<=`, `>`, `>=`, `==`, `!=`, `===` and `!==` into the others. Next to a number, a text or a boolean, comparing with and without the type mostly says the same, so only one of the two is made. Next to `null` and `undefined` nothing becomes an order. |
+| `logic` | `&&`, `\|\|` and `??` into each other, one operator of a chain at a time, and `!a` into `a`. Methods into their counterpart: `some` and `every`, `min` and `max`, `startsWith` and `endsWith`, `trimStart` and `trimEnd`, the ones for upper and lower case, and pairs of `Date` setters. |
+| `condition` | Every test, comparison and `&&`, `\|\|` or `??` into `true` and `false`. The test of a loop only becomes `false`, and `for (;;)` becomes `for (;false;)`. |
+| `boolean`, `number` | As for Python. |
+| `sign` | Each of `-a`, `+a` and `~a` into the other two and into `a`. |
+| `return` | A returned value into `undefined`, also in `() => a`. |
+| `call` | A statement that is only a call, or `throw new A()`, goes away. Any other call becomes `undefined`, except `super()` and `import()`. `trim`, `slice`, `sort`, `reverse`, `filter`, `charAt`, `substr` and `substring` are also replaced by what they are called on. |
+| `block` | Every block with code becomes `{}`, except a constructor that has to call `super` first. |
+| `branch` | A `case` loses its statements, and `break` and `continue` into each other in a loop. |
+| `collection` | `[a]` into `[]`, `{ a }` into `{}`, `[]` into an array with one text, and `Array(...)` with its arguments taken away or, without any, one put in. |
+| `chain` | `a?.b`, `a?.[b]` and `a?.()` without the `?.`. |
+| `regex` | In a literal and in the text given to `RegExp`: an anchor or a quantifier goes away, a class, `\d`, `\w`, `\s`, `\b` or `\p{..}` is negated and back, and a look ahead or behind into its opposite. |
+| `string` | A text or template into an empty one, and an empty one into a filled one. Off by default, as for Python. |
+
+Types, imports, `declare`, overloads and the names of decorators are never changed, and neither are enums. A text that is a key, an attribute of a JSX element, a directive, or what `require` or `Symbol` is called with is left alone too.
+
+### The interpreter
 
 Chaos uses a `.venv` or `venv` in the project if there is one, else the active `VIRTUAL_ENV`, else `python3` from your path. The `python` key only works when `allow_project_commands = true` is set in your own settings file.
 

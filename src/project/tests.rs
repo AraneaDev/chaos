@@ -286,6 +286,45 @@ fn not_python_is_refused() {
 }
 
 #[test]
+fn the_extension_chooses_the_language() {
+    let of = |name: &str| Language::of(Path::new(name));
+    assert_eq!(of("a/price.py"), Some(Language::Python));
+    for ext in ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"] {
+        assert_eq!(of(&format!("a.b/price.{ext}")), Some(Language::TypeScript));
+        assert_eq!(of(&format!("price.d.x.{ext}")), Some(Language::TypeScript));
+    }
+    for name in [
+        "a.d.ts", "a.d.mts", "a.d.cts", "a.pyi", "a.json", "a", "ts", ".ts", "a.d",
+    ] {
+        assert_eq!(of(name), None, "{name}");
+    }
+}
+
+#[test]
+fn a_typescript_project_is_the_folder_with_its_package_json() {
+    let f = Fixture::new();
+    f.write("project/package.json", "{}");
+    f.write("project/src/pyproject.toml", "");
+    let file = f.write("project/src/price.ts", "");
+    let user = f.allow("project");
+    let location = locate(&file, &user).unwrap();
+    assert_eq!(location.language, Language::TypeScript);
+    assert_eq!(location.root, f.base.join("project"));
+    for name in ["price.test.ts", "price.spec.tsx"] {
+        let test = f.write(&format!("project/src/{name}"), "");
+        let text = locate(&test, &user).unwrap_err().to_string();
+        assert!(text.contains("is a test file"), "{text}");
+    }
+    let types = f.write("project/src/price.d.ts", "");
+    let text = locate(&types, &user).unwrap_err().to_string();
+    assert!(text.contains("no .d.ts files"), "{text}");
+    assert!(
+        text.contains(".ts, .tsx, .mts, .cts, .js, .jsx, .mjs or .cjs"),
+        "{text}"
+    );
+}
+
+#[test]
 fn test_file_is_refused() {
     let f = Fixture::new();
     f.write("project/pyproject.toml", "");

@@ -3,15 +3,16 @@
 //! use it.
 
 use crate::config::{Settings, UserSettings, load_settings};
+use crate::find::{FindError, FindOptions, Found};
 use crate::mutant::{Mutant, Skipped};
-use crate::project::{SetupError, locate, open_project};
-use crate::python::find::{FindError, FindOptions, Found, find_mutants};
+use crate::project::{Language, SetupError, locate, open_project};
 use crate::python::instrument::{DecodeError, decode_source, instrument};
 use crate::python::parse::NoStack;
 use crate::python::select::select_tests;
 use crate::report::{Facts, LineRange, Report};
 use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, test_mutants};
+use crate::{python, typescript};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -74,6 +75,8 @@ pub enum AuditError {
     Decode { file: PathBuf, error: DecodeError },
     #[error("{}: {error}", .file.display())]
     Find { file: PathBuf, error: FindError },
+    #[error("{} is not Python. Chaos cannot test changes in TypeScript and JavaScript yet, only print them: use --list.", .0.display())]
+    OnlyListed(PathBuf),
     #[error("{0}")]
     NoStack(#[from] NoStack),
     #[error("{0}")]
@@ -125,7 +128,18 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     if let Some(strings) = request.strings {
         settings.strings = strings;
     }
-    let (source, found) = read_and_find(&location.file, &settings, request.lines.clone())?;
+    let language = location.language;
+    let (source, found) =
+        read_and_find(&location.file, language, &settings, request.lines.clone())?;
+    let file = shown_name(&location.file, &location.root);
+    if language != Language::Python {
+        return Ok(Listing {
+            file,
+            mutants: found.mutants,
+            skipped: found.skipped,
+            left_out: Vec::new(),
+        });
+    }
     // Whether a mutant can be switched depends on the source alone, so writing the switches
     // in memory tells which ones an audit would leave out, without running anything.
     let written = instrument(&source, &found.mutants, "list", Path::new("/"))?;
@@ -139,7 +153,7 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
         }
     }
     Ok(Listing {
-        file: shown_name(&location.file, &location.root),
+        file,
         mutants,
         skipped: found.skipped,
         left_out,
@@ -156,6 +170,7 @@ fn shown_name(file: &Path, root: &Path) -> String {
 /// Reads the file and finds its mutants, the one way both an audit and a list do it.
 fn read_and_find(
     file: &Path,
+    language: Language,
     settings: &Settings,
     lines: Option<RangeInclusive<u32>>,
 ) -> Result<(String, Found), AuditError> {
@@ -163,7 +178,11 @@ fn read_and_find(
         file: file.to_path_buf(),
         source,
     })?;
-    let source = decode_source(&bytes).map_err(|error| AuditError::Decode {
+    let decoded = match language {
+        Language::Python => decode_source(&bytes),
+        Language::TypeScript => String::from_utf8(bytes).map_err(|_| DecodeError::Invalid),
+    };
+    let source = decoded.map_err(|error| AuditError::Decode {
         file: file.to_path_buf(),
         error,
     })?;
@@ -173,7 +192,11 @@ fn read_and_find(
         lines,
         number_defaults: NUMBER_DEFAULTS,
     };
-    let found = find_mutants(&source, &options).map_err(|error| AuditError::Find {
+    let found = match language {
+        Language::Python => python::find::find_mutants(&source, &options),
+        Language::TypeScript => typescript::find::find_mutants(&source, file, &options),
+    }
+    .map_err(|error| AuditError::Find {
         file: file.to_path_buf(),
         error,
     })?;
@@ -206,6 +229,9 @@ async fn audit_located(
     location: crate::project::Location,
     notes: &mut Vec<String>,
 ) -> Result<Report, AuditError> {
+    if location.language != Language::Python {
+        return Err(AuditError::OnlyListed(location.file));
+    }
     let mut settings = load_settings(&location.root)?;
     if let Some(strings) = request.strings {
         settings.strings = strings;
@@ -224,7 +250,12 @@ async fn audit_located(
     })
     .await??;
     notes.clone_from(&project.notes);
-    let (source, found) = read_and_find(&project.file, &settings, request.lines.clone())?;
+    let (source, found) = read_and_find(
+        &project.file,
+        Language::Python,
+        &settings,
+        request.lines.clone(),
+    )?;
     check(&stop)?;
 
     let shown = shown_name(&project.file, &project.root);

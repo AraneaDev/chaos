@@ -32,7 +32,7 @@ enum Command {
 
 #[derive(clap::Args)]
 struct AuditArgs {
-    /// The Python file to audit
+    /// The Python file to audit, or with --list a TypeScript or JavaScript file
     file: PathBuf,
     /// Only mutate these lines, as 10-40 or 12
     #[arg(long, value_parser = parse_lines)]

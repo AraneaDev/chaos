@@ -533,6 +533,86 @@ fn list_as_json_has_the_place_of_each_mutant_and_why_others_are_not_made() {
 }
 
 #[test]
+fn list_shows_the_mutants_of_a_typescript_file() {
+    let project = Project::priced();
+    project.write("package.json", "{}");
+    project.write(
+        "price.ts",
+        "export const total = (a: number, b: number): number => a + b;\n",
+    );
+    let (code, out, err) = run(&project, &["audit", "price.ts", "--list"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("price.ts   6 mutants, no test run\n"),
+        "{out}"
+    );
+    let expected = [
+        "line 1 return a + b -> undefined",
+        "line 1 arithmetic a + b -> a - b",
+        "line 1 arithmetic a + b -> a * b",
+        "line 1 arithmetic a + b -> a / b",
+        "line 1 arithmetic a + b -> a % b",
+        "line 1 arithmetic a + b -> a ** b",
+    ];
+    assert_eq!(listed(&out), expected);
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[test]
+fn list_of_a_typescript_file_as_json_has_the_place_of_each_mutant() {
+    let project = Project::priced();
+    project.write("package.json", "{}");
+    let source = "\u{feff}const a = \"é😀\";\r\nconst b = a?.c;\r\n";
+    project.write("odd.tsx", source);
+    project.write(
+        "chaos.toml",
+        "mutations_off = [\"regex\"]\nstrings = true\n",
+    );
+    let (code, out, err) = run(&project, &["audit", "odd.tsx", "--list", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["file"], "odd.tsx");
+    let mutants = json["mutants"].as_array().unwrap();
+    assert_eq!(mutants.len(), 2, "{out}");
+    for m in mutants {
+        let at = |key: &str| m[key].as_u64().unwrap() as usize;
+        assert_eq!(&source[at("start")..at("end")], m["original"], "{m}");
+    }
+    let chain = &mutants[1];
+    assert_eq!((&chain["line"], &chain["column"]), (&2.into(), &11.into()));
+    assert_eq!(chain["mutator"], "chain");
+    assert_eq!(chain["replacement"], "a.c");
+}
+
+#[test]
+fn a_typescript_file_can_only_be_listed_so_far() {
+    let project = Project::priced();
+    project.write("price.ts", "export const a = 1;\n");
+    let (code, out, err) = run(&project, &["audit", "price.ts"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("--list"), "{err}");
+    project.write("price.ts", "export const = 1;\n");
+    let (code, _, err) = run(&project, &["audit", "price.ts", "--list"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("price.ts: syntax error on line 1"), "{err}");
+}
+
+#[test]
+fn a_file_in_another_language_names_the_ones_that_are_read() {
+    let project = Project::priced();
+    for name in ["price.d.ts", "price.rb", "price"] {
+        project.write(name, "");
+        let (code, _, err) = run(&project, &["audit", name, "--list"]);
+        assert_eq!(code, 1, "{name}");
+        for ext in [
+            ".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+        ] {
+            assert!(err.contains(ext), "{name}: {err}");
+        }
+    }
+}
+
+#[test]
 fn list_cannot_be_combined_with_what_only_a_run_has() {
     let project = Project::priced();
     for flag in ["--max-survivors=3", "--time-limit=9"] {
