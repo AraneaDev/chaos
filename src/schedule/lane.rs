@@ -103,7 +103,7 @@ impl<'a> Env<'a> {
             tokio::select! {
                 biased;
                 result = &mut work => result,
-                at_end = self.time_up(limit) => {
+                at_end = self.time_up(limit, &slot) => {
                     halt = at_end;
                     token.cancel();
                     work.await
@@ -123,11 +123,20 @@ impl<'a> Env<'a> {
     }
 
     /// Waits for `limit` or the deadline. What is kept free can grow while other workers go
-    /// on, so it looks again now and then.
-    async fn time_up(&self, limit: Duration) -> Option<Halt> {
+    /// on, so it looks again now and then. Time in which the work had no processor does not
+    /// count for `limit`: a mutant that is slow only because of other programs would be taken
+    /// for one that never ends, and so a weak spot for one that the tests notice.
+    async fn time_up(&self, limit: Duration, slot: &Slot<'_>) -> Option<Halt> {
         let began = Instant::now();
+        // What the session had waited before this.
+        slot.waited_for_processor();
+        let mut looked = began;
+        let mut waited = Duration::ZERO;
         loop {
-            let (rest, left) = (limit.saturating_sub(began.elapsed()), self.left());
+            let now = Instant::now();
+            waited += slot.waited_for_processor().min(now - looked);
+            looked = now;
+            let (rest, left) = ((limit + waited).saturating_sub(now - began), self.left());
             if left.is_zero() {
                 return Some(Halt::Deadline);
             }

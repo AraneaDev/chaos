@@ -141,6 +141,33 @@ pub(super) fn exact_memory(processes: &Processes, pids: &[libc::pid_t]) -> u64 {
     pids.iter().map(one).sum()
 }
 
+/// How long threads have waited for a processor since they were first looked at. A job on a
+/// machine that is busy with something else can wait for seconds without doing anything, and
+/// that says nothing about the job.
+#[derive(Debug, Default)]
+pub(super) struct ForProcessor {
+    /// What the system says of each thread, by its id.
+    known: HashMap<libc::pid_t, Duration>,
+}
+
+impl ForProcessor {
+    /// How much the thread that waited most has waited since the last look. Threads that are
+    /// new count from their start.
+    pub fn look(&mut self, pids: &[libc::pid_t]) -> Duration {
+        let now: HashMap<_, _> = (pids.iter())
+            .flat_map(|&pid| system::waited_for_processor(pid))
+            .collect();
+        let most = now.iter().map(|(thread, &waited)| {
+            let before = self.known.get(thread).copied().unwrap_or_default();
+            // Less than before is another thread that got the same id.
+            waited.checked_sub(before).unwrap_or(waited)
+        });
+        let most = most.max().unwrap_or_default();
+        self.known = now;
+        most
+    }
+}
+
 /// Ends the process, its group and all its descendants, and waits until they are gone.
 /// Blocking, but not for longer than about 2 seconds.
 ///
@@ -283,6 +310,7 @@ mod system {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
+    use std::time::Duration;
 
     pub fn ids() -> Vec<libc::pid_t> {
         let Ok(entries) = fs::read_dir("/proc") else {
@@ -309,6 +337,21 @@ mod system {
             ended: matches!(fields[0], "Z" | "X") && threads <= 1,
             resident: pages * page_size(),
         })
+    }
+
+    /// For each thread of the process, how long it was ready to run and did not.
+    pub fn waited_for_processor(pid: libc::pid_t) -> Vec<(libc::pid_t, Duration)> {
+        let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            return Vec::new();
+        };
+        let one = |entry: std::io::Result<fs::DirEntry>| {
+            let entry = entry.ok()?;
+            let text = fs::read_to_string(entry.path().join("schedstat")).ok()?;
+            let nanos = text.split_ascii_whitespace().nth(1)?.parse().ok()?;
+            let thread = entry.file_name().to_str()?.parse().ok()?;
+            Some((thread, Duration::from_nanos(nanos)))
+        };
+        threads.filter_map(one).collect()
     }
 
     fn page_size() -> u64 {
@@ -369,6 +412,7 @@ mod system {
 mod system {
     use super::{Info, Process};
     use std::path::Path;
+    use std::time::Duration;
 
     pub fn ids() -> Vec<libc::pid_t> {
         // SAFETY: without a buffer it only answers how many there are.
@@ -407,6 +451,11 @@ mod system {
 
     pub fn own_share(_: libc::pid_t) -> Option<u64> {
         None
+    }
+
+    /// Not looked up here, so on macOS the time of a busy machine counts.
+    pub fn waited_for_processor(_: libc::pid_t) -> Vec<(libc::pid_t, Duration)> {
+        Vec::new()
     }
 
     /// macOS does not tell this in a way that is meant for programs.

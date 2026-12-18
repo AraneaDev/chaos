@@ -1666,7 +1666,7 @@ async fn timeout_under_load_is_checked_alone() {
     // Each mutant hangs the first time and fails at once the second time, as if the machine
     // was too busy before.
     let hangs_once = |folder: &str| {
-        let sample = three_functions(
+        let mut sample = three_functions(
             "        try:\n            os.mkdir(os.path.join(os.environ['SEEN'], repr(results)\
              .replace('/', '')))\n            time.sleep(60)\n        \
              except FileExistsError:\n            assert False",
@@ -1677,6 +1677,9 @@ async fn timeout_under_load_is_checked_alone() {
             "conftest.py",
             &format!("import os\nos.environ['SEEN'] = {seen:?}\n"),
         );
+        // Two mutants for each of the three workers. One more would hang after the others
+        // are done, and then it has run alone already.
+        sample.off = vec![Mutator::Number];
         sample
     };
     let sample = hangs_once("a");
@@ -1685,7 +1688,95 @@ async fn timeout_under_load_is_checked_alone() {
     let sample = hangs_once("b");
     let audit = sample.audit_by("price.py", 3).await;
     assert_eq!(audit.results().workers, 3);
+    assert_eq!(audit.mutants.len(), 6);
     assert!(audit.all_are("killed"), "{:#?}", audit.words());
+}
+
+/// Fifteen programs that keep one processor busy, not below the audit, until it is dropped.
+#[cfg(target_os = "linux")]
+struct Others {
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Others {
+    /// Starts them once the file `asked` names the processor, and then writes `asked`.on.
+    fn when_asked(asked: PathBuf) -> Others {
+        use std::sync::atomic::Ordering;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_done = done.clone();
+        let work = move || {
+            let mut running = Vec::new();
+            while !is_done.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+                let cpu = fs::read_to_string(&asked).unwrap_or_default();
+                if cpu.is_empty() || !running.is_empty() {
+                    continue;
+                }
+                // They also end with this process.
+                let code = format!(
+                    "import os\nos.sched_setaffinity(0, {{{cpu}}})\n\
+                     while os.getppid() == {}:\n    pass\n",
+                    std::process::id()
+                );
+                for _ in 0..15 {
+                    let program = Command::new(common::python()).args(["-c", &code]).spawn();
+                    running.push(program.unwrap());
+                }
+                fs::write(asked.with_extension("on"), "").unwrap();
+            }
+            for program in &mut running {
+                program.kill().unwrap();
+                program.wait().unwrap();
+            }
+        };
+        Others {
+            done,
+            thread: Some(std::thread::spawn(work)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Others {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+/// Other programs can take the processors for longer than a mutant may take. That is not the
+/// mutant hanging, and it would hide a weak spot when the mutant is one that survives.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn time_without_a_processor_is_not_the_mutant_hanging() {
+    // With the mutant active the test asks for load and then needs 400 ms of one processor,
+    // which takes about 6 seconds next to 15 others, and passes.
+    let mut sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        "import os, time\nfrom price import total\n\n\
+         def test_total():\n    if total(1, 2) != 3:\n        \
+         cpu = min(os.sched_getaffinity(0))\n        \
+         os.sched_setaffinity(0, {cpu})\n        \
+         open(os.environ['BUSY'], 'w').write(str(cpu))\n        \
+         while not os.path.exists(os.environ['BUSY'] + '.on'):\n            \
+         time.sleep(0.01)\n        \
+         began = time.process_time()\n        \
+         while time.process_time() < began + 0.4:\n            pass\n",
+    );
+    sample.off = vec![Mutator::Return];
+    let busy = sample.tmp.path().join("busy");
+    sample.write(
+        "conftest.py",
+        &format!("import os\nos.environ['BUSY'] = {busy:?}\n"),
+    );
+    let others = Others::when_asked(busy);
+    let audit = sample.audit("price.py").await;
+    drop(others);
+    assert_eq!(audit.words().len(), 1);
+    assert!(audit.took > Duration::from_secs(3), "{:?}", audit.took);
+    assert!(audit.all_are("survived"), "{:#?}", audit.words());
 }
 
 /// A mistake that takes this much memory, never more than 300 MB, and then stays a while.
@@ -2449,12 +2540,14 @@ async fn sessions_are_started_anew_when_the_waiting_process_cannot_fork() {
 #[tokio::test]
 async fn waiting_process_is_left_unused_when_it_would_not_pay_back() {
     // A forked session saves one import, less than the check costs, which runs this test.
-    let sample = Sample::with(
+    // That holds for two mutants that load, so without the numbers.
+    let mut sample = Sample::with(
         LOADING,
         "import time\nimport price\n\n\
          def test_a():\n    time.sleep(2)\n    assert price.A == 3\n\n\
          def test_b():\n    assert price.B == 7\n",
     );
+    sample.off = vec![Mutator::Number];
     let run = Run {
         warm: WarmStart::WhenItPays,
         ..Run::default()
