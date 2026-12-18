@@ -75,7 +75,7 @@ pub enum AuditError {
     Decode { file: PathBuf, error: DecodeError },
     #[error("{}: {error}", .file.display())]
     Find { file: PathBuf, error: FindError },
-    #[error("{} is not Python. Chaos cannot test changes in TypeScript and JavaScript yet, only print them: use --list.", .0.display())]
+    #[error("{} is not Python. Chaos cannot test changes in TypeScript and JavaScript yet. `chaos audit <file> --list` prints them.", .0.display())]
     OnlyListed(PathBuf),
     #[error("{0}")]
     NoStack(#[from] NoStack),

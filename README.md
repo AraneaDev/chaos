@@ -27,7 +27,7 @@ chaos audit <file> --list [--lines 10-40] [--strings | --no-strings] [--json]
 - `--strings` also changes string literals. They are left alone by default, because most of those changes are noise. `--no-strings` leaves them alone also when `chaos.toml` says `strings = true`.
 - `--max-survivors N` shows at most N places with survivors. The rest are counted. Changes of one kind at one place that survived are one entry.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
-- `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit. Nothing is copied and no test runs. It also reads TypeScript and JavaScript files, see below. With `--json` each mutant has the bytes of the file it replaces, and the places that were skipped or left out have their reason.
+- `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit. Nothing is copied and no test runs. It also reads TypeScript and JavaScript files, see below. With `--json` each mutant has the bytes of the file it replaces and the text that comes there. That text has no brackets around the whole, and an expression can need them once it stands in the file: `b && c` in `a || b && c` becomes `b ?? c`, which is only valid as `(b ?? c)`. Also, the places that were skipped or left out have their reason.
 - `--json` prints the same numbers as structured output, with the changes of an entry in `replacements`. It also lists the mutants that no test reaches (`not_reached_mutants`, with line, function, mutator and the change), which the text only counts.
 
 Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends, and the copy stays until the next audit.
@@ -176,9 +176,9 @@ Chaos cannot test changes in TypeScript and JavaScript yet, but `chaos audit fil
 | `collection` | `[a]` into `[]`, `{ a }` into `{}`, `[]` into an array with one text, and `Array(...)` with its arguments taken away or, without any, one put in. |
 | `chain` | `a?.b`, `a?.[b]` and `a?.()` without the `?.`. |
 | `regex` | In a literal and in the text given to `RegExp`: an anchor or a quantifier goes away, a class, `\d`, `\w`, `\s`, `\b` or `\p{..}` is negated and back, and a look ahead or behind into its opposite. |
-| `string` | A text or template into an empty one, and an empty one into a filled one. Off by default, as for Python. |
+| `string` | A text or template into an empty one, and an empty one into a filled one, also when it names a method of a class. Off by default, as for Python. |
 
-Types, imports, `declare`, overloads and the names of decorators are never changed, and neither are enums. A text that is a key, an attribute of a JSX element, a directive, or what `require` or `Symbol` is called with is left alone too.
+Types, imports, `declare`, overloads and the names of decorators are never changed, and neither are enums. A text that is a key in an object or the name of a field, an attribute of a JSX element, a directive, or what `require` or `Symbol` is called with is left alone too.
 
 ### The interpreter
 
