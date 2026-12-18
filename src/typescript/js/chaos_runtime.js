@@ -1,0 +1,80 @@
+// The switches inside the audited file, and the record of which ones were reached.
+//
+// There is one helper for each global scope. A session that keeps tests in scopes of their
+// own puts its helper into each before any project code. The audited file makes one when there
+// is none. The file keeps hold of the helper it finds, so change what is in it and never
+// replace it.
+//
+// `instrument.rs` writes this file into the audited one, on one line. So it has to stay a
+// single expression, a comment has a line of its own, and what is built in is reached through
+// `globalThis`, because the audited file can have a `Set` of its own.
+globalThis.__chaos ||
+  globalThis.Object.defineProperty(globalThis, "__chaos", {
+    configurable: true,
+    writable: true,
+    value: {
+      // The mutant that is switched on, 0 for none. Set `active` to change it.
+      id: 0,
+      // Ids reached while the audited file was being loaded, and ids reached after that.
+      loading: new globalThis.Set(),
+      reached: new globalThis.Set(),
+      // One token for every version of the audited file that was loaded.
+      tokens: new globalThis.Set(),
+      // More than 0 between `begin` and `end`. A file that throws while it loads never gets to
+      // `end`. Then everything after counts as reached while loading, until this is 0 again.
+      depth: 0,
+      // For every id 1 when it is noted and not switched on, which the file looks up by itself
+      // before it asks, 2 when it is noted at the place that is switched on, and else 0.
+      seen: new globalThis.Uint8Array(1024),
+      // With the ones that were too short for a file that came later.
+      every: [],
+      get active() {
+        return this.id;
+      },
+      set active(id) {
+        this.id = id;
+        this.forget();
+      },
+      // Gives the numbers above, with room for this id.
+      room(last) {
+        if (last >= this.seen.length) {
+          this.every.push(this.seen);
+          this.seen = new globalThis.Uint8Array(last + 1);
+        }
+        return this.seen;
+      },
+      // Notes that the mutants `first` to `last`, which are all at one place, are reached, and
+      // tells whether one of them is switched on.
+      ask(first, last) {
+        const on = this.id >= first && this.id <= last;
+        if (this.seen[first] === 0) {
+          const ids = this.depth > 0 ? this.loading : this.reached;
+          for (let id = first; id <= last; id++) {
+            ids.add(id);
+            this.seen[id] = on ? 2 : 1;
+          }
+        }
+        return on;
+      },
+      forget() {
+        this.seen.fill(0);
+        for (const seen of this.every) seen.fill(0);
+      },
+      begin(token) {
+        this.tokens.add(token);
+        this.depth++;
+        this.forget();
+      },
+      end() {
+        this.depth--;
+        this.forget();
+      },
+      // Gives what was reached since the last time, and starts again with nothing.
+      take() {
+        const ids = this.reached;
+        this.reached = new globalThis.Set();
+        this.forget();
+        return ids;
+      },
+    },
+  }).__chaos

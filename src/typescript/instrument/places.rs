@@ -1,0 +1,386 @@
+//! What stands around each mutant, as far as that decides how its switch is written.
+
+use super::*;
+use oxc_ast::AstKind;
+use std::collections::HashMap;
+
+/// A statement that a switch begins or ends. A bracket at its start would go on with a line
+/// before it that has no semicolon, and one at its end with the line after it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Apart {
+    pub span: Span,
+    pub before: bool,
+    pub after: bool,
+}
+
+/// A `case` with statements.
+#[derive(Debug, Clone)]
+pub(super) struct Case {
+    /// Where its first statement starts.
+    pub first: usize,
+    /// Whether it is the last one of its `switch`.
+    pub is_last: bool,
+    /// Its statements, when one of them declares something for the whole `switch`.
+    pub parts: Option<Vec<Part>>,
+}
+
+/// A statement of a `case` that declares something.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Part {
+    /// Can be skipped.
+    Runs { start: usize },
+    /// The value of a variable, with what takes its place when the case does nothing.
+    Value { value: Span, instead: &'static str },
+    /// A declaration of variables that ends with its line.
+    Unended { span: Span },
+    /// Cannot be skipped without an error that the case itself does not give.
+    Fixed,
+}
+
+pub(super) struct Places<'a> {
+    source: &'a str,
+    comments: &'a [Comment],
+    /// The expressions that are changed.
+    wanted: HashSet<Span>,
+    /// The expression that the switch of each goes around.
+    pub around: HashMap<Span, Span>,
+    /// The statements that a switch around an expression begins or ends.
+    pub statements: HashMap<Span, Vec<Apart>>,
+    /// Where the test of a `for` without one goes.
+    pub for_tests: HashMap<Span, usize>,
+    pub constructors: HashSet<Span>,
+    pub cases: HashMap<Span, Case>,
+    above: Vec<AstKind<'a>>,
+}
+
+fn span_of(range: Range) -> Span {
+    Span {
+        start: range.start as usize,
+        end: range.end as usize,
+    }
+}
+
+/// The offset of the first code at or after `at`.
+pub(super) fn code_from(source: &str, comments: &[Comment], mut at: usize) -> usize {
+    loop {
+        let rest = &source[at..];
+        at += rest.len()
+            - rest
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                .len();
+        match comments.binary_search_by_key(&(at as u32), |c| c.span.start) {
+            Ok(index) => at = comments[index].span.end as usize,
+            Err(_) => return at,
+        }
+    }
+}
+
+impl<'a> Places<'a> {
+    pub fn new(source: &'a str, mutants: &[Mutant]) -> Self {
+        Places {
+            source,
+            comments: &[],
+            wanted: (mutants.iter())
+                .filter(|m| m.place == Place::Expression)
+                .map(|m| m.span)
+                .collect(),
+            around: HashMap::new(),
+            statements: HashMap::new(),
+            for_tests: HashMap::new(),
+            constructors: HashSet::new(),
+            cases: HashMap::new(),
+            above: Vec::new(),
+        }
+    }
+
+    /// Finds where the switch goes for the expression that the walk has just come to.
+    fn place(&mut self, span: Span) {
+        let above = &self.above;
+        let mut at = above.len() - 1;
+        while let Some(outer) = outside(above, at) {
+            at = outer;
+        }
+        let around = above[at].span();
+        self.around.insert(span, span_of(around));
+        if self.statements.contains_key(&span_of(around)) {
+            return;
+        }
+        let mut aparts = Vec::new();
+        for (index, kind) in above[..at].iter().enumerate().rev() {
+            let range = kind.span();
+            let (starts, ends) = (range.start == around.start, range.end == around.end);
+            if !starts && !ends {
+                break;
+            }
+            let before = starts && matches!(kind, AstKind::ExpressionStatement(_));
+            // It ends with its line, since a semicolon is part of it.
+            let after = ends && can_end_with_line(above, index);
+            if before || after {
+                aparts.push(Apart {
+                    span: span_of(range),
+                    before,
+                    after,
+                });
+            }
+        }
+        self.statements.insert(span_of(around), aparts);
+    }
+
+    fn parts(&self, statements: &[Statement<'_>]) -> Vec<Part> {
+        let mut parts = Vec::new();
+        for statement in statements {
+            let span = span_of(statement.span());
+            let Statement::VariableDeclaration(node) = statement else {
+                if !declares(statement) {
+                    parts.push(Part::Runs { start: span.start });
+                }
+                continue;
+            };
+            if node.kind.is_var() {
+                parts.push(Part::Runs { start: span.start });
+                continue;
+            }
+            for variable in &node.declarations {
+                // Making a function does nothing, and a switch would take its name.
+                let Some(value) = (variable.init.as_ref()).filter(|value| !takes_name(value))
+                else {
+                    continue;
+                };
+                parts.push(match instead_of_value(&variable.id) {
+                    Some(instead) if !node.kind.is_using() => Part::Value {
+                        value: span_of(value.span()),
+                        instead,
+                    },
+                    _ => Part::Fixed,
+                });
+            }
+            if !self.source[..span.end].ends_with(';') {
+                parts.push(Part::Unended { span });
+            }
+        }
+        parts
+    }
+
+    /// Where the second semicolon in the head of a `for` without a test is.
+    fn for_test(&self, node: &ForStatement<'_>) -> Option<usize> {
+        let after = |at: usize, what: &str| {
+            let start = code_from(self.source, self.comments, at);
+            self.source[start..].starts_with(what).then_some(start + 1)
+        };
+        let open = match &node.init {
+            Some(init) => init.span().end as usize,
+            None => after(node.span.start as usize + "for".len(), "(")?,
+        };
+        Some(after(after(open, ";")?, ";")? - 1)
+    }
+}
+
+fn can_end_with_line(above: &[AstKind<'_>], index: usize) -> bool {
+    match above[index] {
+        AstKind::ExpressionStatement(_)
+        | AstKind::ReturnStatement(_)
+        | AstKind::ThrowStatement(_)
+        | AstKind::PropertyDefinition(_)
+        | AstKind::AccessorProperty(_)
+        | AstKind::ExportDefaultDeclaration(_)
+        | AstKind::TSExportAssignment(_) => true,
+        // In the head of a loop it is no statement.
+        AstKind::VariableDeclaration(node) => !index.checked_sub(1).is_some_and(|up| {
+            let head = |body: &Statement<'_>| node.span.end <= body.span().start;
+            match above[up] {
+                AstKind::ForStatement(outer) => head(&outer.body),
+                AstKind::ForInStatement(outer) => head(&outer.body),
+                AstKind::ForOfStatement(outer) => head(&outer.body),
+                _ => false,
+            }
+        }),
+        _ => false,
+    }
+}
+
+/// The node around `above[at]` that a switch has to go around instead, because brackets around
+/// this one would change what it means.
+fn outside(above: &[AstKind<'_>], at: usize) -> Option<usize> {
+    let range = above[at].span();
+    let mut up = at.checked_sub(1)?;
+    // A `?.` that finds nothing skips the rest of the chain, which ends at a bracket.
+    if reaches_optional(above[at]) && goes_on(above[up], range) {
+        while !matches!(above[up], AstKind::ChainExpression(_)) {
+            up = up.checked_sub(1)?;
+        }
+        return Some(up);
+    }
+    // A template belongs to the tag before it.
+    if let (AstKind::TemplateLiteral(_), AstKind::TaggedTemplateExpression(outer)) =
+        (above[at], above[up])
+        && outer.quasi.span == range
+    {
+        return Some(up);
+    }
+    // A member that is called gives its object as `this`, and one that is deleted is gone.
+    if !is_member(above[at]) {
+        return None;
+    }
+    while matches!(
+        above[up],
+        AstKind::ParenthesizedExpression(_)
+            | AstKind::TSAsExpression(_)
+            | AstKind::TSSatisfiesExpression(_)
+            | AstKind::TSNonNullExpression(_)
+            | AstKind::TSTypeAssertion(_)
+            | AstKind::TSInstantiationExpression(_)
+    ) {
+        up = up.checked_sub(1)?;
+    }
+    let range = above[up + 1].span();
+    let uses = match above[up] {
+        AstKind::CallExpression(outer) => outer.callee.span() == range,
+        AstKind::TaggedTemplateExpression(outer) => outer.tag.span() == range,
+        AstKind::UnaryExpression(outer) => outer.operator == UnaryOperator::Delete,
+        _ => false,
+    };
+    uses.then_some(up)
+}
+
+/// Whether `outer` is the next link of a chain after the one at `range`.
+fn goes_on(outer: AstKind<'_>, range: Range) -> bool {
+    match outer {
+        AstKind::CallExpression(node) => node.callee.span() == range,
+        AstKind::StaticMemberExpression(node) => node.object.span() == range,
+        AstKind::ComputedMemberExpression(node) => node.object.span() == range,
+        AstKind::PrivateFieldExpression(node) => node.object.span() == range,
+        AstKind::TSNonNullExpression(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether this link of a chain, or one before it, is a `?.`.
+fn reaches_optional(kind: AstKind<'_>) -> bool {
+    let mut link = match kind {
+        AstKind::CallExpression(node) if !node.optional => &node.callee,
+        AstKind::StaticMemberExpression(node) if !node.optional => &node.object,
+        AstKind::ComputedMemberExpression(node) if !node.optional => &node.object,
+        AstKind::PrivateFieldExpression(node) if !node.optional => &node.object,
+        AstKind::TSNonNullExpression(node) => &node.expression,
+        AstKind::CallExpression(_)
+        | AstKind::StaticMemberExpression(_)
+        | AstKind::ComputedMemberExpression(_)
+        | AstKind::PrivateFieldExpression(_) => return true,
+        _ => return false,
+    };
+    loop {
+        link = match link {
+            Expression::CallExpression(node) if !node.optional => &node.callee,
+            Expression::StaticMemberExpression(node) if !node.optional => &node.object,
+            Expression::ComputedMemberExpression(node) if !node.optional => &node.object,
+            Expression::PrivateFieldExpression(node) if !node.optional => &node.object,
+            Expression::TSNonNullExpression(node) => &node.expression,
+            Expression::CallExpression(_)
+            | Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::PrivateFieldExpression(_) => return true,
+            _ => return false,
+        };
+    }
+}
+
+fn is_member(kind: AstKind<'_>) -> bool {
+    match kind {
+        AstKind::StaticMemberExpression(_)
+        | AstKind::ComputedMemberExpression(_)
+        | AstKind::PrivateFieldExpression(_) => true,
+        AstKind::ChainExpression(node) => match &node.expression {
+            ChainElement::CallExpression(_) => false,
+            ChainElement::TSNonNullExpression(node) => {
+                let inner = node.expression.get_inner_expression();
+                inner.is_member_expression()
+            }
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+fn is_expression(kind: AstKind<'_>) -> bool {
+    !matches!(
+        kind,
+        AstKind::Program(_)
+            | AstKind::ExpressionStatement(_)
+            | AstKind::FunctionBody(_)
+            | AstKind::Directive(_)
+    )
+}
+
+impl<'a> Visit<'a> for Places<'a> {
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        self.above.push(kind);
+        let span = span_of(kind.span());
+        // The first one is the outermost: a whole chain, and not its last link.
+        if is_expression(kind) && self.wanted.remove(&span) {
+            self.place(span);
+        }
+        match kind {
+            AstKind::Program(node) => self.comments = &node.comments,
+            AstKind::ForStatement(node) if node.test.is_none() => {
+                self.for_tests
+                    .extend(self.for_test(node).map(|at| (span, at)));
+            }
+            AstKind::MethodDefinition(node) if node.kind.is_constructor() => {
+                self.constructors.insert(span);
+            }
+            AstKind::SwitchStatement(node) => {
+                for (index, case) in node.cases.iter().enumerate() {
+                    let Some(first) = case.consequent.first() else {
+                        continue;
+                    };
+                    let declares = case.consequent.iter().any(declares);
+                    let case_of = Case {
+                        first: first.span().start as usize,
+                        is_last: index + 1 == node.cases.len(),
+                        parts: declares.then(|| self.parts(&case.consequent)),
+                    };
+                    self.cases.insert(span_of(case.span), case_of);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn leave_node(&mut self, _: AstKind<'a>) {
+        self.above.pop();
+    }
+}
+
+/// Whether a statement declares something that brackets around it would hide.
+fn declares(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::VariableDeclaration(node) => !node.kind.is_var(),
+        _ => statement.as_declaration().is_some(),
+    }
+}
+
+/// What a variable gets when the statement that gives it a value is skipped. Nothing for a
+/// pattern that would then fail or run code of its own.
+fn instead_of_value(pattern: &BindingPattern<'_>) -> Option<&'static str> {
+    let is_name = |pattern: &BindingPattern<'_>| pattern.is_binding_identifier();
+    match pattern {
+        BindingPattern::BindingIdentifier(_) => Some("void 0"),
+        BindingPattern::ObjectPattern(node) => (node.properties.iter())
+            .all(|property| property.key.as_expression().is_none() && is_name(&property.value))
+            .then_some("{}"),
+        BindingPattern::ArrayPattern(node) => (node.elements.iter())
+            .all(|element| element.as_binding_pattern().is_none_or(is_name))
+            .then_some("[]"),
+        _ => None,
+    }
+}
+
+/// Whether this gets its name from the variable it is the value of.
+fn takes_name(value: &Expression<'_>) -> bool {
+    match value.get_inner_expression() {
+        Expression::ArrowFunctionExpression(_) => true,
+        Expression::FunctionExpression(node) => node.id.is_none(),
+        Expression::ClassExpression(node) => node.id.is_none(),
+        _ => false,
+    }
+}

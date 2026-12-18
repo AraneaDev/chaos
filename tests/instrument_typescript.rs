@@ -1,0 +1,491 @@
+//! Runs instrumented source with real Node: with every switch off it does what the original
+//! does, and with one on it does what the change written by hand does.
+
+use chaos::find::{FindOptions, Found};
+use chaos::mutant::{Mutant, Place};
+use chaos::typescript::find::find_mutants;
+use chaos::typescript::instrument::{Instrumented, instrument};
+use serde_json::json;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+
+/// Reads the snippets from a file. Runs each version of each one in a scope of its own and
+/// compares what it logs, the value it ends with and the error it ends with.
+const COMPARE: &str = r#"
+const fs = require("node:fs"), vm = require("node:vm"), util = require("node:util");
+const { stripTypeScriptTypes } = require("node:module");
+process.removeAllListeners("warning");
+process.on("warning", () => {});
+process.on("unhandledRejection", () => {});
+
+function run(source, path, active, names) {
+  const log = [];
+  const show = (value) =>
+    util.types.isPromise(value) ? "a promise" : util.inspect(value, { depth: 6 });
+  const scope = vm.createContext({
+    log(...values) {
+      if (log.length < 200) log.push(values.map(show).join(" "));
+      else throw new RangeError("too much");
+    },
+  }, { microtaskMode: "afterEvaluate" });
+  const error = (e) => {
+    if (e && e.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") return "no end";
+    // What V8 prints for the code that was called differs when that has a switch.
+    return names ? String(e && e.name) : String(e);
+  };
+  scope.error = error;
+  if (active !== null) {
+    vm.runInContext(fs.readFileSync(__dirname + "/runtime.js", "utf8"), scope);
+    scope.__chaos.active = active;
+  }
+  if (path.endsWith("ts")) source = stripTypeScriptTypes(source, { mode: "transform" });
+  let end;
+  try {
+    const value = vm.runInContext(source, scope, { timeout: 150 });
+    // Only `eval` and the like see the value of a statement, and a removed one has none.
+    end = names ? "" : "value " + show(value);
+  } catch (e) {
+    end = "error " + error(e);
+  }
+  return { log, end, helper: scope.__chaos };
+}
+
+let count = 0, wrong = 0;
+const reached = {};
+for (const s of JSON.parse(fs.readFileSync(process.argv[2], "utf8"))) {
+  const same = (what, a, b) => {
+    const [x, y] = [a, b].map(({ log, end }) => [end, ...log].join("\n    "));
+    if (x === y) return;
+    wrong++;
+    console.log(`${s.name}: ${what}\n  ${x}\n  ${y}`);
+  };
+  const original = run(s.source, s.path, null, false);
+  if (!s.throws && original.end.startsWith("error")) {
+    wrong++;
+    console.log(`${s.name}: the snippet itself ends with ${original.end}`);
+  }
+  const off = run(s.switched, s.path, 0, false);
+  same("with every switch off", original, off);
+  reached[s.name] = [...off.helper.loading, ...off.helper.reached];
+  if (off.helper.depth !== 0 && !off.end.startsWith("error")) {
+    wrong++;
+    console.log(`${s.name}: still loading`);
+  }
+  for (const { id, text, what } of s.mutants) {
+    count++;
+    const on = run(s.switched, s.path, id, true);
+    same(what, run(text, s.path, null, true), on);
+    if (off.helper.loading.has(id) && !on.helper.loading.has(id)) {
+      wrong++;
+      console.log(`${s.name}: ${what} is not noted when it is on`);
+    }
+  }
+}
+console.log(JSON.stringify({ count, wrong, reached }));
+"#;
+
+const RUNTIME: &str = include_str!("../src/typescript/js/chaos_runtime.js");
+
+struct Snippet {
+    name: &'static str,
+    path: &'static str,
+    source: &'static str,
+}
+
+fn js(name: &'static str, source: &'static str) -> Snippet {
+    let path = "a.cjs";
+    Snippet { name, path, source }
+}
+
+fn ts(name: &'static str, source: &'static str) -> Snippet {
+    let path = "a.ts";
+    Snippet { name, path, source }
+}
+
+fn found(source: &str, path: &str) -> Found {
+    let options = FindOptions {
+        strings: true,
+        ..FindOptions::default()
+    };
+    find_mutants(source, Path::new(path), &options).unwrap()
+}
+
+fn instrumented(source: &str, path: &str) -> Instrumented {
+    instrument(source, Path::new(path), &found(source, path), "tok").unwrap()
+}
+
+/// The change as somebody would type it, with brackets around what has an operator.
+fn by_hand(source: &str, m: &Mutant) -> String {
+    let (before, after) = (&source[..m.span.start], &source[m.span.end..]);
+    let mut code = m.code().to_string();
+    // The line after it would go on with the new text, where it did not with the old.
+    if ["\n(", "\n[", "\n`"]
+        .iter()
+        .any(|line| after.starts_with(line))
+        && !code.ends_with(';')
+    {
+        code.push(';');
+    }
+    // What a line starts with in these snippets is a statement.
+    let starts = before.ends_with('\n') && !before.ends_with("?\n");
+    let space = if before.ends_with(char::is_alphabetic) {
+        " "
+    } else {
+        ""
+    };
+    let operator = !starts
+        && (code.contains([' ', '{']) || code.starts_with(['-', '+', '!']))
+        && !code.starts_with(['`', '"']);
+    if m.place == Place::Expression && operator && !code.contains("?.") && !code.contains("delete")
+    {
+        format!("{before}({code}){after}")
+    } else {
+        format!("{before}{space}{code}{after}")
+    }
+}
+
+fn node(folder: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("node")
+        .current_dir(folder)
+        .args(args)
+        .output()
+        .expect("node is installed")
+}
+
+/// Runs every mutant of every snippet both ways, and gives how many there were.
+fn compare(snippets: &[Snippet]) -> serde_json::Value {
+    let folder = TempDir::new().unwrap();
+    let cases: Vec<_> = snippets
+        .iter()
+        .map(|s| {
+            let found = found(s.source, s.path);
+            let made = instrument(s.source, Path::new(s.path), &found, "tok").unwrap();
+            assert_eq!(made.left_out, [], "{}", s.name);
+            let mutants: Vec<_> = (found.mutants.iter())
+                .map(|m| {
+                    let what = format!("{}:{} {} -> {}", m.line, m.column, m.original, m.code());
+                    json!({ "id": m.id, "text": by_hand(s.source, m), "what": what })
+                })
+                .collect();
+            json!({
+                "name": s.name,
+                "path": s.path,
+                "source": s.source,
+                "switched": made.source,
+                "throws": s.name.contains("throws"),
+                "mutants": mutants,
+            })
+        })
+        .collect();
+    std::fs::write(folder.path().join("runtime.js"), RUNTIME).unwrap();
+    std::fs::write(folder.path().join("compare.cjs"), COMPARE).unwrap();
+    let text = serde_json::to_string(&cases).unwrap();
+    std::fs::write(folder.path().join("cases.json"), text).unwrap();
+    let output = node(folder.path(), &["compare.cjs", "cases.json"]);
+    let out = String::from_utf8(output.stdout).unwrap();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{out}{error}");
+    let result: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+    assert_eq!(result["wrong"], 0, "{out}");
+    result
+}
+
+#[test]
+fn a_switch_does_what_the_change_does() {
+    let snippets = [
+        js(
+            "this",
+            "const o = { n: 2, f() { return this.n + 1; }, g() { return (() => this.n * 2)(); } }; log(o.f(), o.g());\nfunction F() { this.a = this.b || 3; } log(new F().a);",
+        ),
+        js(
+            "super",
+            "class A { c() { return 1; } get d() { return 4; } static s() { return 's'; } }\nclass B extends A { constructor() { super(); this.x = super.c() + 1; } c() { return super.c() + super.d; } static s() { return super.s() + 1; } }\nlog(new B().c(), new B().x, B.s());",
+        ),
+        js(
+            "super with fields",
+            "class A { constructor(a) { this.a = a; } }\nclass B extends A { #c = 2; b = 1 + 1; constructor(a) { super(a + 1); this.a += this.#c; } }\nlog(new B(3).a, new B(3).b);",
+        ),
+        js(
+            "await",
+            "const t = (v) => ({ then(r) { log('asked', v); r(v); } });\nasync function f(a) { const b = await t(a) + 1; if (await t(b) > 2) { await t(9); } return await t(b * 2); }\n(async () => { try { log(await f(1), await f(5)); for await (const x of [t(1), 2]) { log(x + 1); } } catch (e) { log(error(e)); } })();",
+        ),
+        js(
+            "yield",
+            "function* g(a) { const b = (yield a + 1) || 3; if (b > 2) { yield* [b, b - 1]; } const c = yield; return c ? 1 : 2; }\nconst i = g(1); log(i.next(), i.next(0), i.next(), i.next(), i.next(true), i.next()); log([...g(5)]);",
+        ),
+        js(
+            "async generator",
+            "async function* g(n) { while (n > 0) { yield n; n -= 1; } }\n(async () => { try { for await (const x of g(2)) { log(x); } } catch (e) { log(error(e)); } })();",
+        ),
+        js(
+            "delete",
+            "const o = { a: { b: 1, c: 2 }, n: null }; log(delete o?.a.b, o); log(delete o.n?.b.c); log(delete (o?.a).c, o); log(delete o.a?.[`b` + 1]);",
+        ),
+        js(
+            "typeof",
+            "log(typeof nothing, typeof nothing === 'undefined', typeof nothing !== 'undefined' ? nothing : 2); if (typeof nothing === 'undefined' || nothing) { log('x'); }",
+        ),
+        js(
+            "callee",
+            "const o = { n: 5, f() { return this === undefined ? 'none' : this.n; } };\nlog((o?.f)(), o?.f(), (o?.f)`a`, (o?.f)?.(), ((o?.f))().toFixed?.(1), (o?.['f'])()); const p = null; log(p?.f(), p?.f.g().h[1 + 1]);\nlog([3, 1, 2].slice().sort().map((x) => x + 1));",
+        ),
+        js(
+            "callee of a class",
+            "class A { #f() { return this.n; } n = 4; g(a) { return (a?.#f)() + a?.#f() + (a?.#f()); } } log(new A().g(new A()));",
+        ),
+        js(
+            "names",
+            "const f = () => 1, g = function () {}, h = class {}; let i, j; i ||= () => {}; j ??= class { static a = 1 }; const { k = () => 2, l = class {} } = {}; const o = { m: () => {}, n() {}, ['o' + 1]: () => {} };\nlog(f.name, g.name, h.name, i.name, j.name, k.name, l.name, o.m.name, o.n.name, o.o1.name); const r = () => () => 1, s = () => function () {}; log([r().name], [s().name]);\nfunction p(a, b = 1, ...c) { return a; } log(p.length, p.name, ((a, b) => a + b).length);",
+        ),
+        js(
+            "optional chains",
+            "const o = { a: { b: [1, { c: () => ({ d: 3 }) }] } }, n = null;\nlog(o?.a.b[1]?.c().d, n?.a.b.c(), o.x?.a.b.c, o.a?.b?.[0], o.x?.(1), n?.[log('no')].a, (n?.a)?.b, o.a?.b.slice(0, 1).length);\nlog(o.a?.b.filter((x) => x > 0).map((x) => x)?.length); log((o.a.b || n)?.slice(1)?.length.toFixed(1)); try { log((n?.a).b); } catch (e) { log(error(e)); }",
+        ),
+        js(
+            "tagged templates",
+            "const seen = []; const tag = (s, ...v) => { seen.push(s); return s.raw.join('|') + v.join(','); };\nconst o = { t(s, ...v) { return this === o && s.length + v.length; } };\nfor (const i of [1, 2]) { log(tag`a${i + 1}\\n\\unicode`, o.t`x${i}`, tag`b`.length); } log(seen[0] === seen[3], `a${1 + 1}b`, ``);",
+        ),
+        js(
+            "destructuring defaults",
+            "const { a = 1 + 1, b: { c = [1] } = {}, ...d } = { e: 1 }; log(a, c, d); let x, y; [x = 2 * 3, y = x > 1] = [undefined, null]; log(x, y); ({ x = { f: 1 }, y: y = !x } = {}); log(x, y);\nfunction f({ a = 1, b = a + 1 } = {}, c = a && b, [d = 3] = []) { return [a, b, c, d]; } const b = 0; log(f(), f({ a: 5 }), f({}, 1, [2]), f.length);",
+        ),
+        js(
+            "labels",
+            "outer: for (let i = 0; i < 4; i++) { for (let j = 0; ; j++) { if (j === 2) continue outer; if (i === 2) break outer; log(i, j); } }\nblock: { log('in'); if (typeof log === 'function') break block; log('never'); } a: b: for (const x of [1, 2, 3]) { if (x === 2) continue a; log(x); }",
+        ),
+        js(
+            "loops",
+            "let i = 0; while (i < 3) { i++; if (i === 2) continue; log(i); } do { i--; } while (i > 0); do log(i); while (i++ < 1)\nfor (;;) { if (i++ > 4) break; } for (let a = 1, b = ('x' in { x: 1 }); a < 3; a++) log(a, b); for (i = 0; ; ) { if (++i > 2) break; } log(i); const fs = []; for (let k = 0; ; k++) { if (k > 2) break; fs.push(() => k); } log(fs.map((f) => f()));",
+        ),
+        js(
+            "cases",
+            "function f(x) { switch (x) { case 1: log('one'); case 2: { log('two'); break; } case 3: case 4: log('four'); break; default: log('other'); case 5: log('five') } return x; }\nfor (const x of [1, 2, 3, 4, 5, 6]) log(f(x));",
+        ),
+        js(
+            "cases that declare",
+            "const t = (v) => (log('test', v), v); function f(x) { switch (x) { case t(1): let a = x + 1; log(a); break; case t(2): const b = 1; log(b); case t(3): function g() { return 'g'; } log(g()); break; case 4: class C {} log(typeof C); } return 'end'; }\nfor (const x of [1, 2, 3, 4, 5]) log(f(x)); switch (1) { case 1: let z = 1; default: log(typeof t); } switch (1) { default: let q = 1; log(q); }",
+        ),
+        js(
+            "cases that declare together",
+            "function f(x) { switch (x) { case 0: log(0); return; case 1: case 1 + 1: const a = x * 2; log(a); break; case 3: { if (x) throw 1; else { break } } case 4: let [b] = [x], { c, length: d } = 'e', f = () => {}\n  ;[1].map(log); log(b, c, d, f.name); case 6: let g = x++\n  default: log('d'); } }\nfor (const x of [0, 1, 2, 4, 5, 6]) log(f(x));",
+        ),
+        js(
+            "directives",
+            "'use strict'\n'use other'\nlog((function () { return this; })());\nfunction f() { 'use strict'; return this === undefined; } function g() { \"use strict\"\nlog(this); } g(); log(f());",
+        ),
+        js(
+            "no directive",
+            "function f() { return this === undefined; } log(f()); try { undeclared = 1; log(undeclared); } catch (e) { log(error(e)); }",
+        ),
+        js(
+            "no semicolons",
+            "let a = 1\nlet b = a++\n;[1].forEach((x) => log(x))\na = b\nlog(a) || log(b)\nlog(a) && log(b)\na++\nlog(a)\nlet i = a--\nlog(i)\nif (a) log(1)\nelse log(2)\nif (b) i++\nelse i--\nif (b)\n  i += 1\nelse\n  i -= 1\ndo a++\nwhile (a < 5)\nlog(a, i)\nconst f = () => i++\nlog(f()), f()\nclass C {\n  x = 1\n  y = a++\n  'm'() { return 1 }\n  z = 2\n  static 'n'() { return 2 }\n}\nlog(new C(), new C().m?.(), C.n?.())\nfunction g() {\n  return a++\n}\nlog(g(), a)",
+        ),
+        js(
+            "lines that end a statement",
+            "let i = 1\ni++\n[1, 2].forEach((x) => log(x))\nlet a = i++\n(function () { log('called') })()\na = i--\n`x`.split('').map((x) => log(x))\nconst f = () => i++\n(log)(i)\nclass A {\n  *z() { yield }\n  x = i++\n  ['y'] = 2\n}\nlog(new A(), f())\nfunction g() {\n  if (a) throw i++\n  [3].map(log)\n}\ntry { g() } catch (e) { log(e) }",
+        ),
+        js(
+            "words without a space",
+            "const f = (a) => { if (a)throw\"x\"; else[1].forEach(log); return\"b\" + a; }; log(f(0)); try { f(1); } catch (e) { log(e); } if (0) log(1); else(log)(2); for (const x of[1 + 1]) log(x); do[3].map(log); while (0) log(typeof[], void 0 || 1); switch (1) { case 1:log(1) }",
+        ),
+        js(
+            "blocks",
+            "function f(a) { if (a) { log('yes'); } else { log('no'); } if (a) if (a > 1) log('big'); else log('small'); try { if (a > 2) throw new Error('x'); } catch (e) { log(e.message); } finally { log('end'); } { let a = 5; log(a); } }\nf(0); f(1); f(2); f(3); class A { static a = 1; static { this.a = 2; log(this.a); } } log(A.a);",
+        ),
+        js(
+            "hoisting",
+            "log(f(), typeof g, v); { function g() { return 1; } log(g()); } function f() { return h(); function h() { return 'h'; } } var v = 1; { log(k()); function k() { return 2; } } log(typeof k);",
+        ),
+        js(
+            "assignments",
+            "let a = 5; a += 2; a -= 1; a *= 3; a <<= 1; a ||= 4; a &&= a - 1; let b = null; b ??= 7; const o = { x: 1 }; let n = 0; const k = () => (n++, 'x'); o[k()] += 5; o[k()]++; --o[k()]; log(a, b, o, n);",
+        ),
+        js(
+            "operators",
+            "const t = (v) => (log(v), v); log(t(1) + t(2) * t(3), t(0) || t(1) && t(2), (t(null) ?? t(3)) || 1, -t(1) - -t(2), !t(0), ~t(1), 2 ** 3 ** 1, t(1) < t(2) === true, 5 % 3, 1 << 2 >> 1, 'a' in { a: 1 }, 1n + 2n);",
+        ),
+        js(
+            "literals",
+            "log([1, [2, 3]], {}, { a: 1, ...{ b: 2 } }, [], /a+b/.test('aab'), 1 .toFixed(1), 1.5.toFixed(), new Array(2), Array(1, 2), new Array().length, 'x\\'y', [1, 2, 3].some((x) => x > 2), Math.min(1, 2), 'abc'.trim().startsWith('a')); const o = { 1: 2, 'b': 3, [1 + 1]: 4 }; log(o);",
+        ),
+        js(
+            "class keys",
+            "class A { 'a'() { return 1; } static 'b'() { return 2; } get 'c'() { return 3; } async 'd'() {} *'e'() { yield 1; } ['f']() { return 6; } } const p = A.prototype; log(Object.getOwnPropertyNames(p).sort(), Object.getOwnPropertyNames(A).sort());",
+        ),
+        js("throws", "log(1 + 1); null.x;"),
+        js("value at the end", "1 + 1; let a = 2; a * 4;"),
+        js(
+            "new",
+            "function F(a) { this.a = a; } const o = { f: F, g: () => F }; log(new F(1 + 1), new (o?.f)(2), new (o.g())(3), new o.f([1].length).a, new (class { b = 1 + 1 })().b);",
+        ),
+        js(
+            "regular expressions",
+            "const r = /a/g; let n = 0; while (r.test('aaa')) { if (n++ > 5) break; } log(n, 'a.b'.split(/\\./), new RegExp('^a').test('ba'), 'x1'.replace(/\\d/g, (d) => d + 1));",
+        ),
+        js(
+            "comments",
+            "const a = 1 // one\n  + 2 /* two\n  lines */ + 3; const f = (x) => x // if\n  && a || // or\n  `t\n  u${a}`; log(a, f(1), f(0), [ // first\n  1, // '\n  2\n].filter(function (x) {\n  // `\n  log(x)\n  return x > 1\n})); log(f // c\n  ?.(2));",
+        ),
+        ts(
+            "types",
+            "const a = [1, 2] as const; const b = ['x'] as string[]; let c: number | undefined = a[0]! + 1; const d = <number>c + 1; const e = { f: 1 } satisfies object; type T = typeof e; interface I { g(): T }\nfunction f<U extends I>(x: U | null, y?: number): asserts x is U { if (!x) { throw new Error('x'); } }\nf<I>({ g: () => e }); log(a, b, c, d, e, (c as any) > 1 ? <any>[1] : null);",
+        ),
+        ts(
+            "narrowing",
+            "type A = { kind: 'a'; n: number } | { kind: 'b'; s?: string }; const f = (a: A): unknown => { if (a.kind === 'a') { return a.n + 1; } return (a?.s)!.length + (a.s as string)!.slice(1)!.length; }; log(f({ kind: 'a', n: 1 }), f({ kind: 'b', s: 'xyz' })); const o: any = { p() { return this === o; } }; log((o?.p as any)(), (o?.p)!(), o?.p!());",
+        ),
+        ts(
+            "overloads",
+            "function f(a: string): string\nfunction f(a: number): number\nfunction f(a: any) { return a + a }\nlog(f(1), f('a'))\nconst g = (x: any) => x && ((): number => {\n  type Q = number\n  interface R { a: Q\n b: Q }\n  let q: R = { a: 1, b: 2 }\n  return q.a + q.b\n})()\nlog(g(1))\nabstract class C { abstract a(): void; 'b'?: number; c() { return 1 } }\nlog(new (class extends C { a() {} })().c())",
+        ),
+    ];
+    let result = compare(&snippets);
+    let count = result["count"].as_u64().unwrap();
+    assert!(count > 700, "{count}");
+    println!("{count} mutants compared");
+}
+
+/// Writes the files, runs the first one with `node` and gives what it prints.
+fn run(files: &[(&str, &str)]) -> String {
+    let folder = TempDir::new().unwrap();
+    for (name, text) in files {
+        std::fs::write(folder.path().join(name), text).unwrap();
+    }
+    let output = node(folder.path(), &[files[0].0]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{error}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn a_module_can_be_called_before_it_has_run() {
+    let a =
+        "import { b } from './b.mjs';\nexport function a(x) { return x + 1; }\nexport const c = b;";
+    let made = instrumented(a, "a.mjs");
+    let b = "import { a } from './a.mjs';\nexport const b = a(1);";
+    let main = "import { c } from './a.mjs'; import { b } from './b.mjs';
+        const h = globalThis.__chaos;
+        console.log(b, c, h.active, [...h.tokens], h.loading.size, h.reached.size, h.depth);";
+    let out = run(&[("m.mjs", main), ("a.mjs", &made.source), ("b.mjs", b)]);
+    // `b` is made while `a` waits for it, so nothing of `a` has started to load.
+    let count = made.switched.len();
+    assert_eq!(out, format!("2 2 0 [ 'tok' ] 0 {count} 0\n"));
+}
+
+#[test]
+fn a_module_and_a_script_note_what_is_reached_when() {
+    for (name, start, main) in [
+        ("a.cjs", "exports.f = ", "const { f } = require('./a.cjs');"),
+        ("a.mjs", "export const f = ", "import { f } from './a.mjs';"),
+        ("a.ts", "export const f = ", "import { f } from './a.ts';"),
+    ] {
+        let source = format!("{start}(a) => a > 1;\nlet b = [];\n");
+        let made = instrumented(&source, name);
+        let main = format!(
+            "{main} const h = globalThis.__chaos; const ids = (s) => [...s].join();
+            console.log(ids(h.loading), ids(h.take()));
+            f(1); f(2); console.log(ids(h.take()), ids(h.take())); f(1); console.log(ids(h.take()));
+            h.active = 1; console.log(f(5), f(1)); console.log(Object.keys(globalThis).includes('__chaos'));"
+        );
+        let mutants = found(&source, name).mutants;
+        let ids = |from: usize| {
+            let is_late = |id: u32| mutants[id as usize - 1].line == 1;
+            let ids = mutants
+                .iter()
+                .map(|m| m.id)
+                .filter(|id| is_late(*id) == (from == 1));
+            ids.map(|id| id.to_string()).collect::<Vec<_>>().join(",")
+        };
+        let main_name = if name == "a.cjs" { "m.cjs" } else { "m.mjs" };
+        let out = run(&[(main_name, &main), (name, &made.source)]);
+        assert_eq!(mutants[0].code(), "undefined");
+        let expected = format!(
+            "{} \n{} \n{}\nundefined undefined\nfalse\n",
+            ids(2),
+            ids(1),
+            ids(1)
+        );
+        assert_eq!(out, expected, "{name}");
+    }
+}
+
+/// As jest does it: the test and the file have a global scope that is not the one of the
+/// process, and the helper of the process is put into it.
+#[test]
+fn a_scope_of_its_own_uses_the_helper_it_is_given() {
+    let made = instrumented("const f = (a) => a + 1; result = f(1);", "a.js");
+    let main = "const vm = require('node:vm'), fs = require('node:fs');
+        const code = fs.readFileSync('a.js', 'utf8'), helper = fs.readFileSync('helper.js', 'utf8');
+        vm.runInThisContext(helper); const h = globalThis.__chaos; h.active = 3;
+        const inner = vm.createContext({ __chaos: h, result: 0 }); vm.runInContext(code, inner);
+        const alone = vm.createContext({ result: 0 }); vm.runInContext(code, alone);
+        console.log(inner.result, h.loading.size > 0, alone.result, alone.__chaos === h);";
+    let out = run(&[
+        ("m.cjs", main),
+        ("a.js", &made.source),
+        ("helper.js", RUNTIME),
+    ]);
+    assert_eq!(
+        found("const f = (a) => a + 1;", "a.js").mutants[2].code(),
+        "a * 1"
+    );
+    assert_eq!(out, "1 true 2 false\n");
+}
+
+#[test]
+fn names_of_the_file_itself_do_not_get_in_the_way() {
+    let source = "class Set { has(a) { return a > 1; } }\nclass Object {}\nconst Uint32Array = 1, __chaos_on = (a) => a;\nconsole.log(new Set().has(2), __chaos_on(3 + 1));";
+    let made = instrumented(source, "a.cjs");
+    assert!(made.source.contains("__chaos2_on("), "{}", made.source);
+    assert_eq!(run(&[("a.cjs", &made.source)]), "true 4\n");
+}
+
+#[test]
+fn an_error_has_the_line_of_the_original() {
+    let source = "#!/usr/bin/env node\n// About this file.\nconst a = [\n  1,\n  2 // two\n].map(\n  (x) => x\n    + 1);\n\nfunction f() {\n  if (a.length > 1 &&\n      a[0] === 2) {\n    throw new Error('x');\n  }\n}\ntry { f(); } catch (e) {\n  console.log(e.stack.match(/a.cjs:\\d+/g).slice(0, 2).join());\n}\n";
+    let made = instrumented(source, "a.cjs");
+    assert!(
+        made.source
+            .starts_with("#!/usr/bin/env node\n// @ts-nocheck // About this file.\n")
+    );
+    assert_eq!(run(&[("a.cjs", &made.source)]), "a.cjs:13,a.cjs:16\n");
+}
+
+/// More ids than the helper has room for at first.
+#[test]
+fn a_file_can_have_many_mutants() {
+    let source = format!("let n = 0;\n{}console.log(n);", "n += 1;\n".repeat(900));
+    let made = instrumented(&source, "a.cjs");
+    let count = made.switched.len();
+    assert!(count > 2048);
+    let code = format!(
+        "{}\nconsole.log(globalThis.__chaos.loading.size);",
+        made.source
+    );
+    assert_eq!(run(&[("a.cjs", &code)]), format!("900\n{count}\n"));
+}
+
+/// The file keeps what it has noted, so a new round, another mutant and a second file with
+/// more mutants must all make it forget that.
+#[test]
+fn what_is_noted_is_forgotten_when_it_has_to_be() {
+    let small = instrumented("exports.f = (a) => a > 1;", "a.cjs");
+    let source = format!("let n = 0;\n{}", "n += 1;\n".repeat(900));
+    let large = instrumented(&source, "b.cjs");
+    let main = "const { f } = require('./a.cjs'); const h = globalThis.__chaos;
+        const round = () => { f(1); f(2); return h.take().size; };
+        const before = round(), again = round(); h.active = 1; const on = f(5), off = (h.active = 0, f(5));
+        h.take(); require('./b.cjs'); console.log(before === again, before > 5, on, off);
+        h.active = 2; console.log(f(5), f(0), round() < before); h.active = 0; console.log(round() === before, f(5));";
+    let files = [
+        ("m.cjs", main),
+        ("a.cjs", &*small.source),
+        ("b.cjs", &*large.source),
+    ];
+    assert_eq!(
+        run(&files),
+        "true true undefined true\ntrue true true\ntrue true\n"
+    );
+}

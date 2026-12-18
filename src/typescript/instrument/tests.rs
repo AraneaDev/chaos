@@ -1,0 +1,197 @@
+use super::*;
+use crate::find::FindOptions;
+use crate::typescript::find::find_mutants;
+
+fn found(source: &str, path: &str) -> Found {
+    let options = FindOptions {
+        strings: true,
+        ..FindOptions::default()
+    };
+    find_mutants(source, Path::new(path), &options).unwrap()
+}
+
+fn made_from(source: &str, path: &str, found: &Found) -> Instrumented {
+    instrument(source, Path::new(path), found, "tok").unwrap()
+}
+
+fn made(source: &str, path: &str) -> Instrumented {
+    made_from(source, path, &found(source, path))
+}
+
+/// The file without what goes into every file.
+fn body(source: &str) -> String {
+    let made = made(source, "a.ts").source;
+    let start = made.rfind(".ask(a,a)}").unwrap() + ".ask(a,a)}".len();
+    let end = made.rfind(";var __chaos_loaded=").unwrap();
+    made[start..end].to_string()
+}
+
+/// Whether `new` is `old` with text put in, none of it a line end.
+fn only_adds(old: &str, new: &str) -> bool {
+    old.split('\n').count() == new.split('\n').count()
+        && old.split('\n').zip(new.split('\n')).all(|(old, new)| {
+            let mut rest = new.chars();
+            old.chars().all(|c| rest.any(|other| other == c))
+        })
+}
+
+fn reasons(source: &str) -> Vec<&'static str> {
+    let made = made(source, "a.tsx");
+    made.left_out.iter().map(|l| l.reason).collect()
+}
+
+#[test]
+fn a_place_asks_once_and_keeps_the_original_last() {
+    assert_eq!(
+        body("x = [1];"),
+        "x = (__chaos_on(1)?([]):([(__chaos_any(2,3)?__chaos_on(2)?(1 + 1):(1 - 1):(1))]));"
+    );
+}
+
+#[test]
+fn an_inner_mutant_stays_reachable_inside_the_original() {
+    let body = body("x = f(a * 2);");
+    let original = body.rsplit_once("(f(").unwrap().1;
+    assert!(original.contains("(a * ("), "{body}");
+    assert!(original.contains("2 + 1"), "{body}");
+}
+
+#[test]
+fn one_broken_mutant_costs_no_other() {
+    let source =
+        "const f = (a, b) => {\n  if (a > 1) { b = `x${a}`; }\n  g(b?.c);\n  return a && b;\n};\n";
+    let whole = made(source, "a.ts");
+    let count = whole.switched.len();
+    assert_eq!(whole.left_out, []);
+    for code in [")", "a +", "`", "/*", "1; 2", "${", "'", "if"] {
+        for broken in [
+            vec![1],
+            vec![count as u32],
+            vec![2, 3, 9],
+            (1..=count as u32).collect(),
+        ] {
+            let mut found = found(source, "a.ts");
+            for id in &broken {
+                found.mutants[*id as usize - 1].replacement = code.to_string();
+            }
+            let made = made_from(source, "a.ts", &found);
+            let left: Vec<u32> = made.left_out.iter().map(|l| l.id).collect();
+            // The text of some changes is not used: an emptied block is just skipped.
+            let unused = |id: &&u32| found.mutants[**id as usize - 1].mutator == Mutator::Block;
+            let expected: Vec<u32> = broken.iter().filter(|id| !unused(id)).copied().collect();
+            assert_eq!(left, expected, "{code}");
+            assert_eq!(made.switched.len() + left.len(), count);
+            let allocator = Allocator::default();
+            assert!(parse(&allocator, &made.source, Path::new("a.ts")).is_ok());
+            assert!(only_adds(source, &made.source));
+        }
+    }
+}
+
+#[test]
+fn every_line_stays_where_it_is() {
+    let source = "// first\nimport a from 'a';\n\nexport const f = async (x /* y */) => {\n  // what\n  const s = `a\n${x + 1}\n`;\n  for (;;) {\n    if (x && // one\n        s || !a) break;\n  }\n  return x?.b(\n    '𝒳' + 'é',\n    { c: [1], },\n  );\n};\n";
+    let jsx = "const A = (p) => (\n  <a b={p.c + 1} {...p.d}>\n    it's {p.e ? <b /> : 'no'} // 𝒳\n    {/* c */}\n    {p.f && (\n      <i>\n        text\n      </i>\n    )}\n  </a>\n);\n";
+    for (source, path) in [(source, "a.ts"), (jsx, "a.tsx"), (jsx, "a.js")] {
+        for start in ["", "\u{feff}", "#!/bin/node\n", "'use strict'\n"] {
+            let source = format!("{start}{source}");
+            for source in [source.replace('\n', "\r\n"), source] {
+                let made = made(&source, path);
+                assert_eq!(made.left_out, [], "{source}");
+                assert!(made.source.starts_with(start.trim_end()));
+                assert!(only_adds(&source, &made.source), "{}", made.source);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_type_check_is_off_where_a_line_has_room() {
+    let start = |source: &str| {
+        let made = made(source, "a.ts");
+        assert!(!made.is_type_checked(), "{source}");
+        assert_eq!(made.without_type_check(), made.source);
+        let at = made.source.find("// @ts-nocheck").unwrap();
+        let line = made.source[at..].lines().next().unwrap();
+        (at, line.to_string())
+    };
+    assert_eq!(start("\na;"), (0, "// @ts-nocheck".to_string()));
+    assert_eq!(start("\r\na;"), (0, "// @ts-nocheck".to_string()));
+    assert_eq!(start("// b\na;"), (0, "// @ts-nocheck // b".to_string()));
+    assert_eq!(start("/* b\n */\na;"), (8, "// @ts-nocheck".to_string()));
+    assert_eq!(
+        start("/* b\n */ // @ts-check\n'use strict';"),
+        (9, "// @ts-nocheck // @ts-check".to_string())
+    );
+    assert_eq!(
+        start("\n/// <reference types=\"b\" />\na;"),
+        (0, "// @ts-nocheck".to_string())
+    );
+    assert_eq!(start("#!b\n\na;"), (4, "// @ts-nocheck".to_string()));
+}
+
+#[test]
+fn a_file_that_starts_with_code_says_that_it_is_type_checked() {
+    for (source, start) in [
+        ("a;\n", ""),
+        ("/* b\n */ a;\n", ""),
+        ("/// <reference types=\"b\" />\na;", ""),
+        ("#!b\na;", "#!b\n"),
+        ("\u{feff}a;", "\u{feff}"),
+    ] {
+        let made = made(source, "a.ts");
+        assert!(made.is_type_checked());
+        assert!(!made.source.contains("@ts-nocheck"));
+        let without = made.without_type_check();
+        assert!(
+            without.starts_with(&format!("{start}// @ts-nocheck\n")),
+            "{without}"
+        );
+    }
+}
+
+#[test]
+fn a_file_without_code_still_tells_that_it_is_loaded() {
+    for source in ["", "// a", "#!a", "'use strict'", "/* a */\n", "#!a\n// b"] {
+        let made = made(source, "a.js");
+        let begins = made.source.find("begin(\"tok\")").unwrap();
+        let ends = made.source.rfind(".end()").unwrap();
+        assert!(begins < ends);
+        for line in made.source.lines().filter(|line| line.contains("begin(")) {
+            assert!(!line.starts_with("//") && !line.starts_with("#!"), "{line}");
+        }
+    }
+}
+
+#[test]
+fn what_cannot_hold_a_switch_says_why() {
+    assert_eq!(
+        reasons("class A { 'constructor'() { a(); } }"),
+        [CONSTRUCTOR]
+    );
+    assert!(reasons("x = a && b`c\nd`;").contains(&HAS_LINES));
+    assert_eq!(
+        reasons("switch (a) { case b: const { c: { d } } = e; f: 1; case g: }"),
+        [CASE_DECLARES]
+    );
+    let deep = format!("{}1{};", "a(".repeat(300), ")".repeat(300));
+    let reasons = reasons(&deep);
+    assert!(!reasons.is_empty() && reasons.iter().all(|r| *r == TOO_DEEP));
+}
+
+#[test]
+fn mutants_of_another_file_are_all_left_out() {
+    let other = found("x = a ? 1 : 2; if (b) { c(); }", "a.ts");
+    let made = made_from(
+        "a",
+        "a.ts",
+        &Found {
+            mutants: other.mutants[..3].to_vec(),
+            skipped: vec![],
+        },
+    );
+    assert!(made.left_out.iter().all(|l| l.reason == NOT_FOUND));
+    let refused = instrument("a +", Path::new("a.ts"), &other, "tok").unwrap_err();
+    assert_eq!(refused.len(), other.mutants.len());
+    assert_eq!(refused[0].reason, BREAKS_FILE);
+}
