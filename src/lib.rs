@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod cli;
 pub mod config;
+pub mod find;
 pub mod limits;
 pub mod mcp;
 pub mod mutant;
@@ -9,3 +10,4 @@ pub mod python;
 pub mod report;
 pub mod sandbox;
 pub mod schedule;
+pub mod stack;

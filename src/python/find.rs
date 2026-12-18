@@ -4,82 +4,22 @@
 //! before those of its children. A stable sort by start offset then gives the order
 //! "by start position, outer before inner", and ids follow that order.
 
-use super::parse::{NoStack, STACK_BYTES, on_stack};
+pub use super::parse::NoStack;
+use super::parse::STACK_BYTES;
+pub use crate::find::{FindError, FindOptions, Found, SyntaxFailure};
+use crate::find::{LineStarts, line_starts, normalise, numbered};
 use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
+use crate::stack::on_stack;
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
     self as ast, BoolOp, CmpOp, Expr, InterpolatedStringElement, Operator, Stmt, UnaryOp,
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
-use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::ops::RangeInclusive;
-
-#[derive(Debug, Clone)]
-pub struct FindOptions {
-    /// Also mutate string literals. Off by default because most string mutants are noise.
-    pub strings: bool,
-    /// Mutators that are switched off.
-    pub off: Vec<Mutator>,
-    /// Keep only mutants that start on these lines.
-    pub lines: Option<RangeInclusive<u32>>,
-    /// Marks a number that is the default value of a parameter as such, so the report
-    /// can say so. Every number is mutated either way.
-    pub number_defaults: bool,
-}
-
-impl Default for FindOptions {
-    /// What an audit uses when nothing is set.
-    fn default() -> Self {
-        FindOptions {
-            strings: false,
-            off: Vec::new(),
-            lines: None,
-            number_defaults: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyntaxFailure {
-    pub line: u32,
-    pub message: String,
-}
-
-impl std::fmt::Display for SyntaxFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "syntax error on line {}: {}", self.line, self.message)
-    }
-}
-
-impl std::error::Error for SyntaxFailure {}
-
-/// Why there are no mutants for a file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FindError {
-    Syntax(SyntaxFailure),
-    /// Says nothing about the file: this machine has no room for the thread that reads it.
-    NoStack(NoStack),
-}
-
-impl std::fmt::Display for FindError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FindError::Syntax(error) => error.fmt(f),
-            FindError::NoStack(error) => error.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for FindError {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Found {
-    pub mutants: Vec<Mutant>,
-    pub skipped: Vec<Skipped>,
-}
 
 pub fn find_mutants(source: &str, options: &FindOptions) -> Result<Found, FindError> {
     find_on_stack(STACK_BYTES, source, options)
@@ -346,24 +286,6 @@ struct Slot {
     same: Option<Operator>,
 }
 
-struct LineStarts(Vec<usize>);
-
-fn line_starts(source: &str) -> LineStarts {
-    let mut starts = vec![0];
-    starts.extend(source.match_indices('\n').map(|(i, _)| i + 1));
-    LineStarts(starts)
-}
-
-impl LineStarts {
-    /// 1-based line of a byte offset.
-    fn line_of(&self, offset: usize) -> u32 {
-        self.0.partition_point(|&start| start <= offset) as u32
-    }
-    fn start_of(&self, line: u32) -> usize {
-        self.0[line as usize - 1]
-    }
-}
-
 struct Finder<'a> {
     source: &'a str,
     tokens: &'a Tokens,
@@ -425,21 +347,8 @@ impl<'a> Finder<'a> {
     }
 
     fn finish(self) -> Found {
-        // Two mutants with the same span and replacement are one mutant. The first one
-        // in walk order is the outer one, so it wins. The ids of one span follow each other,
-        // which the switches count on.
-        let mut seen = HashSet::new();
-        let mut mutants: Vec<Mutant> = self
-            .mutants
-            .into_iter()
-            .filter(|m| seen.insert((m.span, m.replacement.clone())))
-            .collect();
-        mutants.sort_by_key(|m| (m.span.start, Reverse(m.span.end)));
-        for (index, mutant) in mutants.iter_mut().enumerate() {
-            mutant.id = index as u32 + 1;
-        }
         Found {
-            mutants,
+            mutants: numbered(self.mutants),
             skipped: self.skipped,
         }
     }
@@ -1781,11 +1690,6 @@ impl<'a> Visitor<'a> for Bindings {
         self.bind(name.as_str());
         visitor::walk_type_param(self, type_param);
     }
-}
-
-/// Runs of whitespace as one space.
-fn normalise(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn is_string_like(expr: &Expr) -> bool {

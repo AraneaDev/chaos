@@ -3,6 +3,8 @@
 //! and that cannot be caught. Source is checked for depth first, and work on a tree runs on
 //! a thread with a stack that is large enough for what is let through.
 
+pub use crate::stack::NoStack;
+use crate::stack::on_stack;
 use ruff_python_ast::ModModule;
 use ruff_python_parser::{Parsed, parse_module};
 
@@ -42,39 +44,11 @@ pub fn parse(source: &str) -> Result<Parsed<ModModule>, ParseFailure> {
     })
 }
 
-/// No thread with a stack large enough could be made.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NoStack;
-
-impl std::fmt::Display for NoStack {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "cannot start a thread with enough stack to read Python")
-    }
-}
-
-impl std::error::Error for NoStack {}
-
 /// Runs `work` on a thread with `STACK_BYTES` of stack and returns what it returns. There
 /// is no fallback to the current thread: its stack may be 2 MB, and deep source would
 /// overflow it.
 pub fn on_big_stack<R: Send>(work: impl FnOnce() -> R + Send) -> Result<R, NoStack> {
     on_stack(STACK_BYTES, work)
-}
-
-/// `on_big_stack` with another size, so that a failure can be tested.
-pub(super) fn on_stack<R: Send>(
-    bytes: usize,
-    work: impl FnOnce() -> R + Send,
-) -> Result<R, NoStack> {
-    std::thread::scope(|scope| {
-        let handle = std::thread::Builder::new()
-            .stack_size(bytes)
-            .spawn_scoped(scope, work)
-            .map_err(|_| NoStack)?;
-        Ok(handle
-            .join()
-            .unwrap_or_else(|payload| std::panic::resume_unwind(payload)))
-    })
 }
 
 fn line_of(source: &str, offset: usize) -> u32 {
