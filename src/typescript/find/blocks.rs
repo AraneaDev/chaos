@@ -17,9 +17,10 @@ pub(super) enum Around {
 fn has_to_call_super(constructor: &Function<'_>, class_gives_values: bool) -> bool {
     let parameter_fields = (constructor.params.items.iter())
         .any(|p| p.accessibility.is_some() || p.readonly || p.r#override);
-    if !class_gives_values && !parameter_fields {
-        return false;
-    }
+    (class_gives_values || parameter_fields) && calls_super(constructor)
+}
+
+pub(super) fn calls_super(constructor: &Function<'_>) -> bool {
     let mut search = SuperCall(false);
     if let Some(body) = &constructor.body {
         search.visit_function_body(body);

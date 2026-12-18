@@ -584,6 +584,9 @@ impl<'a> Visit<'a> for Finder<'_> {
         if !is_string(&it.source) {
             self.visit_expression(&it.source);
         }
+        if let Some(options) = it.options.as_ref().filter(|options| !is_string(options)) {
+            self.visit_expression(options);
+        }
     }
 
     fn visit_export_default_declaration(&mut self, it: &ExportDefaultDeclaration<'a>) {
@@ -624,6 +627,7 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_method_definition(&mut self, it: &MethodDefinition<'a>) {
         self.visit_decorators(&it.decorators);
+        self.method_text(it);
         self.visit_property_key(&it.key);
         self.name = key_name(&it.key);
         self.constructor(it);

@@ -138,7 +138,7 @@ fn keys_are_only_changed_when_they_are_worked_out() {
         ..FindOptions::default()
     };
     let src =
-        "var { 1: a, 'b': c } = d; ({ 'e': f, ['g']: h, 'i'() {} }); class J { 'k' = l; 'm'() {} }";
+        "var { 1: a, 'b': c } = d; ({ 'e': f, ['g']: h, 'i'() {} }); class J { 'k' = l; m() {} }";
     let found = all_with(src, "a.ts", &options);
     assert!(
         found.iter().all(|m| m.mutator == Mutator::Collection),

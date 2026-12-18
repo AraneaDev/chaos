@@ -44,7 +44,8 @@ pub enum Place {
     /// The span is an expression that can be replaced in place.
     Expression,
     /// The span is a whole simple statement: an augmented assignment or a `continue`. In
-    /// TypeScript `statement` can also be a block, or the `for` whose header is the span.
+    /// TypeScript `statement` can also be a block, the `for` whose header is the span, or the
+    /// method of a class whose name is the span, which is then a text.
     Statement { statement: Span },
     /// The span is a function body, in TypeScript with its braces. `insert_at` is where its first replaced statement starts.
     FunctionBody { insert_at: usize },

@@ -1,5 +1,6 @@
 //! What is written out in the source: `collection` and `string`.
 
+use super::blocks::calls_super;
 use super::*;
 
 /// Functions whose text is a name that the code looks something up by.
@@ -16,6 +17,16 @@ pub(super) fn takes_name(call: &CallExpression<'_>) -> bool {
 
 pub(super) fn is_string(expr: &Expression<'_>) -> bool {
     matches!(expr.without_parentheses(), Expression::StringLiteral(_))
+}
+
+/// What takes the place of a text.
+fn other_text(text: &StringLiteral<'_>) -> String {
+    let other = if text.value.is_empty() {
+        "\"chaos\""
+    } else {
+        "\"\""
+    };
+    other.to_string()
 }
 
 impl Finder<'_> {
@@ -51,13 +62,40 @@ impl Finder<'_> {
 
     pub(super) fn string(&mut self, node: &StringLiteral<'_>) {
         if self.options.strings {
-            let text = if node.value.is_empty() {
-                "\"chaos\""
-            } else {
-                "\"\""
-            };
-            self.emit(Mutator::String, node.span, text.to_string());
+            self.emit(Mutator::String, node.span, other_text(node));
         }
+    }
+
+    /// The text that names a method of a class, as Stryker does. The names of fields and of
+    /// what is in an object stay.
+    pub(super) fn method_text(&mut self, method: &MethodDefinition<'_>) {
+        let (text, computed) = match &method.key {
+            PropertyKey::StaticStringLiteral(text) => (text, false),
+            key => match key.as_expression().map(Expression::without_parentheses) {
+                Some(Expression::StringLiteral(text)) => (text, true),
+                _ => return,
+            },
+        };
+        // Under another name it is no constructor, and cannot call `super`.
+        let stays = method.kind.is_constructor() && calls_super(&method.value);
+        if !self.options.strings || method.value.body.is_none() || stays {
+            return;
+        }
+        if computed {
+            self.string(text);
+            return;
+        }
+        let place = Place::Statement {
+            statement: span_of(method.span),
+        };
+        let original = normalise(self.text(text.span));
+        self.emit_full(
+            Mutator::String,
+            text.span,
+            original,
+            other_text(text),
+            place,
+        );
     }
 
     pub(super) fn template(&mut self, node: &TemplateLiteral<'_>) {
@@ -181,5 +219,47 @@ mod tests {
             texts("a = require(b('c')); d = Symbol(`e`);", "a.ts").len(),
             2
         );
+    }
+
+    #[test]
+    fn the_options_of_an_import_are_changed() {
+        let src = "a = import('./a.json', { with: { type: 'json' } });";
+        assert_eq!(
+            made(src, Collection),
+            [
+                "1:24 { with: { type: 'json' } } -> {}",
+                "1:32 { type: 'json' } -> {}",
+            ]
+        );
+        assert_eq!(texts(src, "a.ts"), ["1:40 'json' -> \"\""]);
+        assert_eq!(
+            made("a = import('b', f(1 + 2));", Mutator::Arithmetic).len(),
+            5
+        );
+    }
+
+    #[test]
+    fn the_text_that_names_a_method_of_a_class_is_changed() {
+        assert_eq!(
+            texts(
+                "class A { 'b'() {} static get ''() { return c; } ['d']() {} }",
+                "a.ts"
+            ),
+            [
+                "1:11 'b' -> \"\"",
+                "1:31 '' -> \"chaos\"",
+                "1:51 'd' -> \"\"",
+            ]
+        );
+        // Fields, objects, what has no code, and a constructor that could not call `super`.
+        for src in [
+            "class A { 'b' = c; static 'd'; }",
+            "a = { 'b'() {}, get 'c'() { return d; } };",
+            "class A { 'b'(): void; 'c'?(): void; }",
+            "declare class A { 'b'(): void; }",
+            "class A extends B { 'constructor'() { super(); } }",
+        ] {
+            assert!(texts(src, "a.ts").is_empty(), "{src}");
+        }
     }
 }
