@@ -5,7 +5,7 @@ use super::*;
 /// Functions whose text is a name that the code looks something up by.
 const TAKES_NAME: [&str; 2] = ["require", "Symbol"];
 
-fn is_named(expr: &Expression<'_>, names: &[&str]) -> bool {
+pub(super) fn is_named(expr: &Expression<'_>, names: &[&str]) -> bool {
     matches!(expr.without_parentheses(), Expression::Identifier(name)
         if names.contains(&name.name.as_str()))
 }

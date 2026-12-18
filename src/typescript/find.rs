@@ -11,6 +11,7 @@ mod calls;
 mod conditions;
 mod literals;
 mod operators;
+mod regexes;
 #[cfg(test)]
 mod testing;
 
@@ -22,7 +23,7 @@ use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
 use blocks::{Around, gives_values};
 use conditions::{Role, Steps, is_signed_number};
-use literals::{is_string, takes_name};
+use literals::{is_named, is_string, takes_name};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -492,6 +493,7 @@ impl<'a> Visit<'a> for Finder<'_> {
         }
         self.call(it);
         self.array_call(it.span, "", &it.callee, &it.arguments);
+        self.regex_text(&it.callee, &it.arguments);
         self.operand(|this| this.visit_expression(&it.callee));
         if takes_name(it) {
             let others = (it.arguments.iter())
@@ -559,6 +561,7 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
         self.array_call(it.span, "new ", &it.callee, &it.arguments);
+        self.regex_text(&it.callee, &it.arguments);
         self.visit_expression(&it.callee);
         self.visit_arguments(&it.arguments);
     }
@@ -570,6 +573,10 @@ impl<'a> Visit<'a> for Finder<'_> {
     fn visit_template_literal(&mut self, it: &TemplateLiteral<'a>) {
         self.template(it);
         walk::walk_template_literal(self, it);
+    }
+
+    fn visit_reg_exp_literal(&mut self, it: &RegExpLiteral<'a>) {
+        self.regex_literal(it);
     }
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
