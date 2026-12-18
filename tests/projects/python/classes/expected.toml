@@ -41,6 +41,14 @@ mutator = "boundary"
 replacement = "quantity <= 1"
 outcome = "killed"
 
+# the pen has quantity 2 and now raises
+[[mutant]]
+file = "cart.py"
+line = 11
+mutator = "boundary"
+replacement = "quantity != 1"
+outcome = "killed"
+
 # quantity < 2 raises for the book
 [[mutant]]
 file = "cart.py"
@@ -128,6 +136,14 @@ line = 23
 mutator = "boundary"
 replacement = "amount >= self.FREE_SHIPPING"
 outcome = "survived"
+
+# 45 is not 50, so it is returned without shipping, not 50
+[[mutant]]
+file = "cart.py"
+line = 23
+mutator = "boundary"
+replacement = "amount != self.FREE_SHIPPING"
+outcome = "killed"
 
 # the 80 cart gives None
 [[mutant]]

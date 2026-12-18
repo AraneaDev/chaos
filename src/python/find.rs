@@ -550,17 +550,19 @@ impl<'a> Finder<'a> {
     fn compare(&mut self, expr: &Expr, node: &ast::ExprCompare) {
         let mut found = Vec::new();
         for (index, op) in node.ops.iter().enumerate() {
-            let (mutator, swap) = match op {
-                CmpOp::Lt => (Mutator::Boundary, "<="),
-                CmpOp::LtE => (Mutator::Boundary, "<"),
-                CmpOp::Gt => (Mutator::Boundary, ">="),
-                CmpOp::GtE => (Mutator::Boundary, ">"),
-                CmpOp::Eq => (Mutator::Equality, "!="),
-                CmpOp::NotEq => (Mutator::Equality, "=="),
-                CmpOp::Is => (Mutator::Equality, "is not"),
-                CmpOp::IsNot => (Mutator::Equality, "is"),
-                CmpOp::In => (Mutator::Equality, "not in"),
-                CmpOp::NotIn => (Mutator::Equality, "in"),
+            // An ordered comparison has a limit and a side. Tests can use the limit itself
+            // and never go past it, so the second change gives up the side: `>=` to `==`.
+            let (mutator, swaps): (Mutator, &[&str]) = match op {
+                CmpOp::Lt => (Mutator::Boundary, &["<=", "!="]),
+                CmpOp::LtE => (Mutator::Boundary, &["<", "=="]),
+                CmpOp::Gt => (Mutator::Boundary, &[">=", "!="]),
+                CmpOp::GtE => (Mutator::Boundary, &[">", "=="]),
+                CmpOp::Eq => (Mutator::Equality, &["!="]),
+                CmpOp::NotEq => (Mutator::Equality, &["=="]),
+                CmpOp::Is => (Mutator::Equality, &["is not"]),
+                CmpOp::IsNot => (Mutator::Equality, &["is"]),
+                CmpOp::In => (Mutator::Equality, &["not in"]),
+                CmpOp::NotIn => (Mutator::Equality, &["in"]),
             };
             let words: Vec<&str> = op.as_str().split(' ').collect();
             let (left, right) = (
@@ -570,8 +572,10 @@ impl<'a> Finder<'a> {
             let Some(at) = self.operator_between(left, right, &words) else {
                 continue;
             };
-            let replacement = self.splice(expr.range(), &[(at, swap.to_string())]);
-            found.push((mutator, replacement));
+            for swap in swaps {
+                let replacement = self.splice(expr.range(), &[(at, swap.to_string())]);
+                found.push((mutator, replacement));
+            }
         }
         // Among the mutants of one node, the Mutator order decides. The sort is stable,
         // so operators of the same family stay left to right.
@@ -1434,10 +1438,10 @@ mod tests {
     }
     #[test]
     fn comparison_in_if() {
-        // condition true, condition false, boundary, number
+        // condition true, condition false, boundary twice, number
         assert_eq!(
             kinds_on_line("if a < 3:\n    b()\n", 1),
-            [Condition, Condition, Boundary, Number]
+            [Condition, Condition, Boundary, Boundary, Number]
         );
     }
     #[test]
@@ -1580,10 +1584,22 @@ mod tests {
 
     #[test]
     fn boundary_operators_swap() {
-        let table = [("<", "<="), ("<=", "<"), (">", ">="), (">=", ">")];
-        for (op, want) in table {
-            let got = pairs(&format!("x = a {op} b\n"), Boundary);
-            assert_eq!(got, [pair(&format!("a {op} b"), &format!("a {want} b"))]);
+        // The limit itself moves to the other side, and then one whole side does.
+        let table = [
+            ("<", "<=", "!="),
+            ("<=", "<", "=="),
+            (">", ">=", "!="),
+            (">=", ">", "=="),
+        ];
+        for (op, limit, side) in table {
+            let original = format!("a {op} b");
+            assert_eq!(
+                pairs(&format!("x = a {op} b\n"), Boundary),
+                [
+                    pair(&original, &format!("a {limit} b")),
+                    pair(&original, &format!("a {side} b"))
+                ]
+            );
         }
     }
     #[test]
@@ -1614,18 +1630,23 @@ mod tests {
         assert_eq!(replacements("x = (a not\n in b)\n", Equality), ["a in b"]);
     }
     #[test]
-    fn comparison_chain_gives_one_mutant_per_operator() {
+    fn comparison_chain_changes_one_operator_at_a_time() {
         assert_eq!(
             pairs("x = a < b < c\n", Boundary),
             [
                 pair("a < b < c", "a <= b < c"),
-                pair("a < b < c", "a < b <= c")
+                pair("a < b < c", "a != b < c"),
+                pair("a < b < c", "a < b <= c"),
+                pair("a < b < c", "a < b != c")
             ]
         );
     }
     #[test]
-    fn mixed_chain_mutates_each_family_once() {
-        assert_eq!(replacements("x = a < b == c\n", Boundary), ["a <= b == c"]);
+    fn mixed_chain_mutates_each_family_by_its_own_rule() {
+        assert_eq!(
+            replacements("x = a < b == c\n", Boundary),
+            ["a <= b == c", "a != b == c"]
+        );
         assert_eq!(replacements("x = a < b == c\n", Equality), ["a < b != c"]);
     }
     #[test]
@@ -2351,13 +2372,13 @@ mod tests {
 
     #[test]
     fn same_start_orders_outer_first_then_by_mutator_within_a_node() {
-        // One comparison node gives a Boundary and an Equality mutant. The chain lists
+        // One comparison node gives Boundary and Equality mutants. The chain lists
         // its operators left to right, but the finder orders them by mutator.
         let order: Vec<Mutator> = all("x = a == b < c\n")
             .into_iter()
             .map(|m| m.mutator)
             .collect();
-        assert_eq!(order, [Boundary, Equality]);
+        assert_eq!(order, [Boundary, Boundary, Equality]);
         // Outer before inner wins over mutator order: Return is declared after Arithmetic.
         let order: Vec<Mutator> = all("def f(a, b):\n    x = a\n    return a + b\n")
             .into_iter()

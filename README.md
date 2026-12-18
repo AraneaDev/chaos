@@ -36,8 +36,8 @@ Example, on a small project:
 
 ```text
 $ chaos audit price.py
-price.py   score 81   11 mutants   0s
-9 caught, 0 timed out, 2 survived, 0 not reached by any test
+price.py   score 83   12 mutants   0s
+10 caught, 0 timed out, 2 survived, 0 not reached by any test
 String mutations are off.
 Used 1 test file.
 
@@ -103,6 +103,17 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `python` | The interpreter that runs the tests | see below |
 
 The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `exception`, `arithmetic`, `sign`, `call`, `decorator`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`.
+
+`boundary` changes a comparison with a limit in two ways, in a chained comparison one operator at a time:
+
+| Original | Limit moved to the other side | Equality instead of a side |
+|---|---|---|
+| `a < b` | `a <= b` | `a != b` |
+| `a <= b` | `a < b` | `a == b` |
+| `a > b` | `a >= b` | `a != b` |
+| `a >= b` | `a > b` | `a == b` |
+
+The first survives when no test uses the limit itself, the second when no test goes past it on the side that then no longer counts.
 
 `number` adds one to a number, so `0` becomes `1`, wherever it is code that runs. Numbers in type annotations, in a `Literal[...]` and in the value of a `TypeAlias` are types and are left alone; numbers in a `match` pattern cannot be switched there and are listed as skipped. A number that is a statement by itself, or whose value only counts as true or false and cannot turn with one added (`while 1:`, `not 4`, or a `0` that is the whole test of an `if`, which `condition` already makes true, unless `condition` is switched off), is left alone too.
 

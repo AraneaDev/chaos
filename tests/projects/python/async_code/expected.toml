@@ -105,6 +105,14 @@ mutator = "boundary"
 replacement = "sent > limit"
 outcome = "killed"
 
+# sent goes up by one and stops at the limit, so it never passes it
+[[mutant]]
+file = "stream.py"
+line = 19
+mutator = "boundary"
+replacement = "sent == limit"
+outcome = "survived"
+
 # the queue stays empty, qsize is 0
 [[mutant]]
 file = "stream.py"

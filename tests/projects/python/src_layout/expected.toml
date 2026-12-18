@@ -97,6 +97,14 @@ mutator = "boundary"
 replacement = "amount > FREE_FROM"
 outcome = "survived"
 
+# 150 is not the limit, so it pays 5 shipping, not 0
+[[mutant]]
+file = "src/shop/rates.py"
+line = 15
+mutator = "boundary"
+replacement = "amount == FREE_FROM"
+outcome = "killed"
+
 # free shipping gives None, not 0
 [[mutant]]
 file = "src/shop/rates.py"

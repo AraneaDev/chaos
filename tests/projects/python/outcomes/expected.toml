@@ -23,6 +23,14 @@ mutator = "boundary"
 replacement = "amount >= 100"
 outcome = "survived"
 
+# the only test uses 500, which is not 100 either
+[[mutant]]
+file = "price.py"
+line = 6
+mutator = "boundary"
+replacement = "amount != 100"
+outcome = "survived"
+
 [[mutant]]
 file = "price.py"
 line = 6

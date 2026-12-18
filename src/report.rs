@@ -68,8 +68,18 @@ fn hint_of(mutant: &Mutant) -> &'static str {
             "No test notices when this loop stops instead of going on with the next item."
         }
         (Mutator::Number, _) if mutant.default_value => "No test depends on this default value.",
+        (Mutator::Boundary, _) if became_equality(mutant) => {
+            "No test uses values on both sides of this limit."
+        }
         _ => hint(mutant.mutator),
     }
+}
+
+/// True for a comparison with a limit that became `==` or `!=`. A chain can hold one of
+/// those already, so it is the number of them that tells.
+fn became_equality(mutant: &Mutant) -> bool {
+    let equalities = |text: &str| text.matches("==").count() + text.matches("!=").count();
+    equalities(&mutant.replacement) > equalities(&mutant.original)
 }
 
 fn name(mutator: Mutator) -> &'static str {
@@ -632,6 +642,24 @@ mod tests {
             assert!(!hints.contains(&other));
         }
         assert!(hints.iter().all(|h| !h.contains('\u{2014}')));
+    }
+
+    #[test]
+    fn a_limit_that_became_an_equality_has_a_hint_of_its_own() {
+        let hint_for = |original: &str, replacement: &str| {
+            hint_of(&Mutant {
+                original: original.into(),
+                replacement: replacement.into(),
+                ..mutant(1, Mutator::Boundary, 1)
+            })
+        };
+        let exact = hint(Mutator::Boundary);
+        assert_eq!(hint_for("a > b", "a >= b"), exact);
+        assert_eq!(hint_for("a == b < c", "a == b <= c"), exact);
+        let sides = hint_for("a > b", "a != b");
+        assert_ne!(sides, exact);
+        assert_eq!(hint_for("a >= b", "a == b"), sides);
+        assert_eq!(hint_for("a == b < c", "a == b != c"), sides);
     }
 
     fn full() -> Report {

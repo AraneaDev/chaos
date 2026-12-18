@@ -452,7 +452,7 @@ fn switches_are_written_exactly() {
     let cases = [
         (
             "x = a < b\n",
-            "x = ((a <= b) if _chaos_rt.on(1) else (a < b))\n",
+            "x = ((a <= b) if _chaos_rt.on(1) else (a != b) if _chaos_rt.on(2) else (a < b))\n",
         ),
         (
             "if a:\n    pass\n",

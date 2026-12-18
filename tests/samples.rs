@@ -64,6 +64,14 @@ async fn loops_decorators_caught_types_and_signs_are_switched() {
     assert_eq!(audited.results.tests_used, 7);
 }
 
+/// The tests of this sample use each limit exactly and never go past it, which only the
+/// second change of a comparison shows.
+#[tokio::test]
+async fn limits_that_no_test_goes_past_survive() {
+    let audited = check("limits", "limits.py").await;
+    assert_eq!(audited.results.tests_used, 2);
+}
+
 #[tokio::test]
 async fn code_that_shares_its_line_is_listed_as_skipped() {
     let audited = check("shared_lines", "shared.py").await;

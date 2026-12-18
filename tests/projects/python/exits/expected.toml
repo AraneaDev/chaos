@@ -16,6 +16,14 @@ mutator = "boundary"
 replacement = "code >= 0"
 outcome = "killed"
 
+# the only test uses 0, which is not different from 0
+[[mutant]]
+file = "program.py"
+line = 6
+mutator = "boundary"
+replacement = "code != 0"
+outcome = "survived"
+
 [[mutant]]
 file = "program.py"
 line = 6
@@ -64,6 +72,14 @@ line = 12
 mutator = "boundary"
 replacement = "code >= 0"
 outcome = "killed"
+
+# the only test uses 0, which is not different from 0
+[[mutant]]
+file = "program.py"
+line = 12
+mutator = "boundary"
+replacement = "code != 0"
+outcome = "survived"
 
 [[mutant]]
 file = "program.py"

@@ -32,6 +32,14 @@ mutator = "boundary"
 replacement = "value <= 0"
 outcome = "survived"
 
+# every value is skipped, so the total is 0, not 4
+[[mutant]]
+file = "scan.py"
+line = 4
+mutator = "boundary"
+replacement = "value != 0"
+outcome = "killed"
+
 # `< 1` skips the same values: -2 and no other.
 [[mutant]]
 file = "scan.py"

@@ -1,0 +1,59 @@
+# Worked out by hand from the code and its tests. The comment on each row says why that
+# outcome follows. The tests use every limit exactly, and never a value past it. Only the
+# changes that give up the far side of a limit show that.
+
+# is_full(2, 3) is True
+[[mutant]]
+file = "limits.py"
+line = 2
+mutator = "return"
+replacement = "not (current >= limit)"
+outcome = "killed"
+
+# is_full(3, 3) is False
+[[mutant]]
+file = "limits.py"
+line = 2
+mutator = "boundary"
+replacement = "current > limit"
+outcome = "killed"
+
+# no test goes above the limit
+[[mutant]]
+file = "limits.py"
+line = 2
+mutator = "boundary"
+replacement = "current == limit"
+outcome = "survived"
+
+# has_left(0) is True
+[[mutant]]
+file = "limits.py"
+line = 6
+mutator = "return"
+replacement = "not (remaining > 0)"
+outcome = "killed"
+
+# has_left(0) is True
+[[mutant]]
+file = "limits.py"
+line = 6
+mutator = "boundary"
+replacement = "remaining >= 0"
+outcome = "killed"
+
+# no test goes below zero
+[[mutant]]
+file = "limits.py"
+line = 6
+mutator = "boundary"
+replacement = "remaining != 0"
+outcome = "survived"
+
+# has_left(1) is False
+[[mutant]]
+file = "limits.py"
+line = 6
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
