@@ -142,7 +142,7 @@ Left out altogether:
 
 - Annotations, `Literal[...]`, the value of a `TypeAlias` and what stands under `if TYPE_CHECKING:` are types, not code that runs. So are the `*` and `/` in a signature and a `|` between types.
 - A `print`, a `warnings.warn` and a call on a logger are never left out by `call`, and their texts are never changed. What they work out is changed like any other code. The same holds for the names in `__all__`.
-- Places that cannot hold a switch: `match` patterns, `{x=}` fields of f-strings, template strings, statements that share a line, `break` and `continue` in a `finally` block, and code nested too deeply for Python. The report counts them as skipped.
+- Places that cannot hold a switch: `match` patterns, `{x=}` fields of f-strings, template strings, statements that share a line, `break` and `continue` in a `finally` block, and code nested too deeply for Python. The report counts them as skipped. All changes share one copy of the file, so before any test runs Chaos has your Python compile that copy, and a change it does not take is skipped as well.
 
 `logic` also swaps `any` and `all`, and `min` and `max`, when they are the built-ins and not a name the file defines itself. In a chain of three or more it changes each `and` or `or` by itself and all of them at once. `branch` also turns `continue` and `break` into each other, except on a line shared with other code and in a `finally` block.
 

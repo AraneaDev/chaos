@@ -3,15 +3,16 @@
 //! The syntax tree is only used to find positions. The output is the source text itself
 //! with text inserted, so formatting, comments and unusual syntax survive.
 
+use super::compiler::Compiler;
 use super::find::is_string_statement;
-use super::parse::{NoStack, on_big_stack};
+use super::parse::{NoStack, is_broken, on_big_stack};
 use crate::mutant::{Mutant, Mutator, Place, Span};
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, InterpolatedStringElement, Stmt, StringFlags};
 use ruff_text_size::{Ranged, TextRange};
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -34,6 +35,7 @@ pub struct LeftOut {
 const TEMPLATE_STRING: &str = "inside a template string, which keeps its source text";
 const OLD_F_STRING: &str = "cannot be written inside an f-string before Python 3.12";
 const TOO_DEEP: &str = "nested too deeply for Python";
+const NOT_VALID: &str = "its change is not valid Python here";
 
 /// Python refuses more than 200 open brackets. The rest is room for guards, which add one.
 const MAX_BRACKETS: usize = 190;
@@ -41,6 +43,9 @@ const MAX_BRACKETS: usize = 190;
 const SWITCH_BRACKETS: usize = 2;
 
 /// Puts `mutants` into `source`. Both must come from the same `find_mutants` call.
+///
+/// All mutants share one file, so one that breaks it would cost the whole audit. The result is
+/// therefore parsed again, and a mutant without which it is valid is left out.
 ///
 /// Gives an error when no thread with enough stack for the work can be made.
 ///
@@ -53,17 +58,121 @@ pub fn instrument(
     token: &str,
     runtime_dir: &Path,
 ) -> Result<Instrumented, NoStack> {
-    on_big_stack(|| instrument_in(source, mutants, token, runtime_dir))
+    on_big_stack(|| {
+        let written = write(source, mutants, &[], token, runtime_dir);
+        leave_out_broken(written, mutants, |left_out| {
+            write(source, mutants, left_out, token, runtime_dir)
+        })
+    })
 }
 
-fn instrument_in(
+/// The same, and then also has the interpreter of the project compile the result: that knows
+/// rules that the parser does not, and those of its own version.
+pub fn instrument_for(
+    compiler: Option<Compiler>,
     source: &str,
     mutants: &[Mutant],
     token: &str,
     runtime_dir: &Path,
+) -> Result<Instrumented, NoStack> {
+    let written = instrument(source, mutants, token, runtime_dir)?;
+    let Some(mut compiler) = compiler else {
+        return Ok(written);
+    };
+    // When it does not take the original either, no mutant is to blame.
+    if compiler.accepts(&written.source) || !compiler.accepts(source) {
+        return Ok(written);
+    }
+    on_big_stack(|| {
+        leave_out(
+            written,
+            mutants,
+            |left_out| write(source, mutants, left_out, token, runtime_dir),
+            |text| compiler.accepts(text),
+        )
+    })
+}
+
+/// Writes the file once more, for another copy of the project, without what was left out of
+/// the first one.
+pub fn instrument_again(
+    source: &str,
+    mutants: &[Mutant],
+    left_out: &[LeftOut],
+    token: &str,
+    runtime_dir: &Path,
+) -> Result<Instrumented, NoStack> {
+    on_big_stack(|| write(source, mutants, left_out, token, runtime_dir))
+}
+
+fn leave_out_broken(
+    written: Instrumented,
+    mutants: &[Mutant],
+    write: impl Fn(&[LeftOut]) -> Instrumented,
+) -> Instrumented {
+    if !is_broken(&written.source) {
+        return written;
+    }
+    leave_out(written, mutants, write, |text| !is_broken(text))
+}
+
+/// Leaves out the mutants that make `written` not valid. They are put in by halves, so a few
+/// bad ones among many are found in a few steps, and what is in the file is valid all along.
+fn leave_out(
+    written: Instrumented,
+    mutants: &[Mutant],
+    write: impl Fn(&[LeftOut]) -> Instrumented,
+    mut valid: impl FnMut(&str) -> bool,
+) -> Instrumented {
+    let known: HashSet<u32> = written.left_out.iter().map(|l| l.id).collect();
+    let ids: Vec<u32> = (mutants.iter().map(|m| m.id))
+        .filter(|id| !known.contains(id))
+        .collect();
+    let without = |out: &HashSet<u32>| {
+        let new = ids.iter().filter(|id| out.contains(id));
+        let mut left_out = written.left_out.clone();
+        left_out.extend(new.map(|&id| LeftOut {
+            id,
+            reason: NOT_VALID,
+        }));
+        left_out.sort_by_key(|l| l.id);
+        write(&left_out)
+    };
+    let mut out: HashSet<u32> = ids.iter().copied().collect();
+    let mut best = without(&out);
+    if !valid(&best.source) {
+        return written;
+    }
+    let mut to_try = vec![&ids[..]];
+    while let Some(part) = to_try.pop() {
+        let fewer: HashSet<u32> = (out.iter().copied())
+            .filter(|id| !part.contains(id))
+            .collect();
+        let result = without(&fewer);
+        if valid(&result.source) {
+            (out, best) = (fewer, result);
+        } else if part.len() > 1 {
+            let (first, second) = part.split_at(part.len() / 2);
+            to_try.extend([second, first]);
+        }
+    }
+    best
+}
+
+/// Writes the file with every mutant that is not in `left_out` and that can be written.
+fn write(
+    source: &str,
+    mutants: &[Mutant],
+    left_out: &[LeftOut],
+    token: &str,
+    runtime_dir: &Path,
 ) -> Instrumented {
     let parsed = crate::python::parse::parse(source).expect("find_mutants has parsed this source");
-    let (chains, left_out) = expression_chains(source, mutants, parsed.suite(), parsed.tokens());
+    let out: HashSet<u32> = left_out.iter().map(|l| l.id).collect();
+    let mutants: Vec<&Mutant> = mutants.iter().filter(|m| !out.contains(&m.id)).collect();
+    let (chains, unwritten) = expression_chains(source, &mutants, parsed.suite(), parsed.tokens());
+    let mut left_out = [left_out, &unwritten].concat();
+    left_out.sort_by_key(|l| l.id);
 
     let header = format!(
         "import sys as _chaos_sys; _chaos_sys.path.append({})\n\
@@ -72,7 +181,7 @@ fn instrument_in(
         python_literal(token.as_bytes()),
     );
     let mut edits = vec![header_edit(source, parsed.suite(), parsed.tokens(), header)];
-    edits.extend(mutants.iter().filter_map(|m| statement_edit(source, m)));
+    edits.extend(mutants.iter().filter_map(|&m| statement_edit(source, m)));
     edits.extend(chains.into_iter().map(|(span, chain)| switch(span, &chain)));
     edits.sort_by_key(|e| (e.span.start, e.layer, Reverse(e.span.end)));
 
@@ -114,12 +223,12 @@ type Chains<'a> = Vec<(Span, Vec<&'a Mutant>)>;
 /// cannot be written.
 fn expression_chains<'a>(
     source: &str,
-    mutants: &'a [Mutant],
+    mutants: &[&'a Mutant],
     suite: &[Stmt],
     tokens: &Tokens,
 ) -> (Chains<'a>, Vec<LeftOut>) {
     let mut by_span: BTreeMap<(usize, Reverse<usize>), Vec<&Mutant>> = BTreeMap::new();
-    for m in mutants.iter().filter(|m| m.place == Place::Expression) {
+    for &m in mutants.iter().filter(|m| m.place == Place::Expression) {
         let key = (m.span.start, Reverse(m.span.end));
         by_span.entry(key).or_default().push(m);
     }
@@ -219,7 +328,7 @@ fn statement_edit(source: &str, m: &Mutant) -> Option<Edit> {
         } => Edit {
             span: guard,
             layer: Layer::Guard,
-            open: vec![format!("not _chaos_rt.on({id}) and (")],
+            open: vec![format!(" not _chaos_rt.on({id}) and (")],
             close: vec![")".to_string()],
         },
         Place::MatchCase { guard: None, colon } => Edit {

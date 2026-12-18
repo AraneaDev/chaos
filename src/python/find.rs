@@ -461,7 +461,8 @@ impl<'a> Finder<'a> {
     }
 
     /// The text of `range` with `edits` applied and comments removed. A comment would
-    /// swallow the closing parenthesis the replacement is later wrapped in.
+    /// swallow the closing parenthesis the replacement is later wrapped in. Python needs no
+    /// spaces in `a==b` and does in `a is b`, so words that would run together get one.
     fn splice(&self, range: TextRange, edits: &[(TextRange, String)]) -> String {
         let mut changes: Vec<(TextRange, &str)> =
             edits.iter().map(|(r, text)| (*r, text.as_str())).collect();
@@ -483,11 +484,11 @@ impl<'a> Finder<'a> {
         let mut out = String::new();
         let mut at = range.start();
         for (r, text) in changes {
-            out.push_str(self.text(TextRange::new(at, r.start())));
-            out.push_str(text);
+            push_apart(&mut out, self.text(TextRange::new(at, r.start())));
+            push_apart(&mut out, text);
             at = r.end();
         }
-        out.push_str(self.text(TextRange::new(at, range.end())));
+        push_apart(&mut out, self.text(TextRange::new(at, range.end())));
         out
     }
 
@@ -1594,6 +1595,17 @@ fn comparisons_for(op: CmpOp, left: &Expr, right: &Expr) -> Vec<&'static str> {
         .collect()
 }
 
+/// Adds `text`, after a space when Python would read the two sides as one word. A quote
+/// behind a word can make that word the prefix of a string, and `1.is` reads as a number.
+fn push_apart(out: &mut String, text: &str) {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || !c.is_ascii();
+    let runs_on = out.ends_with(|c| word(c) || c == '.');
+    if runs_on && text.starts_with(|c| word(c) || matches!(c, '"' | '\'')) {
+        out.push(' ');
+    }
+    out.push_str(text);
+}
+
 /// Whether Python can work out this operand of `is` while it compiles, and then warns about
 /// it. Anything but the shapes that cannot be a constant counts.
 fn warns_after_is(expr: &Expr) -> bool {
@@ -1607,7 +1619,10 @@ fn warns_after_is(expr: &Expr) -> bool {
         | Expr::Call(_)
         | Expr::List(_)
         | Expr::Dict(_)
-        | Expr::Set(_) => false,
+        | Expr::Set(_)
+        // Without brackets of its own a `yield` cannot be an argument.
+        | Expr::Yield(_)
+        | Expr::YieldFrom(_) => false,
         _ => true,
     }
 }

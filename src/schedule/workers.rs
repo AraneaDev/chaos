@@ -9,7 +9,7 @@ use super::warm;
 use super::{Board, Failure, Progress, reason};
 use crate::limits::{must_stop_one, worker_count};
 use crate::mutant::Outcome;
-use crate::python::instrument::{Instrumented, instrument};
+use crate::python::instrument::{Instrumented, instrument_again};
 use crate::sandbox::{Made, Sandbox};
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -146,7 +146,9 @@ async fn copy(env: &Env<'_>, count: usize) -> Result<Vec<(Sandbox, Instrumented)
         }
         let ctx = env.ctx;
         let runtime = sandbox.runtime_dir();
-        if let Ok(source) = instrument(ctx.source, ctx.mutants, ctx.token, runtime) {
+        let left_out = &ctx.instrumented.left_out;
+        if let Ok(source) = instrument_again(ctx.source, ctx.mutants, left_out, ctx.token, runtime)
+        {
             made.push((sandbox, source));
         }
     }
