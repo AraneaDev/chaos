@@ -659,6 +659,11 @@ impl<'a> Finder<'a> {
             self.emit(Mutator::Condition, test.range(), "True".to_string());
         }
         self.emit(Mutator::Condition, test.range(), "False".to_string());
+        self.turned_around(test);
+    }
+
+    /// The test with a `not` typed in front of it.
+    fn turned_around(&mut self, test: &Expr) {
         if self.needs_not(test) {
             let text = self.splice(test.range(), &[]);
             let loose = matches!(
@@ -1527,6 +1532,8 @@ impl<'a> Visitor<'a> for Finder<'a> {
         self.while_skipping(IN_PATTERN, |this| this.visit_pattern(&case.pattern));
         if let Some(guard) = &case.guard {
             self.truth_only(guard, Constants::default());
+            // That it is never true is what "never matches" does.
+            self.turned_around(guard);
             self.visit_expr(guard);
         }
         self.visit_body(&case.body);
@@ -3111,6 +3118,24 @@ mod tests {
                 colon
             }
         );
+    }
+    #[test]
+    fn a_guard_is_turned_around_and_nothing_else() {
+        for (guard, negated) in [
+            ("a", "not a"),
+            ("a or b", "not a or b"),
+            ("(a or b)", "not (a or b)"),
+            ("a < b", "not a < b"),
+        ] {
+            let src = format!("match x:\n    case [1, *_] if {guard}:\n        pass\n");
+            // "never matches" is the same as a guard that is never true.
+            assert_eq!(replacements(&src, Condition), [negated], "{src}");
+        }
+        // Another change already turns these around.
+        for guard in ["a == b", "not a", "1"] {
+            let src = format!("match x:\n    case y if {guard}:\n        pass\n");
+            assert!(none(&src, Condition), "{src}");
+        }
     }
     #[test]
     fn expressions_in_patterns_are_skipped() {

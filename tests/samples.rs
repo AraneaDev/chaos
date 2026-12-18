@@ -80,6 +80,12 @@ async fn asserts_guards_and_broad_handlers_are_changed_too() {
     check("leftovers", "desk.py").await;
 }
 
+/// A `not` in front of a guard, with tests that do not notice it.
+#[tokio::test]
+async fn changes_that_seem_to_break_everything_are_made_too() {
+    check("unnoticed", "inbox.py").await;
+}
+
 #[tokio::test]
 async fn code_that_shares_its_line_is_listed_as_skipped() {
     let audited = check("shared_lines", "shared.py").await;

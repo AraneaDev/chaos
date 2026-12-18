@@ -555,7 +555,7 @@ fn switches_are_written_exactly() {
         ),
         (
             "match v:\n    case X:\n        pass\n    case Y if g:\n        pass\n",
-            "match v:\n    case X if not _chaos_rt.on(1):\n        pass\n    case Y if  not _chaos_rt.on(2) and (g):\n        pass\n",
+            "match v:\n    case X if not _chaos_rt.on(1):\n        pass\n    case Y if  not _chaos_rt.on(2) and (((g) if _chaos_rt.none(3, 3) else (not g))):\n        pass\n",
         ),
         (
             "x = a and (b or c)\n",

@@ -1,0 +1,51 @@
+# Worked out by hand from the code and its tests. The comment on each row says why that
+# outcome follows. Each function has a change that is easy to take for one that every test
+# notices, with tests that do not.
+
+# with both, not urgent or paid is paid, and with only paid it stays true
+[[mutant]]
+file = "inbox.py"
+line = 3
+mutator = "condition"
+replacement = "not urgent or paid"
+outcome = "survived"
+
+# test_folder: AssertionError: assert 'back' == 'front'
+[[mutant]]
+file = "inbox.py"
+line = 3
+mutator = "branch"
+replacement = "never matches"
+outcome = "killed"
+
+# test_folder: AssertionError: assert 'back' == 'front'
+[[mutant]]
+file = "inbox.py"
+line = 3
+mutator = "logic"
+replacement = "urgent and paid"
+outcome = "killed"
+
+# test_folder: AssertionError: assert None == 'front'
+[[mutant]]
+file = "inbox.py"
+line = 2
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# test_folder: AssertionError: assert None == 'front'
+[[mutant]]
+file = "inbox.py"
+line = 4
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# test_folder: AssertionError: assert None == 'back'
+[[mutant]]
+file = "inbox.py"
+line = 5
+mutator = "return"
+replacement = "None"
+outcome = "killed"
