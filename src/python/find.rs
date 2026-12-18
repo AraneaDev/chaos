@@ -884,6 +884,15 @@ impl<'a> Visitor<'a> for Finder<'a> {
                     let replacement = self.splice(node.operand.range(), &[]);
                     self.emit(Mutator::Logic, expr.range(), replacement);
                 }
+                // A minus before a number is the number's own business.
+                let named = matches!(
+                    &*node.operand,
+                    Expr::Name(_) | Expr::Attribute(_) | Expr::Call(_)
+                );
+                if node.op == UnaryOp::USub && named {
+                    let replacement = self.splice(node.operand.range(), &[]);
+                    self.emit(Mutator::Sign, expr.range(), replacement);
+                }
                 visitor::walk_expr(self, expr);
             }
             Expr::Compare(node) => {
@@ -1253,7 +1262,7 @@ mod tests {
     use Mutator::String as Text;
     use Mutator::{
         Arithmetic, Assignment, Block, Boolean, Boundary, Branch, Call, Collection, Condition,
-        Decorator, Equality, Exception, Logic, Loop, Number, Return,
+        Decorator, Equality, Exception, Logic, Loop, Number, Return, Sign,
     };
     use ruff_python_ast::Expr;
 
@@ -1760,6 +1769,26 @@ mod tests {
         let src = "def f():\n    try:\n        g()\n    except* ValueError:\n        pass\n";
         assert_eq!(pairs(src, Exception), [pair("ValueError", never())]);
         assert_eq!(function_of(src, Exception), "f");
+    }
+
+    // Signs.
+
+    #[test]
+    fn a_minus_before_a_name_or_a_call_is_dropped() {
+        let src = "y = -x\nz = -self.rate\nw = -abs(v)\n";
+        assert_eq!(
+            pairs(src, Sign),
+            [
+                pair("-x", "x"),
+                pair("-self.rate", "self.rate"),
+                pair("-abs(v)", "abs(v)")
+            ]
+        );
+    }
+    #[test]
+    fn a_minus_before_anything_else_is_left_alone() {
+        let src = "y = -1\nz = -(a + b)\nw = -a[0]\nv = +x\n";
+        assert!(none(src, Sign));
     }
 
     // Return, call and block.

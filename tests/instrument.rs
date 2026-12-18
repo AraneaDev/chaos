@@ -421,6 +421,15 @@ fn a_switched_handler_no_longer_catches_its_type() {
 }
 
 #[test]
+fn a_switched_minus_is_dropped() {
+    // Not in the `print` itself, whose arguments are never mutated.
+    let src = "x = 3\ny = (-x, -abs(x))\nprint(*y)\n";
+    assert_eq!(run(src, 0), "-3 -3\n");
+    assert_eq!(run(src, id_in(src, Mutator::Sign, "-x")), "3 -3\n");
+    assert_eq!(run(src, id_in(src, Mutator::Sign, "-abs(x)")), "-3 3\n");
+}
+
+#[test]
 fn each_switch_changes_only_itself() {
     // `print` arguments are never mutated, so the value is computed first.
     let src = "x = (6 + 2) * 3\nprint(x)\n";
