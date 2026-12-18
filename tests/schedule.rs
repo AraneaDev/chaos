@@ -4,7 +4,7 @@ mod common;
 
 use chaos::config::{Settings, WarmStart};
 use chaos::limits::Machine;
-use chaos::mutant::{Mutant, Outcome, Place, Skipped};
+use chaos::mutant::{Mutant, Mutator, Outcome, Place, Skipped};
 use chaos::project::Project;
 use chaos::python::find::{FindOptions, find_mutants};
 use chaos::python::instrument::{LeftOut, decode_source, instrument};
@@ -54,6 +54,8 @@ struct Sample {
     /// A script that starts the usual Python with `site` on its path, once a module is
     /// installed there.
     python: Option<PathBuf>,
+    /// Mutators that are switched off, so that a test can keep to the mutants it is about.
+    off: Vec<Mutator>,
 }
 
 /// How to run an audit.
@@ -111,6 +113,7 @@ impl Sample {
             tmp,
             repo,
             python: None,
+            off: Vec::new(),
         }
     }
 
@@ -240,7 +243,11 @@ impl Sample {
             ..Settings::default()
         };
         let source = decode_source(&fs::read(&project.file).unwrap()).unwrap();
-        let found = find_mutants(&source, &FindOptions::default()).unwrap();
+        let options = FindOptions {
+            off: self.off.clone(),
+            ..FindOptions::default()
+        };
+        let found = find_mutants(&source, &options).unwrap();
         let (mutants, skipped) = (found.mutants, found.skipped);
         let sandbox = Sandbox::create_in(&project, &[], &self.repo.with_file_name("k")).unwrap();
         let mut instrumented = instrument(&source, &mutants, TOKEN, sandbox.runtime_dir()).unwrap();
@@ -2175,8 +2182,8 @@ async fn with_and_without_warm_on(sample: &Sample, file: &str, workers: usize) -
 #[tokio::test]
 async fn outcomes_are_the_same_with_sessions_forked_from_a_waiting_process() {
     for (name, file, forked) in [
-        ("constant", "rates.py", 2),
-        ("src_layout", "src/shop/rates.py", 4),
+        ("constant", "rates.py", 6),
+        ("src_layout", "src/shop/rates.py", 12),
     ] {
         let sample = Sample::copy_of(name);
         let (warm, cold) = with_and_without_warm(&sample, file).await;
@@ -2187,7 +2194,8 @@ async fn outcomes_are_the_same_with_sessions_forked_from_a_waiting_process() {
     }
 }
 
-/// Two mutants at module level, which only a session of their own can test.
+/// Six mutants at module level, two operators and their four numbers, which only a
+/// session of their own can test.
 const LOADING: &str = "A = 1 + 2\nB = 3 + 4\n";
 
 #[tokio::test]
@@ -2208,7 +2216,7 @@ async fn module_imported_after_the_conftest_changed_the_environment_sees_that_ch
     let (warm, _) = with_and_without_warm(&sample, "price.py").await;
     assert!(warm.all_are("killed"), "{:#?}", warm.words());
     assert_eq!(warm.results().warm_off, None);
-    assert_eq!(warm.results().warm_sessions, 2);
+    assert_eq!(warm.results().warm_sessions, 6);
 }
 
 #[cfg(target_os = "linux")]
@@ -2345,7 +2353,12 @@ async fn module_first_imported_while_the_audited_file_loads_is_not_imported_ahea
     );
     let (warm, cold) = with_and_without_warm(&sample, "price.py").await;
     let words = cold.words();
-    let level: Vec<_> = words.iter().filter(|(m, _)| m.starts_with("3:")).collect();
+    // Only the operator decides whether the variable is set: with `2 + 2` or `3 + 1` the
+    // level is still above 2.
+    let level: Vec<_> = words
+        .iter()
+        .filter(|(m, _)| m.starts_with("3:9 2 + 1 "))
+        .collect();
     assert!(
         !level.is_empty() && level.iter().all(|(_, w)| *w == "killed"),
         "{words:#?}"
@@ -2380,7 +2393,7 @@ async fn packages_that_start_a_thread_or_keep_a_file_open_are_left_out() {
     let (warm, _) = with_and_without_warm(&sample, "price.py").await;
     assert!(warm.all_are("killed"), "{:#?}", warm.words());
     assert_eq!(warm.results().warm_off, None);
-    assert_eq!(warm.results().warm_sessions, 2);
+    assert_eq!(warm.results().warm_sessions, 6);
     assert_eq!(
         warm.results().warm_left_out,
         ["keeps_a_file", "threaded", "uses_threaded"]
@@ -2448,7 +2461,7 @@ const LOADING_AND_LATER: &str = "A = 1 + 2\nB = 3 + 4\nC = 5 + 6\nD = 7 + 8\n\n\
      def double(x):\n    return x * 2 - 0\n\n\n\
      def triple(x):\n    return x * 3 - 0\n";
 
-/// Eight mutants at module level and a function, so that every lane has a shared session
+/// Eight operators at module level and a function, so that every lane has a shared session
 /// and still has mutants that load once the first lane has checked.
 const EIGHT_LOADING: &str = "A = 1 + 2\nB = 3 + 4\nC = 5 + 6\nD = 7 + 8\n\
      E = 9 + 1\nF = 2 + 2\nG = 4 + 4\nH = 6 + 6\n\n\n\
@@ -2572,7 +2585,9 @@ async fn waiting_process_that_fills_memory_while_it_imports_is_stopped() {
 /// `endless_loop` with two mutants at module level besides, so that a waiting process is
 /// wanted and imports in the background while the mutant that never ends is tested.
 fn endless_loop_that_also_loads() -> Sample {
-    let sample = Sample::copy_of("endless_loop");
+    let mut sample = Sample::copy_of("endless_loop");
+    // Without numbers, so that one mutant is the only one that never ends.
+    sample.off = vec![Mutator::Number];
     let source = fs::read_to_string(sample.repo.join("countdown.py")).unwrap();
     sample.write(
         "countdown.py",
@@ -2612,15 +2627,16 @@ fn runs_that_never_ended(sample: &Sample) -> usize {
     count(b's') - count(b'e')
 }
 
-/// The outcomes of `endless_loop`, which keep their lines, and the two that load.
+/// The outcomes of `endless_loop` without its number, which keep their lines, and the two
+/// that load.
 fn assert_endless_loop_that_also_loads(audit: &Audit, what: &str) {
     let words = audit.words();
-    assert_eq!(words.len(), 8, "{what}: {words:#?}");
+    assert_eq!(words.len(), 7, "{what}: {words:#?}");
     let timed_out: Vec<_> = words.iter().filter(|(_, w)| *w == "timed out").collect();
     assert_eq!(timed_out.len(), 1, "{what}: {words:#?}");
     assert!(timed_out[0].0.starts_with("3:"), "{what}: {words:#?}");
     let killed = words.iter().filter(|(_, w)| *w == "killed").count();
-    assert_eq!(killed, 7, "{what}: {words:#?}");
+    assert_eq!(killed, 6, "{what}: {words:#?}");
 }
 
 #[tokio::test]
@@ -2649,9 +2665,9 @@ async fn every_mutant_is_in_the_results_once_with_any_workers_and_waiting_proces
             };
             let audit = sample.audit_as("countdown.py", run).await.without_sandbox();
             let results = audit.result.as_ref().unwrap();
-            assert_eq!(audit.mutants.len(), 8, "{what}");
+            assert_eq!(audit.mutants.len(), 7, "{what}");
             assert_eq!(results.outcomes.len(), audit.mutants.len(), "{what}");
-            assert_eq!(audit.progress.last().unwrap().done, 8, "{what}");
+            assert_eq!(audit.progress.last().unwrap().done, 7, "{what}");
             assert_endless_loop_that_also_loads(&audit, &what);
             // The mutant that never ends ran, and once more at most: alone, after it ran
             // beside another job or an import.

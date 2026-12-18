@@ -104,6 +104,8 @@ Put a `chaos.toml` in the project root. Every key is optional.
 
 The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `arithmetic`, `call`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`.
 
+`number` adds one to a number, so `0` becomes `1`, in comparisons, return values, call arguments, assignments, subscripts and slices, collection literals and parameter defaults, never in a type annotation.
+
 `logic` also swaps `any` and `all`, and `min` and `max`, when they are the built-ins and not a name the file defines itself. `branch` also turns a `continue` into a `break`, except on a line shared with other code and in a `finally` block.
 
 Chaos uses a `.venv` or `venv` in the project if there is one, else the active `VIRTUAL_ENV`, else `python3` from your path. The `python` key only works when `allow_project_commands = true` is set in your own settings file.

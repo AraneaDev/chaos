@@ -176,3 +176,69 @@ line = 27
 mutator = "number"
 replacement = "0 + 1"
 outcome = "survived"
+
+# Numbers in assignments
+
+# tax(200) is 44, not 42
+[[mutant]]
+file = "src/shop/rates.py"
+line = 3
+mutator = "number"
+replacement = "21 + 1"
+outcome = "killed"
+
+# shipping to nl is 6, not 5
+[[mutant]]
+file = "src/shop/rates.py"
+line = 4
+mutator = "number"
+replacement = "5 + 1"
+outcome = "killed"
+
+# shipping to de is 8, not 7
+[[mutant]]
+file = "src/shop/rates.py"
+line = 4
+mutator = "number"
+replacement = "7 + 1"
+outcome = "killed"
+
+# shipping to fr is 16, not 15
+[[mutant]]
+file = "src/shop/rates.py"
+line = 4
+mutator = "number"
+replacement = "15 + 1"
+outcome = "killed"
+
+# no test has an amount of 100: 150 is free either way and 10 is not
+[[mutant]]
+file = "src/shop/rates.py"
+line = 5
+mutator = "number"
+replacement = "100 + 1"
+outcome = "survived"
+
+# a day has 90000 seconds, two are not 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "number"
+replacement = "24 + 1"
+outcome = "killed"
+
+# a day has 87840 seconds, two are not 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "number"
+replacement = "60 + 1"
+outcome = "killed"
+
+# a day has 87840 seconds, two are not 172800
+[[mutant]]
+file = "src/shop/rates.py"
+line = 6
+mutator = "number"
+replacement = "60 + 1"
+outcome = "killed"

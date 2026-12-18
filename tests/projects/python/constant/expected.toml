@@ -43,3 +43,37 @@ line = 6
 mutator = "return"
 replacement = "None"
 outcome = "killed"
+
+# Numbers in assignments
+
+# RATE is 22, tax(50) is 11, not 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "number"
+replacement = "10 + 1"
+outcome = "killed"
+
+# RATE is 30, tax(50) is 15, not 10
+[[mutant]]
+file = "rates.py"
+line = 1
+mutator = "number"
+replacement = "2 + 1"
+outcome = "killed"
+
+# SPARE is 8, test_spare only checks that it is true
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "number"
+replacement = "3 + 1"
+outcome = "survived"
+
+# SPARE is 8, test_spare only checks that it is true
+[[mutant]]
+file = "rates.py"
+line = 2
+mutator = "number"
+replacement = "4 + 1"
+outcome = "survived"

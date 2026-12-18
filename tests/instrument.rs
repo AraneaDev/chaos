@@ -513,7 +513,7 @@ fn original_lines_for_every_new_line() {
         }
     }
     assert!(checked > 20, "{checked}");
-    let i = instr("\"\"\"d\"\"\"\nx = (a +\n     b)\ny = 1\nz += 1\n");
+    let i = instr("\"\"\"d\"\"\"\nx = (a +\n     b)\ny = c\nz += c\n");
     let lines: Vec<(u32, &str)> = i.line_map.iter().copied().zip(i.source.lines()).collect();
     assert_eq!(
         lines[3..],
@@ -521,9 +521,9 @@ fn original_lines_for_every_new_line() {
             (2, "x = (((a -"),
             (2, "     b) if _chaos_rt.on(1) else (a +"),
             (3, "     b)))"),
-            (4, "y = 1"),
-            (5, "if _chaos_rt.on(2): z -= 1"),
-            (5, "else: z += 1"),
+            (4, "y = c"),
+            (5, "if _chaos_rt.on(2): z -= c"),
+            (5, "else: z += c"),
             (5, "_chaos_rt.end(\"tok\")"),
         ]
     );
@@ -647,7 +647,7 @@ fn f_strings_stay_valid_before_python_3_12() {
 
 #[test]
 fn alternatives_that_cannot_stand_in_an_f_string_are_left_out() {
-    let src = "a = 1\nx = f\"{a + 1}\"\ny = f'''{a + 2}'''\n";
+    let src = "x = f\"{a + b}\"\ny = f'''{a + c}'''\n";
     let mut all = mutants(src);
     let in_field: Vec<Mutant> = all.clone();
     for bad in ["\"\"", "'\\n'", "1 # c\n", "(1\n)"] {
@@ -655,8 +655,8 @@ fn alternatives_that_cannot_stand_in_an_f_string_are_left_out() {
         let i = instrument(src, &all, "tok", Path::new("/r")).unwrap();
         let ids: Vec<u32> = i.left_out.iter().map(|l| l.id).collect();
         assert_eq!(ids, [in_field[0].id], "{bad}");
-        assert!(i.source.contains("f\"{a + 1}\""));
-        assert!(i.source.contains("f'''{((a - 2)"));
+        assert!(i.source.contains("f\"{a + b}\""));
+        assert!(i.source.contains("f'''{((a - c)"));
     }
     // Fine between triple quotes.
     let mut all = in_field;
@@ -672,13 +672,13 @@ fn alternatives_that_cannot_stand_in_an_f_string_are_left_out() {
 #[test]
 fn template_strings_show_their_source_so_they_are_left_alone() {
     // `t"{a + 1}"` keeps the text `a + 1` as a value the program can read.
-    let src = "x = t\"{a + 1} {f'{b - 1}'}\"\ny = a + 1\n";
+    let src = "x = t\"{a + b} {f'{b - c}'}\"\ny = a + b\n";
     let i = instr(src);
     assert_eq!(i.left_out.len(), 2);
-    assert!(i.source.contains("x = t\"{a + 1} {f'{b - 1}'}\"\n"));
+    assert!(i.source.contains("x = t\"{a + b} {f'{b - c}'}\"\n"));
     assert!(
         i.source
-            .contains("y = ((a - 1) if _chaos_rt.on(3) else (a + 1))\n")
+            .contains("y = ((a - b) if _chaos_rt.on(3) else (a + b))\n")
     );
 }
 
@@ -693,8 +693,8 @@ fn nesting_deeper_than_python_allows_is_left_out() {
     );
     assert!(i.left_out.is_sorted_by_key(|l| l.id));
     assert_eq!(run(&chain, 0), run_plain(&chain));
-    // The outermost is kept.
-    assert_eq!(run(&chain, 2), "[-147]\n");
+    // The outermost is kept. Before it come the number in `a = 1` and the list.
+    assert_eq!(run(&chain, 3), "[-147]\n");
 }
 
 #[test]

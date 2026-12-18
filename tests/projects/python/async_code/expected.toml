@@ -128,3 +128,37 @@ line = 23
 mutator = "return"
 replacement = "None"
 outcome = "killed"
+
+# Numbers in assignments and number defaults
+
+# three retries by default: the test with two misses still finds the value on the third try, and the test that gives up passes retries itself
+[[mutant]]
+file = "stream.py"
+line = 1
+mutator = "number"
+replacement = "2 + 1"
+outcome = "survived"
+
+# the only test of publish passes limit=2
+[[mutant]]
+file = "stream.py"
+line = 16
+mutator = "number"
+replacement = "3 + 1"
+outcome = "survived"
+
+# sent starts at 1, so publish stops after one item and the queue holds 1, not 2
+[[mutant]]
+file = "stream.py"
+line = 17
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+# sent counts 2 after the first item, the queue holds 1, not 2
+[[mutant]]
+file = "stream.py"
+line = 22
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"

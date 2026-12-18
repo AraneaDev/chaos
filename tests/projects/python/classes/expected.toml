@@ -200,3 +200,37 @@ line = 32
 mutator = "condition"
 replacement = "False"
 outcome = "not_reached"
+
+# Numbers in assignments and number defaults
+
+# no test has an amount between 50 and 51: 45 pays shipping, 70 and 80 do not
+[[mutant]]
+file = "cart.py"
+line = 4
+mutator = "number"
+replacement = "50 + 1"
+outcome = "survived"
+
+# the fixture cart has a discount of 1, so the filled total is 49, not 50
+[[mutant]]
+file = "cart.py"
+line = 6
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+# the book counts twice, the subtotal is 70, not 45
+[[mutant]]
+file = "cart.py"
+line = 10
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+# the subtotal starts at 1 and is 46, not 45
+[[mutant]]
+file = "cart.py"
+line = 16
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"

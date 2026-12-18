@@ -15,7 +15,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FindOptions {
     /// Also mutate string literals. Off by default because most string mutants are noise.
     pub strings: bool,
@@ -23,9 +23,20 @@ pub struct FindOptions {
     pub off: Vec<Mutator>,
     /// Keep only mutants that start on these lines.
     pub lines: Option<RangeInclusive<u32>>,
-    /// Also add one to a number that is the default value of a parameter. Off until
-    /// the extra loading mutants it brings are judged to be worth their time.
+    /// Also add one to a number that is the default value of a parameter.
     pub number_defaults: bool,
+}
+
+impl Default for FindOptions {
+    /// What an audit uses when nothing is set.
+    fn default() -> Self {
+        FindOptions {
+            strings: false,
+            off: Vec::new(),
+            lines: None,
+            number_defaults: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,7 +140,8 @@ struct Finder<'a> {
     scope: Vec<String>,
     /// While set, mutants are recorded as skipped instead.
     skip: Option<&'static str>,
-    /// Above zero while inside a comparison, return value or call argument.
+    /// Above zero where a number is mutated: inside a comparison, return value, call
+    /// argument, assignment, subscript or collection literal.
     number_depth: u32,
     /// `+` operations that belong to a chain containing a string.
     concatenations: HashSet<TextRange>,
@@ -642,6 +654,12 @@ impl<'a> Finder<'a> {
         self.visit_body(orelse);
     }
 
+    fn with_numbers(&mut self, walk: impl FnOnce(&mut Self)) {
+        self.number_depth += 1;
+        walk(self);
+        self.number_depth -= 1;
+    }
+
     fn parameter_default(&mut self, default: &'a Expr) {
         if self.options.number_defaults && is_signed_number(default) {
             let replacement = format!("{} + 1", self.text(default.range()));
@@ -674,7 +692,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
                     self.visit_decorator(decorator);
                 }
                 if let Some(arguments) = &class.arguments {
-                    self.visit_arguments(arguments);
+                    self.with_numbers(|this| this.visit_arguments(arguments));
                 }
                 self.scope.push(class.name.id.to_string());
                 let before = std::mem::replace(&mut self.in_finally, false);
@@ -725,12 +743,15 @@ impl<'a> Visitor<'a> for Finder<'a> {
             }
             Stmt::Assign(node) if node.targets.iter().any(is_dunder_all) => {}
             Stmt::AnnAssign(node) if is_dunder_all(&node.target) => {}
+            Stmt::Assign(_) | Stmt::AnnAssign(_) => {
+                self.with_numbers(|this| visitor::walk_stmt(this, stmt));
+            }
             Stmt::AugAssign(node) => {
                 if is_dunder_all(&node.target) {
                     return;
                 }
                 self.aug_assign(node);
-                visitor::walk_stmt(self, stmt);
+                self.with_numbers(|this| visitor::walk_stmt(this, stmt));
             }
             Stmt::Assert(_) | Stmt::TypeAlias(_) => {}
             Stmt::Expr(node) => {
@@ -805,10 +826,11 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 }
             }
             Expr::StringLiteral(node) => self.string_literal(expr, node),
-            Expr::List(_) | Expr::Dict(_) | Expr::Set(_) => {
+            Expr::List(_) | Expr::Dict(_) | Expr::Set(_) | Expr::Tuple(_) => {
                 self.collection(expr);
-                visitor::walk_expr(self, expr);
+                self.with_numbers(|this| visitor::walk_expr(this, expr));
             }
+            Expr::Subscript(_) => self.with_numbers(|this| visitor::walk_expr(this, expr)),
             _ => visitor::walk_expr(self, expr),
         }
     }
@@ -1235,6 +1257,7 @@ mod tests {
             found("def f(a, b):\n    x = 1\n    return a + b\n"),
             rows(&[
                 (2, Block, "x = 1 ...", "return None"),
+                (2, Number, "1", "1 + 1"),
                 (3, Return, "a + b", "None"),
                 (3, Arithmetic, "a + b", "a - b"),
             ])
@@ -1494,15 +1517,54 @@ mod tests {
     // Numbers.
 
     #[test]
-    fn numbers_only_inside_comparison_return_or_call() {
-        assert!(none("x = 1\ny = 2 * 3\nz = [4]\n", Number));
-        assert_eq!(replacements("x = a == 1\n", Number), ["1 + 1"]);
+    fn numbers_inside_comparison_return_or_call() {
+        assert_eq!(replacements("if a == 1:\n    pass\n", Number), ["1 + 1"]);
         assert_eq!(replacements("def f():\n    return 5\n", Number), ["5 + 1"]);
         assert_eq!(replacements("f(2, k=3.5)\n", Number), ["2 + 1", "3.5 + 1"]);
+        assert!(none("return_value = f(a)\n", Number));
+    }
+    #[test]
+    fn numbers_in_assignments() {
+        let src = "x = 1\ny = 2 * 3\nz += 4\nw: int = 5\na[6] = b\n";
         assert_eq!(
-            replacements("return_value = f(a)\nx = 7\n", Number),
-            Vec::<String>::new()
+            replacements(src, Number),
+            ["1 + 1", "2 + 1", "3 + 1", "4 + 1", "5 + 1", "6 + 1"]
         );
+    }
+    #[test]
+    fn numbers_in_subscripts_and_slices() {
+        // The callee of a call is not an argument, so only the subscript reaches these.
+        let src = "items[0].strip()\ndel rows[1:-2:3]\n";
+        assert_eq!(
+            pairs(src, Number),
+            [
+                pair("0", "0 + 1"),
+                pair("1", "1 + 1"),
+                pair("2", "2 + 1"),
+                pair("3", "3 + 1")
+            ]
+        );
+    }
+    #[test]
+    fn numbers_in_collection_literals() {
+        let src = "for x in [1, (2, 3), {4}, {5: 6}]:\n    pass\n";
+        assert_eq!(
+            replacements(src, Number),
+            ["1 + 1", "2 + 1", "3 + 1", "4 + 1", "5 + 1", "6 + 1"]
+        );
+    }
+    #[test]
+    fn numbers_in_the_keyword_arguments_of_a_class() {
+        assert_eq!(
+            replacements("class A(Base, size=3):\n    pass\n", Number),
+            ["3 + 1"]
+        );
+    }
+    #[test]
+    fn numbers_in_annotations_are_never_mutated() {
+        let src =
+            "x: Annotated[int, 3] = 4\ndef f(a: Literal[1] = g(2)) -> Literal[5]:\n    pass\n";
+        assert_eq!(replacements(src, Number), ["4 + 1", "2 + 1"]);
     }
     #[test]
     fn numbers_nested_in_a_return_expression_count() {
@@ -1659,7 +1721,7 @@ mod tests {
 
     #[test]
     fn untouchable_code() {
-        let src = "from typing import TYPE_CHECKING\n__all__ = ['a', 'b'] + c\n__all__ += ['d']\nif TYPE_CHECKING:\n    x = a + b\nif __name__ == '__main__':\n    main(1 + 2)\nassert a + b == 3, 'msg'\ny: int = 1\n";
+        let src = "from typing import TYPE_CHECKING\n__all__ = ['a', 'b'] + c\n__all__ += ['d']\nif TYPE_CHECKING:\n    x = a + b\nif __name__ == '__main__':\n    main(1 + 2)\nassert a + b == 3, 'msg'\ny: int\n";
         assert!(all(src).is_empty(), "{:?}", all(src));
     }
     #[test]
@@ -2153,7 +2215,17 @@ mod tests {
     #[test]
     fn number_defaults_need_the_option() {
         let src = "def f(limit=20, *, k=3):\n    pass\ng = lambda n=5: n\n";
-        assert!(none(src, Number));
+        let options = FindOptions {
+            number_defaults: false,
+            ..FindOptions::default()
+        };
+        let without: Vec<Mutant> = find_mutants(src, &options).unwrap().mutants;
+        // The lambda is in an assignment, so its 5 is a number there either way.
+        assert_eq!(without.len(), 1);
+        assert_eq!(
+            (without[0].original.as_str(), without[0].default_value),
+            ("5", false)
+        );
         assert_eq!(with_defaults(src).len(), 3);
     }
     #[test]
@@ -2191,8 +2263,11 @@ mod tests {
     fn only_a_number_by_itself_is_a_default_mutant() {
         let src =
             "def f(a=None, b=True, c='x', d=1 + 2, e=(3), g=[1], h=len(x), i=-x):\n    pass\n";
-        // `(3)` is still the number 3, and `1 + 2` is arithmetic.
-        assert_eq!(default_pairs(src), [pair("3", "3 + 1")]);
+        // `(3)` is still the number 3, and `1 + 2` is arithmetic. The 1 in `[1]` is a
+        // number in a collection literal, not a default value by itself.
+        assert_eq!(default_pairs(src), [pair("3", "3 + 1"), pair("1", "1 + 1")]);
+        let defaults: Vec<bool> = with_defaults(src).iter().map(|m| m.default_value).collect();
+        assert_eq!(defaults, [true, false]);
     }
     #[test]
     fn a_number_in_a_default_call_is_not_a_default_value() {

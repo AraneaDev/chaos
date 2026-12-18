@@ -92,3 +92,13 @@ line = 15
 mutator = "logic"
 replacement = "max"
 outcome = "killed"
+
+# Numbers in assignments
+
+# the total starts at 1 and is 5, not 4
+[[mutant]]
+file = "scan.py"
+line = 2
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"

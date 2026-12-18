@@ -70,3 +70,29 @@ file = "shared.py"
 line = 11
 mutator = "number"
 reason = "f-string debug field (`{x=}`)"
+
+# Numbers in assignments
+
+# bump(1) is 3, not 2; a number is switched in place, so a shared line is no obstacle
+[[mutant]]
+file = "shared.py"
+line = 1
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+# the result starts at 1 and is 4, not 3
+[[mutant]]
+file = "shared.py"
+line = 5
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+# the result is 4, not 3
+[[mutant]]
+file = "shared.py"
+line = 6
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
