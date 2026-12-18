@@ -203,6 +203,11 @@ const COMMON_EXCEPTIONS: [&str; 51] = [
     "ZeroDivisionError",
 ];
 
+/// What an `async for` goes over when it has to run zero times: `[]` cannot be there. Shown
+/// as `NO_ITEMS_SHOWN`.
+const NO_ITEMS: &str = "_chaos_rt.NO_ITEMS";
+const NO_ITEMS_SHOWN: &str = "no items";
+
 /// Gives back what it gets. Only written into the file, never shown.
 const ITSELF: &str = "_chaos_rt.itself";
 
@@ -499,6 +504,21 @@ impl<'a> Finder<'a> {
     fn emit(&mut self, mutator: Mutator, range: TextRange, replacement: String) {
         let original = normalise(self.text(range));
         self.emit_full(mutator, range, original, replacement, Place::Expression);
+    }
+
+    /// Emits a mutant that is written into the file in another way than it is shown.
+    fn emit_written(
+        &mut self,
+        mutator: Mutator,
+        range: TextRange,
+        shown: String,
+        written: Option<String>,
+    ) {
+        let before = self.mutants.len();
+        self.emit(mutator, range, shown);
+        if let Some(mutant) = self.mutants.get_mut(before) {
+            mutant.written = written;
+        }
     }
 
     fn emit_full(
@@ -952,13 +972,9 @@ impl<'a> Finder<'a> {
         // so operators of the same family stay left to right.
         found.sort_by_key(|(mutator, ..)| *mutator);
         for (mutator, compared, replacement, written) in found {
-            let before = self.mutants.len();
             self.compared = Some(compared);
-            self.emit(mutator, expr.range(), replacement);
+            self.emit_written(mutator, expr.range(), replacement, written);
             self.compared = None;
-            if let Some(mutant) = self.mutants.get_mut(before) {
-                mutant.written = written;
-            }
         }
     }
 
@@ -1019,18 +1035,22 @@ impl<'a> Finder<'a> {
             _ => return,
         };
         self.emit(Mutator::Collection, expr.range(), replacement.to_string());
-        // One star less makes it a set of the keys, which looks the same to `in` and `for`.
+        // One star less makes it a set of the keys, which looks the same to `in` and `for`. A
+        // sign fails with a TypeError, and the code around can catch that.
         if let Expr::Dict(dict) = expr
             && let [item] = dict.items.as_slice()
             && item.key.is_none()
         {
             let value = self.splice(item.value.range(), &[]);
-            let inner = if self.parenthesized(item.value.range()) {
-                format!("{{*({value})}}")
+            let value = if self.parenthesized(item.value.range()) {
+                format!("({value})")
             } else {
-                format!("{{*{value}}}")
+                value
             };
-            self.emit(Mutator::Collection, expr.range(), inner);
+            for typed in ["*", "+", "-"] {
+                let inner = format!("{{{typed}{value}}}");
+                self.emit(Mutator::Collection, expr.range(), inner);
+            }
         }
     }
 
@@ -1351,9 +1371,16 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 self.loop_bodies(&node.body, &node.orelse);
             }
             Stmt::For(node) => {
-                // An `async for` needs an asynchronous iterable, which `[]` is not.
-                if !node.is_async && !is_empty_sequence(&node.iter) {
-                    self.emit(Mutator::Loop, node.iter.range(), "[]".to_string());
+                if !is_empty_sequence(&node.iter) {
+                    let range = node.iter.range();
+                    if node.is_async {
+                        let (shown, written) = (NO_ITEMS_SHOWN, NO_ITEMS);
+                        let (shown, written) = (shown.to_string(), Some(written.to_string()));
+                        self.emit_written(Mutator::Loop, range, shown, written);
+                    }
+                    // In an `async for` this fails with a TypeError, and the code around can
+                    // catch that.
+                    self.emit(Mutator::Loop, range, "[]".to_string());
                 }
                 self.visit_expr(&node.target);
                 self.visit_expr(&node.iter);
@@ -2770,8 +2797,18 @@ mod tests {
         );
     }
     #[test]
-    fn comprehensions_async_loops_and_empty_loops_are_left_alone() {
-        let src = "y = [x for x in items]\nfor z in []:\n    pass\nfor z in ():\n    pass\nfor z in ( ):\n    pass\nasync def f(a):\n    async for x in a:\n        pass\n";
+    fn an_async_loop_runs_zero_times_or_fails() {
+        let src = "async def f(a):\n    async for x in a:\n        pass\n";
+        let got = of(src, Loop);
+        let written: Vec<_> = got.iter().map(|m| (&*m.replacement, m.code())).collect();
+        // `[]` is not an asynchronous iterable, so that one raises a TypeError.
+        assert_eq!(written, [("no items", "_chaos_rt.NO_ITEMS"), ("[]", "[]")]);
+        let src = src.replace("in a:", "in []:");
+        assert!(none(&src, Loop), "{:?}", of(&src, Loop));
+    }
+    #[test]
+    fn comprehensions_and_empty_loops_are_left_alone() {
+        let src = "y = [x for x in items]\nfor z in []:\n    pass\nfor z in ():\n    pass\nfor z in ( ):\n    pass\n";
         assert!(none(src, Loop), "{:?}", of(src, Loop));
     }
 
@@ -3180,7 +3217,10 @@ mod tests {
     }
     #[test]
     fn an_unpacked_dict_also_becomes_a_set_of_its_keys() {
-        assert_eq!(replacements("x = {**a}\n", Collection), ["{}", "{*a}"]);
+        assert_eq!(
+            replacements("x = {**a}\n", Collection),
+            ["{}", "{*a}", "{+a}", "{-a}"]
+        );
         for src in ["x = {**a, **b}\n", "x = {**a, 'b': 1}\n", "x = f(**a)\n"] {
             let made = replacements(src, Collection);
             assert!(made.iter().all(|r| r == "{}"), "{made:?}");

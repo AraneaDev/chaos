@@ -35,3 +35,20 @@ def label(value):
 @label.register
 def _(value: int):
     return "number"
+
+
+async def collected(source):
+    found = []
+    try:
+        async for letter in source:
+            found.append(letter)
+    except Exception:
+        found.append("failed")
+    return found
+
+
+def settings(given):
+    try:
+        return {**given}
+    except TypeError:
+        return given

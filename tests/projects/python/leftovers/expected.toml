@@ -202,6 +202,22 @@ mutator = "collection"
 replacement = "{*options}"
 outcome = "survived"
 
+# test_copied: TypeError: bad operand type for unary +: 'dict'
+[[mutant]]
+file = "desk.py"
+line = 20
+mutator = "collection"
+replacement = "{+options}"
+outcome = "killed"
+
+# test_copied: TypeError: bad operand type for unary -: 'dict'
+[[mutant]]
+file = "desk.py"
+line = 20
+mutator = "collection"
+replacement = "{-options}"
+outcome = "killed"
+
 # test_read: assert None == 4
 [[mutant]]
 file = "desk.py"

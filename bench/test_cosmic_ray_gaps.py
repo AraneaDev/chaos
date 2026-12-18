@@ -105,7 +105,6 @@ class Comparing(unittest.TestCase):
             ("def f(a, *, b): pass\n", "*", "/", "the signature of a function"),
             ("x = None < a\n", "<", ">", "order or identity next to None"),
             ("x = 'a' % b\n", "%", "-", "% that fills in a text"),
-            ("x = {**a}\n", "**", "-", "a sign before an unpacked dict, which only fails"),
         ]:
             found, counts = gaps.compare(source, listing(), [changed(source, "Any", old, new)])
             self.assertEqual((found, dict(counts)), ([], {f"exception: {reason}": 1}))
@@ -125,6 +124,8 @@ class Comparing(unittest.TestCase):
             ("x: int = a | b\n", "|", "+"),
             ("x = a | int\n", "|", "+"),
             ("x = b % a\n", "%", "-"),
+            ("x = {**a}\n", "**", "-"),
+            ("async def f(a):\n    async for b in a: pass\n", "in a", "in []"),
             ("x = None is a < b\n", "<", ">"),
             ("if TYPE_CHECKING:\n    pass\nelse:\n    x = 1\n", "1", "2"),
         ]:

@@ -1,4 +1,6 @@
-from inbox import Letter, folder, label, subject
+import asyncio
+
+from inbox import Letter, collected, folder, label, settings, subject
 
 
 def test_folder():
@@ -17,3 +19,15 @@ def test_sender():
 
 def test_label():
     assert label(3) == "number"
+
+
+def test_collected():
+    async def broken():
+        raise ConnectionError
+        yield
+
+    assert asyncio.run(collected(broken())) == ["failed"]
+
+
+def test_settings():
+    assert settings({"lamp": 1}) == {"lamp": 1}

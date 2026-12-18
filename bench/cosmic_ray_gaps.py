@@ -243,9 +243,7 @@ class Places(ast.NodeVisitor):
         self.types = []
         self.signatures = []
         self.not_signature = []
-        self.async_loops = []
         self.operators = []
-        self.unpacked = []
         self.visit(ast.parse(source))
 
     def span(self, node):
@@ -297,14 +295,6 @@ class Places(ast.NodeVisitor):
             self.types.append((self.span(node)[0], self.span(node.body[-1])[1]))
         self.generic_visit(node)
 
-    def visit_AsyncFor(self, node):
-        self.async_loops.append(self.span(node.iter))
-        self.generic_visit(node)
-
-    def visit_Dict(self, node):
-        self.unpacked += [self.span(v) for k, v in zip(node.keys, node.values) if k is None]
-        self.generic_visit(node)
-
     def visit_BinOp(self, node):
         if is_union(node):
             self.add_type(node)
@@ -329,10 +319,6 @@ class Places(ast.NodeVisitor):
             return "a type"
         if inside(self.signatures) and not inside(self.not_signature):
             return "the signature of a function"
-        if "ZeroIteration" in operator and inside(self.async_loops):
-            return "an async for over [], which only fails"
-        if any(start - 2 <= at < start for start, _ in self.unpacked):
-            return "a sign before an unpacked dict, which only fails"
         # The innermost operator whose place this is.
         around = [(end - start, node) for start, end, node in self.operators if start <= at < end]
         if not around:

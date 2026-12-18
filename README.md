@@ -126,7 +126,7 @@ Next to `None` only the opposite is made, since there is one `None` and it has n
 
 `number` adds one to a number and takes one off it, two separate changes, so `0` becomes `1` and `-1`, wherever it is code that runs. Numbers in type annotations, in a `Literal[...]` and in the value of a `TypeAlias` are types and are left alone; numbers in a `match` pattern cannot be switched there and are listed as skipped. A number that is a statement by itself is left alone too. Where a number only counts as true or false, only a change that turns it is made: a `0` becomes `1`, a `1` becomes `0`, and any other number, such as the one in `not 4`, is left alone. When the other number would make the whole test of an `if` always true or always false, as in `if 1`, `if not 0` or `if a and 1`, it is left alone too, because `condition` already does that, unless `condition` is switched off. The test of a `while` is only made false by `condition`, so there a number that would make it always true is changed. A float so large that one more or one less is rounded away, such as `1e20`, is left alone as well. A number below 1 in front of `**` gets a third change: `0.5 ** n` also becomes `-0.5 ** n`, which is the power below zero.
 
-`loop` makes a `for` loop run zero times, as if it went over `[]`. Comprehensions, `async for` and loops over an empty `[]` or `()` are left alone.
+`loop` makes a `for` loop run zero times, as if it went over `[]`. An `async for` cannot go over `[]`, so it gets two changes: `no items`, with which it runs zero times, and `[]` itself, which raises a `TypeError` that the code around may catch. Comprehensions and loops over an empty `[]` or `()` are left alone.
 
 `decorator` leaves out one decorator at a time, every one of them. Much can seem to depend on a decorator that no test notices: without `@staticmethod` a call on the class still works, without `@property` `if cart.empty` is always true, and `@functools.wraps` only keeps a name. `@override`, `@final` and `@overload` do nothing when the code runs, so those always survive where a test reaches them. Switch `decorator` off if that bothers you. Where the file no longer loads without a decorator, such as a `@property` that has a `.setter`, the change counts as caught.
 
@@ -136,7 +136,7 @@ Next to `None` only the opposite is made, since there is one `None` and it has n
 
 `sign` turns each of `-x`, `+x` and `~x` into the other two, into `not x` and into `x`. Before a number it leaves out what `number` already does, such as `~5`, which is `-(5 + 1)`, and what changes nothing, such as `+5` to `5`. In front of other operators `not` also takes all that follows, as it does when it is typed there: `-a * b` becomes `(not a) * b` and `not a * b`.
 
-`collection` empties a list, a dict or a set. A dict made of one other dict, `{**a}`, also becomes `{*a}`, the set of its keys.
+`collection` empties a list, a dict or a set. A dict made of one other dict, `{**a}`, also becomes `{*a}`, the set of its keys, and `{+a}` and `{-a}`, which raise a `TypeError` that the code around may catch.
 
 Left out altogether:
 
@@ -151,7 +151,6 @@ Every change that cosmic-ray 8.9 makes by default, Chaos makes too, except:
 - the places above that are left out;
 - next to `None`, an order and the swap of `is` and `==`;
 - after a text, any operator for `%` but `+` and `*`;
-- `[]` in an `async for`, and `+` or `-` in front of an unpacked dict as in `{+a}`, which only fail with a TypeError;
 - changes that no program can notice, such as 5 to 6 in `if 5`.
 
 VariableReplacer and VariableInserter are no part of that: they only run for a name that you configure. `bench/cosmic_ray_gaps.py` checks all this for any file and prints what is missing.

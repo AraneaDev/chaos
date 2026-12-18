@@ -145,3 +145,123 @@ line = 37
 mutator = "return"
 replacement = "None"
 outcome = "killed"
+
+# test_collected: AssertionError: assert None == ['failed']
+[[mutant]]
+file = "inbox.py"
+line = 41
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# over a list it fails with a TypeError, which counts as failed too
+[[mutant]]
+file = "inbox.py"
+line = 43
+mutator = "loop"
+replacement = "[]"
+outcome = "survived"
+
+# then nothing fails
+[[mutant]]
+file = "inbox.py"
+line = 43
+mutator = "loop"
+replacement = "no items"
+outcome = "killed"
+
+# the source of the test fails before its first item
+[[mutant]]
+file = "inbox.py"
+line = 44
+mutator = "call"
+replacement = "None"
+outcome = "not_reached"
+
+# test_collected: ConnectionError
+[[mutant]]
+file = "inbox.py"
+line = 45
+mutator = "exception"
+replacement = "_chaos_rt.NeverRaised"
+outcome = "killed"
+
+# test_collected: AssertionError: assert [] == ['failed']
+[[mutant]]
+file = "inbox.py"
+line = 46
+mutator = "call"
+replacement = "None"
+outcome = "killed"
+
+# test_collected: AssertionError: assert None == ['failed']
+[[mutant]]
+file = "inbox.py"
+line = 47
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# test_settings: AssertionError: assert None == {'lamp': 1}
+[[mutant]]
+file = "inbox.py"
+line = 51
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# a dict has no sign, and after the TypeError the dict itself is returned
+[[mutant]]
+file = "inbox.py"
+line = 52
+mutator = "collection"
+replacement = "{+given}"
+outcome = "survived"
+
+# a dict has no sign, and after the TypeError the dict itself is returned
+[[mutant]]
+file = "inbox.py"
+line = 52
+mutator = "collection"
+replacement = "{-given}"
+outcome = "survived"
+
+# test_settings: AssertionError: assert {} == {'lamp': 1}
+[[mutant]]
+file = "inbox.py"
+line = 52
+mutator = "collection"
+replacement = "{}"
+outcome = "killed"
+
+# test_settings: AssertionError: assert {'lamp'} == {'lamp': 1}
+[[mutant]]
+file = "inbox.py"
+line = 52
+mutator = "collection"
+replacement = "{*given}"
+outcome = "killed"
+
+# test_settings: AssertionError: assert None == {'lamp': 1}
+[[mutant]]
+file = "inbox.py"
+line = 52
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# the test gives a dict, which can be unpacked
+[[mutant]]
+file = "inbox.py"
+line = 53
+mutator = "exception"
+replacement = "_chaos_rt.NeverRaised"
+outcome = "not_reached"
+
+# the test gives a dict, which can be unpacked
+[[mutant]]
+file = "inbox.py"
+line = 54
+mutator = "return"
+replacement = "None"
+outcome = "not_reached"

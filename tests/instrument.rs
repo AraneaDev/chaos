@@ -32,6 +32,12 @@ def itself(value):
     return value
 class NeverRaised(Exception):
     pass
+class NoItems:
+    def __aiter__(self):
+        return self
+    async def __anext__(self):
+        raise StopAsyncIteration
+NO_ITEMS = NoItems()
 ";
 
 /// Runs each mutant twice in one process, switched on and written by hand, and compares
@@ -443,6 +449,15 @@ fn a_switched_loop_runs_zero_times() {
         run(src, id_in(src, Mutator::Loop, "range(3)")),
         "['else']\n"
     );
+}
+
+#[test]
+fn a_switched_async_loop_runs_zero_times_or_fails() {
+    let src = "import asyncio\nasync def gen():\n    yield 1\nasync def f(source):\n    out = []\n    async for i in source:\n        out.append(i)\n    else:\n        out.append('else')\n    return out\n\
+               try:\n    print(asyncio.run(f(gen())))\nexcept TypeError:\n    print('TypeError')\n";
+    assert_eq!(run(src, 0), "[1, 'else']\n");
+    assert_eq!(run(src, id_of(src, "source", "no items")), "['else']\n");
+    assert_eq!(run(src, id_of(src, "source", "[]")), "TypeError\n");
 }
 
 #[test]
