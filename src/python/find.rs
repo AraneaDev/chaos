@@ -5,7 +5,7 @@
 //! "by start position, outer before inner", and ids follow that order.
 
 use super::parse::{NoStack, STACK_BYTES, on_stack};
-use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
+use crate::mutant::{Mutant, Mutator, Place, RAISES, Skipped, Span};
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
@@ -792,10 +792,14 @@ impl<'a> Finder<'a> {
             return;
         };
         for new in BINARY {
-            let fits_text = matches!(new, Operator::Add | Operator::Mult);
-            if new == node.op
-                || node.op == Operator::Mod && is_string_like(&node.left) && !fits_text
-            {
+            // After a text all but these raise a TypeError whatever follows, and `-` stands for
+            // them. `+` and `*` fit some values, and `/` a path.
+            let after_text = node.op == Operator::Mod && is_string_like(&node.left);
+            let for_text = matches!(
+                new,
+                Operator::Add | Operator::Mult | Operator::Div | Operator::Sub
+            );
+            if new == node.op || after_text && !for_text {
                 continue;
             }
             let typed = (at, new.as_str().to_string());
@@ -810,7 +814,9 @@ impl<'a> Finder<'a> {
                 .collect();
             let range = torn.last().map_or(expr.range(), |slot| slot.range);
             let replacement = self.splice(range, std::slice::from_ref(&typed));
+            self.compared = (after_text && new == Operator::Sub).then_some(("%", RAISES));
             self.emit(Mutator::Arithmetic, range, replacement);
+            self.compared = None;
 
             // The nearest operator is also made with the operands it had.
             let same = match (torn.as_slice(), loose_left, loose_right) {
@@ -965,7 +971,10 @@ impl<'a> Finder<'a> {
                     }
                 }
                 let written = (edits.len() > 1).then(|| self.splice(expr.range(), &edits));
-                found.push((mutator, (op.as_str(), swap), replacement, written));
+                let next_to_none = left.is_none_literal_expr() || right.is_none_literal_expr();
+                let raises = next_to_none && mutator == Mutator::Equality && swap == "<";
+                let becomes = if raises { RAISES } else { swap };
+                found.push((mutator, (op.as_str(), becomes), replacement, written));
             }
         }
         // Among the mutants of one node, the Mutator order decides. The sort is stable,
@@ -1583,8 +1592,14 @@ fn comparisons_for(op: CmpOp, left: &Expr, right: &Expr) -> Vec<&'static str> {
     };
     let ordered = all[0].contains(['<', '>']);
     if left.is_none_literal_expr() || right.is_none_literal_expr() {
-        // There is one `None`, so `==` and `is` are the same, and it has no order.
-        return all[..if ordered { 2 } else { 1 }].to_vec();
+        // There is one `None`, so `==` and `is` are the same. It has no order, so each of the
+        // four raises a TypeError for the same values, and one stands for all. The code around
+        // can catch that.
+        return if ordered {
+            all[..3].to_vec()
+        } else {
+            vec![all[0], "<"]
+        };
     }
     // Whether two equal numbers are one object is up to Python, not to the program.
     // With an `is` that was there already, `is not` is as good.
@@ -2261,12 +2276,12 @@ mod tests {
         assert!(none("x = a @ b\nz = -a\n", Arithmetic));
     }
     #[test]
-    fn only_plus_and_times_can_follow_a_text_in_the_place_of_a_percent() {
-        // Any other operator after a text is an error in every test that reaches it.
+    fn after_a_text_one_operator_stands_for_all_that_only_raise() {
+        // `-` raises a TypeError whatever follows. `/` gives a path in front of a path.
         for text in ["'%s'", "b'%d'", "f'%{b}'"] {
             assert_eq!(
                 replacements(&format!("x = {text} % a\n"), Arithmetic),
-                [format!("{text} + a"), format!("{text} * a")]
+                ["+", "-", "*", "/"].map(|op| format!("{text} {op} a"))
             );
         }
         assert_eq!(
@@ -2362,7 +2377,7 @@ mod tests {
         assert_eq!(replacements("x = a not in b\n", Equality), ["a in b"]);
     }
     #[test]
-    fn next_to_none_only_the_changes_that_can_differ_are_made() {
+    fn next_to_none_the_opposite_and_one_order_are_made() {
         for (op, to) in [
             ("==", "!="),
             ("!=", "=="),
@@ -2370,17 +2385,26 @@ mod tests {
             ("is not", "is"),
         ] {
             for (src, want) in [
-                (format!("x = a {op} None\n"), format!("a {to} None")),
-                (format!("x = None {op} a\n"), format!("None {to} a")),
-                (format!("x = a {op} (None)\n"), format!("a {to} (None)")),
+                (format!("x = a {op} None\n"), ["a {to} None", "a < None"]),
+                (format!("x = None {op} a\n"), ["None {to} a", "None < a"]),
+                (
+                    format!("x = a {op} (None)\n"),
+                    ["a {to} (None)", "a < (None)"],
+                ),
             ] {
-                assert_eq!(replacements(&src, Equality), [want]);
+                let want = want.map(|w| w.replace("{to}", to));
+                assert_eq!(replacements(&src, Equality), want);
             }
         }
+        // An order that is there already raises itself, and these two do not.
+        assert_eq!(
+            replacements("x = a < None\n", Boundary),
+            ["a <= None", "a != None", "a == None"]
+        );
         // In a chain it goes by the two operands of the operator itself.
         let chain = replacements("x = a == b == None\n", Equality);
-        assert_eq!(chain.len(), 8);
-        assert_eq!(chain[7], "a == b != None");
+        assert_eq!(chain.len(), 9);
+        assert_eq!(chain[7..], ["a == b != None", "a == b < None"]);
     }
     #[test]
     fn a_comparison_with_a_number_does_not_become_is() {

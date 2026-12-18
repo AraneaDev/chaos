@@ -52,3 +52,17 @@ def settings(given):
         return {**given}
     except TypeError:
         return given
+
+
+def unsigned(name):
+    try:
+        return name is None
+    except TypeError:
+        return False
+
+
+def line(value):
+    try:
+        return "%s" % value
+    except TypeError:
+        return str(value)

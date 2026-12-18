@@ -3,7 +3,7 @@
 //! Both forms come from the same `Report`, so they never disagree about a number.
 
 use crate::audit::Listing;
-use crate::mutant::{Mutant, Mutator, Outcome, Skipped};
+use crate::mutant::{Mutant, Mutator, Outcome, RAISES, Skipped};
 use crate::python::instrument::LeftOut;
 use crate::schedule::{Results, reason};
 use schemars::JsonSchema;
@@ -60,6 +60,9 @@ fn hint(mutator: Mutator) -> &'static str {
     }
 }
 
+/// For a change that only raises a `TypeError`.
+const RAISES_HINT: &str = "No test notices when this raises a TypeError: something catches it, or nothing looks at what follows.";
+
 /// The hint for one mutant: the one of its mutator, except for the changes that mean
 /// something else than the rest of their mutator.
 fn hint_of(mutant: &Mutant) -> &'static str {
@@ -77,7 +80,7 @@ fn hint_of(mutant: &Mutant) -> &'static str {
         (Mutator::Collection, _)
             if replacement.starts_with("{+") || replacement.starts_with("{-") =>
         {
-            "No test notices when this raises a TypeError."
+            RAISES_HINT
         }
         (Mutator::Logic, "any" | "all") => {
             "No test tells one matching item from all of them being needed."
@@ -91,6 +94,7 @@ fn hint_of(mutant: &Mutant) -> &'static str {
             "No test tells this default value from the changed one."
         }
         _ => match mutant.compared {
+            Some((_, RAISES)) => RAISES_HINT,
             Some(("<" | ">", "!=") | ("<=" | ">=", "==")) => {
                 "No test notices what happens on one of the two sides of this limit."
             }
@@ -816,7 +820,27 @@ mod tests {
             (
                 "{**a}",
                 "{+a}",
-                "No test notices when this raises a TypeError.",
+                "No test notices when this raises a TypeError: something catches it, or nothing looks at what follows.",
+            ),
+            (
+                "a is None",
+                "a < None",
+                "No test notices when this raises a TypeError: something catches it, or nothing looks at what follows.",
+            ),
+            (
+                "a != None",
+                "a < None",
+                "No test notices when this raises a TypeError: something catches it, or nothing looks at what follows.",
+            ),
+            (
+                "'%s' % a",
+                "'%s' - a",
+                "No test notices when this raises a TypeError: something catches it, or nothing looks at what follows.",
+            ),
+            (
+                "'%s' % a",
+                "'%s' / a",
+                "No test tells the result of this calculation from the changed one.",
             ),
         ] {
             let source = format!("x = {expression}\n");
@@ -885,7 +909,7 @@ mod tests {
         let all = [&[equal, object][..], &[other; 5]].concat();
         assert_eq!(hints("a is b", Mutator::Equality), all);
         assert_eq!(hints("a is not b", Mutator::Equality), all);
-        assert_eq!(hints("a is None", Mutator::Equality), [equal]);
+        assert_eq!(hints("a is None", Mutator::Equality)[0], equal);
     }
 
     fn hints(expression: &str, mutator: Mutator) -> Vec<&'static str> {

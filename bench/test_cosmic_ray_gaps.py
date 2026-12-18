@@ -117,8 +117,6 @@ class Comparing(unittest.TestCase):
             ("x = Literal[1]\n", "1", "2", "a type"),
             ("if TYPE_CHECKING:\n    x = 1\n", "1", "2", "a type"),
             ("def f(a, *, b): pass\n", "*", "/", "the signature of a function"),
-            ("x = None < a\n", "<", ">", "order or identity next to None"),
-            ("x = 'a' % b\n", "%", "-", "% that fills in a text"),
         ]:
             found, counts = gaps.compare(source, listing(), [changed(source, "Any", old, new)])
             self.assertEqual((found, dict(counts)), ([], {f"exception: {reason}": 1}))
@@ -131,6 +129,56 @@ class Comparing(unittest.TestCase):
             self.assertEqual(found, [(1, "RemoveDecorator", "def f(a): pass")])
             chaos = listing(mutant(source, "decorator", name, "lambda f: f"))
             self.assertEqual(gaps.compare(source, chaos, [change])[0], [])
+
+    def test_one_change_that_raises_stands_for_the_others_and_they_are_counted(self):
+        none = "an order next to None, made by the one to <"
+        text = "an operator after a text, made by the one to -"
+        for source, old, name, new, ours, reason in [
+            ("x = a is None\n", "is", "Comparison", "Is_GtE", "a < None", none),
+            ("x = a is not None\n", "is not", "Comparison", "IsNot_Gt", "a < None", none),
+            ("x = None == a\n", "==", "Comparison", "Eq_LtE", "None < a", none),
+            ("x = b or a != ( # is <\n None)\n", "!=", "Comparison", "NotEq_Gt", "a < (\n None)", none),
+            ("x = 'a%' % b\n", "% b", "Binary", "Mod_Pow", "'a%' - b", text),
+            ("x = 'a' % b * c\n", "%", "Binary", "Mod_BitOr", "'a' - b * c", text),
+        ]:
+            typed = {"GtE": ">=", "Gt": ">", "LtE": "<=", "Pow": "** b", "BitOr": "|"}
+            operator = f"Replace{name}Operator_{new}"
+            change = changed(source, operator, old, typed[new.split("_")[1]])
+            # All of the line but `x = `, up to the comparison itself.
+            place = source[source.index("a") if "b or" in source else 4 :].rstrip()
+            one = mutant(source, "any", place, ours)
+            found, counts = gaps.compare(source, listing(one), [change])
+            self.assertEqual((found, dict(counts)), ([], {reason: 1}), source)
+            # Without that one nothing stands for it.
+            found, _ = gaps.compare(source, listing(), [change])
+            self.assertEqual(len(found), 1, source)
+
+    def test_after_a_text_a_division_can_give_a_path(self):
+        source = "x = 'a' % b\n"
+        ours = mutant(source, "arithmetic", "'a' % b", "'a' - b")
+        change = changed(source, "ReplaceBinaryOperator_Mod_Div", "%", "/")
+        self.assertEqual(len(gaps.compare(source, listing(ours), [change])[0]), 1)
+
+    def test_an_order_next_to_none_that_becomes_another_order_stays_as_it_is(self):
+        source = "x = None >= a\n"
+        change = changed(source, "ReplaceComparisonOperator_GtE_Lt", ">=", "<")
+        found, counts = gaps.compare(source, listing(), [change])
+        reason = "another order next to None, which raises like the one that is there"
+        self.assertEqual((found, dict(counts)), ([], {reason: 1}))
+        other = changed(source, "ReplaceComparisonOperator_GtE_Eq", ">=", "==")
+        self.assertEqual(len(gaps.compare(source, listing(), [other])[0]), 1)
+
+    def test_next_to_none_identity_is_equality(self):
+        reason = "identity next to None, which is the same as equality"
+        source = "x = a is None\n"
+        same = changed(source, "ReplaceComparisonOperator_Is_Eq", "is", "==")
+        found, counts = gaps.compare(source, listing(), [same])
+        self.assertEqual((found, dict(counts)), ([], {reason: 1}))
+        other = changed(source, "ReplaceComparisonOperator_Is_NotEq", "is", "!=")
+        self.assertEqual(len(gaps.compare(source, listing(), [other])[0]), 1)
+        ours = mutant(source, "equality", "a is None", "a is not None")
+        found, counts = gaps.compare(source, listing(ours), [other])
+        self.assertEqual((found, dict(counts)), ([], {reason: 1}))
 
     def test_next_to_an_exception_everything_is_still_listed(self):
         for source, old, new in [

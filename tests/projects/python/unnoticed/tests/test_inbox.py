@@ -1,6 +1,6 @@
 import asyncio
 
-from inbox import Letter, collected, folder, label, settings, subject
+from inbox import Letter, collected, folder, label, line, settings, subject, unsigned
 
 
 def test_folder():
@@ -31,3 +31,12 @@ def test_collected():
 
 def test_settings():
     assert settings({"lamp": 1}) == {"lamp": 1}
+
+
+def test_unsigned():
+    assert unsigned("ann") is False
+
+
+def test_line():
+    assert line("ann") == "ann"
+    assert line(3) == "3"

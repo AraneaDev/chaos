@@ -265,3 +265,115 @@ line = 54
 mutator = "return"
 replacement = "None"
 outcome = "not_reached"
+
+# test_unsigned: AssertionError: assert None is False
+[[mutant]]
+file = "inbox.py"
+line = 58
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# a text has no order with None, and after the TypeError the answer is False as well
+[[mutant]]
+file = "inbox.py"
+line = 59
+mutator = "equality"
+replacement = 'name < None'
+outcome = "survived"
+
+# test_unsigned: True is False
+[[mutant]]
+file = "inbox.py"
+line = 59
+mutator = "equality"
+replacement = 'name is not None'
+outcome = "killed"
+
+# test_unsigned: AssertionError: assert True is False
+[[mutant]]
+file = "inbox.py"
+line = 59
+mutator = "return"
+replacement = "not (name is None)"
+outcome = "killed"
+
+# nothing raises without another change
+[[mutant]]
+file = "inbox.py"
+line = 60
+mutator = "exception"
+replacement = "_chaos_rt.NeverRaised"
+outcome = "not_reached"
+
+# nothing raises without another change
+[[mutant]]
+file = "inbox.py"
+line = 61
+mutator = "boolean"
+replacement = "True"
+outcome = "not_reached"
+
+# test_line: AssertionError: assert None == 'ann'
+[[mutant]]
+file = "inbox.py"
+line = 65
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# a text cannot be subtracted from, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = '"%s" - value'
+outcome = "survived"
+
+# a text cannot be divided, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = '"%s" / value'
+outcome = "survived"
+
+# test_line: '%sann' == 'ann'
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = '"%s" + value'
+outcome = "killed"
+
+# test_line: '%s%s%s' == '3'
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = '"%s" * value'
+outcome = "killed"
+
+# test_line: AssertionError: assert None == 'ann'
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# nothing raises without another change
+[[mutant]]
+file = "inbox.py"
+line = 67
+mutator = "exception"
+replacement = "_chaos_rt.NeverRaised"
+outcome = "not_reached"
+
+# nothing raises without another change
+[[mutant]]
+file = "inbox.py"
+line = 68
+mutator = "return"
+replacement = "None"
+outcome = "not_reached"

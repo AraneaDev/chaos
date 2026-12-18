@@ -120,7 +120,7 @@ The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, 
 | `a == b`, `a != b` | `a <= b`, `a > b` | `a` is below `b` |
 | `a == b`, `a != b` | `a is b`, `a is not b` | `a` equals `b` and is another object |
 
-Next to `None` only the opposite is made, since there is one `None` and it has no order. Nothing becomes `is` in front of a number, where the answer is up to Python. The last row can also survive in front of a short text, for the same reason: Python often keeps equal texts as one object, and then no test can tell. `equality` also turns `in` and `not in` into each other.
+Next to `None` the opposite is made and one order, so `x is None` becomes `x is not None` and `x < None`. `None` has no order, so `<` raises a `TypeError` that the code around may catch. `<=`, `>` and `>=` do the same for the same values. Nothing becomes `is` in front of a number, where the answer is up to Python. The last row can also survive in front of a short text, for the same reason: Python often keeps equal texts as one object, and then no test can tell. `equality` also turns `in` and `not in` into each other.
 
 `condition` makes a test always true, always false, and turns it around with a `not` in front. The `not` goes where it would be typed, so `a and b` becomes `not a and b`. It is left out where `equality` or `logic` already does the same. The test of a `while` is never made always true. A guard in a `match` only gets the `not`, because `branch` already makes its `case` never match.
 
@@ -132,7 +132,7 @@ Next to `None` only the opposite is made, since there is one `None` and it has n
 
 `exception` makes an `except` stop catching its type: `except ValueError:` then catches only a private class of Chaos that nothing raises, so the handler never runs. In a tuple, one type at a time is taken out. A bare `except:` is left alone, and so is a type in a tuple that another one there surely covers: anything next to `BaseException`, and a built-in type such as `ValueError` next to `Exception`.
 
-`arithmetic` puts each of the other eleven in the place of one of `+`, `-`, `*`, `/`, `//`, `%`, `**`, `>>`, `<<`, `|`, `&` and `^`, as if it were typed over it. An operator that binds looser or tighter can then take other operands, as in `a + b * c` to `a + b - c`; one of the eleven is also made with the operands the original had, as in `a / b ** c` to `a / (b * c)`. After a text, `%` fills in values, so there it only becomes `+` and `*`. A `|` between types, such as `int | None`, makes a type and is left alone; when Chaos cannot tell that both sides are types it changes the `|`. `+=` and the like belong to `assignment`. A power can ask for more memory or time than there is, and is then stopped as any other mutant is.
+`arithmetic` puts each of the other eleven in the place of one of `+`, `-`, `*`, `/`, `//`, `%`, `**`, `>>`, `<<`, `|`, `&` and `^`, as if it were typed over it. An operator that binds looser or tighter can then take other operands, as in `a + b * c` to `a + b - c`; one of the eleven is also made with the operands the original had, as in `a / b ** c` to `a / (b * c)`. After a text, `%` fills in values, so there it only becomes `+`, `*`, `/` and `-`. The `-` raises a `TypeError` and stands for the rest, which do the same. The `/` can give a path. A `|` between types, such as `int | None`, makes a type and is left alone; when Chaos cannot tell that both sides are types it changes the `|`. `+=` and the like belong to `assignment`. A power can ask for more memory or time than there is, and is then stopped as any other mutant is.
 
 `sign` turns each of `-x`, `+x` and `~x` into the other two, into `not x` and into `x`. Before a number it leaves out what `number` already does, such as `~5`, which is `-(5 + 1)`, and what changes nothing, such as `+5` to `5`. In front of other operators `not` also takes all that follows, as it does when it is typed there: `-a * b` becomes `(not a) * b` and `not a * b`.
 
@@ -149,8 +149,8 @@ Left out altogether:
 Every change that cosmic-ray 8.9 makes by default, Chaos makes too, except:
 
 - the places above that are left out;
-- next to `None`, an order and the swap of `is` and `==`;
-- after a text, any operator for `%` but `+` and `*`;
+- next to `None`, the other three orders, which `<` stands for, and the swap of `is` and `==`, which mean the same there;
+- after a text, the operators for `%` that `-` stands for;
 - changes that no program can notice, such as 5 to 6 in `if 5`.
 
 VariableReplacer and VariableInserter are no part of that: they only run for a name that you configure. `bench/cosmic_ray_gaps.py` checks all this for any file and prints what is missing.
