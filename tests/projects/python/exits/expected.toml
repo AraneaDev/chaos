@@ -62,6 +62,14 @@ mutator = "condition"
 replacement = "True"
 outcome = "killed"
 
+# leave(0) ends the process before the tests do
+[[mutant]]
+file = "program.py"
+line = 6
+mutator = "condition"
+replacement = "not code > 0"
+outcome = "killed"
+
 [[mutant]]
 file = "program.py"
 line = 6
@@ -149,6 +157,14 @@ file = "program.py"
 line = 12
 mutator = "condition"
 replacement = "True"
+outcome = "killed"
+
+# test_stop: SystemExit: 0
+[[mutant]]
+file = "program.py"
+line = 12
+mutator = "condition"
+replacement = "not code > 0"
 outcome = "killed"
 
 [[mutant]]

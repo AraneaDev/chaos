@@ -68,6 +68,7 @@ fn hint_of(mutant: &Mutant) -> &'static str {
         (Mutator::Branch, "continue") => {
             "No test notices when this loop stops instead of going on with the next item."
         }
+        (Mutator::Branch, "break") => "No test notices when this loop goes on instead of stopping.",
         (Mutator::Number, _) if mutant.default_value => "No test depends on this default value.",
         _ => match mutant.compared {
             Some(("<" | ">", "!=") | ("<=" | ">=", "==")) => {
@@ -730,13 +731,14 @@ mod tests {
             hint_of(&with(Mutator::Logic, "min", false)),
             hint_of(&with(Mutator::Logic, "max", false)),
             hint_of(&with(Mutator::Branch, "continue", false)),
+            hint_of(&with(Mutator::Branch, "break", false)),
             hint_of(&with(Mutator::Number, "20", true)),
         ];
         assert_eq!(hints[0], hints[1]);
         assert_eq!(hints[2], hints[3]);
         let mut distinct: Vec<&str> = hints.to_vec();
         distinct.dedup();
-        assert_eq!(distinct.len(), 4);
+        assert_eq!(distinct.len(), 5);
         for plain in [Mutator::Logic, Mutator::Branch, Mutator::Number] {
             let other = hint_of(&with(plain, "x", false));
             assert_eq!(other, hint(plain));

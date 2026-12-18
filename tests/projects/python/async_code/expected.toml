@@ -185,6 +185,14 @@ mutator = "condition"
 replacement = "False"
 outcome = "killed"
 
+# test_publish_stops_at_the_limit: assert 0 == 2
+[[mutant]]
+file = "stream.py"
+line = 19
+mutator = "condition"
+replacement = "not sent >= limit"
+outcome = "killed"
+
 # one item too many: 3, not 2
 [[mutant]]
 file = "stream.py"
@@ -356,3 +364,11 @@ line = 18
 mutator = "loop"
 replacement = "[]"
 outcome = "killed"
+
+# the loop goes on, and puts no item after the limit either
+[[mutant]]
+file = "stream.py"
+line = 20
+mutator = "branch"
+replacement = "continue"
+outcome = "survived"

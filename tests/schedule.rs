@@ -56,7 +56,7 @@ struct Sample {
     python: Option<PathBuf>,
     /// Mutators that are switched off, so that a test can keep to the mutants it is about.
     off: Vec<Mutator>,
-    /// False to keep one change or two of each operator, see `is_usual`.
+    /// False to keep one change or two of each operator and test, see `is_usual`.
     every_change: bool,
 }
 
@@ -79,6 +79,7 @@ fn is_usual(m: &Mutant) -> bool {
                 )
             );
         }
+        Mutator::Condition => return !m.replacement.starts_with("not "),
         _ => return true,
     };
     // Not looking at where it is: none of these tests has the same operator twice.

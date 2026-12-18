@@ -368,6 +368,30 @@ fn continue_switches_to_break_and_skips_the_else() {
 }
 
 #[test]
+fn break_switches_to_continue_and_then_the_else_runs() {
+    let src = "out = []\nfor i in range(4):\n    if i == 1:\n        break\n    out.append(i)\nelse:\n    out.append('else')\nprint(out)\n";
+    assert_eq!(run(src, 0), "[0]\n");
+    let id = id_in(src, Mutator::Branch, "break");
+    assert_eq!(run(src, id), "[0, 2, 3, 'else']\n");
+}
+
+#[test]
+fn a_not_goes_where_it_is_typed() {
+    let src = "a, b, c = 0, 0, 1\ny = [b if a and b or c else 5]\nprint(*y)\n";
+    assert_eq!(run(src, 0), "0\n");
+    // `not a` is true and `b` is not, so `c` still decides.
+    let typed = id_of(src, "a and b or c", "not a and b or c");
+    assert_eq!(run(src, typed), "0\n");
+    let or = id_of(src, "a and b or c", "a and b and c");
+    assert_eq!(run(src, or), "5\n");
+    let src = "a, b = 0, 0\ny = [1 if (a and b) else 5, 1 if a and b else 5]\nprint(*y)\n";
+    let whole = id_of(src, "a and b", "not (a and b)");
+    assert_eq!(run(src, whole), "1 5\n");
+    let first = id_of(src, "a and b", "not a and b");
+    assert_eq!(run(src, first), "5 5\n");
+}
+
+#[test]
 fn lines_around_a_switched_continue_are_the_original_ones() {
     let src = "for i in range(3):\n    if i == 1:\n        continue\n    pass\n1 / 0\n";
     let id = id_in(src, Mutator::Branch, "continue");
@@ -502,7 +526,7 @@ fn switches_are_written_exactly() {
         ),
         (
             "if a:\n    pass\n",
-            "if ((a) if _chaos_rt.none(1, 2) else (True) if _chaos_rt.on(1) else (False)):\n    pass\n",
+            "if ((a) if _chaos_rt.none(1, 3) else (True) if _chaos_rt.on(1) else (False) if _chaos_rt.on(2) else (not a)):\n    pass\n",
         ),
         ("run(x)\n", "((run(x)) if _chaos_rt.none(1, 1) else None)\n"),
         (
@@ -511,7 +535,7 @@ fn switches_are_written_exactly() {
         ),
         (
             "if c:\n\tt += v\n",
-            "if ((c) if _chaos_rt.none(1, 2) else (True) if _chaos_rt.on(1) else (False)):\n\tif _chaos_rt.on(3): t -= v\n\telse: t += v\n",
+            "if ((c) if _chaos_rt.none(1, 3) else (True) if _chaos_rt.on(1) else (False) if _chaos_rt.on(2) else (not c)):\n\tif _chaos_rt.on(4): t -= v\n\telse: t += v\n",
         ),
         (
             "match v:\n    case X:\n        pass\n    case Y if g:\n        pass\n",

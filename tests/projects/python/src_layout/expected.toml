@@ -417,6 +417,14 @@ mutator = "condition"
 replacement = "False"
 outcome = "killed"
 
+# test_shipping_is_free_from_the_limit_up: AssertionError: assert 5 == 0
+[[mutant]]
+file = "src/shop/rates.py"
+line = 15
+mutator = "condition"
+replacement = "not amount >= FREE_FROM"
+outcome = "killed"
+
 # the amounts are 150 and 10, never exactly 100
 [[mutant]]
 file = "src/shop/rates.py"
@@ -623,6 +631,14 @@ file = "src/shop/rates.py"
 line = 25
 mutator = "condition"
 replacement = "False"
+outcome = "survived"
+
+# no test looks at what is printed
+[[mutant]]
+file = "src/shop/rates.py"
+line = 25
+mutator = "condition"
+replacement = "not DEBUG"
 outcome = "survived"
 
 # describe gives None

@@ -24,6 +24,14 @@ mutator = "condition"
 replacement = "False"
 outcome = "killed"
 
+# test_total_skips_negatives: assert -2 == 4
+[[mutant]]
+file = "scan.py"
+line = 4
+mutator = "condition"
+replacement = "not value < 0"
+outcome = "killed"
+
 # No value is 0, so `<=` skips the same ones.
 [[mutant]]
 file = "scan.py"

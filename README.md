@@ -119,6 +119,8 @@ The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, 
 
 Next to `None` only the opposite is made, since there is one `None` and it has no order. Nothing becomes `is` in front of a number, where the answer is up to Python. The last row can also survive in front of a short text, for the same reason: Python often keeps equal texts as one object, and then no test can tell. `equality` also turns `in` and `not in` into each other.
 
+`condition` makes a test always true, always false, and turns it around with a `not` in front. The `not` goes where it would be typed, so `a and b` becomes `not a and b`. It is left out where `equality` or `logic` already does the same. The test of a `while` is never made always true.
+
 `number` adds one to a number and takes one off it, two separate changes, so `0` becomes `1` and `-1`, wherever it is code that runs. Numbers in type annotations, in a `Literal[...]` and in the value of a `TypeAlias` are types and are left alone; numbers in a `match` pattern cannot be switched there and are listed as skipped. A number that is a statement by itself is left alone too. Where a number only counts as true or false, only a change that turns it is made: a `0` becomes `1`, a `1` becomes `0`, and any other number, such as the one in `not 4`, is left alone. When the other number would make the whole test of an `if` always true or always false, as in `if 1`, `if not 0` or `if a and 1`, it is left alone too, because `condition` already does that, unless `condition` is switched off. The test of a `while` is only made false by `condition`, so there a number that would make it always true is changed. A float so large that one more or one less is rounded away, such as `1e20`, is left alone as well. A number below 1 in front of `**` gets a third change: `0.5 ** n` also becomes `-0.5 ** n`, which is the power below zero.
 
 `loop` makes a `for` loop run zero times, as if it went over `[]`. Comprehensions, `async for` and loops over an empty `[]` or `()` are left alone.
@@ -131,7 +133,7 @@ Next to `None` only the opposite is made, since there is one `None` and it has n
 
 `sign` turns each of `-x`, `+x` and `~x` into the other two, into `not x` and into `x`. Before a number it leaves out what `number` already does, such as `~5`, which is `-(5 + 1)`, and what changes nothing, such as `+5` to `5`. In front of other operators `not` also takes all that follows, as it does when it is typed there: `-a * b` becomes `(not a) * b` and `not a * b`.
 
-`logic` also swaps `any` and `all`, and `min` and `max`, when they are the built-ins and not a name the file defines itself. `branch` also turns a `continue` into a `break`, except on a line shared with other code and in a `finally` block.
+`logic` also swaps `any` and `all`, and `min` and `max`, when they are the built-ins and not a name the file defines itself. In a chain of three or more it changes each `and` or `or` by itself and all of them at once. `branch` also turns `continue` and `break` into each other, except on a line shared with other code and in a `finally` block.
 
 Chaos uses a `.venv` or `venv` in the project if there is one, else the active `VIRTUAL_ENV`, else `python3` from your path. The `python` key only works when `allow_project_commands = true` is set in your own settings file.
 

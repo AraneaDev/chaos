@@ -33,6 +33,14 @@ mutator = "condition"
 replacement = "False"
 outcome = "killed"
 
+# test_subtotal: ==================================== ERRORS ====================================
+[[mutant]]
+file = "cart.py"
+line = 11
+mutator = "condition"
+replacement = "not quantity < 1"
+outcome = "killed"
+
 # the book has quantity 1 and now raises
 [[mutant]]
 file = "cart.py"
@@ -321,6 +329,14 @@ mutator = "condition"
 replacement = "False"
 outcome = "killed"
 
+# test_total_pays_shipping_below_the_limit: assert 45 == 50
+[[mutant]]
+file = "cart.py"
+line = 23
+mutator = "condition"
+replacement = "not amount > self.FREE_SHIPPING"
+outcome = "killed"
+
 # the amounts are 45, 80 and 70, never exactly 50
 [[mutant]]
 file = "cart.py"
@@ -535,6 +551,14 @@ file = "cart.py"
 line = 32
 mutator = "condition"
 replacement = "False"
+outcome = "not_reached"
+
+# no test calls names
+[[mutant]]
+file = "cart.py"
+line = 32
+mutator = "condition"
+replacement = "not name"
 outcome = "not_reached"
 
 # Numbers in assignments and number defaults

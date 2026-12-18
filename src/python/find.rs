@@ -106,6 +106,7 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> 
 const DEBUG_FIELD: &str = "f-string debug field (`{x=}`)";
 const SHARED_LINE: &str = "shares its line with other code";
 const TOO_DEEP: &str = "nested too deeply for Python";
+const LONG_CHAIN: &str = "one of more than 200 operators in a row";
 const IN_PATTERN: &str = "inside a match pattern";
 const IN_FINALLY: &str =
     "leaves a finally block, where break and continue are a warning from Python 3.14";
@@ -578,6 +579,43 @@ impl<'a> Finder<'a> {
             self.emit(Mutator::Condition, test.range(), "True".to_string());
         }
         self.emit(Mutator::Condition, test.range(), "False".to_string());
+        if self.needs_not(test) {
+            let text = self.splice(test.range(), &[]);
+            let loose = matches!(
+                test,
+                Expr::BoolOp(_) | Expr::If(_) | Expr::Yield(_) | Expr::YieldFrom(_)
+            );
+            let named = matches!(test, Expr::Named(_));
+            let negated = if named || loose && self.parenthesized(test.range()) {
+                format!("not ({text})")
+            } else {
+                format!("not {text}")
+            };
+            self.emit(Mutator::Condition, test.range(), negated);
+        }
+    }
+
+    /// Whether `not` typed in front of a test changes it in a way that nothing else does. It
+    /// tells more than a test that is always true or false: in a loop, values on both sides
+    /// can notice each of those and still give the same with every answer turned around.
+    /// In front of `a and b` it only goes with `a`.
+    fn needs_not(&self, test: &Expr) -> bool {
+        let first = match test {
+            Expr::BoolOp(node) if !self.parenthesized(test.range()) => &node.values[0],
+            _ => test,
+        };
+        match first {
+            // `logic` takes this `not` away, and two of them are none.
+            Expr::UnaryOp(node) if node.op == UnaryOp::Not => false,
+            // `equality` turns these around.
+            Expr::Compare(node) if node.ops.len() == 1 => {
+                matches!(node.ops[0], CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE)
+                    || self.options.off.contains(&Mutator::Equality)
+            }
+            // Always true or always false, as the other two changes are.
+            Expr::Lambda(_) => false,
+            _ => !first.is_literal_expr(),
+        }
     }
 
     fn function_body(&mut self, body: &[Stmt]) {
@@ -880,6 +918,15 @@ impl<'a> Finder<'a> {
         }
         let replacement = self.splice(expr.range(), &edits);
         self.emit(Mutator::Logic, expr.range(), replacement);
+        if edits.len() > MAX_OPERATORS {
+            self.skip_here(Mutator::Logic, expr.start().to_usize(), LONG_CHAIN);
+        } else if edits.len() > 1 {
+            // As typed, so in `a or b and c` the `and` goes first.
+            for edit in &edits {
+                let replacement = self.splice(expr.range(), std::slice::from_ref(edit));
+                self.emit(Mutator::Logic, expr.range(), replacement);
+            }
+        }
     }
 
     fn string_literal(&mut self, expr: &Expr, node: &ast::ExprStringLiteral) {
@@ -937,14 +984,15 @@ impl<'a> Finder<'a> {
         self.emit(Mutator::Logic, call.func.range(), to.to_string());
     }
 
-    fn continue_statement(&mut self, stmt: &Stmt) {
+    /// `break` and `continue`, each into the other.
+    fn loop_jump(&mut self, stmt: &Stmt, from: &str, to: &str) {
         let range = stmt.range();
         let (start, end) = (range.start().to_usize(), range.end().to_usize());
         if self.code_before(start) || self.code_after(end) {
             self.skip_here(Mutator::Branch, start, SHARED_LINE);
             return;
         }
-        // Python 3.14 warns about the `break` this would write, and the warning is part of
+        // Python 3.14 warns about both, so the one this would write is one more warning in
         // what the file says on that version.
         if self.in_finally {
             self.skip_here(Mutator::Branch, start, IN_FINALLY);
@@ -953,8 +1001,8 @@ impl<'a> Finder<'a> {
         self.emit_full(
             Mutator::Branch,
             range,
-            "continue".to_string(),
-            "break".to_string(),
+            from.to_string(),
+            to.to_string(),
             Place::Statement {
                 statement: Span { start, end },
             },
@@ -1260,7 +1308,8 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 self.visit_body(&node.finalbody);
                 self.in_finally = before;
             }
-            Stmt::Continue(_) => self.continue_statement(stmt),
+            Stmt::Continue(_) => self.loop_jump(stmt, "continue", "break"),
+            Stmt::Break(_) => self.loop_jump(stmt, "break", "continue"),
             Stmt::Return(node) => {
                 if let Some(value) = &node.value {
                     self.return_value(value);
@@ -1886,15 +1935,18 @@ mod tests {
     }
     #[test]
     fn comparison_in_if() {
-        // condition true, condition false, boundary to the five others, number twice
+        // condition true, false and turned around, boundary to the five others, number twice
         assert_eq!(
             kinds_on_line("if a < 3:\n    b()\n", 1),
-            [&[Condition; 2][..], &[Boundary; 5], &[Number; 2]].concat()
+            [&[Condition; 3][..], &[Boundary; 5], &[Number; 2]].concat()
         );
     }
     #[test]
-    fn while_never_becomes_endless() {
-        assert_eq!(replacements("while a:\n    b()\n", Condition), ["False"]);
+    fn the_test_of_a_while_is_never_always_true() {
+        assert_eq!(
+            replacements("while a:\n    b()\n", Condition),
+            ["False", "not a"]
+        );
     }
     #[test]
     fn string_concat_is_changed_like_any_other_plus() {
@@ -2291,8 +2343,78 @@ mod tests {
         assert_eq!(replacements("x = a or b\n", Logic), ["a and b"]);
     }
     #[test]
-    fn a_chain_of_and_swaps_every_operator() {
-        assert_eq!(replacements("x = a and b and c\n", Logic), ["a or b or c"]);
+    fn a_chain_of_and_swaps_every_operator_and_each_alone() {
+        assert_eq!(
+            replacements("x = a and b and c\n", Logic),
+            ["a or b or c", "a or b and c", "a and b or c"]
+        );
+        assert_eq!(
+            replacements("x = a or b and c or d\n", Logic),
+            [
+                "a and b and c and d",
+                "a and b and c or d",
+                "a or b and c and d",
+                "b or c"
+            ]
+        );
+    }
+    #[test]
+    fn a_very_long_chain_swaps_only_as_a_whole() {
+        let chain = |more: usize| format!("x = a{}\n", " and b".repeat(more));
+        assert_eq!(of(&chain(200), Logic).len(), 201);
+        assert_eq!(of(&chain(201), Logic).len(), 1);
+        assert_eq!(skipped(&chain(201)), [(1, Logic)]);
+    }
+    #[test]
+    fn a_test_is_turned_around_by_a_not_in_front_of_it() {
+        for (test, negated) in [
+            ("a", "not a"),
+            ("f(a)", "not f(a)"),
+            ("a < b", "not a < b"),
+            ("a == b < c", "not a == b < c"),
+            // Only the first one, as it is typed.
+            ("a and b", "not a and b"),
+            ("a < b or c", "not a < b or c"),
+            ("(a == b or c) and d", "not (a == b or c) and d"),
+            // All of it, when the brackets are there already.
+            ("(a and b)", "not (a and b)"),
+            ("(a if b else c)", "not (a if b else c)"),
+            ("(a := b)", "not (a := b)"),
+        ] {
+            for src in [
+                format!("if {test}:\n    f()\n"),
+                format!("if d:\n    f()\nelif {test}:\n    f()\n"),
+                format!("while {test}:\n    f()\n"),
+                format!("x = y if {test} else z\n"),
+                format!("x = [y for y in z if {test}]\n"),
+            ] {
+                let made = replacements(&src, Condition);
+                assert!(made.iter().any(|r| r == negated), "for {src}: {made:?}");
+            }
+        }
+    }
+    #[test]
+    fn a_not_in_front_of_a_test_that_another_change_already_makes_is_left_out() {
+        for test in [
+            "not a",
+            "not a and b",
+            "a == b",
+            "a is None",
+            "a in b and c",
+            "True",
+            "1",
+            "'a'",
+        ] {
+            let made = replacements(&format!("if {test}:\n    f()\n"), Condition);
+            assert!(made.iter().all(|r| !r.starts_with("not")), "{made:?}");
+        }
+        // Then nothing else turns it around.
+        let options = FindOptions {
+            off: vec![Equality],
+            ..FindOptions::default()
+        };
+        let made = find_mutants("if a == b:\n    f()\n", &options).unwrap();
+        assert!(made.mutants.iter().any(|m| m.replacement == "not a == b"));
     }
     #[test]
     fn not_is_dropped() {
@@ -2315,12 +2437,16 @@ mod tests {
             [
                 pair("a", "True"),
                 pair("a", "False"),
+                pair("a", "not a"),
                 pair("b", "True"),
                 pair("b", "False"),
+                pair("b", "not b"),
                 pair("c", "True"),
                 pair("c", "False"),
+                pair("c", "not c"),
                 pair("i", "True"),
                 pair("i", "False"),
+                pair("i", "not i"),
             ]
         );
     }
