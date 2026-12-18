@@ -23,7 +23,8 @@ pub struct FindOptions {
     pub off: Vec<Mutator>,
     /// Keep only mutants that start on these lines.
     pub lines: Option<RangeInclusive<u32>>,
-    /// Also add one to a number that is the default value of a parameter.
+    /// Marks a number that is the default value of a parameter as such, so the report
+    /// can say so. Every number is mutated either way.
     pub number_defaults: bool,
 }
 
@@ -107,10 +108,22 @@ const IN_FINALLY: &str =
     "leaves a finally block, where break and continue are a warning from Python 3.14";
 
 /// Decorators that are never removed: without them the file, the class or its uses mostly
-/// fail to load, which says nothing about the tests. Matched on the last name, so
+/// fail to load or work at all, which says nothing about the tests, or only type checkers
+/// read them. Matched on the last name, so
 /// `functools.wraps(f)` and `wraps(f)` are both kept.
-const KEPT_DECORATORS: [&str; 7] = [
+const KEPT_DECORATORS: [&str; 17] = [
     "property",
+    "setter",
+    "getter",
+    "deleter",
+    "cached_property",
+    "singledispatch",
+    "singledispatchmethod",
+    // Only for type checkers: nothing at run time depends on them.
+    "override",
+    "final",
+    "no_type_check",
+    "type_check_only",
     "staticmethod",
     "classmethod",
     "overload",
@@ -157,9 +170,6 @@ struct Finder<'a> {
     scope: Vec<String>,
     /// While set, mutants are recorded as skipped instead.
     skip: Option<&'static str>,
-    /// Above zero where a number is mutated: inside a comparison, return value, call
-    /// argument, assignment, subscript or collection literal.
-    number_depth: u32,
     /// `+` operations that belong to a chain containing a string.
     concatenations: HashSet<TextRange>,
     /// Above zero while inside the expression of an f-string field.
@@ -183,7 +193,6 @@ impl<'a> Finder<'a> {
             lines: line_starts(source),
             scope: Vec::new(),
             skip: None,
-            number_depth: 0,
             concatenations: HashSet::new(),
             f_string_depth: 0,
             shadowed: HashSet::new(),
@@ -729,12 +738,6 @@ impl<'a> Finder<'a> {
         }
     }
 
-    fn with_numbers(&mut self, walk: impl FnOnce(&mut Self)) {
-        self.number_depth += 1;
-        walk(self);
-        self.number_depth -= 1;
-    }
-
     fn parameter_default(&mut self, default: &'a Expr) {
         if self.options.number_defaults && is_signed_number(default) {
             let replacement = format!("{} + 1", self.text(default.range()));
@@ -769,7 +772,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
                     self.visit_decorator(decorator);
                 }
                 if let Some(arguments) = &class.arguments {
-                    self.with_numbers(|this| this.visit_arguments(arguments));
+                    self.visit_arguments(arguments);
                 }
                 self.scope.push(class.name.id.to_string());
                 let before = std::mem::replace(&mut self.in_finally, false);
@@ -796,7 +799,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
             }
             Stmt::For(node) => {
                 // An `async for` needs an asynchronous iterable, which `[]` is not.
-                if !node.is_async {
+                if !node.is_async && !is_empty_sequence(&node.iter) {
                     self.emit(Mutator::Loop, node.iter.range(), "[]".to_string());
                 }
                 self.visit_expr(&node.target);
@@ -817,22 +820,19 @@ impl<'a> Visitor<'a> for Finder<'a> {
             Stmt::Return(node) => {
                 if let Some(value) = &node.value {
                     self.return_value(value);
-                    self.number_depth += 1;
                     self.visit_expr(value);
-                    self.number_depth -= 1;
                 }
             }
             Stmt::Assign(node) if node.targets.iter().any(is_dunder_all) => {}
             Stmt::AnnAssign(node) if is_dunder_all(&node.target) => {}
-            Stmt::Assign(_) | Stmt::AnnAssign(_) => {
-                self.with_numbers(|this| visitor::walk_stmt(this, stmt));
-            }
+            // A type alias in the older spelling: its value is a type, like an annotation.
+            Stmt::AnnAssign(node) if is_type_alias(&node.annotation) => {}
             Stmt::AugAssign(node) => {
                 if is_dunder_all(&node.target) {
                     return;
                 }
                 self.aug_assign(node);
-                self.with_numbers(|this| visitor::walk_stmt(this, stmt));
+                visitor::walk_stmt(self, stmt);
             }
             Stmt::Assert(_) | Stmt::TypeAlias(_) => {}
             Stmt::Expr(node) => {
@@ -867,9 +867,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 }
                 self.partner_call(call);
                 self.visit_expr(&call.func);
-                self.number_depth += 1;
                 self.visit_arguments(&call.arguments);
-                self.number_depth -= 1;
             }
             Expr::BoolOp(node) => {
                 self.bool_op(expr, node);
@@ -885,11 +883,8 @@ impl<'a> Visitor<'a> for Finder<'a> {
                     self.emit(Mutator::Logic, expr.range(), replacement);
                 }
                 // A minus before a number is the number's own business.
-                let named = matches!(
-                    &*node.operand,
-                    Expr::Name(_) | Expr::Attribute(_) | Expr::Call(_)
-                );
-                if node.op == UnaryOp::USub && named {
+                let number = matches!(&*node.operand, Expr::NumberLiteral(_));
+                if node.op == UnaryOp::USub && !number {
                     let replacement = self.splice(node.operand.range(), &[]);
                     self.emit(Mutator::Sign, expr.range(), replacement);
                 }
@@ -897,9 +892,7 @@ impl<'a> Visitor<'a> for Finder<'a> {
             }
             Expr::Compare(node) => {
                 self.compare(expr, node);
-                self.number_depth += 1;
                 visitor::walk_expr(self, expr);
-                self.number_depth -= 1;
             }
             Expr::If(node) => {
                 self.condition(&node.test, false);
@@ -910,17 +903,16 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 self.emit(Mutator::Boolean, expr.range(), replacement.to_string());
             }
             Expr::NumberLiteral(_) => {
-                if self.number_depth > 0 {
-                    let replacement = format!("{} + 1", self.text(expr.range()));
-                    self.emit(Mutator::Number, expr.range(), replacement);
-                }
+                let replacement = format!("{} + 1", self.text(expr.range()));
+                self.emit(Mutator::Number, expr.range(), replacement);
             }
             Expr::StringLiteral(node) => self.string_literal(expr, node),
             Expr::List(_) | Expr::Dict(_) | Expr::Set(_) | Expr::Tuple(_) => {
                 self.collection(expr);
-                self.with_numbers(|this| visitor::walk_expr(this, expr));
+                visitor::walk_expr(self, expr);
             }
-            Expr::Subscript(_) => self.with_numbers(|this| visitor::walk_expr(this, expr)),
+            // `Literal[1, 2]` is a type, also outside an annotation.
+            Expr::Subscript(node) if is_named(&node.value, "Literal") => {}
             _ => visitor::walk_expr(self, expr),
         }
     }
@@ -1011,6 +1003,28 @@ impl<'a> Visitor<'a> for Finder<'a> {
     // Types are not code that runs, so they are never mutated.
     fn visit_annotation(&mut self, _annotation: &'a Expr) {}
     fn visit_type_params(&mut self, _type_params: &'a ast::TypeParams) {}
+}
+
+/// A name such as `Literal`, also as an attribute such as `typing.Literal`.
+fn is_named(expr: &Expr, wanted: &str) -> bool {
+    match expr {
+        Expr::Name(name) => name.id.as_str() == wanted,
+        Expr::Attribute(attribute) => attribute.attr.as_str() == wanted,
+        _ => false,
+    }
+}
+
+fn is_type_alias(annotation: &Expr) -> bool {
+    is_named(annotation, "TypeAlias")
+}
+
+/// `[]` or `()`, over which a loop already runs zero times.
+fn is_empty_sequence(expr: &Expr) -> bool {
+    match expr {
+        Expr::List(list) => list.elts.is_empty(),
+        Expr::Tuple(tuple) => tuple.elts.is_empty(),
+        _ => false,
+    }
 }
 
 /// `Exception` or `BaseException`, also as an attribute such as `builtins.Exception`.
@@ -1669,6 +1683,25 @@ mod tests {
         );
     }
     #[test]
+    fn numbers_everywhere_else_are_mutated() {
+        let src = "def f(a):\n    if a % 2:\n        pass\n    while a & 4:\n        a -= 1\n    yield 5\n    lambda: 6\n    7\n    print(8)\n";
+        assert_eq!(
+            replacements(src, Number),
+            ["2 + 1", "4 + 1", "1 + 1", "5 + 1", "6 + 1", "7 + 1"]
+        );
+    }
+    #[test]
+    fn numbers_in_a_match_pattern_are_skipped_with_a_reason() {
+        let src = "match a:\n    case 3:\n        pass\n";
+        assert!(none(src, Number));
+        assert!(skipped(src).contains(&(2, Number)), "{:?}", skipped(src));
+    }
+    #[test]
+    fn numbers_in_type_expressions_are_never_mutated() {
+        let src = "Mode: TypeAlias = Literal[0, 1]\nKind: typing.TypeAlias = int\nM = Literal[2]\nN = typing.Literal[3, 'x']\nx = cast(Literal[4], y)\nz = [5]\n";
+        assert_eq!(replacements(src, Number), ["5 + 1"]);
+    }
+    #[test]
     fn numbers_in_annotations_are_never_mutated() {
         let src =
             "x: Annotated[int, 3] = 4\ndef f(a: Literal[1] = g(2)) -> Literal[5]:\n    pass\n";
@@ -1695,8 +1728,8 @@ mod tests {
     }
     #[test]
     fn comprehensions_async_loops_and_empty_loops_are_left_alone() {
-        let src = "y = [x for x in items]\nfor z in []:\n    pass\nasync def f(a):\n    async for x in a:\n        pass\n";
-        assert!(none(src, Loop));
+        let src = "y = [x for x in items]\nfor z in []:\n    pass\nfor z in ():\n    pass\nfor z in ( ):\n    pass\nasync def f(a):\n    async for x in a:\n        pass\n";
+        assert!(none(src, Loop), "{:?}", of(src, Loop));
     }
 
     // Decorators.
@@ -1720,6 +1753,11 @@ mod tests {
     #[test]
     fn decorators_that_loading_needs_are_kept() {
         let src = "class A:\n    @property\n    def a(self): pass\n    @staticmethod\n    def b(): pass\n    @classmethod\n    def c(cls): pass\n    @abc.abstractmethod\n    def d(self): pass\n@overload\ndef e(): pass\n@typing.overload\ndef e(): pass\n@dataclass\nclass B: pass\n@dataclasses.dataclass(frozen=True)\nclass C: pass\ndef g(f):\n    @functools.wraps(f)\n    def h(): pass\n    @wraps(f)\n    def i(): pass\n";
+        assert!(none(src, Decorator), "{:?}", of(src, Decorator));
+    }
+    #[test]
+    fn decorators_only_for_type_checkers_or_that_break_the_class_are_kept() {
+        let src = "class A:\n    @override\n    def a(self): pass\n    @property\n    def p(self): pass\n    @p.setter\n    def p(self, v): pass\n    @p.getter\n    def p(self): pass\n    @p.deleter\n    def p(self): pass\n    @functools.cached_property\n    def c(self): pass\n    @singledispatchmethod\n    def s(self, x): pass\n@typing.final\nclass B: pass\n@no_type_check\ndef f(): pass\n@type_check_only\ndef g(): pass\n@functools.singledispatch\ndef h(x): pass\n";
         assert!(none(src, Decorator), "{:?}", of(src, Decorator));
     }
     #[test]
@@ -1787,8 +1825,21 @@ mod tests {
     }
     #[test]
     fn a_minus_before_anything_else_is_left_alone() {
-        let src = "y = -1\nz = -(a + b)\nw = -a[0]\nv = +x\n";
+        let src = "y = -1\nz = -2.5\nv = +x\n";
         assert!(none(src, Sign));
+    }
+    #[test]
+    fn a_minus_before_a_subscript_or_a_compound_expression_is_dropped() {
+        let src = "w = -a[0]\nz = -(end - start)\nq = -(-x)\n";
+        assert_eq!(
+            pairs(src, Sign),
+            [
+                pair("-a[0]", "a[0]"),
+                pair("-(end - start)", "end - start"),
+                pair("-(-x)", "-x"),
+                pair("-x", "x"),
+            ]
+        );
     }
 
     // Return, call and block.
@@ -1891,7 +1942,7 @@ mod tests {
     fn expressions_in_patterns_are_skipped() {
         let src = "match x:\n    case 1 + 2j:\n        pass\n";
         assert!(none(src, Arithmetic));
-        assert_eq!(skipped(src), [(2, Arithmetic)]);
+        assert_eq!(skipped(src), [(2, Arithmetic), (2, Number), (2, Number)]);
     }
 
     // Collections and strings.
@@ -2437,12 +2488,10 @@ mod tests {
             ..FindOptions::default()
         };
         let without: Vec<Mutant> = find_mutants(src, &options).unwrap().mutants;
-        // The lambda is in an assignment, so its 5 is a number there either way.
-        assert_eq!(without.len(), 1);
-        assert_eq!(
-            (without[0].original.as_str(), without[0].default_value),
-            ("5", false)
-        );
+        // Every number is mutated either way; only the option marks them as defaults.
+        assert_eq!(without.len(), 3);
+        assert!(without.iter().all(|m| !m.default_value));
+        assert!(with_defaults(src).iter().all(|m| m.default_value));
         assert_eq!(with_defaults(src).len(), 3);
     }
     #[test]
@@ -2480,11 +2529,19 @@ mod tests {
     fn only_a_number_by_itself_is_a_default_mutant() {
         let src =
             "def f(a=None, b=True, c='x', d=1 + 2, e=(3), g=[1], h=len(x), i=-x):\n    pass\n";
-        // `(3)` is still the number 3, and `1 + 2` is arithmetic. The 1 in `[1]` is a
-        // number in a collection literal, not a default value by itself.
-        assert_eq!(default_pairs(src), [pair("3", "3 + 1"), pair("1", "1 + 1")]);
+        // `(3)` is still the number 3. The numbers of `1 + 2` and `[1]` are numbers in
+        // an expression, not a default value by themselves.
+        assert_eq!(
+            default_pairs(src),
+            [
+                pair("1", "1 + 1"),
+                pair("2", "2 + 1"),
+                pair("3", "3 + 1"),
+                pair("1", "1 + 1")
+            ]
+        );
         let defaults: Vec<bool> = with_defaults(src).iter().map(|m| m.default_value).collect();
-        assert_eq!(defaults, [true, false]);
+        assert_eq!(defaults, [false, false, true, false]);
     }
     #[test]
     fn a_number_in_a_default_call_is_not_a_default_value() {

@@ -464,8 +464,8 @@ fn switches_are_written_exactly() {
             "async def f():\n    if _chaos_rt.on(1): return\n    (None if _chaos_rt.on(2) else (await run(x)))\n",
         ),
         (
-            "if 1:\n\tt += v\n",
-            "if ((True) if _chaos_rt.on(1) else (False) if _chaos_rt.on(2) else (1)):\n\tif _chaos_rt.on(3): t -= v\n\telse: t += v\n",
+            "if c:\n\tt += v\n",
+            "if ((True) if _chaos_rt.on(1) else (False) if _chaos_rt.on(2) else (c)):\n\tif _chaos_rt.on(3): t -= v\n\telse: t += v\n",
         ),
         (
             "match v:\n    case X:\n        pass\n    case Y if g:\n        pass\n",

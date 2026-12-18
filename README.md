@@ -27,7 +27,7 @@ chaos audit <file> --list [--lines 10-40] [--strings | --no-strings]
 - `--strings` also changes string literals. They are left alone by default, because most of those changes are noise. `--no-strings` leaves them alone also when `chaos.toml` says `strings = true`.
 - `--max-survivors N` shows at most N survivors. The rest are counted.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
-- `--list` only prints the mutants an audit would make: line, kind of change, the original and what it becomes. Nothing is copied and no test runs.
+- `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit. Nothing is copied and no test runs.
 - `--json` prints the same numbers as structured output. It also lists the mutants that no test reaches (`not_reached_mutants`, with line, function, mutator and the change), which the text only counts.
 
 Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends, and the copy stays until the next audit.
@@ -104,15 +104,15 @@ Put a `chaos.toml` in the project root. Every key is optional.
 
 The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `exception`, `arithmetic`, `sign`, `call`, `decorator`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`.
 
-`number` adds one to a number, so `0` becomes `1`, in comparisons, return values, call arguments, assignments, subscripts and slices, collection literals and parameter defaults, never in a type annotation.
+`number` adds one to a number, so `0` becomes `1`, wherever it is code that runs. Numbers in type annotations, in a `Literal[...]` and in the value of a `TypeAlias` are types and are left alone; numbers in a `match` pattern cannot be switched there and are listed as skipped.
 
-`loop` makes a `for` loop run zero times, as if it went over `[]`. Comprehensions and `async for` are left alone.
+`loop` makes a `for` loop run zero times, as if it went over `[]`. Comprehensions, `async for` and loops over an empty `[]` or `()` are left alone.
 
-`decorator` leaves out one decorator at a time. `@property`, `@staticmethod`, `@classmethod`, `@overload`, `@abstractmethod`, `@dataclass` and `@functools.wraps(...)` are kept: without them the file or its classes mostly stop loading or working at all, which every test notices and which says nothing about what the tests check.
+`decorator` leaves out one decorator at a time. `@property` and its `.setter`, `.getter` and `.deleter`, `@cached_property`, `@staticmethod`, `@classmethod`, `@overload`, `@abstractmethod`, `@dataclass`, `@functools.wraps(...)`, `@singledispatch` and `@singledispatchmethod` are kept: without them the file or its classes mostly stop loading or working at all, which every test notices and which says nothing about what the tests check. `@override`, `@final`, `@no_type_check` and `@type_check_only` are kept too, because only type checkers read them.
 
 `exception` makes an `except` stop catching its type: `except ValueError:` then catches only a private class of Chaos that nothing raises, so the handler never runs. In a tuple, one type at a time is taken out. A bare `except:`, `except Exception` and `except BaseException` are left alone, and so are the other types in a tuple that also holds one of those two, since it still catches them.
 
-`sign` drops the minus before a name or a call, so `-x` becomes `x`. A minus before a number belongs to `number`.
+`sign` drops a minus, so `-x` becomes `x` and `-(a - b)` becomes `a - b`. A minus before a number belongs to `number`.
 
 `logic` also swaps `any` and `all`, and `min` and `max`, when they are the built-ins and not a name the file defines itself. `branch` also turns a `continue` into a `break`, except on a line shared with other code and in a `finally` block.
 
