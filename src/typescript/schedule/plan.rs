@@ -10,6 +10,8 @@ use std::time::Duration;
 /// Tests that run together, in the order of the first run.
 pub type Selection = Arc<Vec<TestId>>;
 
+/// Tests that take no longer than this together run without a mutant before they decide about one.
+const QUICK_MILLIS: u64 = 1500;
 /// Tests that did not reach the mutant run along when they take no longer than this together.
 /// Then the selections of many mutants are the same, and each is run once without a mutant.
 const FEW_MILLIS: u64 = 500;
@@ -51,6 +53,13 @@ impl<'a> Known<'a> {
 
     fn sum<'t>(&self, tests: impl IntoIterator<Item = &'t TestId>) -> u64 {
         tests.into_iter().map(|id| self.millis(id)).sum()
+    }
+
+    /// Whether a run of these tests is sure to cost little: a file or two with fast tests. What a
+    /// file costs besides its tests is only known on average, which says little about one.
+    pub fn is_quick(&self, tests: &[TestId]) -> bool {
+        let files: HashSet<FileKey<'_>> = tests.iter().map(file_of).collect();
+        files.len() <= 2 && self.sum(tests) <= QUICK_MILLIS
     }
 
     /// About how long a run of these tests takes.

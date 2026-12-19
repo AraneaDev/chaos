@@ -39,10 +39,6 @@ use tokio_util::sync::CancellationToken;
 const USUAL_MEMORY: u64 = 500 * 1024 * 1024;
 /// From how many mutants on another lane saves more than it takes to start it.
 const PER_LANE: usize = 8;
-/// A selection that takes no longer runs without a mutant before it decides about one, which
-/// tells how long it takes. For others that is only done once they have noticed something.
-const QUICK: Duration = Duration::from_millis(1500);
-
 /// Everything that is known before the first test runs.
 pub struct Context<'a> {
     pub project: &'a Project,
@@ -103,9 +99,6 @@ pub async fn test_mutants(
     };
     let mut other = notes[..before].to_vec();
     let again = test_source(&unchecked, stop, &progress, &mut other).await;
-    if matches!(again, Err(Failure::BrokenBySwitches { .. })) {
-        return results;
-    }
     *notes = other;
     again
 }
@@ -469,7 +462,8 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         for tests in selections {
             let cost = self.known.cost(&tests);
             let mut checked = None;
-            if cost <= QUICK {
+            // Others run without a mutant only once they have noticed something.
+            if self.known.is_quick(&tests) || self.was_checked(&tests) {
                 checked = Some(self.checked(lane, &tests, place).await?);
             }
             let mut job = Job {
@@ -561,6 +555,11 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             ) => can_be_load(*after, self.known.millis(id), result.starved),
             _ => false,
         }
+    }
+
+    fn was_checked(&self, tests: &Selection) -> bool {
+        let checks = self.checks.lock().unwrap();
+        checks.get(tests).is_some_and(|cell| cell.initialized())
     }
 
     /// How these tests do without a mutant, which runs once for all lanes. When something

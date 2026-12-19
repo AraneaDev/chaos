@@ -122,6 +122,10 @@ async fn judge(
             // Perhaps that is the work of the switches.
             let unchanged = Instrumented::unchanged(ctx.source);
             let text = error.to_string();
+            if ctx.instrumented.is_type_checked() {
+                // `test_mutants` tries again without type checks, and that run finds out.
+                return Err(Failure::BrokenBySwitches { names: vec![text] });
+            }
             let asked = asked(work);
             return Err(
                 match run(work, lane, asked.as_deref(), (0, 1), &unchanged, end).await? {
