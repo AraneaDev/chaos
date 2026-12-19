@@ -75,6 +75,8 @@ class Gaps(unittest.TestCase):
             ("for (;;) { break; }", ("for (;;)", "for (;false;)"), ("{ break; }", "{}")),
             ("f(+a as B);", ("f(+a as B);", ";"), ("+a", "-a")),
             ("const f = () => a;", ("a", "undefined")),
+            ("x = (a, (b, -c));", ("-c", "+c")),
+            ("if (a) { if (b) {} } else {}", ("a", "true"), ("a", "false"), ("{ if (b) {} }", "{}"), ("b", "true"), ("b", "false")),
             ("x = é + (b ? '😀' : c - 1);", ("é + (b ? '😀' : c - 1)", "é - (b ? '😀' : c - 1)"),
              ("'😀'", '""'), ("c - 1", "c + 1")),
         ]:
@@ -99,6 +101,11 @@ class Gaps(unittest.TestCase):
         source = "x = (a?.b)?.c;"
         dots = ("a?.b", "a.b")
         self.assertEqual(self.missing(source, ("(a?.b)?.c", "(a?.b).c"), dots), ["a?.b.c"])
+
+    def test_a_link_of_a_chain_can_name_a_private_field(self):
+        source = "class A { #b; c(d) { return d?.#b.e().f; } }"
+        made = [("{ return d?.#b.e().f; }", "{}"), ("d?.#b", "d.#b"), ("d?.#b.e()", "d?.#b")]
+        self.assertEqual(self.missing(source, *made), [])
 
     def test_a_change_of_a_statement_without_a_semicolon_is_typed_in_place(self):
         source = "x = b\na += f()\na++"

@@ -45,12 +45,13 @@ function pluginsFor(name) {
   return name.endsWith('.tsx') ? [...TYPED, 'jsx'] : TYPED
 }
 
-function parse(text, name) {
+function parse(text, name, more = {}) {
   return babel.parse(text, {
     sourceType: 'module',
     allowUndeclaredExports: true,
     attachComment: false,
     plugins: pluginsFor(name),
+    ...more,
   }).program
 }
 
@@ -97,6 +98,7 @@ function canonical(node) {
   if (node.type === 'EmptyStatement') return NOTHING
   if (node.type === 'RegExpLiteral') checkRegex(node)
   if (node.type === 'LogicalExpression') return `${node.operator}(${sides(node, node.operator).map(canonical).join()})`
+  if (node.type === 'SequenceExpression') return `,(${steps(node).map(canonical).join()})`
   const parts = []
   let runs = []
   if (givesUndefined(node)) {
@@ -164,6 +166,9 @@ function sides(node, operator) {
   if (node.type !== 'LogicalExpression' || node.operator !== operator) return [node]
   return [...sides(node.left, operator), ...sides(node.right, operator)]
 }
+
+/** `(a, b), c` and `a, (b, c)` do the same one after the other. */
+const steps = (node) => (node.type === 'SequenceExpression' ? node.expressions.flatMap(steps) : [node])
 
 /** A file with a regular expression that is not valid does not load. */
 function checkRegex(node) {
@@ -272,7 +277,8 @@ class File {
     if (!isLink(node) || !(key === 'object' || key === 'callee' || key === 'expression')) return true
     const goesOn = parent.type.startsWith('Optional') || parent.type === 'TSNonNullExpression'
     if (!goesOn || node.extra?.parenthesized) return true
-    const code = parse(`(${written})`, this.name).body[0].expression
+    // By itself it can have an `await` or the name of a private field in a wrong place.
+    const code = parse(`(${written})`, this.name, { errorRecovery: true }).body[0].expression
     return !/^(Optional)?(Member|Call)Expression$|^TSNonNull|^Identifier$/.test(code.type)
   }
 }
