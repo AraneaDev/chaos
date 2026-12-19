@@ -134,6 +134,8 @@ fn instrument_in(
     let allocator = Allocator::default();
     let program = parse(&allocator, source, path).map_err(|_| BREAKS_FILE)?;
     let mut places = Places::new(source, mutants);
+    places.loses_brackets = program.source_type.is_typescript()
+        || path.extension().is_some_and(|extension| extension == "jsx");
     places.visit_program(&program);
 
     let names = Names::not_in(source);

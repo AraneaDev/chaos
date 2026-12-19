@@ -260,6 +260,14 @@ fn a_switch_does_what_the_change_does() {
             "names in a namespace",
             "namespace N { export const f = (x: number) => x, { g = () => 1, h: [i = () => 2] } = { h: [] } as any; const j = () => 3; export let k = class {}; export function l() { const m = () => 4; return m; } export const o = { p: () => 5 }; log(f.name, g.name, i.name, j.name, k.name, l().name, o.p.name); export namespace O { export const q = () => 6; const r = () => 7; log(q.name, r.name); } if (k) { const s = () => 8; log(s.name); } }\nconst t = () => 9; log(t.name, (N as any).f(1));",
         ),
+        ts(
+            "names for variables of a namespace",
+            "const fn = [] as any[]; namespace N { export let f: any, [g]: any = [1], h: any; f = (x: any) => x; fn.push(f); [g = (x: any) => x] = [] as any; fn.push(g); h ??= class {}; fn.push(h); ({ f = (x: any) => x } = {} as any); fn.push(f); ({ a: f = (x: any) => x } = {} as any); fn.push(f); (f as any) = (x: any) => x; fn.push(f); early(); { let f: any; f = (x: any) => x; fn.push(f); } function early() { late = (x: any) => x; fn.push(late); } export let late: any; let own: any; own = (x: any) => x; fn.push(own); export namespace M { f = (x: any) => x; fn.push(f); } } fn.forEach((f) => log(f.name));",
+        ),
+        ts(
+            "names for variables with a type around them",
+            "let a: any, b: any, c: any, d: any, e: any, f: any, g: any, h: any, i: any; (a as any) = (x: any) => x; b! = (x: any) => x; [c! = (x: any) => x] = [] as any; (<any>d) = class {}; (e satisfies any) ??= (x: any) => x; ({ p: (f as any) = (x: any) => x } = {} as any); ((g) as any)! = (x: any) => x; (h) = (x: any) => x; [(i) = (x: any) => x] = [] as any; for (const f_ of [a, b, c, d, e, f, g, h, i]) log(f_.name); const o: any = {}; (o.k as any) = (x: any) => x; log(o.k.name);",
+        ),
         js(
             "optional chains",
             "const o = { a: { b: [1, { c: () => ({ d: 3 }) }] } }, n = null;\nlog(o?.a.b[1]?.c().d, n?.a.b.c(), o.x?.a.b.c, o.a?.b?.[0], o.x?.(1), n?.[log('no')].a, (n?.a)?.b, o.a?.b.slice(0, 1).length);\nlog(o.a?.b.filter((x) => x > 0).map((x) => x)?.length); log((o.a.b || n)?.slice(1)?.length.toFixed(1)); try { log((n?.a).b); } catch (e) { log(error(e)); }",

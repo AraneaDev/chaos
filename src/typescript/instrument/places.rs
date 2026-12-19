@@ -2,7 +2,8 @@
 
 use super::*;
 use oxc_ast::AstKind;
-use oxc_semantic::{ReferenceId, SemanticBuilder};
+use oxc_ast_visit::walk;
+use oxc_semantic::{ReferenceId, SemanticBuilder, SymbolId};
 use std::collections::HashMap;
 
 /// A statement that a switch begins or ends. A bracket at its start would go on with a line
@@ -65,7 +66,9 @@ pub(super) struct Places<'a> {
     pub cases: HashMap<Span, Case>,
     /// Code that a build tool reads as it is written, with the reason to leave it alone.
     read: Vec<(Span, &'static str)>,
-    mocks: Mocks,
+    uses: Uses,
+    /// Whether what takes the types out writes `a = ..` for `(a) = ..`.
+    pub loses_brackets: bool,
     above: Vec<AstKind<'a>>,
 }
 
@@ -107,7 +110,8 @@ impl<'a> Places<'a> {
             named: HashMap::new(),
             cases: HashMap::new(),
             read: Vec::new(),
-            mocks: Mocks::default(),
+            uses: Uses::default(),
+            loses_brackets: false,
             above: Vec::new(),
         }
     }
@@ -190,6 +194,33 @@ impl<'a> Places<'a> {
             && matches!(above.next(), Some(AstKind::TSModuleBlock(_)))
     }
 
+    /// The name that `target` gives to what is put in it by `whole`.
+    fn name_of(&self, target: &AssignmentTarget<'_>, whole: Range) -> Option<Name> {
+        // `(a) = ..` gives none. Where types are taken out, the brackets go along with them.
+        if !self.loses_brackets && self.source[whole.start as usize..].starts_with('(') {
+            return None;
+        }
+        let inner = match target {
+            AssignmentTarget::AssignmentTargetIdentifier(node) => {
+                return self.name_of_variable(node);
+            }
+            AssignmentTarget::TSAsExpression(node) => &node.expression,
+            AssignmentTarget::TSSatisfiesExpression(node) => &node.expression,
+            AssignmentTarget::TSNonNullExpression(node) => &node.expression,
+            AssignmentTarget::TSTypeAssertion(node) => &node.expression,
+            _ => return None,
+        };
+        match inner.get_inner_expression() {
+            Expression::Identifier(node) => self.name_of_variable(node),
+            _ => None,
+        }
+    }
+
+    fn name_of_variable(&self, node: &IdentifierReference<'_>) -> Option<Name> {
+        let is_member = (node.reference_id.get()).is_some_and(|id| self.uses.members.contains(&id));
+        (!is_member).then(|| known(&node.name))
+    }
+
     fn names(&mut self, kind: AstKind<'_>) {
         let pattern =
             |pattern: &BindingPattern<'_>| pattern.get_identifier_name().map(|name| known(&name));
@@ -211,27 +242,17 @@ impl<'a> Places<'a> {
                 }
             }
             AstKind::AssignmentExpression(node) => {
-                // Not for `(a) = ..`, and not for an operator that works something out.
-                let bare = !self.source[node.span.start as usize..].starts_with('(');
-                let gives = node.operator.is_assign() || node.operator.is_logical();
-                if let AssignmentTarget::AssignmentTargetIdentifier(name) = &node.left
-                    && bare
-                    && gives
-                {
-                    self.name(&node.right, Some(known(&name.name)));
+                // Not for an operator that works something out.
+                if node.operator.is_assign() || node.operator.is_logical() {
+                    self.name(&node.right, self.name_of(&node.left, node.span));
                 }
             }
             AstKind::AssignmentTargetWithDefault(node) => {
-                // Not for `(a) = ..` either.
-                if let AssignmentTarget::AssignmentTargetIdentifier(name) = &node.binding
-                    && name.span.start == node.span.start
-                {
-                    self.name(&node.init, Some(known(&name.name)));
-                }
+                self.name(&node.init, self.name_of(&node.binding, node.span));
             }
             AstKind::AssignmentTargetPropertyIdentifier(node) => {
                 if let Some(value) = &node.init {
-                    self.name(value, Some(known(&node.binding.name)));
+                    self.name(value, self.name_of_variable(&node.binding));
                 }
             }
             AstKind::ObjectProperty(node) => {
@@ -462,12 +483,12 @@ impl<'a> Visit<'a> for Places<'a> {
         if is_expression(kind) && self.wanted.remove(&span) {
             self.place(span);
         }
-        self.read.extend(read_by_tools(kind, &self.mocks));
+        self.read.extend(read_by_tools(kind, &self.uses));
         self.names(kind);
         match kind {
             AstKind::Program(node) => {
                 self.comments = &node.comments;
-                self.mocks = Mocks::of(node);
+                self.uses = Uses::of(node);
             }
             AstKind::ForStatement(node) if node.test.is_none() => {
                 self.for_tests
@@ -556,7 +577,7 @@ fn takes_name(value: &Expression<'_>) -> bool {
 
 /// What Vite, vitest and jest read from the source while they compile it, where a switch makes
 /// the file fail or does not get the treatment that the original gets.
-fn read_by_tools(kind: AstKind<'_>, mocks: &Mocks) -> Option<(Span, &'static str)> {
+fn read_by_tools(kind: AstKind<'_>, uses: &Uses) -> Option<(Span, &'static str)> {
     let arguments = |callee: Range, whole: Range| span_of(Range::new(callee.end, whole.end));
     match kind {
         // It takes only texts, arrays and objects that are written out.
@@ -565,7 +586,7 @@ fn read_by_tools(kind: AstKind<'_>, mocks: &Mocks) -> Option<(Span, &'static str
         }
         // These go to the top of the file, where no `if` can go along. Babel also refuses a
         // factory that uses a name from outside it.
-        AstKind::CallExpression(node) if mocks.are_hoisted(node) => {
+        AstKind::CallExpression(node) if uses.are_hoisted(node) => {
             Some((span_of(node.span), HOISTED))
         }
         AstKind::ExpressionStatement(node) => {
@@ -573,7 +594,7 @@ fn read_by_tools(kind: AstKind<'_>, mocks: &Mocks) -> Option<(Span, &'static str
                 Expression::AwaitExpression(node) => node.argument.without_parentheses(),
                 other => other,
             };
-            matches!(call, Expression::CallExpression(call) if mocks.are_hoisted(call))
+            matches!(call, Expression::CallExpression(call) if uses.are_hoisted(call))
                 .then(|| (span_of(node.span), HOISTED))
         }
         // Of `new Worker(new URL(..), { type: 'module' })` the options are read as well.
@@ -597,29 +618,51 @@ fn is_glob(callee: &Expression<'_>) -> bool {
         if member.property.name.starts_with("glob") && is_import_meta(&member.object))
 }
 
-/// Where the file uses the mock object of its runner, and not something of its own that has the
-/// same name.
+/// The variables that the namespaces of the file export.
 #[derive(Default)]
-struct Mocks {
+struct Exported(Vec<SymbolId>);
+
+impl<'a> Visit<'a> for Exported {
+    fn visit_ts_module_block(&mut self, block: &TSModuleBlock<'a>) {
+        for statement in &block.body {
+            if let Statement::ExportDeclaration(export) = statement
+                && let Declaration::VariableDeclaration(declared) = &export.declaration
+            {
+                for each in &declared.declarations {
+                    let names = each.id.get_binding_identifiers();
+                    self.0.extend(names.iter().map(|name| name.symbol_id()));
+                }
+            }
+        }
+        walk::walk_ts_module_block(self, block);
+    }
+}
+
+/// Where the file uses the mock object of its runner, and not something of its own that has the
+/// same name, and where it uses what a namespace exports.
+#[derive(Default)]
+struct Uses {
     vitest: HashSet<ReferenceId>,
     jest: HashSet<ReferenceId>,
     /// `import * as g from '@jest/globals'`, where it is `g.jest`.
     jest_globals: HashSet<ReferenceId>,
+    /// The variables that a TypeScript namespace exports.
+    members: HashSet<ReferenceId>,
 }
 
-impl Mocks {
+impl Uses {
     fn of(program: &Program<'_>) -> Self {
         let semantic = SemanticBuilder::new().build(program).semantic;
         let scoping = semantic.scoping();
-        let mut mocks = Mocks::default();
+        let mut found = Uses::default();
         // `declare const jest: any` only tells the type of the global one.
         let ambient = |name: &str| {
             let symbol = scoping.get_root_binding(Ident::from(name));
             symbol.filter(|&symbol| scoping.symbol_flags(symbol).is_ambient())
         };
         for (names, uses) in [
-            (&["vi", "vitest"][..], &mut mocks.vitest),
-            (&["jest"][..], &mut mocks.jest),
+            (&["vi", "vitest"][..], &mut found.vitest),
+            (&["jest"][..], &mut found.jest),
         ] {
             for name in names {
                 let global = scoping
@@ -643,23 +686,31 @@ impl Mocks {
                         if matches!(node.imported.name().as_str(), "vi" | "vitest")
                             && matches!(local.name.as_str(), "vi" | "vitest") =>
                     {
-                        &mut mocks.vitest
+                        &mut found.vitest
                     }
                     (Some("@jest/globals"), ImportDeclarationSpecifier::ImportSpecifier(node))
                         if node.imported.name() == "jest" =>
                     {
-                        &mut mocks.jest
+                        &mut found.jest
                     }
                     (
                         Some("@jest/globals"),
                         ImportDeclarationSpecifier::ImportNamespaceSpecifier(_),
-                    ) => &mut mocks.jest_globals,
+                    ) => &mut found.jest_globals,
                     _ => continue,
                 };
                 uses.extend(scoping.get_resolved_reference_ids(local.symbol_id()));
             }
         }
-        mocks
+        let mut exported = Exported::default();
+        if program.source_type.is_typescript() {
+            exported.visit_program(program);
+        }
+        for symbol in exported.0 {
+            let uses = scoping.get_resolved_reference_ids(symbol);
+            found.members.extend(uses);
+        }
+        found
     }
 
     /// `vi.mock(..)` and the like, also as the last of a chain of them.
