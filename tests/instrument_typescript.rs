@@ -52,7 +52,6 @@ function run(source, path, active, names) {
 }
 
 let count = 0, wrong = 0;
-const reached = {};
 for (const s of JSON.parse(fs.readFileSync(process.argv[2], "utf8"))) {
   const same = (what, a, b) => {
     const [x, y] = [a, b].map(({ log, end }) => [end, ...log].join("\n    "));
@@ -61,28 +60,35 @@ for (const s of JSON.parse(fs.readFileSync(process.argv[2], "utf8"))) {
     console.log(`${s.name}: ${what}\n  ${x}\n  ${y}`);
   };
   const original = run(s.source, s.path, null, false);
+  const plain = run(s.source, s.path, null, true);
+  const text = ({ log, end }) => [end, ...log].join("\n");
   if (!s.throws && original.end.startsWith("error")) {
     wrong++;
     console.log(`${s.name}: the snippet itself ends with ${original.end}`);
   }
   const off = run(s.switched, s.path, 0, false);
   same("with every switch off", original, off);
-  reached[s.name] = [...off.helper.loading, ...off.helper.reached];
   if (off.helper.depth !== 0 && !off.end.startsWith("error")) {
     wrong++;
     console.log(`${s.name}: still loading`);
   }
-  for (const { id, text, what } of s.mutants) {
+  for (const { id, changed, what } of s.mutants) {
     count++;
     const on = run(s.switched, s.path, id, true);
-    same(what, run(text, s.path, null, true), on);
+    const hand = run(changed, s.path, null, true);
+    same(what, hand, on);
+    const noted = off.helper.loading.has(id) || off.helper.reached.has(id);
+    if (text(hand) !== text(plain) && !noted) {
+      wrong++;
+      console.log(`${s.name}: ${what} changes something and is not noted`);
+    }
     if (off.helper.loading.has(id) && !on.helper.loading.has(id)) {
       wrong++;
       console.log(`${s.name}: ${what} is not noted when it is on`);
     }
   }
 }
-console.log(JSON.stringify({ count, wrong, reached }));
+console.log(JSON.stringify({ count, wrong }));
 "#;
 
 const RUNTIME: &str = include_str!("../src/typescript/js/chaos_runtime.js");
@@ -165,7 +171,7 @@ fn compare(snippets: &[Snippet]) -> serde_json::Value {
             let mutants: Vec<_> = (found.mutants.iter())
                 .map(|m| {
                     let what = format!("{}:{} {} -> {}", m.line, m.column, m.original, m.code());
-                    json!({ "id": m.id, "text": by_hand(s.source, m), "what": what })
+                    json!({ "id": m.id, "changed": by_hand(s.source, m), "what": what })
                 })
                 .collect();
             json!({
@@ -265,6 +271,10 @@ fn a_switch_does_what_the_change_does() {
         js(
             "cases that declare",
             "const t = (v) => (log('test', v), v); function f(x) { switch (x) { case t(1): let a = x + 1; log(a); break; case t(2): const b = 1; log(b); case t(3): function g() { return 'g'; } log(g()); break; case 4: class C {} log(typeof C); } return 'end'; }\nfor (const x of [1, 2, 3, 4, 5]) log(f(x)); switch (1) { case 1: let z = 1; default: log(typeof t); } switch (1) { default: let q = 1; log(q); }",
+        ),
+        js(
+            "what a skipped case declares",
+            "switch (1) { case 1: let a = 5, { b, c: d } = { b: 6, c: 1 }; log(a, b, d); default: log(typeof a, typeof b, typeof d); }\nswitch (2) { case 2: let { g } = { g: 1 }, [i, , j] = [7, 8, 9]; log(g, i, j); default: log(typeof g, typeof i, typeof j); }",
         ),
         js(
             "cases that declare together",
@@ -371,7 +381,7 @@ fn a_module_can_be_called_before_it_has_run() {
     let out = run(&[("m.mjs", main), ("a.mjs", &made.source), ("b.mjs", b)]);
     // `b` is made while `a` waits for it, so nothing of `a` has started to load.
     let count = made.switched.len();
-    assert_eq!(out, format!("2 2 0 [ 'tok' ] 0 {count} 0\n"));
+    assert_eq!(out, format!("2 2 0 [ 'tok' ] {count} 0 0\n"));
 }
 
 #[test]
@@ -384,9 +394,9 @@ fn a_module_and_a_script_note_what_is_reached_when() {
         let source = format!("{start}(a) => a > 1;\nlet b = [];\n");
         let made = instrumented(&source, name);
         let main = format!(
-            "{main} const h = globalThis.__chaos; const ids = (s) => [...s].join();
-            console.log(ids(h.loading), ids(h.take()));
-            f(1); f(2); console.log(ids(h.take()), ids(h.take())); f(1); console.log(ids(h.take()));
+            "{main} const h = globalThis.__chaos; const ids = (s) => [...s].join(); const early = ids(h.loading);
+            console.log(ids(h.loading), ids(h.reached));
+            h.start(); f(1); f(2); console.log(ids(h.take()), ids(h.loading) === early); h.start(); f(1); console.log(ids(h.take()));
             h.active = 1; console.log(f(5), f(1)); console.log(Object.keys(globalThis).includes('__chaos'));"
         );
         let mutants = found(&source, name).mutants;
@@ -402,7 +412,7 @@ fn a_module_and_a_script_note_what_is_reached_when() {
         let out = run(&[(main_name, &main), (name, &made.source)]);
         assert_eq!(mutants[0].code(), "undefined");
         let expected = format!(
-            "{} \n{} \n{}\nundefined undefined\nfalse\n",
+            "{} \n{} true\n{}\nundefined undefined\nfalse\n",
             ids(2),
             ids(1),
             ids(1)
@@ -475,9 +485,9 @@ fn what_is_noted_is_forgotten_when_it_has_to_be() {
     let source = format!("let n = 0;\n{}", "n += 1;\n".repeat(900));
     let large = instrumented(&source, "b.cjs");
     let main = "const { f } = require('./a.cjs'); const h = globalThis.__chaos;
-        const round = () => { f(1); f(2); return h.take().size; };
+        const round = () => { h.start(); f(1); f(2); return h.take().size; };
         const before = round(), again = round(); h.active = 1; const on = f(5), off = (h.active = 0, f(5));
-        h.take(); require('./b.cjs'); console.log(before === again, before > 5, on, off);
+        require('./b.cjs'); console.log(before === again, before > 5, on, off);
         h.active = 2; console.log(f(5), f(0), round() < before); h.active = 0; console.log(round() === before, f(5));";
     let files = [
         ("m.cjs", main),
@@ -488,4 +498,21 @@ fn what_is_noted_is_forgotten_when_it_has_to_be() {
         run(&files),
         "true true undefined true\ntrue true true\ntrue true\n"
     );
+}
+
+/// A file that throws while it loads never says that it is done, and what is reached between
+/// tests can have been called by a module that is loading.
+#[test]
+fn only_what_a_test_reaches_belongs_to_it() {
+    let source = "exports.f = (a) => a > 1;\nif (globalThis.fails) null.x;\n";
+    let made = instrumented(source, "a.cjs");
+    let main = "globalThis.fails = true; const load = () => { delete require.cache[require.resolve('./a.cjs')]; return require('./a.cjs'); };
+        let failed = 0; try { load(); } catch { failed++; } const h = globalThis.__chaos; globalThis.fails = false;
+        const first = h.loading.size; load().f(1); console.log(failed, h.loading.size > first, h.reached.size, h.depth);
+        h.start(); require('./a.cjs').f(1); const one = h.take().size; console.log(one > 5, h.depth);
+        require('./a.cjs').f(1); h.start(); console.log(h.take().size);
+        globalThis.fails = true; h.start(); try { load(); } catch { failed++; } globalThis.fails = false; h.take();
+        const { f } = load(); h.start(); f(1); console.log(failed, h.take().size === one, h.depth);";
+    let files = [("m.cjs", main), ("a.cjs", &*made.source)];
+    assert_eq!(run(&files), "1 true 0 1\ntrue 0\n0\n2 true 0\n");
 }
