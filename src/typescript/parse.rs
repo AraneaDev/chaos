@@ -172,9 +172,16 @@ fn check_depth(source: &str, jsx: bool) -> Result<(), SyntaxFailure> {
                     .map_or(bytes.len(), |n| i + n);
                 passed = Passed::Value;
             }
+            // A shift, whose second half looks like the start of an element.
+            b'<' if passed == Passed::Value && bytes.get(i + 1) == Some(&b'<') => {
+                i += 1;
+                links += 1;
+                passed = Passed::Operator;
+            }
             b'<' if jsx
                 && (passed == Passed::Operator || in_element(&around))
-                && bytes.get(i + 1).is_some_and(|b| is_name(*b) || *b == b'>') =>
+                && (bytes.get(i + 1))
+                    .is_some_and(|b| *b == b'>' || is_name(*b) && !b.is_ascii_digit()) =>
             {
                 around.push(Around::Element(links));
                 outer += links + BRACKET;
@@ -236,14 +243,13 @@ fn check_depth(source: &str, jsx: bool) -> Result<(), SyntaxFailure> {
                     .map_or(bytes.len(), |n| i + n);
                 let word = &source[i..end];
                 let nests = NESTING_WORDS.contains(&word);
-                // A new statement, also without a semicolon before it.
-                if fresh_line
-                    && match passed {
-                        Passed::Operator => false,
-                        Passed::Value => !nests,
-                        Passed::ClosingBrace => !CONTINUING.contains(&word),
-                    }
-                {
+                // A new statement, also without a semicolon before it. After a brace it needs no
+                // line of its own: minified code has everything on one.
+                if match passed {
+                    Passed::Operator => false,
+                    Passed::Value => fresh_line && !nests,
+                    Passed::ClosingBrace => !CONTINUING.contains(&word),
+                } {
                     links = 0;
                 }
                 if word == "else" {
@@ -447,6 +453,8 @@ mod tests {
             "a.b(c => !c)\nif (a) {\n  b.c()\n} else {}\n",
             "if (a) { b(); } else { c(/[(/]\\/(/); }\n",
             "a = <b c=\"it's\">don't (</b>;\n",
+            "a(b<<c,d<<2,(e)<<f);b<<=c;",
+            "if(a){b()}if(c+d){e()}else{f()}for(;;){}",
             "a(<b c=\"d\">don't<br/> e = <i>f</i> {g} </b>)\n",
             "a = \"(((\" + '[[[' /* ((( */; // (((\n",
         ] {
