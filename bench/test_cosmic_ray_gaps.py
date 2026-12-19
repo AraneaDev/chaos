@@ -206,6 +206,11 @@ class Comparing(unittest.TestCase):
         field = {**skip, "mutator": "condition", "start": 13, "end": 14}
         change = changed(bracket, "AddNot", "(a)", "not (a)")
         self.assertEqual(gaps.compare(bracket, listing(skipped=[field]), [change])[0], [])
+        # The stars in front of a dict are a power to cosmic-ray.
+        stars = "x = f'{ {**a}=}'\n"
+        field = {**skip, "mutator": "collection", "start": 8, "end": 13}
+        change = changed(stars, "ReplaceBinaryOperator_Pow_Mul", "**", "*")
+        self.assertEqual(gaps.compare(stars, listing(skipped=[field]), [change])[0], [])
         # One on the same line at another place says nothing about this one.
         away = {**skip, "start": 0, "end": 1}
         found, _ = gaps.compare(source, listing(skipped=[away]), [sum_])

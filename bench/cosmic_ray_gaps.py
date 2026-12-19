@@ -506,6 +506,8 @@ def chaos_list(chaos, file):
 
 # Which kinds of Chaos make the changes of an operator of cosmic-ray.
 KINDS = {
+    # The first that fits counts. `{**a}` has no power in it, but cosmic-ray sees one.
+    "ReplaceBinaryOperator_Pow_": {"arithmetic", "collection"},
     "ReplaceBinaryOperator": {"arithmetic"},
     "ReplaceUnaryOperator": {"sign", "logic"},
     "ReplaceComparisonOperator": {"boundary", "equality"},
