@@ -131,6 +131,8 @@ class Comparing(unittest.TestCase):
         for source, old, new, reason in [
             ("x: int | str = a\n", "|", "+", "a type"),
             ("x = int | None\n", "|", "+", "a type"),
+            ("class G[T: int | a]: pass\n", "|", "+", "a type"),
+            ("def f[T: (int, a[1])](): pass\n", "1", "2", "a type"),
             ("x = Literal[1]\n", "1", "2", "a type"),
             ("if TYPE_CHECKING:\n    x = 1\n", "1", "2", "a type"),
             ("def f(a, *, b): pass\n", "*", "/", "the signature of a function"),

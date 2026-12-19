@@ -323,7 +323,17 @@ class Places(ast.NodeVisitor):
         for value in arguments.defaults + [each for each in arguments.kw_defaults if each]:
             self.not_signature.append(self.span(value))
 
+    def add_type_parameters(self, node):
+        # Python before 3.12 has none.
+        for parameter in getattr(node, "type_params", []):
+            self.add_type(parameter)
+
+    def visit_ClassDef(self, node):
+        self.add_type_parameters(node)
+        self.generic_visit(node)
+
     def visit_FunctionDef(self, node):
+        self.add_type_parameters(node)
         self.add_type(node.returns)
         self.function(node, self.span(node)[0], self.span(node.body[0])[0])
         self.generic_visit(node)
