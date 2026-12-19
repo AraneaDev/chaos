@@ -485,10 +485,17 @@ impl Report {
             };
             let not_run = self.not_scored.not_run;
             if not_run > 0 {
-                let _ = writeln!(out, "Partial: {why}, {not_run} mutants not run.");
+                let _ = write!(out, "Partial: {why}, {not_run} mutants not run.");
             } else {
-                let _ = writeln!(out, "Partial: {why}, so some results are not checked.");
+                let _ = write!(out, "Partial: {why}, so some results are not checked.");
             }
+            if self.stopped_at_time_limit {
+                out.push_str(
+                    " Raise it with `time_limit` in chaos.toml, `--time-limit` or, over MCP, \
+                     `timeLimit`.",
+                );
+            }
+            out.push('\n');
         }
         if let Some(test) = &self.still_running {
             let _ = writeln!(
@@ -497,9 +504,14 @@ impl Report {
             );
         }
         if self.test_files_not_tried > 0 {
+            let (do_not, were) = if self.test_files_not_tried == 1 {
+                ("does not", "was")
+            } else {
+                ("do not", "were")
+            };
             let _ = writeln!(
                 out,
-                "{} that do not seem to load this file were not tried.",
+                "{} that {do_not} seem to load this file {were} not tried.",
                 files(self.test_files_not_tried)
             );
         }
@@ -1147,7 +1159,17 @@ Survived, worst first (10 of 10 places):
         report.not_scored.not_run = 14;
         report.not_scored.total = 21;
         let text = report.text();
-        assert!(text.contains("Partial: stopped at the time limit, 14 mutants not run.\n"));
+        let line = "Partial: stopped at the time limit, 14 mutants not run. Raise it with \
+                    `time_limit` in chaos.toml, `--time-limit` or, over MCP, `timeLimit`.\n";
+        assert!(text.contains(line), "{text}");
+
+        // Nothing to raise when it was not the time.
+        report.stopped_at_time_limit = false;
+        assert!(
+            report
+                .text()
+                .contains("Partial: stopped early, 14 mutants not run.\n")
+        );
     }
 
     #[test]
@@ -1209,6 +1231,9 @@ Survived, worst first (10 of 10 places):
         let text = report.text();
         assert!(text.contains("2 not reached by the tests that ran"));
         assert!(text.contains("4 test files that do not seem to load this file were not tried."));
+        report.test_files_not_tried = 1;
+        let text = report.text();
+        assert!(text.contains("1 test file that does not seem to load this file was not tried."));
         assert!(!text.contains("any test"));
     }
 
