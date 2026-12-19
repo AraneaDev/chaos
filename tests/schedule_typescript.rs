@@ -924,3 +924,36 @@ test("slow", async () => {
     let outcome = world.outcome(&results, "a + b", "a - b");
     assert_eq!(letter(outcome), 'T', "{outcome:?}");
 }
+
+/// What the first run leaves stays in the files that a global setup may have made. A test that
+/// fails on it passes in files that nothing has run on, so that is where its mutants run.
+#[tokio::test]
+async fn a_test_that_passes_only_once_decides_in_files_that_are_new() {
+    let tests = r#"
+import { existsSync, writeFileSync } from "node:fs";
+import { expect, test } from "vitest";
+import { discount } from "../src/price";
+test("once", () => {
+  expect(existsSync("ran.txt")).toBe(false);
+  writeFileSync("ran.txt", "");
+  expect(discount(200)).toBe(190);
+});
+"#;
+    let files = [
+        ("tests/a.test.ts", tests),
+        ("setup.mjs", "export default function () {}\n"),
+        (
+            "vitest.config.mjs",
+            "export default { test: { globalSetup: ['./setup.mjs'] } };\n",
+        ),
+    ];
+    let mut world = World::new(5, &files).await.only(&[
+        ("amount > 100", "amount >= 100"),
+        ("amount - 10", "amount + 10"),
+    ]);
+    world.settings.workers = Some(1);
+    let results = world.audit().await.unwrap();
+    let of = |from, to| letter(world.outcome(&results, from, to));
+    assert_eq!(of("amount > 100", "amount >= 100"), 'S');
+    assert_eq!(of("amount - 10", "amount + 10"), 'K');
+}
