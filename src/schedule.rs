@@ -5,6 +5,7 @@ mod first_run;
 mod lane;
 mod mutants;
 mod rest;
+mod signals;
 mod trial;
 mod warm;
 mod workers;
@@ -103,8 +104,12 @@ pub enum Failure {
     BrokenByChaos { names: Vec<String> },
     /// The process of the tests was stopped from outside, and nothing in the tests explains
     /// it: they pass on the original file.
-    #[error("{}", stopped(*.signal, .test))]
-    Stopped { signal: i32, test: String },
+    #[error("{}", stopped(*.signal, .test.as_deref()))]
+    Stopped {
+        signal: i32,
+        /// What ran then, `None` when the tests were being loaded or it is not known.
+        test: Option<String>,
+    },
     #[error("The tests load another copy of the file: {}", .path.display())]
     OtherCopyLoaded { path: PathBuf },
     #[error("pytest cannot load the tests:\n{text}")]
@@ -140,9 +145,13 @@ fn signal_name(signal: i32) -> String {
     }
 }
 
-fn stopped(signal: i32, test: &str) -> String {
+fn stopped(signal: i32, test: Option<&str>) -> String {
+    let what = match test {
+        Some(test) => format!("ran {test}"),
+        None => "loaded or ran the tests".to_string(),
+    };
     format!(
-        "The test process was stopped by signal {} while it ran {test}. Nothing in the tests \
+        "The test process was stopped by signal {} while it {what}. Nothing in the tests \
          explains that, and they pass on the original file. This often means the machine was \
          short of memory. Running the audit again can help",
         signal_name(signal)
@@ -303,19 +312,22 @@ async fn audit<'a, P: Fn(Progress)>(
 
     let unreached: BTreeSet<u32> = written.difference(&reached).copied().collect();
     let rest = try_rest(env, lane, &mut seen, board, unreached).await?;
-    // A file of the others that ran out of time may well reach these: saying that no test
-    // does would claim more than was measured.
+    // A file of the others that ran out of time, or that was stopped, may well reach these:
+    // saying that no test does would claim more than was measured.
     for &id in &rest.unreached {
         let outcome = if rest.files_cut_short {
             Outcome::NotMeasured {
                 reason: reason::RINGS_LEFT_OUT,
             }
+        } else if let Some(reason) = rest.files_stopped {
+            Outcome::NotMeasured { reason }
         } else {
             seen.unreached(id)
         };
         board.set(id, outcome);
     }
-    let no_test_loads_file = !seen.loaded && seen.knows_all() && !rest.files_cut_short;
+    let all_tried = !rest.files_cut_short && rest.files_stopped.is_none();
+    let no_test_loads_file = !seen.loaded && seen.knows_all() && all_tried;
     let outcomes = board.take_outcomes();
     let partial = rest.out_of_time
         || (rest.files_cut_short && !rest.unreached.is_empty())
@@ -450,5 +462,31 @@ pub(crate) mod reason {
     pub const RINGS_LEFT_OUT: &str =
         "not reached by the tests that were run, and there was no time for the others";
     pub const NO_MEMORY: &str = "not enough memory";
+    pub const OTHERS_NO_MEMORY: &str =
+        "not reached by the tests that were run, and there was not enough memory for the others";
+    pub const STOPPED_BY_TERM: &str = "its test process was stopped by signal 15 (SIGTERM), \
+         which often means that the machine was short of memory";
+    pub const STOPPED_BY_KILL: &str = "its test process was stopped by signal 9 (SIGKILL), \
+         which often means that the machine was short of memory";
+
+    /// For a mutant that has no outcome because of this signal, see `signals.rs`.
+    pub fn stopped(signal: i32) -> &'static str {
+        if signal == libc::SIGTERM {
+            STOPPED_BY_TERM
+        } else {
+            STOPPED_BY_KILL
+        }
+    }
+
+    /// The same for one that nothing has reached, when the other test files were stopped.
+    pub fn others_stopped(signal: i32) -> &'static str {
+        if signal == libc::SIGTERM {
+            "not reached by the tests that were run, and the others were stopped by signal 15 \
+             (SIGTERM)"
+        } else {
+            "not reached by the tests that were run, and the others were stopped by signal 9 \
+             (SIGKILL)"
+        }
+    }
     pub const TIME_UP: &str = "the time limit was reached";
 }

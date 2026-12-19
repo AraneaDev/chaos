@@ -71,10 +71,11 @@ pub async fn confirm<P: Fn(Progress)>(
         while_loading,
     } = board.take_to_confirm();
     let mut in_time = true;
-    let mut note = |mutants: Vec<u32>, passes: Result<bool, Halt>| {
+    let mut note = |mutants: Vec<u32>, passes: Result<Checked, Halt>| {
         let reason = match passes {
-            Ok(true) => return Ok(()),
-            Ok(false) => reason::NOT_CONFIRMED,
+            Ok(Checked::Passes) => return Ok(()),
+            Ok(Checked::Fails) => reason::NOT_CONFIRMED,
+            Ok(Checked::Stopped(signal)) => reason::stopped(signal),
             Err(Halt::Deadline) => {
                 in_time = false;
                 reason::NO_TIME_TO_CONFIRM
@@ -90,10 +91,12 @@ pub async fn confirm<P: Fn(Progress)>(
     if !while_loading.is_empty() {
         let files = lane.files().to_vec();
         let open = lane.open(&files, lane.start_limit(), false).await;
-        note(
-            while_loading,
-            open.map(|open| matches!(open, Open::Ready { .. })),
-        )?;
+        let checked = open.map(|open| match open {
+            Open::Ready { .. } => Checked::Passes,
+            Open::Broken { .. } | Open::TimedOut => Checked::Fails,
+            Open::Stopped(signal) => Checked::Stopped(signal),
+        });
+        note(while_loading, checked)?;
     }
     // All at once first: one job instead of one for each. Only when that does not pass, each
     // is run alone as before, so the outcomes and the name of a failing test stay the same.
@@ -126,17 +129,29 @@ pub async fn confirm<P: Fn(Progress)>(
     Ok(in_time)
 }
 
-async fn passes_alone(lane: &mut Lane<'_>, test: String, millis: u64) -> Result<bool, Halt> {
-    let job = Job {
-        active: 0,
-        tests: vec![test],
-        stop_at_first_failure: true,
-    };
-    let end = lane.run(job, trial::limit(millis)).await?;
-    Ok(matches!(&end, Ended::Done(result) if result.tests.iter().all(|test| test.passed)))
+/// What a check without the mutant gave.
+enum Checked {
+    Passes,
+    Fails,
+    /// As `Ended::Stopped`.
+    Stopped(i32),
 }
 
-/// Whether all the tests pass one after the other in one job, in the order of their names.
+async fn passes_alone(lane: &mut Lane<'_>, test: String, millis: u64) -> Result<Checked, Halt> {
+    let job = Job {
+        active: 0,
+        tests: vec![test.clone()],
+        stop_at_first_failure: true,
+    };
+    Ok(match lane.run_plain(job, trial::limit(millis)).await? {
+        Ended::Stopped(signal) => Checked::Stopped(signal),
+        end if every_one_passed(std::iter::once(&test), &end) => Checked::Passes,
+        _ => Checked::Fails,
+    })
+}
+
+/// Whether all the tests pass one after the other in one job, in the order of their names. A
+/// signal needs no judge here: without a yes, each test is checked alone.
 async fn passes_together(
     lane: &mut Lane<'_>,
     tests: &BTreeMap<String, (u64, Vec<u32>)>,
@@ -152,7 +167,7 @@ async fn passes_together(
 }
 
 /// True when each of `ids` is among the results and passed. A test that was not reported,
-/// for example because a hook deselected it, has not passed: in a joint job it would hide
+/// for example because a hook deselected it, has not passed. In a joint job it would hide
 /// behind the others.
 fn every_one_passed<'a>(mut ids: impl Iterator<Item = &'a String>, end: &Ended) -> bool {
     let Ended::Done(result) = end else {
@@ -198,6 +213,9 @@ mod tests {
         assert!(every_one_passed(ids.iter(), &done(&["t::a", "t::b"])));
         assert!(!every_one_passed(ids.iter(), &done(&["t::a"])));
         assert!(!every_one_passed(ids.iter(), &done(&[])));
-        assert!(!every_one_passed(ids.iter(), &Ended::Failed));
+        assert!(!every_one_passed(
+            ids.iter(),
+            &Ended::Failed { signal: None }
+        ));
     }
 }

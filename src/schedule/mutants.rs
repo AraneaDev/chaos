@@ -75,6 +75,9 @@ pub async fn in_own_session(
                 test: test.unwrap_or_else(|| LOADING.to_string()),
             })
         }
+        Start::Stopped(signal) => {
+            return Ok(Tested::not_measured(reason::stopped(signal)));
+        }
         Start::TimedOut => Some(Outcome::TimedOut),
         Start::Failed(_) => return Ok(Tested::not_measured(reason::NO_SESSION)),
     };

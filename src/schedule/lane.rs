@@ -1,5 +1,6 @@
 //! Runs jobs: one pytest session at a time, with a limit on everything that can take long.
 
+use super::signals::{Judge, Verdict};
 use super::trial::{self, Ended, KnownTest};
 use super::warm::{Plan, why};
 use super::{Context, Failure};
@@ -154,12 +155,15 @@ struct Run<T> {
 /// How starting a session went.
 pub enum Start {
     Ready,
-    /// The project could not be loaded, or ended the process. `places` as in `SessionError`,
-    /// empty when pytest did not say.
+    /// The project could not be loaded, or ended the process, with `signal` if that was one.
+    /// `places` as in `SessionError`, empty when pytest did not say.
     Broken {
         text: String,
         places: Vec<String>,
+        signal: Option<i32>,
     },
+    /// As `Ended::Stopped`.
+    Stopped(i32),
     TimedOut,
     /// Not the fault of the project.
     Failed(String),
@@ -171,11 +175,14 @@ pub enum Open {
     Ready {
         skipped: Vec<PathBuf>,
     },
-    /// `places` as in `Start`.
+    /// `places` and `signal` as in `Start`.
     Broken {
         text: String,
         places: Vec<String>,
+        signal: Option<i32>,
     },
+    /// As `Ended::Stopped`.
+    Stopped(i32),
     TimedOut,
 }
 
@@ -316,8 +323,30 @@ impl<'a> Lane<'a> {
 
     /// Starts a session in the project as it was copied, in place of the one that is open.
     /// With `forked`, the waiting process of this lane forks it; when it cannot, the audit
-    /// goes on without waiting processes and this one is started anew.
+    /// goes on without waiting processes and this one is started anew. A start that a signal
+    /// ended is judged as `signals.rs` says, and each try may take `limit`.
     async fn start(
+        &mut self,
+        files: &[PathBuf],
+        active: u32,
+        limit: Duration,
+        forked: bool,
+    ) -> Result<(Start, Duration), Halt> {
+        let mut judge = Judge::of_one_step();
+        loop {
+            let (start, took) = self.start_once(files, active, limit, forked).await?;
+            let Start::Broken { signal, .. } = &start else {
+                return Ok((start, took));
+            };
+            match judge.judge(*signal) {
+                Verdict::Stands => return Ok((start, took)),
+                Verdict::RunAgain => {}
+                Verdict::NotMeasured { signal } => return Ok((Start::Stopped(signal), took)),
+            }
+        }
+    }
+
+    async fn start_once(
         &mut self,
         files: &[PathBuf],
         active: u32,
@@ -363,7 +392,7 @@ impl<'a> Lane<'a> {
             };
             self.env.warm.turn_off(Some(reason));
             self.close_warm().await;
-            return Box::pin(self.start(files, active, limit, false)).await;
+            return Box::pin(self.start_once(files, active, limit, false)).await;
         }
         if was_forked && active != 0 && result.is_ok() {
             self.env.warm.count_session(self.number);
@@ -384,10 +413,15 @@ impl<'a> Lane<'a> {
                 Some(halt) => return Err(halt),
                 None => Start::TimedOut,
             },
-            Err(SessionError::Collect { text, places }) => Start::Broken { text, places },
-            Err(error @ SessionError::Ended { .. }) => Start::Broken {
+            Err(SessionError::Collect { text, places }) => Start::Broken {
+                text,
+                places,
+                signal: None,
+            },
+            Err(error @ SessionError::Ended { signal, .. }) => Start::Broken {
                 text: error.to_string(),
                 places: Vec::new(),
+                signal,
             },
             Err(error) => Start::Failed(error.to_string()),
         };
@@ -420,7 +454,7 @@ impl<'a> Lane<'a> {
         loop {
             let limit = limit.saturating_sub(began.elapsed());
             let (start, took) = self.start(&kept, 0, limit, false).await?;
-            let (text, places) = match start {
+            let (text, places, signal) = match start {
                 Start::Ready => {
                     if let Some(opened) = &self.session {
                         self.tests = opened.session.tests().to_vec();
@@ -437,8 +471,13 @@ impl<'a> Lane<'a> {
                     return Ok(Open::Ready { skipped });
                 }
                 Start::TimedOut => return Ok(Open::TimedOut),
-                Start::Failed(text) => (text, Vec::new()),
-                Start::Broken { text, places } => (text, places),
+                Start::Stopped(signal) => return Ok(Open::Stopped(signal)),
+                Start::Failed(text) => (text, Vec::new(), None),
+                Start::Broken {
+                    text,
+                    places,
+                    signal,
+                } => (text, places, signal),
             };
             let is_broken = |file: &PathBuf| {
                 let path = self.in_sandbox(file);
@@ -447,7 +486,11 @@ impl<'a> Lane<'a> {
             let (broken, rest): (Vec<_>, Vec<_>) = kept.into_iter().partition(is_broken);
             // Without any file pytest would choose for itself.
             if !skip_broken || broken.is_empty() || rest.is_empty() {
-                return Ok(Open::Broken { text, places });
+                return Ok(Open::Broken {
+                    text,
+                    places,
+                    signal,
+                });
             }
             skipped.extend(broken);
             kept = rest;
@@ -455,27 +498,32 @@ impl<'a> Lane<'a> {
     }
 
     /// Runs a job in the session with nothing active from the start, which is started again
-    /// when it is not open.
+    /// when it is not open. The caller judges a signal, see `signals.rs`.
     pub async fn run(&mut self, job: Job, limit: Duration) -> Result<Ended, Halt> {
         if !self.has_shared_open() {
             let files = self.files.clone();
             match self.open(&files, self.env.left(), false).await? {
                 Open::Ready { .. } => {}
-                Open::Broken { .. } | Open::TimedOut => return Ok(Ended::Failed),
+                Open::Stopped(signal) => return Ok(Ended::Stopped(signal)),
+                // The start was judged already, also when a signal ended it.
+                Open::Broken { .. } | Open::TimedOut => {
+                    return Ok(Ended::Failed { signal: None });
+                }
             }
         }
         self.run_open(job, limit).await
     }
 
-    /// As `run`, and once more when a signal that a machine short of memory sends stopped the
-    /// process of the job: it says nothing about the tests, and they may pass the next time.
-    pub async fn run_twice_if_stopped(&mut self, job: Job, limit: Duration) -> Result<Ended, Halt> {
-        let end = self.run(job.clone(), limit).await?;
-        match &end {
-            Ended::Died(at) if at.signal.is_some_and(trial::sent_by_machines) => {
-                self.run(job, limit).await
+    /// As `run`, for a job without a mutant, whose end is judged here when a signal stopped it.
+    pub async fn run_plain(&mut self, job: Job, limit: Duration) -> Result<Ended, Halt> {
+        let mut judge = Judge::of_one_step();
+        loop {
+            let end = self.run(job.clone(), limit).await?;
+            match judge.judge(end.signal()) {
+                Verdict::Stands => return Ok(end),
+                Verdict::RunAgain => {}
+                Verdict::NotMeasured { signal } => return Ok(Ended::Stopped(signal)),
             }
-            _ => Ok(end),
         }
     }
 
@@ -639,9 +687,13 @@ impl<'a> Lane<'a> {
     /// open.
     pub async fn run_in_own(&mut self, job: Job, limit: Duration) -> Result<Ended, Halt> {
         if !self.has_open(job.active) {
-            let start = self.start_own(job.active, self.start_limit()).await?;
-            if !matches!(start, Start::Ready) {
-                return Ok(Ended::Failed);
+            match self.start_own(job.active, self.start_limit()).await? {
+                Start::Ready => {}
+                Start::Stopped(signal) => return Ok(Ended::Stopped(signal)),
+                // As in `run`.
+                Start::Broken { .. } | Start::TimedOut | Start::Failed(_) => {
+                    return Ok(Ended::Failed { signal: None });
+                }
             }
         }
         self.run_open(job, limit).await
@@ -663,7 +715,7 @@ impl<'a> Lane<'a> {
         // The session has ended everything that the job before this one had started.
         self.copy_states(CopyStates::put_back_loaded).await?;
         let Some(opened) = &self.session else {
-            return Ok(Ended::Failed);
+            return Ok(Ended::Failed { signal: None });
         };
         let active = job.active;
         let run = self
@@ -685,7 +737,12 @@ impl<'a> Lane<'a> {
                 Ended::Done(result)
             }
             JobEnd::Died { at, .. } => Ended::Died(at),
-            JobEnd::Failed { .. } => Ended::Failed,
+            JobEnd::Failed { .. } => Ended::Failed {
+                signal: match &mut self.session {
+                    Some(opened) if opened.session.ended() => opened.session.stopped_by().await,
+                    _ => None,
+                },
+            },
             JobEnd::Stopped { at } => match run.halt {
                 Some(halt) => return Err(halt),
                 None => Ended::TimedOut(at),
@@ -716,7 +773,7 @@ impl<'a> Lane<'a> {
         let usual = tests.iter().map(|test| test.millis).sum();
         // Of this run alone, or a slow start of the session would count too.
         let before = std::mem::take(&mut self.under_load);
-        let end = self.run_twice_if_stopped(job, trial::limit(usual)).await;
+        let end = self.run_plain(job, trial::limit(usual)).await;
         let others_ran = self.under_load.others_ran;
         self.under_load.others_ran |= before.others_ran;
         self.under_load.too_slow |= before.too_slow;
@@ -725,7 +782,10 @@ impl<'a> Lane<'a> {
             self.under_load.too_slow = true;
             return Ok(false);
         }
-        if matches!(end, Ended::Failed | Ended::TimedOut(None)) {
+        if matches!(
+            end,
+            Ended::Failed { .. } | Ended::Stopped(_) | Ended::TimedOut(None)
+        ) {
             return Ok(false);
         }
         let (mut usual, mut took, mut good) = (0, 0, 0);

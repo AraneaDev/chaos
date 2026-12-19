@@ -12,6 +12,7 @@
 use super::Failure;
 use super::first_run::{Seen, plain_job};
 use super::lane::{Halt, Lane, Start};
+use super::signals::{Judge, Verdict};
 use super::trial::{self, Ended};
 use crate::config::WarmStart;
 use std::collections::{BTreeMap, BTreeSet};
@@ -253,9 +254,9 @@ pub async fn check(
                 lane.close_warm().await;
                 return Ok(());
             }
-            lane.run_open(plain_job(ids), limit).await
+            run_checked(lane, ids, limit).await
         }
-        Ok(_) => Ok(Ended::Failed),
+        Ok(_) => Ok(Ended::Failed { signal: None }),
         Err(halt) => Err(halt),
     };
     // Not in the background: the next session in this sandbox would start while this one
@@ -273,6 +274,26 @@ pub async fn check(
     plan.turn_off(Some(why::DIFFERENT));
     lane.close_warm().await;
     Ok(())
+}
+
+/// Runs the tests in the forked session, which is forked again when it ended.
+async fn run_checked(
+    lane: &mut Lane<'_>,
+    ids: Vec<String>,
+    limit: Duration,
+) -> Result<Ended, Halt> {
+    let mut judge = Judge::of_one_step();
+    loop {
+        if !lane.has_shared_open() && !matches!(lane.start_forked(0).await?, Start::Ready) {
+            return Ok(Ended::Failed { signal: None });
+        }
+        let end = lane.run_open(plain_job(ids.clone()), limit).await?;
+        match judge.judge(end.signal()) {
+            Verdict::Stands => return Ok(end),
+            Verdict::RunAgain => {}
+            Verdict::NotMeasured { signal } => return Ok(Ended::Stopped(signal)),
+        }
+    }
 }
 
 /// The check was stopped before it could tell.
@@ -404,6 +425,6 @@ mod tests {
             &seen,
             &done(&[("a", true, vec![1, 2])], vec![5])
         ));
-        assert!(!as_first_run(&seen, &Ended::Failed));
+        assert!(!as_first_run(&seen, &Ended::Failed { signal: None }));
     }
 }

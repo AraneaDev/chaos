@@ -2,6 +2,7 @@
 //! each of them reach.
 
 use super::lane::{Env, Halt, Lane, Open};
+use super::signals::sent_by_machines;
 use super::trial::{self, Candidate, Ended, KnownTest};
 use super::{Failure, reason};
 use crate::mutant::Outcome;
@@ -48,7 +49,7 @@ pub struct Seen {
     pub files_used: usize,
     /// Files that pytest cannot load, after a fallback.
     pub files_skipped: usize,
-    /// Tests whose process was stopped by a signal when they ran alone, and which one.
+    /// Tests whose process, or pytest, was stopped by a signal twice, and which one.
     stopped: BTreeMap<String, i32>,
     all_rings_ran: bool,
 }
@@ -128,6 +129,8 @@ pub enum Alone {
     Failed {
         reached: Vec<u32>,
     },
+    /// As `Ended::Stopped`.
+    Stopped(i32),
     TimedOut,
 }
 
@@ -141,24 +144,28 @@ pub async fn run_alone(
     limit: Duration,
 ) -> Result<Alone, Halt> {
     let end = lane
-        .run_twice_if_stopped(plain_job(vec![id.to_string()]), limit)
+        .run_plain(plain_job(vec![id.to_string()]), limit)
         .await?;
+    if let Some(signal) = end.signal() {
+        seen.stopped.insert(id.to_string(), signal);
+    }
     let mut result = match end {
         Ended::Done(result) => result,
         Ended::TimedOut(_) => return Ok(Alone::TimedOut),
         Ended::Died(at) => {
             seen.lost |= at.lost_process;
-            if let Some(signal) = at.signal {
-                seen.stopped.insert(id.to_string(), signal);
-            }
             return Ok(Alone::Failed {
                 reached: Vec::new(),
             });
         }
-        Ended::Failed => {
+        Ended::Failed { .. } => {
             return Ok(Alone::Failed {
                 reached: Vec::new(),
             });
+        }
+        Ended::Stopped(signal) => {
+            seen.stopped.insert(id.to_string(), signal);
+            return Ok(Alone::Stopped(signal));
         }
     };
     seen.note(&result, env.ctx.token);
@@ -213,14 +220,19 @@ pub async fn first_run(
         let open = lane.open(&files, left(), selection.fallback).await;
         let skipped = match or_at_limit(open, Open::TimedOut)? {
             Open::Ready { skipped } => skipped,
-            Open::Broken { text, places } => {
+            Open::Broken {
+                text,
+                places,
+                signal,
+            } => {
                 let names = if places.is_empty() {
                     names_of(env, &files)
                 } else {
                     places
                 };
-                return Err(blame_loading(env, lane, &files, names, text).await);
+                return Err(blame_loading(env, lane, &files, names, text, signal).await);
             }
+            Open::Stopped(signal) => return Err(Failure::Stopped { signal, test: None }),
             // A later ring that takes too long is one there was no time for.
             Open::TimedOut if number > 0 => return Ok(seen),
             Open::TimedOut => {
@@ -286,6 +298,7 @@ async fn run_ring(
                 seen.tests.push(measured);
             }
             Alone::Failed { reached } => failing.push((id, reached)),
+            Alone::Stopped(_) => failing.push((id, Vec::new())),
             Alone::TimedOut if first => {
                 return Err(Failure::TooSlow {
                     running: Some(id),
@@ -330,7 +343,7 @@ async fn settle(
         .collect();
     let usual = trial::limit(seen.tests.iter().map(|m| m.test.millis).sum());
     let together = lane
-        .run_twice_if_stopped(plain_job(all.clone()), left.max(usual))
+        .run_plain(plain_job(all.clone()), left.max(usual))
         .await;
     let together = or_at_limit(together, Ended::TimedOut(None))?;
     let mut stopped_together = None;
@@ -339,7 +352,10 @@ async fn settle(
     {
         // The test that was running is the one after those that had ended.
         seen.stopped.insert(id.clone(), signal);
-        stopped_together = Some((id.clone(), signal));
+        stopped_together = Some((Some(id.clone()), signal));
+    }
+    if let Ended::Stopped(signal) = &together {
+        stopped_together = Some((None, *signal));
     }
     if let Ended::Done(result) = &together {
         seen.note(result, env.ctx.token);
@@ -364,27 +380,33 @@ async fn settle(
     }
     let stopped = still_failing
         .iter()
-        .find_map(|id| Some((id.clone(), *seen.stopped.get(id)?)))
+        .find_map(|id| Some((Some(id.clone()), *seen.stopped.get(id)?)))
         .or(stopped_together);
     Err(blame(env, lane, still_failing, &all, stopped).await)
 }
 
 /// Pytest cannot load `files`. Loads them with the file as it was, to know whether they or
-/// Chaos is wrong.
+/// Chaos is wrong. With `signal` it was stopped by that, twice.
 async fn blame_loading(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
     files: &[PathBuf],
     names: Vec<String>,
     text: String,
+    signal: Option<i32>,
 ) -> Failure {
     lane.close().await;
     let source = unchanged(env.ctx.source);
     let mut lane = Lane::new(env, env.ctx.sandbox, &source);
     let open = lane.open(files, env.left(), false).await;
     lane.close().await;
+    let by_machine = signal.filter(|signal| sent_by_machines(*signal));
     match open {
-        Ok(Open::Ready { .. }) => Failure::BrokenByChaos { names },
+        Ok(Open::Ready { .. }) => match by_machine {
+            Some(signal) => Failure::Stopped { signal, test: None },
+            None => Failure::BrokenByChaos { names },
+        },
+        Ok(Open::Stopped(signal)) => Failure::Stopped { signal, test: None },
         Ok(Open::Broken { text, .. }) => Failure::CannotCollect { text },
         Ok(Open::TimedOut) | Err(Halt::Deadline) => Failure::CannotCollect { text },
         Err(Halt::Memory) => Failure::NotEnoughMemory { running: None },
@@ -405,7 +427,7 @@ async fn load_unchanged(
     lane.close().await;
     match or_at_limit(open, Open::TimedOut)? {
         Open::Ready { .. } => Ok(names_of(env, lane.files())),
-        Open::Broken { .. } | Open::TimedOut => Ok(Vec::new()),
+        Open::Broken { .. } | Open::Stopped(_) | Open::TimedOut => Ok(Vec::new()),
     }
 }
 
@@ -428,7 +450,7 @@ async fn blame(
     lane: &mut Lane<'_>,
     failing: Vec<String>,
     all: &[String],
-    stopped: Option<(String, i32)>,
+    stopped: Option<(Option<String>, i32)>,
 ) -> Failure {
     // The unchanged file takes the place of the one this session reads.
     lane.close().await;
@@ -465,6 +487,9 @@ async fn failing_in(
     match lane.open(files, env.left(), false).await? {
         Open::Ready { .. } => {}
         Open::Broken { text, .. } => return Err(Halt::Failed(Failure::CannotCollect { text })),
+        Open::Stopped(signal) => {
+            return Err(Halt::Failed(Failure::Stopped { signal, test: None }));
+        }
         Open::TimedOut => return Err(Halt::Deadline),
     }
     let there = |ids: &[String]| -> Vec<String> {
@@ -479,7 +504,7 @@ async fn failing_in(
     let mut output = String::new();
     for id in failing {
         let end = lane
-            .run_twice_if_stopped(plain_job(vec![id.clone()]), env.left() / 2)
+            .run_plain(plain_job(vec![id.clone()]), env.left() / 2)
             .await?;
         let results = end.results();
         if !results.iter().any(|test| test.passed) {
@@ -491,9 +516,7 @@ async fn failing_in(
         }
     }
     if !alone.is_empty() {
-        let end = lane
-            .run_twice_if_stopped(plain_job(all), env.left() / 2)
-            .await?;
+        let end = lane.run_plain(plain_job(all), env.left() / 2).await?;
         let results = end.results();
         alone.retain(|id| !results.iter().any(|test| test.passed && test.id == *id));
     }

@@ -1072,6 +1072,214 @@ async fn mutant_that_stops_its_own_process_every_time_is_a_kill() {
     }
 }
 
+/// What a machine that is short of memory does, at moments that a test chooses. In the project
+/// as `machine.py`: `stops(name, numbers)` sends a signal to this process, or to another one,
+/// in the calls with one of these numbers, counted from 1 over the whole audit for each name. Another
+/// process than this one can need a moment to take it along, so this one waits a little.
+struct TheMachine(TempDir);
+
+impl TheMachine {
+    fn of(sample: &Sample) -> TheMachine {
+        let marks = tempfile::tempdir().unwrap();
+        sample.write(
+            "machine.py",
+            &format!(
+                "import itertools, os\n\n\
+                 def stops(name, numbers, signal=15, pid=None, wait=5):\n    \
+                 for number in itertools.count(1):\n        try:\n            \
+                 open(os.path.join({:?}, f'{{name}}-{{number}}'), 'x').close()\n            break\n        \
+                 except FileExistsError:\n            pass\n    \
+                 if number in numbers:\n        os.kill(pid or os.getpid(), signal)\n        \
+                 __import__('time').sleep(wait)\n",
+                marks.path()
+            ),
+        );
+        TheMachine(marks)
+    }
+
+    /// How often `name` was called.
+    fn calls(&self, name: &str) -> usize {
+        let entries = fs::read_dir(self.0.path()).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name());
+        names
+            .filter(|file| file.to_string_lossy().starts_with(&format!("{name}-")))
+            .count()
+    }
+}
+
+/// `LIMIT` works while the file loads, and the only test does not notice it.
+fn loading_sample(conftest: &str) -> (Sample, TheMachine) {
+    let sample = Sample::with(
+        "LIMIT = 2 + 3\n",
+        "import price\n\ndef test_limit():\n    assert price.LIMIT\n",
+    );
+    let machine = TheMachine::of(&sample);
+    sample.write("conftest.py", conftest);
+    (sample, machine)
+}
+
+async fn audit_warm(sample: &Sample, warm: WarmStart) -> Audit {
+    let run = Run {
+        warm,
+        ..Run::default()
+    };
+    sample.audit_as("price.py", run).await
+}
+
+#[tokio::test]
+async fn signal_from_outside_while_a_session_starts_is_not_a_kill() {
+    for warm in [WarmStart::Never, WarmStart::Always] {
+        for signal in [15, 9] {
+            let (sample, machine) = loading_sample(&format!(
+                "import machine, price\nif price.LIMIT != 5:\n    machine.stops('start', [1], {signal})\n"
+            ));
+            let audit = audit_warm(&sample, warm).await;
+            assert!(audit.all_are("survived"), "{signal}: {:#?}", audit.words());
+            assert_eq!(machine.calls("start"), audit.mutants.len() + 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mutant_that_stops_every_start_of_its_session_is_a_kill() {
+    for warm in [WarmStart::Never, WarmStart::Always] {
+        let (sample, _machine) = loading_sample(
+            "import machine, price\nif price.LIMIT != 5:\n    machine.stops('start', range(99))\n",
+        );
+        let audit = audit_warm(&sample, warm).await;
+        assert!(audit.all_are("killed"), "{:#?}", audit.words());
+    }
+}
+
+#[tokio::test]
+async fn session_that_two_signals_stopped_is_not_measured() {
+    let (sample, _machine) = loading_sample(
+        "import machine, price\nif price.LIMIT != 5:\n    \
+         machine.stops('start', [1], 15)\n    machine.stops('second', [1], 9)\n",
+    );
+    let audit = audit_warm(&sample, WarmStart::Never).await;
+    let reasons: Vec<&str> = (audit.results().outcomes.values())
+        .filter_map(|outcome| match outcome {
+            Outcome::NotMeasured { reason } => Some(*reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons.len(), 1, "{:#?}", audit.words());
+    assert!(reasons[0].contains("signal 9 (SIGKILL)"), "{reasons:?}");
+    assert!(!audit.words().values().any(|word| word == "killed"));
+}
+
+/// The waiting process takes the session it forks along when it is stopped.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn signal_to_the_waiting_process_is_not_a_kill() {
+    let (sample, machine) = loading_sample(
+        "import machine, os, price\nparent = open(f'/proc/{os.getppid()}/cmdline').read()\n\
+         if price.LIMIT != 5 and 'chaos_warm' in parent:\n    \
+         machine.stops('warm', [1], 9, os.getppid(), 0)\n",
+    );
+    let audit = audit_warm(&sample, WarmStart::Always).await;
+    assert_eq!(machine.calls("warm"), 1);
+    assert!(audit.all_are("survived"), "{:#?}", audit.words());
+}
+
+#[tokio::test]
+async fn signal_during_the_check_of_the_waiting_process_does_not_switch_it_off() {
+    let (sample, machine) = loading_sample("");
+    // The first run is the first, the check the second.
+    sample.write(
+        "tests/test_price.py",
+        "import machine, price\n\ndef test_limit():\n    assert price.LIMIT\n    \
+         if price.LIMIT == 5:\n        machine.stops('plain', [2])\n",
+    );
+    let audit = audit_warm(&sample, WarmStart::Always).await;
+    assert!(machine.calls("plain") > 2);
+    let results = audit.results();
+    assert_eq!(results.warm_off, None);
+    assert!(results.warm_sessions > 0);
+}
+
+#[tokio::test]
+async fn signal_while_the_first_session_starts_does_not_end_the_audit() {
+    let (sample, _machine) = loading_sample("import machine\nmachine.stops('start', [1])\n");
+    let audit = audit_warm(&sample, WarmStart::Never).await;
+    assert!(audit.all_are("survived"), "{:#?}", audit.words());
+
+    let (sample, _machine) = loading_sample("import machine\nmachine.stops('start', [1, 2])\n");
+    let audit = audit_warm(&sample, WarmStart::Never).await;
+    let failure = audit.failure();
+    assert!(
+        matches!(
+            failure,
+            Failure::Stopped {
+                signal: 15,
+                test: None
+            }
+        ),
+        "{failure:?}"
+    );
+    let text = failure.to_string();
+    for part in [
+        "signal 15 (SIGTERM) while it loaded or ran",
+        "short of memory",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+/// A test that notices the one change in `total`, after `extra`, which can use `machine` and
+/// `normal`: whether nothing is active.
+fn noticed_after(extra: &str) -> (Sample, TheMachine) {
+    let mut sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        &format!(
+            "import machine, os\nfrom price import total\n\ndef test_total():\n    \
+             normal = total(1, 2) == 3\n    {extra}\n    assert normal\n"
+        ),
+    );
+    sample.off = vec![Mutator::Return];
+    let machine = TheMachine::of(&sample);
+    (sample, machine)
+}
+
+#[tokio::test]
+async fn signal_during_the_final_check_does_not_take_a_kill_away() {
+    // The first run is the first, the check the second.
+    let (sample, machine) = noticed_after("if normal: machine.stops('plain', [2])");
+    let audit = sample.audit("price.py").await;
+    assert_eq!(machine.calls("plain"), 3);
+    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+
+    let (sample, _machine) = loading_sample(
+        "import machine, price\nassert price.LIMIT == 5\nmachine.stops('plain', [2])\n",
+    );
+    let audit = audit_warm(&sample, WarmStart::Never).await;
+    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+}
+
+#[tokio::test]
+async fn signal_to_pytest_during_a_job_is_not_the_end_of_it() {
+    // Without a mutant, and with one.
+    for (when, numbers) in [("normal", "[1]"), ("not normal", "[1]")] {
+        let (sample, machine) = noticed_after(&format!(
+            "if {when}: machine.stops('job', {numbers}, 9, os.getppid())"
+        ));
+        let audit = sample.audit("price.py").await;
+        assert!(machine.calls("job") > 1);
+        assert!(audit.all_are("killed"), "{when}: {:#?}", audit.words());
+        assert!(audit.results().unreliable_tests.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn signal_while_the_tests_run_side_by_side_does_not_make_them_clash() {
+    let (mut sample, _machine) = noticed_after("if normal: machine.stops('plain', [2])");
+    sample.every_change = true;
+    let audit = sample.audit_by("price.py", 2).await;
+    let results = audit.results();
+    assert_eq!((results.workers, results.one_worker_reason), (2, None));
+}
+
 // --- The first run --------------------------------------------------------------------
 
 fn names(tests: &[&str]) -> Vec<String> {
@@ -1127,7 +1335,7 @@ async fn test_that_the_machine_stops_in_the_first_run_is_not_blamed_on_chaos() {
         failure,
         &Failure::Stopped {
             signal: libc::SIGTERM,
-            test: "tests/test_price.py::test_stopped".to_string()
+            test: Some("tests/test_price.py::test_stopped".to_string())
         }
     );
     let text = failure.to_string();
@@ -1161,7 +1369,7 @@ async fn machine_that_stops_the_run_of_all_tests_together_is_not_blamed_on_chaos
         failure,
         &Failure::Stopped {
             signal: libc::SIGTERM,
-            test: "tests/test_price.py::test_stopped".to_string()
+            test: Some("tests/test_price.py::test_stopped".to_string())
         }
     );
 }
@@ -1612,6 +1820,55 @@ async fn other_test_file_that_hangs_leaves_time_for_the_next() {
     let audit = audit_rest(&sample, 6).await;
     assert!(audit.all_are("killed"), "{:#?}", audit.words());
     assert_eq!(audit.results().other_files_not_tried, 1);
+}
+
+#[tokio::test]
+async fn other_test_file_that_a_signal_stopped_is_run_again() {
+    // In the run of the file, in that of the test alone, and while the file loads.
+    for (place, number) in [("    ", 1), ("    ", 2), ("", 1)] {
+        let sample = Sample::with(TWO, TOTAL);
+        let _machine = TheMachine::of(&sample);
+        let stops = format!("{place}__import__('machine').stops('rest', [{number}])\n");
+        sample.write(
+            "tests/test_hidden.py",
+            &HIDDEN.replacen(":\n", &format!(":\n{stops}"), 1),
+        );
+        if place.is_empty() {
+            sample.write("tests/test_hidden.py", &format!("{stops}{HIDDEN}"));
+        }
+        let audit = audit_rest(&sample, PLENTY).await;
+        assert!(audit.all_are("killed"), "{number}: {:#?}", audit.words());
+        assert_eq!(audit.results().other_files_not_tried, 0);
+    }
+}
+
+#[tokio::test]
+async fn other_test_file_that_two_signals_stopped_claims_no_unreached() {
+    // As the test runs, and as the file loads.
+    for (head, place) in [(HIDDEN.to_string(), "    "), (String::new(), "")] {
+        let sample = Sample::with(TWO, TOTAL);
+        let _machine = TheMachine::of(&sample);
+        let stops = format!(
+            "{place}import machine\n{place}machine.stops('first', [1], 15)\n\
+             {place}machine.stops('second', [1], 9)\n"
+        );
+        let text = if place.is_empty() {
+            format!("{stops}{HIDDEN}")
+        } else {
+            head.replacen(":\n", &format!(":\n{stops}"), 1)
+        };
+        sample.write("tests/test_hidden.py", &text);
+        let audit = audit_rest(&sample, PLENTY).await;
+        match audit.of("a / 2", "a * 2") {
+            Outcome::NotMeasured { reason } => {
+                assert!(reason.contains("signal 9 (SIGKILL)"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let results = audit.results();
+        assert_eq!(results.other_files_not_tried, 1);
+        assert!(!results.no_test_loads_file && !results.partial);
+    }
 }
 
 // --- Time -----------------------------------------------------------------------------

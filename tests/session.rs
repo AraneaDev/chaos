@@ -825,14 +825,55 @@ async fn pytest_that_ends_early_is_reported_with_the_end_of_its_output() {
         "raise RuntimeError('start' + 'x' * 100_000 + 'broken conftest')\n",
     );
     let world = files.world();
-    let Err(SessionError::Ended { status, output }) =
+    let Err(SessionError::Ended {
+        status,
+        signal,
+        output,
+    }) = world.try_start(0, CancellationToken::new()).await
+    else {
+        panic!("an early end is expected");
+    };
+    assert_eq!(signal, None);
+    assert!(status.contains("exit status: 4"), "{status}");
+    assert!(output.contains("broken conftest"), "{output}");
+    assert!(output.len() <= 64 * 1024 && !output.contains("start"));
+}
+
+#[tokio::test]
+async fn pytest_that_a_signal_stops_while_it_loads_says_which_one() {
+    for (signal, number) in [("SIGTERM", libc::SIGTERM), ("SIGKILL", libc::SIGKILL)] {
+        let files = Files::basic();
+        files.write(
+            "conftest.py",
+            &format!("import os, signal\nos.kill(os.getpid(), signal.{signal})\n"),
+        );
+        let world = files.world();
+        let Err(SessionError::Ended { signal, .. }) =
+            world.try_start(0, CancellationToken::new()).await
+        else {
+            panic!("an early end is expected");
+        };
+        assert_eq!(signal, Some(number));
+    }
+}
+
+#[tokio::test]
+async fn signal_that_chaos_sends_itself_is_not_reported() {
+    // It closes its connection and stays, so Chaos has to end it.
+    let files = Files::basic();
+    files.write(
+        "conftest.py",
+        "import chaos_plugin, signal, threading\n\
+         signal.signal(signal.SIGIO, signal.SIG_IGN)\n\
+         chaos_plugin._connection.socket.shutdown(2)\nthreading.Event().wait()\n",
+    );
+    let world = files.world();
+    let Err(SessionError::Ended { signal, status, .. }) =
         world.try_start(0, CancellationToken::new()).await
     else {
         panic!("an early end is expected");
     };
-    assert!(status.contains("exit status: 4"), "{status}");
-    assert!(output.contains("broken conftest"), "{output}");
-    assert!(output.len() <= 64 * 1024 && !output.contains("start"));
+    assert_eq!(signal, None, "{status}");
 }
 
 /// A `conftest.py` that never lets pytest get to the tests.
@@ -2447,6 +2488,26 @@ async fn killed_forked_session_leaves_nothing_running() {
     assert!(!pids[2..].iter().any(|&pid| alive(pid)));
     wait_until_gone(&pids).await;
     warm.close_or_stop(&CancellationToken::new()).await.unwrap();
+}
+
+/// The session ends with it, and that says nothing about the project.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn session_whose_waiting_process_is_killed_at_the_start_is_not_forked() {
+    let world = Files::basic().world();
+    let warm = world.warm().await;
+    let (files, stop) = ([PathBuf::from("tests")], CancellationToken::new());
+    let start = (&files[..], 0);
+    let (project, sandbox, file) = (&world.project, &world.sandbox, &world.instrumented);
+    // SAFETY: a plain system call on a process this test has started.
+    let kill = |_| assert_eq!(unsafe { libc::kill(warm.pid(), libc::SIGKILL) }, 0);
+    let forked = Session::fork_and_tell(&warm, project, sandbox, file, start, stop, kill).await;
+    match forked {
+        Err(SessionError::NotForked(_)) => {}
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("a session that starts ends with its waiting process"),
+    }
+    let _ = warm.close_or_stop(&CancellationToken::new()).await;
 }
 
 #[cfg(target_os = "linux")]

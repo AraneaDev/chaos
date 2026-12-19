@@ -185,14 +185,15 @@ async fn can_run_side_by_side<'a>(
     let tests: Vec<String> = seen.tests.iter().map(|m| m.test.id.clone()).collect();
     let usual = seen.tests.iter().map(|m| m.test.millis).sum();
     let limit = trial::limit(usual).min(env.left());
-    let run = async |lane: &mut Lane<'a>| match lane.run(plain_job(tests.clone()), limit).await {
-        Ok(Ended::Done(result)) => {
-            let failed = result.tests.into_iter().filter(|test| !test.passed);
-            Ok(Some(failed.map(|test| test.id).collect::<Vec<_>>()))
-        }
-        Ok(_) | Err(Halt::Deadline | Halt::Memory) => Ok(None),
-        Err(Halt::Failed(failure)) => Err(failure),
-    };
+    let run =
+        async |lane: &mut Lane<'a>| match lane.run_plain(plain_job(tests.clone()), limit).await {
+            Ok(Ended::Done(result)) => {
+                let failed = result.tests.into_iter().filter(|test| !test.passed);
+                Ok(Some(failed.map(|test| test.id).collect::<Vec<_>>()))
+            }
+            Ok(_) | Err(Halt::Deadline | Halt::Memory) => Ok(None),
+            Err(Halt::Failed(failure)) => Err(failure),
+        };
     let all = std::iter::once(&mut *main).chain(lanes.iter_mut());
     let runs = all.map(|lane| Box::pin(run(lane))).collect();
     let mut failed = Vec::new();
@@ -300,7 +301,8 @@ fn can_differ(outcome: &Outcome, lane: usize, load: UnderLoad) -> bool {
     match outcome {
         // Its session may be broken in a way that the one of the first lane is not.
         Outcome::NotMeasured {
-            reason: reason::NO_JOB | reason::NO_SESSION,
+            reason:
+                reason::NO_JOB | reason::NO_SESSION | reason::STOPPED_BY_TERM | reason::STOPPED_BY_KILL,
         } => load.others_ran || lane > 0,
         Outcome::TimedOut => load.others_ran,
         _ => load.others_ran && load.too_slow,
