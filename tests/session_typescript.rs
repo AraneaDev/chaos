@@ -12,7 +12,7 @@ use chaos::typescript::find::find_mutants;
 use chaos::typescript::instrument::{Instrumented, instrument};
 use chaos::typescript::runner::{Runner, find_runner};
 use chaos::typescript::session::{
-    FirstRun, JobEnd, JobResult, Options, Session, SessionError, State, TestId,
+    FirstRun, JobEnd, JobResult, Options, Session, SessionError, State, TestFile, TestId,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -1739,5 +1739,52 @@ async fn a_temporary_folder_that_became_a_link_is_not_followed() {
             drop(world);
             assert!(outside.join("t/deep/own.txt").exists());
         }
+    }
+}
+
+/// What stands in for a file is no copy of it, whether a test makes it or it is in a file.
+#[tokio::test]
+async fn a_mock_is_no_copy_of_the_file() {
+    let made = r#"
+import { expect, test, vi } from "vitest";
+import { total } from "../src/price";
+vi.mock("../src/price", () => ({ total: () => 7 }));
+test("made", () => expect(total(1, 2)).toBe(7));
+"#;
+    let stored = r#"
+import { expect, test, vi } from "vitest";
+import { total } from "../src/price";
+vi.mock("../src/price");
+test("stored", () => expect(total(1, 2)).toBe(8));
+"#;
+    let built = made.replace("test(", "import \"../dist/price.js\";\ntest(");
+    let real = r#"
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("real", () => expect(total(1, 2)).toBe(3));
+"#;
+    let loaded = |file: &TestFile| !file.tokens.is_empty();
+    for major in VERSIONS {
+        let mut files = vec![
+            ("src/__mocks__/price.ts", "export const total = () => 8;"),
+            ("tests/made.test.ts", made),
+            ("tests/stored.test.ts", stored),
+        ];
+        let (session, first) = World::new(major, &files).await.start().await;
+        assert_eq!(first.others, [] as [&Path; 0], "vitest {major}");
+        assert!(!first.files.iter().any(loaded), "{:?}", first.files);
+        session.close().await.unwrap();
+
+        files.push(("tests/real.test.ts", real));
+        let (session, first) = World::new(major, &files).await.start().await;
+        assert_eq!(first.others, [] as [&Path; 0], "vitest {major}");
+        assert!(first.files.iter().any(loaded), "{:?}", first.files);
+        session.close().await.unwrap();
+
+        files.push(("dist/price.js", "export const other = 1;"));
+        files.push(("tests/built.test.ts", &built));
+        let (session, first) = World::new(major, &files).await.start().await;
+        assert_eq!(first.others, [Path::new("dist/price.js")]);
+        session.close().await.unwrap();
     }
 }

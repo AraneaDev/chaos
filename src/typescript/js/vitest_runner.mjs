@@ -199,12 +199,14 @@ function numberWorker(session) {
   }
 }
 
-// Loaded files with the name of the audited one, such as a build of it.
+// Loaded files with the name of the audited one, such as a build of it. What stands in for a file
+// in a test is none: vitest keeps that as `mock:<path>`, or reads it from a `__mocks__` folder.
 function othersLike(audited) {
   const name = (file) => basename(file).replace(/\.[cm]?[jt]sx?$/, "");
   const modules = globalThis.__vitest_worker__?.evaluatedModules?.idToModuleMap;
   const found = { __proto__: null };
   for (const [id, module] of modules ?? []) {
+    if (/^mock:|[\\/]__mocks__[\\/]/.test(id)) continue;
     const file = (module.file ?? id).replace(/^file:\/\//, "").replace(/\?.*$/, "");
     if (file !== audited && name(file) === name(audited)) found[file] = true;
   }

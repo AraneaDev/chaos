@@ -198,10 +198,9 @@ async fn a_file_that_imports_what_the_tests_mock() {
     check("mocked", "src/checkout.ts").await;
 }
 
-/// The mock takes the place of the whole module, so its own code is never loaded. Chaos takes the
-/// entry `mock:<path>` that vitest keeps for it for another copy of the file, and stops.
+/// The mock takes the place of the whole module, so its own code is never loaded. The entry
+/// `mock:<path>` that vitest keeps for it is no other copy of the file.
 #[tokio::test]
-#[ignore = "a file that every test mocks is refused as another copy of itself"]
 async fn a_file_that_every_test_mocks_is_not_reached() {
     check("mocked", "src/gateway.ts").await;
 }
