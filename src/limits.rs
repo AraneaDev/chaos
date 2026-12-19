@@ -5,7 +5,7 @@ mod starved;
 mod watch;
 
 pub use processes::{Process, stop_tree};
-pub(crate) use processes::{end_strays, end_tree};
+pub(crate) use processes::{end_orphans, end_strays, end_tree, orphans, tree};
 pub use starved::Starved;
 pub use watch::{Slot, Waiting, Watch};
 

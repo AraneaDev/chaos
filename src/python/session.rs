@@ -676,7 +676,7 @@ fn end_time(stop: &CancellationToken) -> Duration {
 }
 
 /// Reads to the end, so that pytest never blocks on a full pipe, and keeps the last part.
-async fn keep_end(mut pipe: impl AsyncRead + Unpin, kept: Arc<Mutex<Vec<u8>>>) {
+pub(crate) async fn keep_end(mut pipe: impl AsyncRead + Unpin, kept: Arc<Mutex<Vec<u8>>>) {
     let mut chunk = vec![0; 8192];
     while let Ok(count @ 1..) = pipe.read(&mut chunk).await {
         let mut kept = kept.lock().unwrap();
@@ -686,7 +686,7 @@ async fn keep_end(mut pipe: impl AsyncRead + Unpin, kept: Arc<Mutex<Vec<u8>>>) {
     }
 }
 
-fn private_folder(path: &Path) -> io::Result<()> {
+pub(crate) fn private_folder(path: &Path) -> io::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -725,16 +725,21 @@ fn prepare(p: &Project, s: &Sandbox, i: &Instrumented, session: &str) -> Result<
     .map_err(io::Error::from)?;
     let config = ("chaos-config.json", config.as_str());
     for (name, text) in PYTHON_FILES.into_iter().chain([config]) {
-        let path = runtime.join(name);
-        if std::fs::read(&path).is_ok_and(|old| old == text.as_bytes()) {
-            continue;
-        }
-        // Renamed into place, so that a process that starts now never reads half a file.
-        let unfinished = runtime.join(format!("{name}.{session}"));
-        std::fs::write(&unfinished, text)?;
-        std::fs::rename(&unfinished, &path)?;
+        put_file(runtime, name, text, session)?;
     }
     Ok(())
+}
+
+/// Writes a file that other sessions can be reading, unless it is there already.
+pub(crate) fn put_file(runtime: &Path, name: &str, text: &str, session: &str) -> io::Result<()> {
+    let path = runtime.join(name);
+    if std::fs::read(&path).is_ok_and(|old| old == text.as_bytes()) {
+        return Ok(());
+    }
+    // Renamed into place, so that a process that starts now never reads half a file.
+    let unfinished = runtime.join(format!("{name}.{session}"));
+    std::fs::write(&unfinished, text)?;
+    std::fs::rename(&unfinished, &path)
 }
 
 fn pytest_arguments(p: &Project, s: &Sandbox, test_files: &[PathBuf]) -> Vec<std::ffi::OsString> {

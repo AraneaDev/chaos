@@ -47,3 +47,49 @@ pub fn git(dir: &std::path::Path, args: &[&str]) {
         .unwrap();
     assert!(status.success(), "git {args:?}");
 }
+
+/// A `node_modules` with this major version of vitest, installed once from the lock file in
+/// `tests/projects/typescript` into a cache outside the repository. `CHAOS_TEST_NODE_MODULES`
+/// names another folder for the cache.
+#[allow(dead_code)]
+pub fn vitest_modules(major: u32) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    use std::process::{Command, Stdio};
+    static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("tests/projects/typescript/vitest{major}"));
+    let lock = std::fs::read(from.join("package-lock.json")).unwrap();
+    let mut hasher = std::hash::DefaultHasher::new();
+    lock.hash(&mut hasher);
+    let cache = std::env::var_os("CHAOS_TEST_NODE_MODULES").map_or_else(
+        || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/chaos-dev/node"),
+        PathBuf::from,
+    );
+    let name = format!("vitest{major}-{:016x}", hasher.finish());
+    let folder = cache.join(&name);
+    if !folder.exists() {
+        // Renamed into place, so that another test program never sees half of it.
+        let unfinished = cache.join(format!("{name}.{}", std::process::id()));
+        std::fs::create_dir_all(&unfinished).unwrap();
+        for file in ["package.json", "package-lock.json"] {
+            std::fs::copy(from.join(file), unfinished.join(file)).unwrap();
+        }
+        let installed = Command::new("npm")
+            .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+            .current_dir(&unfinished)
+            .stdin(Stdio::null())
+            .output()
+            .expect("npm is needed for the tests with real vitest");
+        assert!(
+            installed.status.success(),
+            "npm ci: {}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        if std::fs::rename(&unfinished, &folder).is_err() {
+            let _ = std::fs::remove_dir_all(&unfinished);
+        }
+    }
+    folder.join("node_modules")
+}

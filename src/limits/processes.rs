@@ -103,6 +103,11 @@ impl Lister {
     }
 }
 
+/// `root` and all its descendants, as they are now.
+pub(crate) fn tree(root: libc::pid_t) -> Vec<libc::pid_t> {
+    below(&list(), root).into_iter().chain([root]).collect()
+}
+
 /// All descendants of `root`, without itself.
 pub(super) fn below(processes: &Processes, root: libc::pid_t) -> HashSet<libc::pid_t> {
     below_without(processes, root, &HashSet::new())
@@ -291,6 +296,41 @@ pub(crate) fn end_strays(
     let mut found: HashSet<Process> = processes.iter().copied().collect();
     add(&mut found, &list());
     end_all(found, add)
+}
+
+/// What was started with `folder` in its environment and has lost the process that started it,
+/// while `root`, which all of it comes from, goes on.
+pub(crate) fn orphans(root: libc::pid_t, folder: &std::path::Path) -> HashSet<Process> {
+    orphans_in(&list(), root, folder)
+}
+
+fn orphans_in(all: &Processes, root: libc::pid_t, folder: &std::path::Path) -> HashSet<Process> {
+    let tree = below(all, root);
+    all.iter()
+        .filter(|&(&pid, info)| pid > 1 && pid != root && pid != own_id() && !info.ended)
+        .filter(|(pid, _)| !tree.contains(pid) && system::has_in_environment(**pid, folder))
+        .map(|(&pid, info)| Process {
+            pid,
+            start: info.start,
+        })
+        .collect()
+}
+
+/// Ends the `orphans` that are not in `keep`. Returns what is still there. Blocking.
+pub(crate) fn end_orphans(
+    root: libc::pid_t,
+    folder: &std::path::Path,
+    keep: &HashSet<Process>,
+) -> Vec<Process> {
+    let new = |all: &Processes| -> HashSet<Process> {
+        let found = orphans_in(all, root, folder).into_iter();
+        found.filter(|process| !keep.contains(process)).collect()
+    };
+    let found = new(&list());
+    if found.is_empty() {
+        return Vec::new();
+    }
+    end_all(found, |found, all| found.extend(new(all)))
 }
 
 #[cfg(target_os = "linux")]
