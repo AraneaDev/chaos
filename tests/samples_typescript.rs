@@ -47,6 +47,28 @@ fn install(copy: &Copy, major: u32) {
     common::link_vitest(major, &copy.repo.join("node_modules"));
 }
 
+/// What has to come out of an audit.
+struct Expected {
+    rows: Rows,
+    /// What the report tells besides, all of it. Most samples have nothing to tell.
+    notes: Vec<String>,
+}
+
+impl Expected {
+    /// From the `expected.toml` of the sample, which can have a list `notes` at the top.
+    fn of(name: &str) -> Expected {
+        let file = sample(name).join("expected.toml");
+        let text = fs::read_to_string(&file).unwrap();
+        let mut table: toml::Table = toml::from_str(&text).unwrap();
+        let notes = table.remove("notes").map(|notes| notes.try_into().unwrap());
+        let rows = table.try_into();
+        Expected {
+            rows: rows.unwrap_or_else(|error| panic!("{}: {error}", file.display())),
+            notes: notes.unwrap_or_default(),
+        }
+    }
+}
+
 fn copy_of(name: &str, major: u32) -> Copy {
     let copy = Copy::empty_named("repo");
     copy_folder(&sample(name), &copy.repo);
@@ -64,14 +86,14 @@ fn commit_all(copy: &Copy) {
 
 /// Audits `file` with the settings of the project, by the steps of `chaos::audit::audit`, which
 /// does not list the outcomes itself.
-async fn audit(copy: &Copy, file: &str, workers: usize) -> Audited {
+async fn audit(copy: &Copy, file: &str) -> (Audited, Vec<String>) {
     let _turn = AUDITS.acquire().await.unwrap();
     let user = UserSettings {
         allowed_folders: vec![copy.repo.clone()],
         allow_project_commands: false,
     };
     let mut settings = chaos::config::load_settings(&copy.repo).unwrap();
-    settings.workers = Some(workers);
+    settings.workers = Some(2);
     // Far more than any of them needs, also on a busy machine.
     settings.time_limit = Duration::from_secs(1800);
     let location = locate(&copy.repo.join(file), &user).unwrap();
@@ -104,21 +126,18 @@ async fn audit(copy: &Copy, file: &str, workers: usize) -> Audited {
         .unwrap_or_else(|failure| panic!("the audit of {file} failed: {failure}, {notes:?}"));
     let rows = rows_of(file, &found.mutants, &results.outcomes, &found.skipped);
     drop(sandbox);
-    Audited { rows, results }
+    (Audited { rows, results }, notes)
 }
 
 /// Audits `file` and compares with `expected`. Afterwards the project has to be as it was, with
 /// no sandbox left.
-async fn audit_as(copy: &Copy, major: u32, file: &str, expected: &Rows) {
-    audit_with(copy, major, file, expected, 2).await;
-}
-
-async fn audit_with(copy: &Copy, major: u32, file: &str, expected: &Rows, workers: usize) {
+async fn audit_as(copy: &Copy, major: u32, file: &str, expected: &Expected) {
     let before = copy.snapshot();
-    let audited = audit(copy, file, workers).await;
-    if let Err(difference) = expected.compare(&audited.rows) {
+    let (audited, notes) = audit(copy, file).await;
+    if let Err(difference) = expected.rows.compare(&audited.rows) {
         panic!("{file} on vitest {major}: {difference}");
     }
+    assert_eq!(notes, expected.notes, "{file} on vitest {major}: the notes");
     assert!(copy.snapshot() == before, "{file}: the project changed");
     assert_eq!(copy.sandboxes(), 0, "{file}: a sandbox is left");
 }
@@ -128,7 +147,8 @@ async fn check(name: &str, file: &str) {
     for major in versions() {
         let began = Instant::now();
         let copy = copy_of(name, major);
-        let expected = Rows::from_file(&sample(name).join("expected.toml")).of_file(file);
+        let mut expected = Expected::of(name);
+        expected.rows = expected.rows.of_file(file);
         audit_as(&copy, major, file, &expected).await;
         println!("{name}/{file} on vitest {major}: {:?}", began.elapsed());
     }
@@ -214,22 +234,25 @@ async fn snapshots_and_tables_of_tests() {
 const WORKSPACE_FILE: &str = "packages/core/src/price.ts";
 
 /// The workspace as a repository, since only that tells where the packages belong together.
-async fn check_workspace(files: &[(&str, &str)], workers: usize) {
+async fn check_workspace(files: &[(&str, &str)], notes: &[&str]) {
     for major in versions() {
         let copy = copy_of("workspace", major);
         for (name, text) in files {
             copy.write(name, text);
         }
         commit_all(&copy);
-        let expected = Rows::from_file(&sample("workspace").join("expected.toml"));
-        audit_with(&copy, major, WORKSPACE_FILE, &expected, workers).await;
+        let mut expected = Expected::of("workspace");
+        expected
+            .notes
+            .extend(notes.iter().map(|note| note.to_string()));
+        audit_as(&copy, major, WORKSPACE_FILE, &expected).await;
     }
 }
 
 /// The tests of the other package find what those of the package itself miss.
 #[tokio::test]
 async fn a_workspace_with_a_vitest_project_per_package() {
-    check_workspace(&[], 2).await;
+    check_workspace(&[], &[]).await;
 }
 
 /// The same when the package has a config of its own, which is also how vitest describes it. The
@@ -237,7 +260,10 @@ async fn a_workspace_with_a_vitest_project_per_package() {
 #[tokio::test]
 async fn a_workspace_where_each_package_has_a_config() {
     let config = "export default { test: { name: \"core\" } };\n";
-    check_workspace(&[("packages/core/vitest.config.ts", config)], 1).await;
+    let note = "The tests ran with the vitest config vitest.config.ts, because packages/core is in \
+                one of the projects that it lists. The tests of its other projects count too. Set \
+                `runner_config` to use another config.";
+    check_workspace(&[("packages/core/vitest.config.ts", config)], &[note]).await;
 }
 
 /// With `isolate: false` a worker keeps its modules from one test file to the next.
@@ -276,10 +302,12 @@ async fn what_cannot_be_switched_is_not_measured() {
 // --- The code of `outcomes` in other places and other forms -------------------------------
 
 /// What `outcomes/expected.toml` says, for the same code under another path.
-fn outcomes_for(file: &str) -> Rows {
-    Rows::from_file(&sample("outcomes").join("expected.toml"))
-        .of_file("src/price.ts")
-        .renamed(file)
+fn outcomes_for(file: &str) -> Expected {
+    let Expected { rows, notes } = Expected::of("outcomes");
+    Expected {
+        rows: rows.of_file("src/price.ts").renamed(file),
+        notes,
+    }
 }
 
 /// A project with the code and the tests of `outcomes` in these folders.
@@ -352,24 +380,30 @@ async fn a_project_below_the_root_of_the_repository() {
 /// test of one function.
 #[tokio::test]
 async fn every_test_file_runs_when_two_workers_share_them() {
-    let copy = copy_of("outcomes", 5);
-    fs::remove_dir_all(copy.repo.join("tests")).unwrap();
     let mut source = String::new();
     for n in 0..16 {
         source += &format!("export const yes{n} = () => true;\n");
-        let test = format!(
-            "import {{ expect, test }} from \"vitest\";\n\
-             import {{ yes{n} }} from \"../../../src/price\";\n\
-             test(\"yes\", () => expect(yes{n}()).toBe(true));\n"
-        );
-        copy.write(&format!("tests/{n}/unit/yes.test.ts"), &test);
     }
-    copy.write("src/price.ts", &source);
-    for _ in 0..3 {
-        let audited = audit(&copy, "src/price.ts", 2).await;
-        assert_eq!(audited.rows.mutant.len(), 32);
-        for row in audited.rows.mutant {
-            assert_eq!(row.outcome, "killed", "{}", row.toml());
+    for major in versions() {
+        let copy = copy_of("outcomes", major);
+        fs::remove_dir_all(copy.repo.join("tests")).unwrap();
+        for n in 0..16 {
+            let test = format!(
+                "import {{ expect, test }} from \"vitest\";\n\
+                 import {{ yes{n} }} from \"../../../src/price\";\n\
+                 test(\"yes\", () => expect(yes{n}()).toBe(true));\n"
+            );
+            copy.write(&format!("tests/{n}/unit/yes.test.ts"), &test);
+        }
+        copy.write("src/price.ts", &source);
+        for _ in 0..3 {
+            let (audited, notes) = audit(&copy, "src/price.ts").await;
+            assert_eq!(audited.results.tests_used, 16, "vitest {major}");
+            assert_eq!(notes, [] as [&str; 0], "vitest {major}");
+            assert_eq!(audited.rows.mutant.len(), 32);
+            for row in audited.rows.mutant {
+                assert_eq!(row.outcome, "killed", "vitest {major}: {}", row.toml());
+            }
         }
     }
 }
