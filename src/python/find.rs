@@ -4,9 +4,9 @@
 //! before those of its children. A stable sort by start offset then gives the order
 //! "by start position, outer before inner", and ids follow that order.
 
+use super::brackets::put_in_brackets;
 use super::parse::{NoStack, STACK_BYTES, on_stack};
 use crate::mutant::{Mutant, Mutator, Place, RAISES, Skipped, Span};
-use ruff_python_ast::comparable::ComparableStmt;
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
@@ -83,17 +83,36 @@ pub struct Found {
 }
 
 pub fn find_mutants(source: &str, options: &FindOptions) -> Result<Found, FindError> {
-    find_on_stack(STACK_BYTES, source, options)
+    find_mutants_until(source, options, &|| false)
+}
+
+/// As `find_mutants`, with less care for how the replacements are shown once `time_is_up`:
+/// those that were not looked at have brackets that they may not need.
+pub fn find_mutants_until(
+    source: &str,
+    options: &FindOptions,
+    time_is_up: &(dyn Fn() -> bool + Sync),
+) -> Result<Found, FindError> {
+    find_on_stack(STACK_BYTES, source, options, time_is_up)
 }
 
 /// The parser and the walk recurse, so they run where the stack has room for it.
-fn find_on_stack(bytes: usize, source: &str, options: &FindOptions) -> Result<Found, FindError> {
-    on_stack(bytes, || find_in(source, options))
+fn find_on_stack(
+    bytes: usize,
+    source: &str,
+    options: &FindOptions,
+    time_is_up: &(dyn Fn() -> bool + Sync),
+) -> Result<Found, FindError> {
+    on_stack(bytes, || find_in(source, options, time_is_up))
         .map_err(FindError::NoStack)?
         .map_err(FindError::Syntax)
 }
 
-fn find_in(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> {
+fn find_in(
+    source: &str,
+    options: &FindOptions,
+    time_is_up: &dyn Fn() -> bool,
+) -> Result<Found, SyntaxFailure> {
     let parsed = crate::python::parse::parse(source).map_err(|error| SyntaxFailure {
         line: error.line,
         message: error.message,
@@ -102,85 +121,9 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> 
     finder.bound = Bindings::of(parsed.suite());
     finder.visit_body(parsed.suite());
     let mut found = finder.finish();
-    put_in_brackets(source, parsed.suite(), &mut found.mutants);
+    let (suite, tokens) = (parsed.suite(), parsed.tokens());
+    put_in_brackets(source, suite, tokens, &mut found.mutants, time_is_up);
     Ok(found)
-}
-
-/// The ranges of all statements, the outer ones first.
-struct Statements(Vec<TextRange>);
-
-impl<'a> Visitor<'a> for Statements {
-    fn visit_stmt(&mut self, stmt: &'a Stmt) {
-        self.0.push(stmt.range());
-        visitor::walk_stmt(self, stmt);
-    }
-}
-
-/// A name, or names with dots: it reads the same wherever it stands.
-fn is_a_name(text: &str) -> bool {
-    let mut chars = text.chars();
-    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
-        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '.')
-}
-
-/// The replacement is shown as the text that goes into the place of the original, and a
-/// switch puts it there in brackets. Typed without them it can be another expression, such as
-/// `90 - 1` for the `90` of `90 * 86400`. Then it gets them in the report too.
-///
-/// This asks the parser, with the statement around the span, and not the rules of
-/// precedence, which differ at every place an expression can stand.
-fn put_in_brackets(source: &str, suite: &[Stmt], mutants: &mut [Mutant]) {
-    let mut statements = Statements(Vec::new());
-    statements.visit_body(suite);
-    for mutant in mutants {
-        let typed = mutant.place == Place::Expression && mutant.written.is_none();
-        if !typed || mutant.mutator == Mutator::Call || is_a_name(&mutant.replacement) {
-            continue;
-        }
-        let (start, end) = (mutant.span.start, mutant.span.end);
-        let around = statements
-            .0
-            .iter()
-            .filter(|range| range.start().to_usize() <= start && end <= range.end().to_usize())
-            .min_by_key(|range| range.len());
-        let Some(around) = around else {
-            continue;
-        };
-        if reads_other_than_tested(source, around, mutant) {
-            mutant.replacement = format!("({})", mutant.replacement);
-        }
-    }
-}
-
-/// Whether the statement is another one with the replacement typed over the span than with
-/// the replacement in brackets. When one of them is not valid Python, nothing is changed.
-fn reads_other_than_tested(source: &str, around: &TextRange, mutant: &Mutant) -> bool {
-    let (from, to) = (around.start().to_usize(), around.end().to_usize());
-    let column = from - source[..from].rfind('\n').map_or(0, |at| at + 1);
-    // The first line has the indentation that it had, or an `else` would not match it.
-    let head = if column == 0 {
-        String::new()
-    } else {
-        format!("if 1:\n{}", " ".repeat(column))
-    };
-    let window = |text: &str| {
-        let (start, end) = (mutant.span.start, mutant.span.end);
-        format!("{head}{}{text}{}\n", &source[from..start], &source[end..to])
-    };
-    let read = |text: &str| {
-        let parsed = crate::python::parse::parse(&window(text)).ok()?;
-        let tree: Vec<_> = parsed.suite().iter().map(ComparableStmt::from).collect();
-        Some(format!("{tree:?}"))
-    };
-    match (
-        read(&mutant.replacement),
-        read(&format!("({})", mutant.replacement)),
-    ) {
-        (Some(typed), Some(tested)) => typed != tested,
-        // It does not parse typed, but does in brackets.
-        (None, Some(_)) => true,
-        _ => false,
-    }
 }
 
 const DEBUG_FIELD: &str = "f-string debug field (`{x=}`)";
@@ -2102,7 +2045,8 @@ mod tests {
     #[test]
     fn no_room_for_a_thread_is_not_a_syntax_error() {
         // A stack of 2^50 bytes cannot be made.
-        let error = find_on_stack(1 << 50, "a = 1 + 1\n", &FindOptions::default()).unwrap_err();
+        let error =
+            find_on_stack(1 << 50, "a = 1 + 1\n", &FindOptions::default(), &|| false).unwrap_err();
         assert_eq!(error, FindError::NoStack(NoStack));
         assert!(!error.to_string().contains("syntax"), "{error}");
     }

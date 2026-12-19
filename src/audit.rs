@@ -6,7 +6,7 @@ use crate::config::{Settings, UserSettings, load_settings};
 use crate::mutant::{Mutant, Skipped};
 use crate::project::{SetupError, locate, open_project};
 use crate::python::compiler::Compiler;
-use crate::python::find::{FindError, FindOptions, Found, find_mutants};
+use crate::python::find::{FindError, FindOptions, Found, find_mutants_until};
 use crate::python::instrument::{DecodeError, decode_source, instrument, instrument_for};
 use crate::python::parse::NoStack;
 use crate::python::select::select_tests;
@@ -126,7 +126,8 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     if let Some(strings) = request.strings {
         settings.strings = strings;
     }
-    let (source, found) = read_and_find(&location.file, &settings, request.lines.clone())?;
+    let (source, found) =
+        read_and_find(&location.file, &settings, request.lines.clone(), &|| false)?;
     // Whether a mutant can be switched depends on the source alone, so writing the switches
     // in memory tells which ones an audit would leave out, without running anything.
     let written = instrument(&source, &found.mutants, "list", Path::new("/"))?;
@@ -154,11 +155,13 @@ fn shown_name(file: &Path, root: &Path) -> String {
         .to_string()
 }
 
-/// Reads the file and finds its mutants, the one way both an audit and a list do it.
+/// Reads the file and finds its mutants, the one way both an audit and a list do it. For
+/// `time_is_up` see `find_mutants_until`.
 fn read_and_find(
     file: &Path,
     settings: &Settings,
     lines: Option<RangeInclusive<u32>>,
+    time_is_up: &(dyn Fn() -> bool + Sync),
 ) -> Result<(String, Found), AuditError> {
     let bytes = std::fs::read(file).map_err(|source| AuditError::Read {
         file: file.to_path_buf(),
@@ -174,9 +177,9 @@ fn read_and_find(
         lines,
         number_defaults: NUMBER_DEFAULTS,
     };
-    let found = find_mutants(&source, &options).map_err(|error| AuditError::Find {
-        file: file.to_path_buf(),
-        error,
+    let found = find_mutants_until(&source, &options, time_is_up).map_err(|error| {
+        let file = file.to_path_buf();
+        AuditError::Find { file, error }
     })?;
     Ok((source, found))
 }
@@ -225,7 +228,16 @@ async fn audit_located(
     })
     .await??;
     notes.clone_from(&project.notes);
-    let (source, found) = read_and_find(&project.file, &settings, request.lines.clone())?;
+    // A large file takes a while, and the runtime may have to answer somebody meanwhile.
+    let (source, found) = blocking({
+        let (file, settings) = (project.file.clone(), settings.clone());
+        let (lines, stop) = (request.lines.clone(), stop.clone());
+        move || {
+            let time_is_up = || stop.is_cancelled() || Instant::now() >= deadline;
+            read_and_find(&file, &settings, lines, &time_is_up)
+        }
+    })
+    .await??;
     check(&stop)?;
 
     let shown = shown_name(&project.file, &project.root);
