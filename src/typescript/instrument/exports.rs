@@ -34,6 +34,7 @@ impl Exports {
         }
         let mut reader = Reader {
             source,
+            is_typed: program.source_type.is_typescript(),
             tokens: tokens(source, program),
             depth: 0,
             imported: HashMap::new(),
@@ -50,6 +51,10 @@ impl Exports {
             .map(|(_, place)| place)
             .collect();
         found
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.defined_on.is_empty() && self.written().is_none()
     }
 
     /// An expression that never runs and in which the reader finds all of it.
@@ -100,17 +105,37 @@ struct Token {
     kind: Kind,
 }
 
-/// The parts of the source in which signs and words mean nothing.
+/// The parts of the source in which signs and words mean nothing. Nothing at all is left of
+/// those without a kind: they are types, which are gone before Node reads the file.
 #[derive(Default)]
-struct Closed(BTreeMap<usize, (usize, Kind)>);
+struct Closed(BTreeMap<usize, (usize, Option<Kind>)>);
 
 impl Closed {
     fn add(&mut self, range: Range, kind: Kind) {
-        if range.end > range.start {
-            self.0
-                .insert(range.start as usize, (range.end as usize, kind));
+        self.insert(range, Some(kind));
+    }
+
+    fn insert(&mut self, range: Range, kind: Option<Kind>) {
+        let (start, end) = (range.start as usize, range.end as usize);
+        if end > start {
+            self.0.entry(start).or_insert((end, kind));
         }
     }
+
+    /// What stands behind the value in `a as B`.
+    fn type_after(&mut self, value: &Expression<'_>, whole: Range) {
+        self.insert(Range::new(value.span().end, whole.end), None);
+    }
+}
+
+fn is_cast(expr: &Expression<'_>) -> bool {
+    matches!(
+        expr,
+        Expression::TSAsExpression(_)
+            | Expression::TSSatisfiesExpression(_)
+            | Expression::TSNonNullExpression(_)
+            | Expression::TSTypeAssertion(_)
+    )
 }
 
 impl<'a> Visit<'a> for Closed {
@@ -121,6 +146,24 @@ impl<'a> Visit<'a> for Closed {
             AstKind::RegExpLiteral(node) => self.add(node.span, Kind::Other),
             AstKind::TemplateElement(node) => self.add(node.span, Kind::Other),
             AstKind::JSXText(node) => self.add(node.span, Kind::Other),
+            AstKind::TSTypeAnnotation(node) => self.insert(node.span, None),
+            AstKind::TSTypeParameterDeclaration(node) => self.insert(node.span, None),
+            AstKind::TSTypeParameterInstantiation(node) => self.insert(node.span, None),
+            AstKind::TSInterfaceDeclaration(node) => self.insert(node.span, None),
+            AstKind::TSTypeAliasDeclaration(node) => self.insert(node.span, None),
+            AstKind::TSAsExpression(node) => self.type_after(&node.expression, node.span),
+            AstKind::TSSatisfiesExpression(node) => self.type_after(&node.expression, node.span),
+            AstKind::TSNonNullExpression(node) => self.type_after(&node.expression, node.span),
+            // The brackets of `(a as B)` go along with the type.
+            AstKind::ParenthesizedExpression(node) if is_cast(&node.expression) => {
+                let inner = node.expression.span();
+                self.insert(Range::new(node.span.start, inner.start), None);
+                self.insert(Range::new(inner.end, node.span.end), None);
+            }
+            AstKind::TSTypeAssertion(node) => {
+                let before = Range::new(node.span.start, node.expression.span().start);
+                self.insert(before, None);
+            }
             _ => {}
         }
     }
@@ -145,7 +188,11 @@ fn tokens(source: &str, program: &Program<'_>) -> Vec<Token> {
             continue;
         }
         let (end, kind) = match closed.0.get(&at) {
-            Some(found) => *found,
+            Some(&(end, Some(kind))) => (end, kind),
+            Some(&(end, None)) => {
+                at = end;
+                continue;
+            }
             None if is_in_word(bytes[at]) => {
                 let length = bytes[at..].iter().take_while(|b| is_in_word(**b)).count();
                 (at + length, Kind::Word)
@@ -166,6 +213,7 @@ fn tokens(source: &str, program: &Program<'_>) -> Vec<Token> {
 
 struct Reader<'a> {
     source: &'a str,
+    is_typed: bool,
     tokens: Vec<Token>,
     /// Round brackets and braces around the current token.
     depth: usize,
@@ -208,6 +256,9 @@ const GETTER_STARTS: [&str; 4] = [
 ];
 const GETTER_ENDS: [&str; 3] = [";? } ,? } )", ". $_ ;? } ,? } )", "[ TEXT ] ;? } ,? } )"];
 
+/// What can stand before the name of a method.
+const MODIFIERS: [&str; 3] = ["async", "get", "set"];
+
 impl<'a> Reader<'a> {
     fn text(&self, at: usize) -> &'a str {
         (self.tokens.get(at)).map_or("", |token| &self.source[token.start..token.end])
@@ -222,8 +273,12 @@ impl<'a> Reader<'a> {
         self.is(at, Kind::Word) && !self.text(at).starts_with(|c: char| c.is_ascii_digit())
     }
 
-    /// Whether nothing stands between this token and the next.
+    /// Whether nothing stands between this token and the next. What takes types out writes the
+    /// code anew, without a space before a comma.
     fn touches_next(&self, at: usize) -> bool {
+        if self.is_typed {
+            return true;
+        }
         let next = self.tokens.get(at + 1);
         next.is_some_and(|next| next.start == self.tokens[at].end)
     }
@@ -372,7 +427,9 @@ impl<'a> Reader<'a> {
                 } else if is_text {
                     return;
                 } else if !matches!(self.text(at), "," | "}" | "(") {
-                    self.found.words.insert(self.text(key).to_string());
+                    if MODIFIERS.contains(&self.text(key)) {
+                        self.found.words.insert(self.text(key).to_string());
+                    }
                     return;
                 } else {
                     self.name(key);
@@ -468,5 +525,38 @@ impl<'a> Reader<'a> {
         if ends && let Some(file) = self.imported.get(known[0]) {
             self.give(file);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Names, frame_that_reads, opening, parse, written};
+    use super::*;
+    use oxc_allocator::Allocator;
+    use std::path::Path;
+
+    #[test]
+    fn names_that_break_the_file_are_left_out_with_a_note() {
+        let source = "module.exports = { a: 1 };";
+        let allocator = Allocator::default();
+        let path = Path::new("a.cjs");
+        let program = parse(&allocator, source, path).unwrap();
+        let reads = |text: &str| parse(&Allocator::default(), text, path).is_ok();
+        let names = Names::not_in(source);
+        let make = |exports: &Exports| {
+            let opening = opening(&names, "t", 1);
+            let made = frame_that_reads(source, &program, &opening, &names, exports, &reads);
+            let (frame, notes) = made.unwrap();
+            (written(source, frame.edits), notes)
+        };
+        let broken = Exports {
+            words: BTreeSet::from(["a b".to_string()]),
+            ..Exports::default()
+        };
+        assert!(!reads(&broken.written().unwrap()));
+        let (text, notes) = make(&broken);
+        assert!(reads(&text) && notes.len() == 1, "{text}: {notes:?}");
+        assert_eq!((text, vec![]), make(&Exports::default()));
+        assert_eq!(make(&Exports::of(source, &program)).1, Vec::<String>::new());
     }
 }

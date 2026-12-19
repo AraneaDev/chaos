@@ -435,6 +435,7 @@ impl Steps<'_> {
         })
         .await?;
         check(&stop)?;
+        notes.extend(instrumented.notes.iter().cloned());
         let context = typescript::schedule::Context {
             project: self.project,
             runner,

@@ -464,6 +464,102 @@ fn a_default_export_keeps_its_name() {
 
 /// Node reads the names of `import { a } from './a.cjs'` from the text of the file, without
 /// running it. Here are the names that it finds, where `b` and `c` are those of the other files.
+/// What TypeScript allows in such an object. Node takes the types out of a `.cts` before it reads
+/// the names, and vitest hands on JavaScript.
+#[test]
+fn types_in_the_exported_object_cost_no_mutants_and_no_names() {
+    let cases = [
+        "{ first<T>(list: T[]): T { return list[0]; }, add, big(a: number) { return a > 10; } }",
+        "{ add, first<T, U extends T = T>(list: T[]) { return list[0]; } }",
+        "{ add, async first<T>(list: T[]) { return list[0]; } }",
+        "{ add, async *first<T>(list: T[]) { yield list[0]; } }",
+        "{ add, get first(): number { return 1; }, set first(a: number) {} }",
+        "{ add, get<T>(a: T) { return a; }, big: 1 }",
+        "{ add, async: add, set: add }",
+        "{ add, get, set }",
+        "{ add, 'a-b'<T>(a: T) { return a; } }",
+        "{ add, [add.name as string]: 1 }",
+        "{ add: add as any, big: 1 }",
+        "{ add: <any>add, big: 1 }",
+        "{ add: add!, big: add }",
+        "{ add: add satisfies object, big: 1 }",
+        "{ add: add<number>, big: 1 }",
+        "{ add: (a: number): a is 1 => a > 1, big: 1 }",
+        "{ add, big: function <T>(this: T) { return 1; } }",
+        "{ add, ...(require('./b.cjs') as object) }",
+        "{ add, ...require('./b.cjs') as object, big: add }",
+        "{ add, big: add } as const",
+        "{ add, big: add } satisfies object",
+        "<any>{ add, big: add }",
+        "{ add, big: class<T> { @add a?: T; private readonly b = 1; declare c: T; static #d(): void; static #d() {} } }",
+        "require('./b.cjs') as any",
+        "(require('./b.cjs') as any)",
+        "{ add: (add as any), ...(<any>require('./b.cjs')), big: add , c: add }",
+        "{ add: add , big: add }",
+    ];
+    let start = "const add: any = (a: number) => a + 1;\nfunction over(a: string): void;\nfunction over(a: any) { exports.over = a > 1; }\n(exports as any).cast = 1;\nabstract class A<T> { abstract a(): T; protected constructor(b?: T) {} c?(): void; }\ninterface I { exports: 1 }\nObject.defineProperty(exports as any, 'given', { value: 1 });\nvar _b: any = require('./b.cjs');\n";
+    let folder = TempDir::new().unwrap();
+    std::fs::write(folder.path().join("b.cjs"), "exports.b = 1;").unwrap();
+    let mut wrong = Vec::new();
+    for (index, value) in cases.iter().enumerate() {
+        for path in ["a.cts", "a.ts", "a.tsx"] {
+            let source = format!("{start}module.exports = {value};\n");
+            if path != "a.ts" && value.contains("<any>") {
+                continue;
+            }
+            let options = FindOptions::default();
+            let found = find_mutants(&source, Path::new(path), &options).unwrap();
+            let token = format!("{index}");
+            match instrument(&source, Path::new(path), &found, &token) {
+                Ok(made) if made.left_out.is_empty() && made.notes.is_empty() => {
+                    let file = |version| folder.path().join(format!("{index}-{version}.cts"));
+                    std::fs::write(file(0), &source).unwrap();
+                    std::fs::write(file(1), &made.source).unwrap();
+                }
+                Ok(made) => wrong.push(format!(
+                    "{path}: {value}: {:?} {:?}",
+                    made.left_out, made.notes
+                )),
+                Err(skipped) => {
+                    wrong.push(format!("{path}: {value}: all {} left out", skipped.len()))
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let main = "import fs from 'node:fs'; import { stripTypeScriptTypes } from 'node:module';
+        const names = async (file, mode) => {
+            const text = stripTypeScriptTypes(fs.readFileSync(file, 'utf8'), { mode });
+            fs.writeFileSync(`${file}.${mode}.cjs`, `return;${text}`);
+            return Object.keys(await import(`./${file}.${mode}.cjs`)).filter((k) => k !== 'module.exports').sort().join(' ');
+        };
+        const found = [];
+        for (let i = 0; i < COUNT; i++) found.push(
+            await Promise.all(['strip', 'transform'].map((mode) =>
+                Promise.all([0, 1].map((v) => names(`${i}-${v}.cts`, mode).catch((e) => `${e}`))))));
+        console.log(JSON.stringify(found));";
+    let main = main.replace("COUNT", &cases.len().to_string());
+    std::fs::write(folder.path().join("m.mjs"), main).unwrap();
+    let output = node(folder.path(), &["m.mjs"]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{error}");
+    let found: Vec<[[String; 2]; 2]> = serde_json::from_slice(&output.stdout).unwrap();
+    for (value, modes) in cases.iter().zip(&found) {
+        // Vite writes the code anew too. Without that, when Node only leaves the types out, it
+        // can find fewer names in the original, never more.
+        let [strip, transform] = modes;
+        let has = |all: &str, one: &str| all.split(' ').any(|name| name == one);
+        let is_lost = strip[0].split(' ').any(|name| !has(&strip[1], name));
+        // Node does not know decorators.
+        let is_read = transform[0].contains("cast default") || value.contains('@');
+        assert!(is_read, "{value}: {modes:?}");
+        if transform[0] != transform[1] || is_lost {
+            wrong.push(format!("{value}\n  {modes:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn node_finds_the_same_names_in_a_commonjs_file() {
     let star = "Object.keys(_b).forEach(function (key) {\n  if (key === 'default' || key === '__esModule') return;\n  if (key in exports && exports[key] === _b[key]) return;\n  Object.defineProperty(exports, key, {\n    enumerable: true,\n    get: function () {\n      return _b[key];\n    }\n  });\n});";

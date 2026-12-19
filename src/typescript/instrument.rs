@@ -34,6 +34,8 @@ pub struct Instrumented {
     pub switched: Vec<u32>,
     /// The ones that have none, in id order. They must be counted as skipped.
     pub left_out: Vec<LeftOut>,
+    /// What a person should know about the file with the switches.
+    pub notes: Vec<String>,
     /// Where `// @ts-nocheck` can only go on a line of its own.
     checked_from: Option<usize>,
 }
@@ -44,6 +46,7 @@ impl Instrumented {
         Instrumented {
             source: source.to_string(),
             switched: Vec::new(),
+            notes: Vec::new(),
             left_out: Vec::new(),
             checked_from: None,
         }
@@ -140,7 +143,10 @@ fn instrument_in(
 
     let names = Names::not_in(source);
     let last = mutants.iter().map(|m| m.id).max().unwrap_or(0);
-    let frame = Frame::new(source, &program, opening(&names, token, last), &names);
+    let opening = opening(&names, token, last);
+    let reads = |text: &str| parse(&Allocator::default(), text, path).is_ok();
+    let exports = Exports::of(source, &program);
+    let (frame, notes) = frame_that_reads(source, &program, &opening, &names, &exports, &reads)?;
     let mut left_out = Vec::new();
     let mut plans = Vec::new();
     for m in mutants {
@@ -156,10 +162,6 @@ fn instrument_in(
         edits.extend(edits_of(&plans, chosen, &places, &names));
         written(source, edits)
     };
-    let reads = |text: &str| parse(&Allocator::default(), text, path).is_ok();
-    if !reads(&write(&[])) {
-        return Err(BREAKS_FILE);
-    }
     let mut chosen = Vec::new();
     let all: Vec<usize> = (0..plans.len()).collect();
     let mut broken = Vec::new();
@@ -172,11 +174,40 @@ fn instrument_in(
     }));
     left_out.sort_by_key(|l| l.id);
     Ok(Instrumented {
+        notes,
         source: write(&chosen),
         switched: chosen.iter().map(|&index| plans[index].0).collect(),
         left_out,
         checked_from: frame.checked_from,
     })
+}
+
+const NO_NAMES: &str = "Node reads the names of `import { a } from` a CommonJS file from its text, \
+                        and Chaos cannot keep them readable here. A test that has Node itself \
+                        import a name from this file fails because of that.";
+
+/// What goes into the file besides the switches, and what to say about it. The names for Node
+/// are left out when the file cannot be read with them: no mutant depends on them.
+fn frame_that_reads(
+    source: &str,
+    program: &Program<'_>,
+    opening: &str,
+    names: &Names,
+    exports: &Exports,
+    reads: &dyn Fn(&str) -> bool,
+) -> Result<(Frame, Vec<String>), &'static str> {
+    let made = |exports: &Exports| {
+        let frame = Frame::new(source, program, opening.to_string(), names, exports);
+        reads(&written(source, frame.edits.clone())).then_some(frame)
+    };
+    if let Some(frame) = made(exports) {
+        return Ok((frame, Vec::new()));
+    }
+    if exports.is_empty() {
+        return Err(BREAKS_FILE);
+    }
+    let frame = made(&Exports::default()).ok_or(BREAKS_FILE)?;
+    Ok((frame, vec![NO_NAMES.to_string()]))
 }
 
 /// Adds those of `group` to `chosen` with which the file can still be read, and the others to
@@ -238,7 +269,13 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(source: &str, program: &Program<'_>, mut opening: String, names: &Names) -> Self {
+    fn new(
+        source: &str,
+        program: &Program<'_>,
+        mut opening: String,
+        names: &Names,
+        exports: &Exports,
+    ) -> Self {
         let after_hashbang = program.hashbang.as_ref().map(|hashbang| {
             let end = hashbang.span.end as usize;
             let line_end = (source[end..].chars())
@@ -275,7 +312,6 @@ impl Frame {
             None => Edit::at(start, Layer::Frame, opening),
         };
         // A declaration gives a script no value of its own, so it keeps the one it had.
-        let exports = Exports::of(source, program);
         let seen = exports.written();
         let seen = seen.map_or(String::new(), |seen| format!(",{}names={seen}", names.0));
         let closing = format!(";var {0}loaded={0}helper().end(){seen};", names.0);
@@ -283,7 +319,8 @@ impl Frame {
         edits.extend(exports.defined_on.iter().map(|&(start, end)| Edit {
             span: Span { start, end },
             layer: Layer::Expression,
-            open: "(".to_string(),
+            // Brackets alone do not stay when a tool writes the code anew.
+            open: "(0,".to_string(),
             close: ")".to_string(),
         }));
         edits.push(opening);
