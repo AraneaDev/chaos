@@ -7,7 +7,10 @@ list their changes. Each changed file is read as a syntax tree, and two changes 
 when their trees are, after `simplified` has taken away differences that no program can
 notice. A change of cosmic-ray that Chaos does not make is printed, unless it changes
 nothing, does not compile, or is one of the exceptions that the README names: those are
-counted by their reason. The exit code is 1 when anything is printed.
+counted by their reason. No change stands for another one: a class can give any operator a
+meaning of its own. A change of Chaos is read as it is written into the file, which can differ
+from how it is shown, and one that does not compile there is printed too. The exit code is 1
+when anything is printed.
 
 VariableReplacer and VariableInserter are left out. They only run when a configuration names
 a variable for them.
@@ -25,28 +28,13 @@ import sys
 import warnings
 
 COSMIC_NEVER_RAISED = "CosmicRayTestingException"
-CHAOS_NEVER_RAISED = "_chaos_rt.NeverRaised"
+CHAOS_NEVER_RAISED = "NeverRaised"
+# What the copy of a file that Chaos makes imports.
+RUNTIME = "_chaos_rt"
+# As in src/python/instrument.rs, which a test compares.
+NOT_VALID = "its change is not valid Python here"
 
 # As in src/python/find.rs, which a test compares.
-KEPT_DECORATORS = {
-    "property",
-    "setter",
-    "getter",
-    "deleter",
-    "cached_property",
-    "singledispatch",
-    "singledispatchmethod",
-    "override",
-    "final",
-    "no_type_check",
-    "type_check_only",
-    "staticmethod",
-    "classmethod",
-    "overload",
-    "abstractmethod",
-    "dataclass",
-    "wraps",
-}
 TYPES = {
     "int",
     "float",
@@ -64,9 +52,8 @@ TYPES = {
     "object",
 }
 
+# The same as a `not` in front, whatever a class says. `==` and `!=` are two methods.
 OPPOSITE = {
-    ast.Eq: ast.NotEq,
-    ast.NotEq: ast.Eq,
     ast.Is: ast.IsNot,
     ast.IsNot: ast.Is,
     ast.In: ast.NotIn,
@@ -95,18 +82,71 @@ def same(left, right):
 # --- What no program can notice --------------------------------------------------------
 
 
+def bound_names(tree):
+    """The names that a file binds itself, so they are not what they are elsewhere. None when
+    `from x import *` can bind any name."""
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            found.add(node.id)
+        elif isinstance(node, ast.arg):
+            found.add(node.arg)
+        elif isinstance(node, ast.ImportFrom) and node.module in ("typing", "typing_extensions"):
+            continue
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [each.asname or each.name.split(".")[0] for each in node.names]
+            if "*" in names:
+                return None
+            found.update(names)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            found.update(node.names)
+        elif isinstance(node, ast.MatchMapping):
+            found.add(node.rest)
+        elif not isinstance(node, ast.alias) and isinstance(getattr(node, "name", None), str):
+            # A function, a class, a handler, a pattern or a type parameter.
+            found.add(node.name)
+    return found
+
+
 class Simplifier(ast.NodeTransformer):
-    """Writes code that means the same in the same way."""
+    """Writes code that means the same in the same way, also for a class that gives operators,
+    `__bool__` and `__index__` a meaning of its own."""
+
+    def __init__(self, bound):
+        self.bound = bound
+
+    def visit_Name(self, node):
+        """How cosmic-ray writes one more than a float that is infinite."""
+        return ast.Constant(float("inf")) if node.id == "inf" else node
+
+    def visit_Call(self, node):
+        """Chaos hides a constant from the compiler in a function that gives it back."""
+        self.generic_visit(node)
+        function = node.func
+        if isinstance(function, ast.Attribute) and function.attr == "itself":
+            if last_name(function.value) == RUNTIME:
+                return node.args[0]
+        return node
+
+    def visit_For(self, node):
+        self.generic_visit(node)
+        if isinstance(node.iter, ast.Tuple) and not node.iter.elts:
+            node.iter = ast.List([], ast.Load())
+        return node
+
+    visit_AsyncFor = visit_For
 
     def visit_UnaryOp(self, node):
         self.generic_visit(node)
+        if isinstance(node.op, ast.Not):
+            # Of what stands behind it only the truth counts.
+            node.operand = truth(node.operand)
+            constant = isinstance(node.operand, ast.Constant)
+            return ast.Constant(not node.operand.value) if constant else node
         operand = node.operand
         if not is_number(operand):
             return node
         value = operand.value
-        if isinstance(node.op, ast.Not):
-            # False counts as 0 and True as 1.
-            return ast.Constant(int(not value))
         if isinstance(node.op, ast.Invert) and type(value) is not int:
             return node
         work = {ast.USub: lambda: -value, ast.UAdd: lambda: +value, ast.Invert: lambda: ~value}
@@ -124,11 +164,10 @@ class Simplifier(ast.NodeTransformer):
 
     def visit_BoolOp(self, node):
         self.generic_visit(node)
-        values = []
-        for value in node.values:
-            inner = isinstance(value, ast.BoolOp) and type(value.op) is type(node.op)
-            values += value.values if inner else [value]
-        node.values = values
+        # Only the last one: `(a or b) or c` can ask `a` twice whether it is true.
+        last = node.values[-1]
+        if isinstance(last, ast.BoolOp) and type(last.op) is type(node.op):
+            node.values[-1:] = last.values
         return node
 
     def visit_If(self, node):
@@ -157,7 +196,7 @@ class Simplifier(ast.NodeTransformer):
         self.generic_visit(node)
         if isinstance(node.type, ast.Tuple):
             kept = [each for each in node.type.elts if not never_raised(each)]
-            names = [last_name(each) for each in kept]
+            names = [self.builtin(each) for each in kept]
             kept = [
                 each
                 for at, each in enumerate(kept)
@@ -172,6 +211,13 @@ class Simplifier(ast.NodeTransformer):
             node.type = ast.Name(COSMIC_NEVER_RAISED, ast.Load())
         return node
 
+    def builtin(self, node):
+        """The name of a built-in, or None when it can be something else."""
+        if isinstance(node, ast.Attribute):
+            return node.attr if last_name(node.value) == "builtins" else None
+        name = last_name(node)
+        return None if self.bound is None or name in self.bound else name
+
     def visit_FunctionDef(self, node):
         self.generic_visit(node)
         node.decorator_list = [each for each in node.decorator_list if not does_nothing(each)]
@@ -181,7 +227,7 @@ class Simplifier(ast.NodeTransformer):
 
 
 def never_raised(node):
-    return last_name(node) in (COSMIC_NEVER_RAISED, CHAOS_NEVER_RAISED.split(".")[1])
+    return last_name(node) in (COSMIC_NEVER_RAISED, CHAOS_NEVER_RAISED)
 
 
 def covers(broad, narrow):
@@ -226,7 +272,7 @@ def truth(test):
             if is_constant(value, nothing):
                 continue
             if is_constant(value, not nothing):
-                if all(isinstance(each, (ast.Name, ast.Constant)) for each in values):
+                if not values:
                     return value
                 values.append(value)
                 break
@@ -246,7 +292,7 @@ def simplified(source):
             tree = ast.parse(source)
         except (SyntaxError, ValueError):
             return None
-        return ast.dump(Simplifier().visit(tree))
+        return ast.dump(Simplifier(bound_names(tree)).visit(tree))
 
 
 # --- The exceptions that the README names ----------------------------------------------
@@ -262,11 +308,9 @@ class Places(ast.NodeVisitor):
         self.types = []
         self.signatures = []
         self.not_signature = []
-        self.async_loops = []
-        self.kept_decorators = []
-        self.operators = []
-        self.unpacked = []
-        self.visit(ast.parse(source))
+        tree = ast.parse(source)
+        self.bound = bound_names(tree)
+        self.visit(tree)
 
     def span(self, node):
         return (
@@ -284,26 +328,22 @@ class Places(ast.NodeVisitor):
         for value in arguments.defaults + [each for each in arguments.kw_defaults if each]:
             self.not_signature.append(self.span(value))
 
+    def add_type_parameters(self, node):
+        # Python before 3.12 has none.
+        for parameter in getattr(node, "type_params", []):
+            self.add_type(parameter)
+
+    def visit_ClassDef(self, node):
+        self.add_type_parameters(node)
+        self.generic_visit(node)
+
     def visit_FunctionDef(self, node):
+        self.add_type_parameters(node)
         self.add_type(node.returns)
-        for decorator in node.decorator_list:
-            self.decorator(decorator)
         self.function(node, self.span(node)[0], self.span(node.body[0])[0])
         self.generic_visit(node)
 
     visit_AsyncFunctionDef = visit_FunctionDef
-
-    def visit_ClassDef(self, node):
-        for decorator in node.decorator_list:
-            self.decorator(decorator)
-        self.generic_visit(node)
-
-    def decorator(self, node):
-        called = node.func if isinstance(node, ast.Call) else node
-        if last_name(called) in KEPT_DECORATORS:
-            start, end = self.span(node)
-            # With the `@`, which cosmic-ray takes away too.
-            self.kept_decorators.append((start - 1, end))
 
     def visit_Lambda(self, node):
         self.function(node, self.span(node)[0], self.span(node.body)[0])
@@ -322,38 +362,46 @@ class Places(ast.NodeVisitor):
         self.add_type(node)
 
     def visit_Subscript(self, node):
-        if last_name(node.value) == "Literal":
+        if isinstance(node.value, ast.Attribute):
+            literal = node.value.attr == "Literal"
+        else:
+            literal = last_name(node.value) == "Literal" and self.unbound("Literal")
+        if literal:
             self.add_type(node)
         self.generic_visit(node)
 
     def visit_If(self, node):
         if last_name(node.test) == "TYPE_CHECKING":
-            self.types.append((self.span(node)[0], self.span(node.body[-1])[1]))
-        self.generic_visit(node)
-
-    def visit_AsyncFor(self, node):
-        self.async_loops.append(self.span(node.iter))
-        self.generic_visit(node)
-
-    def visit_Dict(self, node):
-        self.unpacked += [self.span(v) for k, v in zip(node.keys, node.values) if k is None]
+            start = self.span(node.body[0])[0]
+            for decorator in getattr(node.body[0], "decorator_list", []):
+                # These stand in front of what they belong to, and the `@` in front of them.
+                start = min(start, self.starts[decorator.lineno - 1])
+            self.types.append((start, self.span(node.body[-1])[1]))
         self.generic_visit(node)
 
     def visit_BinOp(self, node):
-        if is_union(node):
-            self.add_type(node)
-        self.operators.append((self.span(node.left)[1], self.span(node.right)[0], node))
+        if self.is_union(node):
+            # Its operands are types by themselves, or code such as any other.
+            self.types.append((self.span(node.left)[1], self.span(node.right)[0]))
         self.generic_visit(node)
 
-    def visit_Compare(self, node):
-        left = node.left
-        for op, right in zip(node.ops, node.comparators):
-            pair = ast.Compare(left, [op], [right])
-            self.operators.append((self.span(left)[1], self.span(right)[0], pair))
-            left = right
-        self.generic_visit(node)
+    def unbound(self, name):
+        return self.bound is not None and name not in self.bound
 
-    def reason(self, operator, at):
+    def is_union(self, node):
+        """As `is_union_of_types` in src/python/find.rs."""
+        if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.BitOr):
+            return False
+        return self.is_type(node.left) and self.is_type(node.right)
+
+    def is_type(self, node):
+        if isinstance(node, ast.Subscript):
+            return self.is_type(node.value)
+        if isinstance(node, ast.Name):
+            return node.id in TYPES and self.unbound(node.id)
+        return is_constant(node, None) or self.is_union(node)
+
+    def reason(self, at):
         """Why Chaos does not make this change at byte `at`, when the README names it."""
 
         def inside(spans):
@@ -363,45 +411,7 @@ class Places(ast.NodeVisitor):
             return "a type"
         if inside(self.signatures) and not inside(self.not_signature):
             return "the signature of a function"
-        if "RemoveDecorator" in operator and inside(self.kept_decorators):
-            return "a decorator without which the file mostly does not work"
-        if "ZeroIteration" in operator and inside(self.async_loops):
-            return "an async for over [], which only fails"
-        if any(start - 2 <= at < start for start, _ in self.unpacked):
-            return "a sign before an unpacked dict, which only fails"
-        # The innermost operator whose place this is.
-        around = [(end - start, node) for start, end, node in self.operators if start <= at < end]
-        if not around:
-            return None
-        node = min(around, key=lambda each: each[0])[1]
-        if isinstance(node, ast.Compare) and (
-            is_constant(node.left, None) or is_constant(node.comparators[0], None)
-        ):
-            return "order or identity next to None"
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) and is_text(node.left):
-            return "% that fills in a text"
         return None
-
-
-def is_text(node):
-    text = isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
-    return text or isinstance(node, ast.JoinedStr)
-
-
-def is_union(node):
-    """As `is_union_of_types` in src/python/find.rs."""
-    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.BitOr):
-        return False
-    sides = [node.left, node.right]
-    return any(is_constant(side, None) for side in sides) or all(map(is_type, sides))
-
-
-def is_type(node):
-    if isinstance(node, ast.Subscript):
-        return is_type(node.value)
-    if isinstance(node, ast.Name):
-        return node.id in TYPES
-    return is_constant(node, None) or is_union(node)
 
 
 # --- The changes -----------------------------------------------------------------------
@@ -453,10 +463,36 @@ def chaos_source(source, mutant):
     if mutant["mutator"] in NOT_WRITTEN or mutant["replacement"] == "never matches":
         return None
     data = source.encode()
-    new = mutant["replacement"].replace(CHAOS_NEVER_RAISED, COSMIC_NEVER_RAISED)
+    new = mutant["written"]
     if mutant["mutator"] not in ("branch", "assignment"):
         new = f"({new})"
     return (data[: mutant["start"]] + new.encode() + data[mutant["end"] :]).decode()
+
+
+def names(text):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return {each.id for each in ast.walk(ast.parse(text)) if isinstance(each, ast.Name)}
+
+
+def known_names(source):
+    return names(source) | set(dir(builtins)) | {RUNTIME, "f", "inf", COSMIC_NEVER_RAISED}
+
+
+def broken(source, listing):
+    """The changes of Chaos that do not work in the file, as `compare` gives them. Where
+    nothing is written between two words they can also become one, a name the file lacks."""
+    known = known_names(source)
+    for each in listing["mutants"] + listing["left_out"]:
+        text = chaos_source(source, each)
+        if each.get("reason") == NOT_VALID or text and simplified(text) is None:
+            fault = "does not compile"
+        elif text and not names(text) <= known:
+            fault = "uses a name that the file does not have"
+        else:
+            continue
+        operator = f"{each['mutator']} of Chaos {fault}"
+        yield each["line"], operator, f"{each['original']} -> {each['written']}"
 
 
 def chaos_list(chaos, file):
@@ -497,9 +533,10 @@ def compare(source, listing, changes):
     others there were of each sort."""
     places = Places(source)
     unchanged = simplified(source)
+    known = known_names(source)
     made = {simplified(text) for m in listing["mutants"] if (text := chaos_source(source, m))}
     counts = collections.Counter()
-    gaps = []
+    gaps = list(broken(source, listing))
     for operator, start, changed in changes:
         tree = simplified(changed)
         line = start[0]
@@ -510,9 +547,12 @@ def compare(source, listing, changes):
             counts["changes nothing"] += 1
         elif tree in made:
             counts["made by Chaos"] += 1
-        elif reason := places.reason(operator, at):
+        elif not names(changed) <= known:
+            # cosmic-ray types `is not` over the operator of `a==b`, which gives `a is notb`.
+            counts["two words that cosmic-ray ran together"] += 1
+        elif reason := places.reason(at):
             counts[f"exception: {reason}"] += 1
-        elif reason := not_made(listing, operator, line, at):
+        elif reason := not_made(source, listing, operator, at):
             counts[f"reported as skipped: {reason}"] += 1
         else:
             # A line fewer when a decorator is gone.
@@ -521,16 +561,38 @@ def compare(source, listing, changes):
     return gaps, counts
 
 
-def not_made(listing, operator, line, at):
+def not_made(source, listing, operator, at):
     """Why Chaos says itself that it could not make a change of this kind here."""
+    # cosmic-ray counts the brackets around an expression as part of it.
+    at += len(re.match(rb"(#[^\n]*\n|[\s(])*", source.encode()[at:]).group())
     kinds = kinds_of(operator)
-    for each in listing["left_out"]:
+    for each in listing["left_out"] + listing["skipped"]:
         if each["mutator"] in kinds and each["start"] <= at < each["end"]:
             return each["reason"]
-    for each in listing["skipped"]:
-        if each["mutator"] in kinds and each["line"] == line:
-            return each["reason"]
     return None
+
+
+MARK = b"\xef\xbb\xbf"
+
+
+def read(data):
+    """The text of a file as cosmic-ray works on it: no mark, and one kind of line ending."""
+    return re.sub("\r\n?", "\n", data.removeprefix(MARK).decode())
+
+
+def in_source(data, listing):
+    """The same list with the places, which count in the file as it is, moved to where they
+    are in `read(data)`."""
+
+    def moved(at):
+        before = data[:at]
+        return at - before.count(b"\r\n") - (len(MARK) if before.startswith(MARK) else 0)
+
+    return {
+        kind: [{**each, "start": moved(each["start"]), "end": moved(each["end"])} for each in some]
+        for kind, some in listing.items()
+        if isinstance(some, list)
+    }
 
 
 def main():
@@ -542,8 +604,9 @@ def main():
     total = 0
     for file in options.files:
         with open(file, "rb") as opened:
-            source = re.sub("\r\n?", "\n", opened.read().decode("utf-8-sig"))
-        listing = chaos_list(chaos, file)
+            data = opened.read()
+        source = read(data)
+        listing = in_source(data, chaos_list(chaos, file))
         gaps, counts = compare(source, listing, cosmic_changes(source))
         for line, operator, text in gaps:
             print(f"{file}:{line}: {operator}: {text}")

@@ -44,6 +44,12 @@ pub fn parse(source: &str) -> Result<Parsed<ModModule>, ParseFailure> {
     })
 }
 
+/// Whether `source` surely is not Python. What is nested too deep to look at is not called
+/// broken. Call it where the stack is large enough, like `parse`.
+pub fn is_broken(source: &str) -> bool {
+    check_depth(source).is_ok() && parse_module(source).is_err()
+}
+
 /// Runs `work` on a thread with `STACK_BYTES` of stack and returns what it returns. There
 /// is no fallback to the current thread: its stack may be 2 MB, and deep source would
 /// overflow it.

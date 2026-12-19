@@ -3,10 +3,15 @@
 mod common;
 
 use chaos::mutant::{Mutant, Mutator, Place};
+use chaos::python::compiler::Compiler;
 use chaos::python::find::{FindOptions, find_mutants};
-use chaos::python::instrument::{DecodeError, Instrumented, decode_source, instrument};
+use chaos::python::instrument::{
+    DecodeError, Instrumented, decode_source, instrument, instrument_again, instrument_for,
+};
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The active id is the first argument of the process.
@@ -27,6 +32,12 @@ def itself(value):
     return value
 class NeverRaised(Exception):
     pass
+class NoItems:
+    def __aiter__(self):
+        return self
+    async def __anext__(self):
+        raise StopAsyncIteration
+NO_ITEMS = NoItems()
 ";
 
 /// Runs each mutant twice in one process, switched on and written by hand, and compares
@@ -424,8 +435,8 @@ fn number_defaults_switch_to_one_more() {
         "(21, -0.5) 7\n"
     );
     assert_eq!(
-        run(src, id_in(src, Mutator::Number, "-0.5")),
-        "(20, 0.5) 7\n"
+        run(src, id_in(src, Mutator::Number, "0.5")),
+        "(20, -1.5) 7\n"
     );
     assert_eq!(run(src, id_in(src, Mutator::Number, "7")), "(20, -0.5) 8\n");
 }
@@ -438,6 +449,15 @@ fn a_switched_loop_runs_zero_times() {
         run(src, id_in(src, Mutator::Loop, "range(3)")),
         "['else']\n"
     );
+}
+
+#[test]
+fn a_switched_async_loop_runs_zero_times_or_fails() {
+    let src = "import asyncio\nasync def gen():\n    yield 1\nasync def f(source):\n    out = []\n    async for i in source:\n        out.append(i)\n    else:\n        out.append('else')\n    return out\n\
+               try:\n    print(asyncio.run(f(gen())))\nexcept TypeError:\n    print('TypeError')\n";
+    assert_eq!(run(src, 0), "[1, 'else']\n");
+    assert_eq!(run(src, id_of(src, "source", "no items")), "['else']\n");
+    assert_eq!(run(src, id_of(src, "source", "[]")), "TypeError\n");
 }
 
 #[test]
@@ -550,7 +570,7 @@ fn switches_are_written_exactly() {
         ),
         (
             "match v:\n    case X:\n        pass\n    case Y if g:\n        pass\n",
-            "match v:\n    case X if not _chaos_rt.on(1):\n        pass\n    case Y if not _chaos_rt.on(2) and (g):\n        pass\n",
+            "match v:\n    case X if not _chaos_rt.on(1):\n        pass\n    case Y if  not _chaos_rt.on(2) and (((g) if _chaos_rt.none(3, 3) else (not g))):\n        pass\n",
         ),
         (
             "x = a and (b or c)\n",
@@ -742,6 +762,177 @@ fn runtime_folder_that_is_not_utf8() {
     let dir = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
     let source = instrument_in("", dir).source;
     assert!(source.contains(r#"append("/tmp/\udcff")"#), "{source}");
+}
+
+/// Code written without spaces, and the same with spaces, where every mutator writes
+/// something. The two must give the same program with the same switches.
+const TIGHT: [(&str, &str); 26] = [
+    ("x=a==b", "x = a == b"),
+    ("x=1<a", "x = 1 < a"),
+    ("x=1.<a", "x = 1. < a"),
+    ("x=a[-1]=='%'", "x = a[-1] == '%'"),
+    ("x='a'!=b", "x = 'a' != b"),
+    ("x=(a)==(b)", "x = (a) == (b)"),
+    ("x=a is(b)", "x = a is (b)"),
+    ("x=(a)is b", "x = (a) is b"),
+    ("x=[a]in(b)", "x = [a] in (b)"),
+    ("x=a!=b==c>=d", "x = a != b == c >= d"),
+    ("x=f'{a==b}{a<1}'", "x = f'{a == b}{a < 1}'"),
+    ("x=(a)and(b)or[c]", "x = (a) and (b) or [c]"),
+    ("x='a'and'b'or'c'", "x = 'a' and 'b' or 'c'"),
+    ("x=not(a)", "x = not (a)"),
+    ("x=(a)if(b)else-c", "x = (a) if (b) else -c"),
+    ("x=a-b*-c**-d", "x = a - b * -c ** -d"),
+    (
+        "x=a//b%c<<d>>e&f|g^h",
+        "x = a // b % c << d >> e & f | g ^ h",
+    ),
+    ("x=~a<-b", "x = ~a < -b"),
+    ("a+=1;", "a += 1;"),
+    ("a+=1", "a += 1"),
+    ("a[b==c]-=d==e", "a[b == c] -= d == e"),
+    ("x={**a}", "x = {**a}"),
+    ("x=[a,1,True,{b:'t'}]", "x = [a, 1, True, {b: 't'}]"),
+    ("x=any(a)", "x = any(a)"),
+    ("run(a==b,*c,**d)", "run(a == b, *c, **d)"),
+    (
+        "@d\ndef f(a=-1):\n    for i in(a):\n        try:\n            if(a)and[i]:continue\n            while-a:\n                break\n        except(A,B):\n            assert-a\n    return-a==i\n",
+        "@d\ndef f(a = -1):\n    for i in (a):\n        try:\n            if (a) and [i]: continue\n            while -a:\n                break\n        except (A, B):\n            assert -a\n    return -a == i\n",
+    ),
+];
+
+#[test]
+fn code_without_spaces_is_changed_like_code_with_spaces() {
+    let mut wanted = HashSet::from([
+        Mutator::Arithmetic,
+        Mutator::Boundary,
+        Mutator::Equality,
+        Mutator::Logic,
+        Mutator::Condition,
+        Mutator::Boolean,
+        Mutator::Number,
+        Mutator::Assignment,
+        Mutator::Return,
+        Mutator::Call,
+        Mutator::Block,
+        Mutator::Branch,
+        Mutator::Collection,
+        Mutator::String,
+        Mutator::Loop,
+        Mutator::Decorator,
+        Mutator::Exception,
+        Mutator::Sign,
+    ]);
+    let dir = TempDir::new().unwrap();
+    let write = |name: String, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    let guards = (
+        "match a:\n    case[b]if(a)and b:\n        pass\n    case b if[a]:\n        pass\n    case b if-a:\n        pass\n    case c if\"a\"==b:\n        pass\n",
+        "match a:\n    case [b] if (a) and b:\n        pass\n    case b if [a]:\n        pass\n    case b if -a:\n        pass\n    case c if \"a\" == b:\n        pass\n",
+    );
+    let all: Vec<_> = TIGHT.into_iter().chain([guards]).collect();
+    for (index, (tight, spaced)) in all.iter().enumerate() {
+        for m in mutants(tight) {
+            wanted.remove(&m.mutator);
+        }
+        assert!(instr(tight).left_out.is_empty(), "{tight}");
+        write(format!("{index}.tight"), &instr(tight).source);
+        write(format!("{index}.spaced"), &instr(spaced).source);
+    }
+    assert!(wanted.is_empty(), "no snippet for {wanted:?}");
+    let script = dir.path().join("check.py");
+    write("check.py".to_string(), SAME_PROGRAM);
+    let output = python(&script, &[&all.len().to_string()]);
+    assert_eq!(stdout(output, ""), "same\n");
+}
+
+/// Compares the syntax trees, which know nothing of spaces, and reports every difference.
+const SAME_PROGRAM: &str = r#"
+import ast, pathlib, sys, warnings
+warnings.simplefilter("error")
+here, wrong = pathlib.Path(__file__).parent, []
+for number in range(int(sys.argv[1])):
+    tight, spaced = ((here / f"{number}.{kind}").read_text() for kind in ("tight", "spaced"))
+    try:
+        compile(tight, "tight", "exec")
+        if ast.dump(ast.parse(tight)) == ast.dump(ast.parse(spaced)):
+            continue
+        why = "another program"
+    except SyntaxError as error:
+        why = f"{error.msg}: {error.text.strip()[:300]}"
+    wrong.append(f"{number}: {why}")
+print("\n".join(wrong) or "same")
+"#;
+
+#[test]
+fn a_yield_in_a_comparison_stays_valid() {
+    let src = "def g(x):\n    y = x == (yield)\n    z = (yield x) != (yield from y) < 1\n    return y\n\
+               async def h(x):\n    return (await x) == (z := 1) != (lambda: 2)\n";
+    let i = instr(src);
+    assert!(i.left_out.is_empty());
+    assert_compiles(&[i.source]);
+}
+
+#[test]
+fn a_mutant_that_breaks_the_file_is_left_out_alone() {
+    let src = "x = a + b\ny = a + c\nif x:\n    x += 1\n";
+    let all = mutants(src);
+    let source = instrument(src, &all, "tok", Path::new("/r"))
+        .unwrap()
+        .source;
+    for (at, bad) in [
+        ("a - b", "a -"),
+        ("a - c", "yield )"),
+        ("x -= 1", "x -= = 1"),
+    ] {
+        let mut all = all.clone();
+        let m = (all.iter_mut()).find(|m| m.replacement == at).unwrap();
+        m.replacement = bad.to_string();
+        let id = m.id;
+        let i = instrument(src, &all, "tok", Path::new("/r")).unwrap();
+        let left: Vec<_> = i.left_out.iter().map(|l| (l.id, l.reason)).collect();
+        assert_eq!(left, [(id, "its change is not valid Python here")], "{bad}");
+        assert_compiles(std::slice::from_ref(&i.source));
+        // Only what belongs to that mutant is missing.
+        assert!(i.source.lines().count() >= source.lines().count() - 1);
+        assert!(i.source.contains("(a * b)") && i.source.contains("(a * c)"));
+    }
+}
+
+#[test]
+fn a_mutant_that_only_the_interpreter_refuses_is_left_out() {
+    // The parser takes these, and Python stops at them when it compiles.
+    let src = "x = a + b\ny = a + c\n";
+    let mut all = mutants(src);
+    for (at, bad) in [("a - b", "(yield)"), ("a * c", "(await a)")] {
+        let m = (all.iter_mut()).find(|m| m.replacement == at).unwrap();
+        m.replacement = bad.to_string();
+    }
+    let bad: Vec<u32> = (all.iter())
+        .filter(|m| m.replacement.contains("(yield)") || m.replacement.contains("await"))
+        .map(|m| m.id)
+        .collect();
+    let dir = Path::new("/r");
+    assert!(
+        instrument(src, &all, "tok", dir)
+            .unwrap()
+            .left_out
+            .is_empty()
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let compiler = || Some(Compiler::start(&common::python(), deadline).unwrap());
+    let i = instrument_for(compiler(), src, &all, "tok", dir).unwrap();
+    let left: Vec<u32> = i.left_out.iter().map(|l| l.id).collect();
+    assert_eq!(left, bad);
+    assert_compiles(std::slice::from_ref(&i.source));
+    // Another copy of the project gets the same file.
+    assert_eq!(
+        instrument_again(src, &all, &i.left_out, "tok", dir).unwrap(),
+        i
+    );
+    // A file that does not compile by itself is no fault of the mutants.
+    let broken = "x = a + b\nreturn x\n";
+    let i = instrument_for(compiler(), broken, &mutants(broken), "tok", dir).unwrap();
+    assert!(i.left_out.is_empty());
 }
 
 #[test]

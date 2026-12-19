@@ -1,0 +1,443 @@
+# Worked out by hand from the code and its tests. The comment on each row says why that
+# outcome follows. Each function has a change that is easy to take for one that every test
+# notices, with tests that do not.
+
+# with both, not urgent or paid is paid, and with only paid it stays true
+[[mutant]]
+file = "inbox.py"
+line = 6
+mutator = "condition"
+replacement = "not urgent or paid"
+outcome = "survived"
+
+# test_folder: AssertionError: assert 'back' == 'front'
+[[mutant]]
+file = "inbox.py"
+line = 6
+mutator = "branch"
+replacement = "never matches"
+outcome = "killed"
+
+# test_folder: AssertionError: assert 'back' == 'front'
+[[mutant]]
+file = "inbox.py"
+line = 6
+mutator = "logic"
+replacement = "urgent and paid"
+outcome = "killed"
+
+# test_folder: AssertionError: assert None == 'front'
+[[mutant]]
+file = "inbox.py"
+line = 5
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# test_folder: AssertionError: assert None == 'front'
+[[mutant]]
+file = "inbox.py"
+line = 7
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# test_folder: AssertionError: assert None == 'back'
+[[mutant]]
+file = "inbox.py"
+line = 8
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# subject does the same, and no test looks at its name
+[[mutant]]
+file = "inbox.py"
+line = 12
+mutator = "decorator"
+replacement = "lambda f: f"
+outcome = "survived"
+
+# test_subject: TypeError: 'NoneType' object is not callable
+[[mutant]]
+file = "inbox.py"
+line = 12
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# test_subject: AssertionError: assert None == 'hello'
+[[mutant]]
+file = "inbox.py"
+line = 14
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# test_subject: TypeError: 'NoneType' object is not callable
+[[mutant]]
+file = "inbox.py"
+line = 16
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# traced only passes the call on
+[[mutant]]
+file = "inbox.py"
+line = 19
+mutator = "decorator"
+replacement = "lambda f: f"
+outcome = "survived"
+
+# test_subject: AssertionError: assert None == 'hello'
+[[mutant]]
+file = "inbox.py"
+line = 21
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# called on the class, a plain function gets the same arguments
+[[mutant]]
+file = "inbox.py"
+line = 25
+mutator = "decorator"
+replacement = "lambda f: f"
+outcome = "survived"
+
+# test_sender: AssertionError: assert None == 'ANN'
+[[mutant]]
+file = "inbox.py"
+line = 27
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# a plain function has no register, so the file does not load
+[[mutant]]
+file = "inbox.py"
+line = 30
+mutator = "decorator"
+replacement = "lambda f: f"
+outcome = "killed"
+
+# the only test gives a number, which the other one is for
+[[mutant]]
+file = "inbox.py"
+line = 32
+mutator = "return"
+replacement = "None"
+outcome = "not_reached"
+
+# test_label: AssertionError: assert 'thing' == 'number'
+[[mutant]]
+file = "inbox.py"
+line = 35
+mutator = "decorator"
+replacement = "lambda f: f"
+outcome = "killed"
+
+# test_label: AssertionError: assert None == 'number'
+[[mutant]]
+file = "inbox.py"
+line = 37
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# test_collected: AssertionError: assert None == ['failed']
+[[mutant]]
+file = "inbox.py"
+line = 41
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# over a list it fails with a TypeError, which counts as failed too
+[[mutant]]
+file = "inbox.py"
+line = 43
+mutator = "loop"
+replacement = "[]"
+outcome = "survived"
+
+# then nothing fails
+[[mutant]]
+file = "inbox.py"
+line = 43
+mutator = "loop"
+replacement = "no items"
+outcome = "killed"
+
+# the source of the test fails before its first item
+[[mutant]]
+file = "inbox.py"
+line = 44
+mutator = "call"
+replacement = "None"
+outcome = "not_reached"
+
+# test_collected: ConnectionError
+[[mutant]]
+file = "inbox.py"
+line = 45
+mutator = "exception"
+replacement = "_chaos_rt.NeverRaised"
+outcome = "killed"
+
+# test_collected: AssertionError: assert [] == ['failed']
+[[mutant]]
+file = "inbox.py"
+line = 46
+mutator = "call"
+replacement = "None"
+outcome = "killed"
+
+# test_collected: AssertionError: assert None == ['failed']
+[[mutant]]
+file = "inbox.py"
+line = 47
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# test_settings: AssertionError: assert None == {'lamp': 1}
+[[mutant]]
+file = "inbox.py"
+line = 51
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# a dict has no sign, and after the TypeError the dict itself is returned
+[[mutant]]
+file = "inbox.py"
+line = 52
+mutator = "collection"
+replacement = "{+given}"
+outcome = "survived"
+
+# a dict has no sign, and after the TypeError the dict itself is returned
+[[mutant]]
+file = "inbox.py"
+line = 52
+mutator = "collection"
+replacement = "{-given}"
+outcome = "survived"
+
+# test_settings: AssertionError: assert {} == {'lamp': 1}
+[[mutant]]
+file = "inbox.py"
+line = 52
+mutator = "collection"
+replacement = "{}"
+outcome = "killed"
+
+# test_settings: AssertionError: assert {'lamp'} == {'lamp': 1}
+[[mutant]]
+file = "inbox.py"
+line = 52
+mutator = "collection"
+replacement = "{*given}"
+outcome = "killed"
+
+# test_settings: AssertionError: assert None == {'lamp': 1}
+[[mutant]]
+file = "inbox.py"
+line = 52
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# the test gives a dict, which can be unpacked
+[[mutant]]
+file = "inbox.py"
+line = 53
+mutator = "exception"
+replacement = "_chaos_rt.NeverRaised"
+outcome = "not_reached"
+
+# the test gives a dict, which can be unpacked
+[[mutant]]
+file = "inbox.py"
+line = 54
+mutator = "return"
+replacement = "None"
+outcome = "not_reached"
+
+# test_unsigned: AssertionError: assert None is False
+[[mutant]]
+file = "inbox.py"
+line = 58
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# a text has no order with None, and after the TypeError the answer is False as well
+[[mutant]]
+file = "inbox.py"
+line = 59
+mutator = "equality"
+replacement = 'name < None'
+outcome = "survived"
+
+# test_unsigned: True is False
+[[mutant]]
+file = "inbox.py"
+line = 59
+mutator = "equality"
+replacement = 'name is not None'
+outcome = "killed"
+
+# test_unsigned: AssertionError: assert True is False
+[[mutant]]
+file = "inbox.py"
+line = 59
+mutator = "equality"
+replacement = "name != None"
+outcome = "killed"
+
+# test_unsigned: AssertionError: assert True is False
+[[mutant]]
+file = "inbox.py"
+line = 59
+mutator = "return"
+replacement = "not (name is None)"
+outcome = "killed"
+
+# nothing raises without another change
+[[mutant]]
+file = "inbox.py"
+line = 60
+mutator = "exception"
+replacement = "_chaos_rt.NeverRaised"
+outcome = "not_reached"
+
+# nothing raises without another change
+[[mutant]]
+file = "inbox.py"
+line = 61
+mutator = "boolean"
+replacement = "True"
+outcome = "not_reached"
+
+# test_line: AssertionError: assert None == 'ann'
+[[mutant]]
+file = "inbox.py"
+line = 65
+mutator = "block"
+replacement = "return None"
+outcome = "killed"
+
+# a text cannot be subtracted from, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = '"%s" - value'
+outcome = "survived"
+
+# a text cannot be divided, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = '"%s" / value'
+outcome = "survived"
+
+# test_line: '%sann' == 'ann'
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = '"%s" + value'
+outcome = "killed"
+
+# test_line: '%s%s%s' == '3'
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = '"%s" * value'
+outcome = "killed"
+
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" // value"
+outcome = "survived"
+
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" ** value"
+outcome = "survived"
+
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" >> value"
+outcome = "survived"
+
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" << value"
+outcome = "survived"
+
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" | value"
+outcome = "survived"
+
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" & value"
+outcome = "survived"
+
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" ^ value"
+outcome = "survived"
+
+# test_line: AssertionError: assert None == 'ann'
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# nothing raises without another change
+[[mutant]]
+file = "inbox.py"
+line = 67
+mutator = "exception"
+replacement = "_chaos_rt.NeverRaised"
+outcome = "not_reached"
+
+# nothing raises without another change
+[[mutant]]
+file = "inbox.py"
+line = 68
+mutator = "return"
+replacement = "None"
+outcome = "not_reached"

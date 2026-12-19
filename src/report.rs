@@ -3,8 +3,8 @@
 //! Both forms come from the same `Report`, so they never disagree about a number.
 
 use crate::audit::Listing;
-use crate::mutant::{Mutant, Mutator, Outcome, Skipped};
-use crate::python::instrument::LeftOut;
+use crate::mutant::{Mutant, Mutator, Outcome, RAISES, Skipped};
+use crate::python::instrument::{LeftOut, NOT_VALID};
 use crate::schedule::{Results, reason};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -36,35 +36,57 @@ const ORDER: [Mutator; 20] = [
 ];
 
 /// The one hint for each mutator. Fixed text: nothing here is guessed from the code.
+///
+/// The tests ran with the change and passed, so all a hint can say is that they do not notice
+/// it. They may use the value, check the result and catch every other change at that place.
 fn hint(mutator: Mutator) -> &'static str {
     match mutator {
-        Mutator::Condition => "No test depends on this condition being true or false.",
-        Mutator::Equality => "No test tells equal values from different ones here.",
-        Mutator::Boundary => "No test uses a value exactly on this limit.",
-        Mutator::Logic => "No test needs both sides of this and/or.",
-        Mutator::Return => "No test checks the value this returns.",
+        Mutator::Condition => "No test notices when a `not` goes in front of this condition.",
+        Mutator::Equality => "No test notices when this comparison is turned around.",
+        Mutator::Boundary => "No test notices what happens exactly on this limit.",
+        Mutator::Logic => "No test tells this and, or or not from the changed one.",
+        Mutator::Return => "No test tells the value this returns from the changed one.",
         Mutator::Block => "No test notices when this code does not run.",
-        Mutator::Arithmetic => "No test checks the result of this calculation.",
+        Mutator::Arithmetic => "No test tells the result of this calculation from the changed one.",
         Mutator::Call => "No test notices when this call is left out.",
-        Mutator::Assignment => "No test checks the value stored here.",
-        Mutator::Branch => "No test takes this branch and checks what follows.",
-        Mutator::Boolean => "No test depends on this being True or False.",
-        Mutator::Number => "No test depends on this exact number.",
-        Mutator::Collection => "No test depends on what this collection holds.",
-        Mutator::String => "No test checks this text.",
-        Mutator::Loop => "No test notices when this loop runs zero times.",
+        Mutator::Assignment => "No test tells the value stored here from the changed one.",
+        Mutator::Branch => "No test notices when this case never matches.",
+        Mutator::Boolean => "No test tells this True or False from its opposite.",
+        Mutator::Number => "No test tells this number from the changed one.",
+        Mutator::Collection => "No test notices when this collection is empty.",
+        Mutator::String => "No test tells this text from the changed one.",
+        Mutator::Loop => "No test notices when this loop has nothing to go over.",
         Mutator::Decorator => "No test notices when this decorator is left out.",
-        Mutator::Exception => "No test raises this exception here and checks how it is handled.",
-        Mutator::Sign => "No test checks the sign of this value.",
-        Mutator::Chain => "No test comes here with null or undefined.",
-        Mutator::Regex => "No test uses a text that this part of the expression decides about.",
+        Mutator::Exception => "No test notices when this exception is no longer caught here.",
+        Mutator::Sign => "No test tells this value from the changed one.",
+        Mutator::Chain => "No test notices when this no longer stops at null or undefined.",
+        Mutator::Regex => "No test tells this regular expression from the changed one.",
     }
 }
+
+/// For a change that mostly raises a `TypeError`. A class can take it after all.
+const RAISES_HINT: &str =
+    "No test notices this change, which can raise a TypeError that the code around may catch.";
 
 /// The hint for one mutant: the one of its mutator, except for the changes that mean
 /// something else than the rest of their mutator.
 fn hint_of(mutant: &Mutant) -> &'static str {
+    let replacement = mutant.replacement.as_str();
     match (mutant.mutator, mutant.original.as_str()) {
+        (Mutator::Condition, _) if replacement == "True" => {
+            "No test notices when this condition is always true."
+        }
+        (Mutator::Condition, _) if replacement == "False" => {
+            "No test notices when this condition is always false."
+        }
+        (Mutator::Collection, _) if replacement.starts_with("{*") => {
+            "No test notices when only the keys of this dict are left."
+        }
+        (Mutator::Collection, _)
+            if replacement.starts_with("{+") || replacement.starts_with("{-") =>
+        {
+            RAISES_HINT
+        }
         (Mutator::Logic, "any" | "all") => {
             "No test tells one matching item from all of them being needed."
         }
@@ -76,23 +98,26 @@ fn hint_of(mutant: &Mutant) -> &'static str {
         (Mutator::Branch, jump) if jump.split(' ').next() == Some("break") => {
             "No test notices when this loop goes on instead of stopping."
         }
-        (Mutator::Number, _) if mutant.default_value => "No test depends on this default value.",
+        (Mutator::Number, _) if mutant.default_value => {
+            "No test tells this default value from the changed one."
+        }
         _ => match mutant.compared {
+            Some((_, RAISES)) => RAISES_HINT,
             Some(("<" | ">", "!=") | ("<=" | ">=", "==")) => {
-                "No test uses values on both sides of this limit."
+                "No test notices what happens on one of the two sides of this limit."
             }
             // Each differs from the original only for a value on one side.
             Some(("==", ">=") | ("!=", "<")) => {
-                "No test uses a value above the one it is compared with."
+                "No test notices what happens with a value above the one it is compared with."
             }
             Some(("==", "<=") | ("!=", ">")) => {
-                "No test uses a value below the one it is compared with."
+                "No test notices what happens with a value below the one it is compared with."
             }
             Some(("==", "is") | ("!=", "is not") | ("is", "==") | ("is not", "!=")) => {
-                "No test uses an equal value that is another object."
+                "No test notices what happens with an equal value that is another object."
             }
             Some(("==", "===") | ("!=", "!==") | ("===", "==") | ("!==", "!=")) => {
-                "No test uses a value of another type that counts as equal."
+                "No test notices what happens with a value of another type that counts as equal."
             }
             Some(("===", "!==") | ("!==", "===")) => hint(mutant.mutator),
             // Those that tell the limit itself are left to the hint of the mutator.
@@ -100,7 +125,9 @@ fn hint_of(mutant: &Mutant) -> &'static str {
                 hint(mutant.mutator)
             }
             Some(("<", "<=") | ("<=", "<") | (">", ">=") | (">=", ">")) => hint(mutant.mutator),
-            Some((from, _)) if !from.ends_with("in") => "No test depends on how these two compare.",
+            Some((from, _)) if !from.ends_with("in") => {
+                "No test tells this comparison from the changed one."
+            }
             _ => hint(mutant.mutator),
         },
     }
@@ -242,7 +269,7 @@ pub struct Survivor {
     pub original: String,
     /// One for each mutant that survived here.
     pub replacements: Vec<String>,
-    /// What the tests lack. Fewer than `replacements` when changes share a hint.
+    /// What the tests do not notice. Fewer than `replacements` when changes share a hint.
     pub hints: Vec<String>,
 }
 
@@ -442,8 +469,10 @@ impl Report {
             let _ = write!(out, " {off}");
         }
         out.push('\n');
-        // The unexpected kinds say why. Places that cannot be switched are routine.
-        for r in n.reasons.iter().filter(|r| r.kind != SWITCH) {
+        // What is unexpected says why. Places that cannot be switched are routine, a change that
+        // breaks the file is a fault of Chaos.
+        let routine = |r: &&ReasonCount| r.kind == SWITCH && r.reason != NOT_VALID;
+        for r in n.reasons.iter().filter(|r| !routine(r)) {
             let _ = writeln!(out, "  {} {}: {}", r.count, r.kind, r.reason);
         }
     }
@@ -644,6 +673,13 @@ pub fn list_text(listing: &Listing) -> String {
             left_out.len()
         );
     }
+    let broken = (left_out.iter()).filter(|(_, reason)| *reason == NOT_VALID);
+    match broken.count() {
+        0 => {}
+        count => {
+            let _ = writeln!(out, "  {count} {SWITCH}: {NOT_VALID}");
+        }
+    }
     out
 }
 
@@ -659,6 +695,8 @@ struct Listed<'a> {
     mutator: Mutator,
     original: &'a str,
     replacement: &'a str,
+    /// What an audit puts into its copy of the file for it.
+    written: &'a str,
     /// Why an audit would not test it.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'a str>,
@@ -667,6 +705,9 @@ struct Listed<'a> {
 #[derive(Serialize)]
 struct ListedSkip {
     line: u32,
+    /// The bytes of the code that an audit leaves as it is.
+    start: usize,
+    end: usize,
     mutator: Mutator,
     reason: &'static str,
 }
@@ -683,11 +724,14 @@ pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
             mutator: m.mutator,
             original: &m.original,
             replacement: &m.replacement,
+            written: m.code(),
             reason,
         }
     }
     let skipped = |s: &Skipped| ListedSkip {
         line: s.line,
+        start: s.span.start,
+        end: s.span.end,
         mutator: s.mutator,
         reason: s.reason,
     };
@@ -715,6 +759,7 @@ mod tests {
     use super::*;
     use crate::mutant::{Place, Span};
     use crate::python::find::{FindOptions, find_mutants};
+    use crate::python::instrument::NOT_VALID;
 
     fn killed() -> Outcome {
         Outcome::Killed { test: "t".into() }
@@ -729,6 +774,179 @@ mod tests {
             replacements: vec![replacement.into()],
             hints: vec![hint(mutator).into()],
         }
+    }
+
+    /// Tests that were all run and all passed show one thing: that they do not notice the change.
+    /// They may well use the value, or check the result, and catch another change there.
+    #[test]
+    fn a_hint_claims_no_more_than_that_the_change_goes_unnoticed() {
+        let source = "import a\n@a.b\ndef f(x, y=1):\n    x += 1\n    run(x)\n    if x < y and not x == y or x is y:\n        return -x\n    for i in x:\n        if i:\n            continue\n        break\n    try:\n        t = min(x), any(x), x in y, True\n    except ValueError:\n        u = x - 1, {**x}, [x], 'text'\n    match x:\n        case 1:\n            pass\n    return u\nasync def g(x):\n    async for y in x:\n        pass\n    return x == 1 and 'text'\n";
+        let options = FindOptions {
+            strings: true,
+            ..FindOptions::default()
+        };
+        let found = find_mutants(source, &options).unwrap();
+        let kinds: BTreeSet<Mutator> = found.mutants.iter().map(|m| m.mutator).collect();
+        // Only TypeScript has these.
+        let others = [Mutator::Chain, Mutator::Regex];
+        assert_eq!(kinds.len() + others.len(), ORDER.len());
+        let honest =
+            |hint: &str| hint.starts_with("No test notices ") || hint.starts_with("No test tells ");
+        for mutator in ORDER {
+            assert!(honest(hint(mutator)), "{}", hint(mutator));
+        }
+        for m in &found.mutants {
+            let hint = hint_of(m);
+            assert!(honest(hint), "{} -> {}: {hint}", m.original, m.replacement);
+        }
+    }
+
+    #[test]
+    fn a_hint_fits_the_change_that_survived_whatever_else_was_caught() {
+        let changed = "No test tells the result of this calculation from the changed one.";
+        for (expression, replacement, hint) in [
+            // f(3) == 2 checks `x - 1` and leaves this one.
+            ("x - 1", "x ^ 1", changed),
+            // (1, 2) and (1, 1) catch each of `<=`, `==`, `>` and `>=` and leave this one.
+            (
+                "a < b",
+                "a is not b",
+                "No test tells this comparison from the changed one.",
+            ),
+            (
+                "a if b else c",
+                "True",
+                "No test notices when this condition is always true.",
+            ),
+            (
+                "a if b else c",
+                "False",
+                "No test notices when this condition is always false.",
+            ),
+            (
+                "a if b else c",
+                "not b",
+                "No test notices when a `not` goes in front of this condition.",
+            ),
+            (
+                "not a",
+                "a",
+                "No test tells this and, or or not from the changed one.",
+            ),
+            (
+                "{**a}",
+                "{}",
+                "No test notices when this collection is empty.",
+            ),
+            (
+                "{**a}",
+                "{*a}",
+                "No test notices when only the keys of this dict are left.",
+            ),
+            (
+                "{**a}",
+                "{+a}",
+                "No test notices this change, which can raise a TypeError that the code around may catch.",
+            ),
+            (
+                "a is None",
+                "a < None",
+                "No test notices this change, which can raise a TypeError that the code around may catch.",
+            ),
+            (
+                "a != None",
+                "a < None",
+                "No test notices this change, which can raise a TypeError that the code around may catch.",
+            ),
+            (
+                "'%s' % a",
+                "'%s' - a",
+                "No test notices this change, which can raise a TypeError that the code around may catch.",
+            ),
+            (
+                "None is a",
+                "None >= a",
+                "No test notices this change, which can raise a TypeError that the code around may catch.",
+            ),
+            (
+                "'%s' % a",
+                "'%s' | a",
+                "No test notices this change, which can raise a TypeError that the code around may catch.",
+            ),
+            (
+                "'%s' % a",
+                "'%s' / a",
+                "No test tells the result of this calculation from the changed one.",
+            ),
+        ] {
+            let source = format!("x = {expression}\n");
+            let found = find_mutants(&source, &FindOptions::default()).unwrap();
+            let mutant = (found.mutants.iter()).find(|m| m.replacement == replacement);
+            assert_eq!(hint_of(mutant.unwrap()), hint, "{expression}");
+        }
+    }
+
+    /// With `no items` the loop has nothing to go over, and a test can catch just that.
+    #[test]
+    fn an_async_loop_over_a_list_is_about_what_it_raises() {
+        let source =
+            "async def f(x):\n    async for y in x:\n        pass\n    for z in x:\n        pass\n";
+        let found = find_mutants(source, &FindOptions::default()).unwrap();
+        let hints: Vec<_> = (found.mutants.iter().filter(|m| m.mutator == Mutator::Loop))
+            .map(|m| (m.line, m.replacement.as_str(), hint_of(m)))
+            .collect();
+        let nothing = "No test notices when this loop has nothing to go over.";
+        let raises = "No test notices this change, which can raise a TypeError that the code around may catch.";
+        assert_eq!(
+            hints,
+            [
+                (2, "no items", nothing),
+                (2, "[]", raises),
+                (4, "[]", nothing)
+            ]
+        );
+    }
+
+    /// Chaos writes nothing that Python does not take, so one of these is a fault of Chaos.
+    #[test]
+    fn a_change_that_broke_the_file_is_named_in_the_text() {
+        let mutants: Vec<Mutant> = (1..=3).map(|id| mutant(id, Mutator::Logic, id)).collect();
+        let left_out = |id, reason| LeftOut { id, reason };
+        let left_out = [
+            left_out(1, NOT_VALID),
+            left_out(2, NOT_VALID),
+            left_out(3, "nested too deeply for Python"),
+        ];
+        let report = Report::build(&Facts {
+            file: "a.py".into(),
+            seconds: 1,
+            strings: true,
+            lines: None,
+            max_survivors: 2,
+            mutants: &mutants,
+            skipped: &[],
+            left_out: &left_out,
+            results: None,
+        });
+        let text = report.text();
+        assert!(
+            text.contains(
+                "3 not scored: 3 could not be switched.\n  2 could not be switched: its change is not valid Python here\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("nested too deeply"), "{text}");
+        let listing = |reason| Listing {
+            file: "a.py".into(),
+            mutants: Vec::new(),
+            skipped: Vec::new(),
+            left_out: vec![(mutants[0].clone(), reason)],
+        };
+        let first = "Left out 1 that could not be switched.\n";
+        assert!(list_text(&listing(NOT_VALID)).ends_with(&format!(
+            "{first}  1 could not be switched: its change is not valid Python here\n"
+        )));
+        assert!(list_text(&listing("nested too deeply for Python")).ends_with(first));
     }
 
     #[test]
@@ -780,7 +998,7 @@ mod tests {
         let sides = hints("a > b", Mutator::Boundary)[1];
         assert_ne!(sides, exact);
         // The others differ for nearly every value.
-        let other = "No test depends on how these two compare.";
+        let other = "No test tells this comparison from the changed one.";
         let all = [&[exact, sides][..], &[other; 5]].concat();
         assert_eq!(hints("a >= b", Mutator::Boundary), all);
         assert_eq!(hints("a == b < c", Mutator::Boundary), all);
@@ -792,18 +1010,18 @@ mod tests {
     #[test]
     fn an_equality_that_got_a_side_says_which_value_is_missing() {
         let equal = hint(Mutator::Equality);
-        let above = "No test uses a value above the one it is compared with.";
-        let below = "No test uses a value below the one it is compared with.";
+        let above = "No test notices what happens with a value above the one it is compared with.";
+        let below = "No test notices what happens with a value below the one it is compared with.";
         // `a >= b` and `a < b` differ from the original only when `a` is above `b`.
-        let other = "No test depends on how these two compare.";
-        let object = "No test uses an equal value that is another object.";
+        let other = "No test tells this comparison from the changed one.";
+        let object = "No test notices what happens with an equal value that is another object.";
         let all = [equal, above, below, other, other, object, other];
         assert_eq!(hints("a == b", Mutator::Equality), all);
         assert_eq!(hints("a != b", Mutator::Equality), all);
         let all = [&[equal, object][..], &[other; 5]].concat();
         assert_eq!(hints("a is b", Mutator::Equality), all);
         assert_eq!(hints("a is not b", Mutator::Equality), all);
-        assert_eq!(hints("a is None", Mutator::Equality), [equal]);
+        assert_eq!(hints("a is None", Mutator::Equality)[0], equal);
     }
 
     fn hints(expression: &str, mutator: Mutator) -> Vec<&'static str> {
@@ -937,7 +1155,7 @@ Used 3 test files. 12 more can load this file and were not used.
 
 Survived, worst first (10 of 10 places):
  line 42  apply_discount   boundary   total > 100  ->  total >= 100
-          No test uses a value exactly on this limit.
+          No test notices what happens exactly on this limit.
 ",
         );
         for line in 50..59 {
@@ -1090,6 +1308,7 @@ Survived, worst first (10 of 10 places):
         ];
         let skipped = [Skipped {
             line: 5,
+            span: Span { start: 0, end: 1 },
             mutator: Mutator::Block,
             reason: "shared line",
         }];
@@ -1217,6 +1436,29 @@ Survived, worst first (10 of 10 places):
             assert_eq!(text.matches(hint.as_str()).count(), 1, "{text}");
         }
         assert!(text.contains("worst first (1 of 1 place):"), "{text}");
+    }
+
+    #[test]
+    fn a_list_for_a_program_says_what_is_written_and_where_something_is_skipped() {
+        let source = "x = a == 'b'\ny = f'{c + d=}'\n";
+        let found = find_mutants(source, &FindOptions::default()).unwrap();
+        let listing = Listing {
+            file: "a.py".into(),
+            mutants: found.mutants,
+            skipped: found.skipped,
+            left_out: Vec::new(),
+        };
+        let json: serde_json::Value = serde_json::from_str(&list_json(&listing).unwrap()).unwrap();
+        let listed = json["mutants"].as_array().unwrap();
+        let written = |replacement: &str| {
+            let one = listed.iter().find(|m| m["replacement"] == replacement);
+            one.unwrap()["written"].clone()
+        };
+        assert_eq!(written("a is 'b'"), "a is _chaos_rt.itself('b')");
+        assert_eq!(written("a != 'b'"), "a != 'b'");
+        let skipped = &json["skipped"][0];
+        let at = |key: &str| usize::try_from(skipped[key].as_u64().unwrap()).unwrap();
+        assert_eq!(&source[at("start")..at("end")], "c + d");
     }
 
     #[test]

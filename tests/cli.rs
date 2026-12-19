@@ -26,7 +26,7 @@ fn audit_prints_survivors_and_exits_0() {
     // The tests never use 100 itself.
     assert!(out.contains("amount > 100  ->  amount >= 100"), "{out}");
     assert!(
-        out.contains("No test uses a value exactly on this limit."),
+        out.contains("No test notices what happens exactly on this limit."),
         "{out}"
     );
     assert!(out.contains("String mutations are off."), "{out}");

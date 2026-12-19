@@ -8,7 +8,7 @@ pub use super::parse::NoStack;
 use super::parse::STACK_BYTES;
 pub use crate::find::{FindError, FindOptions, Found, SyntaxFailure};
 use crate::find::{LineStarts, line_starts, normalise, numbered};
-use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
+use crate::mutant::{Mutant, Mutator, Place, RAISES, Skipped, Span};
 use crate::stack::on_stack;
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
@@ -38,7 +38,7 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> 
         message: error.message,
     })?;
     let mut finder = Finder::new(source, parsed.tokens(), options);
-    finder.shadowed = Bindings::of(parsed.suite()).shadowed();
+    finder.bound = Bindings::of(parsed.suite());
     finder.visit_body(parsed.suite());
     Ok(finder.finish())
 }
@@ -50,31 +50,6 @@ const LONG_CHAIN: &str = "one of more than 200 operators in a row";
 const IN_PATTERN: &str = "inside a match pattern";
 const IN_FINALLY: &str =
     "leaves a finally block, where break and continue are a warning from Python 3.14";
-
-/// Decorators that are never removed: without them the file, the class or its uses mostly
-/// fail to load or work at all, which says nothing about the tests, or only type checkers
-/// read them. Matched on the last name, so
-/// `functools.wraps(f)` and `wraps(f)` are both kept.
-const KEPT_DECORATORS: [&str; 17] = [
-    "property",
-    "setter",
-    "getter",
-    "deleter",
-    "cached_property",
-    "singledispatch",
-    "singledispatchmethod",
-    // Only for type checkers: nothing at run time depends on them.
-    "override",
-    "final",
-    "no_type_check",
-    "type_check_only",
-    "staticmethod",
-    "classmethod",
-    "overload",
-    "abstractmethod",
-    "dataclass",
-    "wraps",
-];
 
 /// How many operators around another one still let it have mutants. A switch takes two of the
 /// 200 brackets that Python allows, so no switch fits deeper than this. Each mutant holds the
@@ -167,6 +142,11 @@ const COMMON_EXCEPTIONS: [&str; 51] = [
     "ValueError",
     "ZeroDivisionError",
 ];
+
+/// What an `async for` goes over when it has to run zero times: `[]` cannot be there. Shown
+/// as `NO_ITEMS_SHOWN`.
+const NO_ITEMS: &str = "_chaos_rt.NO_ITEMS";
+const NO_ITEMS_SHOWN: &str = "no items";
 
 /// Gives back what it gets. Only written into the file, never shown.
 const ITSELF: &str = "_chaos_rt.itself";
@@ -267,14 +247,6 @@ fn least_right(op: Operator) -> u8 {
     }
 }
 
-/// Whether `a op (b op c)` is `a op b op c`.
-fn associates(op: Operator) -> bool {
-    matches!(
-        op,
-        Operator::Add | Operator::Mult | Operator::BitOr | Operator::BitAnd | Operator::BitXor
-    )
-}
-
 /// The place of an operand in the operator expression around it.
 #[derive(Debug, Clone, Copy)]
 struct Slot {
@@ -282,8 +254,6 @@ struct Slot {
     range: TextRange,
     /// What the operand has to bind at least.
     least: u8,
-    /// The operator that means the same here with and without brackets around the operand.
-    same: Option<Operator>,
 }
 
 struct Finder<'a> {
@@ -305,8 +275,11 @@ struct Finder<'a> {
     operators: usize,
     /// Above zero while inside the expression of an f-string field.
     f_string_depth: u32,
-    /// Of `PARTNERS`, the names the file binds itself, so they are not the built-ins.
-    shadowed: HashSet<&'static str>,
+    /// What the file binds itself, which is then not the built-in of that name.
+    bound: Bindings,
+    /// Set just before the walk goes to an `and` that stands in front of an `or`, to the place
+    /// of the two together.
+    with_or: Option<TextRange>,
     /// True while the walk is in a `finally` block, outside any loop that is inside it.
     in_finally: bool,
     /// True while a default value of a parameter is recorded.
@@ -335,7 +308,8 @@ impl<'a> Finder<'a> {
             to_operand: false,
             operators: 0,
             f_string_depth: 0,
-            shadowed: HashSet::new(),
+            bound: Bindings::default(),
+            with_or: None,
             in_finally: false,
             default_value: false,
             compared: None,
@@ -370,7 +344,8 @@ impl<'a> Finder<'a> {
     }
 
     /// The text of `range` with `edits` applied and comments removed. A comment would
-    /// swallow the closing parenthesis the replacement is later wrapped in.
+    /// swallow the closing parenthesis the replacement is later wrapped in. Python needs no
+    /// spaces in `a==b` and does in `a is b`, so words that would run together get one.
     fn splice(&self, range: TextRange, edits: &[(TextRange, String)]) -> String {
         let mut changes: Vec<(TextRange, &str)> =
             edits.iter().map(|(r, text)| (*r, text.as_str())).collect();
@@ -392,11 +367,11 @@ impl<'a> Finder<'a> {
         let mut out = String::new();
         let mut at = range.start();
         for (r, text) in changes {
-            out.push_str(self.text(TextRange::new(at, r.start())));
-            out.push_str(text);
+            push_apart(&mut out, self.text(TextRange::new(at, r.start())));
+            push_apart(&mut out, text);
             at = r.end();
         }
-        out.push_str(self.text(TextRange::new(at, range.end())));
+        push_apart(&mut out, self.text(TextRange::new(at, range.end())));
         out
     }
 
@@ -434,6 +409,21 @@ impl<'a> Finder<'a> {
         self.emit_full(mutator, range, original, replacement, Place::Expression);
     }
 
+    /// Emits a mutant that is written into the file in another way than it is shown.
+    fn emit_written(
+        &mut self,
+        mutator: Mutator,
+        range: TextRange,
+        shown: String,
+        written: Option<String>,
+    ) {
+        let before = self.mutants.len();
+        self.emit(mutator, range, shown);
+        if let Some(mutant) = self.mutants.get_mut(before) {
+            mutant.written = written;
+        }
+    }
+
     fn emit_full(
         &mut self,
         mutator: Mutator,
@@ -450,6 +440,7 @@ impl<'a> Finder<'a> {
         if let Some(reason) = self.skip {
             self.skipped.push(Skipped {
                 line,
+                span: span_of(range),
                 mutator,
                 reason,
             });
@@ -472,10 +463,7 @@ impl<'a> Finder<'a> {
             },
             original,
             replacement,
-            span: Span {
-                start,
-                end: range.end().to_usize(),
-            },
+            span: span_of(range),
             place,
             default_value: self.default_value,
             compared: self.compared,
@@ -483,11 +471,12 @@ impl<'a> Finder<'a> {
         });
     }
 
-    fn skip_here(&mut self, mutator: Mutator, offset: usize, reason: &'static str) {
-        let line = self.lines.line_of(offset);
+    fn skip_here(&mut self, mutator: Mutator, range: TextRange, reason: &'static str) {
+        let line = self.lines.line_of(range.start().to_usize());
         if self.wanted(mutator, line) {
             self.skipped.push(Skipped {
                 line,
+                span: span_of(range),
                 mutator,
                 reason,
             });
@@ -552,6 +541,47 @@ impl<'a> Finder<'a> {
         )
     }
 
+    // Names that can mean something else in this file.
+
+    /// Whether a handler for `broad` surely runs for everything that `narrow` is for.
+    fn also_catches(&self, broad: &Expr, narrow: &Expr) -> bool {
+        let built_in = |expr: &Expr| match expr {
+            Expr::Name(name) if !self.bound.has(&name.id) => Some(name.id.to_string()),
+            Expr::Attribute(node) if is_named(&node.value, "builtins") => {
+                Some(node.attr.to_string())
+            }
+            _ => None,
+        };
+        let narrow = built_in(narrow);
+        match built_in(broad).as_deref() {
+            Some("BaseException") => narrow.as_deref() != Some("BaseException"),
+            Some("Exception") => narrow.is_some_and(|n| COMMON_EXCEPTIONS.contains(&n.as_str())),
+            _ => false,
+        }
+    }
+
+    /// `int | str` or `list[int] | None` as a value, which is a type and not a calculation. Any
+    /// other name can be something with a `|` of its own.
+    fn is_union_of_types(&self, node: &ast::ExprBinOp) -> bool {
+        node.op == Operator::BitOr && self.is_type(&node.left) && self.is_type(&node.right)
+    }
+
+    /// `None` or a built-in type, also with its parameters as in `list[int]`, or a union.
+    fn is_type(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::NoneLiteral(_) => true,
+            Expr::Name(name) => TYPES.contains(&name.id.as_str()) && !self.bound.has(&name.id),
+            Expr::Subscript(node) => self.is_type(&node.value),
+            Expr::BinOp(node) => self.is_union_of_types(node),
+            _ => false,
+        }
+    }
+
+    /// The `Literal` of `typing`, also as in `typing.Literal`.
+    fn is_literal_type(&self, expr: &Expr) -> bool {
+        is_named(expr, "Literal") && !(expr.is_name_expr() && self.bound.has("Literal"))
+    }
+
     // Mutators.
 
     fn condition(&mut self, test: &Expr, only_false: bool) {
@@ -567,11 +597,23 @@ impl<'a> Finder<'a> {
             self.emit(Mutator::Condition, test.range(), "True".to_string());
         }
         self.emit(Mutator::Condition, test.range(), "False".to_string());
-        if self.needs_not(test) {
+        // Nothing else makes a `while None` or a `while None or a` always run.
+        let first = self.first_operand(test);
+        let never_runs = only_false && is_constant(first) && !first.is_number_literal_expr();
+        self.turned_around(test, never_runs);
+    }
+
+    /// The test with a `not` typed in front of it.
+    fn turned_around(&mut self, test: &Expr, anyway: bool) {
+        if anyway || self.needs_not(test) {
             let text = self.splice(test.range(), &[]);
             let loose = matches!(
                 test,
-                Expr::BoolOp(_) | Expr::If(_) | Expr::Yield(_) | Expr::YieldFrom(_)
+                Expr::BoolOp(_)
+                    | Expr::If(_)
+                    | Expr::Lambda(_)
+                    | Expr::Yield(_)
+                    | Expr::YieldFrom(_)
             );
             let named = matches!(test, Expr::Named(_));
             let negated = if named || loose && self.parenthesized(test.range()) {
@@ -583,25 +625,34 @@ impl<'a> Finder<'a> {
         }
     }
 
+    /// What a `not` typed in front of a test belongs to, when that is no comparison.
+    fn first_operand<'e>(&self, test: &'e Expr) -> &'e Expr {
+        match test {
+            Expr::BoolOp(node) if !self.parenthesized(test.range()) => &node.values[0],
+            _ => test,
+        }
+    }
+
     /// Whether `not` typed in front of a test changes it in a way that nothing else does. It
     /// tells more than a test that is always true or false: in a loop, values on both sides
     /// can notice each of those and still give the same with every answer turned around.
     /// In front of `a and b` it only goes with `a`.
     fn needs_not(&self, test: &Expr) -> bool {
-        let first = match test {
-            Expr::BoolOp(node) if !self.parenthesized(test.range()) => &node.values[0],
-            _ => test,
-        };
+        let first = self.first_operand(test);
         match first {
             // `logic` takes this `not` away, and two of them are none.
             Expr::UnaryOp(node) if node.op == UnaryOp::Not => false,
-            // `equality` turns these around.
+            // `equality` turns these around. `!=` is a method of its own and can say something
+            // else than `not` and `==`.
             Expr::Compare(node) if node.ops.len() == 1 => {
-                matches!(node.ops[0], CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE)
-                    || self.options.off.contains(&Mutator::Equality)
+                !matches!(
+                    node.ops[0],
+                    CmpOp::Is | CmpOp::IsNot | CmpOp::In | CmpOp::NotIn
+                ) || self.options.off.contains(&Mutator::Equality)
             }
+            // Python takes no `not lambda: a` without brackets.
+            Expr::Lambda(_) => self.parenthesized(first.range()),
             // Always true or always false, as the other two changes are.
-            Expr::Lambda(_) => false,
             _ => !first.is_literal_expr(),
         }
     }
@@ -617,15 +668,16 @@ impl<'a> Finder<'a> {
         if is_trivial_body(rest) {
             return;
         }
+        let body_range = TextRange::new(first.start(), last.end());
         let start = first.start().to_usize();
         if self.code_before(start) {
-            self.skip_here(Mutator::Block, start, SHARED_LINE);
+            self.skip_here(Mutator::Block, body_range, SHARED_LINE);
             return;
         }
         let original = format!("{} ...", normalise(self.text(first.range())));
         self.emit_full(
             Mutator::Block,
-            TextRange::new(first.start(), last.end()),
+            body_range,
             original,
             "return None".to_string(),
             Place::FunctionBody { insert_at: start },
@@ -647,7 +699,7 @@ impl<'a> Finder<'a> {
         let range = stmt.range();
         let start = range.start().to_usize();
         if self.code_before(start) || self.code_after(range.end().to_usize()) {
-            self.skip_here(Mutator::Assignment, start, SHARED_LINE);
+            self.skip_here(Mutator::Assignment, range, SHARED_LINE);
             return;
         }
         let word = format!("{}=", stmt.op.as_str());
@@ -687,11 +739,11 @@ impl<'a> Finder<'a> {
     /// it. An operator that binds tighter or looser can then take other operands:
     /// `a + b * c` becomes `a + b - c`, which takes `b` away from `c`.
     fn bin_op(&mut self, expr: &Expr, node: &ast::ExprBinOp) {
-        if node.op == Operator::MatMult || is_union_of_types(node) {
+        if node.op == Operator::MatMult || self.is_union_of_types(node) {
             return;
         }
         if self.operators > MAX_OPERATORS {
-            self.skip_here(Mutator::Arithmetic, expr.start().to_usize(), TOO_DEEP);
+            self.skip_here(Mutator::Arithmetic, expr.range(), TOO_DEEP);
             return;
         }
         let Some(at) =
@@ -699,11 +751,9 @@ impl<'a> Finder<'a> {
         else {
             return;
         };
+        let after_text = node.op == Operator::Mod && is_string_like(&node.left);
         for new in BINARY {
-            let fits_text = matches!(new, Operator::Add | Operator::Mult);
-            if new == node.op
-                || node.op == Operator::Mod && is_string_like(&node.left) && !fits_text
-            {
+            if new == node.op {
                 continue;
             }
             let typed = (at, new.as_str().to_string());
@@ -718,17 +768,15 @@ impl<'a> Finder<'a> {
                 .collect();
             let range = torn.last().map_or(expr.range(), |slot| slot.range);
             let replacement = self.splice(range, std::slice::from_ref(&typed));
+            // After a text `+` and `*` fit some values, and `/` a path. The others raise a
+            // TypeError, unless the class of what follows takes a text there.
+            let fits = matches!(new, Operator::Add | Operator::Mult | Operator::Div);
+            self.compared = (after_text && !fits).then_some(("%", RAISES));
             self.emit(Mutator::Arithmetic, range, replacement);
+            self.compared = None;
 
-            // The nearest operator is also made with the operands it had.
-            let same = match (torn.as_slice(), loose_left, loose_right) {
-                ([slot], false, false) => slot.same == Some(new),
-                ([], false, true) => {
-                    associates(new) && matches!(&*node.right, Expr::BinOp(n) if n.op == new)
-                }
-                ([], false, false) => true,
-                _ => false,
-            };
+            // The nearest operator is also made with the operands it had, when those are others.
+            let same = torn.is_empty() && !loose_left && !loose_right;
             if same || new != nearest(node.op) {
                 continue;
             }
@@ -748,7 +796,7 @@ impl<'a> Finder<'a> {
     /// it.
     fn sign(&mut self, expr: &Expr, node: &ast::ExprUnaryOp) {
         if self.operators > MAX_OPERATORS {
-            self.skip_here(Mutator::Sign, expr.start().to_usize(), TOO_DEEP);
+            self.skip_here(Mutator::Sign, expr.range(), TOO_DEEP);
             return;
         }
         let made = self.signs_to_make(node);
@@ -788,11 +836,16 @@ impl<'a> Finder<'a> {
         let Expr::NumberLiteral(number) = &*node.operand else {
             return made;
         };
+        if self.skip.is_some() {
+            // Nothing is made here, and the report counts all of them.
+            return made;
+        }
         let range = node.operand.range();
         if self.truth_only.contains_key(&range) {
-            // With any sign it stays true or false.
+            // With any sign it stays true or false, but a float and a complex have no `~`.
+            let whole = matches!(number.value, ast::Number::Int(_));
             return Signs {
-                signs: Vec::new(),
+                signs: if whole { Vec::new() } else { vec!["~"] },
                 not: self.never_false.contains(&range),
                 nothing: false,
             };
@@ -804,13 +857,9 @@ impl<'a> Finder<'a> {
         made.signs
             .retain(|sign| *sign != "+" && !(zero && *sign == "-"));
         made.nothing = node.op != UnaryOp::UAdd && !(zero && node.op == UnaryOp::USub);
-        if by_number && whole {
-            if node.op == UnaryOp::USub || zero {
-                // `~5` is `-(5 + 1)`.
-                made.signs.retain(|sign| *sign != "~");
-            }
-            // `not 1` counts as 0, which is `1 - 1`.
-            made.not = !(is_one(&number.value) && node.op != UnaryOp::Invert);
+        if by_number && whole && (node.op == UnaryOp::USub || zero) {
+            // `~5` is `-(5 + 1)`.
+            made.signs.retain(|sign| *sign != "~");
         }
         made
     }
@@ -847,7 +896,7 @@ impl<'a> Finder<'a> {
 
     fn compare(&mut self, expr: &Expr, node: &ast::ExprCompare) {
         if self.operators > MAX_OPERATORS {
-            self.skip_here(Mutator::Equality, expr.start().to_usize(), TOO_DEEP);
+            self.skip_here(Mutator::Equality, expr.range(), TOO_DEEP);
             return;
         }
         let mut found = Vec::new();
@@ -861,7 +910,22 @@ impl<'a> Finder<'a> {
                 CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE => Mutator::Boundary,
                 _ => Mutator::Equality,
             };
-            for swap in comparisons_for(*op, left, right) {
+            let bare = !self.parenthesized(right.range());
+            // `not` typed over the sign in `a is -b` makes it `a is not b`.
+            if bare && *op == CmpOp::Is && self.text(right.range()).starts_with(['+', '-', '~']) {
+                let sign = TextRange::at(right.start(), TextSize::new(1));
+                let mut edits = vec![(sign, "not ".to_string())];
+                let replacement = self.splice(expr.range(), &edits);
+                edits.push((TextRange::empty(sign.end()), format!("{ITSELF}(")));
+                edits.push((TextRange::empty(right.end()), ")".to_string()));
+                if warns_after_is(left) {
+                    edits.push((TextRange::empty(left.start()), format!("{ITSELF}(")));
+                    edits.push((TextRange::empty(left.end()), ")".to_string()));
+                }
+                let written = Some(self.splice(expr.range(), &edits));
+                found.push((Mutator::Sign, ("is", "is not"), replacement, written));
+            }
+            for swap in comparisons_for(*op, right, bare) {
                 let mut edits = vec![(at, swap.to_string())];
                 let replacement = self.splice(expr.range(), &edits);
                 // Python warns about `is` next to a literal, unless it cannot see it.
@@ -873,24 +937,27 @@ impl<'a> Finder<'a> {
                     }
                 }
                 let written = (edits.len() > 1).then(|| self.splice(expr.range(), &edits));
-                found.push((mutator, (op.as_str(), swap), replacement, written));
+                let next_to_none = left.is_none_literal_expr() || right.is_none_literal_expr();
+                let raises =
+                    next_to_none && mutator == Mutator::Equality && swap.contains(['<', '>']);
+                let becomes = if raises { RAISES } else { swap };
+                found.push((mutator, (op.as_str(), becomes), replacement, written));
             }
         }
         // Among the mutants of one node, the Mutator order decides. The sort is stable,
         // so operators of the same family stay left to right.
         found.sort_by_key(|(mutator, ..)| *mutator);
         for (mutator, compared, replacement, written) in found {
-            let before = self.mutants.len();
             self.compared = Some(compared);
-            self.emit(mutator, expr.range(), replacement);
+            self.emit_written(mutator, expr.range(), replacement, written);
             self.compared = None;
-            if let Some(mutant) = self.mutants.get_mut(before) {
-                mutant.written = written;
-            }
         }
     }
 
-    fn bool_op(&mut self, expr: &Expr, node: &ast::ExprBoolOp) {
+    /// `range` is that of the chain, or of the `or` around an `and` that comes first: typed
+    /// over, `a and b or c` is the one chain `a or b or c`. As `(a or b) or c` it could ask
+    /// `a` twice whether it is true.
+    fn bool_op(&mut self, range: TextRange, node: &ast::ExprBoolOp) {
         let (word, swap) = match node.op {
             BoolOp::And => ("and", "or"),
             BoolOp::Or => ("or", "and"),
@@ -904,15 +971,15 @@ impl<'a> Finder<'a> {
         if edits.len() + 1 != node.values.len() {
             return;
         }
-        let replacement = self.splice(expr.range(), &edits);
-        self.emit(Mutator::Logic, expr.range(), replacement);
+        let replacement = self.splice(range, &edits);
+        self.emit(Mutator::Logic, range, replacement);
         if edits.len() > MAX_OPERATORS {
-            self.skip_here(Mutator::Logic, expr.start().to_usize(), LONG_CHAIN);
+            self.skip_here(Mutator::Logic, node.range(), LONG_CHAIN);
         } else if edits.len() > 1 {
             // As typed, so in `a or b and c` the `and` goes first.
             for edit in &edits {
-                let replacement = self.splice(expr.range(), std::slice::from_ref(edit));
-                self.emit(Mutator::Logic, expr.range(), replacement);
+                let replacement = self.splice(range, std::slice::from_ref(edit));
+                self.emit(Mutator::Logic, range, replacement);
             }
         }
     }
@@ -947,18 +1014,22 @@ impl<'a> Finder<'a> {
             _ => return,
         };
         self.emit(Mutator::Collection, expr.range(), replacement.to_string());
-        // One star less makes it a set of the keys, which looks the same to `in` and `for`.
+        // One star less makes it a set of the keys, which looks the same to `in` and `for`. A
+        // sign fails with a TypeError, and the code around can catch that.
         if let Expr::Dict(dict) = expr
             && let [item] = dict.items.as_slice()
             && item.key.is_none()
         {
             let value = self.splice(item.value.range(), &[]);
-            let inner = if self.parenthesized(item.value.range()) {
-                format!("{{*({value})}}")
+            let value = if self.parenthesized(item.value.range()) {
+                format!("({value})")
             } else {
-                format!("{{*{value}}}")
+                value
             };
-            self.emit(Mutator::Collection, expr.range(), inner);
+            for typed in ["*", "+", "-"] {
+                let inner = format!("{{{typed}{value}}}");
+                self.emit(Mutator::Collection, expr.range(), inner);
+            }
         }
     }
 
@@ -979,7 +1050,7 @@ impl<'a> Finder<'a> {
         } else {
             !arguments.args.is_empty()
         };
-        if self.shadowed.contains(from) || unjudged || !shape {
+        if self.bound.has(from) || unjudged || !shape {
             return;
         }
         self.emit(Mutator::Logic, call.func.range(), to.to_string());
@@ -990,13 +1061,13 @@ impl<'a> Finder<'a> {
         let range = stmt.range();
         let (start, end) = (range.start().to_usize(), range.end().to_usize());
         if self.code_before(start) || self.code_after(end) {
-            self.skip_here(Mutator::Branch, start, SHARED_LINE);
+            self.skip_here(Mutator::Branch, range, SHARED_LINE);
             return;
         }
         // Python 3.14 warns about both, so the one this would write is one more warning in
         // what the file says on that version.
         if self.in_finally {
-            self.skip_here(Mutator::Branch, start, IN_FINALLY);
+            self.skip_here(Mutator::Branch, range, IN_FINALLY);
             return;
         }
         self.emit_full(
@@ -1025,10 +1096,15 @@ impl<'a> Finder<'a> {
         let range = expr.range();
         let number = self.text(range);
         let float = float_of(expr);
+        // Where nothing is made, the report still counts both.
         let changes = |by: f64| float.is_none_or(|float| float + by != float);
-        let steps = Steps {
-            up: steps.up && changes(1.0),
-            down: steps.down && changes(-1.0),
+        let steps = if self.skip.is_some() {
+            BOTH
+        } else {
+            Steps {
+                up: steps.up && changes(1.0),
+                down: steps.down && changes(-1.0),
+            }
         };
         if steps.up {
             self.emit(Mutator::Number, range, format!("{number} + 1"));
@@ -1048,7 +1124,8 @@ impl<'a> Finder<'a> {
         match test {
             Expr::BoolOp(node) => {
                 // One false operand makes an `and` false, one true operand an `or` true. A
-                // constant also leaves out what runs before that operand.
+                // constant also leaves out what runs before that operand, such as the
+                // `__bool__` of a name.
                 let mut nothing_ran = true;
                 for value in &node.values {
                     let made = Constants {
@@ -1056,7 +1133,7 @@ impl<'a> Finder<'a> {
                         always_false: made.always_false && node.op == BoolOp::And && nothing_ran,
                     };
                     self.truth_only(value, made);
-                    nothing_ran &= value.is_name_expr() || value.is_literal_expr();
+                    nothing_ran &= value.is_literal_expr();
                 }
             }
             Expr::UnaryOp(node) if node.op == UnaryOp::Not => {
@@ -1089,24 +1166,14 @@ impl<'a> Finder<'a> {
         }
     }
 
-    /// Leaves a decorator out by putting a function in its place that changes nothing.
+    /// Leaves a decorator out by putting a function in its place that changes nothing. Every
+    /// decorator, also one that all seems to depend on: without `@property` a truth test still
+    /// passes, and without `@staticmethod` a call on the class does. Where the file no longer
+    /// loads without it, the first test tells.
     fn decorator(&mut self, decorator: &ast::Decorator) {
-        let expression = &decorator.expression;
-        let named = match expression {
-            Expr::Call(call) => &*call.func,
-            other => other,
-        };
-        let name = match named {
-            Expr::Name(name) => name.id.as_str(),
-            Expr::Attribute(attribute) => attribute.attr.as_str(),
-            _ => "",
-        };
-        if KEPT_DECORATORS.contains(&name) {
-            return;
-        }
         self.emit(
             Mutator::Decorator,
-            expression.range(),
+            decorator.expression.range(),
             "lambda f: f".to_string(),
         );
     }
@@ -1123,7 +1190,7 @@ impl<'a> Finder<'a> {
                 let others = tuple.elts.iter().enumerate();
                 others.filter(|(at, _)| *at != index).map(|(_, kept)| kept)
             };
-            if others().any(|other| also_catches(other, left_out)) {
+            if others().any(|other| self.also_catches(other, left_out)) {
                 continue;
             }
             let rest: Vec<(String, bool)> = others()
@@ -1140,6 +1207,10 @@ impl<'a> Finder<'a> {
             };
             self.emit(Mutator::Exception, caught.range(), replacement);
         }
+        // cosmic-ray takes a tuple in brackets of its own for one type.
+        if self.parenthesized(caught.range()) {
+            self.emit(Mutator::Exception, caught.range(), NEVER_RAISED.to_string());
+        }
     }
 
     fn parameter_default(&mut self, default: &'a Expr) {
@@ -1148,7 +1219,13 @@ impl<'a> Finder<'a> {
             if let Expr::UnaryOp(node) = default {
                 self.sign(default, node);
             }
-            self.number(default, BOTH);
+            // A float keeps its minus in front of the change: `-(1.0 - 1)` is -0.0.
+            match default {
+                Expr::UnaryOp(node) if float_of(default).is_some() => {
+                    self.number(&node.operand, BOTH);
+                }
+                _ => self.number(default, BOTH),
+            }
             self.default_value = false;
             return;
         }
@@ -1170,23 +1247,24 @@ impl<'a> Finder<'a> {
                 self.without(quiet, |this| this.visit_arguments(&call.arguments));
             }
             Expr::BoolOp(node) => {
-                self.bool_op(expr, node);
-                visitor::walk_expr(self, expr);
+                let range = self.with_or.take().unwrap_or(expr.range());
+                self.bool_op(range, node);
+                let last = node.values.len() - 1;
+                for (index, value) in node.values.iter().enumerate() {
+                    let and = value.is_bool_op_expr() && !self.parenthesized(value.range());
+                    self.with_or = (and && index < last).then_some(expr.range());
+                    self.visit_expr(value);
+                }
             }
             Expr::BinOp(node) => {
                 self.bin_op(expr, node);
                 self.small_power(expr, node);
-                let slot = |least, same| Slot {
+                let slot = |least| Slot {
                     range: expr.range(),
                     least,
-                    same,
                 };
-                self.visit_operand(&node.left, slot(least_left(node.op), None));
-                let right = slot(
-                    least_right(node.op),
-                    Some(node.op).filter(|op| associates(*op)),
-                );
-                self.visit_operand(&node.right, right);
+                self.visit_operand(&node.left, slot(least_left(node.op)));
+                self.visit_operand(&node.right, slot(least_right(node.op)));
             }
             Expr::UnaryOp(node) => {
                 if node.op == UnaryOp::Not {
@@ -1201,8 +1279,6 @@ impl<'a> Finder<'a> {
                     let slot = Slot {
                         range: expr.range(),
                         least: SIGN_BINDS,
-                        // `-(a * b)` is `-a * b`.
-                        same: (node.op == UnaryOp::USub).then_some(Operator::Mult),
                     };
                     self.visit_operand(&node.operand, slot);
                 }
@@ -1213,7 +1289,6 @@ impl<'a> Finder<'a> {
                     let slot = Slot {
                         range: expr.range(),
                         least: binds(Operator::BitOr),
-                        same: None,
                     };
                     self.visit_operand(operand, slot);
                 }
@@ -1236,7 +1311,7 @@ impl<'a> Finder<'a> {
                 visitor::walk_expr(self, expr);
             }
             // `Literal[1, 2]` is a type, also outside an annotation.
-            Expr::Subscript(node) if is_named(&node.value, "Literal") => {}
+            Expr::Subscript(node) if self.is_literal_type(&node.value) => {}
             _ => visitor::walk_expr(self, expr),
         }
     }
@@ -1274,6 +1349,8 @@ impl<'a> Visitor<'a> for Finder<'a> {
             }
             Stmt::If(node) => {
                 if is_type_checking(&node.test) {
+                    let negated = format!("not {}", self.splice(node.test.range(), &[]));
+                    self.emit(Mutator::Condition, node.test.range(), negated);
                     // Only the else branches are code that runs.
                     for clause in &node.elif_else_clauses {
                         self.visit_elif_else_clause(clause);
@@ -1289,9 +1366,18 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 self.loop_bodies(&node.body, &node.orelse);
             }
             Stmt::For(node) => {
-                // An `async for` needs an asynchronous iterable, which `[]` is not.
-                if !node.is_async && !is_empty_sequence(&node.iter) {
-                    self.emit(Mutator::Loop, node.iter.range(), "[]".to_string());
+                if !is_empty_sequence(&node.iter) {
+                    let range = node.iter.range();
+                    if node.is_async {
+                        let (shown, written) = (NO_ITEMS_SHOWN, NO_ITEMS);
+                        let (shown, written) = (shown.to_string(), Some(written.to_string()));
+                        self.emit_written(Mutator::Loop, range, shown, written);
+                    }
+                    // In an `async for` this fails with a TypeError, and the code around can
+                    // catch that.
+                    self.compared = node.is_async.then_some(("async for", RAISES));
+                    self.emit(Mutator::Loop, range, "[]".to_string());
+                    self.compared = None;
                 }
                 self.visit_expr(&node.target);
                 self.visit_expr(&node.iter);
@@ -1339,8 +1425,17 @@ impl<'a> Visitor<'a> for Finder<'a> {
             }
             Stmt::TypeAlias(_) => {}
             Stmt::Expr(node) => {
-                // A number by itself is thrown away, so changing it changes nothing.
+                // A number by itself is thrown away, so changing it changes nothing, except for a
+                // sign that a float does not have.
                 if is_string_statement(stmt) || is_signed_number(&node.value) {
+                    if let Expr::UnaryOp(signed) = &*node.value {
+                        let no_matter = Constants {
+                            always_true: true,
+                            always_false: true,
+                        };
+                        self.truth_only(&node.value, no_matter);
+                        self.sign(&node.value, signed);
+                    }
                     return;
                 }
                 let call = match &*node.value {
@@ -1435,6 +1530,13 @@ impl<'a> Visitor<'a> for Finder<'a> {
         self.while_skipping(IN_PATTERN, |this| this.visit_pattern(&case.pattern));
         if let Some(guard) = &case.guard {
             self.truth_only(guard, Constants::default());
+            // That it is never true is what "never matches" does.
+            // That does not bind what the pattern binds, so a `not` is made where no number
+            // becomes the other one of 0 and 1.
+            let first = self.first_operand(guard);
+            let turns = matches!(first, Expr::NumberLiteral(number)
+                if is_zero(&number.value) || is_one(&number.value));
+            self.turned_around(guard, is_constant(first) && !turns);
             self.visit_expr(guard);
         }
         self.visit_body(&case.body);
@@ -1469,6 +1571,11 @@ fn is_named(expr: &Expr, wanted: &str) -> bool {
     }
 }
 
+/// A constant that is no `True` or `False`.
+fn is_constant(expr: &Expr) -> bool {
+    expr.is_literal_expr() && !expr.is_boolean_literal_expr()
+}
+
 fn is_type_alias(annotation: &Expr) -> bool {
     is_named(annotation, "TypeAlias")
 }
@@ -1477,7 +1584,10 @@ fn is_type_alias(annotation: &Expr) -> bool {
 /// a limit and a side. Tests can use the limit itself and never go past it, so the second
 /// change gives up the side: `>=` to `==`. Tests of `==` can use other values on one side
 /// only, so each side is let in too.
-fn comparisons_for(op: CmpOp, left: &Expr, right: &Expr) -> Vec<&'static str> {
+///
+/// Only a `bare` operand on the right, without brackets, leaves some out. cosmic-ray makes them
+/// all next to one in brackets.
+fn comparisons_for(op: CmpOp, right: &Expr, bare: bool) -> Vec<&'static str> {
     let all = match op {
         CmpOp::Lt => ["<=", "!=", "==", ">", ">=", "is", "is not"],
         CmpOp::LtE => ["<", "==", "!=", ">", ">=", "is", "is not"],
@@ -1490,17 +1600,43 @@ fn comparisons_for(op: CmpOp, left: &Expr, right: &Expr) -> Vec<&'static str> {
         CmpOp::In => return vec!["not in"],
         CmpOp::NotIn => return vec!["in"],
     };
-    let ordered = all[0].contains(['<', '>']);
-    if left.is_none_literal_expr() || right.is_none_literal_expr() {
-        // There is one `None`, so `==` and `is` are the same, and it has no order.
-        return all[..if ordered { 2 } else { 1 }].to_vec();
+    if bare && right.is_none_literal_expr() {
+        // `a == None` in the place of `a is None` only differs for a class with an `==` of its
+        // own, so nearly no test can tell. Both opposites are made, and one order, which mostly
+        // raises a TypeError that the code around can catch.
+        return match op {
+            CmpOp::Eq => vec!["!=", "is not", "<"],
+            CmpOp::NotEq => vec!["==", "is", "<"],
+            CmpOp::Is => vec!["is not", "!=", "<"],
+            CmpOp::IsNot => vec!["is", "==", "<"],
+            _ => all[..3].to_vec(),
+        };
     }
     // Whether two equal numbers are one object is up to Python, not to the program.
     // With an `is` that was there already, `is not` is as good.
-    let by_chance = right.is_number_literal_expr() && !matches!(op, CmpOp::Is | CmpOp::IsNot);
+    let by_chance =
+        bare && right.is_number_literal_expr() && !matches!(op, CmpOp::Is | CmpOp::IsNot);
     (all.into_iter())
         .filter(|swap| !(by_chance && swap.starts_with("is")))
         .collect()
+}
+
+fn span_of(range: TextRange) -> Span {
+    Span {
+        start: range.start().to_usize(),
+        end: range.end().to_usize(),
+    }
+}
+
+/// Adds `text`, after a space when Python would read the two sides as one word. A quote
+/// behind a word can make that word the prefix of a string, and `1.is` reads as a number.
+fn push_apart(out: &mut String, text: &str) {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || !c.is_ascii();
+    let runs_on = out.ends_with(|c| word(c) || c == '.');
+    if runs_on && text.starts_with(|c| word(c) || matches!(c, '"' | '\'')) {
+        out.push(' ');
+    }
+    out.push_str(text);
 }
 
 /// Whether Python can work out this operand of `is` while it compiles, and then warns about
@@ -1516,7 +1652,10 @@ fn warns_after_is(expr: &Expr) -> bool {
         | Expr::Call(_)
         | Expr::List(_)
         | Expr::Dict(_)
-        | Expr::Set(_) => false,
+        | Expr::Set(_)
+        // Without brackets of its own a `yield` cannot be an argument.
+        | Expr::Yield(_)
+        | Expr::YieldFrom(_) => false,
         _ => true,
     }
 }
@@ -1560,21 +1699,6 @@ fn is_empty_sequence(expr: &Expr) -> bool {
     }
 }
 
-/// Whether a handler for `broad` surely runs for everything that `narrow` is for. Names are
-/// taken for the built-in types they look like, also as in `builtins.Exception`.
-fn also_catches(broad: &Expr, narrow: &Expr) -> bool {
-    let name = |expr: &Expr| match expr {
-        Expr::Name(name) => name.id.to_string(),
-        Expr::Attribute(attribute) => attribute.attr.to_string(),
-        _ => String::new(),
-    };
-    match name(broad).as_str() {
-        "BaseException" => name(narrow) != "BaseException",
-        "Exception" => COMMON_EXCEPTIONS.contains(&name(narrow).as_str()),
-        _ => false,
-    }
-}
-
 /// A number, with a sign or without.
 fn is_signed_number(expr: &Expr) -> bool {
     match expr {
@@ -1602,12 +1726,9 @@ impl Bindings {
         bindings
     }
 
-    fn shadowed(&self) -> HashSet<&'static str> {
-        PARTNERS
-            .iter()
-            .map(|(name, _)| *name)
-            .filter(|name| self.star_import || self.names.contains(*name))
-            .collect()
+    /// Whether `name` can be another one than the built-in or the one of `typing`.
+    fn has(&self, name: &str) -> bool {
+        self.star_import || self.names.contains(name)
     }
 
     fn bind(&mut self, name: &str) {
@@ -1629,6 +1750,10 @@ impl<'a> Visitor<'a> for Bindings {
                     }
                 }
             }
+            // These bind what their names say.
+            Stmt::ImportFrom(node)
+                if (node.module.as_ref())
+                    .is_some_and(|m| matches!(m.as_str(), "typing" | "typing_extensions")) => {}
             Stmt::ImportFrom(node) => {
                 for alias in &node.names {
                     if alias.name.as_str() == "*" {
@@ -1710,26 +1835,6 @@ fn nearest(op: Operator) -> Operator {
         Operator::BitAnd | Operator::BitXor => Operator::BitOr,
         Operator::BitOr => Operator::BitAnd,
         _ => Operator::Mult,
-    }
-}
-
-/// `int | str` or `Text | None` as a value, which is a type and not a calculation. `None` goes
-/// together with a type only, and other names can be anything.
-fn is_union_of_types(node: &ast::ExprBinOp) -> bool {
-    node.op == Operator::BitOr
-        && (node.left.is_none_literal_expr()
-            || node.right.is_none_literal_expr()
-            || is_type(&node.left) && is_type(&node.right))
-}
-
-/// A built-in type, also with its parameters as in `list[int]`, or a union of types.
-fn is_type(expr: &Expr) -> bool {
-    match expr {
-        Expr::NoneLiteral(_) => true,
-        Expr::Name(name) => TYPES.contains(&name.id.as_str()),
-        Expr::Subscript(node) => is_type(&node.value),
-        Expr::BinOp(node) => is_union_of_types(node),
-        _ => false,
     }
 }
 
@@ -2080,23 +2185,20 @@ mod tests {
             Arithmetic,
             &[("a | b | c", "a | b & c"), ("a | b | c", "(a | b) & c")],
         );
-        // Not where it means the same: `a * (b * c)` is `a * b * c`.
-        let src = "x = a * b ** c\n";
-        has(src, Arithmetic, &[("a * b ** c", "a * b * c")]);
-        assert!(!pairs(src, Arithmetic).contains(&pair("b ** c", "b * c")));
-        let src = "x = -a ** b\n";
-        has(src, Arithmetic, &[("-a ** b", "-a * b")]);
-        assert!(!pairs(src, Arithmetic).contains(&pair("a ** b", "a * b")));
-        let src = "x = a | b & c\n";
-        assert!(!pairs(src, Arithmetic).contains(&pair("a | b & c", "a & (b & c)")));
-        assert!(!pairs(src, Arithmetic).contains(&pair("b & c", "b | c")));
+        // Also where it means the same for numbers, as a class decides that itself.
+        let both = [("a * b ** c", "a * b * c"), ("b ** c", "b * c")];
+        has("x = a * b ** c\n", Arithmetic, &both);
+        let both = [("-a ** b", "-a * b"), ("a ** b", "a * b")];
+        has("x = -a ** b\n", Arithmetic, &both);
+        let both = [("a | b & c", "a & (b & c)"), ("b & c", "b | c")];
+        has("x = a | b & c\n", Arithmetic, &both);
     }
     #[test]
     fn a_union_of_types_is_not_a_calculation() {
         for union in [
             "int | str",
-            "Text | None",
-            "None | a.Text",
+            "int | None",
+            "None | str",
             "int | list[str] | None",
             "dict[str, int] | bool",
         ] {
@@ -2108,10 +2210,17 @@ mod tests {
             "Color.RED | Color.BLUE",
             "a | b",
             "a[0] | int",
+            // A class can have a `|` of its own that takes a None.
+            "Text | None",
+            "None | a.Text",
         ] {
             let src = format!("x = {calculation}\n");
             assert_eq!(of(&src, Arithmetic).len(), 11, "{calculation}");
         }
+        // A parameter can be called `type`, and is no type then.
+        let src = "def f(type):\n    return type | None, int | None\n";
+        assert_eq!(of(src, Arithmetic).len(), 11);
+        assert_eq!(of("from a import *\nx = int | str\n", Arithmetic).len(), 11);
     }
     #[test]
     fn an_operator_too_deep_for_a_switch_has_no_mutants_and_is_counted() {
@@ -2144,12 +2253,12 @@ mod tests {
         assert!(none("x = a @ b\nz = -a\n", Arithmetic));
     }
     #[test]
-    fn only_plus_and_times_can_follow_a_text_in_the_place_of_a_percent() {
-        // Any other operator after a text is an error in every test that reaches it.
+    fn after_a_text_every_operator_is_made() {
+        // What follows can have an operator of its own that takes a text.
         for text in ["'%s'", "b'%d'", "f'%{b}'"] {
             assert_eq!(
                 replacements(&format!("x = {text} % a\n"), Arithmetic),
-                [format!("{text} + a"), format!("{text} * a")]
+                others(text, "%", "a")
             );
         }
         assert_eq!(
@@ -2245,25 +2354,60 @@ mod tests {
         assert_eq!(replacements("x = a not in b\n", Equality), ["a in b"]);
     }
     #[test]
-    fn next_to_none_only_the_changes_that_can_differ_are_made() {
-        for (op, to) in [
-            ("==", "!="),
-            ("!=", "=="),
-            ("is", "is not"),
-            ("is not", "is"),
+    fn before_none_both_opposites_and_one_order_are_made() {
+        for (op, want) in [
+            ("==", ["!=", "is not", "<"]),
+            ("!=", ["==", "is", "<"]),
+            ("is", ["is not", "!=", "<"]),
+            ("is not", ["is", "==", "<"]),
         ] {
-            for (src, want) in [
-                (format!("x = a {op} None\n"), format!("a {to} None")),
-                (format!("x = None {op} a\n"), format!("None {to} a")),
-                (format!("x = a {op} (None)\n"), format!("a {to} (None)")),
-            ] {
-                assert_eq!(replacements(&src, Equality), [want]);
-            }
+            assert_eq!(
+                replacements(&format!("x = a {op} None\n"), Equality),
+                want.map(|to| format!("a {to} None"))
+            );
         }
+        // An order that is there already raises itself, and these two do not.
+        assert_eq!(
+            replacements("x = a < None\n", Boundary),
+            ["a <= None", "a != None", "a == None"]
+        );
         // In a chain it goes by the two operands of the operator itself.
         let chain = replacements("x = a == b == None\n", Equality);
-        assert_eq!(chain.len(), 8);
-        assert_eq!(chain[7], "a == b != None");
+        assert_eq!(chain.len(), 10);
+        assert_eq!(
+            chain[7..],
+            ["a == b != None", "a == b is not None", "a == b < None"]
+        );
+    }
+    #[test]
+    fn after_none_and_before_brackets_every_comparison_is_made() {
+        // A class decides itself what each of them gives, so none tells of another. Only a bare
+        // None or number on the right leaves some out, as in cosmic-ray.
+        let all = ["<", "<=", ">", ">=", "==", "!=", "is", "is not"];
+        for (left, right) in [
+            ("None", "a"),
+            ("a", "(None)"),
+            ("a", "( # why\n  None)"),
+            ("a", "(5)"),
+            ("a", "((0.5))"),
+        ] {
+            for op in all {
+                let mutator = if op.contains(['<', '>']) {
+                    Boundary
+                } else {
+                    Equality
+                };
+                let made = replacements(&format!("x = {left} {op} {right}\n"), mutator);
+                let mut made: Vec<_> = (made.iter()).map(|made| made.replace(" \n ", "")).collect();
+                let right = right.replace("# why\n  ", "");
+                let mut want: Vec<_> = (all.iter().filter(|to| **to != op))
+                    .map(|to| format!("{left} {to} {right}"))
+                    .collect();
+                made.sort();
+                want.sort();
+                assert_eq!(made, want);
+            }
+        }
     }
     #[test]
     fn a_comparison_with_a_number_does_not_become_is() {
@@ -2350,9 +2494,38 @@ mod tests {
                 "a and b and c and d",
                 "a and b and c or d",
                 "a or b and c and d",
-                "b or c"
+                "a or b or c or d"
             ]
         );
+    }
+    #[test]
+    fn an_and_in_front_of_an_or_is_changed_together_with_it() {
+        // `(a or b) or c` can ask `a` twice whether it is true, and `a or b or c` does not.
+        assert_eq!(
+            pairs("x = a and b or c\n", Logic),
+            [
+                pair("a and b or c", "a and b and c"),
+                pair("a and b or c", "a or b or c")
+            ]
+        );
+        let src = "x = a and b and c or d\n";
+        has(
+            src,
+            Logic,
+            &[
+                ("a and b and c or d", "a or b or c or d"),
+                ("a and b and c or d", "a or b and c or d"),
+                ("a and b and c or d", "a and b or c or d"),
+            ],
+        );
+        // At the end it makes no difference, and brackets are there as they are typed.
+        has("x = a or b and c\n", Logic, &[("b and c", "b or c")]);
+        has("x = (a and b) or c\n", Logic, &[("a and b", "a or b")]);
+        // Each operand is looked into once.
+        let src = "x = (d and e) and f(g and h) or c\n";
+        let wanted = [("d and e", "d or e"), ("g and h", "g or h")];
+        has(src, Logic, &wanted);
+        assert_eq!(of(src, Logic).len(), 4);
     }
     #[test]
     fn a_very_long_chain_swaps_only_as_a_whole() {
@@ -2368,6 +2541,9 @@ mod tests {
             ("f(a)", "not f(a)"),
             ("a < b", "not a < b"),
             ("a == b < c", "not a == b < c"),
+            // `==` and `!=` are two methods, so this is not `a != b`.
+            ("a == b", "not a == b"),
+            ("a != b and c", "not a != b and c"),
             // Only the first one, as it is typed.
             ("a and b", "not a and b"),
             ("a < b or c", "not a < b or c"),
@@ -2394,7 +2570,7 @@ mod tests {
         for test in [
             "not a",
             "not a and b",
-            "a == b",
+            "a is b",
             "a is None",
             "a in b and c",
             "True",
@@ -2409,8 +2585,39 @@ mod tests {
             off: vec![Equality],
             ..FindOptions::default()
         };
-        let made = find_mutants("if a == b:\n    f()\n", &options).unwrap();
-        assert!(made.mutants.iter().any(|m| m.replacement == "not a == b"));
+        let made = find_mutants("if a is b:\n    f()\n", &options).unwrap();
+        assert!(made.mutants.iter().any(|m| m.replacement == "not a is b"));
+    }
+    #[test]
+    fn a_while_that_never_runs_gets_a_not() {
+        // Nothing else makes these true. A number and a `False` have mutators of their own.
+        for test in ["(lambda: a)", "(lambda: a) or b"] {
+            let src = format!("if {test}:\n    f()\n");
+            let negated = format!("not {test}");
+            assert!(replacements(&src, Condition).contains(&negated));
+        }
+        assert_eq!(
+            replacements("if lambda: a:\n    f()\n", Condition),
+            ["True", "False"]
+        );
+        for test in ["None", "''", "None or a", "'' or a and b", "None and a"] {
+            let src = format!("while {test}:\n    f()\n");
+            let negated = format!("not {test}");
+            assert_eq!(replacements(&src, Condition), ["False", &negated]);
+        }
+        for test in ["0", "1", "True", "0 or a", "False or a"] {
+            let src = format!("while {test}:\n    f()\n");
+            assert_eq!(replacements(&src, Condition), ["False"]);
+        }
+    }
+    #[test]
+    fn a_check_for_a_type_checker_is_turned_around() {
+        // Then what is only for a type checker runs, and the `else` does not.
+        for test in ["TYPE_CHECKING", "typing.TYPE_CHECKING"] {
+            let src = format!("if {test}:\n    a = 1\nelse:\n    a = 2\n");
+            assert_eq!(replacements(&src, Condition), [format!("not {test}")]);
+            assert_eq!(replacements(&src, Number), both(&["2"]));
+        }
     }
     #[test]
     fn not_is_dropped() {
@@ -2587,12 +2794,10 @@ mod tests {
             ("not 1", "1 - 1"),
             ("not 0", "0 + 1"),
             ("not not 1", "1 - 1"),
-            ("a and 1", "1 - 1"),
             ("1 and f()", "1 - 1"),
-            ("a or 0", "0 + 1"),
-            ("not (a or 0)", "0 + 1"),
-            ("not (a and 1)", "1 - 1"),
-            ("a and (b and 1)", "1 - 1"),
+            ("0 or f()", "0 + 1"),
+            ("not (1 and a)", "1 - 1"),
+            ("5 and (1 and b)", "1 - 1"),
         ] {
             assert!(numbers(test, &[]).is_empty(), "for {test}");
             assert_eq!(numbers(test, &[Condition]), [change], "for {test}");
@@ -2605,6 +2810,9 @@ mod tests {
             ("a or (b and 1)", "1 - 1"),
             ("f() and 1", "1 - 1"),
             ("f() or 0", "0 + 1"),
+            // Also a name: whether it is true is up to its class, which can raise.
+            ("a and 1", "1 - 1"),
+            ("a or 0", "0 + 1"),
         ] {
             assert_eq!(numbers(test, &[]), [change], "for {test}");
         }
@@ -2618,18 +2826,40 @@ mod tests {
     fn a_float_too_large_for_one_more_to_show_is_left_alone() {
         assert!(none("x = 1e20\ny = -1e300\nz = 1e999\n", Number));
         assert!(none("def f(a=-1e20):\n    return a\n", Number));
-        // 2 to the power 53: one more is rounded back to it, one less is not. Below a
-        // minus it is the other way round when the minus is part of the number.
+        // 2 to the power 53: one more is rounded back to it, one less is not.
         assert_eq!(
             replacements("x = 9007199254740992.0\n", Number),
             ["9007199254740992.0 - 1"]
         );
         assert_eq!(
             replacements("def f(a=-9007199254740992.0):\n    return a\n", Number),
-            ["-9007199254740992.0 + 1"]
+            ["9007199254740992.0 - 1"]
         );
         // A whole number has no such limit.
         assert_eq!(replacements("x = 100000000000000000000\n", Number).len(), 2);
+    }
+
+    #[test]
+    fn a_minus_stays_in_front_of_the_changed_float_of_a_default_value() {
+        // `-(1.0 - 1)` is -0.0, and `-1.0 + 1` is 0.0.
+        assert_eq!(
+            replacements("def f(a=-1.0):\n    pass\n", Number),
+            both(&["1.0"])
+        );
+        let whole = replacements("def f(a=-1):\n    pass\n", Number);
+        assert_eq!(whole, both(&["-1"]));
+    }
+    #[test]
+    fn a_large_float_in_a_debug_field_is_skipped_like_any_number_there() {
+        // The text of the number is what such a field prints.
+        for number in ["1e20", "5"] {
+            let src = format!("x = f'{{{number}=}}'\n");
+            assert_eq!(skipped(&src), [(1, Number); 2], "{number}");
+        }
+        // Also where only its truth counts.
+        let found = skipped("x = f'{a if -1.0 else b=}'\n");
+        let count = |of| found.iter().filter(|(_, mutator)| *mutator == of).count();
+        assert_eq!((count(Number), count(Sign)), (2, 4));
     }
 
     #[test]
@@ -2662,6 +2892,18 @@ mod tests {
         assert_eq!(replacements(src, Number), both(&["5"]));
     }
     #[test]
+    fn a_literal_that_the_file_defines_itself_is_no_type() {
+        for types in [
+            "from typing import Literal\nx = Literal[1]\n",
+            "from typing_extensions import Literal\nx = Literal[1]\n",
+            "import typing\nx = typing.Literal[1]\n",
+        ] {
+            assert!(none(types, Number), "{types}");
+        }
+        let own = "class Literal:\n    pass\nx = Literal[1]\n";
+        assert_eq!(replacements(own, Number), both(&["1"]));
+    }
+    #[test]
     fn numbers_in_annotations_are_never_mutated() {
         let src =
             "x: Annotated[int, 3] = 4\ndef f(a: Literal[1] = g(2)) -> Literal[5]:\n    pass\n";
@@ -2687,8 +2929,18 @@ mod tests {
         );
     }
     #[test]
-    fn comprehensions_async_loops_and_empty_loops_are_left_alone() {
-        let src = "y = [x for x in items]\nfor z in []:\n    pass\nfor z in ():\n    pass\nfor z in ( ):\n    pass\nasync def f(a):\n    async for x in a:\n        pass\n";
+    fn an_async_loop_runs_zero_times_or_fails() {
+        let src = "async def f(a):\n    async for x in a:\n        pass\n";
+        let got = of(src, Loop);
+        let written: Vec<_> = got.iter().map(|m| (&*m.replacement, m.code())).collect();
+        // `[]` is not an asynchronous iterable, so that one raises a TypeError.
+        assert_eq!(written, [("no items", "_chaos_rt.NO_ITEMS"), ("[]", "[]")]);
+        let src = src.replace("in a:", "in []:");
+        assert!(none(&src, Loop), "{:?}", of(&src, Loop));
+    }
+    #[test]
+    fn comprehensions_and_empty_loops_are_left_alone() {
+        let src = "y = [x for x in items]\nfor z in []:\n    pass\nfor z in ():\n    pass\nfor z in ( ):\n    pass\n";
         assert!(none(src, Loop), "{:?}", of(src, Loop));
     }
 
@@ -2711,14 +2963,14 @@ mod tests {
         );
     }
     #[test]
-    fn decorators_that_loading_needs_are_kept() {
+    fn decorators_that_much_depends_on_are_left_out_too() {
         let src = "class A:\n    @property\n    def a(self): pass\n    @staticmethod\n    def b(): pass\n    @classmethod\n    def c(cls): pass\n    @abc.abstractmethod\n    def d(self): pass\n@overload\ndef e(): pass\n@typing.overload\ndef e(): pass\n@dataclass\nclass B: pass\n@dataclasses.dataclass(frozen=True)\nclass C: pass\ndef g(f):\n    @functools.wraps(f)\n    def h(): pass\n    @wraps(f)\n    def i(): pass\n";
-        assert!(none(src, Decorator), "{:?}", of(src, Decorator));
+        assert_eq!(of(src, Decorator).len(), src.matches('@').count());
     }
     #[test]
-    fn decorators_only_for_type_checkers_or_that_break_the_class_are_kept() {
+    fn decorators_for_type_checkers_and_for_properties_are_left_out_too() {
         let src = "class A:\n    @override\n    def a(self): pass\n    @property\n    def p(self): pass\n    @p.setter\n    def p(self, v): pass\n    @p.getter\n    def p(self): pass\n    @p.deleter\n    def p(self): pass\n    @functools.cached_property\n    def c(self): pass\n    @singledispatchmethod\n    def s(self, x): pass\n@typing.final\nclass B: pass\n@no_type_check\ndef f(): pass\n@type_check_only\ndef g(): pass\n@functools.singledispatch\ndef h(x): pass\n";
-        assert!(none(src, Decorator), "{:?}", of(src, Decorator));
+        assert_eq!(of(src, Decorator).len(), src.matches('@').count());
     }
     #[test]
     fn what_a_decorator_is_called_with_is_still_mutated() {
@@ -2750,6 +3002,19 @@ mod tests {
         );
     }
     #[test]
+    fn a_tuple_in_brackets_is_also_taken_away_as_a_whole() {
+        let src = "try:\n    f()\nexcept ((A, B)):\n    pass\nexcept ((A)):\n    pass\n";
+        assert_eq!(
+            pairs(src, Exception),
+            [
+                pair("(A, B)", "B"),
+                pair("(A, B)", "A"),
+                pair("(A, B)", never()),
+                pair("A", never()),
+            ]
+        );
+    }
+    #[test]
     fn a_broad_type_is_taken_away_too_and_a_bare_handler_is_left_alone() {
         let src = "try:\n    f()\nexcept Exception:\n    pass\nexcept BaseException as e:\n    pass\nexcept builtins.Exception:\n    pass\nexcept:\n    pass\n";
         assert_eq!(
@@ -2775,9 +3040,22 @@ mod tests {
             left("KeyboardInterrupt, builtins.Exception"),
             ["builtins.Exception", "KeyboardInterrupt"]
         );
+        assert_eq!(left("builtins.ValueError, Exception").len(), 1);
+        // What another module calls a TimeoutError can be something else.
+        assert_eq!(left("jobs.TimeoutError, Exception").len(), 2);
+        assert_eq!(left("ValueError, jobs.BaseException").len(), 2);
         // Everything is a BaseException.
         assert_eq!(left("Missing, BaseException"), ["Missing"]);
         assert_eq!(left("Exception, BaseException"), ["Exception"]);
+        // And so can a name that the file has its own meaning for.
+        for bound in [
+            "class ValueError(BaseException):\n    pass\n",
+            "from jobs import Exception\n",
+            "from jobs import *\n",
+        ] {
+            let src = format!("{bound}try:\n    f()\nexcept (ValueError, Exception):\n    pass\n");
+            assert_eq!(of(&src, Exception).len(), 2, "{bound}");
+        }
     }
     #[test]
     fn a_starred_group_of_types_is_taken_away_as_one() {
@@ -2852,11 +3130,38 @@ mod tests {
         );
     }
     #[test]
+    fn not_typed_over_a_sign_after_is_makes_it_is_not() {
+        let made = |src: &str| -> Vec<(String, String)> {
+            (of(src, Sign).iter())
+                .filter(|m| m.replacement.contains("is not"))
+                .map(|m| (m.replacement.clone(), m.code().to_string()))
+                .collect()
+        };
+        assert_eq!(
+            made("x = a is -b * c < d\n"),
+            [pair(
+                "a is not b * c < d",
+                "a is not _chaos_rt.itself(b * c) < d"
+            )]
+        );
+        let constant = pair("a is not 1", "a is not _chaos_rt.itself(1)");
+        assert_eq!(made("x = a is-1\n"), [constant]);
+        // Not where it is no operator: in brackets, and where that would be two of them.
+        for src in [
+            "x = a is (-b)\n",
+            "x = a is not -b\n",
+            "x = a is b - c\n",
+            "x = a == -b\n",
+        ] {
+            assert!(made(src).is_empty(), "{src}");
+        }
+    }
+    #[test]
     fn a_sign_before_a_number_leaves_out_what_number_does() {
-        // `~5` is -6, as `-(5 + 1)` is. `+5` is `5`. `not 1` is 0, as `1 - 1` is.
+        // `~5` is -6, as `-(5 + 1)` is. `+5` is `5`. `not 1` is False, which is no 0 to all.
         assert_eq!(replacements("y = -5\n", Sign), ["not 5", "5"]);
-        assert_eq!(replacements("y = -1\n", Sign), ["1"]);
-        assert_eq!(replacements("y = +1\n", Sign), ["-1", "~1"]);
+        assert_eq!(replacements("y = -1\n", Sign), ["not 1", "1"]);
+        assert_eq!(replacements("y = +1\n", Sign), ["-1", "~1", "not 1"]);
         assert_eq!(replacements("y = ~1\n", Sign), ["-1", "not 1", "1"]);
         assert_eq!(replacements("y = -0\n", Sign), ["not 0"]);
         assert_eq!(replacements("y = -2.5\n", Sign), ["~2.5", "not 2.5", "2.5"]);
@@ -2883,6 +3188,13 @@ mod tests {
     fn the_sign_of_a_number_that_is_only_true_or_false_matters_little() {
         // Every other sign keeps it true, and `condition` makes the whole test false.
         assert!(none("if -5:\n    f()\n", Sign));
+        // But a float has no `~`, so that one raises.
+        assert_eq!(replacements("if -5.0:\n    f()\n", Sign), ["~5.0"]);
+        assert_eq!(replacements("-5.0\n-5\n", Sign), ["~5.0"]);
+        assert_eq!(
+            replacements("if a or +2j:\n    f()\n", Sign),
+            ["~2j", "not 2j"]
+        );
         assert_eq!(replacements("if a or -5:\n    f()\n", Sign), ["not 5"]);
     }
     #[test]
@@ -3002,6 +3314,30 @@ mod tests {
         );
     }
     #[test]
+    fn a_guard_is_turned_around_and_nothing_else() {
+        for (guard, negated) in [
+            ("a", "not a"),
+            ("a or b", "not a or b"),
+            ("(a or b)", "not (a or b)"),
+            ("a < b", "not a < b"),
+            ("a == b", "not a == b"),
+        ] {
+            let src = format!("match x:\n    case [1, *_] if {guard}:\n        pass\n");
+            // "never matches" is the same as a guard that is never true.
+            assert_eq!(replacements(&src, Condition), [negated], "{src}");
+        }
+        // "never matches" leaves out what the pattern binds, and these do not.
+        for guard in ["5", "None", "'a' and b"] {
+            let src = format!("match x:\n    case y if {guard}:\n        pass\n");
+            assert_eq!(replacements(&src, Condition), [format!("not {guard}")]);
+        }
+        // Another change already turns these around.
+        for guard in ["a is b", "not a", "1"] {
+            let src = format!("match x:\n    case y if {guard}:\n        pass\n");
+            assert!(none(&src, Condition), "{src}");
+        }
+    }
+    #[test]
     fn expressions_in_patterns_are_skipped() {
         let src = "match x:\n    case 1 + 2j:\n        pass\n";
         assert!(none(src, Arithmetic));
@@ -3056,12 +3392,17 @@ mod tests {
     #[test]
     fn untouchable_code() {
         let src = "from typing import TYPE_CHECKING\n__all__ = ['a', 'b']\n__all__ += ['d']\nif TYPE_CHECKING:\n    x = a + b\ny: int\n";
-        assert!(all(src).is_empty(), "{:?}", all(src));
+        // Of the check itself only the `not`.
+        let made: Vec<_> = all(src).into_iter().map(|m| m.replacement).collect();
+        assert_eq!(made, ["not TYPE_CHECKING"]);
     }
     #[test]
     fn what_an_assert_checks_is_code() {
         let src = "assert a + b == 3, c - d\n";
-        assert_eq!(replacements(src, Condition), ["True", "False"]);
+        assert_eq!(
+            replacements(src, Condition),
+            ["True", "False", "not a + b == 3"]
+        );
         assert_eq!(of(src, Arithmetic).len(), 2 * 11);
         assert_eq!(of(src, Equality).len(), 5);
         assert_eq!(
@@ -3072,14 +3413,20 @@ mod tests {
     #[test]
     fn a_main_guard_is_an_if_like_any_other() {
         let src = "if __name__ == '__main__':\n    main(1 + 2)\n";
-        assert_eq!(replacements(src, Condition), ["True", "False"]);
+        assert_eq!(
+            replacements(src, Condition),
+            ["True", "False", "not __name__ == '__main__'"]
+        );
         assert_eq!(of(src, Equality).len(), 7);
         assert_eq!(replacements(src, Call), ["None"]);
         assert_eq!(of(src, Arithmetic).len(), 11);
     }
     #[test]
     fn an_unpacked_dict_also_becomes_a_set_of_its_keys() {
-        assert_eq!(replacements("x = {**a}\n", Collection), ["{}", "{*a}"]);
+        assert_eq!(
+            replacements("x = {**a}\n", Collection),
+            ["{}", "{*a}", "{+a}", "{-a}"]
+        );
         for src in ["x = {**a, **b}\n", "x = {**a, 'b': 1}\n", "x = f(**a)\n"] {
             let made = replacements(src, Collection);
             assert!(made.iter().all(|r| r == "{}"), "{made:?}");
@@ -3284,8 +3631,13 @@ mod tests {
                     Expr::Compare(changed)
                 }
                 (Expr::BoolOp(before), Expr::BoolOp(after)) => {
-                    // `or` to `and` may regroup, the result is the same.
-                    assert_ne!(before.op, after.op, "for {expr}");
+                    // `or` to `and` may regroup, the result is the same. An `and` in front of
+                    // an `or` becomes part of that one.
+                    if before.op == after.op {
+                        let words = m.original.split(' ').zip(m.replacement.split(' '));
+                        let changed: Vec<_> = words.filter(|(a, b)| a != b).collect();
+                        assert_eq!(changed, [("and", "or")], "for {expr}");
+                    }
                     continue;
                 }
                 _ => panic!("{expr}: {:?} became {}", m.mutator, m.replacement),

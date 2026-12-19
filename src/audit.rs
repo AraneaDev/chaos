@@ -6,7 +6,8 @@ use crate::config::{Settings, UserSettings, load_settings};
 use crate::find::{FindError, FindOptions, Found};
 use crate::mutant::{Mutant, Skipped};
 use crate::project::{Language, SetupError, locate, open_project};
-use crate::python::instrument::{DecodeError, decode_source, instrument};
+use crate::python::compiler::Compiler;
+use crate::python::instrument::{DecodeError, decode_source, instrument, instrument_for};
 use crate::python::parse::NoStack;
 use crate::python::select::select_tests;
 use crate::report::{Facts, LineRange, Report};
@@ -299,7 +300,16 @@ async fn audit_located(
     let outcome = async {
         check(&stop)?;
         let token = random_token();
-        let instrumented = instrument(&source, &found.mutants, &token, sandbox.runtime_dir())?;
+        let instrumented = blocking({
+            let (python, source) = (project.python.clone(), source.clone());
+            let (mutants, token) = (found.mutants.clone(), token.clone());
+            let runtime = sandbox.runtime_dir().to_path_buf();
+            move || {
+                let compiler = Compiler::start(&python, deadline);
+                instrument_for(compiler, &source, &mutants, &token, &runtime)
+            }
+        })
+        .await??;
         let selection = blocking({
             let project = project.clone();
             let settings = settings.clone();

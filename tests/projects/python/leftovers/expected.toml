@@ -23,7 +23,7 @@ outcome = "killed"
 file = "desk.py"
 line = 2
 mutator = "logic"
-replacement = "member or open_now"
+replacement = "member or open_now or invited"
 outcome = "survived"
 
 # test_first_free: assert None == 2
@@ -202,6 +202,22 @@ mutator = "collection"
 replacement = "{*options}"
 outcome = "survived"
 
+# test_copied: TypeError: bad operand type for unary +: 'dict'
+[[mutant]]
+file = "desk.py"
+line = 20
+mutator = "collection"
+replacement = "{+options}"
+outcome = "killed"
+
+# test_copied: TypeError: bad operand type for unary -: 'dict'
+[[mutant]]
+file = "desk.py"
+line = 20
+mutator = "collection"
+replacement = "{-options}"
+outcome = "killed"
+
 # test_read: assert None == 4
 [[mutant]]
 file = "desk.py"
@@ -280,6 +296,14 @@ file = "desk.py"
 line = 34
 mutator = "condition"
 replacement = "False"
+outcome = "survived"
+
+# printing the amount, or not, makes no difference to the tests
+[[mutant]]
+file = "desk.py"
+line = 34
+mutator = "condition"
+replacement = "not __name__ == \"__main__\""
 outcome = "survived"
 
 # printing the amount, or not, makes no difference to the tests

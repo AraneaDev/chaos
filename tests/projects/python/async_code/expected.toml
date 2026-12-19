@@ -137,6 +137,22 @@ mutator = "equality"
 replacement = "value is None"
 outcome = "killed"
 
+# test_fetch_returns_the_first_value: TypeError: '<' not supported between instances of 'str' and 'NoneType'
+[[mutant]]
+file = "stream.py"
+line = 4
+mutator = "equality"
+replacement = "value < None"
+outcome = "killed"
+
+# test_fetch_returns_the_first_value: AssertionError: assert None == 'A'
+[[mutant]]
+file = "stream.py"
+line = 4
+mutator = "equality"
+replacement = "value == None"
+outcome = "killed"
+
 # fetch gives None, not A
 [[mutant]]
 file = "stream.py"

@@ -55,6 +55,9 @@ pub enum Place {
     MatchCase { guard: Option<Span>, colon: usize },
 }
 
+/// See `Mutant::compared`.
+pub const RAISES: &str = "raises";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mutant {
     pub id: u32,
@@ -74,7 +77,9 @@ pub struct Mutant {
     /// A number that is the default value of a parameter. The function is made while the
     /// file loads when it sits at module or class level.
     pub default_value: bool,
-    /// The comparison operator that this changes, and what it becomes.
+    /// The comparison operator that this changes, and what it becomes: `RAISES` for a change,
+    /// also of a calculation or an `async for`, that raises a `TypeError` unless a class with
+    /// operators of its own takes it.
     pub compared: Option<(&'static str, &'static str)>,
     /// What goes into the file when that is not `replacement` as it is shown.
     pub written: Option<String>,
@@ -91,6 +96,8 @@ impl Mutant {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
     pub line: u32,
+    /// The code that would have changed.
+    pub span: Span,
     pub mutator: Mutator,
     pub reason: &'static str,
 }

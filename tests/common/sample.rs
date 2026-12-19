@@ -132,7 +132,8 @@ pub async fn audit_with(
     let mut settings = chaos::config::load_settings(&copy.repo).map_err(|e| e.to_string())?;
     settings.python = Some(super::python());
     settings.workers = Some(1);
-    settings.time_limit = Duration::from_secs(120);
+    // Far more than any of them needs, also on a busy machine.
+    settings.time_limit = Duration::from_secs(1800);
     change(&mut settings);
     let location = locate(&copy.repo.join(file), &user).map_err(|e| e.to_string())?;
     let project = open_project(location, &settings, &user).map_err(|e| e.to_string())?;

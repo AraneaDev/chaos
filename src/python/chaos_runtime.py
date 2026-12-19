@@ -42,6 +42,19 @@ class NeverRaised(Exception):
     handler never runs."""
 
 
+class _NoItems:
+    """An `async for` over this runs zero times."""
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+
+NO_ITEMS = _NoItems()
+
+
 def itself(value):
     """Hides a constant from the compiler, which warns about `is` next to one."""
     return value

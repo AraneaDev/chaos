@@ -26,6 +26,11 @@ const TOKEN: &str = "tok";
 /// Some tests measure time, so not too many projects run at once.
 static AT_ONCE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
+/// Seconds for an audit whose results are what a test is about. Far more than it needs, also
+/// next to other programs. A test with something that hangs gives its own limit, as a first run
+/// may take half of it.
+const PLENTY: u64 = 1800;
+
 /// Only the outcome, for `expected.toml`.
 fn word(outcome: &Outcome) -> &'static str {
     match outcome {
@@ -65,7 +70,19 @@ struct Sample {
 /// the same one, such as `1 | 2` for `1 + 2`.
 fn is_usual(m: &Mutant) -> bool {
     let usual: &[(&str, &str)] = match m.mutator {
-        Mutator::Arithmetic => &[("+", "-"), ("-", "+"), ("*", "/"), ("/", "*")],
+        Mutator::Arithmetic => &[
+            ("+", "-"),
+            ("-", "+"),
+            ("*", "/"),
+            ("/", "*"),
+            ("//", "*"),
+            ("%", "*"),
+            ("**", "*"),
+            ("&", "|"),
+            ("|", "&"),
+            ("<<", ">>"),
+            (">>", "<<"),
+        ],
         Mutator::Boundary | Mutator::Equality => {
             return matches!(
                 m.compared,
@@ -90,6 +107,29 @@ fn is_usual(m: &Mutant) -> bool {
     })
 }
 
+#[test]
+fn the_usual_changes_have_one_for_every_operator_that_had_one() {
+    for (from, to) in [
+        ("+", "-"),
+        ("-", "+"),
+        ("*", "/"),
+        ("/", "*"),
+        ("//", "*"),
+        ("%", "*"),
+        ("**", "*"),
+        ("&", "|"),
+        ("|", "&"),
+        ("<<", ">>"),
+        (">>", "<<"),
+    ] {
+        let source = format!("x = a {from} b\n");
+        let found = find_mutants(&source, &FindOptions::default()).unwrap();
+        let usual = found.mutants.iter().filter(|m| is_usual(m));
+        let usual: Vec<&str> = usual.map(|m| m.replacement.as_str()).collect();
+        assert_eq!(usual, [format!("a {to} b")]);
+    }
+}
+
 /// How to run an audit.
 struct Run<'a> {
     seconds: u64,
@@ -103,7 +143,7 @@ impl Default for Run<'_> {
     /// One worker, or the number would depend on the machine and on what else it does.
     fn default() -> Self {
         Run {
-            seconds: 60,
+            seconds: PLENTY,
             workers: Some(1),
             machine: &roomy,
             // Then the tests do not depend on how fast this machine imports.
@@ -207,7 +247,7 @@ impl Sample {
     }
 
     async fn audit(&self, file: &str) -> Audit {
-        self.audit_within(file, 60).await
+        self.audit_within(file, PLENTY).await
     }
 
     async fn audit_within(&self, file: &str, seconds: u64) -> Audit {
@@ -1320,7 +1360,7 @@ async fn audit_rest(sample: &Sample, seconds: u64) -> Audit {
 async fn other_test_file_can_reach_the_rest() {
     let sample = Sample::with(TWO, TOTAL);
     sample.write("tests/test_hidden.py", HIDDEN);
-    let audit = audit_rest(&sample, 60).await;
+    let audit = audit_rest(&sample, PLENTY).await;
     assert_eq!(
         audit.of("a / 2", "a * 2"),
         &killed("tests/test_hidden.py::test_half")
@@ -1385,13 +1425,13 @@ async fn broken_other_test_files_change_nothing() {
         "tests/test_kills.py",
         "import os\n\ndef test_k():\n    os.kill(os.getppid(), 9)\n",
     );
-    let audit = audit_rest(&sample, 60).await;
+    let audit = audit_rest(&sample, PLENTY).await;
     // Files before and after the one that helps are broken. It stops once nothing is left to
     // reach, so the last one has not been tried either.
     assert!(audit.all_are("killed"), "{:#?}", audit.words());
     assert_eq!(audit.results().other_files_not_tried, 5);
     fs::remove_file(sample.repo.join("tests/test_hidden.py")).unwrap();
-    let audit = audit_rest(&sample, 60).await;
+    let audit = audit_rest(&sample, PLENTY).await;
     assert_eq!(audit.of("a / 2", "a * 2"), &Outcome::NotReached);
     assert_eq!(audit.results().other_files_not_tried, 5);
     assert!(!audit.results().partial);
@@ -1404,7 +1444,7 @@ async fn mutant_that_only_a_broken_other_file_reaches_is_not_measured() {
         "tests/test_hidden.py",
         &HIDDEN.replace("half(4) == 2", "half(4) == 3"),
     );
-    let audit = audit_rest(&sample, 60).await;
+    let audit = audit_rest(&sample, PLENTY).await;
     assert_eq!(word(audit.of("a / 2", "a * 2")), "not measured");
     assert_eq!(audit.results().other_files_not_tried, 1);
 }
@@ -2189,8 +2229,7 @@ fn plain_pytest_fails(name: &str, file: &str, source: &str) -> bool {
 
 /// `unknown` are the labels of the mutants that cannot be measured in an honest way.
 async fn compare_with_plain_pytest(name: &str, file: &str, unknown: &[&str]) {
-    // One of them needs seconds for every mutant.
-    let audit = Sample::copy_of(name).audit_within(file, 240).await;
+    let audit = Sample::copy_of(name).audit(file).await;
     let source = fs::read_to_string(folder_of(name).join(file)).unwrap();
     assert!(!plain_pytest_fails(name, file, &source), "the tests pass");
     // Four at a time, to keep the machine usable.

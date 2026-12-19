@@ -93,6 +93,7 @@ pub fn instrument(
         .map_err(|reason| {
             let skipped = |m: &Mutant| Skipped {
                 line: m.line,
+                span: m.span,
                 mutator: m.mutator,
                 reason,
             };

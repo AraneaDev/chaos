@@ -187,6 +187,7 @@ impl<'s> Finder<'s> {
         if long && self.wanted(mutator, line) {
             self.skipped.push(Skipped {
                 line,
+                span: span_of(range),
                 mutator,
                 reason: LONG_CHAIN,
             });

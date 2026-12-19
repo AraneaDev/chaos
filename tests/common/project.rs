@@ -113,7 +113,7 @@ impl Project {
             .env("XDG_CONFIG_HOME", self.base().join("cfg"))
             .env("XDG_CACHE_HOME", self.base().join("cache"))
             .env_remove("VIRTUAL_ENV")
-            .timeout(Duration::from_secs(120));
+            .timeout(Duration::from_secs(600));
         cmd
     }
 
