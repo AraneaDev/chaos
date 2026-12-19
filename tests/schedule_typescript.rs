@@ -995,7 +995,7 @@ test("hangs", async () => {
     assert_eq!(of("amount > 100", "amount >= 100"), 'S');
     assert_eq!(of("-a", "+a"), '?');
     let notes = world.notes.join("\n");
-    assert!(notes.contains("1 took too long"), "{notes}");
+    assert!(notes.contains("1 did not finish"), "{notes}");
 }
 
 /// Not the fault of the project, so it may not say so. No test runs at all then.
@@ -1019,4 +1019,110 @@ export default function () {
         panic!("only the switches stop the build");
     };
     assert!(names[0].contains("the build fails"), "{names:?}");
+}
+
+/// Sends this signal to each process of which the number appears in `OUTSIDE/pid`, as a program
+/// that guards the memory would.
+fn stop_what_waits(world: &World, signal: i32) -> tokio::task::JoinHandle<()> {
+    let file = world.base().join("pid");
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let Ok(text) = fs::read_to_string(&file) else {
+                continue;
+            };
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                fs::remove_file(&file).unwrap();
+                unsafe { libc::kill(pid, signal) };
+            }
+        }
+    })
+}
+
+/// A test that waits to be stopped when `when` holds. With `once` only the first time. `pid` is
+/// `pid` for the worker of vitest and `ppid` for the process that keeps vitest loaded.
+fn waits(when: &str, once: bool, pid: &str) -> String {
+    format!(
+        "import {{ existsSync, writeFileSync }} from 'node:fs';\n\
+         import {{ expect, test }} from 'vitest';\n\
+         import {{ discount, total }} from '../src/price';\n\
+         test('waits', async () => {{\n\
+           const sum = total(1, 2);\n\
+           if ({when} && !({once} && existsSync('OUTSIDE/was'))) {{\n\
+             writeFileSync('OUTSIDE/was', '');\n\
+             writeFileSync('OUTSIDE/pid', `${{process.{pid}}}\\n`);\n\
+             await new Promise((ok) => setTimeout(ok, 60000));\n\
+           }}\n\
+         }}, 90000);\n\
+         test('discount', () => {{ expect(discount(200)).toBe(190); }});\n"
+    )
+}
+
+#[tokio::test]
+async fn a_signal_from_outside_is_no_kill_unless_it_comes_again() {
+    for (major, signal, pid, once) in [
+        (4, libc::SIGKILL, "pid", true),
+        (5, libc::SIGTERM, "pid", true),
+        (4, libc::SIGTERM, "ppid", true),
+        (5, libc::SIGKILL, "ppid", true),
+        (5, libc::SIGKILL, "pid", false),
+        (5, libc::SIGTERM, "ppid", false),
+    ] {
+        let tests = waits("sum !== 3", once, pid);
+        let world = World::new(major, &[("tests/a.test.ts", &tests)]).await;
+        let mut world = world.only(&[("a + b", "a - b"), ("amount - 10", "amount + 10")]);
+        world.settings.workers = Some(1);
+        let guard = stop_what_waits(&world, signal);
+        let results = world.audit().await.unwrap();
+        guard.abort();
+        let of = |from, to| world.outcome(&results, from, to);
+        let what = format!("vitest {major}, {signal} to {pid}, once: {once}");
+        let expected = if once { 'S' } else { 'K' };
+        let outcome = of("a + b", "a - b");
+        assert_eq!(letter(outcome), expected, "{what}: {outcome:?}");
+        assert_eq!(letter(of("amount - 10", "amount + 10")), 'K', "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_signal_from_outside_in_the_first_run_is_told() {
+    for (signal, name, pid) in [
+        (libc::SIGKILL, "9 (SIGKILL)", "pid"),
+        (libc::SIGTERM, "15 (SIGTERM)", "ppid"),
+    ] {
+        let tests = waits("true", true, pid);
+        let world = World::new(5, &[("tests/a.test.ts", &tests)]).await;
+        let mut world = world.only(&[("a + b", "a - b"), ("amount - 10", "amount + 10")]);
+        world.settings.workers = Some(1);
+        let guard = stop_what_waits(&world, signal);
+        let results = world.audit().await.unwrap();
+        guard.abort();
+        let of = |from, to| letter(world.outcome(&results, from, to));
+        assert_eq!(of("a + b", "a - b"), 'S');
+        assert_eq!(of("amount - 10", "amount + 10"), 'K');
+        let notes = world.notes.join("\n");
+        assert!(
+            notes.contains(&format!("stopped by signal {name}")),
+            "{notes}"
+        );
+        assert!(notes.contains("short of memory"), "{notes}");
+        assert!(results.unreliable_tests.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_first_run_that_is_stopped_every_time_names_the_signal() {
+    let tests = format!(
+        "{TESTS}import {{ readFileSync }} from 'node:fs';\n\
+         test('big', () => {{\n\
+           const isSwitched = readFileSync('src/price.ts', 'utf8').includes('__chaos');\n\
+           if (isSwitched) process.kill(process.pid, 'SIGKILL');\n}});\n"
+    );
+    let mut world = World::new(5, &[("tests/a.test.ts", &tests)]).await;
+    let Err(failure) = world.audit().await else {
+        panic!("every first run is stopped");
+    };
+    let text = failure.to_string();
+    assert!(text.contains("signal 9 (SIGKILL)"), "{text}");
+    assert!(text.contains("short of memory"), "{text}");
 }

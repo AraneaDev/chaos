@@ -30,11 +30,12 @@ use crate::limits::Process;
 use crate::project::{Project, SetupError};
 use crate::python::session::{private_folder, put_file, still_running};
 use crate::sandbox::Sandbox;
+use crate::schedule::{stopped_by, stopped_note};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::runner::Runner;
 use node::Node;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -101,6 +102,25 @@ pub enum JobEnd {
     Stopped { finished: Vec<TestResult> },
     /// The job could not be run, which says nothing about its tests.
     Failed { reason: String },
+}
+
+impl JobEnd {
+    /// See `signal_of`.
+    pub fn signal(&self) -> Option<i32> {
+        match self {
+            JobEnd::Died { status, .. } => signal_of(status),
+            _ => None,
+        }
+    }
+}
+
+/// The number of the signal in how a process ended, when it is one that a program which guards
+/// the memory sends, as the kernel does.
+pub fn signal_of(status: &str) -> Option<i32> {
+    let number =
+        (status.strip_prefix("signal: ")).or_else(|| status.strip_prefix("stopped by signal "))?;
+    let number = number.split(' ').next()?.parse().ok()?;
+    matches!(number, libc::SIGTERM | libc::SIGKILL).then_some(number)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -300,7 +320,8 @@ impl Session {
     ) -> Result<(), SessionError> {
         let mut left = self.extra_time;
         let (mut unused, mut late) = (0, 0);
-        for extra in &rest {
+        let mut rest: VecDeque<(&Extra, bool)> = rest.iter().map(|extra| (extra, false)).collect();
+        while let Some((extra, is_second)) = rest.pop_front() {
             // One that hangs must leave time for the ones after it.
             let limit = if extra.likely {
                 self.extra_time
@@ -331,7 +352,17 @@ impl Session {
                 Answer::Stopped => return Err(self.gone(stop).await),
                 end @ (Answer::Ended | Answer::TimedOut) => {
                     if let Some(mut live) = self.live.take() {
-                        live.node.end(Duration::ZERO).await?;
+                        let is_over = matches!(end, Answer::Ended);
+                        let limit = if is_over { END_TIME } else { Duration::ZERO };
+                        let status = live.node.end(limit).await?;
+                        if let Some(signal) = signal_of(&status).filter(|_| is_over) {
+                            first.notes.push(stopped_note(signal));
+                            match is_second {
+                                false => rest.push_front((extra, true)),
+                                true => late += 1,
+                            }
+                            continue;
+                        }
                     }
                     match end {
                         Answer::TimedOut => late += 1,
@@ -341,6 +372,14 @@ impl Session {
                 }
             };
             let result: JobResult = serde_json::from_value(value).map_err(io::Error::from)?;
+            if let Some(signal) = result.signal {
+                first.notes.push(stopped_note(signal));
+                match is_second {
+                    false => rest.push_front((extra, true)),
+                    true => late += 1,
+                }
+                continue;
+            }
             if !first.add(result) {
                 unused += 1;
             }
@@ -457,6 +496,16 @@ impl Session {
         result.starved = starved;
         for failures in [&mut result.errors, &mut result.unhandled] {
             failures.retain(|failure| !self.usual.contains(&failure.key()));
+        }
+        let has_failed = result.tests.iter().any(|test| test.state == State::Failed);
+        if let Some(signal) = result.signal
+            && !has_failed
+        {
+            let finished = result.tests.into_iter();
+            return JobEnd::Died {
+                status: stopped_by(signal),
+                finished: finished.filter(|t| t.state != State::Unfinished).collect(),
+            };
         }
         if result.failure().is_some() {
             result.tests.retain(|test| test.state != State::Unfinished);

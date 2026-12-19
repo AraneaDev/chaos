@@ -5,6 +5,7 @@
 // does what the global setup of the project has made. The rest is new: vitest starts another
 // process, thread or context for every run, with `isolate: false` as well, and `run` waits
 // until the old ones are gone. The order of the files is that of the first run.
+import { ChildProcess } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
@@ -15,6 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
@@ -55,6 +57,30 @@ const noTestRuns = () => {
   process.env.CHAOS_MUTANT = nowPath;
 };
 noTestRuns();
+
+// vitest turns a signal that stops this process into an exit code. Chaos has to know the signal.
+process.once("SIGTERM", () => {
+  process.removeAllListeners("SIGTERM");
+  process.kill(process.pid, "SIGTERM");
+});
+// The signal that has stopped a worker of vitest, when vitest did not send it itself.
+let stoppedBy;
+const WORKER = /[\\/]workers[\\/](?:forks|vmForks)\.js$/;
+const { spawn, kill } = ChildProcess.prototype;
+const { signals } = os.constants;
+const ended = new WeakSet();
+ChildProcess.prototype.kill = function (...args) {
+  ended.add(this);
+  return kill.apply(this, args);
+};
+ChildProcess.prototype.spawn = function (options) {
+  if (options?.args?.some((arg) => WORKER.test(arg))) {
+    this.prependOnceListener("exit", (_, signal) => {
+      if (signal && !ended.has(this)) stoppedBy = signals[signal];
+    });
+  }
+  return spawn.call(this, options);
+};
 
 const socket = net.connect(start.socket);
 const send = (message) => socket.write(`${stringify(message)}\n`);
@@ -442,6 +468,7 @@ async function run(specs, { active, loading, bail, files, doubtful }) {
   current = { files, bail, order: [] };
   const { order } = current;
   let outcome = { testModules: [], unhandledErrors: [] };
+  stoppedBy = undefined;
   try {
     await setUpOthers(specs);
     if (specs.length > 0) outcome = await vitest.runTestSpecifications(specs);
@@ -506,7 +533,7 @@ async function run(specs, { active, loading, bail, files, doubtful }) {
   }
   const ignored = vitest.config.dangerouslyIgnoreUnhandledErrors;
   const unhandled = ignored ? [] : outcome.unhandledErrors.map(said);
-  return { ...result, unhandled, met, outside: { ids: away.ids, tokens: away.tokens } };
+  return { ...result, signal: stoppedBy, unhandled, met, outside: { ids: away.ids, tokens: away.tokens } };
 }
 
 function outside() {
@@ -544,6 +571,7 @@ async function firstRun({ files, part: [number, count] }) {
   if (result.outside.tokens.length > 0) {
     // What loads it in this process can be a server that any test talks to.
     const more = await run([...likely, ...others].filter(isMine), job);
+    result.signal ??= more.signal;
     for (const part of PARTS) result[part].push(...more[part]);
     result.outside = more.outside;
   } else {

@@ -111,6 +111,10 @@ pub enum Failure {
         .names.join(", ")
     )]
     BrokenBySwitches { names: Vec<String> },
+    /// The process of the tests was stopped from outside, and nothing in the tests explains
+    /// it: they pass on the original file.
+    #[error("{}", stopped(*.signal, .test))]
+    Stopped { signal: i32, test: String },
     #[error("The tests load another copy of the file: {}", .path.display())]
     OtherCopyLoaded { path: PathBuf },
     #[error("pytest cannot load the tests:\n{text}")]
@@ -144,6 +148,24 @@ pub enum Failure {
     StillRunning { processes: Vec<Process> },
     #[error("The audit was cancelled")]
     Cancelled,
+}
+
+/// Only the two that a machine short of memory sends have a name.
+fn signal_name(signal: i32) -> String {
+    match signal {
+        libc::SIGTERM => format!("{signal} (SIGTERM)"),
+        libc::SIGKILL => format!("{signal} (SIGKILL)"),
+        _ => signal.to_string(),
+    }
+}
+
+fn stopped(signal: i32, test: &str) -> String {
+    format!(
+        "The test process was stopped by signal {} while it ran {test}. Nothing in the tests \
+         explains that, and they pass on the original file. This often means the machine was \
+         short of memory. Running the audit again can help",
+        signal_name(signal)
+    )
 }
 
 fn too_slow(running: Option<&str>, finished: usize, total: usize) -> String {
@@ -453,6 +475,19 @@ impl<P: Fn(Progress)> Board<P> {
 }
 
 /// Why a mutant has no outcome.
+/// For a note: how a process that was stopped from outside ended.
+pub(crate) fn stopped_by(signal: i32) -> String {
+    format!("stopped by signal {}", signal_name(signal))
+}
+
+pub(crate) fn stopped_note(signal: i32) -> String {
+    format!(
+        "In the first run the process of the tests was {}, so that part ran again. This often \
+         means the machine was short of memory.",
+        stopped_by(signal)
+    )
+}
+
 pub(crate) mod reason {
     pub const NO_TEST: &str = "no test that works by itself";
     pub const NO_RESULT: &str = "a test gave no result";

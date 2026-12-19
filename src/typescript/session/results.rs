@@ -163,6 +163,9 @@ pub struct FirstRun {
     /// The same for those that took too long, so nobody knows what they use.
     #[serde(default)]
     pub late_files: usize,
+    /// The signal that ended a process of the tests, when nothing in vitest sent it.
+    #[serde(default)]
+    pub signal: Option<i32>,
 }
 
 /// The tests for one mutant, in the order in which they run.
@@ -204,6 +207,7 @@ impl FirstRun {
             add_new(&mut first.notes, &part.notes);
             first.failed_files += part.failed_files;
             first.late_files += part.late_files;
+            first.signal = first.signal.or(part.signal);
         }
         first.note_unused();
         Some(first)
@@ -215,7 +219,8 @@ impl FirstRun {
         if failed + late > 0 {
             self.notes.push(format!(
                 "{} test files ran only to see whether they use this file, and are not used: \
-                 {failed} fail without any change and did not load it, and {late} took too long. \
+                 {failed} fail in the copy of the project and did not load it, and {late} did \
+                 not finish. \
                  If they matter, name the test files in the \"tests\" setting.",
                 failed + late
             ));
@@ -305,6 +310,9 @@ pub struct JobResult {
     pub unhandled: Vec<Failure>,
     /// Files whose process ended before they did.
     pub lost: Vec<Lost>,
+    /// As in `FirstRun`.
+    #[serde(default)]
+    pub signal: Option<i32>,
     pub outside: Outside,
     /// Whether anything came by the mutant that was switched on. A failure without that has
     /// another cause.
@@ -417,6 +425,7 @@ mod tests {
             notes: Vec::new(),
             failed_files: 0,
             late_files: 0,
+            signal: None,
         };
         let told = |id: u32| {
             let plan = first.plan(id);
@@ -466,7 +475,7 @@ mod tests {
         assert_eq!(joined.others, [PathBuf::from("a.js")]);
         assert_eq!(joined.notes.len(), 2, "{:?}", joined.notes);
         assert!(joined.notes[1].starts_with("7 test files"));
-        assert!(joined.notes[1].contains("3 fail") && joined.notes[1].contains("4 took"));
+        assert!(joined.notes[1].contains("3 fail") && joined.notes[1].contains("4 did"));
         let joined = FirstRun::joined(vec![part(0, 0, ""), part(0, 0, "")]).unwrap();
         assert_eq!(joined.notes, ["same"]);
         // Only one of them knows that a server has loaded the file.

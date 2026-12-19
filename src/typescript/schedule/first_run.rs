@@ -2,11 +2,13 @@
 
 use super::lane::Lane;
 use super::{Work, close_all};
-use crate::schedule::Failure;
 use crate::schedule::bounds::Halt;
 use crate::schedule::together::{TESTS_CLASH, join_all};
+use crate::schedule::{Failure, stopped_note};
 use crate::typescript::instrument::Instrumented;
-use crate::typescript::session::{Failure as Problem, FirstRun, SessionError, State, TestId};
+use crate::typescript::session::{
+    Failure as Problem, FirstRun, SessionError, State, TestId, signal_of,
+};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -123,16 +125,25 @@ async fn judge(
         Err(error) => {
             // Perhaps that is the work of the switches.
             let unchanged = Instrumented::unchanged(ctx.source);
-            let text = error.to_string();
-            if ctx.instrumented.is_type_checked() {
+            let mut text = error.to_string();
+            let signal = signal_in(&error);
+            if signal.is_none() && ctx.instrumented.is_type_checked() {
                 // `test_mutants` tries again without type checks, and that run finds out.
                 return Err(Failure::BrokenBySwitches { names: vec![text] });
             }
             let asked = asked(work);
             return Err(
                 match run(work, lane, asked.as_deref(), (0, 1), &unchanged, end).await? {
-                    Ok(_) => Failure::BrokenBySwitches { names: vec![text] },
-                    Err(_) => Failure::Runner { text },
+                    Ok(_) => match signal {
+                        Some(_) => broken(vec!["the tests".to_string()], signal),
+                        None => broken(vec![text], None),
+                    },
+                    Err(_) => {
+                        if signal.is_some() {
+                            text.push_str("\nThis often means the machine was short of memory.");
+                        }
+                        Failure::Runner { text }
+                    }
                 },
             );
         }
@@ -158,7 +169,7 @@ async fn judge(
             let still = Failed::of(&again).without(&own);
             let names = still.in_both(&suspects);
             if !names.is_empty() {
-                return Err(Failure::BrokenBySwitches { names });
+                return Err(broken(names, again.signal));
             }
             unreliable = suspects.names();
             unreliable.extend(still.names());
@@ -221,7 +232,39 @@ async fn judge(
     })
 }
 
+/// When a signal from outside stops it, it runs again, with a note.
 async fn run(
+    work: &Work<'_>,
+    lane: &mut Lane<'_>,
+    files: Option<&[PathBuf]>,
+    part: (usize, usize),
+    source: &Instrumented,
+    end: Instant,
+) -> Ran {
+    let ran = run_once(work, lane, files, part, source, end).await;
+    let signal = match &ran {
+        Ok(Ok(first)) => first.signal,
+        Ok(Err(error)) => signal_in(error),
+        Err(_) => None,
+    };
+    let Some(signal) = signal else {
+        return ran;
+    };
+    let mut again = run_once(work, lane, files, part, source, end).await;
+    if let Ok(Ok(first)) = &mut again {
+        first.notes.push(stopped_note(signal));
+    }
+    again
+}
+
+fn signal_in(error: &SessionError) -> Option<i32> {
+    match error {
+        SessionError::Ended { status, .. } => signal_of(status),
+        _ => None,
+    }
+}
+
+async fn run_once(
     work: &Work<'_>,
     lane: &mut Lane<'_>,
     files: Option<&[PathBuf]>,
@@ -237,6 +280,18 @@ async fn run(
         Ok(Err(None)) | Err(Halt::Deadline) => Err(Failure::TooSlowFor { runner }),
         Err(Halt::Memory) => Err(Failure::NotEnoughMemory { running: None }),
         Err(Halt::Failed(failure)) => Err(failure),
+    }
+}
+
+/// The project works with the file as it was, so the switches are at fault, unless a signal from
+/// outside explains it.
+fn broken(names: Vec<String>, signal: Option<i32>) -> Failure {
+    match signal {
+        Some(signal) => Failure::Stopped {
+            signal,
+            test: names.into_iter().next().unwrap_or_default(),
+        },
+        None => Failure::BrokenBySwitches { names },
     }
 }
 

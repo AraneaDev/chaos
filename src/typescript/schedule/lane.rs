@@ -7,7 +7,9 @@ use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use crate::schedule::Failure;
 use crate::schedule::bounds::{Halt, Run};
 use crate::typescript::instrument::Instrumented;
-use crate::typescript::session::{FirstRun, JobEnd, Options, Session, SessionError, TestId};
+use crate::typescript::session::{
+    FirstRun, JobEnd, Options, Session, SessionError, TestId, signal_of,
+};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -185,7 +187,23 @@ impl<'a> Lane<'a> {
     }
 
     /// Runs a job. The session it needs is started when it is not there.
-    pub async fn run(&mut self, job: Job<'_>) -> Result<Ran, Halt> {
+    ///
+    /// A mutant can stop its process with a signal, but so can a machine that is short of
+    /// memory, and then that says nothing. The same job in a new session ends the same way if
+    /// the mutant does it, and if not, only the second run counts.
+    pub async fn run(&mut self, mut job: Job<'_>) -> Result<Ran, Halt> {
+        let ran = self.run_once(job).await?;
+        if ran.end.signal().is_none() {
+            return Ok(ran);
+        }
+        if job.place == Where::Open {
+            job.place = Where::New;
+            job.limit += self.work.first_took();
+        }
+        self.run_once(job).await
+    }
+
+    async fn run_once(&mut self, job: Job<'_>) -> Result<Ran, Halt> {
         let active = job.mutant.filter(|_| job.from_start).unwrap_or(0);
         let start = self.open_for(active, job.place).await?;
         let took = Duration::ZERO;
@@ -193,9 +211,17 @@ impl<'a> Lane<'a> {
             Start::Ready => {}
             // With a mutant that the config loads this is what the mutant does.
             Start::Broken(
-                SessionError::Load(_) | SessionError::Ended { .. } | SessionError::Run(_),
+                ref error @ (SessionError::Load(_)
+                | SessionError::Ended { .. }
+                | SessionError::Run(_)),
             ) if active != 0 => {
-                let (status, finished) = ("the config does not load".to_string(), Vec::new());
+                let status = match error {
+                    SessionError::Ended { status, .. } if signal_of(status).is_some() => {
+                        status.clone()
+                    }
+                    _ => "the config does not load".to_string(),
+                };
+                let finished = Vec::new();
                 let end = JobEnd::Died { status, finished };
                 return Ok(Ran { end, took });
             }

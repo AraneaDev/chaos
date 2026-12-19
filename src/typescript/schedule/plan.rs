@@ -302,6 +302,7 @@ mod tests {
             notes: Vec::new(),
             failed_files: 0,
             late_files: 0,
+            signal: None,
         }
     }
 
@@ -356,6 +357,7 @@ mod tests {
             errors: Vec::new(),
             unhandled: Vec::new(),
             lost: Vec::new(),
+            signal: None,
             outside: Outside::default(),
             reached,
             starved: Duration::ZERO,
