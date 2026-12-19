@@ -454,6 +454,173 @@ fn a_default_export_keeps_its_name() {
     }
 }
 
+/// Node reads the names of `import { a } from './a.cjs'` from the text of the file, without
+/// running it. Here are the names that it finds, where `b` and `c` are those of the other files.
+#[test]
+fn node_finds_the_same_names_in_a_commonjs_file() {
+    let star = "Object.keys(_b).forEach(function (key) {\n  if (key === 'default' || key === '__esModule') return;\n  if (key in exports && exports[key] === _b[key]) return;\n  Object.defineProperty(exports, key, {\n    enumerable: true,\n    get: function () {\n      return _b[key];\n    }\n  });\n});";
+    let of_b = |source: &str| source.replace("LOOP", star);
+    let cases = [
+        ("module.exports = { x, 'y-z': x, z: _b.q, w };", "x y-z z"),
+        (
+            "'use strict';\nmodule.exports = {\n  x: f, // one\n  y: g,\n  z: 1 + 1,\n  w,\n};",
+            "x y",
+        ),
+        ("module.exports = { x: f(1), w };", "x"),
+        ("module.exports = { x: f , w };", "x"),
+        ("module.exports = { get x() { return 1; }, w };", "?"),
+        ("module.exports = { v, set x(a) { }, w };", "?"),
+        ("module.exports = { async x() { return 1; }, w };", "?"),
+        ("module.exports = { x() { return 1; }, w };", "x"),
+        (
+            "module.exports = { x, ...require('./b.cjs'), y, ...other, z, [w]: 1, v };",
+            "b x y z",
+        ),
+        ("module.exports = { ...require('./b.cjs').more, y };", "b"),
+        (
+            "if (f) module.exports = { x }; else module.exports = { y };",
+            "x y",
+        ),
+        ("a = module.exports = exports = { x };", ""),
+        (
+            "(function () { module.exports = { x, default: x }; })();",
+            "default x",
+        ),
+        ("module.exports = require('./b.cjs');", "b"),
+        (
+            "module.exports = require('./b.cjs');\nmodule.exports = require('./c.cjs')(1);",
+            "c",
+        ),
+        (
+            "module.exports = require('./b.cjs'); module.exports = f(1);",
+            "",
+        ),
+        ("module.exports = f ? { x } : { y };", ""),
+        (
+            "exports.x = exports['y-w'] = void 0; exports.x = a > 1; module.exports.z = () => 1;",
+            "x y-w z",
+        ),
+        (
+            "exports.x += 1; foo.exports.y = 1; 'exports.z = 1'; /* exports.w = 1 */",
+            "",
+        ),
+        (
+            "Object.defineProperty(exports, '__esModule', { value: true });\nexports.x = 1;",
+            "__esModule x",
+        ),
+        (
+            "Object.defineProperty(exports, 'x', { enumerable: true, value: 1 + 1 });",
+            "x",
+        ),
+        (
+            "Object.defineProperty(exports, 'x', { enumerable: true, get: function () { return b.x; } });",
+            "x",
+        ),
+        (
+            "Object.defineProperty(module.exports, 'x', { get() { return b; } });",
+            "x",
+        ),
+        (
+            "Object.defineProperty(exports, 'x', { get: function () { return b + 1; } });",
+            "",
+        ),
+        (
+            "exports.x = 1; exports.y = 1; Object.defineProperty(exports, 'x', { get: function () { return b + 1; } });",
+            "?",
+        ),
+        (
+            "Object.defineProperty(exports, 'x', { configurable: true, value: 1 });",
+            "",
+        ),
+        ("var _b = require('./b.cjs');\nLOOP\nexports.x = 1;", "b x"),
+        (
+            "const _b = _interopRequireWildcard(require('./b.cjs'));\nLOOP",
+            "b",
+        ),
+        ("var _b = other(require('./b.cjs'));\nLOOP", ""),
+        ("const _b = require('./b.cjs');\nif (f) { LOOP }", ""),
+        (
+            "var _b = require('./b.cjs');\nObject.keys(_b).forEach(function (k) { if (k !== 'default' && !exports.hasOwnProperty(k)) exports[k] = _b[k]; });",
+            "b",
+        ),
+        (
+            "var _b = require('./b.cjs');\nObject.keys(_b).forEach(function (k) { if (k !== 'default' && !Object.prototype.hasOwnProperty.call(exports, k)) exports[k] = _b[k]; });",
+            "b",
+        ),
+        (
+            "var _b = require('./b.cjs');\nObject.keys(_b).forEach(function (k) { if (k !== 'other') exports[k] = _b[k]; });",
+            "",
+        ),
+        (
+            "__exportStar(require('./b.cjs'), exports); tslib_1.__exportStar(require('./c.cjs'), exports);",
+            "b c",
+        ),
+        ("f(__exportStar(require('./b.cjs'), exports));", ""),
+        (
+            "__exportStar(require('./b.cjs'), exports); module.exports = { x };",
+            "x",
+        ),
+        ("0 && (module.exports = { x, y });", "x y"),
+        (
+            "const t = `${exports.x = 1} exports.y = 1`, r = /exports.z = 1/;",
+            "x",
+        ),
+    ];
+    let folder = TempDir::new().unwrap();
+    for name in ["b", "c"] {
+        let source = format!("exports.{name} = 1;");
+        std::fs::write(folder.path().join(format!("{name}.cjs")), source).unwrap();
+    }
+    for (index, (source, _)) in cases.iter().enumerate() {
+        let source = of_b(source);
+        let mut versions = vec![source.clone()];
+        for strings in [false, true] {
+            let options = FindOptions {
+                strings,
+                ..FindOptions::default()
+            };
+            let path = Path::new("a.cjs");
+            let found = find_mutants(&source, path, &options).unwrap();
+            let made = instrument(&source, path, &found, "tok").unwrap();
+            assert_eq!(made.source.lines().count(), source.lines().count());
+            versions.push(made.source);
+        }
+        for (version, text) in versions.iter().enumerate() {
+            // It is read to the end, and nothing of it runs.
+            let file = folder.path().join(format!("{index}-{version}.cjs"));
+            std::fs::write(file, format!("return;{text}")).unwrap();
+        }
+    }
+    let main = "const found = [];
+        for (let i = 0; i < COUNT; i++) found.push(await Promise.all([0, 1, 2].map(async (v) =>
+            Object.keys(await import(`./${i}-${v}.cjs`)).filter((k) => k !== 'module.exports').sort().join(' '))));
+        console.log(JSON.stringify(found));";
+    let main = main.replace("COUNT", &cases.len().to_string());
+    std::fs::write(folder.path().join("m.mjs"), main).unwrap();
+    let output = node(folder.path(), &["m.mjs"]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{error}");
+    let found: Vec<[String; 3]> = serde_json::from_slice(&output.stdout).unwrap();
+    let mut wrong = Vec::new();
+    for ((source, names), found) in cases.iter().zip(&found) {
+        let mut names: Vec<&str> = names.split(' ').chain(["default"]).collect();
+        names.retain(|name| !name.is_empty());
+        names.sort_unstable();
+        names.dedup();
+        let names = names.join(" ");
+        // What versions of Node do not agree on only has to be the same.
+        let names = if names.contains('?') {
+            &found[0]
+        } else {
+            &names
+        };
+        if found.iter().any(|found| found != names) {
+            wrong.push(format!("{source}\n  {names}\n  {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// As jest does it: the test and the file have a global scope that is not the one of the
 /// process, and the helper of the process is put into it.
 #[test]

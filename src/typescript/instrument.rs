@@ -4,6 +4,7 @@
 //! text put in, so everything that was there stays, on the line where it was. Nothing that is
 //! put in has a line end.
 
+mod exports;
 mod one_line;
 mod places;
 
@@ -13,6 +14,7 @@ use crate::find::Found;
 use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
 pub use crate::python::instrument::LeftOut;
 use crate::stack::on_stack;
+use exports::Exports;
 use one_line::{keep_division, needs_brackets, one_line};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
@@ -271,8 +273,17 @@ impl Frame {
             None => Edit::at(start, Layer::Frame, opening),
         };
         // A declaration gives a script no value of its own, so it keeps the one it had.
-        let closing = format!(";var {0}loaded={0}helper().end();", names.0);
+        let exports = Exports::of(source, program);
+        let seen = exports.written();
+        let seen = seen.map_or(String::new(), |seen| format!(",{}names={seen}", names.0));
+        let closing = format!(";var {0}loaded={0}helper().end(){seen};", names.0);
         let end = (program.body.last()).map_or(opening.span.end, |s| s.span().end as usize);
+        edits.extend(exports.defined_on.iter().map(|&(start, end)| Edit {
+            span: Span { start, end },
+            layer: Layer::Expression,
+            open: "(".to_string(),
+            close: ")".to_string(),
+        }));
         edits.push(opening);
         edits.push(Edit::at(end, Layer::End, closing));
         Frame {
