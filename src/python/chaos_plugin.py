@@ -546,9 +546,10 @@ def _report_ended_jobs():
         left = _end_group(pid, number)
         code = os.waitstatus_to_exitcode(status)
         if code < 0:
+            name = ""
             with contextlib.suppress(ValueError):
-                code = signal.Signals(-code).name
-            _send_exit(number, f"stopped by signal {code}", left)
+                name = f" ({signal.Signals(-code).name})"
+            _send_exit(number, f"stopped by signal {-code}{name}", left)
         else:
             _send_exit(number, f"ended early with exit code {code}", left)
 

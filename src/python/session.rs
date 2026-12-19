@@ -169,6 +169,15 @@ pub struct Unfinished {
     pub finished: Vec<TestResult>,
     /// As in `JobResult`, for the finished tests.
     pub lost_process: bool,
+    /// The number of the signal that ended the process, when it was one.
+    pub signal: Option<i32>,
+}
+
+/// The number of the signal in the status that the plugin gives to a process that was
+/// stopped by one: `stopped by signal 15 (SIGTERM)`.
+pub fn signal_of(status: &str) -> Option<i32> {
+    let number = status.strip_prefix("stopped by signal ")?;
+    number.split(' ').next()?.parse().ok()
 }
 
 pub struct Session {

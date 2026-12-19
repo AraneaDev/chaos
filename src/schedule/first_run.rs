@@ -7,7 +7,7 @@ use super::{Failure, reason};
 use crate::mutant::Outcome;
 use crate::python::instrument::Instrumented;
 use crate::python::session::{Job, JobResult};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,8 @@ pub struct Seen {
     pub files_used: usize,
     /// Files that pytest cannot load, after a fallback.
     pub files_skipped: usize,
+    /// Tests whose process was stopped by a signal when they ran alone, and which one.
+    stopped: BTreeMap<String, i32>,
     all_rings_ran: bool,
 }
 
@@ -138,12 +140,17 @@ pub async fn run_alone(
     id: &str,
     limit: Duration,
 ) -> Result<Alone, Halt> {
-    let end = lane.run(plain_job(vec![id.to_string()]), limit).await?;
+    let end = lane
+        .run_twice_if_stopped(plain_job(vec![id.to_string()]), limit)
+        .await?;
     let mut result = match end {
         Ended::Done(result) => result,
         Ended::TimedOut(_) => return Ok(Alone::TimedOut),
         Ended::Died(at) => {
             seen.lost |= at.lost_process;
+            if let Some(signal) = at.signal {
+                seen.stopped.insert(id.to_string(), signal);
+            }
             return Ok(Alone::Failed {
                 reached: Vec::new(),
             });
@@ -322,8 +329,18 @@ async fn settle(
         .cloned()
         .collect();
     let usual = trial::limit(seen.tests.iter().map(|m| m.test.millis).sum());
-    let together = lane.run(plain_job(all.clone()), left.max(usual)).await;
+    let together = lane
+        .run_twice_if_stopped(plain_job(all.clone()), left.max(usual))
+        .await;
     let together = or_at_limit(together, Ended::TimedOut(None))?;
+    let mut stopped_together = None;
+    if let Ended::Died(at) = &together
+        && let (Some(signal), Some(id)) = (at.signal, all.get(at.finished.len()))
+    {
+        // The test that was running is the one after those that had ended.
+        seen.stopped.insert(id.clone(), signal);
+        stopped_together = Some((id.clone(), signal));
+    }
     if let Ended::Done(result) = &together {
         seen.note(result, env.ctx.token);
         seen.unreliably_reached.extend(&result.loading);
@@ -333,18 +350,23 @@ async fn settle(
     let mut still_failing = Vec::new();
     for (id, reached) in failing {
         match results.iter().find(|test| test.id == id && test.passed) {
-            Some(test) => {
+            // A process that a signal ended says nothing about the order of the tests.
+            Some(test) if !seen.stopped.contains_key(&id) => {
                 seen.unreliably_reached.extend(reached);
                 seen.unreliably_reached.extend(&test.reached);
                 seen.unreliable.push(id);
             }
-            None => still_failing.push(id),
+            _ => still_failing.push(id),
         }
     }
     if still_failing.is_empty() {
         return Ok(());
     }
-    Err(blame(env, lane, still_failing, &all).await)
+    let stopped = still_failing
+        .iter()
+        .find_map(|id| Some((id.clone(), *seen.stopped.get(id)?)))
+        .or(stopped_together);
+    Err(blame(env, lane, still_failing, &all, stopped).await)
 }
 
 /// Pytest cannot load `files`. Loads them with the file as it was, to know whether they or
@@ -406,6 +428,7 @@ async fn blame(
     lane: &mut Lane<'_>,
     failing: Vec<String>,
     all: &[String],
+    stopped: Option<(String, i32)>,
 ) -> Failure {
     // The unchanged file takes the place of the one this session reads.
     lane.close().await;
@@ -421,7 +444,11 @@ async fn blame(
             output: String::new(),
         },
         Err(Halt::Failed(failure)) => failure,
-        Ok((names, _)) if names.is_empty() => Failure::BrokenByChaos { names: failing },
+        // A process that was stopped from outside, and tests that pass on the original.
+        Ok((names, _)) if names.is_empty() => match stopped {
+            Some((test, signal)) => Failure::Stopped { signal, test },
+            None => Failure::BrokenByChaos { names: failing },
+        },
         Ok((names, output)) => Failure::TestsFail { names, output },
     }
 }
@@ -452,7 +479,7 @@ async fn failing_in(
     let mut output = String::new();
     for id in failing {
         let end = lane
-            .run(plain_job(vec![id.clone()]), env.left() / 2)
+            .run_twice_if_stopped(plain_job(vec![id.clone()]), env.left() / 2)
             .await?;
         let results = end.results();
         if !results.iter().any(|test| test.passed) {
@@ -464,7 +491,9 @@ async fn failing_in(
         }
     }
     if !alone.is_empty() {
-        let end = lane.run(plain_job(all), env.left() / 2).await?;
+        let end = lane
+            .run_twice_if_stopped(plain_job(all), env.left() / 2)
+            .await?;
         let results = end.results();
         alone.retain(|id| !results.iter().any(|test| test.passed && test.id == *id));
     }

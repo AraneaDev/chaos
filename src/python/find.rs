@@ -10,6 +10,7 @@ pub use crate::find::{FindError, FindOptions, Found, SyntaxFailure};
 use crate::find::{LineStarts, line_starts, normalise, numbered};
 use crate::mutant::{Mutant, Mutator, Place, RAISES, Skipped, Span};
 use crate::stack::on_stack;
+use ruff_python_ast::comparable::ComparableStmt;
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
@@ -40,7 +41,86 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, SyntaxFailure> 
     let mut finder = Finder::new(source, parsed.tokens(), options);
     finder.bound = Bindings::of(parsed.suite());
     finder.visit_body(parsed.suite());
-    Ok(finder.finish())
+    let mut found = finder.finish();
+    put_in_brackets(source, parsed.suite(), &mut found.mutants);
+    Ok(found)
+}
+
+/// The ranges of all statements, the outer ones first.
+struct Statements(Vec<TextRange>);
+
+impl<'a> Visitor<'a> for Statements {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        self.0.push(stmt.range());
+        visitor::walk_stmt(self, stmt);
+    }
+}
+
+/// A name, or names with dots: it reads the same wherever it stands.
+fn is_a_name(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+}
+
+/// The replacement is shown as the text that goes into the place of the original, and a
+/// switch puts it there in brackets. Typed without them it can be another expression, such as
+/// `90 - 1` for the `90` of `90 * 86400`. Then it gets them in the report too.
+///
+/// This asks the parser, with the statement around the span, and not the rules of
+/// precedence, which differ at every place an expression can stand.
+fn put_in_brackets(source: &str, suite: &[Stmt], mutants: &mut [Mutant]) {
+    let mut statements = Statements(Vec::new());
+    statements.visit_body(suite);
+    for mutant in mutants {
+        let typed = mutant.place == Place::Expression && mutant.written.is_none();
+        if !typed || mutant.mutator == Mutator::Call || is_a_name(&mutant.replacement) {
+            continue;
+        }
+        let (start, end) = (mutant.span.start, mutant.span.end);
+        let around = statements
+            .0
+            .iter()
+            .filter(|range| range.start().to_usize() <= start && end <= range.end().to_usize())
+            .min_by_key(|range| range.len());
+        let Some(around) = around else {
+            continue;
+        };
+        if reads_other_than_tested(source, around, mutant) {
+            mutant.replacement = format!("({})", mutant.replacement);
+        }
+    }
+}
+
+/// Whether the statement is another one with the replacement typed over the span than with
+/// the replacement in brackets. When one of them is not valid Python, nothing is changed.
+fn reads_other_than_tested(source: &str, around: &TextRange, mutant: &Mutant) -> bool {
+    let (from, to) = (around.start().to_usize(), around.end().to_usize());
+    let column = from - source[..from].rfind('\n').map_or(0, |at| at + 1);
+    // The first line has the indentation that it had, or an `else` would not match it.
+    let head = if column == 0 {
+        String::new()
+    } else {
+        format!("if 1:\n{}", " ".repeat(column))
+    };
+    let window = |text: &str| {
+        let (start, end) = (mutant.span.start, mutant.span.end);
+        format!("{head}{}{text}{}\n", &source[from..start], &source[end..to])
+    };
+    let read = |text: &str| {
+        let parsed = crate::python::parse::parse(&window(text)).ok()?;
+        let tree: Vec<_> = parsed.suite().iter().map(ComparableStmt::from).collect();
+        Some(format!("{tree:?}"))
+    };
+    match (
+        read(&mutant.replacement),
+        read(&format!("({})", mutant.replacement)),
+    ) {
+        (Some(typed), Some(tested)) => typed != tested,
+        // It does not parse typed, but does in brackets.
+        (None, Some(_)) => true,
+        _ => false,
+    }
 }
 
 const DEBUG_FIELD: &str = "f-string debug field (`{x=}`)";
@@ -1366,9 +1446,13 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 self.loop_bodies(&node.body, &node.orelse);
             }
             Stmt::For(node) => {
-                if !is_empty_sequence(&node.iter) {
+                // An empty tuple in an `async for` already fails, and `[]` makes it fail with
+                // the name of the other type in its message.
+                let in_other_way =
+                    node.is_async && matches!(&*node.iter, Expr::Tuple(t) if t.elts.is_empty());
+                if !is_empty_sequence(&node.iter) || in_other_way {
                     let range = node.iter.range();
-                    if node.is_async {
+                    if node.is_async && !in_other_way {
                         let (shown, written) = (NO_ITEMS_SHOWN, NO_ITEMS);
                         let (shown, written) = (shown.to_string(), Some(written.to_string()));
                         self.emit_written(Mutator::Loop, range, shown, written);
@@ -2172,7 +2256,7 @@ mod tests {
             &[
                 ("a ** b ** c", "a * b ** c"),
                 ("a ** b ** c", "a ** b * c"),
-                ("b ** c", "b * c"),
+                ("b ** c", "(b * c)"),
             ],
         );
         has("x = -a * b\n", Arithmetic, &[("-a * b", "-a ** b")]);
@@ -2186,11 +2270,11 @@ mod tests {
             &[("a | b | c", "a | b & c"), ("a | b | c", "(a | b) & c")],
         );
         // Also where it means the same for numbers, as a class decides that itself.
-        let both = [("a * b ** c", "a * b * c"), ("b ** c", "b * c")];
+        let both = [("a * b ** c", "a * b * c"), ("b ** c", "(b * c)")];
         has("x = a * b ** c\n", Arithmetic, &both);
-        let both = [("-a ** b", "-a * b"), ("a ** b", "a * b")];
+        let both = [("-a ** b", "-a * b"), ("a ** b", "(a * b)")];
         has("x = -a ** b\n", Arithmetic, &both);
-        let both = [("a | b & c", "a & (b & c)"), ("b & c", "b | c")];
+        let both = [("a | b & c", "a & (b & c)"), ("b & c", "(b | c)")];
         has("x = a | b & c\n", Arithmetic, &both);
     }
     #[test]
@@ -2518,8 +2602,9 @@ mod tests {
                 ("a and b and c or d", "a and b or c or d"),
             ],
         );
-        // At the end it makes no difference, and brackets are there as they are typed.
-        has("x = a or b and c\n", Logic, &[("b and c", "b or c")]);
+        // At the end it makes no difference to the result, but `a or b or c` is not the tree
+        // that is tested, `a or (b or c)`.
+        has("x = a or b and c\n", Logic, &[("b and c", "(b or c)")]);
         has("x = (a and b) or c\n", Logic, &[("a and b", "a or b")]);
         // Each operand is looked into once.
         let src = "x = (d and e) and f(g and h) or c\n";
@@ -2678,6 +2763,13 @@ mod tests {
             .flat_map(|n| [format!("{n} + 1"), format!("{n} - 1")])
             .collect()
     }
+    /// `both`, for numbers that stand in an operation, so that the changes need brackets.
+    fn braced(numbers: &[&str]) -> Vec<String> {
+        numbers
+            .iter()
+            .flat_map(|n| [format!("({n} + 1)"), format!("({n} - 1)")])
+            .collect()
+    }
     /// `both`, with the number itself.
     fn both_pairs(numbers: &[&str]) -> Vec<(String, String)> {
         numbers
@@ -2700,14 +2792,17 @@ mod tests {
         let src = "x = 1\ny = 2 * 3\nz += 4\nw: int = 5\na[6] = b\n";
         assert_eq!(
             replacements(src, Number),
-            both(&["1", "2", "3", "4", "5", "6"])
+            [both(&["1"]), braced(&["2", "3"]), both(&["4", "5", "6"])].concat()
         );
     }
     #[test]
     fn numbers_in_subscripts_and_slices() {
         // The callee of a call is not an argument, so only the subscript reaches these.
         let src = "items[0].strip()\ndel rows[1:-2:3]\n";
-        assert_eq!(pairs(src, Number), both_pairs(&["0", "1", "2", "3"]));
+        let mut expected = both_pairs(&["0", "1"]);
+        expected.extend(braced(&["2"]).into_iter().map(|r| pair("2", &r)));
+        expected.extend(both_pairs(&["3"]));
+        assert_eq!(pairs(src, Number), expected);
     }
     #[test]
     fn numbers_in_collection_literals() {
@@ -2729,7 +2824,7 @@ mod tests {
         let src = "def f(a):\n    if a % 2:\n        pass\n    while a & 4:\n        a -= 1\n    yield 5\n    g = lambda: 6\n    print(8)\n";
         assert_eq!(
             replacements(src, Number),
-            both(&["2", "4", "1", "5", "6", "8"])
+            [braced(&["2"]), both(&["4", "1", "5", "6", "8"])].concat()
         );
     }
     #[test]
@@ -2774,7 +2869,7 @@ mod tests {
         let src = "y = not 1\nif a and (b or -1):\n    pass\nif a or 1.0:\n    pass\nif a or 0.5:\n    pass\nmatch e:\n    case _ if 1:\n        pass\n";
         assert_eq!(
             replacements(src, Number),
-            ["1 - 1", "1 - 1", "1.0 - 1", "1 - 1"]
+            ["1 - 1", "(1 - 1)", "1.0 - 1", "1 - 1"]
         );
     }
     #[test]
@@ -2833,7 +2928,7 @@ mod tests {
         );
         assert_eq!(
             replacements("def f(a=-9007199254740992.0):\n    return a\n", Number),
-            ["9007199254740992.0 - 1"]
+            ["(9007199254740992.0 - 1)"]
         );
         // A whole number has no such limit.
         assert_eq!(replacements("x = 100000000000000000000\n", Number).len(), 2);
@@ -2844,7 +2939,7 @@ mod tests {
         // `-(1.0 - 1)` is -0.0, and `-1.0 + 1` is 0.0.
         assert_eq!(
             replacements("def f(a=-1.0):\n    pass\n", Number),
-            both(&["1.0"])
+            ["(1.0 + 1)", "(1.0 - 1)"]
         );
         let whole = replacements("def f(a=-1):\n    pass\n", Number);
         assert_eq!(whole, both(&["-1"]));
@@ -2878,7 +2973,7 @@ mod tests {
             .filter(|m| m.mutator == Number)
             .map(|m| m.replacement)
             .collect();
-        assert_eq!(found, ["1 - 1", "1 - 1", "1.0 - 1", "1 - 1", "1 - 1"]);
+        assert_eq!(found, ["1 - 1", "1 - 1", "1.0 - 1", "(1 - 1)", "1 - 1"]);
     }
     #[test]
     fn numbers_in_a_match_pattern_are_skipped_with_a_reason() {
@@ -2913,7 +3008,7 @@ mod tests {
     fn numbers_nested_in_a_return_expression_count() {
         assert_eq!(
             replacements("def f(a):\n    return a * 2\n", Number),
-            both(&["2"])
+            braced(&["2"])
         );
     }
 
@@ -2937,6 +3032,17 @@ mod tests {
         assert_eq!(written, [("no items", "_chaos_rt.NO_ITEMS"), ("[]", "[]")]);
         let src = src.replace("in a:", "in []:");
         assert!(none(&src, Loop), "{:?}", of(&src, Loop));
+    }
+    #[test]
+    fn an_async_loop_over_an_empty_tuple_fails_in_another_way_with_a_list() {
+        // Both raise a TypeError, whose message names the type. Cosmic-ray makes this one.
+        let src = "async def f(a):\n    async for x in ():\n        pass\n";
+        let got = of(src, Loop);
+        let written: Vec<_> = got.iter().map(|m| (&*m.replacement, m.code())).collect();
+        assert_eq!(written, [("[]", "[]")]);
+        // Over nothing in a loop that is not async, a tuple and a list are the same.
+        let src = "async def f(a):\n    for x in ():\n        pass\n";
+        assert!(none(src, Loop), "{:?}", of(src, Loop));
     }
     #[test]
     fn comprehensions_and_empty_loops_are_left_alone() {
@@ -3110,22 +3216,22 @@ mod tests {
         has(
             "y = -a * b < c\n",
             Sign,
-            &[("-a", "not a"), ("-a * b < c", "not a * b < c")],
+            &[("-a", "(not a)"), ("-a * b < c", "not a * b < c")],
         );
         // It cannot stand behind an operator, and brackets keep it in.
         let src = "y = a * -b < c\nz = (-a) * b\nw = a < -b * c\nv = -f(-a * b, d) and e\n";
         let nots: Vec<_> = (pairs(src, Sign).into_iter())
-            .filter(|(_, replacement)| replacement.starts_with("not"))
+            .filter(|(_, replacement)| replacement.trim_start_matches('(').starts_with("not"))
             .collect();
         assert_eq!(
             nots,
             [
-                pair("-b", "not b"),
+                pair("-b", "(not b)"),
                 pair("-a", "not a"),
-                pair("-b", "not b"),
+                pair("-b", "(not b)"),
                 pair("-f(-a * b, d)", "not f(-a * b, d)"),
                 pair("-a * b", "not a * b"),
-                pair("-a", "not a"),
+                pair("-a", "(not a)"),
             ]
         );
     }
@@ -3517,6 +3623,109 @@ mod tests {
             );
         }
     }
+    /// Whether the file, with the replacement typed over the span, is the same program as the
+    /// one that is tested: the original where the replacement goes in brackets.
+    fn reads_the_same(src: &str, m: &Mutant) -> bool {
+        use ruff_python_ast::comparable::ComparableStmt;
+        let put = |text: &str| format!("{}{}{}", &src[..m.span.start], text, &src[m.span.end..]);
+        let typed = ruff_python_parser::parse_module(&put(&m.replacement));
+        let tested = ruff_python_parser::parse_module(&put(&format!("({})", m.code())));
+        let (Ok(typed), Ok(tested)) = (typed, tested) else {
+            return false;
+        };
+        let tree = |parsed: &ruff_python_parser::Parsed<ruff_python_ast::ModModule>| {
+            let tree: Vec<_> = parsed.suite().iter().map(ComparableStmt::from).collect();
+            format!("{tree:?}")
+        };
+        tree(&typed) == tree(&tested)
+    }
+
+    fn every_expression_that_is_typed_reads_the_same(src: &str) {
+        let options = FindOptions {
+            strings: true,
+            ..FindOptions::default()
+        };
+        let Ok(found) = find_mutants(src, &options) else {
+            return;
+        };
+        for m in &found.mutants {
+            let typed = m.place == Place::Expression && m.written.is_none();
+            if typed && m.mutator != Mutator::Call {
+                assert!(
+                    reads_the_same(src, m),
+                    "{} -> {} at {}:{}\n{src}",
+                    m.original,
+                    m.replacement,
+                    m.line,
+                    m.column
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_replacement_that_would_be_read_in_another_way_has_brackets() {
+        let numbers = replacements("X = 90 * 86400\n", Number);
+        assert!(numbers.contains(&"(90 - 1)".to_string()), "{numbers:?}");
+        assert!(numbers.contains(&"(86400 + 1)".to_string()), "{numbers:?}");
+        // Alone it reads the same, so it has none.
+        assert_eq!(replacements("X = 90\n", Number), ["90 + 1", "90 - 1"]);
+        let src = "y = a ** 2\nz = -a\nw = a.real\nv = [a, b][0]\nf(a if b else c)\n";
+        every_expression_that_is_typed_reads_the_same(src);
+    }
+
+    #[test]
+    fn what_is_typed_reads_the_same_as_what_is_tested_in_every_kind_of_place() {
+        for src in [
+            "def f(a, b=1 + 2, *c, d=3, **e):\n    return a * 3 - b ** 2\n",
+            "x = a if b else c\ny = not a and b or c\nz = a < b < c\n",
+            "x = [i * 2 for i in r if i > 1 and i < 9]\ny = {k: v + 1 for k, v in d.items()}\n",
+            "x = a[1:2, ::3]\ny = lambda q=1: q * 2\nz = (yield_ := 5) * 2\n",
+            "print(a, *b, c=d + 1, **e)\nf(x for x in y if x > 0)\n",
+            "async def f(a):\n    await g(a * 2)\n    async for i in a: pass\n    return -a ** 2\n",
+            "x = f'{a * 2}' + f'{b!r:>{w + 1}}'\ny = 1 .real + 2.5.real\n",
+            "if a == 1 or b != 2:\n    pass\nelif c > 3:\n    pass\nwhile d < 4: d += 1\n",
+            "with open(a + b) as f, g(c) as h:\n    pass\nfor i in range(10 * 2): pass\n",
+            "class A(B, metaclass=M):\n    x: int = 5 * 5\n    def m(self) -> int: return self.x ** 2\n",
+            "match a:\n    case 1 | 2 if b > 3:\n        pass\n    case [x, y]:\n        pass\n",
+            "try:\n    pass\nexcept (A, B) as e:\n    raise C(1 + 2) from e\nassert a == b, 'x' + 'y'\n",
+            "x = a; y = b * 2; z = c if d else e\ndel a[0], b\nglobal_ = 1 << 3 | 4 & 5 ^ 6\n",
+            "x = 'a' 'b' % c\ny = b'a' + b'b'\nz = a @ b // c % d\nw = ~a + -b\n",
+        ] {
+            every_expression_that_is_typed_reads_the_same(src);
+        }
+    }
+
+    #[test]
+    fn what_is_typed_reads_the_same_as_what_is_tested_in_the_files_of_the_tests() {
+        fn visit(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    visit(&path, files);
+                } else if path.extension().is_some_and(|e| e == "py") {
+                    files.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        for dir in ["tests", "bench", "src/python"] {
+            visit(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir),
+                &mut files,
+            );
+        }
+        assert!(files.len() > 20, "{}", files.len());
+        files.sort();
+        for file in files {
+            let src = std::fs::read_to_string(&file).unwrap_or_default();
+            // Each replacement parses the whole file twice.
+            if src.len() <= 6000 {
+                every_expression_that_is_typed_reads_the_same(&src);
+            }
+        }
+    }
+
     #[test]
     fn syntax_error_carries_a_message() {
         let Err(FindError::Syntax(e)) = find("def f(:\n") else {
@@ -3974,7 +4183,10 @@ mod tests {
             "def f(a=None, b=True, c='x', d=1 + 2, e=(3), g=[1], h=len(x), i=-x):\n    pass\n";
         // `(3)` is still the number 3. The numbers of `1 + 2` and `[1]` are numbers in
         // an expression, not a default value by themselves.
-        assert_eq!(default_pairs(src), both_pairs(&["1", "2", "3", "1"]));
+        let mut expected = both_pairs(&["1"]);
+        expected.extend(braced(&["2"]).into_iter().map(|r| pair("2", &r)));
+        expected.extend(both_pairs(&["3", "1"]));
+        assert_eq!(default_pairs(src), expected);
         let defaults: Vec<bool> = with_defaults(src).iter().map(|m| m.default_value).collect();
         assert_eq!(
             defaults,

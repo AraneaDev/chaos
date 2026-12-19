@@ -129,12 +129,12 @@ class Simplifier(ast.NodeTransformer):
         return node
 
     def visit_For(self, node):
+        """Over nothing, a tuple and a list do the same. An `async for` over either fails with
+        a TypeError, whose message names the type, so there they are two things."""
         self.generic_visit(node)
         if isinstance(node.iter, ast.Tuple) and not node.iter.elts:
             node.iter = ast.List([], ast.Load())
         return node
-
-    visit_AsyncFor = visit_For
 
     def visit_UnaryOp(self, node):
         self.generic_visit(node)
@@ -506,6 +506,8 @@ def chaos_list(chaos, file):
 
 # Which kinds of Chaos make the changes of an operator of cosmic-ray.
 KINDS = {
+    # The first that fits counts. `{**a}` has no power in it, but cosmic-ray sees one.
+    "ReplaceBinaryOperator_Pow_": {"arithmetic", "collection"},
     "ReplaceBinaryOperator": {"arithmetic"},
     "ReplaceUnaryOperator": {"sign", "logic"},
     "ReplaceComparisonOperator": {"boundary", "equality"},

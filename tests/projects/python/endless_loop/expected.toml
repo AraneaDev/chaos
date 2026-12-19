@@ -179,7 +179,7 @@ outcome = "killed"
 file = "countdown.py"
 line = 3
 mutator = "number"
-replacement = "1 + 1"
+replacement = "(1 + 1)"
 outcome = "timed_out"
 
 # n stays 3 and never reaches 0
@@ -187,5 +187,5 @@ outcome = "timed_out"
 file = "countdown.py"
 line = 3
 mutator = "number"
-replacement = "1 - 1"
+replacement = "(1 - 1)"
 outcome = "timed_out"

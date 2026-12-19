@@ -93,7 +93,7 @@ outcome = "killed"
 file = "core.py"
 line = 2
 mutator = "number"
-replacement = "2 + 1"
+replacement = "(2 + 1)"
 outcome = "killed"
 
 # double(3) is 3, not 6
@@ -101,7 +101,7 @@ outcome = "killed"
 file = "core.py"
 line = 2
 mutator = "number"
-replacement = "2 - 1"
+replacement = "(2 - 1)"
 outcome = "killed"
 
 [[mutant]]
@@ -213,7 +213,7 @@ reason = "not reached by the tests that were run, and there was no time for the 
 file = "core.py"
 line = 6
 mutator = "number"
-replacement = "3 + 1"
+replacement = "(3 + 1)"
 outcome = "not_measured"
 reason = "not reached by the tests that were run, and there was no time for the others"
 
@@ -222,7 +222,7 @@ reason = "not reached by the tests that were run, and there was no time for the 
 file = "core.py"
 line = 6
 mutator = "number"
-replacement = "3 - 1"
+replacement = "(3 - 1)"
 outcome = "not_measured"
 reason = "not reached by the tests that were run, and there was no time for the others"
 

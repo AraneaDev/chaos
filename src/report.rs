@@ -1459,8 +1459,10 @@ Survived, worst first (10 of 10 places):
             .collect();
         // Two numbers on one line are two places, with two changes each.
         assert_eq!(numbers.len(), 2);
+        // Only the second one needs brackets: `5 + 5 + 1` is not `5 + (5 + 1)`.
+        let shown: Vec<&Vec<String>> = numbers.iter().map(|s| &s.replacements).collect();
+        assert_eq!(shown, [&["5 + 1", "5 - 1"], &["(5 + 1)", "(5 - 1)"]]);
         for entry in &numbers {
-            assert_eq!(entry.replacements, ["5 + 1", "5 - 1"]);
             assert_eq!(entry.hints, [hint(Mutator::Number)]);
         }
         // Every mutant still counts, one by one.

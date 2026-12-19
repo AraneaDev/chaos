@@ -31,6 +31,10 @@ static AT_ONCE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 /// may take half of it.
 const PLENTY: u64 = 1800;
 
+/// For a test whose subject may break by never ending: it would then use all of `PLENTY`.
+/// Five minutes is still far more than these need.
+const FIVE_MINUTES: u64 = 300;
+
 /// Only the outcome, for `expected.toml`.
 fn word(outcome: &Outcome) -> &'static str {
     match outcome {
@@ -288,8 +292,13 @@ impl Sample {
 
     /// With this many workers, and the memory that the machine has.
     async fn audit_by(&self, file: &str, workers: usize) -> Audit {
+        self.audit_by_within(file, workers, PLENTY).await
+    }
+
+    async fn audit_by_within(&self, file: &str, workers: usize, seconds: u64) -> Audit {
         let run = Run {
             workers: Some(workers),
+            seconds,
             ..Run::default()
         };
         self.audit_as(file, run).await
@@ -513,7 +522,8 @@ async fn killed_survived_and_not_reached() {
 
 #[tokio::test]
 async fn endless_loop_times_out() {
-    let audit = Sample::copy_of("endless_loop").audit("countdown.py").await;
+    let sample = Sample::copy_of("endless_loop");
+    let audit = sample.audit_within("countdown.py", FIVE_MINUTES).await;
     audit.assert_expected("endless_loop", "countdown.py");
 }
 
@@ -777,7 +787,7 @@ async fn job_that_is_slow_to_end_is_still_timed_out() {
          def slowly(*job):\n    left = end_group(*job)\n    time.sleep(1.8)\n    \
          return left\n\nchaos_plugin._end_group = slowly\n",
     );
-    let audit = sample.audit("price.py").await;
+    let audit = sample.audit_within("price.py", FIVE_MINUTES).await;
     assert!(audit.all_are("timed out"), "{:#?}", audit.words());
 }
 
@@ -1025,6 +1035,43 @@ async fn spoils_only_itself(signal: &str) {
     assert_eq!(word(audit.of("a + b", "a - b")), "killed");
 }
 
+/// A test that stops its own process with `signal` when the mutant is active, as long as
+/// fewer than `times` marks are in `marks`. That is what the machine does with a process that
+/// takes too much memory.
+fn stopped_by_the_machine(signal: &str, marks: &Path, times: usize) -> Sample {
+    let mut sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        &format!(
+            "import os, signal\nfrom price import total\n\n\
+             def test_total():\n    if total(1, 2) != 3:\n        \
+             if len(os.listdir({marks:?})) < {times}:\n            \
+             open(os.path.join({marks:?}, str(os.getpid())), 'w').close()\n            \
+             os.kill(os.getpid(), signal.{signal})\n"
+        ),
+    );
+    sample.off = vec![Mutator::Return];
+    sample
+}
+
+#[tokio::test]
+async fn signal_from_outside_during_a_mutant_is_not_a_kill() {
+    let marks = tempfile::tempdir().unwrap();
+    let sample = stopped_by_the_machine("SIGTERM", marks.path(), 1);
+    let audit = sample.audit("price.py").await;
+    assert_eq!(audit.words().len(), 1);
+    assert!(audit.all_are("survived"), "{:#?}", audit.words());
+}
+
+#[tokio::test]
+async fn mutant_that_stops_its_own_process_every_time_is_a_kill() {
+    for signal in ["SIGTERM", "SIGKILL", "SIGSEGV"] {
+        let marks = tempfile::tempdir().unwrap();
+        let sample = stopped_by_the_machine(signal, marks.path(), usize::MAX);
+        let audit = sample.audit("price.py").await;
+        assert!(audit.all_are("killed"), "{signal}: {:#?}", audit.words());
+    }
+}
+
 // --- The first run --------------------------------------------------------------------
 
 fn names(tests: &[&str]) -> Vec<String> {
@@ -1054,6 +1101,95 @@ async fn test_that_dies_in_the_first_run_fails() {
     assert_eq!(
         failing_names(audit.failure()),
         names(&["test_dies", "test_kills"])
+    );
+}
+
+#[tokio::test]
+async fn test_that_the_machine_stops_in_the_first_run_is_not_blamed_on_chaos() {
+    // It is stopped twice, alone and together with the others, and then it is left alone,
+    // also on the file as it was.
+    let marks = tempfile::tempdir().unwrap();
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        &format!(
+            "import os, signal\nfrom price import total\n\n\
+             def test_total():\n    assert total(1, 2) == 3\n\n\
+             def test_stopped():\n    \
+             if len(os.listdir({0:?})) < 2:\n        \
+             open(os.path.join({0:?}, str(os.getpid())), 'w').close()\n        \
+             os.kill(os.getpid(), signal.SIGTERM)\n",
+            marks.path()
+        ),
+    );
+    let audit = sample.audit("price.py").await;
+    let failure = audit.failure();
+    assert_eq!(
+        failure,
+        &Failure::Stopped {
+            signal: libc::SIGTERM,
+            test: "tests/test_price.py::test_stopped".to_string()
+        }
+    );
+    let text = failure.to_string();
+    for part in ["stopped by signal 15 (SIGTERM)", "short of memory", "again"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains("_chaos_sys"), "{text}");
+}
+
+#[tokio::test]
+async fn machine_that_stops_the_run_of_all_tests_together_is_not_blamed_on_chaos() {
+    // `test_dep` needs what `test_setup` leaves behind, so alone it fails. `test_stopped` is
+    // only stopped when it runs after that, so only together with the others, and twice.
+    let marks = tempfile::tempdir().unwrap();
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        &format!(
+            "import os, signal\nfrom price import total\n\nSTATE = []\n\n\
+             def test_setup():\n    assert total(1, 2) == 3\n    STATE.append(1)\n\n\
+             def test_stopped():\n    \
+             if STATE and len(os.listdir({0:?})) < 2:\n        \
+             open(os.path.join({0:?}, str(os.getpid())), 'w').close()\n        \
+             os.kill(os.getpid(), signal.SIGTERM)\n\n\
+             def test_dep():\n    assert STATE\n",
+            marks.path()
+        ),
+    );
+    let audit = sample.audit("price.py").await;
+    let failure = audit.failure();
+    assert_eq!(
+        failure,
+        &Failure::Stopped {
+            signal: libc::SIGTERM,
+            test: "tests/test_price.py::test_stopped".to_string()
+        }
+    );
+}
+
+#[tokio::test]
+async fn machine_that_stops_the_run_on_the_original_file_is_run_again() {
+    // It fails on the prepared file, and passes on the original, which is stopped twice in a
+    // row before that. Those are not failures of the tests.
+    let marks = tempfile::tempdir().unwrap();
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        &format!(
+            "import os, signal, price\n\n\
+             def test_names():\n    \
+             names = [n for n in vars(price) if not n.startswith('__')]\n    \
+             if names == ['total'] and len(os.listdir({0:?})) < 2:\n        \
+             open(os.path.join({0:?}, str(os.getpid())), 'w').close()\n        \
+             os.kill(os.getpid(), signal.SIGTERM)\n    \
+             assert names == ['total']\n",
+            marks.path()
+        ),
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(
+        audit.failure(),
+        &Failure::BrokenByChaos {
+            names: names(&["test_names"])
+        }
     );
 }
 
@@ -1760,10 +1896,10 @@ async fn timeout_under_load_is_checked_alone() {
         sample
     };
     let sample = hangs_once("a");
-    let alone = sample.audit_by("price.py", 1).await;
+    let alone = sample.audit_by_within("price.py", 1, FIVE_MINUTES).await;
     assert!(alone.all_are("timed out"), "{:#?}", alone.words());
     let sample = hangs_once("b");
-    let audit = sample.audit_by("price.py", 3).await;
+    let audit = sample.audit_by_within("price.py", 3, FIVE_MINUTES).await;
     assert_eq!(audit.results().workers, 3);
     assert_eq!(audit.mutants.len(), 6);
     assert!(audit.all_are("killed"), "{:#?}", audit.words());
@@ -1872,10 +2008,10 @@ async fn processes_that_wait_for_each_other_are_the_mutant_hanging() {
          while True:\n            pass\n",
     );
     sample.off = vec![Mutator::Return];
-    let audit = sample.audit("price.py").await;
+    let audit = sample.audit_within("price.py", FIVE_MINUTES).await;
     assert_eq!(audit.words().len(), 1);
     assert!(audit.all_are("timed out"), "{:#?}", audit.words());
-    // Its limit is about 2 seconds, the audit had 60.
+    // Its limit is about 2 seconds, the audit had five minutes.
     assert!(audit.took < Duration::from_secs(30), "{:?}", audit.took);
 }
 

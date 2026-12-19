@@ -435,8 +435,8 @@ fn list_prints_the_mutants_and_runs_no_test() {
         ]),
         others(7, "amount", "-", "10"),
         rows(&[
-            "line 7 number 10 -> 10 + 1",
-            "line 7 number 10 -> 10 - 1",
+            "line 7 number 10 -> (10 + 1)",
+            "line 7 number 10 -> (10 - 1)",
             "line 8 return amount -> None",
         ]),
     ];

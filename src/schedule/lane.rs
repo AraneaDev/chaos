@@ -369,6 +369,18 @@ impl<'a> Lane<'a> {
         self.run_open(job, limit).await
     }
 
+    /// As `run`, and once more when a signal that a machine short of memory sends stopped the
+    /// process of the job: it says nothing about the tests, and they may pass the next time.
+    pub async fn run_twice_if_stopped(&mut self, job: Job, limit: Duration) -> Result<Ended, Halt> {
+        let end = self.run(job.clone(), limit).await?;
+        match &end {
+            Ended::Died(at) if at.signal.is_some_and(trial::sent_by_machines) => {
+                self.run(job, limit).await
+            }
+            _ => Ok(end),
+        }
+    }
+
     /// Starts a session of its own for a mutant, on the files of this lane. These have
     /// loaded with nothing active.
     pub async fn start_own(&mut self, mutant: u32, limit: Duration) -> Result<Start, Halt> {
@@ -606,7 +618,7 @@ impl<'a> Lane<'a> {
         let usual = tests.iter().map(|test| test.millis).sum();
         // Of this run alone, or a slow start of the session would count too.
         let before = std::mem::take(&mut self.under_load);
-        let end = self.run(job, trial::limit(usual)).await;
+        let end = self.run_twice_if_stopped(job, trial::limit(usual)).await;
         let others_ran = self.under_load.others_ran;
         self.under_load.others_ran |= before.others_ran;
         self.under_load.too_slow |= before.too_slow;
