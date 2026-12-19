@@ -73,7 +73,8 @@ pub struct Mutant {
     /// file loads when it sits at module or class level.
     pub default_value: bool,
     /// The comparison operator that this changes, and what it becomes: `RAISES` for a change,
-    /// also of a calculation, that only raises a `TypeError`.
+    /// also of a calculation or an `async for`, that raises a `TypeError` unless a class with
+    /// operators of its own takes it.
     pub compared: Option<(&'static str, &'static str)>,
     /// What goes into the file when that is not `replacement` as it is shown.
     pub written: Option<String>,

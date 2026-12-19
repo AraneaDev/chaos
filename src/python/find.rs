@@ -1420,7 +1420,9 @@ impl<'a> Visitor<'a> for Finder<'a> {
                     }
                     // In an `async for` this fails with a TypeError, and the code around can
                     // catch that.
+                    self.compared = node.is_async.then_some(("async for", RAISES));
                     self.emit(Mutator::Loop, range, "[]".to_string());
+                    self.compared = None;
                 }
                 self.visit_expr(&node.target);
                 self.visit_expr(&node.iter);

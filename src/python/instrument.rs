@@ -35,7 +35,8 @@ pub struct LeftOut {
 const TEMPLATE_STRING: &str = "inside a template string, which keeps its source text";
 const OLD_F_STRING: &str = "cannot be written inside an f-string before Python 3.12";
 const TOO_DEEP: &str = "nested too deeply for Python";
-const NOT_VALID: &str = "its change is not valid Python here";
+/// The only reason that is a fault of Chaos itself, so the text of a report names it.
+pub(crate) const NOT_VALID: &str = "its change is not valid Python here";
 
 /// Python refuses more than 200 open brackets. The rest is room for guards, which add one.
 const MAX_BRACKETS: usize = 190;

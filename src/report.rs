@@ -4,7 +4,7 @@
 
 use crate::audit::Listing;
 use crate::mutant::{Mutant, Mutator, Outcome, RAISES, Skipped};
-use crate::python::instrument::LeftOut;
+use crate::python::instrument::{LeftOut, NOT_VALID};
 use crate::schedule::{Results, reason};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -60,8 +60,9 @@ fn hint(mutator: Mutator) -> &'static str {
     }
 }
 
-/// For a change that only raises a `TypeError`.
-const RAISES_HINT: &str = "No test notices when this raises a TypeError: something catches it, or nothing looks at what follows.";
+/// For a change that mostly raises a `TypeError`. A class can take it after all.
+const RAISES_HINT: &str =
+    "No test notices this change, which can raise a TypeError that the code around may catch.";
 
 /// The hint for one mutant: the one of its mutator, except for the changes that mean
 /// something else than the rest of their mutator.
@@ -455,8 +456,10 @@ impl Report {
             let _ = write!(out, " {off}");
         }
         out.push('\n');
-        // The unexpected kinds say why. Places that cannot be switched are routine.
-        for r in n.reasons.iter().filter(|r| r.kind != SWITCH) {
+        // What is unexpected says why. Places that cannot be switched are routine, a change that
+        // breaks the file is a fault of Chaos.
+        let routine = |r: &&ReasonCount| r.kind == SWITCH && r.reason != NOT_VALID;
+        for r in n.reasons.iter().filter(|r| !routine(r)) {
             let _ = writeln!(out, "  {} {}: {}", r.count, r.kind, r.reason);
         }
     }
@@ -657,6 +660,13 @@ pub fn list_text(listing: &Listing) -> String {
             left_out.len()
         );
     }
+    let broken = (left_out.iter()).filter(|(_, reason)| *reason == NOT_VALID);
+    match broken.count() {
+        0 => {}
+        count => {
+            let _ = writeln!(out, "  {count} {SWITCH}: {NOT_VALID}");
+        }
+    }
     out
 }
 
@@ -736,6 +746,7 @@ mod tests {
     use super::*;
     use crate::mutant::{Place, Span};
     use crate::python::find::{FindOptions, find_mutants};
+    use crate::python::instrument::NOT_VALID;
 
     fn killed() -> Outcome {
         Outcome::Killed { test: "t".into() }
@@ -820,22 +831,32 @@ mod tests {
             (
                 "{**a}",
                 "{+a}",
-                "No test notices when this raises a TypeError: something catches it, or nothing looks at what follows.",
+                "No test notices this change, which can raise a TypeError that the code around may catch.",
             ),
             (
                 "a is None",
                 "a < None",
-                "No test notices when this raises a TypeError: something catches it, or nothing looks at what follows.",
+                "No test notices this change, which can raise a TypeError that the code around may catch.",
             ),
             (
                 "a != None",
                 "a < None",
-                "No test notices when this raises a TypeError: something catches it, or nothing looks at what follows.",
+                "No test notices this change, which can raise a TypeError that the code around may catch.",
             ),
             (
                 "'%s' % a",
                 "'%s' - a",
-                "No test notices when this raises a TypeError: something catches it, or nothing looks at what follows.",
+                "No test notices this change, which can raise a TypeError that the code around may catch.",
+            ),
+            (
+                "None is a",
+                "None >= a",
+                "No test notices this change, which can raise a TypeError that the code around may catch.",
+            ),
+            (
+                "'%s' % a",
+                "'%s' | a",
+                "No test notices this change, which can raise a TypeError that the code around may catch.",
             ),
             (
                 "'%s' % a",
@@ -848,6 +869,69 @@ mod tests {
             let mutant = (found.mutants.iter()).find(|m| m.replacement == replacement);
             assert_eq!(hint_of(mutant.unwrap()), hint, "{expression}");
         }
+    }
+
+    /// With `no items` the loop has nothing to go over, and a test can catch just that.
+    #[test]
+    fn an_async_loop_over_a_list_is_about_what_it_raises() {
+        let source =
+            "async def f(x):\n    async for y in x:\n        pass\n    for z in x:\n        pass\n";
+        let found = find_mutants(source, &FindOptions::default()).unwrap();
+        let hints: Vec<_> = (found.mutants.iter().filter(|m| m.mutator == Mutator::Loop))
+            .map(|m| (m.line, m.replacement.as_str(), hint_of(m)))
+            .collect();
+        let nothing = "No test notices when this loop has nothing to go over.";
+        let raises = "No test notices this change, which can raise a TypeError that the code around may catch.";
+        assert_eq!(
+            hints,
+            [
+                (2, "no items", nothing),
+                (2, "[]", raises),
+                (4, "[]", nothing)
+            ]
+        );
+    }
+
+    /// Chaos writes nothing that Python does not take, so one of these is a fault of Chaos.
+    #[test]
+    fn a_change_that_broke_the_file_is_named_in_the_text() {
+        let mutants: Vec<Mutant> = (1..=3).map(|id| mutant(id, Mutator::Logic, id)).collect();
+        let left_out = |id, reason| LeftOut { id, reason };
+        let left_out = [
+            left_out(1, NOT_VALID),
+            left_out(2, NOT_VALID),
+            left_out(3, "nested too deeply for Python"),
+        ];
+        let report = Report::build(&Facts {
+            file: "a.py".into(),
+            seconds: 1,
+            strings: true,
+            lines: None,
+            max_survivors: 2,
+            mutants: &mutants,
+            skipped: &[],
+            left_out: &left_out,
+            results: None,
+        });
+        let text = report.text();
+        assert!(
+            text.contains(
+                "3 not scored: 3 could not be switched.\n  2 could not be switched: its change is not valid Python here\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("nested too deeply"), "{text}");
+        let listing = |reason| Listing {
+            file: "a.py".into(),
+            mutants: Vec::new(),
+            skipped: Vec::new(),
+            left_out: vec![(mutants[0].clone(), reason)],
+        };
+        let first = "Left out 1 that could not be switched.\n";
+        assert!(list_text(&listing(NOT_VALID)).ends_with(&format!(
+            "{first}  1 could not be switched: its change is not valid Python here\n"
+        )));
+        assert!(list_text(&listing("nested too deeply for Python")).ends_with(first));
     }
 
     #[test]
