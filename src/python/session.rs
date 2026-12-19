@@ -6,7 +6,7 @@
 mod warm;
 mod wire;
 
-use crate::limits::{Process, Waiting, end_strays, end_tree};
+use crate::limits::{Process, Waiting, end_strays, end_tree, without_dumps};
 use crate::project::{Project, SetupError};
 use crate::python::instrument::Instrumented;
 use crate::sandbox::{JobFolders, Sandbox};
@@ -651,6 +651,7 @@ impl Pytest {
             .stdout(write.try_clone()?)
             .stderr(write);
         end_with_parent(&mut command);
+        without_dumps(&mut command);
         let child = command.spawn()?;
         // It holds the write end of the pipe, which would keep the reader waiting.
         drop(command);

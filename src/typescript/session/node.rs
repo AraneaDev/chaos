@@ -1,7 +1,7 @@
 //! The Node process of a session, and everything it starts.
 
 use super::SessionError;
-use crate::limits::{end_strays, end_tree, tree};
+use crate::limits::{end_strays, end_tree, tree, without_dumps};
 use crate::python::session::keep_end;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -40,6 +40,7 @@ impl Node {
             .stdin(Stdio::null())
             .stdout(write.try_clone()?)
             .stderr(write);
+        without_dumps(&mut command);
         let child = command.spawn()?;
         // It holds the write end of the pipe, which would keep the reader waiting.
         drop(command);

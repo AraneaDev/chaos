@@ -200,6 +200,15 @@ import { net, total } from "../src/price";
 test("closes", () => { if (total(1, 2) !== 3) for (let i = 3; i < 60; i++) try { fs.closeSync(i); } catch {} });
 test("after", () => expect(net(2)).toBe(1));
 
+=== aborts
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { net, total } from "../src/price";
+test("aborts", () => { if (total(1, 2) !== 3) process.abort(); });
+test("after", () => expect(net(2)).toBe(1));
+
 === left_threads
 mutant: a + b => a - b
 mutant: a - 1 => a + 1

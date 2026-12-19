@@ -533,6 +533,7 @@ exit_forks KK
 close_fds_forks KK
 left_forks KKK
 exit_threads KK
+aborts KK
 close_fds_threads KK
 left_threads KKK
 snap KK

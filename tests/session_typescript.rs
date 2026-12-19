@@ -1587,3 +1587,20 @@ async fn nothing_is_written_to_a_cache_folder_that_the_project_names() {
         assert!(!named.exists(), "vitest {major}");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_test_that_crashes_leaves_no_dump() {
+    let test = "import { readFileSync } from 'node:fs';\n\
+                import { execFileSync } from 'node:child_process';\n\
+                import { expect, test } from 'vitest'; import { total } from '../src/price';\n\
+                const soft = (text: string) => /Max core file size +(\\S+)/.exec(text)![1];\n\
+                test('a', () => { expect(total(1, 2)).toBe(3);\n\
+                  expect(soft(readFileSync('/proc/self/limits', 'utf8'))).toBe('1');\n\
+                  const child = execFileSync('cat', ['/proc/self/limits'], { encoding: 'utf8' });\n\
+                  expect(soft(child)).toBe('1'); });\n";
+    let world = World::new(5, &[("tests/price.test.ts", test)]).await;
+    let (session, first) = world.start().await;
+    assert_eq!(first.tests[0].state, State::Passed, "{first:#?}");
+    session.close().await.unwrap();
+}

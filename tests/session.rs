@@ -2648,3 +2648,20 @@ async fn join_all<F: Future + Unpin>(mut running: Vec<F>) -> Vec<F::Output> {
     })
     .await
 }
+
+#[tokio::test]
+async fn a_test_that_crashes_leaves_no_dump() {
+    let files = Files::with_tests(
+        "import resource\n\
+         from shop.cart import Cart\n\n\
+         def test_limit():\n    \
+             Cart()\n    \
+             import sys\n    \
+             allowed = 1 if sys.platform == 'linux' else 0\n    \
+             assert resource.getrlimit(resource.RLIMIT_CORE)[0] == allowed\n",
+    );
+    let world = files.world();
+    let session = world.start().await;
+    assert_eq!(failed(&run(&session, 0, &[]).await), [""; 0]);
+    session.close().await;
+}
