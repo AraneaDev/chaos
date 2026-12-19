@@ -1310,7 +1310,13 @@ impl<'a> Finder<'a> {
             if let Expr::UnaryOp(node) = default {
                 self.sign(default, node);
             }
-            self.number(default, BOTH);
+            // A float keeps its minus in front of the change: `-(1.0 - 1)` is -0.0.
+            match default {
+                Expr::UnaryOp(node) if float_of(default).is_some() => {
+                    self.number(&node.operand, BOTH);
+                }
+                _ => self.number(default, BOTH),
+            }
             self.default_value = false;
             return;
         }
@@ -2916,20 +2922,29 @@ mod tests {
     fn a_float_too_large_for_one_more_to_show_is_left_alone() {
         assert!(none("x = 1e20\ny = -1e300\nz = 1e999\n", Number));
         assert!(none("def f(a=-1e20):\n    return a\n", Number));
-        // 2 to the power 53: one more is rounded back to it, one less is not. Below a
-        // minus it is the other way round when the minus is part of the number.
+        // 2 to the power 53: one more is rounded back to it, one less is not.
         assert_eq!(
             replacements("x = 9007199254740992.0\n", Number),
             ["9007199254740992.0 - 1"]
         );
         assert_eq!(
             replacements("def f(a=-9007199254740992.0):\n    return a\n", Number),
-            ["-9007199254740992.0 + 1"]
+            ["9007199254740992.0 - 1"]
         );
         // A whole number has no such limit.
         assert_eq!(replacements("x = 100000000000000000000\n", Number).len(), 2);
     }
 
+    #[test]
+    fn a_minus_stays_in_front_of_the_changed_float_of_a_default_value() {
+        // `-(1.0 - 1)` is -0.0, and `-1.0 + 1` is 0.0.
+        assert_eq!(
+            replacements("def f(a=-1.0):\n    pass\n", Number),
+            both(&["1.0"])
+        );
+        let whole = replacements("def f(a=-1):\n    pass\n", Number);
+        assert_eq!(whole, both(&["-1"]));
+    }
     #[test]
     fn a_large_float_in_a_debug_field_is_skipped_like_any_number_there() {
         // The text of the number is what such a field prints.

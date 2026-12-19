@@ -435,8 +435,8 @@ fn number_defaults_switch_to_one_more() {
         "(21, -0.5) 7\n"
     );
     assert_eq!(
-        run(src, id_in(src, Mutator::Number, "-0.5")),
-        "(20, 0.5) 7\n"
+        run(src, id_in(src, Mutator::Number, "0.5")),
+        "(20, -1.5) 7\n"
     );
     assert_eq!(run(src, id_in(src, Mutator::Number, "7")), "(20, -0.5) 8\n");
 }
