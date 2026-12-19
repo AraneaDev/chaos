@@ -1280,6 +1280,22 @@ async fn signal_while_the_tests_run_side_by_side_does_not_make_them_clash() {
     assert_eq!((results.workers, results.one_worker_reason), (2, None));
 }
 
+#[tokio::test]
+async fn signals_while_the_tests_run_side_by_side_are_the_reason_for_one_worker() {
+    // Only the lane of the first run gets to a second call: its run there, and that run again.
+    let (mut sample, _machine) = noticed_after(
+        "if normal:\n        lane = os.getcwd().replace('/', '-')\n        \
+         machine.stops('first' + lane, [2], 15)\n        \
+         machine.stops('then' + lane, [2], 9)",
+    );
+    sample.every_change = true;
+    let audit = sample.audit_by("price.py", 2).await;
+    let results = audit.results();
+    assert_eq!(results.workers, 1);
+    let reason = results.one_worker_reason.unwrap();
+    assert!(reason.contains("signal 9 (SIGKILL)"), "{reason}");
+}
+
 // --- The first run --------------------------------------------------------------------
 
 fn names(tests: &[&str]) -> Vec<String> {

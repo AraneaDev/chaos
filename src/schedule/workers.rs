@@ -25,6 +25,10 @@ const FREE_SPACE: u64 = 512 * 1024 * 1024;
 const FIRST_RUN_TOOK_LONG: &str = "running the tests once took more than a tenth of the time \
      limit, so there was no time to see whether they can run side by side";
 const TESTS_CLASH: &str = "the tests fail or take too long when they run side by side";
+const STOPPED_BY_TERM: &str = "the tests were stopped by signal 15 (SIGTERM) when they ran side \
+     by side, which often means that the machine was short of memory";
+const STOPPED_BY_KILL: &str = "the tests were stopped by signal 9 (SIGKILL) when they ran side \
+     by side, which often means that the machine was short of memory";
 
 /// The extra copies of the project, each with the file that was made for it.
 pub type Copies = OnceLock<Vec<(Sandbox, Instrumented)>>;
@@ -87,11 +91,15 @@ pub async fn more_lanes<'a>(
     for lane in join_all(opening.collect()).await {
         lanes.extend(lane?);
     }
-    if lanes.is_empty() || can_run_side_by_side(env, main, &mut lanes, seen).await? {
+    if lanes.is_empty() {
         return Ok((lanes, None));
     }
-    close_all(&mut lanes).await;
-    Ok((Vec::new(), Some(TESTS_CLASH)))
+    let why_not = why_not_side_by_side(env, main, &mut lanes, seen).await?;
+    if why_not.is_some() {
+        close_all(&mut lanes).await;
+        lanes.clear();
+    }
+    Ok((lanes, why_not))
 }
 
 /// Whether more lanes save more time than it takes to make them.
@@ -175,13 +183,14 @@ async fn open<'a>(
 }
 
 /// Runs all tests in every lane at the same time, with nothing active. Tests that use the
-/// same port or the same file outside the project fail then, and would kill mutants.
-async fn can_run_side_by_side<'a>(
+/// same port or the same file outside the project fail then, and would kill mutants. Gives the
+/// reason when that cannot be done.
+async fn why_not_side_by_side<'a>(
     env: &Env<'_>,
     main: &mut Lane<'a>,
     lanes: &mut [Lane<'a>],
     seen: &Seen,
-) -> Result<bool, Failure> {
+) -> Result<Option<&'static str>, Failure> {
     let tests: Vec<String> = seen.tests.iter().map(|m| m.test.id.clone()).collect();
     let usual = seen.tests.iter().map(|m| m.test.millis).sum();
     let limit = trial::limit(usual).min(env.left());
@@ -189,9 +198,11 @@ async fn can_run_side_by_side<'a>(
         async |lane: &mut Lane<'a>| match lane.run_plain(plain_job(tests.clone()), limit).await {
             Ok(Ended::Done(result)) => {
                 let failed = result.tests.into_iter().filter(|test| !test.passed);
-                Ok(Some(failed.map(|test| test.id).collect::<Vec<_>>()))
+                Ok(Ok(failed.map(|test| test.id).collect::<Vec<_>>()))
             }
-            Ok(_) | Err(Halt::Deadline | Halt::Memory) => Ok(None),
+            Ok(Ended::Stopped(libc::SIGTERM)) => Ok(Err(STOPPED_BY_TERM)),
+            Ok(Ended::Stopped(_)) => Ok(Err(STOPPED_BY_KILL)),
+            Ok(_) | Err(Halt::Deadline | Halt::Memory) => Ok(Err(TESTS_CLASH)),
             Err(Halt::Failed(failure)) => Err(failure),
         };
     let all = std::iter::once(&mut *main).chain(lanes.iter_mut());
@@ -199,16 +210,20 @@ async fn can_run_side_by_side<'a>(
     let mut failed = Vec::new();
     for result in join_all(runs).await {
         match result? {
-            Some(names) => failed.extend(names),
-            None => return Ok(false),
+            Ok(names) => failed.extend(names),
+            Err(reason) => return Ok(Some(reason)),
         }
     }
     if failed.is_empty() {
-        return Ok(true);
+        return Ok(None);
     }
     // Some tests disturb each other in one process, and then fail here without any clash.
-    let alone = run(main).await?.unwrap_or_default();
-    Ok(failed.iter().all(|name| alone.contains(name)))
+    let alone = match run(main).await? {
+        Ok(names) => names,
+        Err(reason) => return Ok(Some(reason)),
+    };
+    let clash = !failed.iter().all(|name| alone.contains(name));
+    Ok(clash.then_some(TESTS_CLASH))
 }
 
 /// Tests all mutants, in all lanes. The first one is never given up.
