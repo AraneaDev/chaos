@@ -1,11 +1,13 @@
 //! Decides which tests run for which mutant, and what the results mean.
 
+pub(crate) mod bounds;
 mod confirm;
 mod first_run;
 mod lane;
 mod mutants;
 mod rest;
-mod trial;
+pub(crate) mod together;
+pub(crate) mod trial;
 mod warm;
 mod workers;
 
@@ -48,7 +50,7 @@ pub struct Context<'a> {
     pub machine: &'a (dyn Fn() -> Machine + Sync),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Results {
     /// One for every mutant.
     pub outcomes: BTreeMap<u32, Outcome>,
@@ -320,43 +322,72 @@ async fn audit<'a, P: Fn(Progress)>(
     })
 }
 
-/// The outcomes so far, from all lanes. Tells how far it is after every new one.
+/// What all lanes have found so far.
 struct Board<P> {
     state: Mutex<State<P>>,
-    total: usize,
 }
 
 struct State<P> {
-    outcomes: BTreeMap<u32, Outcome>,
+    tally: Tally<P>,
     to_confirm: ToConfirm,
     /// Jobs that the final checks have run.
     confirm_jobs: usize,
     /// The slowest test of the mutant that each lane is testing.
     running: BTreeMap<usize, u64>,
+}
+
+/// The outcomes so far. Tells how far it is after every new one.
+pub(crate) struct Tally<P> {
+    outcomes: BTreeMap<u32, Outcome>,
+    total: usize,
     progress: P,
+}
+
+impl<P: Fn(Progress)> Tally<P> {
+    pub fn new(total: usize, progress: P) -> Tally<P> {
+        progress(Progress { done: 0, total });
+        Tally {
+            outcomes: BTreeMap::new(),
+            total,
+            progress,
+        }
+    }
+
+    pub fn get(&self, id: u32) -> Option<&Outcome> {
+        self.outcomes.get(&id)
+    }
+
+    pub fn set(&mut self, id: u32, outcome: Outcome) {
+        self.outcomes.insert(id, outcome);
+        (self.progress)(Progress {
+            done: self.outcomes.len(),
+            total: self.total,
+        });
+    }
+
+    pub fn take(&mut self) -> BTreeMap<u32, Outcome> {
+        std::mem::take(&mut self.outcomes)
+    }
 }
 
 impl<P: Fn(Progress)> Board<P> {
     fn new(total: usize, progress: P) -> Board<P> {
-        progress(Progress { done: 0, total });
         Board {
             state: Mutex::new(State {
-                outcomes: BTreeMap::new(),
+                tally: Tally::new(total, progress),
                 to_confirm: ToConfirm::default(),
                 confirm_jobs: 0,
                 running: BTreeMap::new(),
-                progress,
             }),
-            total,
         }
     }
 
     fn outcome(&self, id: u32) -> Option<Outcome> {
-        self.state.lock().unwrap().outcomes.get(&id).cloned()
+        self.state.lock().unwrap().tally.get(id).cloned()
     }
 
     fn take_outcomes(&self) -> BTreeMap<u32, Outcome> {
-        std::mem::take(&mut self.state.lock().unwrap().outcomes)
+        self.state.lock().unwrap().tally.take()
     }
 
     fn count_confirm_job(&self) {
@@ -374,12 +405,7 @@ impl<P: Fn(Progress)> Board<P> {
     }
 
     fn set(&self, id: u32, outcome: Outcome) {
-        let mut state = self.state.lock().unwrap();
-        state.outcomes.insert(id, outcome);
-        (state.progress)(Progress {
-            done: state.outcomes.len(),
-            total: self.total,
-        });
+        self.state.lock().unwrap().tally.set(id, outcome);
     }
 
     fn take(&self, id: u32, tested: Tested) {

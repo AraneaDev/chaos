@@ -1,154 +1,56 @@
 //! Runs jobs: one pytest session at a time, with a limit on everything that can take long.
 
+pub use super::bounds::Halt;
+use super::bounds::{Bounds, Run};
 use super::trial::{self, Ended, KnownTest};
 use super::warm::{Plan, why};
 use super::{Context, Failure};
-use crate::limits::{Process, Slot, Starved, Waiting, Watch};
+use crate::limits::Slot;
 use crate::python::instrument::Instrumented;
 use crate::python::session::{
     Job, JobEnd, LEFT_FILES, Pending, Session, SessionError, Warm, WarmStart, unusable,
 };
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-
-/// Why something was stopped before its own limit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Halt {
-    /// The time of the whole audit is up.
-    Deadline,
-    /// There was not enough memory for it.
-    Memory,
-    /// The audit cannot go on.
-    Failed(Failure),
-}
 
 /// What every part of the schedule needs.
 pub struct Env<'a> {
     pub ctx: &'a Context<'a>,
-    pub stop: CancellationToken,
-    /// Milliseconds at the end that are kept for `confirm`.
-    kept_free: AtomicU64,
-    pub watch: Watch<'a>,
-    /// What could not be ended when a session was closed.
-    left: Mutex<Vec<Process>>,
+    bounds: Bounds<'a>,
     /// Whether sessions for mutants that work while loading are forked.
     pub warm: Plan,
+}
+
+impl<'a> Deref for Env<'a> {
+    type Target = Bounds<'a>;
+
+    fn deref(&self) -> &Bounds<'a> {
+        &self.bounds
+    }
 }
 
 impl<'a> Env<'a> {
     pub fn new(ctx: &'a Context<'a>, stop: CancellationToken) -> Env<'a> {
         Env {
             ctx,
-            stop,
-            kept_free: AtomicU64::new(0),
-            watch: Watch::new(ctx.machine),
-            left: Mutex::default(),
+            bounds: Bounds::new(ctx.deadline, ctx.machine, stop),
             warm: Plan::default(),
         }
     }
 
-    /// From now on the time is up this long before the deadline.
-    pub fn keep_free(&self, time: Duration) {
-        let millis = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
-        self.kept_free.store(millis, Ordering::Relaxed);
-    }
-
-    /// The time until the deadline, without what is kept free.
-    pub fn left(&self) -> Duration {
-        self.ctx
-            .deadline
-            .saturating_duration_since(Instant::now())
-            .saturating_sub(Duration::from_millis(
-                self.kept_free.load(Ordering::Relaxed),
-            ))
-    }
-
-    /// The failure when a process of the tests could not be ended.
-    pub fn check_left(&self) -> Result<(), Failure> {
-        let processes = self.left.lock().unwrap().clone();
-        if processes.is_empty() {
-            Ok(())
-        } else {
-            Err(Failure::StillRunning { processes })
-        }
-    }
-
-    /// Runs `work`, which must end soon after its token is cancelled. `Run::halt` tells when
-    /// that was not at its own limit. `session` is the one it runs in, if there is one.
+    /// As `Bounds::limited`. `session` is the one it runs in, if there is one.
     async fn limited<T>(
         &self,
         limit: Duration,
         session: Option<&Session>,
         work: impl AsyncFnOnce(CancellationToken, &Slot<'_>) -> T,
     ) -> Result<Run<T>, Halt> {
-        let cancelled = || Halt::Failed(Failure::Cancelled);
-        if self.stop.is_cancelled() {
-            return Err(cancelled());
-        }
-        if self.left().is_zero() {
-            return Err(Halt::Deadline);
-        }
-        let token = self.stop.child_token();
-        let pytest = session.map(Session::pytest);
-        let waiting = session.map_or_else(Waiting::default, |s| s.waiting().clone());
-        let slot = self.watch.enter(pytest, waiting, token.clone());
-        let mut halt = None;
-        let result = {
-            let work = work(token.clone(), &slot);
-            tokio::pin!(work);
-            tokio::select! {
-                biased;
-                result = &mut work => result,
-                at_end = self.time_up(limit, &slot) => {
-                    halt = at_end;
-                    token.cancel();
-                    work.await
-                }
-            }
-        };
-        if self.stop.is_cancelled() {
-            halt = Some(cancelled());
-        } else if slot.stopped() {
-            halt = Some(Halt::Memory);
-        }
-        Ok(Run {
-            result,
-            halt,
-            others_ran: slot.others_ran(),
-        })
+        let waits = session.map(|s| (s.pytest(), s.waiting().clone()));
+        self.bounds.limited(limit, waits, work).await
     }
-
-    /// Waits for `limit` or the deadline. What is kept free can grow while other workers go
-    /// on, so it looks again now and then. Time in which other programs kept the work from
-    /// running does not count for `limit`: a mutant that is slow only because of them would be
-    /// taken for one that never ends, and so a weak spot for one that the tests notice.
-    async fn time_up(&self, limit: Duration, slot: &Slot<'_>) -> Option<Halt> {
-        let began = Instant::now();
-        let mut starved = Starved::new(&slot.pids());
-        loop {
-            let limit = limit + starved.so_far(&slot.pids());
-            let (rest, left) = (limit.saturating_sub(began.elapsed()), self.left());
-            if left.is_zero() {
-                return Some(Halt::Deadline);
-            }
-            if rest.is_zero() {
-                return None;
-            }
-            tokio::time::sleep(rest.min(left).min(Duration::from_millis(250))).await;
-        }
-    }
-}
-
-/// What came of `Env::limited`.
-struct Run<T> {
-    result: T,
-    /// Why it was stopped, `None` also when that was at its own limit.
-    halt: Option<Halt>,
-    others_ran: bool,
 }
 
 /// How starting a session went.
@@ -746,7 +648,7 @@ impl<'a> Lane<'a> {
             let closed = opened.session.close_or_stop(&self.env.stop).await;
             self.close_time = self.close_time.max(began.elapsed());
             if let Err(SessionError::StillRunning { processes }) = closed {
-                self.env.left.lock().unwrap().extend(processes);
+                self.env.note_left(processes);
             }
         }
     }
@@ -766,7 +668,7 @@ impl<'a> Lane<'a> {
             closed = closed.and(pending.close_or_stop(&self.env.stop).await);
         }
         if let Err(SessionError::StillRunning { processes }) = closed {
-            self.env.left.lock().unwrap().extend(processes);
+            self.env.note_left(processes);
         }
     }
 }

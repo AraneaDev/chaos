@@ -4,6 +4,9 @@
 use super::first_run::{Seen, plain_job};
 use super::lane::{Env, Halt, Lane, Open, UnderLoad};
 use super::mutants::{Tested, in_own_session, in_shared_session};
+use super::together::{
+    FIRST_RUN_TOOK_LONG, TESTS_CLASH, copies, fitting_copies, join_all, try_join_all,
+};
 use super::trial::{self, Ended, Trial};
 use super::warm;
 use super::{Board, Failure, Progress, reason};
@@ -12,19 +15,11 @@ use crate::mutant::Outcome;
 use crate::python::instrument::{Instrumented, instrument_again};
 use crate::sandbox::{Made, Sandbox};
 use std::collections::VecDeque;
-use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
-use std::task::Poll;
 use std::time::Duration;
 
 /// What a job costs besides its tests.
 const PER_JOB: Duration = Duration::from_millis(30);
-/// Disk space that extra copies leave free.
-const FREE_SPACE: u64 = 512 * 1024 * 1024;
-
-const FIRST_RUN_TOOK_LONG: &str = "running the tests once took more than a tenth of the time \
-     limit, so there was no time to see whether they can run side by side";
-const TESTS_CLASH: &str = "the tests fail or take too long when they run side by side";
 
 /// The extra copies of the project, each with the file that was made for it.
 pub type Copies = OnceLock<Vec<(Sandbox, Instrumented)>>;
@@ -74,8 +69,7 @@ pub async fn more_lanes<'a>(
     if first_run > settings.time_limit / 10 {
         return Ok((Vec::new(), Some(FIRST_RUN_TOOK_LONG)));
     }
-    let free = env.ctx.sandbox.free_space().unwrap_or(0);
-    let extra = fitting_copies(free, made.bytes).min(count - 1);
+    let extra = fitting_copies(env.ctx.sandbox).min(count - 1);
     let new = copy(env, extra).await?;
     let new = copies.get_or_init(|| new);
 
@@ -112,38 +106,18 @@ fn is_worth_it(count: usize, main: &Lane<'_>, seen: &Seen, tasks: &[Task], made:
     making + alone / count < alone
 }
 
-/// How many copies of `bytes` fit on the disk.
-fn fitting_copies(free: u64, bytes: u64) -> usize {
-    let room = free.saturating_sub(FREE_SPACE).checked_div(bytes);
-    room.map_or(usize::MAX, |count| {
-        usize::try_from(count).unwrap_or(usize::MAX)
-    })
-}
-
 /// Makes copies of the project until one fails.
 async fn copy(env: &Env<'_>, count: usize) -> Result<Vec<(Sandbox, Instrumented)>, Failure> {
-    let project = env.ctx.project.clone();
-    let exclude = env.ctx.settings.exclude.clone();
-    let cache = env.ctx.sandbox.cache().to_path_buf();
-    let stop = env.stop.clone();
-    let deadline = env.ctx.deadline;
-    let copying = move || -> Vec<Sandbox> {
-        // A copy of a large project takes a while, and the time limit covers it too.
-        let copies = (0..count).map_while(|_| {
-            let go_on = !stop.is_cancelled() && std::time::Instant::now() < deadline;
-            go_on.then(|| Sandbox::create_in(&project, &exclude, &cache).ok())?
-        });
-        copies.collect()
-    };
-    let sandboxes = match tokio::task::spawn_blocking(copying).await {
-        Ok(sandboxes) => sandboxes,
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    };
+    let sandboxes = copies(
+        env,
+        env.ctx.project,
+        &env.ctx.settings.exclude,
+        env.ctx.sandbox,
+        count,
+    )
+    .await?;
     let mut made = Vec::new();
     for sandbox in sandboxes {
-        if let Some(path) = env.ctx.sandbox.changed_between(&sandbox) {
-            return Err(Failure::ProjectChanged { path });
-        }
         let ctx = env.ctx;
         let runtime = sandbox.runtime_dir();
         let left_out = &ctx.instrumented.left_out;
@@ -317,56 +291,9 @@ pub async fn close_all(lanes: &mut [Lane<'_>]) {
     .await;
 }
 
-/// Runs futures side by side, in the order of the list.
-async fn join_all<F: Future>(running: Vec<Pin<Box<F>>>) -> Vec<F::Output> {
-    let wrapped = running
-        .into_iter()
-        .map(|future| Box::pin(async { Ok::<_, std::convert::Infallible>(future.await) }));
-    match try_join_all(wrapped.collect()).await {
-        Ok(all) => all,
-        Err(never) => match never {},
-    }
-}
-
-/// As `join_all`, up to the first error. The others are then dropped halfway, which stops
-/// their jobs.
-async fn try_join_all<T, E, F: Future<Output = Result<T, E>>>(
-    mut running: Vec<Pin<Box<F>>>,
-) -> Result<Vec<T>, E> {
-    let mut done: Vec<Option<T>> = running.iter().map(|_| None).collect();
-    std::future::poll_fn(move |context| {
-        for (future, slot) in running.iter_mut().zip(&mut done) {
-            if slot.is_none()
-                && let Poll::Ready(result) = future.as_mut().poll(context)
-            {
-                match result {
-                    Ok(value) => *slot = Some(value),
-                    Err(error) => return Poll::Ready(Err(error)),
-                }
-            }
-        }
-        if done.iter().all(Option::is_some) {
-            Poll::Ready(Ok(done.iter_mut().filter_map(Option::take).collect()))
-        } else {
-            Poll::Pending
-        }
-    })
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn disk_space_limits_the_copies() {
-        let mb = 1024 * 1024;
-        assert_eq!(fitting_copies(2048 * mb, 500 * mb), 3);
-        assert_eq!(fitting_copies(600 * mb, 500 * mb), 0);
-        assert_eq!(fitting_copies(0, 1), 0);
-        // Where the file system can copy without using space.
-        assert_eq!(fitting_copies(0, 0), usize::MAX);
-    }
 
     #[test]
     fn failed_session_of_another_lane_is_not_final() {
