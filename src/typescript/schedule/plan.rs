@@ -313,6 +313,7 @@ mod tests {
             teardown_fails: false,
             peak: 0,
             signal: None,
+            ..FirstRun::default()
         }
     }
 

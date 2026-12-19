@@ -8,9 +8,10 @@
 //!
 //! Then it gets one request at a time:
 //!
-//! - `{"first": {"files": [..] or null}}` runs every test of these files, or of the ones that
-//!   load the audited file.
-//!   The answer has in `rest` the files that may load it, or may not.
+//! - `{"list": {"files": [..] or null}}` gives the test files there are, all or those in here,
+//!   with what their source tells about the audited file.
+//! - `{"first": {"files": [..], "skips"}}` runs every test of those of them that load it. The
+//!   answer has in `rest` the files that may load it, or may not.
 //! - `{"extra": {"project", "file"}}` runs one of those.
 //! - `{"run": {"active", "loading", "bail", "specs": [{"project", "file", "only", "skip"}]}}`
 //!   runs tests with a mutant. `only` has ids of vitest and `skip` names.
@@ -19,12 +20,14 @@
 //! The answer is `{"result": ..}`, or `{"failed": text}` when nothing could be run. Before that
 //! comes `{"test": ..}` for each test that has ended.
 
+mod files;
 mod node;
 mod results;
 mod wire;
 
+pub use files::{Share, TestFiles};
 pub use results::{
-    Failure, FirstRun, JobResult, Lost, Outside, Plan, State, TestFile, TestId, TestResult,
+    Failure, FileId, FirstRun, JobResult, Outside, Plan, State, TestFile, TestId, TestResult,
 };
 
 use crate::limits::Process;
@@ -84,6 +87,8 @@ pub enum SessionError {
     Load(String),
     #[error("vitest could not run the tests:\n{0}")]
     Run(String),
+    #[error("vitest did not run the test files that it should, so nothing is known: {0}.")]
+    Files(String),
     #[error("Node ended before vitest had answered ({status}):\n{output}")]
     Ended { status: String, output: String },
     #[error("{}", still_running(.processes))]
@@ -345,19 +350,39 @@ impl Session {
         test_files: Option<&[PathBuf]>,
         stop: &CancellationToken,
     ) -> Result<FirstRun, SessionError> {
-        self.first_part(test_files, (0, 1), stop).await
+        let list = self.list(test_files, stop).await?;
+        let mut first = self.first_part(&list.all(), stop).await?;
+        first.note_unused();
+        Ok(first)
     }
 
-    /// One part of the first run, when several sessions share it: the number of this one, from
-    /// 0, and how many there are. Files that share a process are all in the first part.
-    /// `FirstRun::joined` puts the parts together, which every session then has to know.
-    pub async fn first_part(
+    /// The test files that a first run is about, which one session asks for all. `test_files`
+    /// is as in `first_run`.
+    pub async fn list(
         &mut self,
         test_files: Option<&[PathBuf]>,
-        part: (usize, usize),
+        stop: &CancellationToken,
+    ) -> Result<TestFiles, SessionError> {
+        let files = test_files.map(|files| files.iter().map(|f| self.launch.in_copy(f)).collect());
+        let value = self.ask_now(&Request::List { files }, stop).await?;
+        let mut list: TestFiles = serde_json::from_value(value).map_err(io::Error::from)?;
+        for one in &mut list.files {
+            self.launch.name_file(&mut one.id.file);
+        }
+        let notes = list.notes.iter_mut().chain(&mut list.skips);
+        notes.for_each(|note| self.launch.name_in(note));
+        Ok(list)
+    }
+
+    /// One part of the first run, when several sessions share it. `FirstRun::joined` puts the
+    /// parts together, which every session then has to know. It is an error when not every file
+    /// of the share has run.
+    pub async fn first_part(
+        &mut self,
+        share: &Share,
         stop: &CancellationToken,
     ) -> Result<FirstRun, SessionError> {
-        self.first_part_with(test_files, part, stop, &|| 0).await
+        self.first_part_with(share, stop, &|| 0).await
     }
 
     /// As `first_part`. `peak` gives the most memory that the session has used since it was last
@@ -365,18 +390,20 @@ impl Session {
     /// not count for `FirstRun::peak`.
     pub async fn first_part_with(
         &mut self,
-        test_files: Option<&[PathBuf]>,
-        part: (usize, usize),
+        share: &Share,
         stop: &CancellationToken,
         peak: &(dyn Fn() -> u64 + Sync),
     ) -> Result<FirstRun, SessionError> {
-        let files = test_files.map(|files| files.iter().map(|f| self.launch.in_copy(f)).collect());
-        let request = Request::First { files, part };
+        let request = Request::First(share.asked(|file| self.launch.copy.join(file)));
         let mut value = self.ask_now(&request, stop).await?;
         let rest = value["rest"].take();
         let mut first: FirstRun = serde_json::from_value(value).map_err(io::Error::from)?;
         let rest: Vec<Extra> = serde_json::from_value(rest).map_err(io::Error::from)?;
         first.peak = peak();
+        first.notes.splice(0..0, share.notes.iter().cloned());
+        first
+            .notes
+            .extend(share.skips.iter().filter(|_| first.skipped).cloned());
         self.run_extra(&mut first, rest, stop, peak).await?;
         if first.global_setup {
             let value = self.ask_now(&Request::TearDown(true), stop).await?;
@@ -389,18 +416,18 @@ impl Session {
         let launch = &self.launch;
         launch.name_files(&mut first.tests, &mut first.files);
         launch.name_failures(&mut first.errors);
+        let ids = first.ran.iter_mut().chain(&mut first.lost);
+        ids.for_each(|id| launch.name_file(&mut id.file));
         for path in (first.others.iter_mut())
             .chain(&mut first.failed_files)
             .chain(&mut first.late_files)
         {
             launch.name_file(path);
         }
-        if part.1 == 1 {
-            first.note_unused();
-        }
         for note in &mut first.notes {
-            *note = note.replace(&*launch.copy.join("").to_string_lossy(), "");
+            launch.name_in(note);
         }
+        share.check(&first).map_err(SessionError::Files)?;
         self.know(&first);
         Ok(first)
     }
@@ -428,6 +455,12 @@ impl Session {
         let mut rest: VecDeque<(&Extra, Option<Signal>)> =
             rest.iter().map(|extra| (extra, None)).collect();
         while let Some((extra, earlier)) = rest.pop_front() {
+            if earlier.is_none() {
+                first.ran.push(FileId {
+                    project: extra.project.clone(),
+                    file: extra.file.clone(),
+                });
+            }
             // One that hangs must leave time for the ones after it.
             let limit = if extra.likely {
                 self.extra_time
@@ -846,6 +879,11 @@ impl Launch {
                 .iter_mut()
                 .for_each(|path| self.name_file(path));
         }
+    }
+
+    /// The same in a text.
+    fn name_in(&self, text: &mut String) {
+        *text = text.replace(&*self.copy.join("").to_string_lossy(), "");
     }
 
     /// Makes a path in the copy relative to its root.

@@ -16,7 +16,6 @@ use chaos::typescript::schedule::{Context, test_mutants};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -88,11 +87,7 @@ impl World {
             fs::write(path, text).unwrap();
         }
         let packages = repo.join("node_modules");
-        fs::create_dir_all(&packages).unwrap();
-        for entry in fs::read_dir(common::vitest_modules(major)).unwrap() {
-            let entry = entry.unwrap();
-            symlink(entry.path(), packages.join(entry.file_name())).unwrap();
-        }
+        common::link_vitest(major, &packages);
         World {
             tmp,
             repo,
@@ -1640,5 +1635,58 @@ test("second", () => { expect(typeof net(1)).toBe("number"); });
         assert!(outside.path().join("hung").exists());
         let outcome = world.outcome(&results, "a - 1", "a + 1");
         assert_eq!(letter(outcome), 'S', "vitest {major}: {outcome:?}");
+    }
+}
+
+/// The workers share the files of two vitest projects that have the same ones, and one worker
+/// has to do its share again after a signal. The first project has no name and notices nothing.
+#[tokio::test]
+async fn every_file_of_every_project_runs_once_for_all_workers_together() {
+    const FOLDERS: usize = 12;
+    let config = r#"
+const one = (name, where) =>
+  ({ test: { name, env: { WHERE: where }, include: ["tests/**/*.test.ts"] } });
+export default { test: { projects: [one(undefined, "a"), one("b", "b")] } };
+"#;
+    for major in VERSIONS {
+        let outside = tempfile::tempdir().unwrap();
+        let base = outside.path().to_str().unwrap();
+        let mut source = String::new();
+        let mut files = vec![("vitest.config.ts".to_string(), config.to_string())];
+        for n in 0..FOLDERS {
+            source += &format!("export const yes{n} = () => true;\n");
+            let test = format!(
+                r#"
+import {{ expect, test }} from "vitest";
+import fs from "node:fs";
+import {{ yes{n} }} from "../../../src/price";
+test("yes", () => {{
+  const {{ WHERE }} = process.env;
+  if ({n} === 7 && WHERE === "b" && !fs.existsSync("{base}/killed")) {{
+    fs.writeFileSync("{base}/killed", "");
+    process.kill(process.pid, "SIGKILL");
+  }}
+  expect(WHERE === "a" || yes{n}()).toBe(true);
+}});
+"#
+            );
+            files.push((format!("tests/{n}/unit/yes.test.ts"), test));
+        }
+        files.push(("src/price.ts".to_string(), source));
+        let files: Vec<_> = (files.iter())
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+            .collect();
+        let mut world = World::new(major, &files).await;
+        world.settings.workers = Some(3);
+        for what in ["with a signal", "without"] {
+            let is_first = !outside.path().join("killed").exists();
+            assert_eq!(is_first, what == "with a signal");
+            let results = world.audit().await.unwrap();
+            let what = format!("vitest {major}, {what}");
+            assert_eq!(results.tests_used, 2 * FOLDERS, "{what}");
+            for outcome in results.outcomes.values() {
+                assert_eq!(letter(outcome), 'K', "{what}: {outcome:?}");
+            }
+        }
     }
 }

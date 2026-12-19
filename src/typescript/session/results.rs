@@ -139,7 +139,7 @@ pub struct Outside {
 }
 
 /// The tests and files are in the order in which they ran.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct FirstRun {
     pub tests: Vec<TestResult>,
     pub files: Vec<TestFile>,
@@ -168,6 +168,15 @@ pub struct FirstRun {
     /// The teardown of the global setup fails without a mutant, so it never says anything.
     #[serde(default)]
     pub teardown_fails: bool,
+    /// Files whose process ended before vitest had told about all of their tests.
+    #[serde(default)]
+    pub lost: Vec<FileId>,
+    /// Every file that was run, whatever came of it, also those that are left out.
+    #[serde(default)]
+    pub ran: Vec<FileId>,
+    /// Those of which the source does not lead to the audited file did not run, with a note.
+    #[serde(default)]
+    pub skipped: bool,
     /// The most memory that the files in here needed, as `Session::first_part` measured it.
     #[serde(skip)]
     pub peak: u64,
@@ -223,6 +232,9 @@ impl FirstRun {
             first.failed_files.extend(part.failed_files);
             first.late_files.extend(part.late_files);
             first.teardown_fails |= part.teardown_fails;
+            first.lost.extend(part.lost);
+            first.ran.extend(part.ran);
+            first.skipped |= part.skipped;
             first.peak = first.peak.max(part.peak);
             first.signal = first.signal.or(part.signal);
         }
@@ -353,7 +365,7 @@ pub struct JobResult {
     pub errors: Vec<Failure>,
     pub unhandled: Vec<Failure>,
     /// Files whose process ended before they did.
-    pub lost: Vec<Lost>,
+    pub lost: Vec<FileId>,
     /// As in `FirstRun`.
     #[serde(default)]
     pub signal: Option<i32>,
@@ -375,10 +387,20 @@ pub struct JobResult {
     pub missing: Vec<TestId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Lost {
+/// A test file can be in several projects.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FileId {
     pub project: String,
     pub file: PathBuf,
+}
+
+impl fmt::Display for FileId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.project.is_empty() {
+            write!(f, "[{}] ", self.project)?;
+        }
+        write!(f, "{}", self.file.display())
+    }
 }
 
 impl JobResult {
@@ -487,6 +509,7 @@ mod tests {
             teardown_fails: false,
             peak: 0,
             signal: None,
+            ..FirstRun::default()
         };
         let told = |id: u32| {
             let plan = first.plan(id);

@@ -468,12 +468,17 @@ const everyProject = () =>
   [...new Set([vitest.getRootProject?.(), ...vitest.projects])].filter(Boolean);
 const hasSetup = () => everyProject().some((one) => one.config.globalSetup?.length > 0);
 
+// In the order of the config. That of the test files is another one each time.
+async function projectsWithTests() {
+  const specs = await vitest.globTestSpecifications();
+  return vitest.projects.filter((project) => specs.some((spec) => spec.project === project));
+}
+
 // The global setup before the first run, so that Chaos can tell what that makes from what the
 // tests make. One that fails does so again in the run, which is where vitest says it.
 async function setUp() {
   if (!hasSetup()) return { setup: false };
-  const specs = await vitest.globTestSpecifications();
-  for (const project of new Set(specs.map((spec) => spec.project))) {
+  for (const project of await projectsWithTests()) {
     try {
       await project._initializeGlobalSetup?.();
     } catch {
@@ -513,7 +518,7 @@ const both = (list, set) => [...new Set([...list, ...set])];
 let projects;
 async function setUpOthers(specs) {
   if (vitest.projects.length < 2) return;
-  projects ??= new Set((await vitest.globTestSpecifications()).map((spec) => spec.project));
+  projects ??= await projectsWithTests();
   for (const project of projects) {
     if (specs.some((spec) => spec.project === project)) continue;
     await project._initializeGlobalSetup?.().catch((error) => console.error(error));
@@ -561,7 +566,7 @@ async function run(specs, { active, loading, bail, files, doubtful, last }) {
     return at === -1 ? order.length : at;
   };
   const modules = [...outcome.testModules].sort((a, b) => place(a) - place(b));
-  const result = { tests: [], errors: [], files: [], lost: [] };
+  const result = { tests: [], errors: [], files: [], lost: [], ran: [] };
   const away = outside();
   let met = helper.met || away.met;
   for (const module of modules) {
@@ -609,6 +614,14 @@ async function run(specs, { active, loading, bail, files, doubtful, last }) {
       others: record?.others ?? [],
     });
   }
+  const told = new Set(modules.map((module) => fileKey(module.project.name, module.moduleId)));
+  for (const spec of specs) {
+    const one = { project: spec.project.name, file: spec.moduleId };
+    const isLost = !told.has(key(spec));
+    // Its process can have ended before vitest knew of it. Without an error it did not run.
+    if (isLost && outcome.unhandledErrors.length > 0 && !files) result.lost.push(one);
+    if (!isLost || result.lost.includes(one)) result.ran.push(one);
+  }
   const ignored = vitest.config.dangerouslyIgnoreUnhandledErrors;
   const unhandled = ignored ? [] : outcome.unhandledErrors.map(said);
   unhandled.push(...teardown);
@@ -628,7 +641,7 @@ function outside() {
   };
 }
 
-const PARTS = ["tests", "errors", "unhandled", "files", "lost"];
+const PARTS = ["tests", "errors", "unhandled", "files", "lost", "ran"];
 
 // How many files may run only because nobody knows better. Each takes a new worker, so about a
 // quarter of a second and the time of its tests: for this many half a minute, once in an audit.
@@ -636,44 +649,59 @@ const EXTRA_FILES = 100;
 // How many files a note names.
 const NAMES = 10;
 
-// Runs the files that load the audited file for sure, and gives the others in `rest`: first those
-// of which the source does not tell, then, when there are few, those that do not seem to. Chaos
+// The test files of the project, and what their source tells about the audited file. vitest reads
+// folders and projects side by side, so its own order is another one each time. Only one session
+// is asked for this, and Chaos hands the files out.
+async function list({ files: asked }) {
+  const { all, chosen, unsure, notes } = await choose(asked);
+  const found = (spec) => (unsure.has(key(spec)) ? "unsure" : "loads");
+  const files = all.map((spec) => ({
+    project: spec.project.name,
+    file: spec.moduleId,
+    shared: isShared(spec.project),
+    found: chosen.includes(spec) ? found(spec) : "nothing",
+  }));
+  const others = all.filter((spec) => !chosen.includes(spec));
+  let skips = null;
+  if (others.length > EXTRA_FILES) {
+    const names = others.slice(0, NAMES).map((spec) => spec.moduleId);
+    const more = ` and ${others.length - NAMES} more`;
+    skips =
+      `${others.length} of ${all.length} test files did not run, because nothing in their ` +
+      `source leads to ${start.audited}: ${names.join(", ")}${more}. One that reaches it ` +
+      "through a package or a server can be among them. Then name the test files in the " +
+      '"tests" setting, and exactly those run.';
+  }
+  return { files, notes, skips };
+}
+
+// Runs those of `files` that load the audited file for sure, and gives the others in `rest`: first
+// those of which the source does not tell, then, unless `skips`, those that do not seem to. Chaos
 // asks for these one by one, so that one that hangs or breaks is left out alone.
-async function firstRun({ files, part: [number, count] }) {
-  const { all, chosen, unsure, notes } = await choose(files);
+async function firstRun({ files, skips }) {
+  const notes = [];
   const job = { active: 0, loading: false, bail: 0 };
   // Files that share a process can only run together.
-  const isDoubtful = (spec) => unsure.has(key(spec)) && !isShared(spec.project);
-  const likely = chosen.filter(isDoubtful);
-  const others = all.filter((spec) => !chosen.includes(spec));
-  // Several sessions can share the files. Those that share a process have to stay together.
-  const isMine = (spec, at) => (isShared(spec.project) ? 0 : at % count) === number;
-  const sure = chosen.filter((spec) => !isDoubtful(spec));
-  const result = await run(sure.filter(isMine), job);
-  const rest = [];
+  const isDoubtful = (one) => one.found === "unsure" && !one.shared;
+  const likely = files.filter(isDoubtful);
+  const others = files.filter((one) => one.found === "nothing");
+  const sure = files.filter((one) => !likely.includes(one) && !others.includes(one));
+  const unsure = files.filter((one) => one.found === "unsure");
+  const specs = (some) => some.map(({ project, file }) => specOf(project, file));
+  const result = await run(specs(sure), job);
+  let rest = [];
+  let skipped = false;
   if (result.outside.tokens.length > 0) {
     // What loads it in this process can be a server that any test talks to.
-    const more = await run([...likely, ...others].filter(isMine), job);
+    const more = await run(specs([...likely, ...others]), job);
     result.signal ??= more.signal;
     for (const part of PARTS) result[part].push(...more[part]);
     result.outside = more.outside;
   } else {
-    dropOthers(result, unsure);
-    const extra = others.length <= EXTRA_FILES ? others : [];
-    for (const spec of [...likely, ...extra].filter(isMine)) {
-      const { project, moduleId } = spec;
-      rest.push({ project: project.name, file: moduleId, likely: likely.includes(spec) });
-    }
-    if (extra.length < others.length) {
-      const names = others.slice(0, NAMES).map((spec) => spec.moduleId);
-      const more = others.length > NAMES ? ` and ${others.length - NAMES} more` : "";
-      notes.push(
-        `${others.length} of ${all.length} test files did not run, because nothing in their ` +
-          `source leads to ${start.audited}: ${names.join(", ")}${more}. One that reaches it ` +
-          "through a package or a server can be among them. Then name the test files in the " +
-          '"tests" setting, and exactly those run.',
-      );
-    }
+    dropOthers(result, new Set(unsure.map(({ project, file }) => fileKey(project, file))));
+    skipped = skips;
+    const extra = [...likely, ...(skips ? [] : others)];
+    rest = extra.map(({ project, file, found }) => ({ project, file, likely: found === "unsure" }));
   }
   for (const { file } of result.lost) {
     notes.push(`The tests of ${file} are not used: their process ended before they did.`);
@@ -686,7 +714,7 @@ async function firstRun({ files, part: [number, count] }) {
     );
   }
   const copies = both(result.files.flatMap((file) => file.others), []);
-  return { ...result, others: copies, globalSetup, notes, rest };
+  return { ...result, others: copies, globalSetup, notes, rest, skipped };
 }
 
 // The teardown after a first run: what fails without a mutant, and what only that comes by.
@@ -743,11 +771,13 @@ async function answer(request) {
       ? setUp()
       : request.tear_down
         ? lastErrors()
-        : first
-          ? firstRun(first)
-          : extra
-            ? runExtra(extra)
-            : runJob(request.run));
+        : request.list
+          ? list(request.list)
+          : first
+            ? firstRun(first)
+            : extra
+              ? runExtra(extra)
+              : runJob(request.run));
     send({ result });
   } catch (error) {
     send({ failed: describe(error) });

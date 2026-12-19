@@ -93,3 +93,17 @@ pub fn vitest_modules(major: u32) -> PathBuf {
     }
     folder.join("node_modules")
 }
+
+/// Links the packages of `vitest_modules` into `node_modules`. What else is in there comes from a
+/// vitest that somebody ran with that folder, and would be shared by every project.
+#[allow(dead_code)]
+pub fn link_vitest(major: u32, node_modules: &std::path::Path) {
+    std::fs::create_dir_all(node_modules).unwrap();
+    for entry in std::fs::read_dir(vitest_modules(major)).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with(".vite") {
+            continue;
+        }
+        std::os::unix::fs::symlink(entry.path(), node_modules.join(entry.file_name())).unwrap();
+    }
+}

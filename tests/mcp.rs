@@ -429,11 +429,7 @@ fn typescript_project(slow: bool) -> Project {
     );
     project.write("price.test.ts", &tests);
     let packages = project.repo.join("node_modules");
-    std::fs::create_dir_all(&packages).unwrap();
-    for entry in std::fs::read_dir(common::vitest_modules(5)).unwrap() {
-        let entry = entry.unwrap();
-        std::os::unix::fs::symlink(entry.path(), packages.join(entry.file_name())).unwrap();
-    }
+    common::link_vitest(5, &packages);
     project
 }
 

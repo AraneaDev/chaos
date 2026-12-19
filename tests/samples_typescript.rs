@@ -19,7 +19,6 @@ use chaos::typescript::schedule::{Context, test_mutants};
 use common::expected::{Rows, rows_of};
 use common::sample::{Audited, Copy, copy_folder};
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -45,12 +44,7 @@ fn sample(name: &str) -> PathBuf {
 
 /// Puts the packages of this version of vitest in the project, as links.
 fn install(copy: &Copy, major: u32) {
-    let packages = copy.repo.join("node_modules");
-    fs::create_dir_all(&packages).unwrap();
-    for entry in fs::read_dir(common::vitest_modules(major)).unwrap() {
-        let entry = entry.unwrap();
-        symlink(entry.path(), packages.join(entry.file_name())).unwrap();
-    }
+    common::link_vitest(major, &copy.repo.join("node_modules"));
 }
 
 fn copy_of(name: &str, major: u32) -> Copy {
@@ -233,11 +227,10 @@ async fn check_workspace(files: &[(&str, &str)], workers: usize) {
     }
 }
 
-/// The tests of the other package find what those of the package itself miss. With one worker,
-/// because of `every_test_file_runs_once_when_workers_share_them`.
+/// The tests of the other package find what those of the package itself miss.
 #[tokio::test]
 async fn a_workspace_with_a_vitest_project_per_package() {
-    check_workspace(&[], 1).await;
+    check_workspace(&[], 2).await;
 }
 
 /// The same when the package has a config of its own, which is also how vitest describes it.
@@ -356,11 +349,10 @@ async fn a_project_below_the_root_of_the_repository() {
     }
 }
 
-/// Each worker takes every second file of a list that it asks vitest for itself. Vitest reads
-/// folders side by side, so the lists can be in another order. Then one file runs twice and
-/// another not at all, without a note. Each folder here has the only test of one function.
+/// Vitest reads folders side by side, so it gives the test files in another order each time.
+/// The workers must still share them out so that none is lost. Each folder here has the only
+/// test of one function.
 #[tokio::test]
-#[ignore = "test files get lost between two workers, as each has its own order of them"]
 async fn every_test_file_runs_when_two_workers_share_them() {
     let copy = copy_of("outcomes", 5);
     fs::remove_dir_all(copy.repo.join("tests")).unwrap();

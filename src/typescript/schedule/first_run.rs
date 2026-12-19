@@ -8,11 +8,12 @@ use crate::schedule::together::{TESTS_CLASH, join_all};
 use crate::schedule::{Failure, stopped_note};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::session::{
-    Failure as Problem, FirstRun, SessionError, State, TestId, signal_of,
+    Failure as Problem, FirstRun, SessionError, State, TestFiles, TestId, signal_of,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use tokio::sync::OnceCell;
 
 /// How many names a note has at most.
 const NAMES: usize = 10;
@@ -43,6 +44,8 @@ pub async fn first_runs(
     let asked = asked(work);
     let asked = asked.as_deref();
     let source = work.ctx.instrumented;
+    // Also for a lane that starts again, or every file would not run exactly once.
+    let list = OnceCell::new();
     let mut failed = None;
     // There was no memory for all of them.
     let mut is_short = false;
@@ -52,7 +55,7 @@ pub async fn first_runs(
             let began = Instant::now();
             let part = (lane.number(), count);
             (
-                run(work, lane, asked, part, source, end).await,
+                run(work, lane, (asked, &list), part, source, end).await,
                 began.elapsed(),
             )
         };
@@ -75,6 +78,7 @@ pub async fn first_runs(
         }
         if parts.len() == count
             && let Some(first) = FirstRun::joined(parts)
+            && list.get().is_some_and(|list| list.check(&first).is_ok())
         {
             let wrong = Failed::of(&first);
             if wrong.is_empty() {
@@ -86,7 +90,8 @@ pub async fn first_runs(
         close_all(&mut lanes[1..]).await;
     }
     let began = Instant::now();
-    let all = run(work, &mut lanes[0], asked, (0, 1), source, end).await?;
+    let all = run(work, &mut lanes[0], (asked, &list), (0, 1), source, end).await?;
+    let all = all.map(|first| FirstRun::joined(vec![first]).expect("there is one part"));
     let took = began.elapsed();
     let seen = judge(work, &mut lanes[0], (all, took), end, notes).await?;
     let mut clash = None;
@@ -134,7 +139,7 @@ async fn judge(
             }
             let asked = asked(work);
             return Err(
-                match run(work, lane, asked.as_deref(), (0, 1), &unchanged, end).await? {
+                match run_all(work, lane, asked.as_deref(), &unchanged, end).await? {
                     Ok(_) => match signal {
                         Some(_) => broken(Vec::new(), signal),
                         None => broken(vec![text], None),
@@ -163,7 +168,7 @@ async fn judge(
         if !suspects.is_empty() {
             let began = Instant::now();
             let files = files_of(work, &first);
-            let again = run(work, lane, files.as_deref(), (0, 1), ctx.instrumented, end).await?;
+            let again = run_all(work, lane, files.as_deref(), ctx.instrumented, end).await?;
             let again = again.map_err(|error| Failure::Runner {
                 text: error.to_string(),
             })?;
@@ -222,6 +227,7 @@ async fn judge(
     }
     let is_incomplete = !first.errors.is_empty()
         || !first.late_files.is_empty()
+        || !first.lost.is_empty()
         || !unreliable.is_empty()
         || (first.tests.iter()).any(|t| matches!(t.state, State::Failed | State::Unfinished));
     Ok(Seen {
@@ -233,11 +239,25 @@ async fn judge(
     })
 }
 
+/// The test files that are asked for, and the list that the first lane makes of them.
+type Files<'a> = (Option<&'a [PathBuf]>, &'a OnceCell<TestFiles>);
+
+/// Runs all of these in one lane.
+async fn run_all(
+    work: &Work<'_>,
+    lane: &mut Lane<'_>,
+    files: Option<&[PathBuf]>,
+    source: &Instrumented,
+    end: Instant,
+) -> Ran {
+    run(work, lane, (files, &OnceCell::new()), (0, 1), source, end).await
+}
+
 /// When a signal from outside stops it, it runs again, with a note.
 async fn run(
     work: &Work<'_>,
     lane: &mut Lane<'_>,
-    files: Option<&[PathBuf]>,
+    files: Files<'_>,
     part: (usize, usize),
     source: &Instrumented,
     end: Instant,
@@ -268,14 +288,14 @@ fn signal_in(error: &SessionError) -> Option<Signal> {
 async fn run_once(
     work: &Work<'_>,
     lane: &mut Lane<'_>,
-    files: Option<&[PathBuf]>,
+    (files, list): Files<'_>,
     part: (usize, usize),
     source: &Instrumented,
     end: Instant,
 ) -> Ran {
     let limit = end.saturating_duration_since(Instant::now());
     let runner = work.ctx.runner.kind.name();
-    match lane.first_run(files, part, source, limit).await {
+    match lane.first_run(files, list, part, source, limit).await {
         Ok(Ok(first)) => Ok(Ok(first)),
         Ok(Err(Some(error))) => Ok(Err(error)),
         Ok(Err(None)) | Err(Halt::Deadline) => Err(Failure::TooSlowFor { runner }),
@@ -305,7 +325,7 @@ async fn on_original(
 ) -> Result<Failed, Failure> {
     let unchanged = Instrumented::unchanged(work.ctx.source);
     let files = files_of(work, first);
-    match run(work, lane, files.as_deref(), (0, 1), &unchanged, end).await? {
+    match run_all(work, lane, files.as_deref(), &unchanged, end).await? {
         Ok(first) => Ok(Failed::of(&first)),
         Err(error) => Err(Failure::Runner {
             text: error.to_string(),

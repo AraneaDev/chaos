@@ -1,5 +1,6 @@
 //! The messages between Chaos and the driver, and the process that answers them.
 
+use super::files::Asked;
 use super::node::Node;
 use super::results::TestResult;
 use super::{END_TIME, REACHED, SessionError};
@@ -36,11 +37,11 @@ pub(super) struct Live {
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Request<'a> {
-    First {
+    /// The test files there are, all of them or those of these files and folders.
+    List {
         files: Option<Vec<PathBuf>>,
-        /// Which part this is, counted from 0, and of how many.
-        part: (usize, usize),
     },
+    First(Asked),
     Extra(&'a Extra),
     /// The global setup, before a first run. The answer tells whether there is one.
     SetUp(bool),

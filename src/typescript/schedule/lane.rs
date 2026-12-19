@@ -10,12 +10,13 @@ use crate::schedule::bounds::{Halt, Run};
 use crate::schedule::signals::{Judge, Verdict};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::session::{
-    FirstRun, JobEnd, Options, Session, SessionError, TestId, signal_of,
+    FirstRun, JobEnd, Options, Session, SessionError, TestFiles, TestId, signal_of,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::OnceCell;
 
 /// A session has limits of its own, so this only keeps the sums finite.
 const NO_LIMIT: Duration = Duration::from_secs(2 * 86_400);
@@ -131,13 +132,15 @@ impl<'a> Lane<'a> {
     }
 
     /// Runs the test files without a mutant, for at most `limit`. `None` for those that load
-    /// the audited file, and `source` is what that file is. `part` is as in
-    /// `Session::first_part`. The inner error is what the runner
-    /// says is wrong, and `None` in there means that it took too long.
+    /// the audited file, and `source` is what that file is. `part` is the number of this lane,
+    /// from 0, and how many share the files. The first one to get there puts them in `list`.
+    /// The inner error is what the runner says is wrong, and `None` in there means that it
+    /// took too long.
     pub async fn first_run(
         &mut self,
         files: Option<&[PathBuf]>,
-        part: (usize, usize),
+        list: &OnceCell<TestFiles>,
+        (number, count): (usize, usize),
         source: &Instrumented,
         limit: Duration,
     ) -> Result<Result<FirstRun, Option<SessionError>>, Halt> {
@@ -188,9 +191,11 @@ impl<'a> Lane<'a> {
         let run = (self.work.bounds)
             .limited(limit, waits, async |token, slot| {
                 let peak = || slot.take_most_used();
-                open.session
-                    .first_part_with(files, part, &token, &peak)
-                    .await
+                let list = list
+                    .get_or_try_init(|| open.session.list(files, &token))
+                    .await?;
+                let share = list.share(number, count);
+                open.session.first_part_with(&share, &token, &peak).await
             })
             .await?;
         if let Some(halt) = run.halt {

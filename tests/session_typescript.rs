@@ -16,7 +16,6 @@ use chaos::typescript::session::{
 };
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
@@ -135,18 +134,10 @@ fn lay_out(repo: &Path, major: u32, files: &[(&str, &str)]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
-    link_packages(&common::vitest_modules(major), &repo.join("node_modules"));
+    common::link_vitest(major, &repo.join("node_modules"));
 }
 
 /// As npm would leave them, with each package a link.
-fn link_packages(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        symlink(entry.path(), to.join(entry.file_name())).unwrap();
-    }
-}
-
 fn all(first: &FirstRun) -> Vec<TestId> {
     let passed = first.tests.iter().filter(|t| t.state == State::Passed);
     passed.map(|t| t.id.clone()).collect()
@@ -1151,10 +1142,15 @@ async fn decide(
 /// The first run as two sessions do it together. `None` when one of them has to do it all.
 async fn shared_first_run(world: &World) -> Option<FirstRun> {
     let mut parts = Vec::new();
+    let mut list = None;
     for number in 0..2 {
         let mut session = world.open(Options::default()).await.unwrap();
         let stop = CancellationToken::new();
-        let part = session.first_part(None, (number, 2), &stop).await;
+        if list.is_none() {
+            list = Some(session.list(None, &stop).await.unwrap());
+        }
+        let share = list.as_ref().unwrap().share(number, 2);
+        let part = session.first_part(&share, &stop).await;
         parts.push(part.unwrap());
         session.close().await.unwrap();
     }
@@ -1560,7 +1556,8 @@ async fn memory_of_files_that_do_not_run_again_does_not_count() {
     let answers = std::sync::Mutex::new(vec![30, 0, 900, 0, 10]);
     let peak = || answers.lock().unwrap().pop().unwrap();
     let stop = CancellationToken::new();
-    let first = session.first_part_with(None, (0, 1), &stop, &peak).await;
+    let all = session.list(None, &stop).await.unwrap().all();
+    let first = session.first_part_with(&all, &stop, &peak).await;
     let first = first.unwrap();
     assert_eq!(first.files.len(), 2);
     assert_eq!(first.peak, 30);
