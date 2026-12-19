@@ -134,14 +134,19 @@ class Simplifier(ast.NodeTransformer):
             node.iter = ast.List([], ast.Load())
         return node
 
+    visit_AsyncFor = visit_For
+
     def visit_UnaryOp(self, node):
         self.generic_visit(node)
+        if isinstance(node.op, ast.Not):
+            # Of what stands behind it only the truth counts.
+            node.operand = truth(node.operand)
+            constant = isinstance(node.operand, ast.Constant)
+            return ast.Constant(not node.operand.value) if constant else node
         operand = node.operand
         if not is_number(operand):
             return node
         value = operand.value
-        if isinstance(node.op, ast.Not):
-            return ast.Constant(not value)
         if isinstance(node.op, ast.Invert) and type(value) is not int:
             return node
         work = {ast.USub: lambda: -value, ast.UAdd: lambda: +value, ast.Invert: lambda: ~value}
@@ -367,7 +372,11 @@ class Places(ast.NodeVisitor):
 
     def visit_If(self, node):
         if last_name(node.test) == "TYPE_CHECKING":
-            self.types.append((self.span(node.body[0])[0], self.span(node.body[-1])[1]))
+            start = self.span(node.body[0])[0]
+            for decorator in getattr(node.body[0], "decorator_list", []):
+                # These stand in front of what they belong to, and the `@` in front of them.
+                start = min(start, self.starts[decorator.lineno - 1])
+            self.types.append((start, self.span(node.body[-1])[1]))
         self.generic_visit(node)
 
     def visit_BinOp(self, node):

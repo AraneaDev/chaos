@@ -59,6 +59,8 @@ class Simplifying(unittest.TestCase):
         self.assert_same("for i in (): pass", "for i in []: pass")
         self.assert_different("for i in (1,): pass", "for i in []: pass")
         self.assert_different("x = ()", "x = []")
+        loop = "async def f():\n    async for i in {}: pass"
+        self.assert_same(loop.format("()"), loop.format("[]"))
 
     def test_only_the_truth_of_a_test_counts(self):
         self.assert_same("if 5: pass", "if 4: pass")
@@ -73,6 +75,8 @@ class Simplifying(unittest.TestCase):
         self.assert_different("assert f() and 0", "assert False")
         self.assert_different("assert a and 0", "assert False")
         self.assert_different("x = a and 5", "x = a")
+        self.assert_same("x = not (a and 5)", "x = not (a and 4)")
+        self.assert_different("x = not not a", "x = a")
         self.assert_different("if not a < b: pass", "if a >= b: pass")
 
     def test_a_chain_asks_each_once_whether_it_is_true(self):
@@ -132,6 +136,7 @@ class Comparing(unittest.TestCase):
             ("x: int | str = a\n", "|", "+", "a type"),
             ("x = int | None\n", "|", "+", "a type"),
             ("class G[T: int | a]: pass\n", "|", "+", "a type"),
+            ("if TYPE_CHECKING:\n    @a(1)\n    def b(): pass\n", "1", "2", "a type"),
             ("def f[T: (int, a[1])](): pass\n", "1", "2", "a type"),
             ("x = Literal[1]\n", "1", "2", "a type"),
             ("if TYPE_CHECKING:\n    x = 1\n", "1", "2", "a type"),
@@ -164,6 +169,11 @@ class Comparing(unittest.TestCase):
             self.assertEqual(len(found), 1, source)
             same = mutant(source, "any", expression, change[2][4:-1])
             self.assertEqual(gaps.compare(source, listing(same), [change])[0], [])
+
+    def test_a_decorator_for_a_type_checker_is_a_type_from_its_at(self):
+        source = "if TYPE_CHECKING:\n    @(a)\n    def b(): pass\n"
+        change = ("RemoveDecorator", (2, 4), "if TYPE_CHECKING:\n    def b(): pass\n")
+        self.assertEqual(gaps.compare(source, listing(), [change])[0], [])
 
     def test_next_to_an_exception_everything_is_still_listed(self):
         for source, old, new in [

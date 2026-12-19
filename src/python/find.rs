@@ -700,7 +700,11 @@ impl<'a> Finder<'a> {
             let text = self.splice(test.range(), &[]);
             let loose = matches!(
                 test,
-                Expr::BoolOp(_) | Expr::If(_) | Expr::Yield(_) | Expr::YieldFrom(_)
+                Expr::BoolOp(_)
+                    | Expr::If(_)
+                    | Expr::Lambda(_)
+                    | Expr::Yield(_)
+                    | Expr::YieldFrom(_)
             );
             let named = matches!(test, Expr::Named(_));
             let negated = if named || loose && self.parenthesized(test.range()) {
@@ -737,8 +741,9 @@ impl<'a> Finder<'a> {
                     CmpOp::Is | CmpOp::IsNot | CmpOp::In | CmpOp::NotIn
                 ) || self.options.off.contains(&Mutator::Equality)
             }
+            // Python takes no `not lambda: a` without brackets.
+            Expr::Lambda(_) => self.parenthesized(first.range()),
             // Always true or always false, as the other two changes are.
-            Expr::Lambda(_) => false,
             _ => !first.is_literal_expr(),
         }
     }
@@ -922,11 +927,16 @@ impl<'a> Finder<'a> {
         let Expr::NumberLiteral(number) = &*node.operand else {
             return made;
         };
+        if self.skip.is_some() {
+            // Nothing is made here, and the report counts all of them.
+            return made;
+        }
         let range = node.operand.range();
         if self.truth_only.contains_key(&range) {
-            // With any sign it stays true or false.
+            // With any sign it stays true or false, but a float and a complex have no `~`.
+            let whole = matches!(number.value, ast::Number::Int(_));
             return Signs {
-                signs: Vec::new(),
+                signs: if whole { Vec::new() } else { vec!["~"] },
                 not: self.never_false.contains(&range),
                 nothing: false,
             };
@@ -992,6 +1002,20 @@ impl<'a> Finder<'a> {
                 _ => Mutator::Equality,
             };
             let bare = !self.parenthesized(right.range());
+            // `not` typed over the sign in `a is -b` makes it `a is not b`.
+            if bare && *op == CmpOp::Is && self.text(right.range()).starts_with(['+', '-', '~']) {
+                let sign = TextRange::at(right.start(), TextSize::new(1));
+                let mut edits = vec![(sign, "not ".to_string())];
+                let replacement = self.splice(expr.range(), &edits);
+                edits.push((TextRange::empty(sign.end()), format!("{ITSELF}(")));
+                edits.push((TextRange::empty(right.end()), ")".to_string()));
+                if warns_after_is(left) {
+                    edits.push((TextRange::empty(left.start()), format!("{ITSELF}(")));
+                    edits.push((TextRange::empty(left.end()), ")".to_string()));
+                }
+                let written = Some(self.splice(expr.range(), &edits));
+                found.push((Mutator::Sign, ("is", "is not"), replacement, written));
+            }
             for swap in comparisons_for(*op, right, bare) {
                 let mut edits = vec![(at, swap.to_string())];
                 let replacement = self.splice(expr.range(), &edits);
@@ -1163,10 +1187,15 @@ impl<'a> Finder<'a> {
         let range = expr.range();
         let number = self.text(range);
         let float = float_of(expr);
+        // Where nothing is made, the report still counts both.
         let changes = |by: f64| float.is_none_or(|float| float + by != float);
-        let steps = Steps {
-            up: steps.up && changes(1.0),
-            down: steps.down && changes(-1.0),
+        let steps = if self.skip.is_some() {
+            BOTH
+        } else {
+            Steps {
+                up: steps.up && changes(1.0),
+                down: steps.down && changes(-1.0),
+            }
         };
         if steps.up {
             self.emit(Mutator::Number, range, format!("{number} + 1"));
@@ -1268,6 +1297,10 @@ impl<'a> Finder<'a> {
                 }
             };
             self.emit(Mutator::Exception, caught.range(), replacement);
+        }
+        // cosmic-ray takes a tuple in brackets of its own for one type.
+        if self.parenthesized(caught.range()) {
+            self.emit(Mutator::Exception, caught.range(), NEVER_RAISED.to_string());
         }
     }
 
@@ -1477,8 +1510,17 @@ impl<'a> Visitor<'a> for Finder<'a> {
             }
             Stmt::TypeAlias(_) => {}
             Stmt::Expr(node) => {
-                // A number by itself is thrown away, so changing it changes nothing.
+                // A number by itself is thrown away, so changing it changes nothing, except for a
+                // sign that a float does not have.
                 if is_string_statement(stmt) || is_signed_number(&node.value) {
+                    if let Expr::UnaryOp(signed) = &*node.value {
+                        let no_matter = Constants {
+                            always_true: true,
+                            always_false: true,
+                        };
+                        self.truth_only(&node.value, no_matter);
+                        self.sign(&node.value, signed);
+                    }
                     return;
                 }
                 let call = match &*node.value {
@@ -1574,7 +1616,12 @@ impl<'a> Visitor<'a> for Finder<'a> {
         if let Some(guard) = &case.guard {
             self.truth_only(guard, Constants::default());
             // That it is never true is what "never matches" does.
-            self.turned_around(guard, false);
+            // That does not bind what the pattern binds, so a `not` is made where no number
+            // becomes the other one of 0 and 1.
+            let first = self.first_operand(guard);
+            let turns = matches!(first, Expr::NumberLiteral(number)
+                if is_zero(&number.value) || is_one(&number.value));
+            self.turned_around(guard, is_constant(first) && !turns);
             self.visit_expr(guard);
         }
         self.visit_body(&case.body);
@@ -2441,9 +2488,7 @@ mod tests {
                     Equality
                 };
                 let made = replacements(&format!("x = {left} {op} {right}\n"), mutator);
-                let mut made: Vec<_> = (made.iter())
-                    .map(|made| made.replace(" \n ", ""))
-                    .collect();
+                let mut made: Vec<_> = (made.iter()).map(|made| made.replace(" \n ", "")).collect();
                 let right = right.replace("# why\n  ", "");
                 let mut want: Vec<_> = (all.iter().filter(|to| **to != op))
                     .map(|to| format!("{left} {to} {right}"))
@@ -2636,6 +2681,15 @@ mod tests {
     #[test]
     fn a_while_that_never_runs_gets_a_not() {
         // Nothing else makes these true. A number and a `False` have mutators of their own.
+        for test in ["(lambda: a)", "(lambda: a) or b"] {
+            let src = format!("if {test}:\n    f()\n");
+            let negated = format!("not {test}");
+            assert!(replacements(&src, Condition).contains(&negated));
+        }
+        assert_eq!(
+            replacements("if lambda: a:\n    f()\n", Condition),
+            ["True", "False"]
+        );
         for test in ["None", "''", "None or a", "'' or a and b", "None and a"] {
             let src = format!("while {test}:\n    f()\n");
             let negated = format!("not {test}");
@@ -2877,6 +2931,19 @@ mod tests {
     }
 
     #[test]
+    fn a_large_float_in_a_debug_field_is_skipped_like_any_number_there() {
+        // The text of the number is what such a field prints.
+        for number in ["1e20", "5"] {
+            let src = format!("x = f'{{{number}=}}'\n");
+            assert_eq!(skipped(&src), [(1, Number); 2], "{number}");
+        }
+        // Also where only its truth counts.
+        let found = skipped("x = f'{a if -1.0 else b=}'\n");
+        let count = |of| found.iter().filter(|(_, mutator)| *mutator == of).count();
+        assert_eq!((count(Number), count(Sign)), (2, 4));
+    }
+
+    #[test]
     fn a_one_that_is_the_whole_test_is_the_business_of_the_condition_mutator() {
         // `condition` makes every whole test false, so a 1 is only lowered when it is off.
         let src = "while 1:\n    pass\nif 1:\n    pass\nelif 1.0:\n    pass\nx = a if -1 else b\nz = [c for c in d if 1]\n";
@@ -3016,6 +3083,19 @@ mod tests {
         );
     }
     #[test]
+    fn a_tuple_in_brackets_is_also_taken_away_as_a_whole() {
+        let src = "try:\n    f()\nexcept ((A, B)):\n    pass\nexcept ((A)):\n    pass\n";
+        assert_eq!(
+            pairs(src, Exception),
+            [
+                pair("(A, B)", "B"),
+                pair("(A, B)", "A"),
+                pair("(A, B)", never()),
+                pair("A", never()),
+            ]
+        );
+    }
+    #[test]
     fn a_broad_type_is_taken_away_too_and_a_bare_handler_is_left_alone() {
         let src = "try:\n    f()\nexcept Exception:\n    pass\nexcept BaseException as e:\n    pass\nexcept builtins.Exception:\n    pass\nexcept:\n    pass\n";
         assert_eq!(
@@ -3131,6 +3211,33 @@ mod tests {
         );
     }
     #[test]
+    fn not_typed_over_a_sign_after_is_makes_it_is_not() {
+        let made = |src: &str| -> Vec<(String, String)> {
+            (of(src, Sign).iter())
+                .filter(|m| m.replacement.contains("is not"))
+                .map(|m| (m.replacement.clone(), m.code().to_string()))
+                .collect()
+        };
+        assert_eq!(
+            made("x = a is -b * c < d\n"),
+            [pair(
+                "a is not b * c < d",
+                "a is not _chaos_rt.itself(b * c) < d"
+            )]
+        );
+        let constant = pair("a is not 1", "a is not _chaos_rt.itself(1)");
+        assert_eq!(made("x = a is-1\n"), [constant]);
+        // Not where it is no operator: in brackets, and where that would be two of them.
+        for src in [
+            "x = a is (-b)\n",
+            "x = a is not -b\n",
+            "x = a is b - c\n",
+            "x = a == -b\n",
+        ] {
+            assert!(made(src).is_empty(), "{src}");
+        }
+    }
+    #[test]
     fn a_sign_before_a_number_leaves_out_what_number_does() {
         // `~5` is -6, as `-(5 + 1)` is. `+5` is `5`. `not 1` is False, which is no 0 to all.
         assert_eq!(replacements("y = -5\n", Sign), ["not 5", "5"]);
@@ -3162,6 +3269,13 @@ mod tests {
     fn the_sign_of_a_number_that_is_only_true_or_false_matters_little() {
         // Every other sign keeps it true, and `condition` makes the whole test false.
         assert!(none("if -5:\n    f()\n", Sign));
+        // But a float has no `~`, so that one raises.
+        assert_eq!(replacements("if -5.0:\n    f()\n", Sign), ["~5.0"]);
+        assert_eq!(replacements("-5.0\n-5\n", Sign), ["~5.0"]);
+        assert_eq!(
+            replacements("if a or +2j:\n    f()\n", Sign),
+            ["~2j", "not 2j"]
+        );
         assert_eq!(replacements("if a or -5:\n    f()\n", Sign), ["not 5"]);
     }
     #[test]
@@ -3292,6 +3406,11 @@ mod tests {
             let src = format!("match x:\n    case [1, *_] if {guard}:\n        pass\n");
             // "never matches" is the same as a guard that is never true.
             assert_eq!(replacements(&src, Condition), [negated], "{src}");
+        }
+        // "never matches" leaves out what the pattern binds, and these do not.
+        for guard in ["5", "None", "'a' and b"] {
+            let src = format!("match x:\n    case y if {guard}:\n        pass\n");
+            assert_eq!(replacements(&src, Condition), [format!("not {guard}")]);
         }
         // Another change already turns these around.
         for guard in ["a is b", "not a", "1"] {
