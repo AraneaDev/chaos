@@ -959,7 +959,7 @@ impl<'a> Finder<'a> {
                 CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE => Mutator::Boundary,
                 _ => Mutator::Equality,
             };
-            for swap in comparisons_for(*op, left, right) {
+            for swap in comparisons_for(*op, right) {
                 let mut edits = vec![(at, swap.to_string())];
                 let replacement = self.splice(expr.range(), &edits);
                 // Python warns about `is` next to a literal, unless it cannot see it.
@@ -972,7 +972,8 @@ impl<'a> Finder<'a> {
                 }
                 let written = (edits.len() > 1).then(|| self.splice(expr.range(), &edits));
                 let next_to_none = left.is_none_literal_expr() || right.is_none_literal_expr();
-                let raises = next_to_none && mutator == Mutator::Equality && swap == "<";
+                let raises =
+                    next_to_none && mutator == Mutator::Equality && swap.contains(['<', '>']);
                 let becomes = if raises { RAISES } else { swap };
                 found.push((mutator, (op.as_str(), becomes), replacement, written));
             }
@@ -1577,7 +1578,7 @@ fn is_type_alias(annotation: &Expr) -> bool {
 /// a limit and a side. Tests can use the limit itself and never go past it, so the second
 /// change gives up the side: `>=` to `==`. Tests of `==` can use other values on one side
 /// only, so each side is let in too.
-fn comparisons_for(op: CmpOp, left: &Expr, right: &Expr) -> Vec<&'static str> {
+fn comparisons_for(op: CmpOp, right: &Expr) -> Vec<&'static str> {
     let all = match op {
         CmpOp::Lt => ["<=", "!=", "==", ">", ">=", "is", "is not"],
         CmpOp::LtE => ["<", "==", "!=", ">", ">=", "is", "is not"],
@@ -1590,15 +1591,16 @@ fn comparisons_for(op: CmpOp, left: &Expr, right: &Expr) -> Vec<&'static str> {
         CmpOp::In => return vec!["not in"],
         CmpOp::NotIn => return vec!["in"],
     };
-    let ordered = all[0].contains(['<', '>']);
-    if left.is_none_literal_expr() || right.is_none_literal_expr() {
-        // There is one `None`, so `==` and `is` are the same. It has no order, so each of the
-        // four raises a TypeError for the same values, and one stands for all. The code around
-        // can catch that.
-        return if ordered {
-            all[..3].to_vec()
-        } else {
-            vec![all[0], "<"]
+    if right.is_none_literal_expr() {
+        // `a == None` in the place of `a is None` only differs for a class with an `==` of its
+        // own, so nearly no test can tell. Both opposites are made, and one order, which mostly
+        // raises a TypeError that the code around can catch.
+        return match op {
+            CmpOp::Eq => vec!["!=", "is not", "<"],
+            CmpOp::NotEq => vec!["==", "is", "<"],
+            CmpOp::Is => vec!["is not", "!=", "<"],
+            CmpOp::IsNot => vec!["is", "==", "<"],
+            _ => all[..3].to_vec(),
         };
     }
     // Whether two equal numbers are one object is up to Python, not to the program.
@@ -2377,23 +2379,18 @@ mod tests {
         assert_eq!(replacements("x = a not in b\n", Equality), ["a in b"]);
     }
     #[test]
-    fn next_to_none_the_opposite_and_one_order_are_made() {
-        for (op, to) in [
-            ("==", "!="),
-            ("!=", "=="),
-            ("is", "is not"),
-            ("is not", "is"),
+    fn before_none_both_opposites_and_one_order_are_made() {
+        for (op, want) in [
+            ("==", ["!=", "is not", "<"]),
+            ("!=", ["==", "is", "<"]),
+            ("is", ["is not", "!=", "<"]),
+            ("is not", ["is", "==", "<"]),
         ] {
-            for (src, want) in [
-                (format!("x = a {op} None\n"), ["a {to} None", "a < None"]),
-                (format!("x = None {op} a\n"), ["None {to} a", "None < a"]),
-                (
-                    format!("x = a {op} (None)\n"),
-                    ["a {to} (None)", "a < (None)"],
-                ),
-            ] {
-                let want = want.map(|w| w.replace("{to}", to));
-                assert_eq!(replacements(&src, Equality), want);
+            for none in ["None", "(None)"] {
+                assert_eq!(
+                    replacements(&format!("x = a {op} {none}\n"), Equality),
+                    want.map(|to| format!("a {to} {none}"))
+                );
             }
         }
         // An order that is there already raises itself, and these two do not.
@@ -2403,8 +2400,30 @@ mod tests {
         );
         // In a chain it goes by the two operands of the operator itself.
         let chain = replacements("x = a == b == None\n", Equality);
-        assert_eq!(chain.len(), 9);
-        assert_eq!(chain[7..], ["a == b != None", "a == b < None"]);
+        assert_eq!(chain.len(), 10);
+        assert_eq!(
+            chain[7..],
+            ["a == b != None", "a == b is not None", "a == b < None"]
+        );
+    }
+    #[test]
+    fn after_none_every_comparison_is_made() {
+        // A class decides itself what each of them gives, so none tells of another.
+        let all = ["<", "<=", ">", ">=", "==", "!=", "is", "is not"];
+        for op in all {
+            let mutator = if op.contains(['<', '>']) {
+                Boundary
+            } else {
+                Equality
+            };
+            let mut made = replacements(&format!("x = None {op} a\n"), mutator);
+            let mut want: Vec<_> = (all.iter().filter(|to| **to != op))
+                .map(|to| format!("None {to} a"))
+                .collect();
+            made.sort();
+            want.sort();
+            assert_eq!(made, want);
+        }
     }
     #[test]
     fn a_comparison_with_a_number_does_not_become_is() {

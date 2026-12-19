@@ -294,6 +294,14 @@ outcome = "killed"
 [[mutant]]
 file = "inbox.py"
 line = 59
+mutator = "equality"
+replacement = "name != None"
+outcome = "killed"
+
+# test_unsigned: AssertionError: assert True is False
+[[mutant]]
+file = "inbox.py"
+line = 59
 mutator = "return"
 replacement = "not (name is None)"
 outcome = "killed"
