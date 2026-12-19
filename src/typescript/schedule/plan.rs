@@ -401,7 +401,13 @@ mod tests {
         let reason = String::new();
         assert_eq!(says(JobEnd::Failed { reason }), Said::Nothing);
         let finished = Vec::new();
-        assert_eq!(says(JobEnd::TimedOut { finished }), Said::Noticed(By::Hang));
+        assert_eq!(
+            says(JobEnd::TimedOut {
+                finished,
+                met: true
+            }),
+            Said::Noticed(By::Hang)
+        );
     }
 
     #[test]
@@ -433,7 +439,10 @@ mod tests {
         let clean = checked(&JobEnd::Done(result(vec![passes], true)));
         assert!(clean.confirms(&by) && clean.confirms(&By::Hang));
         // It did not even run.
-        let hangs = checked(&JobEnd::TimedOut { finished: vec![] });
+        let hangs = checked(&JobEnd::TimedOut {
+            finished: vec![],
+            met: true,
+        });
         assert!(!hangs.confirms(&by) && !hangs.confirms(&By::Ended));
     }
 

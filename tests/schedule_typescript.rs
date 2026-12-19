@@ -1612,3 +1612,33 @@ async fn a_teardown_that_fails_counts_as_vitest_counts_it() {
         }
     }
 }
+
+/// vitest can hang for a reason that has nothing to do with the mutant.
+#[tokio::test]
+async fn a_hang_before_the_mutant_was_reached_is_tried_again() {
+    let source = "export function net(a: number) { return a - 1; }\n";
+    let test = r#"
+import { expect, test } from "vitest";
+import fs from "node:fs";
+import { net } from "../src/price";
+test("first", async () => {
+  const active = fs.readFileSync(process.env.CHAOS_MUTANT!, "utf8").split("\n")[0];
+  if (active === "0" || fs.existsSync("BASE/hung")) return;
+  fs.writeFileSync("BASE/hung", "");
+  await new Promise(() => {});
+}, 60000);
+test("second", () => { expect(typeof net(1)).toBe("number"); });
+"#;
+    for major in VERSIONS {
+        let outside = tempfile::tempdir().unwrap();
+        let test = test.replace("BASE", outside.path().to_str().unwrap());
+        let files = [("src/price.ts", source), ("tests/price.test.ts", &*test)];
+        let world = World::new(major, &files).await;
+        let mut world = world.only(&[("a - 1", "a + 1")]);
+        world.settings.workers = Some(1);
+        let results = world.audit().await.unwrap();
+        assert!(outside.path().join("hung").exists());
+        let outcome = world.outcome(&results, "a - 1", "a + 1");
+        assert_eq!(letter(outcome), 'S', "vitest {major}: {outcome:?}");
+    }
+}

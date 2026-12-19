@@ -108,8 +108,11 @@ pub enum JobEnd {
     /// The first failure has ended the run before vitest told which one it was. Without
     /// stopping at the first one it does.
     Cut,
-    /// It took longer than its limit, with the time that others took added.
-    TimedOut { finished: Vec<TestResult> },
+    /// It took longer than its limit, with the time that others took added. `met` is as above.
+    TimedOut {
+        finished: Vec<TestResult>,
+        met: bool,
+    },
     /// It was cancelled.
     Stopped { finished: Vec<TestResult> },
     /// The job could not be run, which says nothing about its tests.
@@ -588,8 +591,9 @@ impl Session {
                 };
             }
             end @ (Answer::TimedOut | Answer::Stopped) => {
+                let met = self.launch.was_met();
                 return match live.node.end(Duration::ZERO).await {
-                    Ok(_) if matches!(end, Answer::TimedOut) => JobEnd::TimedOut { finished },
+                    Ok(_) if matches!(end, Answer::TimedOut) => JobEnd::TimedOut { finished, met },
                     Ok(_) => stopped(finished),
                     Err(error) => failed(error.to_string()),
                 };

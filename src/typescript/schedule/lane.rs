@@ -237,14 +237,29 @@ impl<'a> Lane<'a> {
     /// runs again does so in a new session. The end of a job counts as the work of the mutant
     /// only when that was reached, and without a mutant nothing is known when the tests are
     /// stopped twice: `Ran::stopped_by` says so.
+    ///
+    /// When its time is up before a test has ended and before the mutant was reached, something
+    /// else can have kept the tests waiting, so that runs again once too.
     pub async fn run(&mut self, mut job: Job<'_>) -> Result<Ran, Halt> {
         let mut judge = match job.reruns_left {
             Some(left) => Judge::of_a_mutant(left.load(Ordering::Relaxed)),
             None => Judge::of_one_step(),
         };
         let mut stops = Vec::new();
+        let mut has_hung = job.mutant.is_none();
         let ran = loop {
             let mut ran = self.run_to_failure(job).await?;
+            if let JobEnd::TimedOut {
+                finished,
+                met: false,
+            } = &ran.end
+                && finished.is_empty()
+                && !has_hung
+            {
+                has_hung = true;
+                self.in_new_session(&mut job);
+                continue;
+            }
             let signal = ran.end.signal();
             match judge.judge(signal) {
                 Verdict::Stands => {
@@ -266,10 +281,7 @@ impl<'a> Lane<'a> {
                     if let Some(left) = job.reruns_left {
                         left.store(*judge.reruns_left(), Ordering::Relaxed);
                     }
-                    if job.place == Where::Open {
-                        job.place = Where::New;
-                        job.limit += self.work.first_took();
-                    }
+                    self.in_new_session(&mut job);
                 }
             }
         };
@@ -281,6 +293,14 @@ impl<'a> Lane<'a> {
             }
         }
         Ok(ran)
+    }
+
+    /// There everything has to be compiled again, which takes longer.
+    fn in_new_session(&self, job: &mut Job<'_>) {
+        if job.place == Where::Open {
+            job.place = Where::New;
+            job.limit += self.work.first_took();
+        }
     }
 
     /// Runs a job up to its first failure, and as a whole when nobody knows what that was.
@@ -321,8 +341,8 @@ impl<'a> Lane<'a> {
                 return Ok(Ran::new(end, Duration::ZERO));
             }
             Start::TimedOut if active != 0 => {
-                let finished = Vec::new();
-                let end = JobEnd::TimedOut { finished };
+                let (finished, met) = (Vec::new(), true);
+                let end = JobEnd::TimedOut { finished, met };
                 return Ok(Ran::new(end, Duration::ZERO));
             }
             Start::Broken(error) => return Ok(failed(error.to_string())),
