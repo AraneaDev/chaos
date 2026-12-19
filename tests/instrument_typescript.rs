@@ -245,6 +245,30 @@ fn a_switch_does_what_the_change_does() {
             "const f = () => 1, g = function () {}, h = class {}; let i, j; i ||= () => {}; j ??= class { static a = 1 }; const { k = () => 2, l = class {} } = {}; const o = { m: () => {}, n() {}, ['o' + 1]: () => {} };\nlog(f.name, g.name, h.name, i.name, j.name, k.name, l.name, o.m.name, o.n.name, o.o1.name); const r = () => () => 1, s = () => function () {}; log([r().name], [s().name]);\nfunction p(a, b = 1, ...c) { return a; } log(p.length, p.name, ((a, b) => a + b).length);",
         ),
         js(
+            "arrows",
+            "function f(a) { return [(...b) => this.n + a + arguments.length, async (b = a + 1) => [this.n, b, arguments[0]], ({ c }, [d] = [4]) => c + d]; } const [x, y, z] = f.call({ n: 1 }, 2); log(x.length, x(5), y.length, z.length); y().then((v) => log(v)); try { log(z({ c: 3 }), z.name, z({})); z(); } catch (e) { log(error(e)); }\nconst g = (a) => (b) => (c, d) => a + b + c; log(g(1)(2)(3), g.name, g.length, g(1)(2).length); log([1, 2].map((a, i) => a * i)); (async () => { const t = async (a) => a; log(await t(1), t.name, await (async () => 3)()); for (const u of [async () => 1]) log(u().then !== undefined); })();",
+        ),
+        js(
+            "names of arrows",
+            "const a = (x) => x, b = ((x) => x), c = async () => 1; let d, e, h, i, j; d = (x) => x; (e) = (x) => x; h ||= (x) => x; i ??= async () => 2; j = [(x) => x][0]; log(a.name, b.name, c.name, d.name, e.name, h.name, i.name, j.name, ((x) => x).name);\nlet n = 0; const s = Symbol('s'), k = () => 'k' + ++n; const o = { a: (x) => x, 'b c': (x) => x, 0x10: (x) => x, [k()]: (x) => x, [s]: (x) => x, ['l' + 1]: (x) => x, ['q']: (x) => x, ...{ r: (x) => x }, __proto__: (x) => x }; for (const key of Reflect.ownKeys(o)) log(key, o[key].name, o[key].length); log(n, Object.getPrototypeOf(o).name); o.late = (x) => x; log(o.late.name);\nconst { p = (x) => x, w: v = (x) => x } = {}, [q = (x) => x] = []; let r, t; ({ r = (x) => x, z: t = (x) => x } = {}); log(p.name, v.name, q.name, r.name, t.name); function f(y = (x) => x, { z = (x) => x } = {}) { return [y.name, z.name]; } log(f());\nclass A { a = (x) => [x, this.b]; #c = (x) => x; static d = async () => 1; 'e f' = (x) => x; ['g'] = (x) => x; b = 2; names() { return [this.a.name, this.#c.name, A.d.name, this['e f'].name, this.g.name, this.a(1)]; } } log(new A().names()); const { __proto__ = (x) => x } = Object.create(null); log(__proto__.name);",
+        ),
+        js(
+            "names in brackets",
+            "let a, b, c, d, e, f, g, h; const o = {}; ({ p: (a) = (x) => x, q: ((b)) = () => 1, r: c = (x) => x, d = (x) => x } = {}); [(e) = (x) => x, f = (x) => x, o.g = (x) => x, /* ( */ g = (x) => x, ( /* a */ h) = (x) => x] = []; log([a, b, c, d, e, f, o.g, g, h].map((f) => [f.name, f(1)]));\nlet i, j, k; for ((i) = (x) => x; ;) break; (j) ||= (x) => x; (k) = (x) => x; log([i, j, k].map((f) => [f.name, f(1)]));",
+        ),
+        ts(
+            "names in a namespace",
+            "namespace N { export const f = (x: number) => x, { g = () => 1, h: [i = () => 2] } = { h: [] } as any; const j = () => 3; export let k = class {}; export function l() { const m = () => 4; return m; } export const o = { p: () => 5 }; log(f.name, g.name, i.name, j.name, k.name, l().name, o.p.name); export namespace O { export const q = () => 6; const r = () => 7; log(q.name, r.name); } if (k) { const s = () => 8; log(s.name); } }\nconst t = () => 9; log(t.name, (N as any).f(1));",
+        ),
+        ts(
+            "names for variables of a namespace",
+            "const fn = [] as any[]; namespace N { export let f: any, [g]: any = [1], h: any; f = (x: any) => x; fn.push(f); [g = (x: any) => x] = [] as any; fn.push(g); h ??= class {}; fn.push(h); ({ f = (x: any) => x } = {} as any); fn.push(f); ({ a: f = (x: any) => x } = {} as any); fn.push(f); (f as any) = (x: any) => x; fn.push(f); early(); { let f: any; f = (x: any) => x; fn.push(f); } function early() { late = (x: any) => x; fn.push(late); } export let late: any; let own: any; own = (x: any) => x; fn.push(own); export namespace M { f = (x: any) => x; fn.push(f); } } fn.forEach((f) => log(f.name));",
+        ),
+        ts(
+            "names for variables with a type around them",
+            "let a: any, b: any, c: any, d: any, e: any, f: any, g: any, h: any, i: any; (a as any) = (x: any) => x; b! = (x: any) => x; [c! = (x: any) => x] = [] as any; (<any>d) = class {}; (e satisfies any) ??= (x: any) => x; ({ p: (f as any) = (x: any) => x } = {} as any); ((g) as any)! = (x: any) => x; (h) = (x: any) => x; [(i) = (x: any) => x] = [] as any; for (const f_ of [a, b, c, d, e, f, g, h, i]) log(f_.name); const o: any = {}; (o.k as any) = (x: any) => x; log(o.k.name);",
+        ),
+        js(
             "optional chains",
             "const o = { a: { b: [1, { c: () => ({ d: 3 }) }] } }, n = null;\nlog(o?.a.b[1]?.c().d, n?.a.b.c(), o.x?.a.b.c, o.a?.b?.[0], o.x?.(1), n?.[log('no')].a, (n?.a)?.b, o.a?.b.slice(0, 1).length);\nlog(o.a?.b.filter((x) => x > 0).map((x) => x)?.length); log((o.a.b || n)?.slice(1)?.length.toFixed(1)); try { log((n?.a).b); } catch (e) { log(error(e)); }",
         ),
@@ -343,6 +367,10 @@ fn a_switch_does_what_the_change_does() {
             "const a = [1, 2] as const; const b = ['x'] as string[]; let c: number | undefined = a[0]! + 1; const d = <number>c + 1; const e = { f: 1 } satisfies object; type T = typeof e; interface I { g(): T }\nfunction f<U extends I>(x: U | null, y?: number): asserts x is U { if (!x) { throw new Error('x'); } }\nf<I>({ g: () => e }); log(a, b, c, d, e, (c as any) > 1 ? <any>[1] : null);",
         ),
         ts(
+            "typed arrows",
+            "const f = <T,>(a: T, { b }: { b: number } = { b: 1 }): [T, number] => [a, b]; const g = (async <T>(a: T) => a) as <T>(a: T) => Promise<T>; const h = (<any>((a?: number) => a)) satisfies object; log(f(2), f.name, f.length, g.name, g.length, h.name, h.length);\nclass A { declare z: number; private readonly a: (x: number) => number = (x) => x; static #b = (x: any) => x; n() { return [this.a.name, A.#b.name]; } } log(new A().n());",
+        ),
+        ts(
             "narrowing",
             "type A = { kind: 'a'; n: number } | { kind: 'b'; s?: string }; const f = (a: A): unknown => { if (a.kind === 'a') { return a.n + 1; } return (a?.s)!.length + (a.s as string)!.slice(1)!.length; }; log(f({ kind: 'a', n: 1 }), f({ kind: 'b', s: 'xyz' })); const o: any = { p() { return this === o; } }; log((o?.p as any)(), (o?.p)!(), o?.p!());",
         ),
@@ -391,17 +419,17 @@ fn a_module_and_a_script_note_what_is_reached_when() {
         ("a.mjs", "export const f = ", "import { f } from './a.mjs';"),
         ("a.ts", "export const f = ", "import { f } from './a.ts';"),
     ] {
-        let source = format!("{start}(a) => a > 1;\nlet b = [];\n");
+        let source = format!("{start}(a) =>\n  a > 1;\nlet b = [];\n");
         let made = instrumented(&source, name);
         let main = format!(
             "{main} const h = globalThis.__chaos; const ids = (s) => [...s].join(); const early = ids(h.loading);
             console.log(ids(h.loading), ids(h.reached));
             h.start(); f(1); f(2); console.log(ids(h.take()), ids(h.loading) === early); h.start(); f(1); console.log(ids(h.take()));
-            h.active = 1; console.log(f(5), f(1)); console.log(Object.keys(globalThis).includes('__chaos'));"
+            h.active = 2; console.log(f(5), f(1)); console.log(Object.keys(globalThis).includes('__chaos'));"
         );
         let mutants = found(&source, name).mutants;
         let ids = |from: usize| {
-            let is_late = |id: u32| mutants[id as usize - 1].line == 1;
+            let is_late = |id: u32| mutants[id as usize - 1].line == 2;
             let ids = mutants
                 .iter()
                 .map(|m| m.id)
@@ -410,7 +438,7 @@ fn a_module_and_a_script_note_what_is_reached_when() {
         };
         let main_name = if name == "a.cjs" { "m.cjs" } else { "m.mjs" };
         let out = run(&[(main_name, &main), (name, &made.source)]);
-        assert_eq!(mutants[0].code(), "undefined");
+        assert_eq!(mutants[1].code(), "undefined");
         let expected = format!(
             "{} \n{} true\n{}\nundefined undefined\nfalse\n",
             ids(2),
@@ -421,6 +449,282 @@ fn a_module_and_a_script_note_what_is_reached_when() {
     }
 }
 
+#[test]
+fn a_default_export_keeps_its_name() {
+    for value in ["(a) => a", "((a) => a)", "async (a) => a"] {
+        let made = instrumented(&format!("export default {value};"), "a.mjs");
+        assert!(made.source.contains("() => undefined"));
+        let main = "import f from './a.mjs'; console.log(f.name, f.length, await f(2));
+            globalThis.__chaos.active = 1; const { default: g } = await import('./a.mjs?again');
+            console.log(g.length, g(2));";
+        let out = run(&[("m.mjs", main), ("a.mjs", &made.source)]);
+        assert_eq!(out, "default 1 2\n0 undefined\n", "{value}");
+    }
+}
+
+/// Node reads the names of `import { a } from './a.cjs'` from the text of the file, without
+/// running it. Here are the names that it finds, where `b` and `c` are those of the other files.
+/// What TypeScript allows in such an object. Node takes the types out of a `.cts` before it reads
+/// the names, and vitest hands on JavaScript.
+#[test]
+fn types_in_the_exported_object_cost_no_mutants_and_no_names() {
+    let cases = [
+        "{ first<T>(list: T[]): T { return list[0]; }, add, big(a: number) { return a > 10; } }",
+        "{ add, first<T, U extends T = T>(list: T[]) { return list[0]; } }",
+        "{ add, async first<T>(list: T[]) { return list[0]; } }",
+        "{ add, async *first<T>(list: T[]) { yield list[0]; } }",
+        "{ add, get first(): number { return 1; }, set first(a: number) {} }",
+        "{ add, get<T>(a: T) { return a; }, big: 1 }",
+        "{ add, async: add, set: add }",
+        "{ add, get, set }",
+        "{ add, 'a-b'<T>(a: T) { return a; } }",
+        "{ add, [add.name as string]: 1 }",
+        "{ add: add as any, big: 1 }",
+        "{ add: <any>add, big: 1 }",
+        "{ add: add!, big: add }",
+        "{ add: add satisfies object, big: 1 }",
+        "{ add: add<number>, big: 1 }",
+        "{ add: (a: number): a is 1 => a > 1, big: 1 }",
+        "{ add, big: function <T>(this: T) { return 1; } }",
+        "{ add, ...(require('./b.cjs') as object) }",
+        "{ add, ...require('./b.cjs') as object, big: add }",
+        "{ add, big: add } as const",
+        "{ add, big: add } satisfies object",
+        "<any>{ add, big: add }",
+        "{ add, big: class<T> { @add a?: T; private readonly b = 1; declare c: T; static #d(): void; static #d() {} } }",
+        "require('./b.cjs') as any",
+        "(require('./b.cjs') as any)",
+        "{ add: (add as any), ...(<any>require('./b.cjs')), big: add , c: add }",
+        "{ add: add , big: add }",
+    ];
+    let start = "const add: any = (a: number) => a + 1;\nfunction over(a: string): void;\nfunction over(a: any) { exports.over = a > 1; }\n(exports as any).cast = 1;\nabstract class A<T> { abstract a(): T; protected constructor(b?: T) {} c?(): void; }\ninterface I { exports: 1 }\nObject.defineProperty(exports as any, 'given', { value: 1 });\nvar _b: any = require('./b.cjs');\n";
+    let folder = TempDir::new().unwrap();
+    std::fs::write(folder.path().join("b.cjs"), "exports.b = 1;").unwrap();
+    let mut wrong = Vec::new();
+    for (index, value) in cases.iter().enumerate() {
+        for path in ["a.cts", "a.ts", "a.tsx"] {
+            let source = format!("{start}module.exports = {value};\n");
+            if path != "a.ts" && value.contains("<any>") {
+                continue;
+            }
+            let options = FindOptions::default();
+            let found = find_mutants(&source, Path::new(path), &options).unwrap();
+            let token = format!("{index}");
+            match instrument(&source, Path::new(path), &found, &token) {
+                Ok(made) if made.left_out.is_empty() && made.notes.is_empty() => {
+                    let file = |version| folder.path().join(format!("{index}-{version}.cts"));
+                    std::fs::write(file(0), &source).unwrap();
+                    std::fs::write(file(1), &made.source).unwrap();
+                }
+                Ok(made) => wrong.push(format!(
+                    "{path}: {value}: {:?} {:?}",
+                    made.left_out, made.notes
+                )),
+                Err(skipped) => {
+                    wrong.push(format!("{path}: {value}: all {} left out", skipped.len()))
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let main = "import fs from 'node:fs'; import { stripTypeScriptTypes } from 'node:module';
+        const names = async (file, mode) => {
+            const text = stripTypeScriptTypes(fs.readFileSync(file, 'utf8'), { mode });
+            fs.writeFileSync(`${file}.${mode}.cjs`, `return;${text}`);
+            return Object.keys(await import(`./${file}.${mode}.cjs`)).filter((k) => k !== 'module.exports').sort().join(' ');
+        };
+        const found = [];
+        for (let i = 0; i < COUNT; i++) found.push(
+            await Promise.all(['strip', 'transform'].map((mode) =>
+                Promise.all([0, 1].map((v) => names(`${i}-${v}.cts`, mode).catch((e) => `${e}`))))));
+        console.log(JSON.stringify(found));";
+    let main = main.replace("COUNT", &cases.len().to_string());
+    std::fs::write(folder.path().join("m.mjs"), main).unwrap();
+    let output = node(folder.path(), &["m.mjs"]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{error}");
+    let found: Vec<[[String; 2]; 2]> = serde_json::from_slice(&output.stdout).unwrap();
+    for (value, modes) in cases.iter().zip(&found) {
+        // Vite writes the code anew too. Without that, when Node only leaves the types out, it
+        // can find fewer names in the original, never more.
+        let [strip, transform] = modes;
+        let has = |all: &str, one: &str| all.split(' ').any(|name| name == one);
+        let is_lost = strip[0].split(' ').any(|name| !has(&strip[1], name));
+        // Node does not know decorators.
+        let is_read = transform[0].contains("cast default") || value.contains('@');
+        assert!(is_read, "{value}: {modes:?}");
+        if transform[0] != transform[1] || is_lost {
+            wrong.push(format!("{value}\n  {modes:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn node_finds_the_same_names_in_a_commonjs_file() {
+    let star = "Object.keys(_b).forEach(function (key) {\n  if (key === 'default' || key === '__esModule') return;\n  if (key in exports && exports[key] === _b[key]) return;\n  Object.defineProperty(exports, key, {\n    enumerable: true,\n    get: function () {\n      return _b[key];\n    }\n  });\n});";
+    let of_b = |source: &str| source.replace("LOOP", star);
+    let cases = [
+        ("module.exports = { x, 'y-z': x, z: _b.q, w };", "x y-z z"),
+        (
+            "'use strict';\nmodule.exports = {\n  x: f, // one\n  y: g,\n  z: 1 + 1,\n  w,\n};",
+            "x y",
+        ),
+        ("module.exports = { x: f(1), w };", "x"),
+        ("module.exports = { x: f , w };", "x"),
+        ("module.exports = { get x() { return 1; }, w };", "?"),
+        ("module.exports = { v, set x(a) { }, w };", "?"),
+        ("module.exports = { async x() { return 1; }, w };", "?"),
+        ("module.exports = { x() { return 1; }, w };", "x"),
+        (
+            "module.exports = { x, ...require('./b.cjs'), y, ...other, z, [w]: 1, v };",
+            "b x y z",
+        ),
+        ("module.exports = { ...require('./b.cjs').more, y };", "b"),
+        (
+            "if (f) module.exports = { x }; else module.exports = { y };",
+            "x y",
+        ),
+        ("a = module.exports = exports = { x };", ""),
+        (
+            "(function () { module.exports = { x, default: x }; })();",
+            "default x",
+        ),
+        ("module.exports = require('./b.cjs');", "b"),
+        (
+            "module.exports = require('./b.cjs');\nmodule.exports = require('./c.cjs')(1);",
+            "c",
+        ),
+        (
+            "module.exports = require('./b.cjs'); module.exports = f(1);",
+            "",
+        ),
+        ("module.exports = f ? { x } : { y };", ""),
+        (
+            "exports.x = exports['y-w'] = void 0; exports.x = a > 1; module.exports.z = () => 1;",
+            "x y-w z",
+        ),
+        (
+            "exports.x += 1; foo.exports.y = 1; 'exports.z = 1'; /* exports.w = 1 */",
+            "",
+        ),
+        (
+            "Object.defineProperty(exports, '__esModule', { value: true });\nexports.x = 1;",
+            "__esModule x",
+        ),
+        (
+            "Object.defineProperty(exports, 'x', { enumerable: true, value: 1 + 1 });",
+            "x",
+        ),
+        (
+            "Object.defineProperty(exports, 'x', { enumerable: true, get: function () { return b.x; } });",
+            "x",
+        ),
+        (
+            "Object.defineProperty(module.exports, 'x', { get() { return b; } });",
+            "x",
+        ),
+        (
+            "Object.defineProperty(exports, 'x', { get: function () { return b + 1; } });",
+            "",
+        ),
+        (
+            "exports.x = 1; exports.y = 1; Object.defineProperty(exports, 'x', { get: function () { return b + 1; } });",
+            "?",
+        ),
+        (
+            "Object.defineProperty(exports, 'x', { configurable: true, value: 1 });",
+            "",
+        ),
+        ("var _b = require('./b.cjs');\nLOOP\nexports.x = 1;", "b x"),
+        (
+            "const _b = _interopRequireWildcard(require('./b.cjs'));\nLOOP",
+            "b",
+        ),
+        ("var _b = other(require('./b.cjs'));\nLOOP", ""),
+        ("const _b = require('./b.cjs');\nif (f) { LOOP }", ""),
+        (
+            "var _b = require('./b.cjs');\nObject.keys(_b).forEach(function (k) { if (k !== 'default' && !exports.hasOwnProperty(k)) exports[k] = _b[k]; });",
+            "b",
+        ),
+        (
+            "var _b = require('./b.cjs');\nObject.keys(_b).forEach(function (k) { if (k !== 'default' && !Object.prototype.hasOwnProperty.call(exports, k)) exports[k] = _b[k]; });",
+            "b",
+        ),
+        (
+            "var _b = require('./b.cjs');\nObject.keys(_b).forEach(function (k) { if (k !== 'other') exports[k] = _b[k]; });",
+            "",
+        ),
+        (
+            "__exportStar(require('./b.cjs'), exports); tslib_1.__exportStar(require('./c.cjs'), exports);",
+            "b c",
+        ),
+        ("f(__exportStar(require('./b.cjs'), exports));", ""),
+        (
+            "__exportStar(require('./b.cjs'), exports); module.exports = { x };",
+            "x",
+        ),
+        ("0 && (module.exports = { x, y });", "x y"),
+        (
+            "const t = `${exports.x = 1} exports.y = 1`, r = /exports.z = 1/;",
+            "x",
+        ),
+    ];
+    let folder = TempDir::new().unwrap();
+    for name in ["b", "c"] {
+        let source = format!("exports.{name} = 1;");
+        std::fs::write(folder.path().join(format!("{name}.cjs")), source).unwrap();
+    }
+    for (index, (source, _)) in cases.iter().enumerate() {
+        let source = of_b(source);
+        let mut versions = vec![source.clone()];
+        for strings in [false, true] {
+            let options = FindOptions {
+                strings,
+                ..FindOptions::default()
+            };
+            let path = Path::new("a.cjs");
+            let found = find_mutants(&source, path, &options).unwrap();
+            let made = instrument(&source, path, &found, "tok").unwrap();
+            assert_eq!(made.source.lines().count(), source.lines().count());
+            versions.push(made.source);
+        }
+        for (version, text) in versions.iter().enumerate() {
+            // It is read to the end, and nothing of it runs.
+            let file = folder.path().join(format!("{index}-{version}.cjs"));
+            std::fs::write(file, format!("return;{text}")).unwrap();
+        }
+    }
+    let main = "const found = [];
+        for (let i = 0; i < COUNT; i++) found.push(await Promise.all([0, 1, 2].map(async (v) =>
+            Object.keys(await import(`./${i}-${v}.cjs`)).filter((k) => k !== 'module.exports').sort().join(' '))));
+        console.log(JSON.stringify(found));";
+    let main = main.replace("COUNT", &cases.len().to_string());
+    std::fs::write(folder.path().join("m.mjs"), main).unwrap();
+    let output = node(folder.path(), &["m.mjs"]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{error}");
+    let found: Vec<[String; 3]> = serde_json::from_slice(&output.stdout).unwrap();
+    let mut wrong = Vec::new();
+    for ((source, names), found) in cases.iter().zip(&found) {
+        let mut names: Vec<&str> = names.split(' ').chain(["default"]).collect();
+        names.retain(|name| !name.is_empty());
+        names.sort_unstable();
+        names.dedup();
+        let names = names.join(" ");
+        // What versions of Node do not agree on only has to be the same.
+        let names = if names.contains('?') {
+            &found[0]
+        } else {
+            &names
+        };
+        if found.iter().any(|found| found != names) {
+            wrong.push(format!("{source}\n  {names}\n  {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// As jest does it: the test and the file have a global scope that is not the one of the
 /// process, and the helper of the process is put into it.
 #[test]
@@ -428,7 +732,7 @@ fn a_scope_of_its_own_uses_the_helper_it_is_given() {
     let made = instrumented("const f = (a) => a + 1; result = f(1);", "a.js");
     let main = "const vm = require('node:vm'), fs = require('node:fs');
         const code = fs.readFileSync('a.js', 'utf8'), helper = fs.readFileSync('helper.js', 'utf8');
-        vm.runInThisContext(helper); const h = globalThis.__chaos; h.active = 3;
+        vm.runInThisContext(helper); const h = globalThis.__chaos; h.active = 4;
         const inner = vm.createContext({ __chaos: h, result: 0 }); vm.runInContext(code, inner);
         const alone = vm.createContext({ result: 0 }); vm.runInContext(code, alone);
         console.log(inner.result, h.loading.size > 0, alone.result, alone.__chaos === h);";
@@ -438,7 +742,7 @@ fn a_scope_of_its_own_uses_the_helper_it_is_given() {
         ("helper.js", RUNTIME),
     ]);
     assert_eq!(
-        found("const f = (a) => a + 1;", "a.js").mutants[2].code(),
+        found("const f = (a) => a + 1;", "a.js").mutants[3].code(),
         "a * 1"
     );
     assert_eq!(out, "1 true 2 false\n");
@@ -486,9 +790,9 @@ fn what_is_noted_is_forgotten_when_it_has_to_be() {
     let large = instrumented(&source, "b.cjs");
     let main = "const { f } = require('./a.cjs'); const h = globalThis.__chaos;
         const round = () => { h.start(); f(1); f(2); return h.take().size; };
-        const before = round(), again = round(); h.active = 1; const on = f(5), off = (h.active = 0, f(5));
+        const before = round(), again = round(); h.active = 2; const on = f(5), off = (h.active = 0, f(5));
         require('./b.cjs'); console.log(before === again, before > 5, on, off);
-        h.active = 2; console.log(f(5), f(0), round() < before); h.active = 0; console.log(round() === before, f(5));";
+        h.active = 3; console.log(f(5), f(0), round() < before); h.active = 0; console.log(round() === before, f(5));";
     let files = [
         ("m.cjs", main),
         ("a.cjs", &*small.source),

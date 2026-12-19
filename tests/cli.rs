@@ -546,10 +546,11 @@ fn list_shows_the_mutants_of_a_typescript_file() {
     let (code, out, err) = run(&project, &["audit", "price.ts", "--list"]);
     assert_eq!(code, 0, "{err}");
     assert!(
-        out.starts_with("price.ts   6 mutants, no test run\n"),
+        out.starts_with("price.ts   7 mutants, no test run\n"),
         "{out}"
     );
     let expected = [
+        "line 1 return (a: number, b: number): number => a + b -> () => undefined",
         "line 1 return a + b -> undefined",
         "line 1 arithmetic a + b -> a - b",
         "line 1 arithmetic a + b -> a * b",

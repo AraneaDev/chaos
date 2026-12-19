@@ -56,6 +56,9 @@ const LONG_CHAIN: &str = "one of more than 200 operators or calls in a row";
 /// holds the whole text of its operator, which adds up in a long chain.
 const MAX_OPERATORS: usize = 200;
 
+/// What a function that gives back a value becomes.
+pub(super) const EMPTY_ARROW: &str = "() => undefined";
+
 /// A byte order mark is no part of the first line.
 const BOM: &str = "\u{feff}";
 
@@ -64,6 +67,9 @@ struct Finder<'s> {
     comments: Vec<Range>,
     options: &'s FindOptions,
     lines: LineStarts,
+    /// The line and the offset of the last mutant, and the characters before it on that line. A
+    /// line can hold a whole file, so they are not counted anew for each mutant.
+    column: (u32, usize, usize),
     scope: Vec<String>,
     /// The name that the function or class at hand gets from what it is assigned to.
     name: Option<String>,
@@ -96,6 +102,7 @@ impl<'s> Finder<'s> {
             comments: program.comments.iter().map(|c| c.span).collect(),
             options,
             lines: line_starts(source),
+            column: (0, 0, 0),
             scope: Vec::new(),
             name: None,
             operators: 0,
@@ -200,6 +207,25 @@ impl<'s> Finder<'s> {
         in_lines && !self.options.off.contains(&mutator)
     }
 
+    /// The column of an offset on this line, from 1.
+    fn column_of(&mut self, at: usize, line: u32) -> u32 {
+        let mut line_start = self.lines.start_of(line);
+        if line_start == 0 && self.source.starts_with(BOM) {
+            line_start = BOM.len().min(at);
+        }
+        let count = |from: usize, to: usize| self.source[from..to].chars().count();
+        let (last_line, last, before) = self.column;
+        let before = if last_line != line || (at < last && at - line_start < last - at) {
+            count(line_start, at)
+        } else if at < last {
+            before - count(at, last)
+        } else {
+            before + count(last, at)
+        };
+        self.column = (line, at, before);
+        before as u32 + 1
+    }
+
     fn emit(&mut self, mutator: Mutator, range: Range, replacement: String) {
         let original = normalise(self.text(range));
         self.emit_full(mutator, range, original, replacement, Place::Expression);
@@ -218,13 +244,12 @@ impl<'s> Finder<'s> {
         if !self.wanted(mutator, line) || replacement == self.text(range) {
             return;
         }
-        let before = &self.source[self.lines.start_of(line)..start];
-        let before = before.strip_prefix(BOM).unwrap_or(before);
+        let column = self.column_of(start, line);
         self.mutants.push(Mutant {
             id: 0,
             mutator,
             line,
-            column: before.chars().count() as u32 + 1,
+            column,
             function: if self.scope.is_empty() {
                 "<module>".to_string()
             } else {
@@ -491,7 +516,7 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if it.optional {
-            self.chain(it.span, it.callee.span(), "");
+            self.chain(it.span, &it.callee, "");
         }
         self.call(it);
         self.array_call(it.span, "", &it.callee, &it.arguments);
@@ -510,21 +535,21 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
         if it.optional {
-            self.chain(it.span, it.object.span(), dot_after(&it.object));
+            self.chain(it.span, &it.object, dot_after(&it.object));
         }
         self.operand(|this| this.visit_expression(&it.object));
     }
 
     fn visit_private_field_expression(&mut self, it: &PrivateFieldExpression<'a>) {
         if it.optional {
-            self.chain(it.span, it.object.span(), dot_after(&it.object));
+            self.chain(it.span, &it.object, dot_after(&it.object));
         }
         self.operand(|this| this.visit_expression(&it.object));
     }
 
     fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
         if it.optional {
-            self.chain(it.span, it.object.span(), "");
+            self.chain(it.span, &it.object, "");
         }
         self.operand(|this| this.visit_expression(&it.object));
         self.apart(|this| this.visit_expression(&it.expression));
@@ -657,7 +682,10 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
         let name = self.name.take();
-        self.scoped(name, |this| walk::walk_arrow_function_expression(this, it));
+        self.scoped(name, |this| {
+            this.arrow(it);
+            walk::walk_arrow_function_expression(this, it);
+        });
     }
 
     fn visit_class(&mut self, it: &Class<'a>) {

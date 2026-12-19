@@ -4,20 +4,23 @@
 //! text put in, so everything that was there stays, on the line where it was. Nothing that is
 //! put in has a line end.
 
+mod exports;
 mod one_line;
 mod places;
 
+use super::find::EMPTY_ARROW;
 use super::parse::{STACK_BYTES, parse};
 use crate::find::Found;
 use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
 pub use crate::python::instrument::LeftOut;
 use crate::stack::on_stack;
+use exports::Exports;
 use one_line::{keep_division, needs_brackets, one_line};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::Visit;
 use oxc_span::{GetSpan, Span as Range};
-use places::{Part, Places};
+use places::{Name, Part, Places};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -31,6 +34,8 @@ pub struct Instrumented {
     pub switched: Vec<u32>,
     /// The ones that have none, in id order. They must be counted as skipped.
     pub left_out: Vec<LeftOut>,
+    /// What a person should know about the file with the switches.
+    pub notes: Vec<String>,
     /// Where `// @ts-nocheck` can only go on a line of its own.
     checked_from: Option<usize>,
 }
@@ -41,6 +46,7 @@ impl Instrumented {
         Instrumented {
             source: source.to_string(),
             switched: Vec::new(),
+            notes: Vec::new(),
             left_out: Vec::new(),
             checked_from: None,
         }
@@ -83,6 +89,7 @@ const HAS_LINES: &str = "needs line ends that cannot be written another way";
 const TOO_DEEP: &str = "inside of too many other mutants";
 const CONSTRUCTOR: &str = "only a method with this name written out is the constructor";
 const CASE_DECLARES: &str = "the case declares something that cannot be skipped";
+const LOSES_NAME: &str = "the function gets its name from a key that is worked out";
 const NOT_FOUND: &str = "not in the source";
 
 /// How many switches go around each other. Node reads calls nested about 600 deep when each has
@@ -130,11 +137,16 @@ fn instrument_in(
     let allocator = Allocator::default();
     let program = parse(&allocator, source, path).map_err(|_| BREAKS_FILE)?;
     let mut places = Places::new(source, mutants);
+    places.loses_brackets = program.source_type.is_typescript()
+        || path.extension().is_some_and(|extension| extension == "jsx");
     places.visit_program(&program);
 
     let names = Names::not_in(source);
     let last = mutants.iter().map(|m| m.id).max().unwrap_or(0);
-    let frame = Frame::new(source, &program, opening(&names, token, last), &names);
+    let opening = opening(&names, token, last);
+    let reads = |text: &str| parse(&Allocator::default(), text, path).is_ok();
+    let exports = Exports::of(source, &program);
+    let (frame, notes) = frame_that_reads(source, &program, &opening, &names, &exports, &reads)?;
     let mut left_out = Vec::new();
     let mut plans = Vec::new();
     for m in mutants {
@@ -150,10 +162,6 @@ fn instrument_in(
         edits.extend(edits_of(&plans, chosen, &places, &names));
         written(source, edits)
     };
-    let reads = |text: &str| parse(&Allocator::default(), text, path).is_ok();
-    if !reads(&write(&[])) {
-        return Err(BREAKS_FILE);
-    }
     let mut chosen = Vec::new();
     let all: Vec<usize> = (0..plans.len()).collect();
     let mut broken = Vec::new();
@@ -166,11 +174,40 @@ fn instrument_in(
     }));
     left_out.sort_by_key(|l| l.id);
     Ok(Instrumented {
+        notes,
         source: write(&chosen),
         switched: chosen.iter().map(|&index| plans[index].0).collect(),
         left_out,
         checked_from: frame.checked_from,
     })
+}
+
+const NO_NAMES: &str = "Node reads the names of `import { a } from` a CommonJS file from its text, \
+                        and Chaos cannot keep them readable here. A test that has Node itself \
+                        import a name from this file fails because of that.";
+
+/// What goes into the file besides the switches, and what to say about it. The names for Node
+/// are left out when the file cannot be read with them: no mutant depends on them.
+fn frame_that_reads(
+    source: &str,
+    program: &Program<'_>,
+    opening: &str,
+    names: &Names,
+    exports: &Exports,
+    reads: &dyn Fn(&str) -> bool,
+) -> Result<(Frame, Vec<String>), &'static str> {
+    let made = |exports: &Exports| {
+        let frame = Frame::new(source, program, opening.to_string(), names, exports);
+        reads(&written(source, frame.edits.clone())).then_some(frame)
+    };
+    if let Some(frame) = made(exports) {
+        return Ok((frame, Vec::new()));
+    }
+    if exports.is_empty() {
+        return Err(BREAKS_FILE);
+    }
+    let frame = made(&Exports::default()).ok_or(BREAKS_FILE)?;
+    Ok((frame, vec![NO_NAMES.to_string()]))
 }
 
 /// Adds those of `group` to `chosen` with which the file can still be read, and the others to
@@ -232,7 +269,13 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(source: &str, program: &Program<'_>, mut opening: String, names: &Names) -> Self {
+    fn new(
+        source: &str,
+        program: &Program<'_>,
+        mut opening: String,
+        names: &Names,
+        exports: &Exports,
+    ) -> Self {
         let after_hashbang = program.hashbang.as_ref().map(|hashbang| {
             let end = hashbang.span.end as usize;
             let line_end = (source[end..].chars())
@@ -269,8 +312,17 @@ impl Frame {
             None => Edit::at(start, Layer::Frame, opening),
         };
         // A declaration gives a script no value of its own, so it keeps the one it had.
-        let closing = format!(";var {0}loaded={0}helper().end();", names.0);
+        let seen = exports.written();
+        let seen = seen.map_or(String::new(), |seen| format!(",{}names={seen}", names.0));
+        let closing = format!(";var {0}loaded={0}helper().end(){seen};", names.0);
         let end = (program.body.last()).map_or(opening.span.end, |s| s.span().end as usize);
+        edits.extend(exports.defined_on.iter().map(|&(start, end)| Edit {
+            span: Span { start, end },
+            layer: Layer::Expression,
+            // Brackets alone do not stay when a tool writes the code anew.
+            open: "(0,".to_string(),
+            close: ")".to_string(),
+        }));
         edits.push(opening);
         edits.push(Edit::at(end, Layer::End, closing));
         Frame {
@@ -405,6 +457,22 @@ fn plan(
     let edits = match m.place {
         Place::Expression => {
             let around = *places.around.get(&m.span).ok_or(NOT_FOUND)?;
+            match places.named.get(&around) {
+                Some(Name::Unknown) => return Err(LOSES_NAME),
+                // The whole property, so that the key is worked out once.
+                Some(Name::Computed { key, property }) => {
+                    let key = one_line(&source[key.start..key.end], path).ok_or(HAS_LINES)?;
+                    let code = one_line(m.code(), path).ok_or(HAS_LINES)?;
+                    let open = format!("...({on}?{{[{key}]:{code}}}:{{");
+                    return Ok(Plan::Edits(vec![edit(
+                        *property,
+                        Layer::Expression,
+                        open,
+                        "})",
+                    )]));
+                }
+                Some(Name::Known(_)) | None => {}
+            }
             let brackets = needs_brackets(m.code(), path).ok_or(BREAKS_FILE)?;
             let code = one_line(m.code(), path).ok_or(HAS_LINES)?;
             let code = if around == m.span {
@@ -558,7 +626,11 @@ fn edits_of(
     for ((start, end), codes) in &switches {
         let (start, end) = (*start, *end);
         let span = Span { start, end };
-        edits.push(switch(span, codes, names));
+        let name = match places.named.get(&span) {
+            Some(Name::Known(name)) => Some(name.as_str()),
+            _ => None,
+        };
+        edits.push(switch(span, codes, names, name));
         for apart in places.statements.get(&span).into_iter().flatten() {
             let key = (apart.span.start, apart.span.end);
             let (before, after) = statements.entry(key).or_default();
@@ -580,7 +652,14 @@ fn edits_of(
 /// One question about all mutants of an expression, so code without an active mutant asks once
 /// in each place. The original comes last, so that nothing has to be written after it that a
 /// reader could take for the type of an arrow function.
-fn switch(span: Span, codes: &[(u32, &str)], names: &Names) -> Edit {
+///
+/// A function that stands right behind `a =` is called `a`, and one in a switch is not. So it
+/// gets its `name` as the value of a property instead.
+fn switch(span: Span, codes: &[(u32, &str)], names: &Names, name: Option<&str>) -> Edit {
+    let (before, after) = match name {
+        Some(name) => (format!("({{[{name}]:("), format!(")}})[{name}]")),
+        None => (String::new(), String::new()),
+    };
     let ids: Vec<u32> = codes.iter().map(|(id, _)| *id).collect();
     let mut open = format!("({}?", names.any(&ids));
     for (index, (id, code)) in codes.iter().enumerate() {
@@ -589,16 +668,18 @@ fn switch(span: Span, codes: &[(u32, &str)], names: &Names) -> Edit {
         }
         match *code {
             "true" | "false" | "undefined" => open.push_str(code),
+            EMPTY_ARROW => open.push_str(&format!("{before}({code}){after}")),
             code => open.push_str(&format!("({code})")),
         }
         open.push(':');
     }
+    open.push_str(&before);
     open.push('(');
     Edit {
         span,
         layer: Layer::Expression,
         open,
-        close: "))".to_string(),
+        close: format!("){after})"),
     }
 }
 

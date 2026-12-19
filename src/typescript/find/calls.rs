@@ -51,6 +51,30 @@ fn method_of<'b, 'a>(callee: &'b Expression<'a>) -> Option<&'b MemberExpression<
     }
 }
 
+fn is_undefined(value: &Expression<'_>) -> bool {
+    matches!(value, Expression::Identifier(name) if name.name == "undefined")
+}
+
+/// The chain that ends at the brackets around it, as in `(a?.b)` and `(a?.b)!`, and how many `!`
+/// are there.
+fn in_brackets<'b, 'a>(mut expr: &'b Expression<'a>) -> Option<(&'b Expression<'a>, usize)> {
+    let (mut marks, mut ended) = (0, false);
+    loop {
+        expr = match expr {
+            Expression::ParenthesizedExpression(node) => {
+                ended = true;
+                &node.expression
+            }
+            Expression::TSNonNullExpression(node) => {
+                marks += 1;
+                &node.expression
+            }
+            Expression::ChainExpression(_) if ended => return Some((expr, marks)),
+            _ => return None,
+        };
+    }
+}
+
 /// A dot for after `object`. Right after a number it would be part of that.
 pub(super) fn dot_after(object: &Expression<'_>) -> &'static str {
     match object {
@@ -159,19 +183,42 @@ impl Finder<'_> {
     /// A value that a function gives back becomes `undefined`.
     pub(super) fn returned(&mut self, value: &Expression<'_>) {
         let value = value.without_parentheses();
-        if !matches!(value, Expression::Identifier(name) if name.name == "undefined") {
+        if !is_undefined(value) {
             self.emit(Mutator::Return, value.span(), "undefined".to_string());
         }
     }
 
+    /// A function that gives back a value also becomes `() => undefined` as a whole, as with
+    /// Stryker, which takes its parameters and its promise away. Without any of those that is
+    /// what `returned` does.
+    pub(super) fn arrow(&mut self, node: &ArrowFunctionExpression<'_>) {
+        let Some(value) = node.body.as_expression() else {
+            return;
+        };
+        let has_more = node.r#async || node.params.has_parameter();
+        if has_more && !is_undefined(value.without_parentheses()) {
+            self.emit(Mutator::Return, node.span, EMPTY_ARROW.to_string());
+        }
+    }
+
     /// `a?.b`, `a?.[b]` and `a?.()` without the question mark. `before` is what stands in
-    /// front of it.
-    pub(super) fn chain(&mut self, range: Range, before: Range, instead: &str) {
+    /// front of it. A chain in brackets there ends at them, so `(a?.b)?.c` becomes `(a?.b).c`,
+    /// which fails without an `a`, and also `a?.b.c`, which does not.
+    pub(super) fn chain(&mut self, range: Range, before: &Expression<'_>, instead: &str) {
         if self.too_long(Mutator::Chain, range) {
             return;
         }
-        if let Some(at) = self.word_after(before.end, "?.") {
-            let text = self.splice(range, &[(at, instead.to_string())]);
+        let around = before.span();
+        let Some(at) = self.word_after(around.end, "?.") else {
+            return;
+        };
+        let dot = (at, instead.to_string());
+        let text = self.splice(range, std::slice::from_ref(&dot));
+        self.emit(Mutator::Chain, range, text);
+        if let Some((inner, marks)) = in_brackets(before) {
+            let bare = self.splice(inner.span(), &[]) + &"!".repeat(marks);
+            let bare = (around, bare);
+            let text = self.splice(range, &[bare, dot]);
             self.emit(Mutator::Chain, range, text);
         }
     }
@@ -308,15 +355,59 @@ mod tests {
         );
         assert!(made("function f() { return; }", Return).is_empty());
         assert!(made("function f() { return undefined; }", Return).is_empty());
-        assert_eq!(made("x = a => a.b;", Return), ["1:10 a.b -> undefined"]);
-        assert_eq!(
-            made("x = async () => ({ a });", Return),
-            ["1:18 { a } -> undefined"]
-        );
+        assert_eq!(made("x = () => a.b;", Return), ["1:11 a.b -> undefined"]);
         assert!(made("x = () => undefined; y = () => { a; };", Return).is_empty());
         // The same change as that of the call, so it is made once.
         assert_eq!(made("x = () => a();", Return), ["1:11 a() -> undefined"]);
         assert!(made("x = () => a();", Call).is_empty());
+    }
+
+    #[test]
+    fn an_arrow_also_loses_its_parameters_and_its_promise() {
+        for (arrow, value) in [
+            ("a => b", "b"),
+            ("([a], b = c()) => b", "b"),
+            ("(...a) => void 0", "void 0"),
+            ("<T,>(a: T): T => a", "a"),
+            ("async () => b", "b"),
+        ] {
+            let value_at = 5 + arrow.rfind(value).unwrap();
+            assert_eq!(
+                made(&format!("x = {arrow};"), Return),
+                [
+                    format!("1:5 {arrow} -> () => undefined"),
+                    format!("1:{value_at} {value} -> undefined"),
+                ]
+            );
+        }
+        for source in [
+            "x = a => undefined;",
+            "x = async () => (undefined);",
+            "x = a => { b; };",
+            "x = async function () { b; };",
+        ] {
+            assert!(made(source, Return).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_chain_in_brackets_also_goes_on_with_what_comes_after_it() {
+        for (source, kept, joined) in [
+            ("(a?.b)?.c", "(a?.b).c", "a?.b.c"),
+            ("((a?.b))?.[c]", "((a?.b))[c]", "a?.b[c]"),
+            ("(a?.b(d))?.(c)", "(a?.b(d))(c)", "a?.b(d)(c)"),
+            ("(a?.b)!?.c", "(a?.b)!.c", "a?.b!.c"),
+        ] {
+            let all = made(&format!("x = {source};"), Chain);
+            assert_eq!(
+                all[..2],
+                [
+                    format!("1:5 {source} -> {kept}"),
+                    format!("1:5 {source} -> {joined}"),
+                ]
+            );
+        }
+        assert_eq!(made("x = (a.b)?.c;", Chain), ["1:5 (a.b)?.c -> (a.b).c"]);
     }
 
     #[test]

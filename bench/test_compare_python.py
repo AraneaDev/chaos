@@ -6,9 +6,12 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import compare_python as cp  # noqa: E402
@@ -419,6 +422,156 @@ class KeepEvery(unittest.TestCase):
             self.assertEqual(read(one), read(two))
             self.assertNotEqual(read(one), original)
             self.assertEqual(slurp(os.path.join(project, "tests", "test_m.py"), "rb"), original)
+
+    def test_a_link_out_of_the_project_is_refused_before_anything_is_written(self):
+        writes = "#!/bin/sh\nfor file in pkg/m.py chaos.toml tests/test_m.py .pytest_cache; do echo written >> $file; done\nexit 1\n"
+        for linked in (None, "pkg", "pkg/m.py", "chaos.toml", "tests", "tests/test_m.py"):
+            for relative in (False, True):
+                for use_git in (False, True):
+                    with self.subTest(linked=linked, relative=relative, git=use_git), tempfile.TemporaryDirectory() as top:
+                        top = os.path.realpath(top)
+                        project, work, tool = (os.path.join(top, name) for name in ("p", "work", "tool"))
+                        files = {"pkg/m.py": "X = 1\n", "tests/test_m.py": SAMPLE, "chaos.toml": "workers = 9\n"}
+                        files = {os.path.join(project, name): text for name, text in files.items()}
+                        for path, text in {**files, tool: writes}.items():
+                            os.makedirs(os.path.dirname(path), exist_ok=True)
+                            with open(path, "w") as f:
+                                f.write(text)
+                        os.chmod(tool, 0o755)
+                        os.mkdir(work)
+                        if linked:
+                            path, real = os.path.join(project, linked), os.path.join(top, "real")
+                            os.rename(path, real)
+                            os.symlink(os.path.relpath(real, os.path.dirname(path)) if relative else real, path)
+                        if use_git:
+                            for command in (["init", "-q"], ["add", "-A"]):
+                                subprocess.run(["git", "-C", project, *command], check=True, capture_output=True)
+                        args = argparse.Namespace(
+                            project=project, file="pkg/m.py", tests=["tests/test_m.py"], keep_every=1, names=[project],
+                            chaos=tool, cosmic_ray=tool, python=sys.executable,
+                        )  # fmt: skip
+                        for run in (lambda: cp.run_chaos(args, work, use_git), lambda: cp.run_cosmic(args, work, use_git, False)):
+                            if linked:
+                                with self.assertRaisesRegex(cp.SetupError, f"`{linked}` is a link .* leads out of the copy"):
+                                    run()
+                            else:
+                                self.assertTrue(run()["problems"])
+                        self.assertEqual({path: slurp(path) for path in files}, files)
+
+    def test_a_file_outside_of_the_project_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = os.path.realpath(root)
+            project = os.path.join(root, "p")
+            os.makedirs(os.path.join(project, "pkg"))
+            for name in ("m.py", "p/pkg/m.py", "p/test_m.py"):
+                open(os.path.join(root, name), "w").close()
+            base = [project, "--tests", "test_m.py", "--python", "x", "--chaos", "x", "--out", "x"]
+            up = "pkg" + "/.." * 20
+            for file in (f"{up}{root}/m.py", "pkg/../../m.py", "../m.py", f"{root}/m.py", "pkg/.."):
+                with self.assertRaises(SystemExit, msg=file), contextlib.redirect_stderr(io.StringIO()):
+                    cp.parse_args([base[0], file, *base[1:]])
+            for file in ("pkg/m.py", "pkg/../pkg/m.py", f"{project}/pkg/m.py"):
+                self.assertEqual(cp.parse_args([base[0], file, *base[1:]]).file, "pkg/m.py")
+
+    def test_the_tools_get_nothing_that_names_the_project(self):
+        mine = {
+            "PWD": "/w/p/sub", "OLDPWD": "/x", "INIT_CWD": "/x", "npm_config_x": "1", "VIRTUAL_ENV": "/v",
+            "PATH": "/w/p/node_modules/.bin:/usr/bin:/w/p:/w/pp/bin", "PYTHONPATH": "/w/p/src", "NODE_PATH": "/a:/w/p/b",
+            "SOME_OPTION": "--require=/w/p/x.js", "A_URL": "file:///w/p", "B": "/w/pp", "C": "w/p", "LINKED": "/link/x", "GIT_DIR": "/g",
+        }  # fmt: skip
+        env, left_out = cp.tool_env(["/w/p", "/link"], "/copy", mine)
+        self.assertEqual(
+            env, {"PWD": "/copy", "PATH": "/usr/bin:/w/pp/bin", "NODE_PATH": "/a", "B": "/w/pp", "C": "w/p"}
+        )
+        self.assertEqual(left_out, sorted(set(mine) - {"PWD", "B", "C"}))
+
+    def test_every_change_of_the_project_is_seen(self):
+        with tempfile.TemporaryDirectory() as root:
+            def write(name, text="x"):
+                os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
+                with open(os.path.join(root, name), "w") as f:
+                    f.write(text)
+
+            names = ("a", "b", "c", "mode", "gone", "node_modules/x/y", ".venv/z", ".git/HEAD", "sub/.git/HEAD", "out/r", "e/f")
+            for name in names:
+                write(name)
+            os.symlink("a", os.path.join(root, "link"))
+            skip = [os.path.join(root, "out")]
+            before = cp.listing(root, skip)
+            self.assertEqual(cp.changed(before, cp.listing(root, skip)), [])
+            stat = os.stat(os.path.join(root, "c"))
+            time.sleep(0.02)
+            write("b", "yy")
+            write("c", "z")
+            os.utime(os.path.join(root, "c"), ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            write("node_modules/x/y", "z")
+            write(".venv/z", "zz")
+            write(".git/HEAD", "zz")
+            write("sub/.git/HEAD", "zz")
+            write("out/r", "zz")
+            write("new/n")
+            os.chmod(os.path.join(root, "mode"), 0o600)
+            os.remove(os.path.join(root, "gone"))
+            os.remove(os.path.join(root, "link"))
+            os.symlink("b", os.path.join(root, "link"))
+            write("e/h")
+            os.remove(os.path.join(root, "e/h"))
+            self.assertEqual(
+                cp.changed(before, cp.listing(root, skip)),
+                [".venv/z", "b", "c", "e", "gone", "link", "mode", "new/n", "node_modules/x/y"],
+            )
+
+    def test_a_copy_that_is_not_writable_is_removed_too(self):
+        with tempfile.TemporaryDirectory() as root:
+            copy, outside = os.path.join(root, "copy"), os.path.join(root, "outside")
+            os.makedirs(os.path.join(copy, "a/b"))
+            os.mkdir(outside, 0o500)
+            open(os.path.join(copy, "a/b/c"), "w").close()
+            os.symlink(outside, os.path.join(copy, "a/link"))
+            for name in ("a/b", "a", ""):
+                os.chmod(os.path.join(copy, name), 0o500)
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                cp.remove(copy)
+            self.assertEqual((os.path.lexists(copy), said.getvalue()), (False, ""))
+            self.assertEqual(os.stat(outside).st_mode & 0o777, 0o500)
+            # Already gone is fine.
+            cp.remove(copy)
+            os.mkdir(copy)
+            with mock.patch.object(cp.shutil, "rmtree"), contextlib.redirect_stderr(io.StringIO()) as said:
+                cp.remove(copy)
+            self.assertIn(f"{copy} could not be removed", said.getvalue())
+
+    def test_a_file_is_written_in_the_place_of_a_link(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("a", "b"):
+                with open(os.path.join(root, name), "w") as f:
+                    f.write(name)
+            os.symlink("a", os.path.join(root, "link"))
+            cp.write_file(root, os.path.join(root, "link"), "new")
+            self.assertEqual([slurp(os.path.join(root, name)) for name in ("a", "link")], ["a", "new"])
+
+    def test_tools_that_write_in_the_project_are_noticed(self):
+        # By `PWD` they reach their copy. A path that a project names itself cannot be stopped.
+        for away in (None, "new"):
+            with self.subTest(away=away), tempfile.TemporaryDirectory(dir="/tmp") as top:
+                top = os.path.realpath(top)
+                project, tool = os.path.join(top, "p"), os.path.join(top, "tool")
+                os.makedirs(project)
+                script = "#!/bin/sh\n[ $1 = --version ] && echo 8.9.0 && exit\necho x >> $PWD/written\n"
+                script += f"echo x >> {project}/{away}\n" if away else ""
+                for path, text in {f"{project}/m.py": "X = 1\n", f"{project}/test_m.py": SAMPLE, tool: script + "exit 1\n"}.items():
+                    with open(path, "w") as f:
+                        f.write(text)
+                os.chmod(tool, 0o755)
+                info = {"addopts": [], "env_addopts": "", "error": None, "plugins": {}, "warnings": []}
+                arguments = [project, "m.py", "--tests", "test_m.py", "--python", sys.executable, "--chaos", tool]
+                arguments += ["--cosmic-ray", tool, "--out", f"{top}/out", "--runs", "1", "--tmp-base", "/tmp"]
+                said = io.StringIO()
+                with mock.patch.dict(os.environ, {"PWD": project}), mock.patch.object(cp, "probe_pytest", return_value=info):
+                    with contextlib.redirect_stdout(said), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(cp.main(arguments), 2)
+                self.assertEqual(sorted(os.listdir(project)), sorted(filter(None, ["m.py", "test_m.py", away])))
+                self.assertEqual("the project was changed: new" in said.getvalue(), bool(away), said.getvalue())
 
     def test_header_banner_and_file_name(self):
         selection = {"tests/a.py": {"total": 5, "kept": ["test_a", "T.test_c"], "left_out": ["test_b", "T.test_d", "test_e"]}}

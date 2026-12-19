@@ -4,7 +4,10 @@ cosmic-ray finds, and how much faster is it per tested mutant?
 
 Standard library only. One audit at a time, tools alternate, and the middle run by total
 time counts. The project given is never written to: each tool works on its own copy in a
-short temporary folder, which is removed afterwards, also on Ctrl-C and on errors.
+short temporary folder, which is removed afterwards, also on Ctrl-C and on errors. A
+project with a link to a place outside of it is refused, because the tools could write there
+through it. The tools do not get the environment variables that name the project. When a file of
+the project has changed all the same, the result does not count and says which one.
 
     python3 bench/compare_python.py PROJECT FILE --tests TEST [TEST ...] \\
         --python PYTHON --chaos CHAOS --cosmic-ray COMMAND --out FOLDER [--runs 3]
@@ -12,6 +15,7 @@ short temporary folder, which is removed afterwards, also on Ctrl-C and on error
 
 import argparse
 import ast
+import contextlib
 import datetime
 import io
 import json
@@ -20,6 +24,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -163,7 +168,7 @@ def chaos_counts(report):
     }
 
 
-def chaos_problems(report, expected_test_files):
+def chaos_problems(report, expected_test_files, workers=1):
     """Everything that makes a Chaos run not count."""
     found = []
     if report["partial"]:
@@ -180,8 +185,8 @@ def chaos_problems(report, expected_test_files):
         found.append(
             f"Chaos used {report['test_files_used']} test files, {expected_test_files} were given"
         )
-    if report["workers"] != 1:
-        found.append(f"Chaos used {report['workers']} workers, not 1")
+    if report["workers"] != workers:
+        found.append(f"Chaos used {report['workers']} workers, not {workers}")
     if report["strings"]:
         found.append("Chaos mutated strings")
     if report["survivors_hidden"]:
@@ -510,9 +515,177 @@ def result_base(out, file, stamp, keep_every):
 def is_git_project(project):
     done = subprocess.run(
         ["git", "-C", project, "rev-parse", "--is-inside-work-tree"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, env=git_env(),
     )  # fmt: skip
     return done.returncode == 0 and done.stdout.strip() == "true"
+
+
+def inside(work, path):
+    """`path`, when it really is in the folder `work`. To be asked right before something there
+    is written, changed or deleted: a folder above it or the file itself can be a link."""
+    real = os.path.realpath(path)
+    if not (real + os.sep).startswith(os.path.realpath(work) + os.sep):
+        raise SetupError(f"{path} is really {real}, so it is not written to")
+    return path
+
+
+def write_file(work, path, text):
+    """Writes a file of the script itself, in the place of what is there."""
+    inside(work, path)
+    if os.path.lexists(path):
+        os.unlink(path)
+    with open(path, "x", encoding="utf-8", newline="") as f:
+        f.write(text)
+
+
+def refuse_links(dest):
+    """A copy has no link to a place outside of it. The tools, the tests and this script write in
+    the copy, and through such a link they would write in the project or somewhere else."""
+    real = os.path.realpath(dest)
+    for folder, names, files in os.walk(dest):
+        for path in (os.path.join(folder, name) for name in names + files):
+            if not os.path.islink(path):
+                continue
+            target = os.path.realpath(path)
+            if not (target + os.sep).startswith(real + os.sep):
+                raise SetupError(
+                    f"`{os.path.relpath(path, dest)}` is a link to {os.readlink(path)}, which leads out of the "
+                    "copy of the project: what the tools write there would not stay in the copy"
+                )
+
+
+GIT_PLACES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
+
+
+def git_env():
+    """Without what makes git use another repository than the one of the folder it is started in."""
+    return {name: value for name, value in os.environ.items() if name not in GIT_PLACES}
+
+
+def tool_env(names, folder, environ=None):
+    """`(environment, what was left out)` for a program that runs in `folder`, a place in a copy of
+    the project with these `names`. Nothing in it leads back to the project: `PWD` is the folder
+    itself, what npm, git and virtual environments set for where the script was started is gone, and
+    so is every variable that has the path of the project in it. A list of folders such as `PATH`
+    only loses those of the project: without a `PATH` nothing runs."""
+    real = [os.path.realpath(name) for name in names]
+    path = re.compile("|".join(rf"{re.escape(name)}(?![\w.-])" for name in {*names, *real}))
+
+    def leads_back(value):
+        if path.search(value):
+            return True
+        return os.path.isabs(value) and any(
+            (os.path.realpath(value) + os.sep).startswith(name + os.sep) for name in real
+        )
+
+    env, left_out = {}, []
+    for name, value in (os.environ if environ is None else environ).items():
+        if name == "PWD":
+            continue
+        if name in ("OLDPWD", "INIT_CWD", "VIRTUAL_ENV", *GIT_PLACES) or name.lower().startswith("npm_"):
+            left_out.append(name)
+            continue
+        parts = value.split(os.pathsep) if name.endswith("PATH") else [value]
+        kept = [part for part in parts if not leads_back(part)]
+        if len(kept) < len(parts):
+            left_out.append(name)
+        if kept:
+            env[name] = os.pathsep.join(kept)
+    env["PWD"] = folder
+    return env, sorted(left_out)
+
+
+def listing(project, skip=()):
+    """Everything in the project but its `.git`, with what changes when somebody writes to it. The
+    folders in `skip` are those that this script itself writes to."""
+    found, folders = {}, [project]
+    while folders:
+        folder = folders.pop()
+        try:
+            info = os.lstat(folder)
+            entries = list(os.scandir(folder))
+        except OSError as error:
+            found[os.path.relpath(folder, project)] = ("unreadable", error.errno)
+            continue
+        found[os.path.relpath(folder, project)] = ("folder", info.st_mode, info.st_mtime_ns)
+        for entry in entries:
+            if entry.name == ".git" or entry.path in skip:
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                folders.append(entry.path)
+                continue
+            try:
+                info = os.lstat(entry.path)
+                target = os.readlink(entry.path) if stat.S_ISLNK(info.st_mode) else None
+            except OSError as error:
+                found[os.path.relpath(entry.path, project)] = ("unreadable", error.errno)
+                continue
+            # The last one also moves when the time was set back.
+            times = (info.st_mtime_ns, info.st_ctime_ns)
+            found[os.path.relpath(entry.path, project)] = (info.st_mode, info.st_size, *times, target)
+    return found
+
+
+def changed(before, after):
+    """The names that differ. A folder only when nothing in it says why."""
+    names = sorted(name for name in {*before, *after} if before.get(name) != after.get(name))
+    explained = {os.path.dirname(name) or "." for name in names if name != "."}
+    return [name for name in names if name not in explained]
+
+
+def change_of_project(args):
+    """What to say when the project is no longer what it was at the start."""
+    names = changed(args.before, listing(args.project, args.skip))
+    if not names:
+        return None
+    more = f" and {len(names) - 50} more" if len(names) > 50 else ""
+    return f"the project was changed: {', '.join(names[:50])}{more}"
+
+
+def note_change(args, result):
+    """A result from a time in which the project changed does not count."""
+    if told := change_of_project(args):
+        others = [p for p in result.get("setup_problems", []) if not p.startswith("the project was changed")]
+        result.update(counts=False, setup_problems=[*others, told])
+
+
+def remove(path):
+    """Removes a copy, also when something in it made folders that cannot be written to."""
+    shutil.rmtree(path, ignore_errors=True)
+    if not os.path.lexists(path):
+        return
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o700)
+    for folder, names, _ in os.walk(path):
+        for each in (os.path.join(folder, name) for name in names):
+            if not os.path.islink(each):
+                with contextlib.suppress(OSError):
+                    os.chmod(each, 0o700)
+    shutil.rmtree(path, ignore_errors=True)
+    if os.path.lexists(path):
+        print(f"{path} could not be removed, please do that yourself", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def working_folder(args):
+    """A temporary folder for the copies, and the state of the project before anything runs."""
+    os.makedirs(args.out, exist_ok=True)
+    work = tempfile.mkdtemp(prefix="cmp", dir=os.path.realpath(args.tmp_base))
+    try:
+        args.skip = [os.path.realpath(args.out), work]
+        args.before = listing(args.project, args.skip)
+        try:
+            yield work
+        except SetupError as error:
+            if told := change_of_project(args):
+                raise SetupError(f"{error}; {told}") from error
+            raise
+        except BaseException:
+            if told := change_of_project(args):
+                print(told, file=sys.stderr)
+            raise
+    finally:
+        remove(work)
 
 
 def copy_project(project, dest, use_git):
@@ -521,7 +694,7 @@ def copy_project(project, dest, use_git):
     without caches and virtual environments."""
     if use_git:
         listed = subprocess.run(
-            ["git", "-C", project, "ls-files", "-z"], capture_output=True, check=True
+            ["git", "-C", project, "ls-files", "-z"], capture_output=True, check=True, env=git_env()
         ).stdout
         os.makedirs(dest)
         for raw in filter(None, listed.split(b"\0")):
@@ -531,7 +704,7 @@ def copy_project(project, dest, use_git):
             if not os.path.lexists(src) or (os.path.isdir(src) and not os.path.islink(src)):
                 continue
             target = os.path.join(dest, rel)
-            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.makedirs(os.path.dirname(inside(dest, target)), exist_ok=True)
             shutil.copy2(src, target, follow_symlinks=False)
         # Chaos finds the project folder by `.git`. The copy has none of the history.
         os.makedirs(os.path.join(dest, ".git"), exist_ok=True)
@@ -566,6 +739,7 @@ def stop_group(proc, grace):
 def run_process(cmd, cwd, env, grace=60):
     """Runs one command in its own session and returns (code, stdout, stderr, seconds).
     On Ctrl-C or any other error it stops the command's group first and then re-raises."""
+    env = {**env, "PWD": cwd}
     started = time.monotonic()
     proc = subprocess.Popen(
         cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
@@ -611,7 +785,7 @@ def has_plugin(python, package):
         f"try: metadata.version({package!r})\n"
         "except metadata.PackageNotFoundError: sys.exit(1)\n"
     )
-    return subprocess.run([python, "-I", "-c", code], capture_output=True).returncode == 0
+    return subprocess.run([python, "-I", "-B", "-c", code], cwd="/", capture_output=True).returncode == 0
 
 
 # ---------------------------------------------------------------------------------------
@@ -621,7 +795,10 @@ def has_plugin(python, package):
 
 def new_copy(args, work, name, use_git):
     dest = os.path.join(work, name)
+    if os.path.lexists(dest):
+        raise SetupError(f"{dest} is still there from the run before")
     copy_project(args.project, dest, use_git)
+    refuse_links(dest)
     for needed in [args.file, *args.tests]:
         if not os.path.exists(os.path.join(dest, needed)):
             raise SetupError(f"`{needed}` is not in the copy of the project (is it tracked in git?)")
@@ -631,11 +808,10 @@ def new_copy(args, work, name, use_git):
     return dest
 
 
-def child_env(**extra):
+def child_env(args, **extra):
     """The same fixed conditions for both tools. Chaos sets PYTHONHASHSEED=0 itself unless it
     is already set, so cosmic-ray gets the same."""
-    env = dict(os.environ)
-    env.pop("VIRTUAL_ENV", None)
+    env, _ = tool_env(args.names, args.project)
     env["PYTHONHASHSEED"] = "0"
     # cosmic-ray sets this itself for its test runs, Chaos too. Set for every child so
     # that the header is true.
@@ -654,12 +830,14 @@ def prepare_chaos(args, work, use_git):
     with open(os.path.join(config_home, "chaos", "config.toml"), "w") as f:
         f.write(f"allowed_folders = {toml_list([os.path.realpath(dest)])}\n")
         f.write("allow_project_commands = true\n")
-    with open(os.path.join(dest, "chaos.toml"), "w") as f:
-        f.write(f"tests = {toml_list(args.tests)}\n")
-        f.write("workers = 1\nstrings = false\ntime_limit = 86400\n")
-        f.write(f"max_survivors = {SURVIVOR_LIMIT}\n")
-        f.write(f"python = {toml_string(os.path.abspath(args.python))}\n")
-    env = child_env(XDG_CONFIG_HOME=config_home, XDG_CACHE_HOME=os.path.join(work, "c"))
+    settings = (
+        f"tests = {toml_list(args.tests)}\n"
+        "workers = 1\nstrings = false\ntime_limit = 86400\n"
+        f"max_survivors = {SURVIVOR_LIMIT}\n"
+        f"python = {toml_string(os.path.abspath(args.python))}\n"
+    )
+    write_file(work, os.path.join(dest, "chaos.toml"), settings)
+    env = child_env(args, XDG_CONFIG_HOME=config_home, XDG_CACHE_HOME=os.path.join(work, "c"))
     return dest, env
 
 
@@ -684,8 +862,8 @@ def run_chaos(args, work, use_git):
         run["problems"] += chaos_problems(report, expected)
         return run
     finally:
-        shutil.rmtree(dest, ignore_errors=True)
-        shutil.rmtree(os.path.join(work, "c"), ignore_errors=True)
+        remove(dest)
+        remove(os.path.join(work, "c"))
 
 
 def summarize_probe(report):
@@ -743,8 +921,8 @@ def probe_lines(args, work, use_git, lines):
             found[line] = guarded_probe(lambda line=line: one_probe(args, dest, env, line))
         return found
     finally:
-        shutil.rmtree(dest, ignore_errors=True)
-        shutil.rmtree(os.path.join(work, "c"), ignore_errors=True)
+        remove(dest)
+        remove(os.path.join(work, "c"))
 
 
 def probe_pytest(args, work, use_git):
@@ -760,7 +938,7 @@ def probe_pytest(args, work, use_git):
         " 'env_addopts': os.environ.get('PYTEST_ADDOPTS', '')}))\n"
     )
     try:
-        env = child_env()
+        env = child_env(args)
         done, out, err, _ = run_process([args.python, "-c", code], dest, env)
         info = {"addopts": [], "inifile": None, "env_addopts": "", "error": None}
         if done != 0:
@@ -774,7 +952,7 @@ def probe_pytest(args, work, use_git):
         info["warnings"] = pytest_option_warnings(info["addopts"], info["env_addopts"])
         return info
     finally:
-        shutil.rmtree(dest, ignore_errors=True)
+        remove(dest)
 
 
 def cosmic_config(module, command, timeout):
@@ -802,7 +980,7 @@ def run_cosmic(args, work, use_git, randomly):
         config = os.path.join(work, "cr.toml")
         session = os.path.join(work, "cr.sqlite")
         cosmic = shlex.split(args.cosmic_ray)
-        env = child_env()
+        env = child_env(args)
         run = {"seconds": 0.0, "problems": [], "stderr": ""}
 
         # Baseline first: its time is the plain test time, and the timeout per mutant is
@@ -841,7 +1019,7 @@ def run_cosmic(args, work, use_git, randomly):
         run["survivors"] = [m for m in mutants if m["verdict"] == "survived"]
         return run
     finally:
-        shutil.rmtree(dest, ignore_errors=True)
+        remove(dest)
         for name in ("cr.toml", "cr.sqlite"):
             try:
                 os.remove(os.path.join(work, name))
@@ -1168,6 +1346,7 @@ def parse_args(argv):
         parser.error("--runs must be 1 or more")
     if args.keep_every < 1:
         parser.error("--keep-every must be 1 or more")
+    args.names = [os.path.abspath(args.project), os.path.realpath(args.project)]
     args.project = os.path.realpath(args.project)
     args.chaos = os.path.abspath(args.chaos)
     args.python = os.path.abspath(args.python)
@@ -1176,22 +1355,31 @@ def parse_args(argv):
         parser.error(f"{args.project} is not a folder")
     if os.path.isabs(args.file):
         args.file = os.path.relpath(os.path.realpath(args.file), args.project)
-    if args.file.startswith("..") or any(
+    args.file = os.path.normpath(args.file)
+    if args.file.split("/")[0] in ("..", ".") or any(
         os.path.isabs(t) or ".." in t.split("/") for t in args.tests
     ):
         parser.error("the file and the tests must be inside the project folder")
+    # Found now, since the tools do not get the folders of the project in their `PATH`.
+    cosmic = shlex.split(args.cosmic_ray)
+    if cosmic and (program := shutil.which(cosmic[0])):
+        args.cosmic_ray = shlex.join([os.path.abspath(program), *cosmic[1:]])
     if args.keep_every > 1:
         folders = [t for t in args.tests if os.path.isdir(os.path.join(args.project, t))]
         if folders:
             parser.error(f"--keep-every above 1 needs test files, not folders: {', '.join(folders)}")
     if len(os.path.realpath(args.tmp_base)) > MAX_TMP_BASE:
         parser.error(f"--tmp-base is longer than {MAX_TMP_BASE} characters, Chaos's socket path would be too long")
+    args.skip = []
     return args
 
 
-def tool_version(command):
+def tool_version(args, command):
+    env = {**tool_env(args.names, "/")[0], "PYTHONDONTWRITEBYTECODE": "1"}
     try:
-        done = subprocess.run([*shlex.split(command), "--version"], capture_output=True, text=True, timeout=60)
+        done = subprocess.run(
+            [*shlex.split(command), "--version"], capture_output=True, text=True, timeout=60, cwd="/", env=env
+        )
         return (done.stdout or done.stderr).strip()
     except (OSError, subprocess.TimeoutExpired):
         return "unknown"
@@ -1204,19 +1392,18 @@ def main(argv=None):
             raise SetupError(f"{exe} is not an executable file")
     # SIGTERM ends the comparison the same way Ctrl-C does, so the copies are deleted.
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-    use_git = is_git_project(args.project)
-    randomly = has_plugin(args.python, "pytest-randomly")
-    cosmic_version = tool_version(args.cosmic_ray)
-    work = tempfile.mkdtemp(prefix="cmp", dir=os.path.realpath(args.tmp_base))
     try:
-        return run_all(args, work, use_git, randomly, cosmic_version)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-        if sys.exc_info()[0] is not None:
-            # cosmic-ray starts pytest in its own session, which can outlive the kill for a
-            # moment and write its cache into the folder that was just removed.
+        with working_folder(args) as work:
+            use_git = is_git_project(args.project)
+            randomly = has_plugin(args.python, "pytest-randomly")
+            return run_all(args, work, use_git, randomly, tool_version(args, args.cosmic_ray))
+    except BaseException:
+        # cosmic-ray starts pytest in its own session, which can outlive the kill for a
+        # moment and write its cache into the folder that was just removed.
+        if args.skip:
             time.sleep(3)
-            shutil.rmtree(work, ignore_errors=True)
+            remove(args.skip[-1])
+        raise
 
 
 def run_all(args, work, use_git, randomly, cosmic_version):
@@ -1233,8 +1420,9 @@ def run_all(args, work, use_git, randomly, cosmic_version):
         "pytest addopts": " ".join(pytest_info["addopts"]) or "(none)",
         "PYTEST_ADDOPTS": pytest_info["env_addopts"] or "(not set)",
         "pytest plugins installed": plugins,
+        "variables the tools do not get": " ".join(tool_env(args.names, work)[1]) or "(none)",
         "same for both": "PYTHONHASHSEED=0, PYTHONDONTWRITEBYTECODE=1",
-        "chaos": tool_version(args.chaos),
+        "chaos": tool_version(args, shlex.quote(args.chaos)),
         "cosmic-ray": cosmic_version,
         "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         **selection_header(args.keep_every, selection),
@@ -1244,7 +1432,6 @@ def run_all(args, work, use_git, randomly, cosmic_version):
         problems.append(f"the pytest options could not be read: {pytest_info['error']}")
     if "8.9.0" not in cosmic_version:
         problems.append(f"cosmic-ray is `{cosmic_version}`, 8.9.0 was meant")
-    os.makedirs(args.out, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     base = result_base(args.out, args.file, stamp, args.keep_every)
     chaos_runs, cosmic_runs = [], []
@@ -1258,6 +1445,7 @@ def run_all(args, work, use_git, randomly, cosmic_version):
         if incomplete:
             result["counts"] = False
             result["incomplete"] = incomplete
+        note_change(args, result)
         return result
 
     try:
@@ -1282,6 +1470,7 @@ def run_all(args, work, use_git, randomly, cosmic_version):
     if targets:
         print(f"Chaos on {len(targets)} single lines (not timed)", file=sys.stderr, flush=True)
         result["line_probes"] = probe_lines(args, work, use_git, targets)
+        note_change(args, result)
     text = write_results(base, header, result, chaos_runs, cosmic_runs)
     sys.stdout.write(text)
     print(f"written: {base}.txt and {base}.json", file=sys.stderr)

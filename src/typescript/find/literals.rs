@@ -19,24 +19,25 @@ pub(super) fn is_string(expr: &Expression<'_>) -> bool {
     matches!(expr.without_parentheses(), Expression::StringLiteral(_))
 }
 
+/// What fills an empty text and an empty array. As long as the texts of Stryker, with the spaces
+/// and the capital in the same places.
+const TEXT: &str = "Changed the text!";
+const ITEM: &str = "Changed the item";
+
 /// What takes the place of a text.
 fn other_text(text: &StringLiteral<'_>) -> String {
-    let other = if text.value.is_empty() {
-        "\"chaos\""
-    } else {
-        "\"\""
-    };
-    other.to_string()
+    let other = if text.value.is_empty() { TEXT } else { "" };
+    format!("\"{other}\"")
 }
 
 impl Finder<'_> {
     pub(super) fn array(&mut self, node: &ArrayExpression<'_>) {
         let text = if node.elements.is_empty() {
-            "[\"chaos\"]"
+            format!("[\"{ITEM}\"]")
         } else {
-            "[]"
+            "[]".to_string()
         };
-        self.emit(Mutator::Collection, node.span, text.to_string());
+        self.emit(Mutator::Collection, node.span, text);
     }
 
     pub(super) fn object(&mut self, node: &ObjectExpression<'_>) {
@@ -101,8 +102,8 @@ impl Finder<'_> {
     pub(super) fn template(&mut self, node: &TemplateLiteral<'_>) {
         if self.options.strings {
             let empty = node.span.size() == 2;
-            let text = if empty { "`chaos`" } else { "``" };
-            self.emit(Mutator::String, node.span, text.to_string());
+            let text = if empty { TEXT } else { "" };
+            self.emit(Mutator::String, node.span, format!("`{text}`"));
         }
     }
 }
@@ -143,7 +144,10 @@ mod tests {
 
     #[test]
     fn an_empty_array_is_filled() {
-        assert_eq!(made("x = [];", Collection), ["1:5 [] -> [\"chaos\"]"]);
+        assert_eq!(
+            made("x = [];", Collection),
+            ["1:5 [] -> [\"Changed the item\"]"]
+        );
     }
 
     #[test]
@@ -166,6 +170,22 @@ mod tests {
         assert!(made("x = new Set(a); y = a.Array(b);", Collection).is_empty());
     }
 
+    /// Code can look at how long a text is, at its spaces and at its capitals. Where a test
+    /// misses the text of Stryker for such a reason, it has to miss this one too.
+    #[test]
+    fn what_fills_an_empty_one_has_the_shape_of_what_stryker_puts_there() {
+        let shape = |text: &str| -> String {
+            let of = |c: char| match c {
+                _ if c.is_lowercase() => 'a',
+                _ if c.is_uppercase() => 'A',
+                _ => c,
+            };
+            text.chars().map(of).collect()
+        };
+        assert_eq!(shape(TEXT), shape("Stryker was here!"));
+        assert_eq!(shape(ITEM), shape("Stryker was here"));
+    }
+
     #[test]
     fn texts_need_the_option() {
         assert!(made("x = 'a' + `b`;", Text).is_empty());
@@ -180,10 +200,10 @@ mod tests {
             ),
             [
                 "1:5 'a' -> \"\"",
-                "1:14 \"\" -> \"chaos\"",
+                "1:14 \"\" -> \"Changed the text!\"",
                 "1:22 `b${'c'}` -> ``",
                 "1:26 'c' -> \"\"",
-                "1:37 `` -> `chaos`",
+                "1:37 `` -> `Changed the text!`",
                 "1:45 `${d}` -> ``",
             ]
         );
@@ -247,7 +267,7 @@ mod tests {
             ),
             [
                 "1:11 'b' -> \"\"",
-                "1:31 '' -> \"chaos\"",
+                "1:31 '' -> \"Changed the text!\"",
                 "1:51 'd' -> \"\"",
             ]
         );
