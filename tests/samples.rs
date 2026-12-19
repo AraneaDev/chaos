@@ -341,6 +341,20 @@ fn a_mutant_that_spans_lines_belongs_to_the_range_of_its_first_line() {
     assert_eq!(blocks(3, 5), 0, "everything after the first line");
 }
 
+#[test]
+fn the_time_limit_is_the_same_wherever_it_is_named() {
+    let seconds = chaos::config::Settings::default().time_limit.as_secs();
+    assert_eq!(seconds, 900);
+    let readme =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+    for part in [
+        format!("survivors, {seconds} seconds"),
+        format!("1 to 86400 | {seconds} |"),
+    ] {
+        assert!(readme.contains(&part), "{part}");
+    }
+}
+
 /// The README has to list every key that `chaos.toml` and the user's file read.
 #[test]
 fn the_readme_lists_every_setting() {

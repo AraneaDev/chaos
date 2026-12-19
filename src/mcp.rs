@@ -55,7 +55,8 @@ struct AuditInput {
     /// Show at most this many places with survivors. One place can have several changes.
     max_survivors: Option<usize>,
     /// Stop after this many seconds, 1 to 86400, for the whole audit. It starts when the
-    /// audit starts, not while the call waits for an audit that is already running.
+    /// audit starts, not while the call waits for an audit that is already running. Without
+    /// it, what chaos.toml says, else 900.
     time_limit: Option<u64>,
 }
 

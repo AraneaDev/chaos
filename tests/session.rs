@@ -7,7 +7,7 @@ use chaos::project::Project;
 use chaos::python::find::{FindOptions, find_mutants};
 use chaos::python::instrument::{Instrumented, instrument};
 use chaos::python::session::{
-    Job, JobEnd, JobResult, Session, SessionError, TestResult, Unfinished, Warm, WarmStart,
+    Job, JobEnd, JobResult, Session, SessionError, Signal, TestResult, Unfinished, Warm, WarmStart,
 };
 use chaos::sandbox::Sandbox;
 use std::collections::BTreeMap;
@@ -825,14 +825,55 @@ async fn pytest_that_ends_early_is_reported_with_the_end_of_its_output() {
         "raise RuntimeError('start' + 'x' * 100_000 + 'broken conftest')\n",
     );
     let world = files.world();
-    let Err(SessionError::Ended { status, output }) =
+    let Err(SessionError::Ended {
+        status,
+        signal,
+        output,
+    }) = world.try_start(0, CancellationToken::new()).await
+    else {
+        panic!("an early end is expected");
+    };
+    assert_eq!(signal, None);
+    assert!(status.contains("exit status: 4"), "{status}");
+    assert!(output.contains("broken conftest"), "{output}");
+    assert!(output.len() <= 64 * 1024 && !output.contains("start"));
+}
+
+#[tokio::test]
+async fn pytest_that_a_signal_stops_while_it_loads_says_which_one() {
+    for (signal, number) in [("SIGTERM", libc::SIGTERM), ("SIGKILL", libc::SIGKILL)] {
+        let files = Files::basic();
+        files.write(
+            "conftest.py",
+            &format!("import os, signal\nos.kill(os.getpid(), signal.{signal})\n"),
+        );
+        let world = files.world();
+        let Err(SessionError::Ended { signal, .. }) =
+            world.try_start(0, CancellationToken::new()).await
+        else {
+            panic!("an early end is expected");
+        };
+        assert_eq!(signal, Some(Signal::Number(number)));
+    }
+}
+
+#[tokio::test]
+async fn signal_that_chaos_sends_itself_is_not_reported() {
+    // It closes its connection and stays, so Chaos has to end it.
+    let files = Files::basic();
+    files.write(
+        "conftest.py",
+        "import chaos_plugin, signal, threading\n\
+         signal.signal(signal.SIGIO, signal.SIG_IGN)\n\
+         chaos_plugin._connection.socket.shutdown(2)\nthreading.Event().wait()\n",
+    );
+    let world = files.world();
+    let Err(SessionError::Ended { signal, status, .. }) =
         world.try_start(0, CancellationToken::new()).await
     else {
         panic!("an early end is expected");
     };
-    assert!(status.contains("exit status: 4"), "{status}");
-    assert!(output.contains("broken conftest"), "{output}");
-    assert!(output.len() <= 64 * 1024 && !output.contains("start"));
+    assert_eq!(signal, None, "{status}");
 }
 
 /// A `conftest.py` that never lets pytest get to the tests.
@@ -1283,7 +1324,10 @@ async fn job_whose_process_is_stopped_before_its_first_test_says_which_signal() 
         panic!("its process was stopped: {end:?}");
     };
     assert!(status.contains("SIGTERM"), "{status}");
-    assert_eq!((at.signal, at.finished.len()), (Some(libc::SIGTERM), 0));
+    assert_eq!(
+        (at.signal, at.finished.len()),
+        (Some(Signal::Number(libc::SIGTERM)), 0)
+    );
     session.close().await;
 }
 
@@ -2447,6 +2491,87 @@ async fn killed_forked_session_leaves_nothing_running() {
     assert!(!pids[2..].iter().any(|&pid| alive(pid)));
     wait_until_gone(&pids).await;
     warm.close_or_stop(&CancellationToken::new()).await.unwrap();
+}
+
+/// The session ends with it, and that says nothing about the project.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn session_whose_waiting_process_is_killed_at_the_start_is_not_forked() {
+    let world = Files::basic().world();
+    let warm = world.warm().await;
+    let (files, stop) = ([PathBuf::from("tests")], CancellationToken::new());
+    let start = (&files[..], 0);
+    let (project, sandbox, file) = (&world.project, &world.sandbox, &world.instrumented);
+    // SAFETY: a plain system call on a process this test has started.
+    let kill = |_| assert_eq!(unsafe { libc::kill(warm.pid(), libc::SIGKILL) }, 0);
+    let forked = Session::fork_and_tell(&warm, project, sandbox, file, start, stop, kill).await;
+    match forked {
+        Err(SessionError::NotForked(_)) => {}
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("a session that starts ends with its waiting process"),
+    }
+    let _ = warm.close_or_stop(&CancellationToken::new()).await;
+}
+
+/// Only the waiting process can say how a session forked from it ended, and here it is held by
+/// SIGSTOP at that moment.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn signal_that_the_waiting_process_tells_late_or_never_is_not_lost() {
+    for late in [true, false] {
+        let world = Files::basic().world();
+        let warm = world.warm().await;
+        let (files, stop) = ([PathBuf::from("tests")], CancellationToken::new());
+        let (project, sandbox, file) = (&world.project, &world.sandbox, &world.instrumented);
+        let waiting = warm.pid();
+        // SAFETY: plain system calls on processes this test has started.
+        let kill = |pid| unsafe {
+            assert_eq!(libc::kill(waiting, libc::SIGSTOP), 0);
+            assert_eq!(libc::kill(pid, libc::SIGKILL), 0);
+        };
+        let go_on = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            if late {
+                // SAFETY: as above.
+                unsafe { libc::kill(waiting, libc::SIGCONT) };
+            }
+        });
+        let start = (&files[..], 0);
+        let forked = Session::fork_and_tell(&warm, project, sandbox, file, start, stop, kill);
+        let forked = tokio::time::timeout(Duration::from_secs(20), forked).await;
+        match forked.expect("it waits for a process that does not react") {
+            Err(SessionError::Ended { signal, .. }) if late => {
+                assert_eq!(signal, Some(Signal::Number(libc::SIGKILL)));
+            }
+            Err(SessionError::NotForked(_)) if !late => {}
+            Err(other) => panic!("{late}: {other:?}"),
+            Ok(_) => panic!("it was killed"),
+        }
+        go_on.join().unwrap();
+        warm.close_or_stop(&CancellationToken::new()).await.unwrap();
+        assert!(!alive(waiting));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn waiting_process_that_does_not_react_forks_nothing() {
+    let world = Files::basic().world();
+    let warm = world.warm().await;
+    // SAFETY: a plain system call on a process this test has started.
+    assert_eq!(unsafe { libc::kill(warm.pid(), libc::SIGSTOP) }, 0);
+    let (files, stop) = ([PathBuf::from("tests")], CancellationToken::new());
+    let (project, sandbox, file) = (&world.project, &world.sandbox, &world.instrumented);
+    let forked = Session::fork_and_tell(&warm, project, sandbox, file, (&files, 0), stop, |_| {
+        panic!("nothing was forked")
+    });
+    let forked = tokio::time::timeout(Duration::from_secs(20), forked).await;
+    match forked.expect("it waits for a process that does not react") {
+        Err(SessionError::NotForked(_)) => {}
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("nothing can fork it"),
+    }
+    let _ = warm.close_or_stop(&CancellationToken::new()).await;
 }
 
 #[cfg(target_os = "linux")]

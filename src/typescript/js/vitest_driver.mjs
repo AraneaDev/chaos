@@ -115,6 +115,8 @@ async function open() {
   const major = parseInt(manifest.version);
   teardownCounts = major >= 5;
   const began = Date.now();
+  // A project can name a folder for what Vite keeps that every copy of it would share, and the
+  // project too.
   const create = (modules) => createVitest("test", {
     ...(major >= 5 ? modules : { experimental: modules }),
     root: start.root,
@@ -129,7 +131,7 @@ async function open() {
     ui: false,
     open: false,
     reporters: [reporter],
-  });
+  }, { cacheDir: path.join(folder, "cache") });
   vitest = await create({ fsModuleCache: true, fsModuleCachePath: start.modules });
   if (!keepModules(vitest._fsCache ?? vitest.cache?._modules)) {
     await vitest.close();

@@ -28,8 +28,9 @@ pub use results::{
 
 use crate::limits::Process;
 use crate::project::{Project, SetupError};
-use crate::python::session::{private_folder, put_file, still_running};
+use crate::python::session::{self, Signal, private_folder, put_file, still_running};
 use crate::sandbox::Sandbox;
+use crate::schedule::signals::sent_by_machines;
 use crate::schedule::{stopped_by, stopped_note};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::runner::Runner;
@@ -56,8 +57,9 @@ const FILES: [(&str, &str); 4] = [
 ];
 /// How long the project gets to clean up at the end of a session.
 const CLEAN_UP_TIME: Duration = Duration::from_secs(5);
-/// How long the driver gets to end once its connection is closed, which takes no work.
-const END_TIME: Duration = Duration::from_millis(500);
+/// How long the driver gets to end once its connection is closed. That takes no work, but a busy
+/// machine can make it wait, and one that has ended must not look like one that went on.
+const END_TIME: Duration = Duration::from_secs(3);
 /// See `Session::limit_extra_files`.
 const EXTRA_TIME: Duration = Duration::from_secs(120);
 
@@ -112,7 +114,7 @@ pub enum JobEnd {
 
 impl JobEnd {
     /// See `signal_of`.
-    pub fn signal(&self) -> Option<i32> {
+    pub fn signal(&self) -> Option<Signal> {
         match self {
             JobEnd::Died { status, .. } => signal_of(status),
             _ => None,
@@ -120,13 +122,10 @@ impl JobEnd {
     }
 }
 
-/// The number of the signal in how a process ended, when it is one that a program which guards
-/// the memory sends, as the kernel does.
-pub fn signal_of(status: &str) -> Option<i32> {
-    let number =
-        (status.strip_prefix("signal: ")).or_else(|| status.strip_prefix("stopped by signal "))?;
-    let number = number.split(' ').next()?.parse().ok()?;
-    matches!(number, libc::SIGTERM | libc::SIGKILL).then_some(number)
+/// The signal in how a process ended, when it can be one that a program which guards the memory
+/// has sent, as the kernel does.
+pub fn signal_of(status: &str) -> Option<Signal> {
+    session::signal_of(status).filter(|signal| sent_by_machines(*signal))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -399,7 +398,7 @@ impl Session {
         let (mut unused, mut late) = (Vec::new(), Vec::new());
         let name = |extra: &Extra| extra.file.clone();
         // With the signal that has stopped it, when this is its second and last run.
-        let mut rest: VecDeque<(&Extra, Option<i32>)> =
+        let mut rest: VecDeque<(&Extra, Option<Signal>)> =
             rest.iter().map(|extra| (extra, None)).collect();
         while let Some((extra, earlier)) = rest.pop_front() {
             // One that hangs must leave time for the ones after it.
@@ -453,7 +452,7 @@ impl Session {
                 }
             };
             let result: JobResult = serde_json::from_value(value).map_err(io::Error::from)?;
-            if let Some(signal) = result.signal {
+            if let Some(signal) = result.signal.map(Signal::Number) {
                 match earlier {
                     None => rest.push_front((extra, Some(signal))),
                     Some(_) => late.push(name(extra)),

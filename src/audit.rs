@@ -131,8 +131,13 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
         settings.strings = strings;
     }
     let language = location.language;
-    let (source, found) =
-        read_and_find(&location.file, language, &settings, request.lines.clone())?;
+    let (source, found) = read_and_find(
+        &location.file,
+        language,
+        &settings,
+        request.lines.clone(),
+        &|| false,
+    )?;
     let file = shown_name(&location.file, &location.root);
     // Whether a mutant can be switched depends on the source alone, so writing the switches
     // in memory tells which ones an audit would leave out, without running anything.
@@ -183,12 +188,14 @@ fn shown_name(file: &Path, root: &Path) -> String {
         .to_string()
 }
 
-/// Reads the file and finds its mutants, the one way both an audit and a list do it.
+/// Reads the file and finds its mutants, the one way both an audit and a list do it. For
+/// `time_is_up` see `find_mutants_until`.
 fn read_and_find(
     file: &Path,
     language: Language,
     settings: &Settings,
     lines: Option<RangeInclusive<u32>>,
+    time_is_up: &(dyn Fn() -> bool + Sync),
 ) -> Result<(String, Found), AuditError> {
     let bytes = std::fs::read(file).map_err(|source| AuditError::Read {
         file: file.to_path_buf(),
@@ -209,12 +216,12 @@ fn read_and_find(
         number_defaults: NUMBER_DEFAULTS,
     };
     let found = match language {
-        Language::Python => python::find::find_mutants(&source, &options),
+        Language::Python => python::find::find_mutants_until(&source, &options, time_is_up),
         Language::TypeScript => typescript::find::find_mutants(&source, file, &options),
     }
-    .map_err(|error| AuditError::Find {
-        file: file.to_path_buf(),
-        error,
+    .map_err(|error| {
+        let file = file.to_path_buf();
+        AuditError::Find { file, error }
     })?;
     Ok((source, found))
 }
@@ -264,7 +271,16 @@ async fn audit_located(
     })
     .await??;
     notes.clone_from(&project.notes);
-    let (source, found) = read_and_find(&project.file, language, &settings, request.lines.clone())?;
+    // A large file takes a while, and the runtime may have to answer somebody meanwhile.
+    let (source, found) = blocking({
+        let (file, settings) = (project.file.clone(), settings.clone());
+        let (lines, stop) = (request.lines.clone(), stop.clone());
+        move || {
+            let time_is_up = || stop.is_cancelled() || Instant::now() >= deadline;
+            read_and_find(&file, language, &settings, lines, &time_is_up)
+        }
+    })
+    .await??;
     check(&stop)?;
 
     let shown = shown_name(&project.file, &project.root);

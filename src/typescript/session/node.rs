@@ -11,6 +11,10 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
+/// For a process that went on after its connection was gone. A signal from outside ends it, so this
+/// is the work of the code in it, such as a test that closes every file it can.
+const STILL_RAN: &str = "it went on without its connection";
+
 pub(super) struct Node {
     child: Child,
     /// Also that of its group, which the workers of vitest are in.
@@ -68,7 +72,8 @@ impl Node {
         }
     }
 
-    /// Gives it this long to end by itself, and then ends everything that is left.
+    /// Gives it this long to end by itself, and then ends everything that is left. When it
+    /// still runs by then, the answer is `STILL_RAN`, and not the signal that ended it here.
     pub async fn end(&mut self, limit: Duration) -> Result<String, SessionError> {
         let by_itself = tokio::time::timeout(limit, self.wait()).await.ok();
         let (id, folder) = (self.id, self.folder.clone());
@@ -85,7 +90,10 @@ impl Node {
         }
         Ok(match by_itself {
             Some(status) => status,
-            None => self.wait().await,
+            None => {
+                self.wait().await;
+                STILL_RAN.to_string()
+            }
         })
     }
 

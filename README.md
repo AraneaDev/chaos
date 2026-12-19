@@ -82,7 +82,7 @@ The tool is called `audit`. Its inputs use the same limits as the command line:
 | `maxSurvivors` | Show at most this many places with survivors. |
 | `timeLimit` | Seconds for the whole audit, 1 to 86400. |
 
-Inputs that are left out come from the project's `chaos.toml`, else the defaults: no string changes, 20 places with survivors, 300 seconds. Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
+Inputs that are left out come from the project's `chaos.toml`, else the defaults: no string changes, 20 places with survivors, 900 seconds. Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
 
 - Calls run one after the other. A call that waits for another one does not use up its `timeLimit` while it waits.
 - Progress is sent when the client asks for it with a progress token, at most four times a second.
@@ -99,7 +99,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `tests` | Test paths to run, instead of choosing the test files that import the audited file | chosen from imports |
 | `strings` | Change string literals | `false` |
 | `mutations_off` | Kinds of change to skip, such as `"number"` or `"call"` | none |
-| `time_limit` | Seconds for the whole audit, 1 to 86400 | 300 |
+| `time_limit` | Seconds for the whole audit, 1 to 86400 | 900 |
 | `workers` | At most how many mutants are tested at once; free memory and cores can lower it | chosen from free memory and cores |
 | `memory_limit` | Megabytes that all workers together may use, which limits how many run at once | none |
 | `max_survivors` | How many places with survivors are shown | 20 |
@@ -229,6 +229,8 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - Tests run as normal programs, so only audit code you trust. A project's own `.venv/bin/python` is started without asking. The copy keeps tests from changing your project by accident; it does not stop a test that means harm. For code you do not trust, run Chaos in a container or a virtual machine.
 - A virtual environment in the project is used where it is, not copied, and so are the packages in `node_modules`. A test that writes into either changes the original. New files next to those packages, such as a cache, stay in the copy.
 - Links inside an installed package are not looked for, since that would mean reading all packages. When one leads into your project, a test that goes through it reaches the original. That holds for a link to your source in a package (`node_modules/x/src`), for one in a `node_modules` below a subfolder of a package, and for a package outside the project that links back to your source. An installed package that imports a package of your workspace gets the original too.
+- A virtual environment in the project is used where it is, not copied, and so is `node_modules`. A test that writes into either changes the original.
+- A link in the project that leads outside the copy still points at the real place. A test that writes through it changes what is there.
 - The copies live in `$XDG_CACHE_HOME/chaos/sandboxes`, else `~/.cache/chaos/sandboxes`, and are deleted at the end. Every worker has its own copy, so a 1 GB project with four workers needs about 4 GB there, less on a file system that shares blocks between copies. Chaos makes no extra copies once less than 512 MB would be left.
 - A Unix socket path is limited to about 100 bytes, and the sockets live in that cache folder. When its path is too long, Chaos says so: set `XDG_CACHE_HOME` to a shorter folder.
 - A mutant that takes far longer than usual counts as timed out. On Linux, time in which other programs kept it from running does not count, up to 60 seconds. On macOS it does count, so leave the machine some room there.
@@ -241,7 +243,7 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - Tests that fail without any change are left out for TypeScript and JavaScript, and the report names them. A change that only they would notice survives or is not measured. For Python such a test stops the audit.
 - The copy of the project has no `.git`. A vitest test that asks git for the history or the status of the project fails there without any change, so it is not used, and the report names the file.
 - With vitest, the tests of a change get three times what they usually take and 2 seconds more, or one and a half times and 5 seconds more when that is longer. After that the change counts as timed out.
-- When a process that runs the tests is stopped from outside, as the system does when memory runs out, the tests run again. If it keeps happening, the change is not measured, and the report names the signal.
+- When a process that runs the tests is stopped from outside, as the system does when memory runs out, the tests run again, and the report says how often that happened. If it keeps happening, the change is not measured, and the report names the signal.
 - A vitest snapshot that is not stored yet is written as vitest does it, so a test passes with it, also with a change in the code. In CI it fails. Nothing is written in your own project.
 - Chaos keeps what vitest has compiled for the length of one audit. It does not do that in a project with other plugins than those of Vite and vitest themselves, since their output can differ each time. Such an audit is slower.
 - A vitest project with a global setup gets a new session of vitest for every change, since a test can leave something behind in there. That takes longer.

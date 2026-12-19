@@ -3,16 +3,18 @@
 
 use super::Work;
 use crate::limits::{Slot, Waiting};
+use crate::python::session::Signal;
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use crate::schedule::Failure;
 use crate::schedule::bounds::{Halt, Run};
+use crate::schedule::signals::{Judge, Verdict};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::session::{
-    FirstRun, JobEnd, Options, Session, SessionError, TestId, TestResult, signal_of,
+    FirstRun, JobEnd, Options, Session, SessionError, TestId, signal_of,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// A session has limits of its own, so this only keeps the sums finite.
@@ -74,14 +76,17 @@ pub struct Job<'a> {
     pub from_start: bool,
     /// Whether the next job needs a new session too, which can start meanwhile.
     pub more: bool,
+    /// How often it can run again after a signal, for all jobs of its mutant together. Without
+    /// a mutant that is once for each job.
+    pub reruns_left: Option<&'a AtomicUsize>,
 }
 
 pub struct Ran {
     pub end: JobEnd,
     pub took: Duration,
-    /// The signal that stopped it, when that came from outside and did so twice. Then `end` says
-    /// nothing about a mutant or about the tests.
-    pub stopped_by: Option<i32>,
+    /// The signal that stopped it, when it could not run again. Then `end` says nothing about a
+    /// mutant or about the tests.
+    pub stopped_by: Option<Signal>,
 }
 
 impl Ran {
@@ -228,30 +233,54 @@ impl<'a> Lane<'a> {
 
     /// Runs a job. The session it needs is started when it is not there.
     ///
-    /// A mutant can stop its process with a signal, but so can a machine that is short of
-    /// memory, and then that says nothing. The same job in a new session ends the same way if
-    /// the mutant does it, and if not, only the second run counts. When that is stopped in
-    /// another way, `Ran::stopped_by` says so.
+    /// A signal that ends it, or the session while it starts, is judged as in `signals.rs`. What
+    /// runs again does so in a new session. The end of a job counts as the work of the mutant
+    /// only when that was reached, and without a mutant nothing is known when the tests are
+    /// stopped twice: `Ran::stopped_by` says so.
     pub async fn run(&mut self, mut job: Job<'_>) -> Result<Ran, Halt> {
-        let ran = self.run_to_failure(job).await?;
-        if ran.end.signal().is_none() {
-            return Ok(ran);
+        let mut judge = match job.reruns_left {
+            Some(left) => Judge::of_a_mutant(left.load(Ordering::Relaxed)),
+            None => Judge::of_one_step(),
+        };
+        let mut stops = Vec::new();
+        let ran = loop {
+            let mut ran = self.run_to_failure(job).await?;
+            let signal = ran.end.signal();
+            match judge.judge(signal) {
+                Verdict::Stands => {
+                    let is_met = matches!(ran.end, JobEnd::Died { met: true, .. });
+                    if job.mutant.is_none() || !is_met {
+                        ran.stopped_by = signal;
+                    } else if signal.is_some() {
+                        // The mutant did that, the time before this one too.
+                        stops.pop();
+                    }
+                    break ran;
+                }
+                Verdict::NotMeasured { signal } => {
+                    ran.stopped_by = Some(signal);
+                    break ran;
+                }
+                Verdict::RunAgain => {
+                    stops.extend(signal);
+                    if let Some(left) = job.reruns_left {
+                        left.store(*judge.reruns_left(), Ordering::Relaxed);
+                    }
+                    if job.place == Where::Open {
+                        job.place = Where::New;
+                        job.limit += self.work.first_took();
+                    }
+                }
+            }
+        };
+        let mut all = self.work.stops.lock().unwrap();
+        for signal in stops {
+            match all.iter_mut().find(|(other, _)| *other == signal) {
+                Some((_, count)) => *count += 1,
+                None => all.push((signal, 1)),
+            }
         }
-        if job.place == Where::Open {
-            job.place = Where::New;
-            job.limit += self.work.first_took();
-        }
-        let mut again = self.run_to_failure(job).await?;
-        let is_disturbed = &self.work.is_disturbed;
-        // Once something is known to stop processes, also the same end twice can be its work.
-        let by_mutant = job.mutant.is_some()
-            && !is_disturbed.load(Ordering::Relaxed)
-            && is_same_death(&ran.end, &again.end);
-        if !by_mutant {
-            is_disturbed.store(true, Ordering::Relaxed);
-            again.stopped_by = again.end.signal();
-        }
-        Ok(again)
+        Ok(ran)
     }
 
     /// Runs a job up to its first failure, and as a whole when nobody knows what that was.
@@ -268,19 +297,21 @@ impl<'a> Lane<'a> {
         let start = self.open_for(active, job.place).await?;
         match start {
             Start::Ready => {}
+            Start::Broken(SessionError::Ended { status, .. }) if signal_of(&status).is_some() => {
+                // Only a mutant that was on from the start can have done that.
+                let (finished, met) = (Vec::new(), active != 0);
+                let end = JobEnd::Died {
+                    status,
+                    finished,
+                    met,
+                };
+                return Ok(Ran::new(end, Duration::ZERO));
+            }
             // With a mutant that the config loads this is what the mutant does.
             Start::Broken(
-                ref error @ (SessionError::Load(_)
-                | SessionError::Ended { .. }
-                | SessionError::Run(_)),
+                SessionError::Load(_) | SessionError::Ended { .. } | SessionError::Run(_),
             ) if active != 0 => {
-                let status = match error {
-                    SessionError::Ended { status, .. } if signal_of(status).is_some() => {
-                        status.clone()
-                    }
-                    _ => "the config does not load".to_string(),
-                };
-                // It was on from the start, so it can have done that.
+                let status = "the config does not load".to_string();
                 let (finished, met) = (Vec::new(), true);
                 let end = JobEnd::Died {
                     status,
@@ -482,30 +513,6 @@ impl Opened {
 
 fn failed(reason: String) -> Ran {
     Ran::new(JobEnd::Failed { reason }, Duration::ZERO)
-}
-
-/// Whether two runs with a mutant were stopped by the same signal at the same point, after the
-/// mutant was reached. That is what it looks like when the mutant does it.
-fn is_same_death(one: &JobEnd, other: &JobEnd) -> bool {
-    let tests = |finished: &[TestResult]| -> Vec<_> {
-        let tests = finished.iter();
-        tests.map(|test| (test.id.clone(), test.state)).collect()
-    };
-    match (one, other) {
-        (
-            JobEnd::Died {
-                finished,
-                met: true,
-                ..
-            },
-            JobEnd::Died {
-                finished: others,
-                met: true,
-                ..
-            },
-        ) => one.signal() == other.signal() && tests(finished) == tests(others),
-        _ => false,
-    }
 }
 
 async fn start_session(

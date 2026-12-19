@@ -6,6 +6,7 @@ use chaos::config::{Settings, UserSettings};
 use chaos::find::FindOptions;
 use chaos::mutant::Mutant;
 use chaos::project::{Project, locate, open_project};
+use chaos::python::session::Signal;
 use chaos::sandbox::Sandbox;
 use chaos::typescript::find::find_mutants;
 use chaos::typescript::instrument::{Instrumented, instrument};
@@ -845,7 +846,11 @@ test("leaves one", () => {
         let killed = named(&first, &["first", "is killed"]);
         let stop = CancellationToken::new();
         let end = session.run(Some(total), &killed, LIMIT, &stop).await;
-        assert_eq!(end.signal(), Some(libc::SIGKILL), "{end:#?}");
+        assert_eq!(
+            end.signal(),
+            Some(Signal::Number(libc::SIGKILL)),
+            "{end:#?}"
+        );
         let cache = world.repo.parent().unwrap().join("cache");
         let sleeping = || {
             let all = running_with(&cache).into_iter();
@@ -1548,4 +1553,37 @@ async fn memory_of_files_that_do_not_run_again_does_not_count() {
     assert_eq!(first.peak, 30);
     assert!(answers.lock().unwrap().is_empty());
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn nothing_is_written_to_a_cache_folder_that_the_project_names() {
+    let test = "import { expect, test } from 'vitest'; import { total } from '../src/price';\n\
+                import { x } from 'dep';\n\
+                test('a', () => { expect(total(x, 2)).toBe(3); });\n";
+    for major in VERSIONS {
+        let outside = tempfile::tempdir().unwrap();
+        let named = outside.path().join("cache");
+        // With this Vite compiles packages too, and keeps them in the same folder.
+        let config = format!(
+            "export default {{ cacheDir: {:?}, test: {{ deps: {{ optimizer: {{\n\
+             ssr: {{ enabled: true, include: ['dep'] }} }} }} }} }};",
+            named
+        );
+        let files = [
+            ("vitest.config.mjs", config.as_str()),
+            (
+                "node_modules/dep/package.json",
+                r#"{"name": "dep", "main": "i.cjs"}"#,
+            ),
+            ("node_modules/dep/i.cjs", "exports.x = 1;"),
+            ("tests/price.test.ts", test),
+        ];
+        let world = World::new(major, &files).await;
+        let (mut session, first) = world.start().await;
+        let id = world.mutant("a + b", "a - b");
+        let result = done(&mut session, Some(id), &first.plan(id).whole).await;
+        assert!(result.failure().is_some(), "vitest {major}");
+        session.close().await.unwrap();
+        assert!(!named.exists(), "vitest {major}");
+    }
 }

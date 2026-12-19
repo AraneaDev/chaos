@@ -2,14 +2,11 @@
 //! every decision can be tested without pytest.
 
 use super::reason;
+use super::signals::{Judge, MOST_RERUNS, Verdict};
 use crate::mutant::Outcome;
-use crate::python::session::{JobResult, TestResult, Unfinished};
+use crate::python::session::{JobResult, Signal, TestResult, Unfinished};
 use std::collections::VecDeque;
 use std::time::Duration;
-
-/// How many jobs of one mutant are run again after a signal from outside stopped them. A
-/// mutant that stops its process in every job would double its time otherwise.
-const MOST_RERUNS: usize = 3;
 
 /// A test that has passed alone with nothing active.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,8 +33,13 @@ pub enum Ended {
     Died(Unfinished),
     /// It was stopped at its limit, `None` when no test had started.
     TimedOut(Option<Unfinished>),
-    /// It could not be run.
-    Failed,
+    /// It could not be run. With the signal that ended pytest itself, when that was why.
+    Failed {
+        signal: Option<Signal>,
+    },
+    /// A signal ended it, and nobody knows whether the tests or the machine sent that. See
+    /// `signals.rs`.
+    Stopped(Signal),
 }
 
 impl Ended {
@@ -46,14 +48,18 @@ impl Ended {
         match self {
             Ended::Done(result) => result.tests,
             Ended::Died(at) | Ended::TimedOut(Some(at)) => at.finished,
-            Ended::TimedOut(None) | Ended::Failed => Vec::new(),
+            Ended::TimedOut(None) | Ended::Failed { .. } | Ended::Stopped(_) => Vec::new(),
         }
     }
-}
 
-/// The signals that a program that guards the memory sends, as the kernel does.
-pub(super) fn sent_by_machines(signal: i32) -> bool {
-    matches!(signal, libc::SIGTERM | libc::SIGKILL)
+    /// The signal that ended a process, as `Judge` takes it.
+    pub fn signal(&self) -> Option<Signal> {
+        match self {
+            Ended::Died(at) => at.signal,
+            Ended::Failed { signal } => *signal,
+            Ended::Done(_) | Ended::TimedOut(_) | Ended::Stopped(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,10 +96,8 @@ pub struct Trial {
     no_longer_reached: bool,
     outcome: Option<Outcome>,
     decided_by: Option<usize>,
-    /// The job that a signal from outside may have ended, and that is being run again.
-    rerunning: Option<Vec<usize>>,
-    /// How many jobs have been run again.
-    reruns: usize,
+    /// What a signal that ended a job says.
+    judge: Judge,
 }
 
 /// The test at `position` of `job` went wrong, after others in the same child that may have
@@ -122,15 +126,21 @@ impl Trial {
             lost,
             no_longer_reached: false,
             decided_by: None,
-            rerunning: None,
-            reruns: 0,
+            judge: Judge::of_a_mutant(MOST_RERUNS),
         }
     }
 
     /// Leaves tests out. Only before the first job.
     pub fn keep_only(&mut self, keep: impl Fn(&str) -> bool) {
         let kept = self.tests.drain(..).filter(|t| keep(&t.test.id)).collect();
+        let reruns_left = *self.reruns_left();
         *self = Trial::new(kept, self.mutant, self.while_loading, self.lost);
+        *self.reruns_left() = reruns_left;
+    }
+
+    /// How often something of this mutant may still run again after a signal.
+    pub fn reruns_left(&mut self) -> &mut usize {
+        self.judge.reruns_left()
     }
 
     pub fn is_while_loading(&self) -> bool {
@@ -191,7 +201,14 @@ impl Trial {
         let Some(job) = self.jobs.pop_front() else {
             return;
         };
-        let again = self.rerunning.take();
+        let end = match self.judge.judge(end.signal()) {
+            Verdict::Stands => end,
+            Verdict::RunAgain => {
+                self.jobs.push_front(job);
+                return;
+            }
+            Verdict::NotMeasured { signal } => Ended::Stopped(signal),
+        };
         match end {
             Ended::Done(result) => {
                 self.lost |= result.lost_process;
@@ -209,23 +226,16 @@ impl Trial {
                     }
                 }
             }
-            // The mutant can have done that, but so can a machine that is short of memory,
-            // and then it says nothing. The same job gives the same end if the mutant does
-            // it, and if it does not, the result of this one is not used.
-            Ended::Died(at)
-                if at.signal.is_some_and(sent_by_machines)
-                    && again.as_ref() != Some(&job)
-                    && self.reruns < MOST_RERUNS =>
-            {
-                self.reruns += 1;
-                self.rerunning = Some(job.clone());
-                self.jobs.push_front(job);
-            }
             Ended::Died(at) => self.ended_halfway(job, &at, false),
             Ended::TimedOut(Some(at)) => self.ended_halfway(job, &at, true),
-            Ended::TimedOut(None) | Ended::Failed => {
+            Ended::TimedOut(None) | Ended::Failed { .. } => {
                 self.outcome = Some(Outcome::NotMeasured {
                     reason: reason::NO_JOB,
+                });
+            }
+            Ended::Stopped(signal) => {
+                self.outcome = Some(Outcome::NotMeasured {
+                    reason: reason::stopped(signal),
                 });
             }
         }
@@ -688,7 +698,7 @@ mod tests {
         other.record(done(vec![pass("a"), pass("c")]));
         assert_eq!(outcome_of(&other), not_measured(reason::NO_RESULT));
 
-        for end in [Ended::Failed, Ended::TimedOut(None)] {
+        for end in [Ended::Failed { signal: None }, Ended::TimedOut(None)] {
             let mut trial = trial(&["a"]);
             trial.record(end);
             assert_eq!(outcome_of(&trial), not_measured(reason::NO_JOB));
@@ -699,7 +709,7 @@ mod tests {
 
     fn stopped_by(signal: i32, finished: Vec<TestResult>) -> Ended {
         Ended::Died(Unfinished {
-            signal: Some(signal),
+            signal: Some(Signal::Number(signal)),
             ..after(finished)
         })
     }
@@ -731,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mutant_that_stops_the_process_in_every_job_is_run_again_a_few_times_only() {
+    fn jobs_are_run_again_a_few_times_only_and_the_next_signal_is_not_a_kill() {
         let tests: Vec<String> = (0..10).map(|n| format!("t{n}")).collect();
         let names: Vec<&str> = tests.iter().map(String::as_str).collect();
         let mut trial = trial(&names);
@@ -749,8 +759,29 @@ mod tests {
             reruns += 1;
             trial.record(done(vec![pass(&job[0])]));
         }
-        assert_eq!(reruns, super::MOST_RERUNS);
-        assert!(matches!(outcome_of(&trial), Outcome::Killed { .. }));
+        assert_eq!(reruns, 3);
+        let Outcome::NotMeasured { reason } = outcome_of(&trial) else {
+            panic!("{:?}", outcome_of(&trial));
+        };
+        assert!(reason.contains("signal 15 (SIGTERM)"), "{reason}");
+        assert_eq!(trial.decided_by(), None);
+    }
+
+    #[test]
+    fn signal_to_pytest_is_judged_as_one_to_the_job() {
+        let failed = || Ended::Failed {
+            signal: Some(Signal::Number(libc::SIGKILL)),
+        };
+        let mut once = trial(&["a"]);
+        once.record(failed());
+        assert_eq!(tests_of(&once), ["a"]);
+        once.record(done(vec![pass("a")]));
+        assert_eq!(outcome_of(&once), Outcome::Survived { tests_run: 1 });
+
+        let mut twice = trial(&["a"]);
+        twice.record(failed());
+        twice.record(failed());
+        assert_eq!(outcome_of(&twice), not_measured(reason::NO_JOB));
     }
 
     #[test]

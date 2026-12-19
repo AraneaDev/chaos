@@ -1,5 +1,6 @@
 //! Which tests run for a mutant, and what their results say about it. Nothing here runs.
 
+use crate::python::session::Signal;
 use crate::typescript::session::{FirstRun, JobEnd, JobResult, Plan, State, TestId};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -131,7 +132,7 @@ pub struct Checked {
     /// files that a setup had made. So mutants need a session and files as new as these had.
     pub only_untouched: bool,
     /// A signal from outside stopped it each time, so it says nothing.
-    pub stopped_by: Option<i32>,
+    pub stopped_by: Option<Signal>,
 }
 
 impl Checked {
@@ -235,6 +236,8 @@ impl Said {
             JobEnd::Undecided(result) => Said::Passed {
                 reached: result.reached,
             },
+            // What was not reached cannot have ended it.
+            JobEnd::Died { met: false, .. } => Said::OtherCause,
             JobEnd::Died { .. } => Said::Noticed(By::Ended),
             JobEnd::TimedOut { .. } => Said::Noticed(By::Hang),
             JobEnd::Cut | JobEnd::Stopped { .. } | JobEnd::Failed { .. } => Said::Nothing,

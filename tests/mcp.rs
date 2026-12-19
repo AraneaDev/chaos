@@ -112,7 +112,10 @@ fn delay_first_probe(project: &Project, seconds: u32) {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     project.write(
         "chaos.toml",
-        &format!("python = {:?}\n", script.display().to_string()),
+        &format!(
+            "python = {:?}\ntime_limit = 300\n",
+            script.display().to_string()
+        ),
     );
 }
 

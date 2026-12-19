@@ -2,6 +2,7 @@
 
 use super::lane::Lane;
 use super::{Work, close_all};
+use crate::python::session::Signal;
 use crate::schedule::bounds::Halt;
 use crate::schedule::together::{TESTS_CLASH, join_all};
 use crate::schedule::{Failure, stopped_note};
@@ -135,7 +136,7 @@ async fn judge(
             return Err(
                 match run(work, lane, asked.as_deref(), (0, 1), &unchanged, end).await? {
                     Ok(_) => match signal {
-                        Some(_) => broken(vec!["the tests".to_string()], signal),
+                        Some(_) => broken(Vec::new(), signal),
                         None => broken(vec![text], None),
                     },
                     Err(_) => {
@@ -169,7 +170,7 @@ async fn judge(
             let still = Failed::of(&again).without(&own);
             let names = still.in_both(&suspects);
             if !names.is_empty() {
-                return Err(broken(names, again.signal));
+                return Err(broken(names, again.signal.map(Signal::Number)));
             }
             unreliable = suspects.names();
             unreliable.extend(still.names());
@@ -243,7 +244,7 @@ async fn run(
 ) -> Ran {
     let ran = run_once(work, lane, files, part, source, end).await;
     let signal = match &ran {
-        Ok(Ok(first)) => first.signal,
+        Ok(Ok(first)) => first.signal.map(Signal::Number),
         Ok(Err(error)) => signal_in(error),
         Err(_) => None,
     };
@@ -257,7 +258,7 @@ async fn run(
     again
 }
 
-fn signal_in(error: &SessionError) -> Option<i32> {
+fn signal_in(error: &SessionError) -> Option<Signal> {
     match error {
         SessionError::Ended { status, .. } => signal_of(status),
         _ => None,
@@ -285,11 +286,11 @@ async fn run_once(
 
 /// The project works with the file as it was, so the switches are at fault, unless a signal from
 /// outside explains it.
-fn broken(names: Vec<String>, signal: Option<i32>) -> Failure {
+fn broken(names: Vec<String>, signal: Option<Signal>) -> Failure {
     match signal {
         Some(signal) => Failure::Stopped {
             signal,
-            test: names.into_iter().next().unwrap_or_default(),
+            test: names.into_iter().next(),
         },
         None => Failure::BrokenBySwitches { names },
     }

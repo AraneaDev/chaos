@@ -1179,13 +1179,26 @@ async fn an_extra_file_that_is_stopped_from_outside_runs_again() {
     assert!(notes.contains("stopped by signal 9 (SIGKILL)"), "{notes}");
 }
 
+/// The text in the command of a worker of vitest, and in that of a session.
+const WORKER: &str = "workers/forks.js";
+const SESSION: &str = "vitest_driver.mjs";
+
 /// Sends this signal to the workers of vitest as soon as they start, when `hit` says so for their
 /// number, from 1.
 fn stop_workers_that_start(
     world: &World,
     signal: i32,
     hit: impl Fn(usize) -> bool + Send + 'static,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<usize> {
+    stop_what_starts(world, WORKER, move |number| hit(number).then_some(signal))
+}
+
+/// The same for what has this text in its command. Gives how many there were.
+fn stop_what_starts(
+    world: &World,
+    what: &'static str,
+    signal: impl Fn(usize) -> Option<i32> + Send + 'static,
+) -> tokio::task::JoinHandle<usize> {
     let base = world.base().display().to_string();
     tokio::task::spawn_blocking(move || {
         let has = |pid: i32, file: &str, text: &str| {
@@ -1198,19 +1211,18 @@ fn stop_workers_that_start(
                 let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
                     continue;
                 };
-                if seen.contains(&pid)
-                    || !has(pid, "cmdline", "workers/forks.js")
-                    || !has(pid, "environ", &base)
+                if seen.contains(&pid) || !has(pid, "cmdline", what) || !has(pid, "environ", &base)
                 {
                     continue;
                 }
                 seen.insert(pid);
-                if hit(seen.len()) {
+                if let Some(signal) = signal(seen.len()) {
                     unsafe { libc::kill(pid, signal) };
                 }
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        seen.len()
     })
 }
 
@@ -1240,6 +1252,20 @@ async fn a_worker_that_is_killed_while_it_starts_is_no_timeout() {
         let of = |(from, to)| letter(world.outcome(&results, from, to));
         assert_eq!(TWO.map(of), ['S', 'K'], "{what}");
         assert!(began.elapsed() < Duration::from_secs(40), "{what}");
+        let name = if signal == libc::SIGKILL {
+            "9 (SIGKILL)"
+        } else {
+            "15 (SIGTERM)"
+        };
+        let begin = format!(
+            "While the mutants were tested, the process of the tests was stopped by signal {name} ("
+        );
+        let count = world
+            .notes
+            .iter()
+            .filter(|note| note.starts_with(&begin))
+            .count();
+        assert_eq!(count, 1, "{:?}", world.notes);
     }
 }
 
@@ -1260,6 +1286,92 @@ async fn what_is_stopped_from_outside_every_time_is_not_measured() {
                 reason(outcome).contains("signal 9 (SIGKILL)"),
                 "{outcome:?}"
             );
+        }
+    }
+}
+
+/// Each time by another signal, so it never looks like the work of the mutant.
+#[tokio::test]
+async fn a_mutant_runs_again_at_most_three_times() {
+    let world = World::new(5, &[("tests/price.test.ts", TESTS)]).await;
+    let mut world = world.only(&TWO);
+    world.settings.workers = Some(1);
+    let guard = stop_what_starts(&world, WORKER, |number| match number {
+        // The first run, and the two checks without a mutant of the first one.
+        1 => None,
+        number if number.is_multiple_of(2) => Some(libc::SIGKILL),
+        _ => Some(libc::SIGTERM),
+    });
+    let results = world.audit().await.unwrap();
+    fs::write(world.base().join("over"), "").unwrap();
+    let count = guard.await.unwrap();
+    for (from, to) in TWO {
+        assert_eq!(letter(world.outcome(&results, from, to)), '?');
+    }
+    // For each: a check, and at the end one more and the mutant itself, with twice, twice and
+    // four runs.
+    assert!(count <= 1 + 2 * 8, "{count}");
+}
+
+#[tokio::test]
+async fn a_mutant_that_stops_its_process_is_noticed_also_after_a_signal_from_outside() {
+    let source = r#"
+export function price(n: number) { return n > 100 ? n - 10 : n; }
+export function guard(n: number) {
+  if (n > 5) process.kill(process.pid, "SIGKILL");
+  return n;
+}
+"#;
+    let test = r#"
+import { expect, test } from "vitest";
+import { guard, price } from "../src/price";
+test("price", () => { expect(price(200)).toBe(190); });
+test("guard", async () => {
+  expect(guard(1)).toBe(1);
+  await new Promise((ok) => setTimeout(ok, 50));
+});
+"#;
+    for major in VERSIONS {
+        let files = [("src/price.ts", source), ("tests/price.test.ts", test)];
+        let world = World::new(major, &files).await;
+        let mut world = world.only(&[("n - 10", "n + 10"), ("n > 5", "n < 5")]);
+        world.settings.workers = Some(1);
+        // Those of the check without a mutant, so that the signal is sure to be from outside.
+        let guard =
+            stop_workers_that_start(&world, libc::SIGKILL, |number| (2..=3).contains(&number));
+        let results = world.audit().await.unwrap();
+        fs::write(world.base().join("over"), "").unwrap();
+        guard.await.unwrap();
+        for (from, to) in [("n - 10", "n + 10"), ("n > 5", "n < 5")] {
+            let outcome = world.outcome(&results, from, to);
+            assert_eq!(letter(outcome), 'K', "vitest {major}, {to}: {outcome:?}");
+        }
+    }
+}
+
+/// With a global setup each mutant has sessions of its own.
+#[tokio::test]
+async fn a_session_that_is_killed_while_it_starts_starts_again() {
+    let files = [
+        ("tests/price.test.ts", TESTS),
+        ("setup.mjs", "export default function () {}\n"),
+        (
+            "vitest.config.mjs",
+            "export default { test: { globalSetup: ['./setup.mjs'] } };\n",
+        ),
+    ];
+    for signal in [libc::SIGKILL, libc::SIGTERM] {
+        let world = World::new(5, &files).await;
+        let mut world = world.only(&TWO);
+        world.settings.workers = Some(1);
+        let hit = move |number: usize| number.is_multiple_of(2).then_some(signal);
+        let guard = stop_what_starts(&world, SESSION, hit);
+        let results = world.audit().await.unwrap();
+        fs::write(world.base().join("over"), "").unwrap();
+        guard.await.unwrap();
+        for ((from, to), expected) in TWO.into_iter().zip(['S', 'K']) {
+            let outcome = world.outcome(&results, from, to);
+            assert_eq!(letter(outcome), expected, "{signal}: {outcome:?}");
         }
     }
 }

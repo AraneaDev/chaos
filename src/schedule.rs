@@ -6,6 +6,7 @@ mod first_run;
 mod lane;
 mod mutants;
 mod rest;
+pub(crate) mod signals;
 pub(crate) mod together;
 pub(crate) mod trial;
 mod warm;
@@ -17,7 +18,7 @@ use crate::mutant::{Mutant, Outcome};
 use crate::project::Project;
 use crate::python::instrument::Instrumented;
 use crate::python::select::Selection;
-use crate::python::session::still_running;
+use crate::python::session::{Signal, still_running};
 use crate::sandbox::{PutBackError, Sandbox};
 use confirm::{ToConfirm, confirm};
 use first_run::first_run;
@@ -113,8 +114,12 @@ pub enum Failure {
     BrokenBySwitches { names: Vec<String> },
     /// The process of the tests was stopped from outside, and nothing in the tests explains
     /// it: they pass on the original file.
-    #[error("{}", stopped(*.signal, .test))]
-    Stopped { signal: i32, test: String },
+    #[error("{}", stopped(*.signal, .test.as_deref()))]
+    Stopped {
+        signal: Signal,
+        /// What ran then, `None` when the tests were being loaded or it is not known.
+        test: Option<String>,
+    },
     #[error("The tests load another copy of the file: {}", .path.display())]
     OtherCopyLoaded { path: PathBuf },
     #[error("pytest cannot load the tests:\n{text}")]
@@ -150,21 +155,26 @@ pub enum Failure {
     Cancelled,
 }
 
-/// Only the two that a machine short of memory sends have a name.
-fn signal_name(signal: i32) -> String {
+/// How a process ended. Only the two signals that a machine short of memory sends have a name.
+fn end_by(signal: Signal) -> String {
     match signal {
-        libc::SIGTERM => format!("{signal} (SIGTERM)"),
-        libc::SIGKILL => format!("{signal} (SIGKILL)"),
-        _ => signal.to_string(),
+        Signal::Number(libc::SIGTERM) => "was stopped by signal 15 (SIGTERM)".to_string(),
+        Signal::Number(libc::SIGKILL) => "was stopped by signal 9 (SIGKILL)".to_string(),
+        Signal::Number(number) => format!("was stopped by signal {number}"),
+        Signal::Unknown => "ended, and it is not known how,".to_string(),
     }
 }
 
-fn stopped(signal: i32, test: &str) -> String {
+fn stopped(signal: Signal, test: Option<&str>) -> String {
+    let what = match test {
+        Some(test) => format!("ran {test}"),
+        None => "loaded or ran the tests".to_string(),
+    };
     format!(
-        "The test process was stopped by signal {} while it ran {test}. Nothing in the tests \
+        "The test process {} while it {what}. Nothing in the tests \
          explains that, and they pass on the original file. This often means the machine was \
          short of memory. Running the audit again can help",
-        signal_name(signal)
+        end_by(signal)
     )
 }
 
@@ -293,6 +303,7 @@ async fn audit<'a, P: Fn(Progress)>(
         .map(|&id| Task {
             id,
             while_loading: seen.loading.contains(&id),
+            reruns_left: signals::MOST_RERUNS,
         })
         .collect();
     let (lanes, one_worker_reason) =
@@ -322,19 +333,22 @@ async fn audit<'a, P: Fn(Progress)>(
 
     let unreached: BTreeSet<u32> = written.difference(&reached).copied().collect();
     let rest = try_rest(env, lane, &mut seen, board, unreached).await?;
-    // A file of the others that ran out of time may well reach these: saying that no test
-    // does would claim more than was measured.
+    // A file of the others that ran out of time, or that was stopped, may well reach these:
+    // saying that no test does would claim more than was measured.
     for &id in &rest.unreached {
         let outcome = if rest.files_cut_short {
             Outcome::NotMeasured {
                 reason: reason::RINGS_LEFT_OUT,
             }
+        } else if let Some(reason) = rest.files_stopped {
+            Outcome::NotMeasured { reason }
         } else {
             seen.unreached(id)
         };
         board.set(id, outcome);
     }
-    let no_test_loads_file = !seen.loaded && seen.knows_all() && !rest.files_cut_short;
+    let all_tried = !rest.files_cut_short && rest.files_stopped.is_none();
+    let no_test_loads_file = !seen.loaded && seen.knows_all() && all_tried;
     let outcomes = board.take_outcomes();
     let partial = rest.out_of_time
         || (rest.files_cut_short && !rest.unreached.is_empty())
@@ -474,21 +488,41 @@ impl<P: Fn(Progress)> Board<P> {
     }
 }
 
-/// For a note: how a process that was stopped from outside ended.
+/// The status of a process that this signal has stopped, as `signal_of` reads it.
 pub(crate) fn stopped_by(signal: i32) -> String {
-    format!("stopped by signal {}", signal_name(signal))
+    let end = end_by(Signal::Number(signal));
+    end.trim_start_matches("was ").to_string()
 }
 
-pub(crate) fn stopped_note(signal: i32) -> String {
+pub(crate) fn stopped_note(signal: Signal) -> String {
     format!(
-        "In the first run the process of the tests was {}, so that part ran again. This often \
+        "In the first run the process of the tests {}, so that part ran again. This often \
          means the machine was short of memory.",
-        stopped_by(signal)
+        end_by(signal).trim_end_matches(',')
     )
+}
+
+/// The same for what ran with the mutants, with how often each signal did that.
+pub(crate) fn stopped_later_note(stops: &[(Signal, usize)]) -> Option<String> {
+    let each = stops.iter().map(|(signal, count)| {
+        let end = end_by(*signal);
+        let times = if *count == 1 { "time" } else { "times" };
+        format!("{} ({count} {times})", end.trim_end_matches(','))
+    });
+    let each: Vec<String> = each.collect();
+    (!each.is_empty()).then(|| {
+        format!(
+            "While the mutants were tested, the process of the tests {}. What it was doing ran \
+             again. This often means the machine was short of memory.",
+            each.join(" and ")
+        )
+    })
 }
 
 /// Why a mutant has no outcome.
 pub(crate) mod reason {
+    use crate::python::session::Signal;
+
     pub const NO_TEST: &str = "no test that works by itself";
     pub const NO_RESULT: &str = "a test gave no result";
     pub const NO_JOB: &str = "its tests could not be started";
@@ -511,5 +545,41 @@ pub(crate) mod reason {
     pub const UNFINISHED: &str =
         "not reached by the tests that work, and others failed before they could reach it";
     pub const NO_MEMORY: &str = "not enough memory";
+    pub const OTHERS_NO_MEMORY: &str =
+        "not reached by the tests that were run, and there was not enough memory for the others";
+    pub const STOPPED_BY_TERM: &str = "its test process was stopped by signal 15 (SIGTERM), \
+         which often means that the machine was short of memory";
+    pub const STOPPED_BY_KILL: &str = "its test process was stopped by signal 9 (SIGKILL), \
+         which often means that the machine was short of memory";
+
+    pub const STOPPED_BY_UNKNOWN: &str = "its test process ended and it is not known how, which \
+         can mean that the machine was short of memory";
+
+    /// For a mutant that has no outcome because of this signal, see `signals.rs`.
+    pub fn stopped(signal: Signal) -> &'static str {
+        match signal {
+            Signal::Number(libc::SIGTERM) => STOPPED_BY_TERM,
+            Signal::Number(_) => STOPPED_BY_KILL,
+            Signal::Unknown => STOPPED_BY_UNKNOWN,
+        }
+    }
+
+    /// The same for one that nothing has reached, when the other test files were stopped.
+    pub fn others_stopped(signal: Signal) -> &'static str {
+        match signal {
+            Signal::Number(libc::SIGTERM) => {
+                "not reached by the tests that were run, and the others were stopped by signal 15 \
+                 (SIGTERM)"
+            }
+            Signal::Number(_) => {
+                "not reached by the tests that were run, and the others were stopped by signal 9 \
+                 (SIGKILL)"
+            }
+            Signal::Unknown => {
+                "not reached by the tests that were run, and it is not known how the process of \
+                 the others ended"
+            }
+        }
+    }
     pub const TIME_UP: &str = "the time limit was reached";
 }

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::UnixListener;
 use tokio::process::{Child, Command};
@@ -50,6 +50,8 @@ const STOPPED_CLEAN_UP_TIME: Duration = Duration::from_millis(500);
 const END_TIME: Duration = Duration::from_secs(3);
 /// The same when the user has cancelled.
 const STOPPED_END_TIME: Duration = Duration::from_secs(1);
+/// How often Chaos looks whether a forked process is still there, for when nobody tells.
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
 /// How long pytest gets to end a job that was cancelled. Longer than the 2 seconds that
 /// `_end_group` in `chaos_plugin.py` may take, or what the job has reported gets lost.
 const JOB_END_TIME: Duration = Duration::from_secs(3);
@@ -77,7 +79,12 @@ pub enum SessionError {
     #[error("Cannot read the first message of pytest: {source}. Its output:\n{output}")]
     Unreadable { source: io::Error, output: String },
     #[error("pytest ended before it had loaded the tests ({status}):\n{output}")]
-    Ended { status: String, output: String },
+    Ended {
+        status: String,
+        /// The signal that ended it, when that was not sent by Chaos.
+        signal: Option<Signal>,
+        output: String,
+    },
     #[error("{}", still_running(.processes))]
     StillRunning { processes: Vec<Process> },
     #[error("Stopped before pytest had loaded the tests. Its output so far:\n{output}")]
@@ -169,15 +176,31 @@ pub struct Unfinished {
     pub finished: Vec<TestResult>,
     /// As in `JobResult`, for the finished tests.
     pub lost_process: bool,
-    /// The number of the signal that ended the process, when it was one.
-    pub signal: Option<i32>,
+    /// The signal that ended the process, when it was one.
+    pub signal: Option<Signal>,
 }
 
-/// The number of the signal in the status that the plugin gives to a process that was
-/// stopped by one: `stopped by signal 15 (SIGTERM)`.
-pub fn signal_of(status: &str) -> Option<i32> {
-    let number = status.strip_prefix("stopped by signal ")?;
-    number.split(' ').next()?.parse().ok()
+/// The signal that ended a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Signal {
+    Number(i32),
+    /// It has ended, and what waits for it has not told how. So it can have been any signal.
+    Unknown,
+}
+
+/// The status of a process that has ended when nobody knows how. `chaos_warm.py` says it too.
+const NOT_KNOWN: &str = "not known";
+
+/// The signal in the status of a process that was stopped by one. The plugin says
+/// `stopped by signal 15 (SIGTERM)` of a job, and Rust and the waiting process say
+/// `signal: 15 (SIGTERM)` of pytest.
+pub fn signal_of(status: &str) -> Option<Signal> {
+    if status == NOT_KNOWN {
+        return Some(Signal::Unknown);
+    }
+    let number =
+        (status.strip_prefix("stopped by signal ")).or_else(|| status.strip_prefix("signal: "))?;
+    number.split(' ').next()?.parse().ok().map(Signal::Number)
 }
 
 pub struct Session {
@@ -227,8 +250,8 @@ impl Session {
     }
 
     /// As `start_and_tell`, with a process forked from `warm` in place of a new one, for
-    /// `(test_files, active_from_start)`. When that cannot be forked the error is
-    /// `NotForked`.
+    /// `(test_files, active_from_start)`. When that cannot be forked, or `warm` does not tell
+    /// what became of it, the error is `NotForked`. `warm` has to be closed then.
     pub async fn fork_and_tell(
         warm: &Warm,
         p: &Project,
@@ -276,7 +299,12 @@ impl Session {
             }
             Some(warm) => {
                 // Without `-m pytest`, which the waiting process does itself.
-                let forked = warm.fork(&arguments[2..], &variables, s.root()).await;
+                let no_answer = || Err("the waiting process does not react".to_string());
+                let forked = tokio::select! {
+                    forked = warm.fork(&arguments[2..], &variables, s.root()) => forked,
+                    _ = stop.cancelled() => no_answer(),
+                    _ = tokio::time::sleep(END_TIME) => no_answer(),
+                };
                 let (handle, output) = forked.map_err(SessionError::NotForked)?;
                 let pid = handle.pid();
                 let warm_folder = Some(warm.leftovers());
@@ -289,7 +317,7 @@ impl Session {
             let first = async {
                 let (stream, _) = listener.accept().await?;
                 let mut main = MainConnection::new(stream);
-                let message = main.next().await?;
+                let message = main.next().await;
                 io::Result::Ok((main, message))
             };
             tokio::pin!(first);
@@ -306,31 +334,49 @@ impl Session {
         // The connection is closed here in every case but the first, which is what makes
         // pytest stop itself and what it started.
         let (main, tests) = match answer {
-            Some(Ok((main, Some(MainMessage::Ready(tests))))) => (main, tests),
-            Some(Ok((main, Some(MainMessage::CollectError { text, places })))) => {
+            Some(Ok((main, Ok(Some(MainMessage::Ready(tests)))))) => (main, tests),
+            Some(Ok((main, Ok(Some(MainMessage::CollectError { text, places }))))) => {
                 pytest.clean_up(&stop).await;
                 drop(main);
                 pytest.end(end_time(&stop)).await;
                 pytest.end_rest().await?;
                 return Err(SessionError::Collect { text, places });
             }
-            Some(Err(source)) => {
-                drop(listener);
-                pytest.end(END_TIME).await;
-                pytest.end_rest().await?;
-                let output = pytest.output().await;
-                return Err(SessionError::Unreadable { source, output });
-            }
-            _ => {
+            answer => {
+                // Before the connection is closed, because pytest then stops itself.
+                let signal = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => None,
+                    signal = pytest.stopped_by() => signal,
+                };
+                // Also when `stop` was cancelled while it waited to hear that: the time it
+                // took says nothing about the project then.
+                let untold = signal == Some(Signal::Unknown) || stop.is_cancelled();
+                let untold = untold && pytest.handle.is_untold();
                 // A plugin that only connects now must not wait for an answer.
                 drop(listener);
+                let unreadable = match answer {
+                    Some(Err(source) | Ok((_, Err(source)))) => Some(source),
+                    _ => None,
+                };
                 let status = pytest.end(end_time(&stop)).await;
                 pytest.end_rest().await?;
                 let output = pytest.output().await;
-                return Err(if stop.is_cancelled() {
-                    SessionError::Stopped { output }
-                } else {
-                    SessionError::Ended { status, output }
+                return Err(match unreadable {
+                    // The waiting process is gone or does not react, so this does not depend on
+                    // it any more: a process that Chaos starts itself always has a status.
+                    _ if untold => {
+                        let text = "the waiting process does not tell how it ended";
+                        SessionError::NotForked(text.to_string())
+                    }
+                    _ if stop.is_cancelled() => SessionError::Stopped { output },
+                    // A message that breaks off when its process is stopped.
+                    Some(source) if signal.is_none() => SessionError::Unreadable { source, output },
+                    _ => SessionError::Ended {
+                        status,
+                        signal,
+                        output,
+                    },
                 });
             }
         };
@@ -417,6 +463,12 @@ impl Session {
         self.jobs.ended()
     }
 
+    /// The signal that ended pytest, for when `ended` says so after a job. Not one that Chaos
+    /// sent, and none when pytest is still there.
+    pub async fn stopped_by(&mut self) -> Option<Signal> {
+        self.pytest.stopped_by().await
+    }
+
     /// Lets pytest end in the usual way, with at most 5 seconds for the project to clean up.
     /// Then stops what is left, and waits until it is gone. Dropping a session stops
     /// everything as well, and keeps the thread waiting for that.
@@ -481,6 +533,8 @@ pub(super) struct Forked {
     process: Option<Process>,
     /// How it ended, once the waiting process has told.
     ended: watch::Receiver<Option<String>>,
+    /// When it was first seen that it has ended.
+    gone_since: Option<Instant>,
 }
 
 impl Forked {
@@ -489,6 +543,7 @@ impl Forked {
             pid,
             process: Process::with_id(pid),
             ended,
+            gone_since: None,
         }
     }
 
@@ -496,24 +551,39 @@ impl Forked {
         self.pid
     }
 
+    /// Until the waiting process has told how it ended. When that is gone, or does not tell
+    /// within `END_TIME` after this process has ended, nobody knows. It can be held up on a
+    /// machine that is short of memory.
     async fn wait(&mut self) -> String {
         loop {
             if let Some(status) = self.ended.borrow_and_update().clone() {
                 return status;
             }
-            if self.ended.changed().await.is_err() {
-                break;
+            if !self.runs() {
+                let since = *self.gone_since.get_or_insert_with(Instant::now);
+                let is_told = self.ended.has_changed().is_ok();
+                if !is_told || since.elapsed() >= END_TIME {
+                    // It can have been told just before the waiting process went.
+                    let status = self.ended.borrow().clone();
+                    return status.unwrap_or_else(|| NOT_KNOWN.to_string());
+                }
+            }
+            let look_again = || tokio::time::sleep(LOOK_AGAIN);
+            tokio::select! {
+                told = self.ended.changed() => {
+                    if told.is_err() {
+                        // Nobody will tell any more, so only the process itself is left.
+                        look_again().await;
+                    }
+                }
+                _ = look_again() => {}
             }
         }
-        if let Some(status) = self.ended.borrow().clone() {
-            return status;
-        }
-        // The waiting process is gone, so nobody tells. The process itself went to another
-        // parent, which asks for its exit code.
-        while self.process.is_some_and(Process::runs) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        "ended".to_string()
+    }
+
+    /// Whether it has not ended yet, also when nobody has told that it has.
+    fn runs(&self) -> bool {
+        self.process.is_some_and(Process::runs)
     }
 }
 
@@ -525,14 +595,20 @@ impl Handle {
         }
     }
 
+    /// Whether it has ended, and the waiting process that forked it has not told how.
+    fn is_untold(&self) -> bool {
+        match self {
+            Handle::Spawned(_) => false,
+            Handle::Forked(forked) => forked.ended.borrow().is_none() && !forked.runs(),
+        }
+    }
+
     /// Whether its id still belongs to it, so that a signal reaches it and nothing else.
     fn is_its_own(&self) -> bool {
         match self {
             // Until it was waited for, its id stays taken.
             Handle::Spawned(child) => child.id().is_some(),
-            Handle::Forked(forked) => {
-                forked.ended.borrow().is_none() && forked.process.is_some_and(Process::runs)
-            }
+            Handle::Forked(forked) => forked.ended.borrow().is_none() && forked.runs(),
         }
     }
 }
@@ -615,6 +691,20 @@ impl Pytest {
             _ = self.handle.wait() => {}
             _ = tokio::time::sleep(CLEAN_UP_TIME) => {}
             _ = cut_off => {}
+        }
+    }
+
+    /// The signal that ended it, when it has ended or is about to. Only before its connection
+    /// is closed: it then sends itself one.
+    ///
+    /// For one that was forked this can take `END_TIME`, see `Forked::wait`.
+    async fn stopped_by(&mut self) -> Option<Signal> {
+        let limit = END_TIME + Duration::from_millis(500);
+        match tokio::time::timeout(limit, self.handle.wait()).await {
+            Ok(Ok(status)) => signal_of(&status),
+            Ok(Err(_)) => Some(Signal::Unknown),
+            // It is still there.
+            Err(_) => None,
         }
     }
 

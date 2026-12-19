@@ -17,19 +17,23 @@ use crate::config::Settings;
 use crate::limits::{Machine, worker_count};
 use crate::mutant::{Mutant, Outcome};
 use crate::project::Project;
+use crate::python::session::Signal;
 use crate::sandbox::Sandbox;
 use crate::schedule::bounds::{Bounds, Halt};
-use crate::schedule::together::{TESTS_CLASH, copies, fitting_copies, join_all, try_join_all};
-use crate::schedule::{Failure, Progress, Results, Tally, reason};
+use crate::schedule::signals::MOST_RERUNS;
+use crate::schedule::together::{
+    TESTS_CLASH, copies, fitting_copies, join_all, stopped_beside, try_join_all,
+};
+use crate::schedule::{Failure, Progress, Results, Tally, reason, stopped_later_note};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::runner::Runner;
 use crate::typescript::session::{FirstRun, JobEnd, Plan, State, TestId};
 use first_run::{Seen, first_runs};
-use lane::{Job, Lane, Where};
+use lane::{Job, Lane, Ran, Where};
 use plan::{By, Checked, Known, Said, Selection, can_be_load, limit};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
@@ -63,8 +67,9 @@ struct Work<'a> {
     ctx: &'a Context<'a>,
     bounds: Bounds<'a>,
     seen: OnceLock<Seen>,
-    /// Something outside of the tests stops their processes while this audit runs.
-    is_disturbed: AtomicBool,
+    /// The signals that have stopped a step which then ran again, and how often each did. Not
+    /// those that a mutant has sent to its own process.
+    stops: Mutex<Vec<(Signal, usize)>>,
 }
 
 impl Work<'_> {
@@ -117,7 +122,7 @@ async fn test_source(
         ctx,
         bounds: Bounds::new(ctx.deadline, ctx.machine, stop),
         seen: OnceLock::new(),
-        is_disturbed: AtomicBool::new(false),
+        stops: Mutex::default(),
     };
     let more: OnceLock<Vec<Sandbox>> = OnceLock::new();
     let tally = Mutex::new(Tally::new(ctx.mutants.len(), progress));
@@ -157,6 +162,8 @@ async fn close_all(lanes: &mut [Lane<'_>]) {
 struct Task {
     id: u32,
     plan: Plan,
+    /// How often its jobs can still run again after a signal, in all lanes together.
+    reruns_left: AtomicUsize,
 }
 
 async fn audit<'a, P: Fn(Progress)>(
@@ -208,7 +215,12 @@ async fn audit<'a, P: Fn(Progress)>(
     for id in switched {
         let plan = seen.first.plan(id);
         if !plan.reaching.is_empty() {
-            tasks.push(Task { id, plan });
+            let reruns_left = AtomicUsize::new(MOST_RERUNS);
+            tasks.push(Task {
+                id,
+                plan,
+                reruns_left,
+            });
             continue;
         }
         let reason = match reached.contains(&id) {
@@ -244,6 +256,7 @@ async fn audit<'a, P: Fn(Progress)>(
     let checked = round
         .test_all(lanes, shared.into_iter().chain(own).collect())
         .await?;
+    notes.extend(stopped_later_note(&work.stops.lock().unwrap()));
     let usable = seen.first.tests.iter().filter(|t| t.state == State::Passed);
     Ok(finish(Results {
         tests_used: usable.count(),
@@ -313,8 +326,6 @@ async fn fewer_lanes(work: &Work<'_>, lanes: &mut Vec<Lane<'_>>, before: &Machin
 const NO_MEMORY_BESIDE: &str =
     "there was not enough memory to run the tests side by side without a change";
 const NO_TIME_BESIDE: &str = "there was no time to see whether the tests can run side by side";
-const STOPPED_BESIDE: &str = "the tests were stopped from outside when they ran side by side, so it is unknown whether \
-     they can";
 
 /// How the tests do in one lane without a mutant, while others may run them too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,7 +354,10 @@ async fn side_by_side(
     };
     let job = off(work, &tests, place);
     let passes = async |lane: &mut Lane<'_>| match lane.run(job).await {
-        Ok(ran) if ran.stopped_by.is_some() => Ok(Beside::Unknown(STOPPED_BESIDE)),
+        Ok(Ran {
+            stopped_by: Some(signal),
+            ..
+        }) => Ok(Beside::Unknown(stopped_beside(signal))),
         Ok(ran) if Checked::of(&ran.end, ran.took).clean => Ok(Beside::Passes),
         Ok(_) => Ok(Beside::Fails),
         Err(Halt::Failed(failure)) => Err(failure),
@@ -392,6 +406,7 @@ fn off<'a>(work: &Work<'_>, tests: &'a [TestId], place: Where) -> Job<'a> {
         place,
         from_start: false,
         more: place == Where::New,
+        reruns_left: None,
     }
 }
 
@@ -416,17 +431,6 @@ enum Tested {
     /// What else ran, or the session, can be the reason of what happened. It is tested again
     /// when nothing else runs.
     Unsure,
-}
-
-/// Why a mutant is not measured when its tests were stopped from outside each time.
-fn stopped_reason(signal: i32) -> &'static str {
-    if signal == libc::SIGTERM {
-        "its tests were stopped from outside by signal 15 (SIGTERM) each time, which often means \
-         that the machine is short of memory"
-    } else {
-        "its tests were stopped from outside by signal 9 (SIGKILL) each time, which often means \
-         that the machine is short of memory"
-    }
 }
 
 fn not_measured(reason: &'static str) -> Tested {
@@ -531,6 +535,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 place,
                 from_start: task.plan.from_start,
                 more,
+                reruns_left: Some(&task.reruns_left),
             };
             if checked
                 .as_ref()
@@ -732,11 +737,12 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             place: Where::Untouched,
             from_start: task.plan.from_start,
             more: false,
+            reruns_left: Some(&task.reruns_left),
         };
         let ran = lane.run(job).await?;
         let not_measured = |reason| Outcome::NotMeasured { reason };
         if let Some(signal) = ran.stopped_by {
-            return Ok(not_measured(stopped_reason(signal)));
+            return Ok(not_measured(reason::stopped(signal)));
         }
         Ok(match Said::of(&ran.end) {
             Said::Survived(tests_run) => Outcome::Survived { tests_run },
@@ -755,7 +761,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                     _ => false,
                 };
                 if let Some(signal) = checked.stopped_by {
-                    not_measured(stopped_reason(signal))
+                    not_measured(reason::stopped(signal))
                 } else if starved {
                     not_measured(reason::BUSY)
                 } else if !checked.confirms(&by) {
@@ -793,7 +799,8 @@ mod tests {
         assert_eq!(said(&[Fails, Fails], Some(Passes)), Some(Some(TESTS_CLASH)));
         // They fail anyway, so more workers do no harm.
         assert_eq!(said(&[Fails, Fails], Some(Fails)), Some(None));
-        for why in [NO_MEMORY_BESIDE, NO_TIME_BESIDE, STOPPED_BESIDE] {
+        let stopped = stopped_beside(Signal::Number(libc::SIGKILL));
+        for why in [NO_MEMORY_BESIDE, NO_TIME_BESIDE, stopped] {
             assert_eq!(said(&[Fails, Unknown(why)], None), Some(Some(why)));
             assert_eq!(said(&[Fails, Passes], Some(Unknown(why))), Some(Some(why)));
         }

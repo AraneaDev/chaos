@@ -604,13 +604,13 @@ def _report_ended(waiting):
     for pid in list(waiting.sessions):
         try:
             ended, status = os.waitpid(pid, os.WNOHANG)
+            text = ended and _status(os.waitstatus_to_exitcode(status))
         except ChildProcessError:
-            ended, status = pid, 0
+            # `session.rs` knows this text.
+            ended, text = pid, "not known"
         if ended:
             waiting.sessions.discard(pid)
-            waiting.send(
-                {"ended": {"pid": pid, "status": _status(os.waitstatus_to_exitcode(status))}}
-            )
+            waiting.send({"ended": {"pid": pid, "status": text}})
 
 
 def _stop(waiting):

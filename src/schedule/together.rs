@@ -4,6 +4,7 @@
 use super::Failure;
 use super::bounds::Bounds;
 use crate::project::Project;
+use crate::python::session::Signal;
 use crate::sandbox::Sandbox;
 use std::pin::Pin;
 use std::task::Poll;
@@ -13,6 +14,24 @@ const FREE_SPACE: u64 = 512 * 1024 * 1024;
 
 pub const FIRST_RUN_TOOK_LONG: &str = "running the tests once took more than a tenth of the time \
      limit, so there was no time to see whether they can run side by side";
+/// Why there is one worker when this signal stopped the tests that ran in all of them.
+pub fn stopped_beside(signal: Signal) -> &'static str {
+    match signal {
+        Signal::Number(libc::SIGTERM) => {
+            "the tests were stopped by signal 15 (SIGTERM) when they ran side by side, which \
+             often means that the machine was short of memory"
+        }
+        Signal::Number(_) => {
+            "the tests were stopped by signal 9 (SIGKILL) when they ran side by side, which \
+             often means that the machine was short of memory"
+        }
+        Signal::Unknown => {
+            "the tests ended when they ran side by side and it is not known how, which can mean \
+             that the machine was short of memory"
+        }
+    }
+}
+
 pub const TESTS_CLASH: &str = "the tests fail or take too long when they run side by side";
 
 /// How many more copies like `sandbox` fit on the disk.

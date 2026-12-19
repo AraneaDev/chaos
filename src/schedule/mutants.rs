@@ -38,11 +38,11 @@ impl Tested {
 pub async fn in_shared_session(
     lane: &mut Lane<'_>,
     mutant: u32,
-    mut trial: Trial,
+    trial: &mut Trial,
 ) -> Result<Tested, Halt> {
     loop {
         match trial.next() {
-            Step::Finished(outcome) => return Ok(Tested::by(&trial, outcome)),
+            Step::Finished(outcome) => return Ok(Tested::by(trial, outcome)),
             Step::Check { tests, upto } => {
                 trial.record_check(lane.pass_in_order(&tests, upto, false).await?);
             }
@@ -58,7 +58,7 @@ pub async fn in_shared_session(
 pub async fn in_own_session(
     lane: &mut Lane<'_>,
     mutant: u32,
-    mut trial: Trial,
+    trial: &mut Trial,
 ) -> Result<Tested, Halt> {
     let normal = match trial.next() {
         Step::Run { limit, .. } => limit,
@@ -67,13 +67,16 @@ pub async fn in_own_session(
     // The start and the first job together.
     let limit = normal + 3 * lane.start_time();
     let end = Instant::now() + limit;
-    let outcome = match lane.start_own(mutant, limit).await? {
+    let outcome = match lane.start_own(mutant, limit, trial.reruns_left()).await? {
         Start::Ready => None,
         Start::Broken { places, .. } => {
             let test = places.into_iter().next();
             Some(Outcome::Killed {
                 test: test.unwrap_or_else(|| LOADING.to_string()),
             })
+        }
+        Start::Stopped(signal) => {
+            return Ok(Tested::not_measured(reason::stopped(signal)));
         }
         Start::TimedOut => Some(Outcome::TimedOut),
         Start::Failed(_) => return Ok(Tested::not_measured(reason::NO_SESSION)),
@@ -96,7 +99,7 @@ pub async fn in_own_session(
     loop {
         match trial.next() {
             Step::Finished(outcome) => {
-                let tested = Tested::by(&trial, outcome);
+                let tested = Tested::by(trial, outcome);
                 return Ok(if same_tests || tested.noticed.is_some() {
                     tested
                 } else {
@@ -114,7 +117,10 @@ pub async fn in_own_session(
                 } else {
                     limit
                 };
-                trial.record(lane.run_in_own(job(mutant, tests), limit).await?);
+                let reruns_left = trial.reruns_left();
+                let end = lane.run_in_own(job(mutant, tests), limit, reruns_left);
+                let end = end.await?;
+                trial.record(end);
             }
         }
     }
