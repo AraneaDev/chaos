@@ -845,3 +845,28 @@ async fn every_note_and_the_message_of_vitest_reach_the_user() {
         assert!(notes.contains("gone.test.ts"), "{notes}");
     }
 }
+
+/// As a setup does that builds the project with a compiler that checks types.
+#[tokio::test]
+async fn a_build_that_checks_types_accepts_the_switches() {
+    let setup = r#"
+import { readFileSync } from "node:fs";
+export default function () {
+  const source = readFileSync("src/price.ts", "utf8");
+  const isChecked = !/^(\/\/.*\n)*\/\/ @ts-nocheck/.test(source);
+  if (source.includes("__chaos") && isChecked) throw new Error("the build fails");
+}
+"#;
+    let config = "export default { test: { globalSetup: ['./setup.mjs'] } };\n";
+    let files = [
+        ("tests/a.test.ts", TESTS),
+        ("setup.mjs", setup),
+        ("vitest.config.mjs", config),
+    ];
+    let world = World::new(5, &files).await;
+    let mut world = world.only(&[("a + b", "a - b"), ("amount > 100", "amount >= 100")]);
+    let results = world.audit().await.unwrap();
+    let of = |from, to| letter(world.outcome(&results, from, to));
+    assert_eq!(of("a + b", "a - b"), 'K');
+    assert_eq!(of("amount > 100", "amount >= 100"), 'S');
+}

@@ -53,6 +53,15 @@ impl Instrumented {
         self.checked_from.is_some()
     }
 
+    /// The same with `without_type_check` as its source.
+    pub fn unchecked(&self) -> Instrumented {
+        Instrumented {
+            source: self.without_type_check(),
+            checked_from: None,
+            ..self.clone()
+        }
+    }
+
     /// The source for a runner that checks types, which would refuse the switches. Its lines
     /// are one further than those of the original when `is_type_checked`.
     pub fn without_type_check(&self) -> String {

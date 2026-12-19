@@ -88,6 +88,34 @@ pub async fn test_mutants(
     progress: impl Fn(Progress),
     notes: &mut Vec<String>,
 ) -> Result<Results, Failure> {
+    let before = notes.len();
+    let results = test_source(ctx, stop.clone(), &progress, notes).await;
+    if !matches!(results, Err(Failure::BrokenBySwitches { .. }))
+        || !ctx.instrumented.is_type_checked()
+    {
+        return results;
+    }
+    // Tests or a setup can build the project with a compiler that checks types. Its lines move
+    // when that is turned off, so this is only done when it has to be.
+    let unchecked = Context {
+        instrumented: &ctx.instrumented.unchecked(),
+        ..*ctx
+    };
+    let mut other = notes[..before].to_vec();
+    let again = test_source(&unchecked, stop, &progress, &mut other).await;
+    if matches!(again, Err(Failure::BrokenBySwitches { .. })) {
+        return results;
+    }
+    *notes = other;
+    again
+}
+
+async fn test_source(
+    ctx: &Context<'_>,
+    stop: CancellationToken,
+    progress: impl Fn(Progress),
+    notes: &mut Vec<String>,
+) -> Result<Results, Failure> {
     // In this order, because what is made last is dropped first.
     let work = Work {
         ctx,
