@@ -6,6 +6,7 @@ import os
 import re
 import unittest
 
+import random_typescript
 import stryker_gaps
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -160,6 +161,11 @@ class Gaps(unittest.TestCase):
             self.assertIn(f'const {name}: &str = "{ours}";', source)
             shape = [re.sub("[a-z]", "a", re.sub("[A-Z]", "A", text)) for text in (theirs, ours)]
             self.assertEqual(shape[0], shape[1])
+
+    def test_the_random_files_depend_on_their_seed_alone(self):
+        files = [random_typescript.file(1, index) for index in range(20)]
+        self.assertEqual(files, [random_typescript.file(1, index) for index in range(20)])
+        self.assertNotEqual(files, [random_typescript.file(2, index) for index in range(20)])
 
     def test_the_name_of_an_export_is_an_exception_and_no_other_text_is(self):
         kind = "exception: the name of an export, with which Stryker stops on the whole file"

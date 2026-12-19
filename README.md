@@ -180,7 +180,7 @@ Chaos tests changes in TypeScript and JavaScript with the vitest of the project.
 
 Some changes are left out of a test run, each with its reason, because a build tool reads that code before it runs: the arguments of `import.meta.glob`, of `new URL(.., import.meta.url)` and of a worker made with one, and `vi.mock`, `vi.hoisted` and `jest.mock` with what is in them.
 
-`bench/stryker_gaps.py` compares this with the changes that Stryker 10.2 makes to any file and prints what is missing. Where Chaos fills an empty text or array, it uses another text than Stryker of the same length and with the same spaces, which does not count as missing.
+`bench/stryker_gaps.py` compares this with the changes that Stryker 10.2 makes to any file and prints what is missing. Where Chaos fills an empty text or array, it uses another text than Stryker of the same length and with the same spaces, which does not count as missing. `bench/random_typescript.py` writes files with odd code to try it on.
 
 An emptied block or `case` still declares its names. So where the code after it uses a `var` from that block, it finds `undefined` and not an error, and a name from an emptied `case` hides one with the same name outside the `switch`. Such a change can survive where the same edit by hand would fail.
 
