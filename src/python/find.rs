@@ -688,8 +688,9 @@ impl<'a> Finder<'a> {
             self.emit(Mutator::Condition, test.range(), "True".to_string());
         }
         self.emit(Mutator::Condition, test.range(), "False".to_string());
-        // Nothing else makes a `while None` run.
-        let never_runs = only_false && is_constant(test) && !test.is_number_literal_expr();
+        // Nothing else makes a `while None` or a `while None or a` always run.
+        let first = self.first_operand(test);
+        let never_runs = only_false && is_constant(first) && !first.is_number_literal_expr();
         self.turned_around(test, never_runs);
     }
 
@@ -711,15 +712,20 @@ impl<'a> Finder<'a> {
         }
     }
 
+    /// What a `not` typed in front of a test belongs to, when that is no comparison.
+    fn first_operand<'e>(&self, test: &'e Expr) -> &'e Expr {
+        match test {
+            Expr::BoolOp(node) if !self.parenthesized(test.range()) => &node.values[0],
+            _ => test,
+        }
+    }
+
     /// Whether `not` typed in front of a test changes it in a way that nothing else does. It
     /// tells more than a test that is always true or false: in a loop, values on both sides
     /// can notice each of those and still give the same with every answer turned around.
     /// In front of `a and b` it only goes with `a`.
     fn needs_not(&self, test: &Expr) -> bool {
-        let first = match test {
-            Expr::BoolOp(node) if !self.parenthesized(test.range()) => &node.values[0],
-            _ => test,
-        };
+        let first = self.first_operand(test);
         match first {
             // `logic` takes this `not` away, and two of them are none.
             Expr::UnaryOp(node) if node.op == UnaryOp::Not => false,
@@ -2630,12 +2636,12 @@ mod tests {
     #[test]
     fn a_while_that_never_runs_gets_a_not() {
         // Nothing else makes these true. A number and a `False` have mutators of their own.
-        for test in ["None", "''"] {
+        for test in ["None", "''", "None or a", "'' or a and b", "None and a"] {
             let src = format!("while {test}:\n    f()\n");
             let negated = format!("not {test}");
             assert_eq!(replacements(&src, Condition), ["False", &negated]);
         }
-        for test in ["0", "1", "True"] {
+        for test in ["0", "1", "True", "0 or a", "False or a"] {
             let src = format!("while {test}:\n    f()\n");
             assert_eq!(replacements(&src, Condition), ["False"]);
         }
