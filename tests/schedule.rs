@@ -2347,6 +2347,29 @@ async fn job_that_fills_memory_is_stopped_case() -> Vec<Duration> {
     took
 }
 
+#[tokio::test]
+async fn other_test_file_that_fills_memory_claims_no_unreached() {
+    let sample = Sample::with(TWO, TOTAL);
+    let small_machine = small_machine(&sample);
+    sample.write(
+        "tests/test_hidden.py",
+        &format!(
+            "import os, time\n\ndef test_a():\n    if True:\n{}\n",
+            fills(290, "30")
+        ),
+    );
+    let run = Run {
+        machine: &small_machine,
+        ..Run::default()
+    };
+    let audit = sample.audit_as("price.py", run).await;
+    match audit.of("a / 2", "a * 2") {
+        Outcome::NotMeasured { reason } => assert!(reason.contains("memory"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!audit.results().partial);
+}
+
 /// `*` becomes `**` too, which can take all memory or never end. Nothing in the project
 /// stops it: both happen inside one operation of Python.
 #[cfg(target_os = "linux")]
