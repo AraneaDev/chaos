@@ -32,7 +32,7 @@ pub fn put_in_brackets(
     mutants: &mut [Mutant],
     time_is_up: &dyn Fn() -> bool,
 ) {
-    let mut typed: Vec<&mut Mutant> = mutants.iter_mut().filter(|m| is_typed(m)).collect();
+    let mut typed: Vec<&mut Mutant> = mutants.iter_mut().filter(|m| is_typed(source, m)).collect();
     typed.sort_by_key(|mutant| mutant.span.start);
     let parts = Parts::of(source, suite, tokens);
     let mut rest = parts.iter().peekable();
@@ -63,14 +63,21 @@ pub fn put_in_brackets(
 }
 
 /// Whether the replacement is an expression that a person would type over the original.
-fn is_typed(mutant: &Mutant) -> bool {
+fn is_typed(source: &str, mutant: &Mutant) -> bool {
     mutant.place == Place::Expression
         && mutant.written.is_none()
         && mutant.mutator != Mutator::Call
-        && !is_a_name(&mutant.replacement)
+        && !(is_a_name(&mutant.replacement) && stands_apart(source, mutant))
 }
 
-/// A name, or names with dots: it reads the same wherever it stands.
+/// Not as the `2` in `1if 2else 3`, where a name would become one with the word after it.
+fn stands_apart(source: &str, mutant: &Mutant) -> bool {
+    let is_of_a_word = |c: char| c.is_alphanumeric() || c == '_';
+    let (before, after) = (&source[..mutant.span.start], &source[mutant.span.end..]);
+    !before.ends_with(is_of_a_word) && !after.starts_with(is_of_a_word)
+}
+
+/// A name, or names with dots: it reads the same wherever it stands apart.
 fn is_a_name(text: &str) -> bool {
     let mut chars = text.chars();
     chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
@@ -142,6 +149,8 @@ struct Parts<'a> {
     found: Vec<Part>,
     /// What stands between brackets, for all of them.
     brackets: Vec<TextRange>,
+    /// The outermost brackets of the file, in order, also those around an expression.
+    outermost: Vec<TextRange>,
     /// Whether what has no brackets of its own can be taken out. In an f-string it cannot:
     /// a `{` or `:` next to it means something else there than in another place.
     bare: bool,
@@ -155,6 +164,7 @@ impl<'a> Parts<'a> {
             tokens,
             found: Vec::new(),
             brackets: Vec::new(),
+            outermost: outermost(tokens),
             bare: true,
         };
         parts.visit_body(suite);
@@ -251,14 +261,20 @@ impl<'a> Parts<'a> {
     /// The operands of operators. What is around an operator binds less than it does, so a
     /// replacement that reads the same next to it does so further on as well.
     fn add_operands(&mut self, expr: &'a Expr) {
+        // Only in brackets can a line end anywhere.
+        let (open, close) = if self.is_in_brackets(expr.start()) {
+            ("x = (", ")\n")
+        } else {
+            ("x = ", "\n")
+        };
         match expr {
             Expr::BinOp(of) => {
                 if let Some(operator) = self.token_after(of.left.end()) {
                     let sign = of.op.as_str();
                     let left = TextRange::new(of.start(), operator.start());
-                    self.add(left, "x = (", format!(" {sign} 0)\n"));
+                    self.add(left, open, format!(" {sign} 0{close}"));
                     let right = TextRange::new(operator.end(), of.end());
-                    self.add(right, format!("x = (0 {sign} "), ")\n");
+                    self.add(right, format!("{open}0 {sign} "), close);
                 }
             }
             Expr::BoolOp(of) => {
@@ -268,7 +284,7 @@ impl<'a> Parts<'a> {
                     let operator = self.token_after(value.end());
                     let operator = operator.filter(|token| token.start() < of.end());
                     let end = operator.map_or(of.end(), Ranged::start);
-                    let (before, after) = (format!("x = (0 {sign} "), format!(" {sign} 0)\n"));
+                    let (before, after) = (format!("{open}0 {sign} "), format!(" {sign} 0{close}"));
                     self.add(TextRange::new(start, end), before, after);
                     start = operator.map_or(of.end(), Ranged::end);
                 }
@@ -276,11 +292,16 @@ impl<'a> Parts<'a> {
             Expr::UnaryOp(of) => {
                 if let Some(operator) = self.tokens.after(of.start()).first() {
                     let operand = TextRange::new(operator.end(), of.end());
-                    self.add(operand, format!("x = ({} ", of.op.as_str()), ")\n");
+                    self.add(operand, format!("{open}{} ", of.op.as_str()), close);
                 }
             }
             _ => {}
         }
+    }
+
+    fn is_in_brackets(&self, at: TextSize) -> bool {
+        let before = self.outermost.partition_point(|b| b.start() < at);
+        before > 0 && at < self.outermost[before - 1].end()
     }
 
     /// The white space before `at` on its line, `None` when something else stands there.
@@ -304,6 +325,29 @@ impl<'a> Parts<'a> {
             self.add(TextRange::new(start, first.start()), before, "0\n");
         }
     }
+}
+
+fn outermost(tokens: &Tokens) -> Vec<TextRange> {
+    let mut found = Vec::new();
+    let (mut depth, mut start) = (0_usize, TextSize::new(0));
+    for token in tokens {
+        match token.kind() {
+            TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => {
+                if depth == 0 {
+                    start = token.start();
+                }
+                depth += 1;
+            }
+            TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    found.push(TextRange::new(start, token.end()));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// Without the bracket at each end.
@@ -439,6 +483,42 @@ mod tests {
             ..FindOptions::default()
         };
         find_mutants(source, &options).map_or_else(|_| Vec::new(), |found| found.mutants)
+    }
+
+    fn shown(source: &str, original: &str) -> Vec<String> {
+        let found = found(source).into_iter();
+        let of = found.filter(|m| m.original == original && m.mutator != Mutator::Call);
+        of.map(|m| m.replacement).collect()
+    }
+
+    #[test]
+    fn a_line_break_that_loses_its_brackets_gets_them_back() {
+        for (source, original, replacement) in [
+            ("y = a and not (b <\n    c)\n", "not (b < c)", "b <\n    c"),
+            ("y = a + ~(b +\n    c)\n", "~(b + c)", "b +\n    c"),
+            ("y = 1 - -(b +\n    c)\n", "-(b + c)", "b +\n    c"),
+        ] {
+            let shown = shown(source, original);
+            let with = format!("({replacement})");
+            assert!(shown.contains(&with), "{source}: {shown:?}");
+            assert!(!shown.iter().any(|s| s == replacement), "{shown:?}");
+        }
+        // In brackets that stay, the break needs no others.
+        let shown = shown("y = (a and not (b <\n    c))\n", "not (b < c)");
+        assert!(shown.iter().any(|s| s == "b <\n    c"), "{shown:?}");
+    }
+
+    #[test]
+    fn a_name_does_not_grow_together_with_the_word_next_to_it() {
+        for (source, original) in [
+            ("x = 1if 2else 3\n", "2"),
+            ("if a:\n    x = 1if 2else 3\n", "2"),
+        ] {
+            let shown = shown(source, original);
+            assert!(shown.contains(&"(True)".to_string()), "{shown:?}");
+            assert!(!shown.contains(&"True".to_string()), "{shown:?}");
+        }
+        assert!(shown("x = 1 if 2 else 3\n", "2").contains(&"True".to_string()));
     }
 
     /// Whether the whole file is the same program with `text` typed over the span as with it
