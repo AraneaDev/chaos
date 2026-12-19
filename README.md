@@ -103,7 +103,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `workers` | At most how many mutants are tested at once; free memory and cores can lower it | chosen from free memory and cores |
 | `memory_limit` | Megabytes that all workers together may use, which limits how many run at once | none |
 | `max_survivors` | How many places with survivors are shown | 20 |
-| `runner` | The test runner; only `"pytest"` is accepted | `"pytest"` |
+| `runner` | The test runner: `"pytest"`, or `"vitest"` or `"jest"` for TypeScript and JavaScript. A name of the other language is ignored | found in the project |
 | `python` | The interpreter that runs the tests | see below |
 
 The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `exception`, `arithmetic`, `sign`, `call`, `decorator`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`. For TypeScript there are also `chain` and `regex`.
@@ -194,11 +194,12 @@ Chaos copies the project into `~/.cache/chaos` for the length of an audit, and t
 
 The copy root is the project folder, or the git repository around it when git tracks the project there. Chaos asks git with your own git configuration, and switches off the file system monitor, the one setting of a repository that could make git run a command. A repository above the project's own folder (the one with its project file) is used only when it tracks that project file or the audited file; a stray `git init` higher up tracks nothing, so then only the project folder is copied. A monorepo whose project file is not committed yet therefore gets the narrower copy. Outside git, or when git is missing or fails, Chaos copies only the project folder and says so. An untracked repository inside the copy, such as a cloned dependency, is copied too and named in the report. Virtual environments are never copied: Chaos uses them where they are.
 
-Two settings cannot be set in a project, because a project must not decide what Chaos may copy or run. They go in `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`:
+Three settings cannot be set in a project, because a project must not decide what Chaos may copy or run. They go in `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`:
 
 ```toml
 allowed_folders = ["~/code"]
 allow_project_commands = false
+node = "~/.nvm/versions/node/v22.20.0/bin/node"
 ```
 
 Without `allowed_folders`, Chaos only allows the git root of the folder you start it in, or that folder itself outside git.

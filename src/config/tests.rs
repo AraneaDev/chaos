@@ -492,3 +492,54 @@ fn a_relative_home_is_not_used_for_the_user_file() {
         Some(PathBuf::from("/home/someone/.config/chaos/config.toml"))
     );
 }
+
+#[test]
+fn the_runner_can_be_chosen() {
+    for (name, expected) in [
+        ("pytest", None),
+        ("vitest", Some(RunnerKind::Vitest)),
+        ("jest", Some(RunnerKind::Jest)),
+    ] {
+        let dir = project_with(&format!("runner = \"{name}\"\n"));
+        assert_eq!(load_settings(dir.path()).unwrap().runner, expected);
+    }
+    let message = error_of("runner = \"mocha\"\n");
+    assert!(
+        message.contains("\"pytest\", \"vitest\" or \"jest\""),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_project_cannot_choose_node() {
+    let message = error_of("node = \"tools/node\"\n");
+    assert!(
+        message.contains("`node` cannot be set in a project"),
+        "{message}"
+    );
+}
+
+#[test]
+fn the_user_file_can_name_node() {
+    let tmp = TempDir::new().unwrap();
+    let home = Path::new("/home/someone");
+    let file = user_file(tmp.path(), "node = \"~/.nvm/bin/node\"\n");
+    assert_eq!(
+        load_user_node_at(&file, Some(home)).unwrap(),
+        Some(home.join(".nvm/bin/node"))
+    );
+    // The other settings of that file are still read.
+    assert!(load_user_settings_at(tmp.path(), &file, None).is_ok());
+    let file = user_file(tmp.path(), "node = \"/opt/node\"\n");
+    assert_eq!(
+        load_user_node_at(&file, None).unwrap(),
+        Some(PathBuf::from("/opt/node"))
+    );
+    for relative in ["node", "bin/node", ""] {
+        let file = user_file(tmp.path(), &format!("node = \"{relative}\"\n"));
+        let message = load_user_node_at(&file, None).unwrap_err().to_string();
+        assert!(message.contains("`node` must be an absolute"), "{message}");
+    }
+    let absent = tmp.path().join("absent.toml");
+    assert_eq!(load_user_node_at(&absent, None).unwrap(), None);
+}

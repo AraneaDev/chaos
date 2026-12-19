@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,7 @@ fn is_declaration(path: &Path) -> bool {
 }
 
 const SUPPORTED: &str = "Chaos supports Python 3.11 to 3.15 and pytest 9";
+const SUPPORTED_RUNNERS: &str = "Chaos supports vitest 4 and 5, and jest 30";
 
 /// Everything that can stop an audit before it starts. The messages are for the person
 /// who ran it.
@@ -155,6 +156,34 @@ pub enum SetupError {
     UnsupportedPython { python: PathBuf, found: String },
     #[error("The interpreter {} answered with too much output.", .python.display())]
     TooMuchOutput { python: PathBuf },
+    #[error(
+        "{what} installed for {}. Chaos looks in the node_modules folder there and in the folders above it, up to {}. Install the packages of the project first, for example with `npm install`. {SUPPORTED_RUNNERS}.",
+        .folder.display(), .top.display()
+    )]
+    NoRunner {
+        /// Which runner, with its verb.
+        what: String,
+        folder: PathBuf,
+        top: PathBuf,
+    },
+    #[error("{} shows that this project uses Yarn Plug'n'Play, which Chaos does not support: there is no node_modules folder to run the tests with. Set `nodeLinker: node-modules` in .yarnrc.yml and run `yarn install`.", .file.display())]
+    PlugAndPlay { file: PathBuf },
+    #[error("{} has both vitest and jest installed, and neither a config file nor the `test` script says which one runs its tests. Set `runner` to \"vitest\" or \"jest\" in {}.", .folder.display(), .settings.display())]
+    TwoRunners { folder: PathBuf, settings: PathBuf },
+    #[error("{} has {runner} {found}, which is not supported. {SUPPORTED_RUNNERS}.", .folder.display())]
+    UnsupportedRunner {
+        folder: PathBuf,
+        runner: &'static str,
+        found: String,
+    },
+    #[error("The `test` script names the config file {}, which is not inside {}, the folder that Chaos copies.", .config.display(), .folder.display())]
+    RunnerConfigOutside { config: PathBuf, folder: PathBuf },
+    #[error(
+        "Node was not found on your path. Chaos does not use one from inside the project. Install Node 22 or newer, or set `node` to its path in your own settings file ({USER_FILE})."
+    )]
+    NoNode,
+    #[error("{} is Node {found}, which is not supported. Chaos needs Node 22 or newer. Set `node` to the path of a newer one in your own settings file ({USER_FILE}).", .node.display())]
+    UnsupportedNode { node: PathBuf, found: String },
     #[error("Cannot copy {} to the sandbox: {source}. If the tests do not need it, list it in `exclude` in chaos.toml.", .path.display())]
     CopyFailed {
         path: PathBuf,
@@ -168,11 +197,13 @@ pub enum SetupError {
 pub struct Project {
     /// Everything below this folder is copied to the sandbox.
     pub copy_root: PathBuf,
-    /// Where pytest runs from, inside `copy_root`.
+    /// Where pytest runs from, inside `copy_root`. For TypeScript the folder with the nearest
+    /// `package.json`, and `Runner::package_root` is where the tests run from.
     pub root: PathBuf,
     /// The real path of the file to audit.
     pub file: PathBuf,
-    /// As found, links kept: a virtual environment's `bin/python` is a link.
+    /// As found, links kept: a virtual environment's `bin/python` is a link. Empty for a
+    /// TypeScript project, and the versions below are zero.
     pub python: PathBuf,
     pub python_version: (u8, u8),
     pub pytest_version: (u16, u16),
@@ -460,9 +491,16 @@ pub fn open_project_with(
     env: &Environment,
     probe_timeout: Duration,
 ) -> Result<Project, SetupError> {
-    let python = choose_python(settings, user, env, &location.root, &location.copy_root)?;
-    let info = probe(&python, probe_timeout)?;
     let mut location = location;
+    let (python, info) = match location.language {
+        Language::Python => {
+            let python = choose_python(settings, user, env, &location.root, &location.copy_root)?;
+            let info = probe(&python, probe_timeout)?;
+            (python, info)
+        }
+        // `typescript::runner::find_runner` finds what runs these tests.
+        Language::TypeScript => (PathBuf::new(), Probe::default()),
+    };
     let mut notes = std::mem::take(&mut location.notes);
     if location.in_git && !nested_repositories_noted(&location, &mut notes) {
         // Without git's word on what lies below the repository, it could hold anything:
@@ -595,6 +633,7 @@ fn choose_python(
         .unwrap_or_else(|| PathBuf::from("python3")))
 }
 
+#[derive(Default)]
 struct Probe {
     python: (u8, u8),
     pytest: (u16, u16),
@@ -681,13 +720,22 @@ fn has_exited(pid: u32) -> std::io::Result<bool> {
     Ok(ended)
 }
 
-/// Asks the interpreter once. `-I` ignores the environment and the current folder, and the
-/// working directory is outside the project, so nothing of the project can load. `-B`
-/// keeps it from writing `__pycache__` into the project's own environment. The
-/// interpreter gets its own process group and one deadline covers running and reading.
-fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
-    let mut child = Command::new(python)
-        .args(["-I", "-B", "-c", PROBE_SCRIPT])
+/// What a program answered.
+pub(crate) struct Answer {
+    pub status: ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Starts `command` once and waits for its answer. Its working directory is outside the
+/// project, so nothing of the project can load. It gets its own process group and one
+/// deadline covers running and reading. `program` is its name in messages.
+pub(crate) fn ask(
+    command: &mut Command,
+    program: &Path,
+    timeout: Duration,
+) -> Result<Answer, SetupError> {
+    let mut child = command
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -695,7 +743,7 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
         .process_group(0)
         .spawn()
         .map_err(|source| SetupError::InterpreterStart {
-            python: python.to_path_buf(),
+            python: program.to_path_buf(),
             source,
         })?;
     let pid = child.id();
@@ -703,7 +751,7 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
     let err = read_capped(child.stderr.take());
     let deadline = Instant::now() + timeout;
     let timed_out = || SetupError::InterpreterTimeout {
-        python: python.to_path_buf(),
+        python: program.to_path_buf(),
         seconds: timeout.as_secs().max(1),
     };
     loop {
@@ -721,7 +769,7 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
                 stop_tree(pid);
                 let _ = child.wait();
                 return Err(SetupError::InterpreterStart {
-                    python: python.to_path_buf(),
+                    python: program.to_path_buf(),
                     source,
                 });
             }
@@ -733,7 +781,7 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
     let status = child
         .wait()
         .map_err(|source| SetupError::InterpreterStart {
-            python: python.to_path_buf(),
+            python: program.to_path_buf(),
             source,
         })?;
     for reader in [&out, &err] {
@@ -742,7 +790,23 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
             return Err(timed_out());
         }
     }
-    let (stdout, stderr) = (out.text(), err.text());
+    Ok(Answer {
+        status,
+        stdout: out.text(),
+        stderr: err.text(),
+    })
+}
+
+/// Asks the interpreter once. `-I` ignores the environment and the current folder. `-B`
+/// keeps it from writing `__pycache__` into the project's own environment.
+fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
+    let mut command = Command::new(python);
+    command.args(["-I", "-B", "-c", PROBE_SCRIPT]);
+    let Answer {
+        status,
+        stdout,
+        stderr,
+    } = ask(&mut command, python, timeout)?;
     let failed = |detail: String| SetupError::InterpreterFailed {
         python: python.to_path_buf(),
         detail,

@@ -2,6 +2,7 @@
 
 use crate::mutant::Mutator;
 use crate::project::{SetupError, WideFolders, git_root};
+use crate::typescript::runner::RunnerKind;
 use serde::Deserialize;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -19,6 +20,9 @@ pub struct Settings {
     pub memory_limit_mb: Option<u64>,
     pub max_survivors: usize,
     pub python: Option<PathBuf>,
+    /// For TypeScript and JavaScript. `None` when the project does not say, and for
+    /// `"pytest"`, the only runner there is for Python.
+    pub runner: Option<RunnerKind>,
     /// Sessions for mutants that work while the file loads are forked from a process that
     /// has imported the installed modules. No setting of its own: the others only to compare
     /// and to test.
@@ -46,6 +50,7 @@ impl Default for Settings {
             memory_limit_mb: None,
             max_survivors: 20,
             python: None,
+            runner: None,
             warm_start: WarmStart::WhenItPays,
         }
     }
@@ -59,7 +64,7 @@ pub struct UserSettings {
 
 /// Keys that only the user's own settings file may hold. A project that could set them
 /// would decide for itself what Chaos is allowed to copy and run.
-const USER_ONLY_KEYS: [&str; 2] = ["allowed_folders", "allow_project_commands"];
+const USER_ONLY_KEYS: [&str; 3] = ["allowed_folders", "allow_project_commands", "node"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,6 +86,7 @@ struct RawSettings {
 struct RawUserSettings {
     allowed_folders: Option<Vec<String>>,
     allow_project_commands: Option<bool>,
+    node: Option<String>,
 }
 
 fn invalid(file: &Path, key: &'static str, allowed: impl Into<String>) -> SetupError {
@@ -139,11 +145,6 @@ pub fn load_settings(project_root: &Path) -> Result<Settings, SetupError> {
     }
     let raw: RawSettings = toml::from_str(&text).map_err(|e| bad_file(&file, &e))?;
     let mut settings = Settings::default();
-    if let Some(runner) = raw.runner
-        && runner != "pytest"
-    {
-        return Err(invalid(&file, "runner", "only \"pytest\""));
-    }
     settings.exclude = raw.exclude.unwrap_or_default();
     check_relative(&file, "exclude", &settings.exclude)?;
     if let Some(tests) = &raw.tests {
@@ -198,6 +199,15 @@ pub fn load_settings(project_root: &Path) -> Result<Settings, SetupError> {
             .map_err(|_| invalid(&file, "max_survivors", "a whole number of 0 or more"))?;
     }
     settings.python = raw.python;
+    settings.runner = match raw.runner.as_deref() {
+        None | Some("pytest") => None,
+        Some("vitest") => Some(RunnerKind::Vitest),
+        Some("jest") => Some(RunnerKind::Jest),
+        Some(_) => {
+            let allowed = "\"pytest\", \"vitest\" or \"jest\"";
+            return Err(invalid(&file, "runner", allowed));
+        }
+    };
     Ok(settings)
 }
 
@@ -307,6 +317,35 @@ pub fn load_user_settings(working_dir: &Path) -> Result<UserSettings, SetupError
         Some(file) => load_user_settings_at(working_dir, &file, home.as_deref()),
         None => default_user_settings(working_dir, home.as_deref(), passwd_home),
     }
+}
+
+/// The Node that the user's own settings file names.
+pub(crate) fn load_user_node() -> Result<Option<PathBuf>, SetupError> {
+    let home = home_folder().or_else(passwd_home);
+    match user_config_path() {
+        Some(file) => load_user_node_at(&file, home.as_deref()),
+        None => Ok(None),
+    }
+}
+
+/// As `load_user_node`, with the file and the home folder given.
+fn load_user_node_at(file: &Path, home: Option<&Path>) -> Result<Option<PathBuf>, SetupError> {
+    let Some(text) = read_optional(file, None)? else {
+        return Ok(None);
+    };
+    let raw: RawUserSettings = toml::from_str(&text).map_err(|e| bad_file(file, &e))?;
+    let Some(entry) = raw.node else {
+        return Ok(None);
+    };
+    let path = match (entry.strip_prefix("~/"), home) {
+        (Some(below), Some(home)) => home.join(below),
+        _ => PathBuf::from(&entry),
+    };
+    if !path.is_absolute() {
+        let allowed = format!("an absolute path, or one that starts with ~/ (got `{entry}`)");
+        return Err(invalid(file, "node", allowed));
+    }
+    Ok(Some(path))
 }
 
 /// The home folder from the user database, for when `HOME` is not set or is no use.
