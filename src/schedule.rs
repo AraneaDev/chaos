@@ -474,7 +474,6 @@ impl<P: Fn(Progress)> Board<P> {
     }
 }
 
-/// Why a mutant has no outcome.
 /// For a note: how a process that was stopped from outside ended.
 pub(crate) fn stopped_by(signal: i32) -> String {
     format!("stopped by signal {}", signal_name(signal))
@@ -488,6 +487,7 @@ pub(crate) fn stopped_note(signal: i32) -> String {
     )
 }
 
+/// Why a mutant has no outcome.
 pub(crate) mod reason {
     pub const NO_TEST: &str = "no test that works by itself";
     pub const NO_RESULT: &str = "a test gave no result";

@@ -34,7 +34,6 @@ export function withChaos(Base) {
       const helper = globalThis.__chaos;
       const job = globalThis.__vitest_worker__.providedContext.__chaos;
       config.bail = job.bail;
-      config.snapshotOptions.updateSnapshot = "none";
       numberWorker(job.worker);
       const chaos = {
         helper,

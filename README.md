@@ -239,6 +239,10 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - A test that fails at random can give a false kill.
 - For TypeScript and JavaScript only the tests of the nearest package run. Tests of other packages in a workspace do not, and the report says so. Tests that run in a browser or only check types are left out too.
 - Tests that fail without any change are left out for TypeScript and JavaScript, and the report names them. A change that only they would notice survives or is not measured. For Python such a test stops the audit.
+- The copy of the project has no `.git`. A vitest test that asks git for the history or the status of the project fails there without any change, so it is not used, and the report names the file.
+- With vitest, the tests of a change get three times what they usually take and 2 seconds more, or one and a half times and 5 seconds more when that is longer. After that the change counts as timed out.
+- When a process that runs the tests is stopped from outside, as the system does when memory runs out, the tests run again. If it keeps happening, the change is not measured, and the report names the signal.
+- A vitest snapshot that is not stored yet is written as vitest does it, so a test passes with it, also with a change in the code. In CI it fails. Nothing is written in your own project.
 - A vitest project with a global setup gets a new session of vitest for every change, since a test can leave something behind in there. That takes longer.
 - Results can be wrong when tests keep state outside the project, such as a cache or a database.
 - A process in its own session with an emptied environment escapes if its test kills pytest itself.

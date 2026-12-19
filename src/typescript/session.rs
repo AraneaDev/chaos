@@ -34,6 +34,7 @@ use crate::schedule::{stopped_by, stopped_note};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::runner::Runner;
 use node::Node;
+use results::LastErrors;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -91,11 +92,16 @@ pub enum JobEnd {
     Done(JobResult),
     /// All that was asked for has passed, but `Plan::whole` has more. This is not a survivor.
     Undecided(JobResult),
-    /// What ran the tests ended before they did, and nothing had failed.
+    /// What ran the tests ended before they did, and nothing had failed. `met` tells whether
+    /// the mutant was reached by then, because else it cannot have done it.
     Died {
         status: String,
         finished: Vec<TestResult>,
+        met: bool,
     },
+    /// The first failure has ended the run before vitest told which one it was. Without
+    /// stopping at the first one it does.
+    Cut,
     /// It took longer than its limit, with the time that others took added.
     TimedOut { finished: Vec<TestResult> },
     /// It was cancelled.
@@ -142,6 +148,9 @@ pub struct Session {
     /// The failures of the first run, as `Failure::key`.
     usual: HashSet<(Option<PathBuf>, String, String)>,
     extra_time: Duration,
+    /// See `stop_at_first` and `only_one`.
+    stops_at_first: bool,
+    only_one: bool,
 }
 
 /// What it takes to start the process again.
@@ -231,7 +240,61 @@ impl Session {
             first: None,
             usual: HashSet::new(),
             extra_time: EXTRA_TIME,
+            stops_at_first: true,
+            only_one: false,
         })
+    }
+
+    /// Whether a run with a mutant stops at the first failure, as it does unless this says
+    /// something else.
+    pub fn stop_at_first(&mut self, stops: bool) {
+        self.stops_at_first = stops;
+    }
+
+    /// From now on nothing runs in this session after its first run of chosen tests. The global
+    /// setup of the project ends with that run, and when that fails, the run does, as far as
+    /// `vitest run` fails by it.
+    pub fn only_one(&mut self) {
+        self.only_one = true;
+    }
+
+    /// Does the global setup of the project now, which the first run would begin with. Tells
+    /// whether there is one.
+    pub async fn set_up(&mut self, stop: &CancellationToken) -> Result<bool, SessionError> {
+        let value = self.ask_now(&Request::SetUp(true), stop).await?;
+        Ok(value["setup"] == true)
+    }
+
+    /// For what is no run of chosen tests.
+    async fn ask_now(
+        &mut self,
+        request: &Request<'_>,
+        stop: &CancellationToken,
+    ) -> Result<serde_json::Value, SessionError> {
+        let live = match self.live.take() {
+            Some(live) => live,
+            None => self.launch.start(stop, |_| {}).await?,
+        };
+        let live = self.live.insert(live);
+        match live.ask(request, None, stop, &mut Vec::new()).await.0 {
+            Answer::Result(value) => Ok(value),
+            Answer::Failed(text) => Err(SessionError::Run(text)),
+            Answer::Signal(signal) => Err(self.stopped_by(signal).await),
+            Answer::Ended | Answer::TimedOut | Answer::Stopped => Err(self.gone(stop).await),
+        }
+    }
+
+    /// Ends a session of which a worker was stopped by a signal.
+    async fn stopped_by(&mut self, signal: i32) -> SessionError {
+        let mut output = String::new();
+        if let Some(mut live) = self.live.take() {
+            if let Err(error) = live.node.end(Duration::ZERO).await {
+                return error;
+            }
+            output = live.node.output().await;
+        }
+        let status = stopped_by(signal);
+        SessionError::Ended { status, output }
     }
 
     /// Runs `test_files`, given as paths in the original project or relative to its root. A
@@ -264,28 +327,16 @@ impl Session {
         stop: &CancellationToken,
     ) -> Result<FirstRun, SessionError> {
         let files = test_files.map(|files| files.iter().map(|f| self.launch.in_copy(f)).collect());
-        let live = match self.live.take() {
-            Some(live) => live,
-            None => self.launch.start(stop, |_| {}).await?,
-        };
-        let live = self.live.insert(live);
-        let mut finished = Vec::new();
         let request = Request::First { files, part };
-        let (answer, _) = live.ask(&request, None, stop, &mut finished).await;
-        let value = match answer {
-            Answer::Result(value) => value,
-            Answer::Failed(text) => return Err(SessionError::Run(text)),
-            Answer::Ended | Answer::TimedOut | Answer::Stopped => {
-                return Err(self.gone(stop).await);
-            }
-        };
-        let mut value = value;
+        let mut value = self.ask_now(&request, stop).await?;
         let rest = value["rest"].take();
         let mut first: FirstRun = serde_json::from_value(value).map_err(io::Error::from)?;
         let rest: Vec<Extra> = serde_json::from_value(rest).map_err(io::Error::from)?;
         self.run_extra(&mut first, rest, stop).await?;
-        if part.1 == 1 {
-            first.note_unused();
+        if first.global_setup {
+            let value = self.ask_now(&Request::TearDown(true), stop).await?;
+            let last: LastErrors = serde_json::from_value(value).map_err(io::Error::from)?;
+            first.ended(last);
         }
         if let Some(live) = &mut self.live {
             live.helpers = live.orphans(&self.launch.folder).await;
@@ -293,8 +344,14 @@ impl Session {
         let launch = &self.launch;
         launch.name_files(&mut first.tests, &mut first.files);
         launch.name_failures(&mut first.errors);
-        for path in &mut first.others {
+        for path in (first.others.iter_mut())
+            .chain(&mut first.failed_files)
+            .chain(&mut first.late_files)
+        {
             launch.name_file(path);
+        }
+        if part.1 == 1 {
+            first.note_unused();
         }
         for note in &mut first.notes {
             *note = note.replace(&*launch.copy.join("").to_string_lossy(), "");
@@ -319,7 +376,8 @@ impl Session {
         stop: &CancellationToken,
     ) -> Result<(), SessionError> {
         let mut left = self.extra_time;
-        let (mut unused, mut late) = (0, 0);
+        let (mut unused, mut late) = (Vec::new(), Vec::new());
+        let name = |extra: &Extra| extra.file.clone();
         // With the signal that has stopped it, when this is its second and last run.
         let mut rest: VecDeque<(&Extra, Option<i32>)> =
             rest.iter().map(|extra| (extra, None)).collect();
@@ -331,7 +389,7 @@ impl Session {
                 left.min(self.extra_time / 4)
             };
             if limit.is_zero() {
-                late += 1;
+                late.push(name(extra));
                 continue;
             }
             let live = match self.live.take() {
@@ -348,26 +406,27 @@ impl Session {
             let value = match answer {
                 Answer::Result(value) => value,
                 Answer::Failed(_) => {
-                    unused += 1;
+                    unused.push(name(extra));
                     continue;
                 }
                 Answer::Stopped => return Err(self.gone(stop).await),
-                end @ (Answer::Ended | Answer::TimedOut) => {
+                end @ (Answer::Ended | Answer::Signal(_) | Answer::TimedOut) => {
+                    let mut signal = None;
                     if let Some(mut live) = self.live.take() {
                         let is_over = matches!(end, Answer::Ended);
                         let limit = if is_over { END_TIME } else { Duration::ZERO };
                         let status = live.node.end(limit).await?;
-                        if let Some(signal) = signal_of(&status).filter(|_| is_over) {
-                            match earlier {
-                                None => rest.push_front((extra, Some(signal))),
-                                Some(_) => late += 1,
-                            }
-                            continue;
-                        }
+                        signal = match end {
+                            Answer::Signal(signal) => signal_of(&stopped_by(signal)),
+                            Answer::Ended => signal_of(&status),
+                            _ => None,
+                        };
                     }
-                    match end {
-                        Answer::TimedOut => late += 1,
-                        _ => unused += 1,
+                    match (signal, earlier) {
+                        (Some(signal), None) => rest.push_front((extra, Some(signal))),
+                        (Some(_), Some(_)) => late.push(name(extra)),
+                        _ if matches!(end, Answer::TimedOut) => late.push(name(extra)),
+                        _ => unused.push(name(extra)),
                     }
                     continue;
                 }
@@ -376,7 +435,7 @@ impl Session {
             if let Some(signal) = result.signal {
                 match earlier {
                     None => rest.push_front((extra, Some(signal))),
-                    Some(_) => late += 1,
+                    Some(_) => late.push(name(extra)),
                 }
                 continue;
             }
@@ -385,7 +444,7 @@ impl Session {
                 first.notes.push(stopped_note(signal));
             }
             if !first.add(result) {
-                unused += 1;
+                unused.push(name(extra));
             }
         }
         (first.failed_files, first.late_files) = (unused, late);
@@ -448,7 +507,8 @@ impl Session {
         let request = Request::Run(Run {
             active: mutant.unwrap_or(0),
             loading: plan.loading,
-            bail: u32::from(mutant.is_some()),
+            bail: u32::from(mutant.is_some() && self.stops_at_first),
+            last: self.only_one && !first.teardown_fails,
             specs: self.specs(tests, plan.loading),
         });
         let mut finished = Vec::new();
@@ -461,8 +521,24 @@ impl Session {
                 return failed(reason);
             }
             Answer::Ended => {
+                let met = self.launch.was_met();
                 return match live.node.end(END_TIME).await {
-                    Ok(status) => JobEnd::Died { status, finished },
+                    Ok(status) => JobEnd::Died {
+                        status,
+                        finished,
+                        met,
+                    },
+                    Err(error) => failed(error.to_string()),
+                };
+            }
+            Answer::Signal(signal) => {
+                let met = self.launch.was_met();
+                return match live.node.end(Duration::ZERO).await {
+                    Ok(_) => JobEnd::Died {
+                        status: stopped_by(signal),
+                        finished,
+                        met,
+                    },
                     Err(error) => failed(error.to_string()),
                 };
             }
@@ -501,6 +577,9 @@ impl Session {
         for failures in [&mut result.errors, &mut result.unhandled] {
             failures.retain(|failure| !self.usual.contains(&failure.key()));
         }
+        if result.cut && self.stops_at_first && result.signal.is_none() {
+            return JobEnd::Cut;
+        }
         let has_failed = result.tests.iter().any(|test| test.state == State::Failed);
         if let Some(signal) = result.signal
             && !has_failed
@@ -509,6 +588,7 @@ impl Session {
             return JobEnd::Died {
                 status: stopped_by(signal),
                 finished: finished.filter(|t| t.state != State::Unfinished).collect(),
+                met: result.reached,
             };
         }
         if result.failure().is_some() {
@@ -524,6 +604,7 @@ impl Session {
             return JobEnd::Died {
                 status,
                 finished: finished.filter(|t| t.state != State::Unfinished).collect(),
+                met: result.reached,
             };
         }
         let loading = plan.loading;
@@ -685,6 +766,16 @@ impl Launch {
             }
             _ => Err(live.gone(stop).await),
         }
+    }
+
+    /// Whether a mutant has been reached in the job that runs, as far as was written down. What
+    /// runs the tests does so before anything else, so this holds when it has been killed.
+    fn was_met(&self) -> bool {
+        let Ok(entries) = std::fs::read_dir(self.folder.join("reached")) else {
+            return false;
+        };
+        let text = |entry: io::Result<std::fs::DirEntry>| std::fs::read(entry.ok()?.path()).ok();
+        (entries.filter_map(text)).any(|bytes| bytes.split(|b| *b == b'\n').any(|l| l == b"met"))
     }
 
     /// Where a path of the original project, or one relative to its root, lies in the copy.

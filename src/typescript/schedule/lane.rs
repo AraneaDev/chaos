@@ -8,10 +8,11 @@ use crate::schedule::Failure;
 use crate::schedule::bounds::{Halt, Run};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::session::{
-    FirstRun, JobEnd, Options, Session, SessionError, TestId, signal_of,
+    FirstRun, JobEnd, Options, Session, SessionError, TestId, TestResult, signal_of,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// A session has limits of its own, so this only keeps the sums finite.
@@ -78,6 +79,19 @@ pub struct Job<'a> {
 pub struct Ran {
     pub end: JobEnd,
     pub took: Duration,
+    /// The signal that stopped it, when that came from outside and did so twice. Then `end` says
+    /// nothing about a mutant or about the tests.
+    pub stopped_by: Option<i32>,
+}
+
+impl Ran {
+    fn new(end: JobEnd, took: Duration) -> Ran {
+        Ran {
+            end,
+            took,
+            stopped_by: None,
+        }
+    }
 }
 
 /// What came of starting a session.
@@ -139,13 +153,38 @@ impl<'a> Lane<'a> {
         open.session
             .limit_extra_files((self.work.bounds.left() / 4).min(EXTRA_TIME));
         let waits = open.session.node().map(|id| (id, open.waiting.clone()));
+        let left = limit.saturating_sub(began.elapsed());
+        let has_setup = (self.work.bounds)
+            .limited(left, waits.clone(), async |token, _| {
+                open.session.set_up(&token).await
+            })
+            .await?;
+        open.used = true;
+        if let Some(halt) = has_setup.halt {
+            self.close().await;
+            return Err(halt);
+        }
+        match has_setup.result {
+            // What the tests make after this does not stay.
+            Ok(true) => self.keep_setup().await?,
+            Ok(false) => {}
+            Err(error) => {
+                self.close().await;
+                return Ok(Err(match left_running(error)? {
+                    SessionError::Stopped { .. } => None,
+                    error => Some(error),
+                }));
+            }
+        }
+        let Some(open) = &mut self.open else {
+            return Ok(Err(None));
+        };
         let limit = limit.saturating_sub(began.elapsed());
         let run = (self.work.bounds)
             .limited(limit, waits, async |token, _| {
                 open.session.first_part(files, part, &token).await
             })
             .await?;
-        open.used = true;
         if let Some(halt) = run.halt {
             self.close().await;
             return Err(halt);
@@ -157,9 +196,6 @@ impl<'a> Lane<'a> {
                 open.waiting = look(&open.session).await;
                 self.memory = open.waiting.memory();
                 self.work.bounds.watch.note_peak(run.used);
-                if first.global_setup {
-                    self.keep_setup().await?;
-                }
                 Ok(Ok(first))
             }
             Err(error) => {
@@ -190,9 +226,10 @@ impl<'a> Lane<'a> {
     ///
     /// A mutant can stop its process with a signal, but so can a machine that is short of
     /// memory, and then that says nothing. The same job in a new session ends the same way if
-    /// the mutant does it, and if not, only the second run counts.
+    /// the mutant does it, and if not, only the second run counts. When that is stopped in
+    /// another way, `Ran::stopped_by` says so.
     pub async fn run(&mut self, mut job: Job<'_>) -> Result<Ran, Halt> {
-        let ran = self.run_once(job).await?;
+        let ran = self.run_to_failure(job).await?;
         if ran.end.signal().is_none() {
             return Ok(ran);
         }
@@ -200,13 +237,31 @@ impl<'a> Lane<'a> {
             job.place = Where::New;
             job.limit += self.work.first_took();
         }
-        self.run_once(job).await
+        let mut again = self.run_to_failure(job).await?;
+        let is_disturbed = &self.work.is_disturbed;
+        // Once something is known to stop processes, also the same end twice can be its work.
+        let by_mutant = job.mutant.is_some()
+            && !is_disturbed.load(Ordering::Relaxed)
+            && is_same_death(&ran.end, &again.end);
+        if !by_mutant {
+            is_disturbed.store(true, Ordering::Relaxed);
+            again.stopped_by = again.end.signal();
+        }
+        Ok(again)
     }
 
-    async fn run_once(&mut self, job: Job<'_>) -> Result<Ran, Halt> {
+    /// Runs a job up to its first failure, and as a whole when nobody knows what that was.
+    async fn run_to_failure(&mut self, job: Job<'_>) -> Result<Ran, Halt> {
+        let ran = self.run_once(job, true).await?;
+        if ran.end == JobEnd::Cut {
+            return self.run_once(job, false).await;
+        }
+        Ok(ran)
+    }
+
+    async fn run_once(&mut self, job: Job<'_>, stops_at_first: bool) -> Result<Ran, Halt> {
         let active = job.mutant.filter(|_| job.from_start).unwrap_or(0);
         let start = self.open_for(active, job.place).await?;
-        let took = Duration::ZERO;
         match start {
             Start::Ready => {}
             // With a mutant that the config loads this is what the mutant does.
@@ -221,14 +276,19 @@ impl<'a> Lane<'a> {
                     }
                     _ => "the config does not load".to_string(),
                 };
-                let finished = Vec::new();
-                let end = JobEnd::Died { status, finished };
-                return Ok(Ran { end, took });
+                // It was on from the start, so it can have done that.
+                let (finished, met) = (Vec::new(), true);
+                let end = JobEnd::Died {
+                    status,
+                    finished,
+                    met,
+                };
+                return Ok(Ran::new(end, Duration::ZERO));
             }
             Start::TimedOut if active != 0 => {
                 let finished = Vec::new();
                 let end = JobEnd::TimedOut { finished };
-                return Ok(Ran { end, took });
+                return Ok(Ran::new(end, Duration::ZERO));
             }
             Start::Broken(error) => return Ok(failed(error.to_string())),
             Start::TimedOut => return Ok(failed("Node took too long to start".to_string())),
@@ -236,6 +296,10 @@ impl<'a> Lane<'a> {
         let Some(open) = &mut self.open else {
             return Ok(failed("there is no session".to_string()));
         };
+        open.session.stop_at_first(stops_at_first);
+        if self.work.first().global_setup {
+            open.session.only_one();
+        }
         let files: HashSet<&PathBuf> = job.tests.iter().map(|id| &id.file).collect();
         let is_compiled = files.iter().all(|file| open.compiled.contains(*file));
         // In a new session everything has to be compiled each time, so the limit counts on it.
@@ -288,10 +352,10 @@ impl<'a> Lane<'a> {
                     self.work.bounds.watch.note_peak(run.used);
                 }
             }
+            JobEnd::Cut => {}
             _ => self.close_open().await,
         }
-        let end = run.result;
-        Ok(Ran { end, took })
+        Ok(Ran::new(run.result, took))
     }
 
     /// Makes sure that the right session is open, and the files are as they should be.
@@ -413,9 +477,30 @@ impl Opened {
 }
 
 fn failed(reason: String) -> Ran {
-    Ran {
-        end: JobEnd::Failed { reason },
-        took: Duration::ZERO,
+    Ran::new(JobEnd::Failed { reason }, Duration::ZERO)
+}
+
+/// Whether two runs with a mutant were stopped by the same signal at the same point, after the
+/// mutant was reached. That is what it looks like when the mutant does it.
+fn is_same_death(one: &JobEnd, other: &JobEnd) -> bool {
+    let tests = |finished: &[TestResult]| -> Vec<_> {
+        let tests = finished.iter();
+        tests.map(|test| (test.id.clone(), test.state)).collect()
+    };
+    match (one, other) {
+        (
+            JobEnd::Died {
+                finished,
+                met: true,
+                ..
+            },
+            JobEnd::Died {
+                finished: others,
+                met: true,
+                ..
+            },
+        ) => one.signal() == other.signal() && tests(finished) == tests(others),
+        _ => false,
     }
 }
 

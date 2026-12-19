@@ -8,6 +8,8 @@ use std::time::Duration;
 
 /// From how many digits on a number in an error is taken for a time, a port or a process.
 const LONG_NUMBER: usize = 4;
+/// How many files a note names.
+const NAMES: usize = 10;
 
 /// Which test. The same in every session of the same copy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -156,16 +158,26 @@ pub struct FirstRun {
     pub global_setup: bool,
     /// What was left out and what to know about the project, one or two sentences each.
     pub notes: Vec<String>,
-    /// How many files ran only to see whether they use the audited file, and failed without
-    /// having loaded it.
+    /// Files that ran only to see whether they use the audited file, and failed without having
+    /// loaded it.
     #[serde(default)]
-    pub failed_files: usize,
+    pub failed_files: Vec<PathBuf>,
     /// The same for those that took too long, so nobody knows what they use.
     #[serde(default)]
-    pub late_files: usize,
+    pub late_files: Vec<PathBuf>,
+    /// The teardown of the global setup fails without a mutant, so it never says anything.
+    #[serde(default)]
+    pub teardown_fails: bool,
     /// The signal that ended a process of the tests, when nothing in vitest sent it.
     #[serde(default)]
     pub signal: Option<i32>,
+}
+
+/// What the teardown of a global setup gives after a first run.
+#[derive(Debug, Deserialize)]
+pub(super) struct LastErrors {
+    errors: Vec<Failure>,
+    outside: Outside,
 }
 
 /// The tests for one mutant, in the order in which they run.
@@ -205,8 +217,9 @@ impl FirstRun {
             first.global_setup |= part.global_setup;
             add_new(&mut first.others, &part.others);
             add_new(&mut first.notes, &part.notes);
-            first.failed_files += part.failed_files;
-            first.late_files += part.late_files;
+            first.failed_files.extend(part.failed_files);
+            first.late_files.extend(part.late_files);
+            first.teardown_fails |= part.teardown_fails;
             first.signal = first.signal.or(part.signal);
         }
         first.note_unused();
@@ -215,14 +228,41 @@ impl FirstRun {
 
     /// One note for all parts, so this comes once the numbers are known.
     pub(super) fn note_unused(&mut self) {
-        let (failed, late) = (self.failed_files, self.late_files);
-        if failed + late > 0 {
+        let mut why = Vec::new();
+        if !self.failed_files.is_empty() {
+            let files = listed(&self.failed_files);
+            why.push(format!(
+                "fails in the copy of the project and did not load it: {files}"
+            ));
+        }
+        if !self.late_files.is_empty() {
+            why.push(format!("did not finish: {}", listed(&self.late_files)));
+        }
+        let count = self.failed_files.len() + self.late_files.len();
+        if count > 0 {
             self.notes.push(format!(
-                "{} test files ran only to see whether they use this file, and are not used: \
-                 {failed} fail in the copy of the project and did not load it, and {late} did \
-                 not finish. \
-                 If they matter, name the test files in the \"tests\" setting.",
-                failed + late
+                "{count} test file{} ran only to see whether {} this file, and {} not used. What \
+                 {}. If one matters, name it in the \"tests\" setting.",
+                if count == 1 { "" } else { "s" },
+                if count == 1 { "it uses" } else { "they use" },
+                if count == 1 { "is" } else { "are" },
+                why.join(". What ")
+            ));
+        }
+    }
+
+    /// Adds what the end of the global setup gave.
+    pub(super) fn ended(&mut self, last: LastErrors) {
+        if last.errors.is_empty() {
+            add_new(&mut self.outside.ids, &last.outside.ids);
+            add_new(&mut self.outside.tokens, &last.outside.tokens);
+        }
+        if let Some(error) = last.errors.first() {
+            self.teardown_fails = true;
+            self.notes.push(format!(
+                "The teardown of the global setup fails without any change to the code, so what \
+                 it does is not used: {}",
+                error.message
             ));
         }
     }
@@ -314,6 +354,9 @@ pub struct JobResult {
     #[serde(default)]
     pub signal: Option<i32>,
     pub outside: Outside,
+    /// The first failure has ended the run before anything was told about it.
+    #[serde(default)]
+    pub cut: bool,
     /// Whether anything came by the mutant that was switched on. A failure without that has
     /// another cause.
     #[serde(rename = "met")]
@@ -347,6 +390,18 @@ impl JobResult {
                 })
             })
     }
+}
+
+fn listed(files: &[PathBuf]) -> String {
+    let names = files
+        .iter()
+        .take(NAMES)
+        .map(|file| file.display().to_string());
+    let mut text = names.collect::<Vec<_>>().join(", ");
+    if files.len() > NAMES {
+        text.push_str(&format!(" and {} more", files.len() - NAMES));
+    }
+    text
 }
 
 fn add_new<T: Clone + PartialEq>(to: &mut Vec<T>, from: &[T]) {
@@ -423,8 +478,9 @@ mod tests {
             others: Vec::new(),
             global_setup: false,
             notes: Vec::new(),
-            failed_files: 0,
-            late_files: 0,
+            failed_files: Vec::new(),
+            late_files: Vec::new(),
+            teardown_fails: false,
             signal: None,
         };
         let told = |id: u32| {
@@ -462,12 +518,14 @@ mod tests {
 
     #[test]
     fn parts_become_one_with_one_note() {
+        let files =
+            |name: &str, count| (0..count).map(|n| format!("{name}{n}")).collect::<Vec<_>>();
         let part = |failed, late, tokens: &str| {
             let first = serde_json::json!({
                 "tests": [], "files": [], "errors": [], "unhandled": [], "others": ["a.js"],
                 "outside": {"ids": [], "tokens": tokens.split_terminator(' ').collect::<Vec<_>>()},
                 "globalSetup": false, "notes": ["same"],
-                "failed_files": failed, "late_files": late,
+                "failed_files": files("f", failed), "late_files": files("l", late),
             });
             serde_json::from_value::<FirstRun>(first).unwrap()
         };
@@ -475,7 +533,8 @@ mod tests {
         assert_eq!(joined.others, [PathBuf::from("a.js")]);
         assert_eq!(joined.notes.len(), 2, "{:?}", joined.notes);
         assert!(joined.notes[1].starts_with("7 test files"));
-        assert!(joined.notes[1].contains("3 fail") && joined.notes[1].contains("4 did"));
+        assert!(joined.notes[1].contains("did not load it: f0, f1, f0."));
+        assert!(joined.notes[1].contains("did not finish: l0, l1, l2, l3."));
         let joined = FirstRun::joined(vec![part(0, 0, ""), part(0, 0, "")]).unwrap();
         assert_eq!(joined.notes, ["same"]);
         // Only one of them knows that a server has loaded the file.

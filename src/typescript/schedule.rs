@@ -29,6 +29,7 @@ use lane::{Job, Lane, Where};
 use plan::{By, Checked, Known, Said, Selection, can_be_load, limit};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
@@ -62,6 +63,8 @@ struct Work<'a> {
     ctx: &'a Context<'a>,
     bounds: Bounds<'a>,
     seen: OnceLock<Seen>,
+    /// Something outside of the tests stops their processes while this audit runs.
+    is_disturbed: AtomicBool,
 }
 
 impl Work<'_> {
@@ -114,6 +117,7 @@ async fn test_source(
         ctx,
         bounds: Bounds::new(ctx.deadline, ctx.machine, stop),
         seen: OnceLock::new(),
+        is_disturbed: AtomicBool::new(false),
     };
     let more: OnceLock<Vec<Sandbox>> = OnceLock::new();
     let tally = Mutex::new(Tally::new(ctx.mutants.len(), progress));
@@ -219,10 +223,12 @@ async fn audit<'a, P: Fn(Progress)>(
         );
     }
     fewer_lanes(work, lanes, &before, tasks.len()).await;
-    if lanes.len() > 1 && !side_by_side(work, lanes, &tasks).await? {
+    if lanes.len() > 1
+        && let Some(why_not) = side_by_side(work, lanes, &tasks).await?
+    {
         close_all(&mut lanes[1..]).await;
         lanes.truncate(1);
-        one_worker_reason = Some(TESTS_CLASH);
+        one_worker_reason = Some(why_not);
     }
     let workers = lanes.len();
     let round = Round {
@@ -304,14 +310,29 @@ async fn fewer_lanes(work: &Work<'_>, lanes: &mut Vec<Lane<'_>>, before: &Machin
     }
 }
 
-/// Whether the tests that decide about mutants pass when all lanes run them at the same time.
-/// Those that use the same port or the same file outside of the project do not, and would kill
-/// mutants. After this each session has also compiled what it needs.
+const NO_MEMORY_BESIDE: &str =
+    "there was not enough memory to run the tests side by side without a change";
+const NO_TIME_BESIDE: &str = "there was no time to see whether the tests can run side by side";
+const STOPPED_BESIDE: &str = "the tests were stopped from outside when they ran side by side, so it is unknown whether \
+     they can";
+
+/// How the tests do in one lane without a mutant, while others may run them too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    Passes,
+    Fails,
+    /// Nobody knows, for this reason.
+    Unknown(&'static str),
+}
+
+/// Why the tests that decide about mutants cannot run in all lanes at the same time, `None` when
+/// they can. Those that use the same port or the same file outside of the project cannot, and
+/// would kill mutants. After this each session has also compiled what it needs.
 async fn side_by_side(
     work: &Work<'_>,
     lanes: &mut [Lane<'_>],
     tasks: &[Task],
-) -> Result<bool, Failure> {
+) -> Result<Option<&'static str>, Failure> {
     let ids: HashSet<_> = tasks.iter().flat_map(|task| &task.plan.whole).collect();
     let tests = work.first().tests.iter().map(|test| &test.id);
     let tests: Vec<_> = tests.filter(|id| ids.contains(id)).cloned().collect();
@@ -322,22 +343,44 @@ async fn side_by_side(
     };
     let job = off(work, &tests, place);
     let passes = async |lane: &mut Lane<'_>| match lane.run(job).await {
-        Ok(ran) => Ok(Checked::of(&ran.end, ran.took).clean),
+        Ok(ran) if ran.stopped_by.is_some() => Ok(Beside::Unknown(STOPPED_BESIDE)),
+        Ok(ran) if Checked::of(&ran.end, ran.took).clean => Ok(Beside::Passes),
+        Ok(_) => Ok(Beside::Fails),
         Err(Halt::Failed(failure)) => Err(failure),
-        Err(Halt::Deadline | Halt::Memory) => Ok(false),
+        Err(Halt::Deadline) => Ok(Beside::Unknown(NO_TIME_BESIDE)),
+        Err(Halt::Memory) => Ok(Beside::Unknown(NO_MEMORY_BESIDE)),
     };
     let all = lanes
         .iter_mut()
         .map(|lane| Box::pin(passes(lane)))
         .collect();
     let all = try_join_all(all).await?;
-    if all.iter().all(|passed| *passed) {
-        return Ok(true);
+    if let Some(known) = why_not(&all, None) {
+        return Ok(known);
     }
     close_all(&mut lanes[1..]).await;
-    // When they do not pass on their own either, it is not because they clash.
     let alone = passes(&mut lanes[0]).await?;
-    Ok(!alone && !all.contains(&true))
+    Ok(why_not(&all, Some(alone)).unwrap_or(Some(TESTS_CLASH)))
+}
+
+/// What `side_by_side` says, and `None` when that depends on how the tests do `alone`.
+fn why_not(all: &[Beside], alone: Option<Beside>) -> Option<Option<&'static str>> {
+    if all.iter().all(|one| *one == Beside::Passes) {
+        return Some(None);
+    }
+    let unknown = all.iter().find_map(|one| match one {
+        Beside::Unknown(why) => Some(*why),
+        _ => None,
+    });
+    if unknown.is_some() {
+        return Some(unknown);
+    }
+    match alone? {
+        // When they do not pass on their own either, it is not because they clash.
+        Beside::Fails if !all.contains(&Beside::Passes) => Some(None),
+        Beside::Unknown(why) => Some(Some(why)),
+        _ => Some(Some(TESTS_CLASH)),
+    }
 }
 
 /// A run of these tests without a mutant.
@@ -373,6 +416,17 @@ enum Tested {
     /// What else ran, or the session, can be the reason of what happened. It is tested again
     /// when nothing else runs.
     Unsure,
+}
+
+/// Why a mutant is not measured when its tests were stopped from outside each time.
+fn stopped_reason(signal: i32) -> &'static str {
+    if signal == libc::SIGTERM {
+        "its tests were stopped from outside by signal 15 (SIGTERM) each time, which often means \
+         that the machine is short of memory"
+    } else {
+        "its tests were stopped from outside by signal 9 (SIGKILL) each time, which often means \
+         that the machine is short of memory"
+    }
 }
 
 fn not_measured(reason: &'static str) -> Tested {
@@ -464,7 +518,11 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             let mut checked = None;
             // Others run without a mutant only once they have noticed something.
             if self.known.is_quick(&tests) || self.was_checked(&tests) {
-                checked = Some(self.checked(lane, &tests, place).await?);
+                let now = self.checked(lane, &tests, place).await?;
+                if now.stopped_by.is_some() {
+                    return Ok(Tested::Unsure);
+                }
+                checked = Some(now);
             }
             let mut job = Job {
                 mutant: Some(task.id),
@@ -487,6 +545,10 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 job.limit += self.work.first_took();
                 ran = lane.run(job).await?;
             }
+            if ran.stopped_by.is_some() {
+                // It gets one more chance when nothing else runs.
+                return Ok(Tested::Unsure);
+            }
             if matches!(Said::of(&ran.end), Said::Noticed(_)) {
                 let now = match checked {
                     Some(checked) => checked,
@@ -503,6 +565,9 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                         job.place = Where::Untouched;
                     }
                     ran = lane.run(job).await?;
+                }
+                if now.stopped_by.is_some() || ran.stopped_by.is_some() {
+                    return Ok(Tested::Unsure);
                 }
                 checked = Some(now);
             }
@@ -574,16 +639,26 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             let mut checks = self.checks.lock().unwrap();
             Arc::clone(checks.entry(Arc::clone(tests)).or_default())
         };
-        let check = async || {
-            let checked = self.run_off(lane, tests, place).await?;
-            if checked.clean {
-                return Ok(checked);
-            }
-            let mut checked = self.run_off(lane, tests, Where::Untouched).await?;
-            checked.only_untouched = true;
-            Ok(checked)
+        // One that was stopped from outside says nothing about the next mutant, so it is an
+        // error here, and those are not kept.
+        let keep = |checked: Checked| match checked.stopped_by {
+            Some(_) => Err(Ok(checked)),
+            None => Ok(checked),
         };
-        cell.get_or_try_init(check).await.cloned()
+        let check = async || {
+            let checked = self.run_off(lane, tests, place).await.map_err(Err)?;
+            if checked.clean || checked.stopped_by.is_some() {
+                return keep(checked);
+            }
+            let checked = self.run_off(lane, tests, Where::Untouched).await;
+            let mut checked = checked.map_err(Err)?;
+            checked.only_untouched = true;
+            keep(checked)
+        };
+        cell.get_or_try_init(check)
+            .await
+            .cloned()
+            .or_else(|not_kept| not_kept)
     }
 
     async fn run_off(
@@ -593,7 +668,9 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         place: Where,
     ) -> Result<Checked, Halt> {
         let ran = lane.run(off(self.work, tests, place)).await?;
-        Ok(Checked::of(&ran.end, ran.took))
+        let mut checked = Checked::of(&ran.end, ran.took);
+        checked.stopped_by = ran.stopped_by;
+        Ok(checked)
     }
 
     /// Runs the tests that have killed mutants in this lane once more without one, all at
@@ -658,6 +735,9 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         };
         let ran = lane.run(job).await?;
         let not_measured = |reason| Outcome::NotMeasured { reason };
+        if let Some(signal) = ran.stopped_by {
+            return Ok(not_measured(stopped_reason(signal)));
+        }
         Ok(match Said::of(&ran.end) {
             Said::Survived(tests_run) => Outcome::Survived { tests_run },
             Said::Passed { .. } => not_measured(reason::NOT_REACHED_AGAIN),
@@ -674,7 +754,9 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                     ) => can_be_load(*after, 0, result.starved),
                     _ => false,
                 };
-                if starved {
+                if let Some(signal) = checked.stopped_by {
+                    not_measured(stopped_reason(signal))
+                } else if starved {
                     not_measured(reason::BUSY)
                 } else if !checked.confirms(&by) {
                     not_measured(reason::NOT_CONFIRMED)
@@ -696,6 +778,26 @@ fn killed(by: &By) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_worker_has_the_reason_that_is_true() {
+        use Beside::{Fails, Passes, Unknown};
+        let said = |all: &[Beside], alone| why_not(all, alone);
+        assert_eq!(said(&[Passes, Passes], None), Some(None));
+        assert_eq!(said(&[Passes, Fails], None), None, "that depends");
+        assert_eq!(
+            said(&[Passes, Fails], Some(Passes)),
+            Some(Some(TESTS_CLASH))
+        );
+        assert_eq!(said(&[Passes, Fails], Some(Fails)), Some(Some(TESTS_CLASH)));
+        assert_eq!(said(&[Fails, Fails], Some(Passes)), Some(Some(TESTS_CLASH)));
+        // They fail anyway, so more workers do no harm.
+        assert_eq!(said(&[Fails, Fails], Some(Fails)), Some(None));
+        for why in [NO_MEMORY_BESIDE, NO_TIME_BESIDE, STOPPED_BESIDE] {
+            assert_eq!(said(&[Fails, Unknown(why)], None), Some(Some(why)));
+            assert_eq!(said(&[Fails, Passes], Some(Unknown(why))), Some(Some(why)));
+        }
+    }
 
     #[test]
     fn a_hang_is_no_kill() {

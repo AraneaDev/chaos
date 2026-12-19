@@ -208,6 +208,14 @@ fn processes_in(base: &Path) -> Vec<String> {
 
 /// Runs the program as a person would.
 fn chaos(world: &World, args: &[&str]) -> (i32, String, String) {
+    chaos_with(world, args, |_| {})
+}
+
+fn chaos_with(
+    world: &World,
+    args: &[&str],
+    change: impl FnOnce(&mut std::process::Command),
+) -> (i32, String, String) {
     let base = world.base();
     let config = base.join("cfg/chaos");
     fs::create_dir_all(&config).unwrap();
@@ -217,13 +225,14 @@ fn chaos(world: &World, args: &[&str]) -> (i32, String, String) {
     if !settings.exists() {
         fs::write(settings, "workers = 2\n").unwrap();
     }
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_chaos"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_chaos"));
+    command
         .args(args)
         .current_dir(&world.repo)
         .env("XDG_CONFIG_HOME", base.join("cfg"))
-        .env("XDG_CACHE_HOME", base.join("cache"))
-        .output()
-        .unwrap();
+        .env("XDG_CACHE_HOME", base.join("cache"));
+    change(&mut command);
+    let output = command.output().unwrap();
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let code = output.status.code().unwrap();
     (code, text(&output.stdout), text(&output.stderr))
@@ -995,7 +1004,10 @@ test("hangs", async () => {
     assert_eq!(of("amount > 100", "amount >= 100"), 'S');
     assert_eq!(of("-a", "+a"), '?');
     let notes = world.notes.join("\n");
-    assert!(notes.contains("1 did not finish"), "{notes}");
+    assert!(
+        notes.contains("did not finish: tests/hangs.test.ts"),
+        "{notes}"
+    );
 }
 
 /// Not the fault of the project, so it may not say so. No test runs at all then.
@@ -1165,4 +1177,318 @@ async fn an_extra_file_that_is_stopped_from_outside_runs_again() {
     assert_eq!(letter(outcome), 'K', "{outcome:?}");
     let notes = world.notes.join("\n");
     assert!(notes.contains("stopped by signal 9 (SIGKILL)"), "{notes}");
+}
+
+/// Sends this signal to the workers of vitest as soon as they start, when `hit` says so for their
+/// number, from 1.
+fn stop_workers_that_start(
+    world: &World,
+    signal: i32,
+    hit: impl Fn(usize) -> bool + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let base = world.base().display().to_string();
+    tokio::task::spawn_blocking(move || {
+        let has = |pid: i32, file: &str, text: &str| {
+            let bytes = fs::read(format!("/proc/{pid}/{file}")).unwrap_or_default();
+            String::from_utf8_lossy(&bytes).contains(text)
+        };
+        let mut seen = std::collections::HashSet::new();
+        while Path::new(&base).exists() && !Path::new(&base).join("over").exists() {
+            for entry in fs::read_dir("/proc").unwrap().flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                    continue;
+                };
+                if seen.contains(&pid)
+                    || !has(pid, "cmdline", "workers/forks.js")
+                    || !has(pid, "environ", &base)
+                {
+                    continue;
+                }
+                seen.insert(pid);
+                if hit(seen.len()) {
+                    unsafe { libc::kill(pid, signal) };
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    })
+}
+
+const TWO: [(&str, &str); 2] = [
+    ("amount > 100", "amount >= 100"),
+    ("amount - 10", "amount + 10"),
+];
+
+#[tokio::test]
+async fn a_worker_that_is_killed_while_it_starts_is_no_timeout() {
+    for (major, signal) in [
+        (4, libc::SIGKILL),
+        (5, libc::SIGKILL),
+        (4, libc::SIGTERM),
+        (5, libc::SIGTERM),
+    ] {
+        let world = World::new(major, &[("tests/price.test.ts", TESTS)]).await;
+        let mut world = world.only(&TWO);
+        world.settings.workers = Some(1);
+        // The first one has the first run, which must not wait either.
+        let guard = stop_workers_that_start(&world, signal, |number| number % 2 == 1);
+        let began = Instant::now();
+        let results = world.audit().await.unwrap();
+        fs::write(world.base().join("over"), "").unwrap();
+        guard.await.unwrap();
+        let what = format!("vitest {major}, {signal}");
+        let of = |(from, to)| letter(world.outcome(&results, from, to));
+        assert_eq!(TWO.map(of), ['S', 'K'], "{what}");
+        assert!(began.elapsed() < Duration::from_secs(40), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn what_is_stopped_from_outside_every_time_is_not_measured() {
+    for major in VERSIONS {
+        let world = World::new(major, &[("tests/price.test.ts", TESTS)]).await;
+        let mut world = world.only(&TWO);
+        world.settings.workers = Some(1);
+        let guard = stop_workers_that_start(&world, libc::SIGKILL, |number| number > 1);
+        let results = world.audit().await.unwrap();
+        fs::write(world.base().join("over"), "").unwrap();
+        guard.await.unwrap();
+        for (from, to) in TWO {
+            let outcome = world.outcome(&results, from, to);
+            assert_eq!(letter(outcome), '?', "vitest {major}: {outcome:?}");
+            assert!(
+                reason(outcome).contains("signal 9 (SIGKILL)"),
+                "{outcome:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_check_that_is_stopped_from_outside_is_done_again() {
+    let world = World::new(5, &[("tests/price.test.ts", TESTS)]).await;
+    let mut world = world.only(&TWO);
+    world.settings.workers = Some(1);
+    // Those of the first run without a mutant, and of its second try.
+    let guard = stop_workers_that_start(&world, libc::SIGKILL, |number| (2..=3).contains(&number));
+    let results = world.audit().await.unwrap();
+    fs::write(world.base().join("over"), "").unwrap();
+    guard.await.unwrap();
+    let of = |(from, to)| letter(world.outcome(&results, from, to));
+    assert_eq!(TWO.map(of), ['S', 'K']);
+}
+
+/// Runs the program with or without `CI`, and gives its report.
+fn report(world: &World, ci: bool) -> Value {
+    let base = world.base();
+    let (code, out, err) = chaos_with(world, &["audit", "src/price.ts", "--json"], |command| {
+        for name in ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "UPDATE_SNAPSHOT"] {
+            command.env_remove(name);
+        }
+        if ci {
+            command.env("CI", "true");
+        }
+    });
+    assert_eq!(code, 0, "{err} in {}", base.display());
+    serde_json::from_str(&out).unwrap()
+}
+
+#[tokio::test]
+async fn a_snapshot_that_is_not_stored_is_written_as_vitest_does() {
+    let source = "export function view(n: number) { return n + 1; }\n";
+    let named = "export function label(n: number) { return n > 2 ? \"many\" : \"few\"; }\n";
+    let from = "import { expect, test } from 'vitest';\n";
+    let strong = format!(
+        "{from}import {{ view }} from '../src/price';\n\
+         test('strong', () => {{ const v = view(3); expect(v).toBe(4);\n\
+           expect({{ v }}).toMatchSnapshot(); }});\n\
+         test('weak', () => {{ view(3); }});\n"
+    );
+    // Whatever one mutant stores is new again for the next one.
+    let only = format!(
+        "{from}import {{ view }} from '../src/price';\n\
+         test('a', () => {{ expect(view(3)).toMatchSnapshot(); }});\n\
+         test('b', () => {{ expect(view(4)).toMatchInlineSnapshot(); }});\n"
+    );
+    let name = format!(
+        "{from}import {{ label }} from '../src/price';\n\
+         test(`l ${{label(3)}}`, () => {{ expect(1).toMatchSnapshot(); }});\n"
+    );
+    let config = "export default { test: { globalSetup: './setup.mjs' } };\n";
+    let plain = "export default {};\n";
+    for major in VERSIONS {
+        for (source, tests, config, killed) in [
+            (source, &strong, plain, true),
+            (source, &only, plain, false),
+            (source, &only, config, false),
+            (named, &name, plain, false),
+        ] {
+            let files = [
+                ("src/price.ts", source),
+                ("tests/price.test.ts", tests.as_str()),
+                ("vitest.config.mjs", config),
+                ("setup.mjs", "export default () => {};\n"),
+            ];
+            let world = World::new(major, &files).await;
+            let json = report(&world, false);
+            let count = |key: &str| json[key].as_u64().unwrap();
+            let expected = if killed {
+                count("killed")
+            } else {
+                count("survived")
+            };
+            assert!(expected > 1, "vitest {major}: {json}");
+            assert_eq!(expected, count("mutants"), "vitest {major}: {json}");
+            assert!(!world.repo.join("tests/__snapshots__").exists());
+        }
+        // There it fails without a mutant too.
+        let files = [("src/price.ts", source), ("tests/price.test.ts", &*strong)];
+        let world = World::new(major, &files).await;
+        let json = report(&world, true);
+        assert_eq!(json["killed"], 0, "vitest {major}: {json}");
+        assert!(json["notes"].to_string().contains("strong"), "{json}");
+    }
+}
+
+#[tokio::test]
+async fn the_temporary_folder_is_empty_for_each_mutant() {
+    let source = "\
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+const file = () => path.join(os.tmpdir(), 'cache.json');
+export function cached(a: number, b: number) {
+  if (fs.existsSync(file())) return Number(fs.readFileSync(file(), 'utf8'));
+  fs.writeFileSync(file(), String(a * b));
+  return a * b;
+}
+export const none = (a: number) => a > 1;
+";
+    let tests = "import { expect, test } from 'vitest'; import { cached, none } from '../src/price';\n\
+                 test('a', () => { expect(cached(3, 4)).toBe(12); none(3); });\n\
+                 test('b', () => { expect(cached(3, 4)).toBe(12); });\n";
+    for major in VERSIONS {
+        let files = [("src/price.ts", source), ("tests/price.test.ts", tests)];
+        let world = World::new(major, &files).await;
+        let mut world = world.only(&[("a > 1", "a >= 1"), ("fs.existsSync(file())", "true")]);
+        world.settings.workers = Some(1);
+        let results = world.audit().await.unwrap();
+        let of = |from, to| letter(world.outcome(&results, from, to));
+        assert_eq!(of("a > 1", "a >= 1"), 'S', "vitest {major}");
+        assert_eq!(of("fs.existsSync(file())", "true"), 'K', "vitest {major}");
+    }
+}
+
+#[tokio::test]
+async fn what_a_global_setup_has_in_the_temporary_folder_stays() {
+    let setup = "import fs from 'node:fs'; import os from 'node:os';\n\
+                 export default () => { fs.mkdirSync(os.tmpdir() + '/db', { recursive: true });\n\
+                   fs.writeFileSync(os.tmpdir() + '/db/row', '3'); };\n";
+    let test = |name: &str| {
+        format!(
+            "import fs from 'node:fs'; import os from 'node:os';\n\
+             import {{ expect, test }} from 'vitest'; import {{ total }} from '../src/price';\n\
+             test('{name}', () => {{\n\
+               expect(String(total(1, 2))).toBe(fs.readFileSync(os.tmpdir() + '/db/row', 'utf8'));\n\
+             }});\n"
+        )
+    };
+    let files = [
+        (
+            "vitest.config.mjs",
+            "export default { test: { globalSetup: './setup.mjs' } };\n",
+        ),
+        ("setup.mjs", setup),
+        ("tests/a.test.ts", &test("a")),
+        ("tests/b.test.ts", &test("b")),
+        ("tests/c.test.ts", &test("c")),
+    ];
+    for major in VERSIONS {
+        let world = World::new(major, &files).await;
+        let mut world = world.only(&[("a + b", "a - b")]);
+        let results = world.audit().await.unwrap();
+        assert_eq!(letter(world.outcome(&results, "a + b", "a - b")), 'K');
+        assert!(results.unreliable_tests.is_empty(), "{:?}", world.notes);
+    }
+}
+
+#[tokio::test]
+async fn a_kill_counts_when_all_tests_fail_at_the_same_moment() {
+    let source = "\
+import fs from 'node:fs';
+export function save(n: number) { if (n > 2) fs.writeFileSync('state.json', String(n)); return n; }
+export function load() { return fs.existsSync('state.json') ? 8 : 0; }
+";
+    let tests = "import { expect, test } from 'vitest'; import { load, save } from '../src/price';\n\
+                 test('one', () => { expect(load()).toBe(0); });\n\
+                 test('two', () => { save(2); expect(load()).toBeLessThan(5); });\n\
+                 test('three', () => { save(1); expect(load()).toBe(0); });\n";
+    for major in VERSIONS {
+        let files = [
+            (
+                "vitest.config.mjs",
+                "export default { test: { sequence: { concurrent: true } } };\n",
+            ),
+            ("src/price.ts", source),
+            ("tests/price.test.ts", tests),
+        ];
+        let mut world = World::new(major, &files).await;
+        world.only = vec![("fs.existsSync('state.json')".into(), "true".into())];
+        let results = world.audit().await.unwrap();
+        let outcome = results.outcomes.values().next().unwrap();
+        assert_eq!(letter(outcome), 'K', "vitest {major}: {outcome:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_test_may_take_a_few_seconds_longer_with_a_mutant() {
+    let source = "export const pause = (n: number) =>\n  \
+                  new Promise((ok) => setTimeout(ok, n > 5 ? 10 : 3500));\n";
+    let tests = "import { expect, test } from 'vitest'; import { pause } from '../src/price';\n\
+                 test('p', async () => { expect(await pause(6)).toBe(undefined); });\n";
+    let files = [("src/price.ts", source), ("tests/price.test.ts", tests)];
+    let mut world = World::new(5, &files).await.only(&[("n > 5", "n <= 5")]);
+    let results = world.audit().await.unwrap();
+    assert_eq!(letter(world.outcome(&results, "n > 5", "n <= 5")), 'S');
+}
+
+#[tokio::test]
+async fn a_teardown_that_fails_counts_as_vitest_counts_it() {
+    let source = "export function down(n: number) { return n - 1; }\n\
+                  export function up(n: number) { return n + 1; }\n";
+    let setup = |always: &str| {
+        format!(
+            "import {{ down }} from './src/price';\n\
+             export default () => () => {{\n\
+               if (down(2) !== 1 || {always}) throw new Error('teardown ' + Date.now()); }};\n"
+        )
+    };
+    let tests = "import { expect, test } from 'vitest'; import { up } from '../src/price';\n\
+                 test('u', () => { expect(up(1)).toBeGreaterThan(1); });\n";
+    let config = "export default { test: { globalSetup: './setup.ts' } };\n";
+    let changes = [("n - 1", "n + 1"), ("n + 1", "n - 1")];
+    for (major, always, expected) in [
+        (4, "false", ['S', 'K']),
+        (5, "false", ['K', 'K']),
+        // It fails without any change, so it says nothing.
+        (5, "true", ['S', 'K']),
+    ] {
+        let files = [
+            ("src/price.ts", source),
+            ("vitest.config.mjs", config),
+            ("setup.ts", &setup(always)),
+            ("tests/price.test.ts", tests),
+        ];
+        let mut world = World::new(major, &files).await.only(&changes);
+        let results = world.audit().await.unwrap();
+        for ((from, to), letter_) in changes.into_iter().zip(expected) {
+            let outcome = world.outcome(&results, from, to);
+            let found = letter(outcome);
+            let found = if found == 'N' { 'S' } else { found };
+            assert_eq!(
+                found, letter_,
+                "vitest {major}, {always}, {from}: {outcome:?}"
+            );
+        }
+    }
 }

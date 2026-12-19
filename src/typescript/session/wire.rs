@@ -17,6 +17,9 @@ use tokio_util::sync::CancellationToken;
 
 /// How often the time that other programs took is looked at.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
+/// How long vitest gets to tell what it knows of a worker that was stopped by a signal. One that
+/// had not begun it does not notice at all.
+const TELL_TIME: Duration = Duration::from_secs(1);
 
 pub(super) struct Live {
     pub(super) node: Node,
@@ -37,6 +40,10 @@ pub(super) enum Request<'a> {
         part: (usize, usize),
     },
     Extra(&'a Extra),
+    /// The global setup, before a first run. The answer tells whether there is one.
+    SetUp(bool),
+    /// What the global setup does at the end, after a first run.
+    TearDown(bool),
     Run(Run<'a>),
     Close(bool),
 }
@@ -56,6 +63,8 @@ pub(super) struct Run<'a> {
     pub(super) active: u32,
     pub(super) loading: bool,
     pub(super) bail: u32,
+    /// Nothing runs after this, so the global setup ends with it and counts as vitest counts it.
+    pub(super) last: bool,
     pub(super) specs: Vec<Spec<'a>>,
 }
 
@@ -81,6 +90,8 @@ pub(super) enum Message {
     Ready(IgnoredAny),
     Error(String),
     Test(TestResult),
+    /// A worker was stopped by this signal, which vitest did not send.
+    Signal(i32),
     Result(serde_json::Value),
     Failed(String),
 }
@@ -90,6 +101,8 @@ pub(super) enum Answer {
     Result(serde_json::Value),
     Failed(String),
     Ended,
+    /// A worker was stopped by a signal, and vitest does not go on.
+    Signal(i32),
     TimedOut,
     Stopped,
 }
@@ -133,6 +146,7 @@ impl Live {
         let began = Instant::now();
         let mut starved = Starved::new(&self.node.pids());
         let mut waited = Duration::ZERO;
+        let mut signal: Option<(i32, Instant)> = None;
         // A driver that hangs does not read, and a long request then does not fit.
         tokio::select! {
             biased;
@@ -151,6 +165,11 @@ impl Live {
                 message = self.next() => message,
                 _ = stop.cancelled() => return (Answer::Stopped, waited),
                 _ = tokio::time::sleep(look) => {
+                    if let Some((signal, at)) = signal
+                        && at.elapsed() >= TELL_TIME
+                    {
+                        return (Answer::Signal(signal), waited);
+                    }
                     waited = starved.so_far(&self.node.pids());
                     if limit.is_some_and(|limit| began.elapsed() >= limit + waited) {
                         return (Answer::TimedOut, waited);
@@ -163,10 +182,19 @@ impl Live {
                     finished.push(test);
                     continue;
                 }
+                Some(Message::Signal(number)) => {
+                    signal.get_or_insert((number, Instant::now()));
+                    continue;
+                }
                 Some(Message::Result(value)) => Answer::Result(value),
                 Some(Message::Failed(text) | Message::Error(text)) => Answer::Failed(text),
                 Some(Message::Ready(_)) => continue,
-                None => return (Answer::Ended, waited),
+                None => {
+                    return (
+                        signal.map_or(Answer::Ended, |(s, _)| Answer::Signal(s)),
+                        waited,
+                    );
+                }
             };
             self.busy = false;
             return (answer, waited);

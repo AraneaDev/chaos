@@ -175,7 +175,7 @@ async fn judge(
             unreliable.extend(still.names());
             // What has failed once is not used, whatever it did the other time.
             let notes = std::mem::take(&mut first.notes);
-            let late_files = first.late_files;
+            let late_files = std::mem::take(&mut first.late_files);
             first = merged(again, &failed);
             first.notes = notes;
             first.late_files = late_files;
@@ -220,7 +220,7 @@ async fn judge(
         ));
     }
     let is_incomplete = !first.errors.is_empty()
-        || first.late_files > 0
+        || !first.late_files.is_empty()
         || !unreliable.is_empty()
         || (first.tests.iter()).any(|t| matches!(t.state, State::Failed | State::Unfinished));
     Ok(Seen {

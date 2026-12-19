@@ -160,7 +160,14 @@ fn named(first: &FirstRun, names: &[&str]) -> Vec<TestId> {
 
 async fn run(s: &mut Session, id: Option<u32>, tests: &[TestId]) -> JobEnd {
     let stop = CancellationToken::new();
-    s.run(id, tests, LIMIT, &stop).await
+    let end = s.run(id, tests, LIMIT, &stop).await;
+    if end != JobEnd::Cut {
+        return end;
+    }
+    s.stop_at_first(false);
+    let end = s.run(id, tests, LIMIT, &stop).await;
+    s.stop_at_first(true);
+    end
 }
 
 /// What ran, whether it decides about the mutant or not.
@@ -451,7 +458,7 @@ fn running_with(folder: &Path) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn snapshots_are_compared_and_never_written() {
+async fn stored_snapshots_are_compared_and_stay_as_they_are() {
     let source = r#"
 import { expect, test } from "vitest";
 import { total } from "../src/price";
@@ -475,7 +482,12 @@ test("missing file", () => expect("x").toMatchFileSnapshot("./new.txt"));
             let (mut session, first) = world.start().await;
             let states: Vec<_> = first.tests.iter().map(|t| t.state).collect();
             use State::{Failed, Passed};
-            assert_eq!(states, [Passed, Passed, Failed, Failed, Failed]);
+            // As vitest does it. The schedule puts the files back before the next mutant.
+            let is_ci = ["CI", "GITHUB_ACTIONS"]
+                .iter()
+                .any(|n| std::env::var_os(n).is_some());
+            let new = if is_ci { Failed } else { Passed };
+            assert_eq!(states, [Passed, Passed, new, new, new]);
             let id = Some(world.mutant("a + b", "a - b"));
             for name in ["stored", "inline"] {
                 let result = done(&mut session, id, &named(&first, &[name])).await;
@@ -483,11 +495,11 @@ test("missing file", () => expect("x").toMatchFileSnapshot("./new.txt"));
             }
             session.close().await.unwrap();
             for (name, text) in &files[1..] {
-                for path in [world.copy(name), world.repo.join(name)] {
-                    assert_eq!(fs::read_to_string(path).unwrap(), *text);
-                }
+                assert_eq!(fs::read_to_string(world.repo.join(name)).unwrap(), *text);
             }
-            assert!(!world.copy("tests/new.txt").exists());
+            let kept = fs::read_to_string(world.copy(files[2].0)).unwrap();
+            assert!(kept.contains("exports[`stored 1`] = `3`;"), "{kept}");
+            assert!(!world.repo.join("tests/new.txt").exists());
         }
     }
 }
@@ -1074,7 +1086,7 @@ fn verdict(end: &JobEnd, off: bool, what: &str) -> Verdict {
         JobEnd::Died { .. } | JobEnd::TimedOut { .. } => Verdict::Killed,
         JobEnd::Done(_) => Verdict::Survived,
         JobEnd::Undecided(_) => Verdict::NotDecided,
-        JobEnd::Stopped { .. } | JobEnd::Failed { .. } => {
+        JobEnd::Cut | JobEnd::Stopped { .. } | JobEnd::Failed { .. } => {
             eprintln!("{what}: {end:?}");
             Verdict::Error
         }

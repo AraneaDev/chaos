@@ -1,6 +1,5 @@
 //! Which tests run for a mutant, and what their results say about it. Nothing here runs.
 
-use crate::schedule::trial;
 use crate::typescript::session::{FirstRun, JobEnd, JobResult, Plan, State, TestId};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -131,6 +130,8 @@ pub struct Checked {
     /// Something did go wrong before this, in a session that had run other mutants or with
     /// files that a setup had made. So mutants need a session and files as new as these had.
     pub only_untouched: bool,
+    /// A signal from outside stopped it each time, so it says nothing.
+    pub stopped_by: Option<i32>,
 }
 
 impl Checked {
@@ -148,6 +149,7 @@ impl Checked {
             passed: passed.map(|test| test.id.clone()).collect(),
             clean: result.failure().is_none(),
             only_untouched: false,
+            stopped_by: None,
         }
     }
 
@@ -166,9 +168,12 @@ impl Checked {
     }
 }
 
-/// How long tests may take that usually take `took`. The same rule as for Python.
+/// How long tests may take that usually take `took`. vitest gives a test 5 seconds, so one that
+/// a mutant makes a few seconds slower still passes there. The second part is for that.
 pub fn limit(took: Duration) -> Duration {
-    trial::limit(u64::try_from(took.as_millis()).unwrap_or(u64::MAX))
+    let three = took.saturating_mul(3);
+    (three.saturating_add(Duration::from_secs(2)))
+        .max((three / 2).saturating_add(Duration::from_secs(5)))
 }
 
 /// What noticed a mutant.
@@ -232,7 +237,7 @@ impl Said {
             },
             JobEnd::Died { .. } => Said::Noticed(By::Ended),
             JobEnd::TimedOut { .. } => Said::Noticed(By::Hang),
-            JobEnd::Stopped { .. } | JobEnd::Failed { .. } => Said::Nothing,
+            JobEnd::Cut | JobEnd::Stopped { .. } | JobEnd::Failed { .. } => Said::Nothing,
         }
     }
 }
@@ -300,10 +305,19 @@ mod tests {
             others: Vec::new(),
             global_setup: false,
             notes: Vec::new(),
-            failed_files: 0,
-            late_files: 0,
+            failed_files: Vec::new(),
+            late_files: Vec::new(),
+            teardown_fails: false,
             signal: None,
         }
+    }
+
+    #[test]
+    fn a_limit_leaves_room_for_what_vitest_itself_allows() {
+        let of = |millis| limit(Duration::from_millis(millis)).as_millis();
+        // One and a half times and 5 seconds, up to 2 seconds, and then three times and 2.
+        assert_eq!([of(0), of(1000), of(2000)], [5000, 6500, 8000]);
+        assert_eq!([of(4000), of(10_000)], [14_000, 32_000]);
     }
 
     fn names(selections: &[Selection]) -> Vec<String> {
@@ -358,6 +372,7 @@ mod tests {
             unhandled: Vec::new(),
             lost: Vec::new(),
             signal: None,
+            cut: false,
             outside: Outside::default(),
             reached,
             starved: Duration::ZERO,

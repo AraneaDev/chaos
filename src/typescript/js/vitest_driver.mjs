@@ -11,6 +11,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -63,7 +64,8 @@ process.once("SIGTERM", () => {
   process.removeAllListeners("SIGTERM");
   process.kill(process.pid, "SIGTERM");
 });
-// The signal that has stopped a worker of vitest, when vitest did not send it itself.
+// The signal that has stopped a worker of vitest, when vitest did not send it itself. Chaos hears
+// it at once, because vitest waits forever for a worker that ends before it has begun.
 let stoppedBy;
 const WORKER = /[\\/]workers[\\/](?:forks|vmForks)\.js$/;
 const { spawn, kill } = ChildProcess.prototype;
@@ -76,7 +78,9 @@ ChildProcess.prototype.kill = function (...args) {
 ChildProcess.prototype.spawn = function (options) {
   if (options?.args?.some((arg) => WORKER.test(arg))) {
     this.prependOnceListener("exit", (_, signal) => {
-      if (signal && !ended.has(this)) stoppedBy = signals[signal];
+      if (!signal || ended.has(this) || !current) return;
+      stoppedBy = signals[signal];
+      send({ signal: stoppedBy });
     });
   }
   return spawn.call(this, options);
@@ -94,6 +98,8 @@ const said = (error) => ({ name: short(error?.name), message: short(error?.messa
 
 let vitest;
 let current;
+// Whether `vitest run` fails when the teardown of a global setup does. vitest 4 only prints it.
+let teardownCounts;
 
 async function open() {
   // As its command does.
@@ -104,6 +110,8 @@ async function open() {
   process.argv = [process.argv[0], path.join(installed, "vitest.mjs"), "run"];
   const manifest = parse(readFileSync(path.join(installed, "package.json"), "utf8"));
   const { createVitest } = await import(pathToFileURL(path.join(installed, "dist/node.js")).href);
+  const major = parseInt(manifest.version);
+  teardownCounts = major >= 5;
   const began = Date.now();
   vitest = await createVitest("test", {
     root: start.root,
@@ -119,11 +127,12 @@ async function open() {
     open: false,
     reporters: [reporter],
   });
-  for (const project of new Set([vitest.getRootProject?.(), ...vitest.projects])) {
-    if (!project) continue;
+  for (const project of everyProject()) {
     const { config } = project;
     config.runner = writeRunner(installed, config.runner);
-    config.snapshotOptions.updateSnapshot = "none";
+    // Outside of CI a snapshot that is not stored is written and passes. With "all" none fails.
+    const { snapshotOptions } = config;
+    if (snapshotOptions.updateSnapshot === "all") snapshotOptions.updateSnapshot = "new";
     // Vite gives the files of a project with the environment of a browser only from here.
     project.vite.config.server.fs.allow.push(here);
     // Without a seed of the user it is the time, and every session would have another order.
@@ -175,12 +184,12 @@ function writeRunner(installed, own) {
   // Before 4.1 the runner of vitest had a place and a name of its own.
   const isOld = !/\bas TestRunner\b/.test(readFileSync(index, "utf8"));
   const base = own ?? (isOld ? path.join(installed, "dist/runners.js") : index);
-  const name = own ? "default" : isOld ? "VitestTestRunner" : "TestRunner";
+  const exported = own ? "default" : isOld ? "VitestTestRunner" : "TestRunner";
   const file = path.join(folder, `runner-${written.size}.mjs`);
   const text = [
     runtime,
     `import { withChaos } from ${stringify(path.join(here, "vitest_runner.mjs"))};`,
-    `import { ${name} as Base } from ${stringify(base)};`,
+    `import { ${exported} as Base } from ${stringify(base)};`,
     "export default withChaos(Base);",
   ];
   writeFileSync(file, text.join("\n"));
@@ -433,6 +442,75 @@ function readLines(file) {
   return { ids, tokens, met };
 }
 
+// What was in the temporary folder before any test ran, so also what the config has put there.
+const temporary = os.tmpdir();
+let keptTemporary;
+
+// A test can find there what an earlier mutant has made it write. With a global setup each mutant
+// has a session of its own, and what that setup is using has to stay.
+function emptyTemporary() {
+  if (hasSetup() || !realpathSync(temporary).startsWith(folder)) return;
+  const all = () => readdirSync(temporary, { recursive: true }).map(String);
+  // vitest has files of its own in there, which it writes once.
+  const own = [vitest, ...vitest.projects].flatMap((one) => [one._tmpDir, one.tmpDir]);
+  const isOwn = (name) =>
+    own.some((one) => one && path.join(temporary, name, path.sep).startsWith(one + path.sep));
+  if (!keptTemporary) {
+    keptTemporary = new Set(all());
+    return;
+  }
+  for (const name of all()) {
+    if (keptTemporary.has(name) || isOwn(name)) continue;
+    try {
+      rmSync(path.join(temporary, name), { recursive: true, force: true });
+    } catch (error) {
+      console.error(error);
+    }
+  }
+}
+
+const everyProject = () =>
+  [...new Set([vitest.getRootProject?.(), ...vitest.projects])].filter(Boolean);
+const hasSetup = () => everyProject().some((one) => one.config.globalSetup?.length > 0);
+
+// The global setup before the first run, so that Chaos can tell what that makes from what the
+// tests make. One that fails does so again in the run, which is where vitest says it.
+async function setUp() {
+  if (!hasSetup()) return { setup: false };
+  const specs = await vitest.globTestSpecifications();
+  for (const project of new Set(specs.map((spec) => spec.project))) {
+    try {
+      await project._initializeGlobalSetup?.();
+    } catch {
+      project._globalSetups = undefined;
+    }
+  }
+  return { setup: true };
+}
+
+// What `vitest run` does after the last test. Nothing can run after this.
+async function tearDown() {
+  const errors = [];
+  if (!teardownCounts || vitest.config.dangerouslyIgnoreUnhandledErrors) return errors;
+  const work = async () => {
+    for (const project of everyProject().reverse()) {
+      try {
+        await project._teardownGlobalSetup?.();
+      } catch (error) {
+        errors.push({ name: "the teardown of the global setup", message: said(error).message });
+      }
+      // `close` would do it again.
+      project._globalSetups = [];
+    }
+  };
+  // vitest waits this long, and then ends as if nothing had failed.
+  let timer;
+  const time = new Promise((ok) => (timer = setTimeout(ok, vitest.config.teardownTimeout)));
+  await Promise.race([work(), time]);
+  clearTimeout(timer);
+  return errors;
+}
+
 const both = (list, set) => [...new Set([...list, ...set])];
 
 // `vitest run` does the global setup of every project with a test file, and a test can use that of
@@ -449,7 +527,7 @@ async function setUpOthers(specs) {
 
 // Runs these files. `files` says which tests of each, with the key of the file, and is not there
 // in a first run. With `doubtful`, a file that gives no record is lost, and that is no error.
-async function run(specs, { active, loading, bail, files, doubtful }) {
+async function run(specs, { active, loading, bail, files, doubtful, last }) {
   const job = { active, loading, bail, files: files ?? {}, worker: start.worker };
   Object.assign(job, { reached: reachedPath, now: nowPath, audited: start.audited });
   rmSync(reachedPath, { recursive: true, force: true });
@@ -465,15 +543,20 @@ async function run(specs, { active, loading, bail, files, doubtful }) {
   if (start.active === 0) helper.met = false;
   else if (helper.met) noteMet();
   helper.active = active || start.active;
-  current = { files, bail, order: [] };
+  emptyTemporary();
+  current = { active, files, bail, order: [] };
   const { order } = current;
   let outcome = { testModules: [], unhandledErrors: [] };
+  let teardown = [];
   stoppedBy = undefined;
   try {
     await setUpOthers(specs);
     if (specs.length > 0) outcome = await vitest.runTestSpecifications(specs);
     // Until here the last worker can still be ending.
     await vitest.pool?.close?.();
+    const isRed = outcome.unhandledErrors.length > 0 ||
+      outcome.testModules.some((module) => module.state() === "failed");
+    if (last && !isRed) teardown = await tearDown();
   } finally {
     current = undefined;
     helper.active = start.active;
@@ -533,7 +616,12 @@ async function run(specs, { active, loading, bail, files, doubtful }) {
   }
   const ignored = vitest.config.dangerouslyIgnoreUnhandledErrors;
   const unhandled = ignored ? [] : outcome.unhandledErrors.map(said);
-  return { ...result, signal: stoppedBy, unhandled, met, outside: { ids: away.ids, tokens: away.tokens } };
+  unhandled.push(...teardown);
+  const failed = [result.errors, unhandled, result.tests.filter((test) => test.state === "failed")];
+  // vitest tells nothing of tests that all fail at the same moment when that ends the run.
+  const cut = vitest.isCancelling && failed.every((list) => list.length === 0);
+  const { ids, tokens } = away;
+  return { ...result, signal: stoppedBy, unhandled, met, cut, outside: { ids, tokens } };
 }
 
 function outside() {
@@ -595,8 +683,7 @@ async function firstRun({ files, part: [number, count] }) {
   for (const { file } of result.lost) {
     notes.push(`The tests of ${file} are not used: their process ended before they did.`);
   }
-  const projects = new Set([vitest.getRootProject?.(), ...vitest.projects]);
-  const globalSetup = [...projects].some((project) => project?.config.globalSetup?.length > 0);
+  const globalSetup = hasSetup();
   if (globalSetup) {
     notes.push(
       "The project has a global setup. What a test changes in there could still be there for " +
@@ -605,6 +692,13 @@ async function firstRun({ files, part: [number, count] }) {
   }
   const copies = both(result.files.flatMap((file) => file.others), []);
   return { ...result, others: copies, globalSetup, notes, rest };
+}
+
+// The teardown after a first run: what fails without a mutant, and what only that comes by.
+async function lastErrors() {
+  const errors = await tearDown();
+  const { ids, tokens } = outside();
+  return { errors, outside: { ids, tokens } };
 }
 
 async function runExtra({ project, file }) {
@@ -650,7 +744,15 @@ async function answer(request) {
   }
   try {
     const { first, extra } = request;
-    const result = await (first ? firstRun(first) : extra ? runExtra(extra) : runJob(request.run));
+    const result = await (request.set_up
+      ? setUp()
+      : request.tear_down
+        ? lastErrors()
+        : first
+          ? firstRun(first)
+          : extra
+            ? runExtra(extra)
+            : runJob(request.run));
     send({ result });
   } catch (error) {
     send({ failed: describe(error) });
