@@ -1,0 +1,105 @@
+# Worked out by hand from the code and its tests. `chaos.toml` turns the changes of texts on.
+
+# still a text, which is all that the test asks
+[[mutant]]
+file = "src/page.ts"
+line = 1
+mutator = "string"
+replacement = "\"\""
+outcome = "survived"
+
+# is not empty
+[[mutant]]
+file = "src/page.ts"
+line = 2
+mutator = "string"
+replacement = "\"Changed the text!\""
+outcome = "killed"
+
+# undefined is not the greeting
+[[mutant]]
+file = "src/page.ts"
+line = 4
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not the greeting
+[[mutant]]
+file = "src/page.ts"
+line = 5
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# is not the greeting
+[[mutant]]
+file = "src/page.ts"
+line = 5
+mutator = "string"
+replacement = "``"
+outcome = "killed"
+
+# gives filesa
+[[mutant]]
+file = "src/page.ts"
+line = 8
+mutator = "string"
+replacement = "\"\""
+outcome = "killed"
+
+# undefined is not files/a
+[[mutant]]
+file = "src/page.ts"
+line = 8
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not files/a
+[[mutant]]
+file = "src/page.ts"
+line = 9
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# gives /a
+[[mutant]]
+file = "src/page.ts"
+line = 9
+mutator = "string"
+replacement = "\"\""
+outcome = "killed"
+
+# there is no method title
+[[mutant]]
+file = "src/page.ts"
+line = 13
+mutator = "string"
+replacement = "\"\""
+outcome = "killed"
+
+# undefined is not Home
+[[mutant]]
+file = "src/page.ts"
+line = 13
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not Home
+[[mutant]]
+file = "src/page.ts"
+line = 14
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# is not Home
+[[mutant]]
+file = "src/page.ts"
+line = 14
+mutator = "string"
+replacement = "\"\""
+outcome = "killed"

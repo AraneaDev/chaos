@@ -1,0 +1,394 @@
+# Worked out by hand from the code and its tests. The cart of most tests has tea of 12 and jam of 3
+# and takes 5 times its level (2) off, so its total is 5. An empty one of level 1 has -5. The enum,
+# the interface, the overloads, the fields among the parameters and the types have no mutants, and
+# the constructor that has to call `super` first is not emptied.
+
+# a price that is undefined makes the total NaN
+[[mutant]]
+file = "src/cart.ts"
+line = 14
+mutator = "collection"
+replacement = "[\"Changed the item\"]"
+outcome = "killed"
+
+# takes 12 or 8 off instead of 10
+[[mutant]]
+file = "src/cart.ts"
+line = 21
+mutator = "number"
+replacement = "5 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 21
+mutator = "number"
+replacement = "5 - 1"
+outcome = "killed"
+
+# takes 7, 3, 2.5, 1 and 25 off instead of 10
+[[mutant]]
+file = "src/cart.ts"
+line = 25
+mutator = "assignment"
+replacement = "this.#discount += level"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 25
+mutator = "assignment"
+replacement = "this.#discount -= level"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 25
+mutator = "assignment"
+replacement = "this.#discount /= level"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 25
+mutator = "assignment"
+replacement = "this.#discount %= level"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 25
+mutator = "assignment"
+replacement = "this.#discount **= level"
+outcome = "killed"
+
+# undefined is not 5
+[[mutant]]
+file = "src/cart.ts"
+line = 28
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# the total is NaN
+[[mutant]]
+file = "src/cart.ts"
+line = 29
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# the total is NaN
+[[mutant]]
+file = "src/cart.ts"
+line = 29
+mutator = "return"
+replacement = "() => undefined"
+outcome = "killed"
+
+# the total is NaN
+[[mutant]]
+file = "src/cart.ts"
+line = 29
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# the sum is -15 or, from 0 on, stays 0
+[[mutant]]
+file = "src/cart.ts"
+line = 29
+mutator = "arithmetic"
+replacement = "acc - line.price"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 29
+mutator = "arithmetic"
+replacement = "acc * line.price"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 29
+mutator = "arithmetic"
+replacement = "acc / line.price"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 29
+mutator = "arithmetic"
+replacement = "acc % line.price"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 29
+mutator = "arithmetic"
+replacement = "acc ** line.price"
+outcome = "killed"
+
+# the total is 6 or 4
+[[mutant]]
+file = "src/cart.ts"
+line = 29
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 29
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+# undefined is not 5
+[[mutant]]
+file = "src/cart.ts"
+line = 30
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# 15 and 10 give no 5
+[[mutant]]
+file = "src/cart.ts"
+line = 30
+mutator = "arithmetic"
+replacement = "sum + this.#discount"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 30
+mutator = "arithmetic"
+replacement = "sum * this.#discount"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 30
+mutator = "arithmetic"
+replacement = "sum / this.#discount"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 30
+mutator = "arithmetic"
+replacement = "sum ** this.#discount"
+outcome = "killed"
+
+# 15 % 10 is 5 as well, but an empty cart gives 0 % 5
+[[mutant]]
+file = "src/cart.ts"
+line = 30
+mutator = "arithmetic"
+replacement = "sum % this.#discount"
+outcome = "killed"
+
+# undefined has no total
+[[mutant]]
+file = "src/cart.ts"
+line = 33
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined has no total
+[[mutant]]
+file = "src/cart.ts"
+line = 34
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# undefined is not the label
+[[mutant]]
+file = "src/cart.ts"
+line = 37
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not the label
+[[mutant]]
+file = "src/cart.ts"
+line = 38
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# nothing is found
+[[mutant]]
+file = "src/cart.ts"
+line = 43
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# there is no line at the index "jam"
+[[mutant]]
+file = "src/cart.ts"
+line = 44
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+# no line has the name 0
+[[mutant]]
+file = "src/cart.ts"
+line = 44
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# false for a number, and no line has the name 0
+[[mutant]]
+file = "src/cart.ts"
+line = 44
+mutator = "equality"
+replacement = "typeof key !== \"number\""
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 44
+mutator = "equality"
+replacement = "typeof key > \"number\""
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 44
+mutator = "equality"
+replacement = "typeof key < \"number\""
+outcome = "killed"
+
+# "string" comes after "number", and there is no line at the index "jam"
+[[mutant]]
+file = "src/cart.ts"
+line = 44
+mutator = "equality"
+replacement = "typeof key >= \"number\""
+outcome = "killed"
+
+# "string" comes after "number", so this is the same
+[[mutant]]
+file = "src/cart.ts"
+line = 44
+mutator = "equality"
+replacement = "typeof key <= \"number\""
+outcome = "survived"
+
+# no line has the name 0
+[[mutant]]
+file = "src/cart.ts"
+line = 44
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# nothing is found at 0
+[[mutant]]
+file = "src/cart.ts"
+line = 45
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# jam is not found
+[[mutant]]
+file = "src/cart.ts"
+line = 47
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# jam is not found
+[[mutant]]
+file = "src/cart.ts"
+line = 47
+mutator = "return"
+replacement = "() => undefined"
+outcome = "killed"
+
+# jam is not found
+[[mutant]]
+file = "src/cart.ts"
+line = 47
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# finds tea
+[[mutant]]
+file = "src/cart.ts"
+line = 47
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+# jam is not found
+[[mutant]]
+file = "src/cart.ts"
+line = 47
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# tea is not jam and comes after it, so it is found
+[[mutant]]
+file = "src/cart.ts"
+line = 47
+mutator = "equality"
+replacement = "line.name !== key"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 47
+mutator = "equality"
+replacement = "line.name != key"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 47
+mutator = "equality"
+replacement = "line.name >= key"
+outcome = "killed"
+
+[[mutant]]
+file = "src/cart.ts"
+line = 47
+mutator = "equality"
+replacement = "line.name > key"
+outcome = "killed"
+
+# neither tea nor jam comes before jam
+[[mutant]]
+file = "src/cart.ts"
+line = 47
+mutator = "equality"
+replacement = "line.name < key"
+outcome = "killed"
+
+# tea comes after jam, so jam is still the first
+[[mutant]]
+file = "src/cart.ts"
+line = 47
+mutator = "equality"
+replacement = "line.name <= key"
+outcome = "survived"
+
+# both are texts
+[[mutant]]
+file = "src/cart.ts"
+line = 47
+mutator = "equality"
+replacement = "line.name == key"
+outcome = "survived"

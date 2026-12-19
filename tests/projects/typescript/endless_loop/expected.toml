@@ -1,0 +1,127 @@
+# Worked out by hand from the code and its tests. A loop that never ends has no `await`, so only
+# stopping its process ends it.
+
+# undefined is not 0
+[[mutant]]
+file = "src/countdown.ts"
+line = 1
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# gives 3
+[[mutant]]
+file = "src/countdown.ts"
+line = 2
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# no test counts down from below zero
+[[mutant]]
+file = "src/countdown.ts"
+line = 2
+mutator = "equality"
+replacement = "n > 0"
+outcome = "survived"
+
+# false for 3, so it gives 3
+[[mutant]]
+file = "src/countdown.ts"
+line = 2
+mutator = "equality"
+replacement = "n === 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/countdown.ts"
+line = 2
+mutator = "equality"
+replacement = "n < 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/countdown.ts"
+line = 2
+mutator = "equality"
+replacement = "n <= 0"
+outcome = "killed"
+
+# gives -1
+[[mutant]]
+file = "src/countdown.ts"
+line = 2
+mutator = "equality"
+replacement = "n >= 0"
+outcome = "killed"
+
+# stops at 1 or -1
+[[mutant]]
+file = "src/countdown.ts"
+line = 2
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/countdown.ts"
+line = 2
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+# n stays 3
+[[mutant]]
+file = "src/countdown.ts"
+line = 2
+mutator = "block"
+replacement = "{}"
+outcome = "timed_out"
+
+# n gets further from zero
+[[mutant]]
+file = "src/countdown.ts"
+line = 3
+mutator = "assignment"
+replacement = "n++"
+outcome = "timed_out"
+
+# undefined is not 0
+[[mutant]]
+file = "src/countdown.ts"
+line = 5
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# undefined is not 7
+[[mutant]]
+file = "src/countdown.ts"
+line = 8
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# gives undefined
+[[mutant]]
+file = "src/countdown.ts"
+line = 9
+mutator = "condition"
+replacement = "for (;false;)"
+outcome = "killed"
+
+# never gives an answer
+[[mutant]]
+file = "src/countdown.ts"
+line = 9
+mutator = "block"
+replacement = "{}"
+outcome = "timed_out"
+
+# undefined is not 7
+[[mutant]]
+file = "src/countdown.ts"
+line = 10
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"

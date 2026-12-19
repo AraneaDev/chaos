@@ -1,0 +1,36 @@
+# Worked out by hand from the code and its test. Vite reads what import.meta.glob is called with
+# before anything runs, so no switch can be put there, and the report has to say so.
+
+# undefined has no keys
+[[mutant]]
+file = "src/pages.ts"
+line = 1
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# cannot be switched
+[[mutant]]
+file = "src/pages.ts"
+line = 1
+mutator = "collection"
+replacement = "{}"
+outcome = "not_measured"
+reason = "Vite reads the arguments of import.meta.glob while it compiles"
+
+# cannot be switched
+[[mutant]]
+file = "src/pages.ts"
+line = 1
+mutator = "boolean"
+replacement = "false"
+outcome = "not_measured"
+reason = "Vite reads the arguments of import.meta.glob while it compiles"
+
+# undefined has no length
+[[mutant]]
+file = "src/pages.ts"
+line = 3
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"

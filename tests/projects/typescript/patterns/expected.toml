@@ -1,0 +1,181 @@
+# Worked out by hand from the code and its tests. Regular expressions are changed by default, also
+# in the text that a RegExp is made of.
+
+# finds 2345 AB in 12345 AB
+[[mutant]]
+file = "src/codes.ts"
+line = 1
+mutator = "regex"
+replacement = "/\\d{4} ?[A-Z]{2}$/"
+outcome = "killed"
+
+# does not fit 1234 AB
+[[mutant]]
+file = "src/codes.ts"
+line = 1
+mutator = "regex"
+replacement = "/^\\D{4} ?[A-Z]{2}$/"
+outcome = "killed"
+
+[[mutant]]
+file = "src/codes.ts"
+line = 1
+mutator = "regex"
+replacement = "/^\\d ?[A-Z]{2}$/"
+outcome = "killed"
+
+[[mutant]]
+file = "src/codes.ts"
+line = 1
+mutator = "regex"
+replacement = "/^\\d{4} ?[^A-Z]{2}$/"
+outcome = "killed"
+
+[[mutant]]
+file = "src/codes.ts"
+line = 1
+mutator = "regex"
+replacement = "/^\\d{4} ?[A-Z]$/"
+outcome = "killed"
+
+# no test leaves the space out
+[[mutant]]
+file = "src/codes.ts"
+line = 1
+mutator = "regex"
+replacement = "/^\\d{4} [A-Z]{2}$/"
+outcome = "survived"
+
+# no test has something after the letters
+[[mutant]]
+file = "src/codes.ts"
+line = 1
+mutator = "regex"
+replacement = "/^\\d{4} ?[A-Z]{2}/"
+outcome = "survived"
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/codes.ts"
+line = 3
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/codes.ts"
+line = 4
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/codes.ts"
+line = 7
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/codes.ts"
+line = 8
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# fits .env after the dot
+[[mutant]]
+file = "src/codes.ts"
+line = 8
+mutator = "regex"
+replacement = "/(?!\\.)/"
+outcome = "killed"
+
+# a.txt does not start with a dot
+[[mutant]]
+file = "src/codes.ts"
+line = 8
+mutator = "regex"
+replacement = "/^(?=\\.)/"
+outcome = "killed"
+
+# undefined is no list
+[[mutant]]
+file = "src/codes.ts"
+line = 11
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is no list
+[[mutant]]
+file = "src/codes.ts"
+line = 12
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# neither is a list
+[[mutant]]
+file = "src/codes.ts"
+line = 12
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/codes.ts"
+line = 12
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# what is found counts as true
+[[mutant]]
+file = "src/codes.ts"
+line = 12
+mutator = "logic"
+replacement = "text.match(new RegExp(\"\\\\w+\", \"g\")) || []"
+outcome = "survived"
+
+# gives the empty list
+[[mutant]]
+file = "src/codes.ts"
+line = 12
+mutator = "logic"
+replacement = "text.match(new RegExp(\"\\\\w+\", \"g\")) && []"
+outcome = "killed"
+
+# gives the empty list
+[[mutant]]
+file = "src/codes.ts"
+line = 12
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# finds the space, or each letter by itself
+[[mutant]]
+file = "src/codes.ts"
+line = 12
+mutator = "regex"
+replacement = "\"\\\\W+\""
+outcome = "killed"
+
+[[mutant]]
+file = "src/codes.ts"
+line = 12
+mutator = "regex"
+replacement = "\"\\\\w\""
+outcome = "killed"
+
+# the test has a text with words
+[[mutant]]
+file = "src/codes.ts"
+line = 12
+mutator = "collection"
+replacement = "[\"Changed the item\"]"
+outcome = "not_reached"

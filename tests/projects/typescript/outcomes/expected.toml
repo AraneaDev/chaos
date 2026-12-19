@@ -1,0 +1,242 @@
+# Worked out by hand from the code and its tests: total(1, 2) is 3 and isLarge(500) is true.
+
+# undefined is not 3
+[[mutant]]
+file = "src/price.ts"
+line = 1
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not 3
+[[mutant]]
+file = "src/price.ts"
+line = 2
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# gives -1, 2, 0.5, 1 and 1
+[[mutant]]
+file = "src/price.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "a - b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/price.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "a * b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/price.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "a / b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/price.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "a % b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/price.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "a ** b"
+outcome = "killed"
+
+# undefined is not true
+[[mutant]]
+file = "src/price.ts"
+line = 5
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not true
+[[mutant]]
+file = "src/price.ts"
+line = 6
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# no test has an amount that is not large
+[[mutant]]
+file = "src/price.ts"
+line = 6
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+# false is not true
+[[mutant]]
+file = "src/price.ts"
+line = 6
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# also true for 500, and 500 is the only amount
+[[mutant]]
+file = "src/price.ts"
+line = 6
+mutator = "boundary"
+replacement = "amount >= 100"
+outcome = "survived"
+
+[[mutant]]
+file = "src/price.ts"
+line = 6
+mutator = "boundary"
+replacement = "amount !== 100"
+outcome = "survived"
+
+# false for 500
+[[mutant]]
+file = "src/price.ts"
+line = 6
+mutator = "boundary"
+replacement = "amount < 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/price.ts"
+line = 6
+mutator = "boundary"
+replacement = "amount <= 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/price.ts"
+line = 6
+mutator = "boundary"
+replacement = "amount === 100"
+outcome = "killed"
+
+# 500 is far above both
+[[mutant]]
+file = "src/price.ts"
+line = 6
+mutator = "number"
+replacement = "100 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/price.ts"
+line = 6
+mutator = "number"
+replacement = "100 - 1"
+outcome = "survived"
+
+# no test calls unused
+[[mutant]]
+file = "src/price.ts"
+line = 9
+mutator = "block"
+replacement = "{}"
+outcome = "not_reached"
+
+# no test calls unused
+[[mutant]]
+file = "src/price.ts"
+line = 10
+mutator = "return"
+replacement = "undefined"
+outcome = "not_reached"
+
+# no test calls unused
+[[mutant]]
+file = "src/price.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "amount + 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/price.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "amount - 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/price.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "amount / 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/price.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "amount % 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/price.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "amount ** 2"
+outcome = "not_reached"
+
+# no test calls unused
+[[mutant]]
+file = "src/price.ts"
+line = 10
+mutator = "number"
+replacement = "2 + 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/price.ts"
+line = 10
+mutator = "number"
+replacement = "2 - 1"
+outcome = "not_reached"
+
+# no test loads this file
+[[mutant]]
+file = "src/spare.ts"
+line = 1
+mutator = "return"
+replacement = "() => undefined"
+outcome = "not_reached"
+
+# no test loads this file
+[[mutant]]
+file = "src/spare.ts"
+line = 1
+mutator = "return"
+replacement = "undefined"
+outcome = "not_reached"
+
+# no test loads this file
+[[mutant]]
+file = "src/spare.ts"
+line = 1
+mutator = "sign"
+replacement = "+amount"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/spare.ts"
+line = 1
+mutator = "sign"
+replacement = "~amount"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/spare.ts"
+line = 1
+mutator = "sign"
+replacement = "amount"
+outcome = "not_reached"

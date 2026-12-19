@@ -1,0 +1,217 @@
+# Worked out by hand from the code and its tests. With `isolate: false` both test files use the same
+# store, so what one mutant left in it must not decide about the next one.
+
+# 2 is above 0 as well
+[[mutant]]
+file = "src/store.ts"
+line = 2
+mutator = "number"
+replacement = "0 + 1"
+outcome = "survived"
+
+# the first is 0
+[[mutant]]
+file = "src/store.ts"
+line = 2
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+# undefined is not 2
+[[mutant]]
+file = "src/store.ts"
+line = 4
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# the jam is made again and becomes 10
+[[mutant]]
+file = "src/store.ts"
+line = 5
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+# nothing is made
+[[mutant]]
+file = "src/store.ts"
+line = 5
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# nothing is made
+[[mutant]]
+file = "src/store.ts"
+line = 5
+mutator = "logic"
+replacement = "kept.has(key)"
+outcome = "killed"
+
+# the jam is made again and becomes 10
+[[mutant]]
+file = "src/store.ts"
+line = 5
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# nothing is made
+[[mutant]]
+file = "src/store.ts"
+line = 5
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# nothing is made
+[[mutant]]
+file = "src/store.ts"
+line = 6
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+# 1 gives 0, 1, 1, 0 and 1
+[[mutant]]
+file = "src/store.ts"
+line = 6
+mutator = "arithmetic"
+replacement = "make() - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/store.ts"
+line = 6
+mutator = "arithmetic"
+replacement = "make() * 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/store.ts"
+line = 6
+mutator = "arithmetic"
+replacement = "make() / 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/store.ts"
+line = 6
+mutator = "arithmetic"
+replacement = "make() % 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/store.ts"
+line = 6
+mutator = "arithmetic"
+replacement = "make() ** 1"
+outcome = "killed"
+
+# gives NaN
+[[mutant]]
+file = "src/store.ts"
+line = 6
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# 1 gives 3 or 1
+[[mutant]]
+file = "src/store.ts"
+line = 6
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/store.ts"
+line = 6
+mutator = "number"
+replacement = "1 - 1"
+outcome = "killed"
+
+# undefined is not 2
+[[mutant]]
+file = "src/store.ts"
+line = 8
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# undefined is not 2
+[[mutant]]
+file = "src/store.ts"
+line = 8
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# undefined is not above 0
+[[mutant]]
+file = "src/store.ts"
+line = 11
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# the first is -1 or 0
+[[mutant]]
+file = "src/store.ts"
+line = 12
+mutator = "assignment"
+replacement = "count -= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/store.ts"
+line = 12
+mutator = "assignment"
+replacement = "count *= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/store.ts"
+line = 12
+mutator = "assignment"
+replacement = "count /= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/store.ts"
+line = 12
+mutator = "assignment"
+replacement = "count %= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/store.ts"
+line = 12
+mutator = "assignment"
+replacement = "count **= 1"
+outcome = "killed"
+
+# 2 is above 0 as well
+[[mutant]]
+file = "src/store.ts"
+line = 12
+mutator = "number"
+replacement = "1 + 1"
+outcome = "survived"
+
+# the first is 0
+[[mutant]]
+file = "src/store.ts"
+line = 12
+mutator = "number"
+replacement = "1 - 1"
+outcome = "killed"
+
+# undefined is not above 0
+[[mutant]]
+file = "src/store.ts"
+line = 13
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"

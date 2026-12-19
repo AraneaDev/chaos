@@ -1,0 +1,148 @@
+# Worked out by hand from the code and its tests, which have the clock of vitest.
+
+# undefined cannot be called
+[[mutant]]
+file = "src/wait.ts"
+line = 1
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# has not run after 50
+[[mutant]]
+file = "src/wait.ts"
+line = 1
+mutator = "number"
+replacement = "50 + 1"
+outcome = "killed"
+
+# has run after 49
+[[mutant]]
+file = "src/wait.ts"
+line = 1
+mutator = "number"
+replacement = "50 - 1"
+outcome = "killed"
+
+# undefined cannot be called
+[[mutant]]
+file = "src/wait.ts"
+line = 3
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# never runs
+[[mutant]]
+file = "src/wait.ts"
+line = 3
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# the first call runs at 50, which is before 79
+[[mutant]]
+file = "src/wait.ts"
+line = 4
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+# never runs
+[[mutant]]
+file = "src/wait.ts"
+line = 5
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# undefined is not true
+[[mutant]]
+file = "src/wait.ts"
+line = 9
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not true
+[[mutant]]
+file = "src/wait.ts"
+line = 10
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# the only test is after the end
+[[mutant]]
+file = "src/wait.ts"
+line = 10
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+# false is not true
+[[mutant]]
+file = "src/wait.ts"
+line = 10
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# undefined > 999 is false
+[[mutant]]
+file = "src/wait.ts"
+line = 10
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# also true for 1000 and 999
+[[mutant]]
+file = "src/wait.ts"
+line = 10
+mutator = "boundary"
+replacement = "Date.now() >= end"
+outcome = "survived"
+
+[[mutant]]
+file = "src/wait.ts"
+line = 10
+mutator = "boundary"
+replacement = "Date.now() != end"
+outcome = "survived"
+
+[[mutant]]
+file = "src/wait.ts"
+line = 10
+mutator = "boundary"
+replacement = "Date.now() !== end"
+outcome = "survived"
+
+# false for 1000 and 999
+[[mutant]]
+file = "src/wait.ts"
+line = 10
+mutator = "boundary"
+replacement = "Date.now() == end"
+outcome = "killed"
+
+[[mutant]]
+file = "src/wait.ts"
+line = 10
+mutator = "boundary"
+replacement = "Date.now() === end"
+outcome = "killed"
+
+[[mutant]]
+file = "src/wait.ts"
+line = 10
+mutator = "boundary"
+replacement = "Date.now() < end"
+outcome = "killed"
+
+[[mutant]]
+file = "src/wait.ts"
+line = 10
+mutator = "boundary"
+replacement = "Date.now() <= end"
+outcome = "killed"

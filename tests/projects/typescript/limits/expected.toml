@@ -1,0 +1,389 @@
+# Worked out by hand from the code and its tests. The tests use every limit exactly and never a
+# value past it, which only the changes that give up the far side of a limit show. They never pass
+# undefined, which only the change of `!=` into `!==` shows.
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/limits.ts"
+line = 1
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/limits.ts"
+line = 2
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# isFull(2, 3) is false
+[[mutant]]
+file = "src/limits.ts"
+line = 2
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+# isFull(3, 3) is true
+[[mutant]]
+file = "src/limits.ts"
+line = 2
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# no test goes above the limit
+[[mutant]]
+file = "src/limits.ts"
+line = 2
+mutator = "boundary"
+replacement = "current == limit"
+outcome = "survived"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 2
+mutator = "boundary"
+replacement = "current === limit"
+outcome = "survived"
+
+# false for 3 and 3
+[[mutant]]
+file = "src/limits.ts"
+line = 2
+mutator = "boundary"
+replacement = "current > limit"
+outcome = "killed"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 2
+mutator = "boundary"
+replacement = "current != limit"
+outcome = "killed"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 2
+mutator = "boundary"
+replacement = "current < limit"
+outcome = "killed"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 2
+mutator = "boundary"
+replacement = "current !== limit"
+outcome = "killed"
+
+# true for 2 and 3
+[[mutant]]
+file = "src/limits.ts"
+line = 2
+mutator = "boundary"
+replacement = "current <= limit"
+outcome = "killed"
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/limits.ts"
+line = 5
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/limits.ts"
+line = 6
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# hasLeft(0) is false
+[[mutant]]
+file = "src/limits.ts"
+line = 6
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+# hasLeft(1) is true
+[[mutant]]
+file = "src/limits.ts"
+line = 6
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# no test goes below zero
+[[mutant]]
+file = "src/limits.ts"
+line = 6
+mutator = "boundary"
+replacement = "remaining !== 0"
+outcome = "survived"
+
+# true for 0
+[[mutant]]
+file = "src/limits.ts"
+line = 6
+mutator = "boundary"
+replacement = "remaining >= 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 6
+mutator = "boundary"
+replacement = "remaining <= 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 6
+mutator = "boundary"
+replacement = "remaining === 0"
+outcome = "killed"
+
+# false for 1
+[[mutant]]
+file = "src/limits.ts"
+line = 6
+mutator = "boundary"
+replacement = "remaining < 0"
+outcome = "killed"
+
+# 1 > 1 is false
+[[mutant]]
+file = "src/limits.ts"
+line = 6
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+# 0 > -1 is true
+[[mutant]]
+file = "src/limits.ts"
+line = 6
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+# undefined is not 2
+[[mutant]]
+file = "src/limits.ts"
+line = 9
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not 2
+[[mutant]]
+file = "src/limits.ts"
+line = 10
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# the least of 0 and 2 is 0
+[[mutant]]
+file = "src/limits.ts"
+line = 10
+mutator = "logic"
+replacement = "Math.min(0, seats - taken)"
+outcome = "killed"
+
+# nothing left becomes 1
+[[mutant]]
+file = "src/limits.ts"
+line = 10
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+# no test takes more seats than there are
+[[mutant]]
+file = "src/limits.ts"
+line = 10
+mutator = "number"
+replacement = "0 - 1"
+outcome = "survived"
+
+# 3 and 1 give 4, 3, 3, 0 and 3
+[[mutant]]
+file = "src/limits.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "seats + taken"
+outcome = "killed"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "seats * taken"
+outcome = "killed"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "seats / taken"
+outcome = "killed"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "seats % taken"
+outcome = "killed"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "seats ** taken"
+outcome = "killed"
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/limits.ts"
+line = 13
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/limits.ts"
+line = 14
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# isSoldOut(1) is false
+[[mutant]]
+file = "src/limits.ts"
+line = 14
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+# isSoldOut(0) is true
+[[mutant]]
+file = "src/limits.ts"
+line = 14
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# no test goes below zero
+[[mutant]]
+file = "src/limits.ts"
+line = 14
+mutator = "equality"
+replacement = "left <= 0"
+outcome = "survived"
+
+# false for 0
+[[mutant]]
+file = "src/limits.ts"
+line = 14
+mutator = "equality"
+replacement = "left != 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 14
+mutator = "equality"
+replacement = "left > 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 14
+mutator = "equality"
+replacement = "left < 0"
+outcome = "killed"
+
+# true for 1
+[[mutant]]
+file = "src/limits.ts"
+line = 14
+mutator = "equality"
+replacement = "left >= 0"
+outcome = "killed"
+
+# 0 is neither 1 nor -1
+[[mutant]]
+file = "src/limits.ts"
+line = 14
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 14
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/limits.ts"
+line = 17
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/limits.ts"
+line = 18
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# isKnown(null) is false
+[[mutant]]
+file = "src/limits.ts"
+line = 18
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+# isKnown("Ann") is true
+[[mutant]]
+file = "src/limits.ts"
+line = 18
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# only undefined tells them apart
+[[mutant]]
+file = "src/limits.ts"
+line = 18
+mutator = "equality"
+replacement = "name !== null"
+outcome = "survived"
+
+# false for "Ann"
+[[mutant]]
+file = "src/limits.ts"
+line = 18
+mutator = "equality"
+replacement = "name == null"
+outcome = "killed"
+
+[[mutant]]
+file = "src/limits.ts"
+line = 18
+mutator = "equality"
+replacement = "name === null"
+outcome = "killed"

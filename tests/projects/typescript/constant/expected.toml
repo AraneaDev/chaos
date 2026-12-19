@@ -1,0 +1,322 @@
+# Worked out by hand from the code and its tests, of which one gets to the file through another file
+# and one loads it while it runs. The tax on 50 is 10.
+
+# the tax is 6, 4, 2.5 and 0
+[[mutant]]
+file = "src/rates.ts"
+line = 1
+mutator = "arithmetic"
+replacement = "10 + 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 1
+mutator = "arithmetic"
+replacement = "10 - 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 1
+mutator = "arithmetic"
+replacement = "10 / 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 1
+mutator = "arithmetic"
+replacement = "10 % 2"
+outcome = "killed"
+
+# 100 is too high, so the file does not load
+[[mutant]]
+file = "src/rates.ts"
+line = 1
+mutator = "arithmetic"
+replacement = "10 ** 2"
+outcome = "killed"
+
+# the tax is 11 or 9
+[[mutant]]
+file = "src/rates.ts"
+line = 1
+mutator = "number"
+replacement = "10 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 1
+mutator = "number"
+replacement = "10 - 1"
+outcome = "killed"
+
+# the tax is 15 or 5
+[[mutant]]
+file = "src/rates.ts"
+line = 1
+mutator = "number"
+replacement = "2 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 1
+mutator = "number"
+replacement = "2 - 1"
+outcome = "killed"
+
+# worked out when the file loads, and no test looks at it
+[[mutant]]
+file = "src/rates.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "3 - 4"
+outcome = "survived"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "3 * 4"
+outcome = "survived"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "3 / 4"
+outcome = "survived"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "3 % 4"
+outcome = "survived"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "3 ** 4"
+outcome = "survived"
+
+# worked out when the file loads, and no test looks at it
+[[mutant]]
+file = "src/rates.ts"
+line = 2
+mutator = "number"
+replacement = "3 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 2
+mutator = "number"
+replacement = "3 - 1"
+outcome = "survived"
+
+# worked out when the file loads, and no test looks at it
+[[mutant]]
+file = "src/rates.ts"
+line = 2
+mutator = "number"
+replacement = "4 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 2
+mutator = "number"
+replacement = "4 - 1"
+outcome = "survived"
+
+# the file does not load
+[[mutant]]
+file = "src/rates.ts"
+line = 4
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+# 20 is not too high
+[[mutant]]
+file = "src/rates.ts"
+line = 4
+mutator = "condition"
+replacement = "false"
+outcome = "survived"
+
+# 20 is not too high
+[[mutant]]
+file = "src/rates.ts"
+line = 4
+mutator = "boundary"
+replacement = "RATE >= 50"
+outcome = "survived"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 4
+mutator = "boundary"
+replacement = "RATE === 50"
+outcome = "survived"
+
+# the file does not load
+[[mutant]]
+file = "src/rates.ts"
+line = 4
+mutator = "boundary"
+replacement = "RATE < 50"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 4
+mutator = "boundary"
+replacement = "RATE <= 50"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 4
+mutator = "boundary"
+replacement = "RATE !== 50"
+outcome = "killed"
+
+# 20 is not too high
+[[mutant]]
+file = "src/rates.ts"
+line = 4
+mutator = "number"
+replacement = "50 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 4
+mutator = "number"
+replacement = "50 - 1"
+outcome = "survived"
+
+# 20 is not too high
+[[mutant]]
+file = "src/rates.ts"
+line = 4
+mutator = "block"
+replacement = "{}"
+outcome = "not_reached"
+
+# 20 is not too high
+[[mutant]]
+file = "src/rates.ts"
+line = 5
+mutator = "call"
+replacement = ";"
+outcome = "not_reached"
+
+# the sum is NaN
+[[mutant]]
+file = "src/rates.ts"
+line = 8
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# the sum is NaN
+[[mutant]]
+file = "src/rates.ts"
+line = 9
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# 1000 and 100 do not give 10
+[[mutant]]
+file = "src/rates.ts"
+line = 9
+mutator = "arithmetic"
+replacement = "(amount * RATE) + 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 9
+mutator = "arithmetic"
+replacement = "(amount * RATE) - 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 9
+mutator = "arithmetic"
+replacement = "(amount * RATE) * 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 9
+mutator = "arithmetic"
+replacement = "(amount * RATE) % 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 9
+mutator = "arithmetic"
+replacement = "(amount * RATE) ** 100"
+outcome = "killed"
+
+# 50 and 20 do not give 1000
+[[mutant]]
+file = "src/rates.ts"
+line = 9
+mutator = "arithmetic"
+replacement = "amount + RATE"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 9
+mutator = "arithmetic"
+replacement = "amount - RATE"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 9
+mutator = "arithmetic"
+replacement = "amount / RATE"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 9
+mutator = "arithmetic"
+replacement = "amount % RATE"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 9
+mutator = "arithmetic"
+replacement = "amount ** RATE"
+outcome = "killed"
+
+# the tax is not 10
+[[mutant]]
+file = "src/rates.ts"
+line = 9
+mutator = "number"
+replacement = "100 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/rates.ts"
+line = 9
+mutator = "number"
+replacement = "100 - 1"
+outcome = "killed"

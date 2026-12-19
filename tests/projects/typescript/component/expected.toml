@@ -1,0 +1,199 @@
+# Worked out by hand from the code and its tests, which click on a button in jsdom, once.
+
+# there is no button
+[[mutant]]
+file = "src/counter.ts"
+line = 1
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# starts at 1 or -1
+[[mutant]]
+file = "src/counter.ts"
+line = 1
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/counter.ts"
+line = 1
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+# undefined has no textContent to set
+[[mutant]]
+file = "src/counter.ts"
+line = 3
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# the button has no text
+[[mutant]]
+file = "src/counter.ts"
+line = 4
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# the button starts disabled
+[[mutant]]
+file = "src/counter.ts"
+line = 6
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+# no test clicks three times
+[[mutant]]
+file = "src/counter.ts"
+line = 6
+mutator = "condition"
+replacement = "false"
+outcome = "survived"
+
+# no test clicks three times
+[[mutant]]
+file = "src/counter.ts"
+line = 6
+mutator = "boundary"
+replacement = "count > 3"
+outcome = "survived"
+
+[[mutant]]
+file = "src/counter.ts"
+line = 6
+mutator = "boundary"
+replacement = "count === 3"
+outcome = "survived"
+
+# the button starts disabled
+[[mutant]]
+file = "src/counter.ts"
+line = 6
+mutator = "boundary"
+replacement = "count < 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/counter.ts"
+line = 6
+mutator = "boundary"
+replacement = "count <= 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/counter.ts"
+line = 6
+mutator = "boundary"
+replacement = "count !== 3"
+outcome = "killed"
+
+# the tests come no further than 1
+[[mutant]]
+file = "src/counter.ts"
+line = 6
+mutator = "number"
+replacement = "3 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/counter.ts"
+line = 6
+mutator = "number"
+replacement = "3 - 1"
+outcome = "survived"
+
+# a click does nothing
+[[mutant]]
+file = "src/counter.ts"
+line = 8
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+# a click does nothing
+[[mutant]]
+file = "src/counter.ts"
+line = 8
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# a click gives -1, or stays at 0
+[[mutant]]
+file = "src/counter.ts"
+line = 9
+mutator = "assignment"
+replacement = "count -= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/counter.ts"
+line = 9
+mutator = "assignment"
+replacement = "count *= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/counter.ts"
+line = 9
+mutator = "assignment"
+replacement = "count /= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/counter.ts"
+line = 9
+mutator = "assignment"
+replacement = "count %= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/counter.ts"
+line = 9
+mutator = "assignment"
+replacement = "count **= 1"
+outcome = "killed"
+
+# a click gives 2 or 0
+[[mutant]]
+file = "src/counter.ts"
+line = 9
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/counter.ts"
+line = 9
+mutator = "number"
+replacement = "1 - 1"
+outcome = "killed"
+
+# the text stays the one of the start
+[[mutant]]
+file = "src/counter.ts"
+line = 10
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+# the button starts without a text
+[[mutant]]
+file = "src/counter.ts"
+line = 12
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+# there is no button in the page
+[[mutant]]
+file = "src/counter.ts"
+line = 13
+mutator = "call"
+replacement = ";"
+outcome = "killed"
