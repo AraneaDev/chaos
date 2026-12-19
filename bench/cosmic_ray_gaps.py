@@ -552,7 +552,7 @@ def compare(source, listing, changes):
             counts["two words that cosmic-ray ran together"] += 1
         elif reason := places.reason(at):
             counts[f"exception: {reason}"] += 1
-        elif reason := not_made(listing, operator, at):
+        elif reason := not_made(source, listing, operator, at):
             counts[f"reported as skipped: {reason}"] += 1
         else:
             # A line fewer when a decorator is gone.
@@ -561,8 +561,10 @@ def compare(source, listing, changes):
     return gaps, counts
 
 
-def not_made(listing, operator, at):
+def not_made(source, listing, operator, at):
     """Why Chaos says itself that it could not make a change of this kind here."""
+    # cosmic-ray counts the brackets around an expression as part of it.
+    at += len(re.match(rb"(#[^\n]*\n|[\s(])*", source.encode()[at:]).group())
     kinds = kinds_of(operator)
     for each in listing["left_out"] + listing["skipped"]:
         if each["mutator"] in kinds and each["start"] <= at < each["end"]:

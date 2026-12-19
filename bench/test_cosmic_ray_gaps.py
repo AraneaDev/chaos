@@ -201,6 +201,11 @@ class Comparing(unittest.TestCase):
         found, counts = gaps.compare(source, listing(skipped=[skip]), [sum_, number])
         self.assertEqual([operator for _, operator, _ in found], ["NumberReplacer"])
         self.assertEqual(counts, {"reported as skipped: a field": 1})
+        # cosmic-ray counts from the bracket, Chaos from what is in it.
+        bracket = "x = f'{b if (a) else c=}'\n"
+        field = {**skip, "mutator": "condition", "start": 13, "end": 14}
+        change = changed(bracket, "AddNot", "(a)", "not (a)")
+        self.assertEqual(gaps.compare(bracket, listing(skipped=[field]), [change])[0], [])
         # One on the same line at another place says nothing about this one.
         away = {**skip, "start": 0, "end": 1}
         found, _ = gaps.compare(source, listing(skipped=[away]), [sum_])
