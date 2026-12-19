@@ -7,12 +7,14 @@ use crate::schedule::bounds::Halt;
 use crate::schedule::together::{TESTS_CLASH, join_all};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::session::{Failure as Problem, FirstRun, SessionError, State, TestId};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// How many names a note has at most.
 const NAMES: usize = 10;
+/// How many characters of a message go behind a name.
+const MESSAGE: usize = 200;
 
 /// What the first run has shown.
 pub struct Seen {
@@ -156,8 +158,8 @@ async fn judge(
         }
         if !first.tests.iter().any(|test| test.state == State::Passed) {
             return Err(Failure::TestsFail {
-                names: Failed::of(&first).names(),
-                output: String::new(),
+                names: failed.described(&failed.names()),
+                output: failed.said.values().cloned().collect::<Vec<_>>().join("\n"),
             });
         }
         let names: Vec<String> = (failed.names().into_iter())
@@ -166,7 +168,7 @@ async fn judge(
         if !names.is_empty() {
             notes.push(format!(
                 "These fail without any change to the code, so their results are not used: {}.",
-                listed(&names)
+                listed(&failed.described(&names))
             ));
         }
     }
@@ -268,6 +270,8 @@ fn listed(names: &[String]) -> String {
 /// What does not pass in a run without a mutant.
 #[derive(Debug, Default)]
 struct Failed {
+    /// What vitest says about each, by the name that it has in `names`.
+    said: BTreeMap<String, String>,
     tests: HashSet<TestId>,
     /// In the order of the run.
     ordered: Vec<TestId>,
@@ -285,7 +289,15 @@ impl Failed {
             .map(|test| test.id.clone())
             .collect();
         let name = |problem: &Problem| format!("{}: {}", problem.name, problem.message);
+        let tests = first.tests.iter();
+        let tests = tests.map(|test| (test.id.to_string(), test.message.clone()));
+        let files = first.errors.iter();
+        let files = files.filter_map(|e| Some((e.file.as_ref()?.display().to_string(), name(e))));
         Failed {
+            said: tests
+                .chain(files)
+                .filter(|(_, text)| !text.is_empty())
+                .collect(),
             tests: ordered.iter().cloned().collect(),
             ordered,
             files: first.errors.iter().filter_map(|e| e.file.clone()).collect(),
@@ -307,6 +319,7 @@ impl Failed {
             BTreeSet::new()
         };
         Failed {
+            said: self.said.clone(),
             tests: ordered.iter().cloned().collect(),
             ordered,
             files: self.files.difference(&other.files).cloned().collect(),
@@ -326,6 +339,23 @@ impl Failed {
         let gone = gone.names();
         let names = self.names().into_iter();
         names.filter(|name| !gone.contains(name)).collect()
+    }
+
+    /// These names, each with the first line of what vitest says about it.
+    fn described(&self, names: &[String]) -> Vec<String> {
+        let line = |name: &String| {
+            let line = self
+                .said
+                .get(name)?
+                .lines()
+                .find(|line| !line.trim().is_empty())?;
+            Some(line.trim().chars().take(MESSAGE).collect::<String>())
+        };
+        let one = |name: &String| match line(name) {
+            Some(line) => format!("{name} ({line})"),
+            None => name.clone(),
+        };
+        names.iter().map(one).collect()
     }
 
     fn names(&self) -> Vec<String> {

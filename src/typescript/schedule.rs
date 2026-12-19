@@ -440,34 +440,50 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         let mut last = not_measured(reason::NO_RESULT);
         for tests in selections {
             let cost = self.known.cost(&tests);
-            let limit = if cost <= QUICK {
-                self.checked(lane, &tests, place).await?.limit()
-            } else {
-                limit(cost)
-            };
+            let mut checked = None;
+            if cost <= QUICK {
+                checked = Some(self.checked(lane, &tests, place).await?);
+            }
             let mut job = Job {
                 mutant: Some(task.id),
                 tests: &tests,
-                limit,
+                limit: checked.as_ref().map_or(limit(cost), Checked::limit),
                 place,
                 from_start: task.plan.from_start,
                 more,
             };
+            if checked
+                .as_ref()
+                .is_some_and(|checked| checked.only_untouched)
+            {
+                job.place = Where::Untouched;
+            }
             let mut ran = lane.run(job).await?;
-            if matches!(ran.end, JobEnd::Failed { .. }) {
+            if matches!(ran.end, JobEnd::Failed { .. }) && job.place == Where::Open {
                 // The session can be broken in a way that another one is not.
                 job.place = Where::New;
                 ran = lane.run(job).await?;
             }
-            let mut checked = Checked::default();
             if matches!(Said::of(&ran.end), Said::Noticed(_)) {
-                checked = self.checked(lane, &tests, place).await?;
-                if matches!(ran.end, JobEnd::TimedOut { .. }) && checked.limit() > job.limit {
-                    // These take longer than it seemed.
-                    job.limit = checked.limit();
+                let now = match checked {
+                    Some(checked) => checked,
+                    None => self.checked(lane, &tests, place).await?,
+                };
+                let is_dirty = now.only_untouched && job.place != Where::Untouched;
+                let is_short =
+                    matches!(ran.end, JobEnd::TimedOut { .. }) && now.limit() > job.limit;
+                if is_dirty || is_short {
+                    // What failed can be the work of an earlier mutant, or these take longer
+                    // than it seemed.
+                    job.limit = now.limit();
+                    if is_dirty {
+                        job.place = Where::Untouched;
+                    }
                     ran = lane.run(job).await?;
                 }
+                checked = Some(now);
             }
+            let checked = checked.unwrap_or_default();
             last = match Said::of(&ran.end) {
                 Said::Survived(tests_run) => {
                     return Ok(Tested::Outcome(Outcome::Survived { tests_run }));
@@ -535,7 +551,9 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             if checked.clean {
                 return Ok(checked);
             }
-            self.run_off(lane, tests, Where::Untouched).await
+            let mut checked = self.run_off(lane, tests, Where::Untouched).await?;
+            checked.only_untouched = true;
+            Ok(checked)
         };
         cell.get_or_try_init(check).await.cloned()
     }

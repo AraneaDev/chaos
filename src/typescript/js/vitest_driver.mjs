@@ -440,16 +440,15 @@ function outside() {
 const PARTS = ["tests", "errors", "unhandled", "files", "lost"];
 
 async function firstRun({ files, part: [number, count] }) {
-  const { all, chosen: every, unsure, notes } = await choose(files);
+  const { all, chosen, unsure, notes } = await choose(files);
   // Those that share a process have to stay together.
   const isMine = (spec, at) => (isShared(spec.project) ? 0 : at % count) === number;
-  const chosen = every.filter(isMine);
   const job = { active: 0, loading: false, bail: 0 };
-  const result = await run(chosen, job);
+  const result = await run(chosen.filter(isMine), job);
   // What loads it in this process can be a server that any test talks to.
-  const rest = all.filter((spec) => !every.includes(spec)).filter(isMine);
+  const rest = all.filter((spec) => !chosen.includes(spec));
   if (rest.length > 0 && result.outside.tokens.length > 0) {
-    const more = await run(rest, job);
+    const more = await run(rest.filter(isMine), job);
     for (const part of PARTS) result[part].push(...more[part]);
     result.outside = more.outside;
   }
@@ -458,7 +457,7 @@ async function firstRun({ files, part: [number, count] }) {
   for (const { file } of result.lost) {
     notes.push(`The tests of ${file} are not used: their process ended before they did.`);
   }
-  const projects = new Set([vitest.getRootProject?.(), ...every.map((spec) => spec.project)]);
+  const projects = new Set([vitest.getRootProject?.(), ...chosen.map((spec) => spec.project)]);
   const globalSetup = [...projects].some((project) => project?.config.globalSetup?.length > 0);
   if (globalSetup) {
     notes.push(

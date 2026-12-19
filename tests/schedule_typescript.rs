@@ -730,3 +730,118 @@ async fn the_workers_share_the_test_files() {
         }
     }
 }
+
+/// With a global setup and with several selections, of which none can decide.
+#[tokio::test]
+async fn what_stays_broken_after_a_mutant_never_decides() {
+    // `a - b` breaks what every later run looks at. The first test file is the likely one, the
+    // others make that there is more than one selection.
+    let first = r#"
+import { existsSync, writeFileSync } from "node:fs";
+import { expect, test } from "vitest";
+import { discount, total } from "../src/price";
+test("shared", () => {
+  if (total(1, 2) !== 3) writeFileSync("OUTSIDE/broken", "");
+  discount(200);
+  expect(existsSync("OUTSIDE/broken")).toBe(false);
+});
+"#;
+    let setup = "export default function () {}\n";
+    let config = "export default { test: { globalSetup: ['./setup.mjs'] } };\n";
+    let files = [
+        ("tests/a.test.ts", first),
+        ("tests/b.test.ts", first),
+        ("tests/c.test.ts", first),
+        ("setup.mjs", setup),
+        ("vitest.config.mjs", config),
+    ];
+    let world = World::new(5, &files).await;
+    let mut world = world.only(&[
+        ("a + b", "a - b"),
+        ("amount > 100", "amount >= 100"),
+        ("amount - 10", "amount + 10"),
+    ]);
+    world.settings.workers = Some(1);
+    let results = world.audit().await.unwrap();
+    for (from, to) in [
+        ("amount > 100", "amount >= 100"),
+        ("amount - 10", "amount + 10"),
+    ] {
+        let outcome = world.outcome(&results, from, to);
+        assert_eq!(letter(outcome), '?', "{outcome:?}");
+        assert!(!reason(outcome).is_empty());
+    }
+}
+
+/// The server of the setup stays spoilt for as long as its session is there.
+#[tokio::test]
+async fn with_a_global_setup_a_kill_is_the_work_of_the_mutant_itself() {
+    let setup = r#"
+import http from "node:http";
+export default function (project) {
+  let spoilt = false;
+  const server = http.createServer((request, answer) => {
+    if (request.url === "/spoil") spoilt = true;
+    answer.end(String(spoilt));
+  });
+  return new Promise((ok) => server.listen(0, "127.0.0.1", () => {
+    project.provide("port", server.address().port);
+    ok(() => server.close());
+  }));
+}
+"#;
+    let tests = r#"
+import { expect, inject, test } from "vitest";
+import { discount, total } from "../src/price";
+const ask = async (what: string) =>
+  (await fetch(`http://127.0.0.1:${inject("port")}/${what}`)).text();
+test("server", async () => { discount(200); expect(await ask("")).toBe("false"); });
+test("total", async () => { if (total(1, 2) !== 3) await ask("spoil"); });
+test("discount", () => { expect(discount(200)).toBe(190); });
+"#;
+    let config = "export default { test: { globalSetup: ['./setup.mjs'] } };\n";
+    let files = [
+        ("tests/a.test.ts", tests),
+        ("setup.mjs", setup),
+        ("vitest.config.mjs", config),
+    ];
+    for major in VERSIONS {
+        let mut world = World::new(major, &files).await.only(&[
+            ("a + b", "a - b"),
+            ("amount > 100", "amount >= 100"),
+            ("amount - 10", "amount + 10"),
+        ]);
+        world.settings.workers = Some(1);
+        let results = world.audit().await.unwrap();
+        let of = |from, to| letter(world.outcome(&results, from, to));
+        assert_eq!(of("a + b", "a - b"), 'S');
+        assert_eq!(of("amount > 100", "amount >= 100"), 'S');
+        assert_eq!(of("amount - 10", "amount + 10"), 'K');
+        assert!(world.notes.iter().any(|note| note.contains("global setup")));
+    }
+}
+
+#[tokio::test]
+async fn every_note_and_the_message_of_vitest_reach_the_user() {
+    let broken = "import { test } from 'vitest';\nimport { total } from '../src/price';\n\
+                  total(1, 2);\ntest('a', () => {});\nthrow new Error('while collecting');\n";
+    let files = [
+        ("tests/price.test.ts", TESTS),
+        ("tests/broken.test.ts", broken),
+        (
+            "chaos.toml",
+            "workers = 1\ntests = [\"tests\", \"gone.test.ts\"]\n",
+        ),
+    ];
+    let world = World::new(5, &files).await;
+    let (code, text, err) = chaos(&world, &["audit", "src/price.ts", "--lines", "5"]);
+    assert_eq!(code, 0, "{err}");
+    let args = ["audit", "src/price.ts", "--lines", "5", "--json"];
+    let (code, out, err) = chaos(&world, &args);
+    assert_eq!(code, 0, "{err}");
+    let json: Value = serde_json::from_str(&out).unwrap();
+    for notes in [text, json["notes"].to_string()] {
+        assert!(notes.contains("while collecting"), "{notes}");
+        assert!(notes.contains("gone.test.ts"), "{notes}");
+    }
+}

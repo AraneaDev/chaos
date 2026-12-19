@@ -119,6 +119,9 @@ pub struct Checked {
     passed: HashSet<TestId>,
     /// Everything passed, and nothing else went wrong.
     pub clean: bool,
+    /// Something did go wrong before this, in a session that had run other mutants or with
+    /// files that a setup had made. So mutants need a session and files as new as these had.
+    pub only_untouched: bool,
 }
 
 impl Checked {
@@ -135,6 +138,7 @@ impl Checked {
             took: took.saturating_sub(result.starved),
             passed: passed.map(|test| test.id.clone()).collect(),
             clean: result.failure().is_none(),
+            only_untouched: false,
         }
     }
 
