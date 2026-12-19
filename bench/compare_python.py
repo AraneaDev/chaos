@@ -163,7 +163,7 @@ def chaos_counts(report):
     }
 
 
-def chaos_problems(report, expected_test_files):
+def chaos_problems(report, expected_test_files, workers=1):
     """Everything that makes a Chaos run not count."""
     found = []
     if report["partial"]:
@@ -180,8 +180,8 @@ def chaos_problems(report, expected_test_files):
         found.append(
             f"Chaos used {report['test_files_used']} test files, {expected_test_files} were given"
         )
-    if report["workers"] != 1:
-        found.append(f"Chaos used {report['workers']} workers, not 1")
+    if report["workers"] != workers:
+        found.append(f"Chaos used {report['workers']} workers, not {workers}")
     if report["strings"]:
         found.append("Chaos mutated strings")
     if report["survivors_hidden"]:

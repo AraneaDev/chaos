@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+"""Compare Chaos with Stryker 10.2 on one TypeScript or JavaScript file that vitest tests: does
+Chaos find every weak spot that Stryker finds, and how long does each take?
+
+    python3 bench/compare_typescript.py PROJECT FILE --tests TEST [TEST ...] \\
+        --chaos CHAOS --out FOLDER [--keep-every N] [--runs 3] [--workers 2]
+
+FILE and the tests are relative to PROJECT. The project is never written to: each tool works on
+its own copy in a short temporary folder, with the packages of the project, and the copies are
+removed afterwards, also on Ctrl-C and on errors. Stryker is installed once into a cache outside
+the repository and from there only into its own copy, in a folder where it finds the vitest of
+the project.
+
+One audit at a time, the tools take turns, and the middle run by total time counts. Both get the
+same number of workers and the same test files, and neither changes texts. With `--keep-every N`
+the 1st test function of each test file stays and every N after that, in both copies, so there
+are weak spots to find. Tests that do not run are not counted.
+
+The exit code is 0 when the result counts, 2 when it does not and 1 when nothing could run.
+"""
+
+import argparse
+import collections
+import datetime
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import compare_python as shared  # noqa: E402
+import stryker_gaps  # noqa: E402
+
+SetupError = shared.SetupError
+HERE = os.path.dirname(os.path.abspath(__file__))
+STRYKER = "10.2.0"
+VITEST = ("4", "5")
+CAUGHT = ("Killed", "Timeout")
+DECIDED = (*CAUGHT, "Survived", "NoCoverage")
+# Caches that a tool writes beside the packages.
+NOT_COPIED = (".cache", ".vite", ".vite-temp", ".vitest", ".vitest-cache", ".experimental-vitest-cache")
+# What Stryker says when one of its processes is stopped from outside, such as by a memory limit.
+STOPPED = re.compile(r"exited unexpectedly with exit code \S+ \((SIG\w+)\)")
+
+# As in src, which a test compares: the note about tests that fail in the first run.
+FAILED = "fail without any change to the code"
+
+
+# --- Reading results. Tested in bench/test_compare_typescript.py. ---------------------------
+
+
+def stryker_config(file, workers, runner, report, vitest_config=None):
+    """The whole configuration of Stryker. The one of the project is not read. It does not name
+    the tests: with its option `testFiles`, Stryker 10.2 tests a mutant that runs while the file
+    loads without loading the file again, so that it survives whatever the tests check."""
+    return {
+        "testRunner": "vitest",
+        "plugins": [runner],
+        "mutate": [file],
+        "concurrency": workers,
+        "mutator": {"excludedMutations": ["StringLiteral"]},
+        "reporters": ["json"],
+        "jsonReporter": {"fileName": report},
+        "coverageAnalysis": "perTest",
+        "checkers": [],
+        # Chaos runs every test file that it is given too.
+        "vitest": {"related": False, **({"configFile": vitest_config} if vitest_config else {})},
+        "allowConsoleColors": False,
+        "cleanTempDir": "always",
+    }
+
+
+def stryker_mutants(report, file):
+    """Every mutant that Stryker tested, from its JSON report. Those of the kind that is left
+    out are `Ignored` and go."""
+    found = []
+    for mutant in report["files"].get(file, {"mutants": []})["mutants"]:
+        if mutant["status"] == "Ignored":
+            continue
+        start, end = mutant["location"]["start"], mutant["location"]["end"]
+        found.append(
+            {
+                "line": start["line"],
+                "column": start["column"],
+                "end_line": end["line"],
+                "end_column": end["column"],
+                "mutator": mutant["mutatorName"],
+                "replacement": mutant.get("replacement", ""),
+                "verdict": mutant["status"],
+                "static": bool(mutant.get("static")),
+                "seconds": mutant["duration"] / 1000 if "duration" in mutant else None,
+                "note": (mutant.get("statusReason") or "")[-300:],
+            }
+        )
+    return found
+
+
+def with_original(mutants, source):
+    """Adds what stands in the source at the place of each mutant."""
+    lines = re.split(r"\r\n|[\n\r\u2028\u2029]", source)
+    for m in mutants:
+        some = lines[m["line"] - 1 : m["end_line"]]
+        some[-1] = some[-1][: m["end_column"] - 1]
+        some[0] = some[0][m["column"] - 1 :]
+        m["original"] = " ".join(" ".join(some).split())
+    return mutants
+
+
+def stryker_counts(mutants):
+    counts = collections.Counter(m["verdict"] for m in mutants)
+    caught = sum(counts[verdict] for verdict in CAUGHT)
+    return {
+        "mutants": len(mutants),
+        "tested": caught + counts["Survived"],
+        "caught": caught,
+        "timed_out": counts["Timeout"],
+        "survived": counts["Survived"] + counts["NoCoverage"],
+        "not_reached": counts["NoCoverage"],
+        "other": {k: n for k, n in sorted(counts.items()) if k not in DECIDED},
+    }
+
+
+def stryker_problems(report, mutants, tests, log):
+    """Everything that makes a run of Stryker not count."""
+    found = [f"a process of Stryker was stopped by {name}" for name in STOPPED.findall(log)]
+    ran = {file for file, each in report.get("testFiles", {}).items() if each.get("tests")}
+    found += [f"Stryker did not use the test file {test}" for test in tests if test not in ran]
+    others = sorted(ran - set(tests))
+    if others:
+        found.append(f"Stryker also used other test files: {', '.join(others)}")
+    if not mutants:
+        found.append("Stryker made no mutants")
+    elif not any(m["verdict"] in CAUGHT for m in mutants):
+        found.append("Stryker caught nothing: the tests may not load the changed copy")
+    waiting = [m for m in mutants if m["verdict"] == "Pending"]
+    if waiting:
+        found.append(f"{len(waiting)} mutants of Stryker have no result")
+    return found
+
+
+def chaos_problems(report, test_files, workers):
+    """Everything that makes a run of Chaos not count. Stryker refuses to start when a test fails
+    in the first run, and Chaos goes on without that test."""
+    found = shared.chaos_problems(report, test_files, workers)
+    found += [f"Chaos did not use every test: {note}" for note in report["notes"] if FAILED in note]
+    if report["unreliable_tests"]:
+        found.append(f"Chaos calls tests unreliable: {report['unreliable_tests']}")
+    return found
+
+
+def exit_problem(name, code, output):
+    """What a tool that did not end well has to say, or None."""
+    if code == 0:
+        return None
+    if code < 0:
+        return f"{name} was stopped by {signal.Signals(-code).name}"
+    # Stryker says what is wrong first, and then where in its own code.
+    at = output.find("ERROR")
+    said = output[at : at + 700] if at >= 0 else output.strip()[-500:]
+    return f"{name} exited with {code}: {said}"
+
+
+def change_id(mutant):
+    return (mutant["line"], mutant["mutator"], mutant["original"], mutant["replacement"])
+
+
+def chaos_verdicts(listing, report):
+    """Every mutant that Chaos lists, with what became of it. The report names the survivors and
+    the not reached ones one by one. Of the others it only says how many were not scored, so
+    they are only called caught when there are as many as were caught."""
+    survived = collections.Counter(map(change_id, shared.each_survivor(report)))
+    missed = collections.Counter(map(change_id, report.get("not_reached_mutants", [])))
+    found = []
+    for mutant in listing["mutants"]:
+        verdict = None
+        for name, some in (("survived", survived), ("not reached", missed)):
+            if verdict is None and some[change_id(mutant)] > 0:
+                some[change_id(mutant)] -= 1
+                verdict = name
+        kept = {k: mutant[k] for k in ("line", "mutator", "original", "replacement", "function")}
+        found.append({**kept, "verdict": verdict})
+    rest = [m for m in found if m["verdict"] is None]
+    all_caught = len(rest) == report["killed"] + report["timed_out"]
+    for mutant in rest:
+        mutant["verdict"] = "caught" if all_caught else "caught or not measured"
+    return found
+
+
+def line_groups(stryker, chaos):
+    """The lines by which tool has a mutant there that survived or that no test reached."""
+    of_stryker = {m["line"] for m in stryker if m["verdict"] in ("Survived", "NoCoverage")}
+    of_chaos = {m["line"] for m in chaos if m["verdict"] in ("survived", "not reached")}
+    return {
+        "only_stryker": sorted(of_stryker - of_chaos),
+        "both": sorted(of_stryker & of_chaos),
+        "only_chaos": sorted(of_chaos - of_stryker),
+    }
+
+
+def inside(mutant, chaos):
+    """What Chaos missed on the other lines of a mutant of Stryker that has several, and how
+    many it has there that the tests caught."""
+    lines = range(mutant["line"] + 1, mutant["end_line"] + 1)
+    there = [m for m in chaos if m["line"] in lines]
+    missed = [m for m in there if m["verdict"] in ("survived", "not reached")]
+    return missed, len(there) - len(missed)
+
+
+def differences(runs, ident):
+    """Mutants that have another verdict in another run: the mutant and its verdicts."""
+    seen = {}
+    for number, mutants in enumerate(runs):
+        for m in mutants:
+            verdicts = seen.setdefault(ident(m), [[] for _ in runs])
+            verdicts[number].append(m["verdict"])
+    out = []
+    for key, verdicts in sorted(seen.items(), key=lambda each: each[0][:2]):
+        verdicts = ["+".join(sorted(v)) or "absent" for v in verdicts]
+        if len(set(verdicts)) > 1:
+            out.append({"mutant": list(key), "verdicts": verdicts})
+    return out
+
+
+def stryker_id(mutant):
+    return (mutant["line"], mutant["column"], mutant["mutator"], mutant["original"], mutant["replacement"])
+
+
+# --- Copies ---------------------------------------------------------------------------------
+
+
+def package_folder(project, file):
+    """The nearest folder with a `package.json`, where both tools are started."""
+    folder = os.path.dirname(file)
+    while not os.path.isfile(os.path.join(project, folder, "package.json")):
+        if not folder:
+            raise SetupError(f"there is no package.json in {project} for {file}")
+        folder = os.path.dirname(folder)
+    return folder
+
+
+def package_folders(project):
+    """Every `node_modules` of the project itself, relative to it."""
+    for folder, names, _ in os.walk(project):
+        if "node_modules" in names:
+            yield os.path.relpath(os.path.join(folder, "node_modules"), project)
+        names[:] = [n for n in names if n not in shared.NOT_COPIED_DIRS]
+
+
+def copy_packages(project, dest):
+    """Copies the installed packages. They are no links to the project, because a tool can write
+    in them."""
+    for folder in package_folders(project):
+        source, target = os.path.realpath(os.path.join(project, folder)), os.path.join(dest, folder)
+        shutil.copytree(
+            source, target, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns(*NOT_COPIED)
+        )
+
+
+def vitest_folder(dest, package):
+    """Where the vitest is that the code in this package gets."""
+    folder = os.path.join(dest, package).rstrip("/")
+    while folder.startswith(dest):
+        found = os.path.join(folder, "node_modules", "vitest")
+        if os.path.isfile(os.path.join(found, "package.json")):
+            return found
+        folder = os.path.dirname(folder)
+    raise SetupError("vitest is not installed in the project")
+
+
+def vitest_version(folder):
+    with open(os.path.join(folder, "package.json")) as opened:
+        return json.load(opened)["version"]
+
+
+def remove_other_tests(vitest, package, tests, config):
+    """Takes every test file away from a copy that vitest would run and that is not one of
+    `tests`. Returns how many."""
+    command = ["node", os.path.join(vitest, "vitest.mjs"), "list", "--filesOnly", "--json"]
+    command += ["--config", config] if config else []
+    done = subprocess.run(command, cwd=package, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    try:
+        # Something in the project can write a line of its own before it.
+        listed = json.loads(done.stdout[done.stdout.index("["):])
+    except ValueError:
+        raise SetupError(f"vitest does not list its test files: {(done.stderr or done.stdout).strip()[-500:]}")
+    files = {os.path.realpath(each["file"]) for each in listed}
+    given = {os.path.realpath(os.path.join(package, test)) for test in tests}
+    if missing := sorted(given - files):
+        raise SetupError(f"vitest does not run {', '.join(os.path.relpath(each, package) for each in missing)}")
+    for file in files - given:
+        if not file.startswith(os.path.realpath(package) + os.sep):
+            raise SetupError(f"{file} is a test file outside of the package")
+        os.remove(file)
+    return len(files - given)
+
+
+def thin(args, dest, write):
+    """Leaves tests out of the files in `dest`, and says per file which stay and which go."""
+    selection = {}
+    for test in args.tests:
+        path = os.path.join(dest, test)
+        with open(path, "rb") as opened:
+            source = opened.read().decode()
+        question = {"name": os.path.basename(test), "source": source, "keepEvery": args.keep_every}
+        command = ["node", os.path.join(HERE, "thin_tests.mjs"), stryker_gaps.instrumenter()]
+        done = subprocess.run(command, input=json.dumps(question).encode(), capture_output=True)
+        if done.returncode != 0:
+            raise SetupError(f"{test}: {done.stderr.decode().strip()[-300:]}")
+        answer = json.loads(done.stdout)
+        if "error" in answer:
+            raise SetupError(f"{test}: {answer['error']}")
+        kept, left = answer["kept"], answer["leftOut"]
+        selection[test] = {"total": len(kept) + len(left), "kept": kept, "left_out": left}
+        if write and left:
+            if os.path.islink(path) or not os.path.realpath(path).startswith(dest + os.sep):
+                raise SetupError(f"`{test}` is a link, it is not rewritten")
+            with open(path, "wb") as opened:
+                opened.write(answer["source"].encode())
+    return selection
+
+
+def new_copy(args, work, name):
+    dest = os.path.join(work, name)
+    shared.copy_project(args.project, dest, args.use_git)
+    for needed in [args.file, *args.tests]:
+        if not os.path.isfile(os.path.join(dest, needed)):
+            raise SetupError(f"`{needed}` is no file in the copy of the project (is it tracked in git?)")
+    if args.use_git:
+        # Chaos copies the whole repository when git says that the project is part of it.
+        for command in (["init", "-q"], ["add", "-A", "-f"]):
+            subprocess.run(["git", *command], cwd=dest, check=True, capture_output=True)
+    copy_packages(args.project, dest)
+    if args.keep_every > 1:
+        thin(args, dest, write=True)
+    return dest
+
+
+class Copies:
+    """The copy of each tool. They are made once, since neither tool changes what it copies."""
+
+    def __init__(self, args, work):
+        self.args = args
+        self.work = work
+        self.package = package_folder(args.project, args.file)
+        self.file = os.path.relpath(args.file, self.package or ".")
+        self.tests = [os.path.relpath(test, self.package or ".") for test in args.tests]
+        if any(test.startswith("..") for test in self.tests):
+            raise SetupError(f"the tests are not in the package of the file, `{self.package}`")
+        self.chaos = os.path.join(new_copy(args, work, "k"), self.package)
+        stryker = new_copy(args, work, "r")
+        vitest = vitest_folder(stryker, self.package)
+        self.vitest = vitest_version(vitest)
+        if self.vitest.split(".")[0] not in VITEST:
+            raise SetupError(f"vitest {self.vitest} is not one of {', '.join(VITEST)}")
+        self.stryker = os.path.join(stryker, self.package).rstrip("/")
+        self.removed = remove_other_tests(vitest, self.stryker, self.tests, args.vitest_config)
+        self.prepare_chaos()
+        self.prepare_stryker()
+
+    def prepare_chaos(self):
+        config = os.path.join(self.work, "cfg", "chaos")
+        os.makedirs(config)
+        with open(os.path.join(config, "config.toml"), "w") as f:
+            f.write(f"allowed_folders = {shared.toml_list([os.path.join(self.work, 'k')])}\n")
+            f.write("allow_project_commands = true\n")
+        with open(os.path.join(self.chaos, "chaos.toml"), "w") as f:
+            f.write(f"tests = {shared.toml_list(self.tests)}\n")
+            f.write(f"workers = {self.args.workers}\nstrings = false\ntime_limit = 86400\n")
+            f.write(f'max_survivors = {shared.SURVIVOR_LIMIT}\nrunner = "vitest"\n')
+            if self.args.vitest_config:
+                f.write(f"runner_config = {shared.toml_string(self.args.vitest_config)}\n")
+
+    def prepare_stryker(self):
+        # A `node_modules` of its own in the one of the project: Stryker finds its packages in
+        # there first, and the vitest of the project one folder up.
+        packages = os.path.join(self.stryker, "node_modules", ".stryker", "node_modules")
+        shutil.copytree(stryker_gaps.installed("stryker-vitest", "--legacy-peer-deps"), packages, symlinks=True)
+        scope = os.path.join(packages, "@stryker-mutator")
+        self.program = os.path.join(scope, "core", "bin", "stryker.js")
+        self.report = os.path.join(self.work, "stryker.json")
+        runner = os.path.join(scope, "vitest-runner", "dist", "src", "index.js")
+        config = stryker_config(self.file, self.args.workers, runner, self.report, self.args.vitest_config)
+        self.config = os.path.join(self.stryker, "stryker.compare.json")
+        with open(self.config, "w") as f:
+            json.dump(config, f)
+
+
+# --- One run of each tool -------------------------------------------------------------------
+
+
+def chaos_env(work):
+    return {
+        **os.environ,
+        "XDG_CONFIG_HOME": os.path.join(work, "cfg"),
+        "XDG_CACHE_HOME": os.path.join(work, "c"),
+    }
+
+
+def ask_chaos(args, copies, *options):
+    """`(code, answer or None, stderr, seconds)` of `chaos audit FILE --json`."""
+    command = [args.chaos, "audit", copies.file, "--json", *options]
+    code, out, err, seconds = shared.run_process(command, copies.chaos, chaos_env(copies.work))
+    try:
+        answer = json.loads(out) if code == 0 else None
+    except ValueError as error:
+        raise RuntimeError(f"the output of chaos is not JSON: {error}")
+    return code, answer, err, seconds
+
+
+def run_chaos(args, copies):
+    code, report, err, seconds = ask_chaos(args, copies)
+    run = {"seconds": seconds, "problems": []}
+    if report is None:
+        run["problems"].append(exit_problem("chaos", code, err))
+        return run
+    _, listing, _, _ = ask_chaos(args, copies, "--list")
+    run["report"] = report
+    run["counts"] = shared.chaos_counts(report)
+    run["mutants"] = chaos_verdicts(listing, report)
+    run["problems"] += chaos_problems(report, len(copies.tests), args.workers)
+    missed = sum(m["verdict"] in ("survived", "not reached") for m in run["mutants"])
+    if missed != run["counts"]["survived"]:
+        run["problems"].append("the list of Chaos does not have every survivor of its report")
+    return run
+
+
+def run_stryker(args, copies):
+    if os.path.exists(copies.report):
+        os.remove(copies.report)
+    command = ["node", copies.program, "run", copies.config]
+    code, out, err, seconds = shared.run_process(command, copies.stryker, dict(os.environ))
+    log = out + err
+    run = {"seconds": seconds, "problems": []}
+    if code != 0 or not os.path.exists(copies.report):
+        problem = exit_problem("Stryker", code, log) or f"Stryker wrote no report: {log.strip()[-500:]}"
+        run["problems"].append(problem)
+        return run
+    with open(copies.report) as opened:
+        report = json.load(opened)
+    with open(os.path.join(copies.stryker, copies.file), "rb") as opened:
+        source = opened.read().decode()
+    run["mutants"] = with_original(stryker_mutants(report, copies.file), source)
+    run["counts"] = stryker_counts(run["mutants"])
+    run["problems"] += stryker_problems(report, run["mutants"], copies.tests, log)
+    return run
+
+
+def probe(args, copies, line):
+    """Chaos on one line, not timed: whether it finds something there by itself."""
+    code, report, err, _ = ask_chaos(args, copies, "--lines", str(line))
+    if report is None:
+        raise RuntimeError(exit_problem("chaos", code, err))
+    return shared.summarize_probe(report)
+
+
+# --- The comparison and its output ----------------------------------------------------------
+
+
+def compare(chaos_runs, stryker_runs):
+    result = {"counts": True}
+    for name, runs, ident in (("chaos", chaos_runs, change_id), ("stryker", stryker_runs, stryker_id)):
+        tool = shared.summarize_tool(runs)
+        result[name] = tool
+        result["counts"] &= bool(runs) and not any(run["problems"] for run in runs)
+        tool["differences"] = differences([r["mutants"] for r in runs if "mutants" in r], ident)
+        if tool["middle"]:
+            tool["per_mutant"] = shared.per_mutant(tool["middle_seconds"], tool["middle"]["counts"]["tested"])
+    chaos, stryker = result["chaos"]["middle"], result["stryker"]["middle"]
+    if chaos and stryker:
+        result["groups"] = line_groups(stryker["mutants"], chaos["mutants"])
+        result["time_of_chaos_to_stryker"] = chaos["seconds"] / stryker["seconds"]
+    return result
+
+
+def mutant_line(m):
+    seconds = f", {m['seconds']:.2f}s" if m.get("seconds") is not None else ""
+    static = ", runs while the file loads" if m.get("static") else ""
+    return f"{m['mutator']}: {m['original'][:120]}  ->  {m['replacement'][:120]}  ({m['verdict']}{seconds}{static})"
+
+
+TITLES = (
+    ("only_stryker", "Only Stryker has a survivor"),
+    ("both", "Both have a survivor"),
+    ("only_chaos", "Only Chaos has a survivor"),
+)
+
+
+def render(header, result, chaos_runs, stryker_runs):
+    out = ["Comparison of Chaos and Stryker", *(f"  {k}: {v}" for k, v in header.items()), ""]
+    add = out.append
+    if not result["counts"]:
+        problems = []
+        for name, runs in (("Chaos", chaos_runs), ("Stryker", stryker_runs)):
+            for number, run in enumerate(runs, 1):
+                problems += [f"  {name} run {number}: {p}" for p in run["problems"]]
+        if result.get("incomplete"):
+            problems.append(f"  incomplete: {result['incomplete']}")
+        shared.banner(out, ["THIS RESULT DOES NOT COUNT. Problems:", *problems])
+    for name in ("chaos", "stryker"):
+        tool = result[name]
+        add(name.capitalize())
+        times = ", ".join(map(shared.fmt_seconds, tool["seconds_per_run"]))
+        add(f"  total time per run: {times}, middle {shared.fmt_seconds(tool['middle_seconds'])}")
+        if not tool["middle"]:
+            add("")
+            continue
+        counts = tool["middle"]["counts"]
+        add(f"  mutants: {counts['mutants']}, tested: {counts['tested']}, per tested mutant: {shared.fmt_seconds(tool['per_mutant'])}")
+        add(
+            f"  caught: {counts['caught']} (timed out: {counts['timed_out']}), survived: "
+            f"{counts['survived']} (not reached by a test: {counts['not_reached']}), no verdict: {counts['other'] or 'none'}"
+        )
+        for reason in counts.get("skipped_reasons", []):
+            add(f"    {reason['count']} x {reason['kind']}: {reason['reason']}")
+        add(f"  mutants with another verdict in another run: {len(tool['differences'])}")
+        for each in tool["differences"]:
+            add(f"    {' '.join(map(str, each['mutant']))}: {' / '.join(each['verdicts'])}")
+        add("")
+    groups = result.get("groups")
+    if not groups:
+        return "\n".join(out) + "\n"
+    add(f"Chaos took {result['time_of_chaos_to_stryker']:.2f} times as long as Stryker (middle runs)")
+    add("")
+    add("Lines with a mutant that survived or that no test reached, from the middle runs.")
+    add("A mutant counts for the line it starts on.")
+    chaos, stryker = result["chaos"]["middle"]["mutants"], result["stryker"]["middle"]["mutants"]
+    for group, title in TITLES:
+        add("")
+        add(f"{title}: {len(groups[group])} lines")
+        for line in groups[group]:
+            add(f"  line {line}")
+            for m in (m for m in stryker if m["line"] == line):
+                if group != "only_chaos" or m["verdict"] not in CAUGHT:
+                    add(f"    Stryker {mutant_line(m)}")
+                if group == "only_stryker" and m["verdict"] not in CAUGHT:
+                    missed, others = inside(m, chaos)
+                    if others:
+                        add(f"      on the other lines in it, Chaos has {others} mutants that did not survive")
+                    for other in missed:
+                        add(f"      on line {other['line']} in it, Chaos {mutant_line(other)}")
+            for m in (m for m in chaos if m["line"] == line):
+                if group == "only_stryker" or "caught" not in m["verdict"]:
+                    add(f"    Chaos {mutant_line(m)}")
+            alone = result.get("line_probes", {}).get(line)
+            if alone and "error" in alone:
+                add(f"    Chaos on this line alone: {alone['error']}")
+            elif alone:
+                said = ", ".join(f"{alone[k]} {k.replace('_', ' ')}" for k in ("killed", "timed_out", "survived", "not_reached", "skipped"))
+                add(f"    Chaos on this line alone: {said}")
+    return "\n".join(out) + "\n"
+
+
+def write_results(base, header, result, chaos_runs, stryker_runs):
+    text = render(header, result, chaos_runs, stryker_runs)
+    with open(base + ".txt", "w") as f:
+        f.write(text)
+    with open(base + ".json", "w") as f:
+        runs = {"chaos_runs": chaos_runs, "stryker_runs": stryker_runs}
+        slim = {**result, **{k: {a: b for a, b in result[k].items() if a != "middle"} for k in ("chaos", "stryker")}}
+        json.dump({"header": header, **slim, **runs}, f, indent=1)
+        f.write("\n")
+    return text
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("project", help="the project folder, never written to")
+    parser.add_argument("file", help="the audited file, relative to the project folder")
+    parser.add_argument("--tests", nargs="+", required=True, help="test files, relative to the project folder")
+    parser.add_argument("--keep-every", type=int, default=1, metavar="N", help="keep test functions 1, N+1, 2N+1 and so on in each test file, in the copies only (default 1, all)")
+    parser.add_argument("--runs", type=int, default=3, help="runs per tool (default 3)")
+    parser.add_argument("--workers", type=int, default=2, help="workers of each tool (default 2)")
+    parser.add_argument("--vitest-config", help="the config file of vitest, relative to the package of the file")
+    parser.add_argument("--chaos", required=True, help="the Chaos binary (a release build)")
+    parser.add_argument("--out", required=True, help="folder for the results")
+    parser.add_argument("--tmp-base", default="/tmp", help="where the short temporary folder goes (default /tmp)")
+    args = parser.parse_args(argv)
+    for name in ("runs", "keep_every", "workers"):
+        if getattr(args, name) < 1:
+            parser.error(f"--{name.replace('_', '-')} must be 1 or more")
+    args.project = os.path.realpath(args.project)
+    args.chaos = os.path.abspath(args.chaos)
+    args.out = os.path.abspath(args.out)
+    args.file = os.path.normpath(args.file)
+    args.tests = list(dict.fromkeys(os.path.normpath(test) for test in args.tests))
+    for each in [args.file, *args.tests]:
+        if os.path.isabs(each) or each.startswith(".."):
+            parser.error(f"{each} is not relative to the project folder")
+        if not os.path.isfile(os.path.join(args.project, each)):
+            parser.error(f"{each} is no file in {args.project}")
+    if len(os.path.realpath(args.tmp_base)) > shared.MAX_TMP_BASE:
+        parser.error(f"--tmp-base is longer than {shared.MAX_TMP_BASE} characters, Chaos's socket path would be too long")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if not os.access(args.chaos, os.X_OK):
+        raise SetupError(f"{args.chaos} is not a program")
+    # SIGTERM ends the comparison the same way Ctrl-C does, so the copies are deleted.
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    args.use_git = shared.is_git_project(args.project)
+    work = tempfile.mkdtemp(prefix="cmp", dir=os.path.realpath(args.tmp_base))
+    try:
+        return run_all(args, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run_all(args, work):
+    selection = thin(args, args.project, write=False) if args.keep_every > 1 else {}
+    copies = Copies(args, work)
+    header = {
+        "file": args.file,
+        "tests": " ".join(args.tests),
+        "runs per tool": args.runs,
+        "workers of each tool": args.workers,
+        "chaos": shared.tool_version(args.chaos),
+        "stryker": STRYKER,
+        "vitest": copies.vitest,
+        "test files taken from the copy of Stryker": copies.removed,
+        "copy": "git ls-files and the installed packages" if args.use_git else "whole folder without caches",
+        "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        **shared.selection_header(args.keep_every, selection),
+    }
+    os.makedirs(args.out, exist_ok=True)
+    keep = f"-keep{args.keep_every}" if args.keep_every > 1 else ""
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = os.path.join(args.out, f"compare-{os.path.basename(args.file)}{keep}-{stamp}")
+    runs = {"chaos": [], "stryker": []}
+    try:
+        for number in range(1, args.runs + 1):
+            for name, run in (("chaos", run_chaos), ("stryker", run_stryker)):
+                print(f"run {number} of {args.runs}: {name}", file=sys.stderr, flush=True)
+                runs[name].append(run(args, copies))
+    except BaseException as error:
+        result = compare(*runs.values())
+        result.update(counts=False, incomplete=type(error).__name__)
+        write_results(base, header, result, *runs.values())
+        raise
+    result = compare(*runs.values())
+    # The result is on disk before the extra runs start, so a failing one cannot cost it.
+    write_results(base, header, result, *runs.values())
+    result["line_probes"] = {
+        line: shared.guarded_probe(lambda line=line: probe(args, copies, line))
+        for line in result.get("groups", {}).get("only_stryker", [])
+    }
+    sys.stdout.write(write_results(base, header, result, *runs.values()))
+    print(f"written: {base}.txt and {base}.json", file=sys.stderr)
+    return 0 if result["counts"] else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SetupError as error:
+        print(f"compare_typescript: {error}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("compare_typescript: interrupted, the copies are removed", file=sys.stderr)
+        sys.exit(130)
