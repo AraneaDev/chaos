@@ -291,8 +291,24 @@ function isLink(node) {
   return node.type.startsWith('Optional') || (node.type === 'TSNonNullExpression' && isLink(node.expression))
 }
 
+/** The text of a tree. The printer leaves out brackets that the tree does not need, and then
+ * `(a < b) > (c)` would be read as a call with a type. */
 function print(node) {
-  return generate(node, { comments: false }).code
+  const open = []
+  walk(node, (each, parent, key, index) => {
+    if (parent && each.type === 'BinaryExpression' && each.operator.startsWith('<')) {
+      const [holder, at] = index === undefined ? [parent, key] : [parent[key], index]
+      open.push({ holder, at, each })
+    }
+  })
+  for (const { holder, at, each } of open) {
+    holder[at] = { type: 'ParenthesizedExpression', expression: each }
+  }
+  try {
+    return generate(node, { comments: false }).code
+  } finally {
+    for (const { holder, at, each } of open) holder[at] = each
+  }
 }
 
 // --- The changes ---------------------------------------------------------------------------
@@ -369,7 +385,8 @@ function exception(file, part, mutant, node) {
     return 'another text of the same shape in what was empty'
   }
   const parent = file.places.get(keyOf(mutant.original))?.parent
-  if (parent?.type === 'ExportSpecifier' && node.type === 'StringLiteral') {
+  const names = ['ExportSpecifier', 'ExportNamespaceSpecifier']
+  if (names.includes(parent?.type) && node.type === 'StringLiteral') {
     return 'the name of an export, with which Stryker stops on the whole file'
   }
   return null

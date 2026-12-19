@@ -83,6 +83,15 @@ class Gaps(unittest.TestCase):
         ]:
             self.assertEqual(self.missing(source, *made), [], source)
 
+    def test_a_comparison_in_brackets_is_no_call_with_a_type(self):
+        for name in ("a.ts", "a.tsx", "a.js"):
+            source = "x = (a >= 1) > ((b) => c);"
+            made = [("a >= 1", "a < 1"), ("a >= 1", "a > 1"), ("(b) => c", "() => undefined")]
+            made += [("(a >= 1) > ((b) => c)", f"(a >= 1) {sign} ((b) => c)") for sign in (">=", "<=")]
+            made += [(whole, value) for whole in ("(a >= 1) > ((b) => c)", "a >= 1") for value in ("true", "false")]
+            self.assertEqual(self.missing(source, *made, name=name), [], name)
+            self.assertEqual(self.missing(source, *made[1:], name=name), ["a < 1"], name)
+
     def test_other_programs_are_not_the_same(self):
         self.assertEqual(self.missing("x = a - b - c;", ("a - b - c", "a - (b + c)"), ("a - b", "a + b")), ["a - b + c"])
         self.assertEqual(self.missing("x = -a;", ("-a", "a")), ["+a"])
@@ -172,7 +181,14 @@ class Gaps(unittest.TestCase):
         answer = self.compare("const a = 1; export { a as 'b' };")
         self.assertEqual(answer["counts"], {kind: 1})
         self.assertEqual(answer["gaps"], [])
-        for source in ["const a = 'b'; export { a };", "export const a = 'b';", "export default f('b');"]:
+        answer = self.compare("export * as 'a' from 'b';")
+        self.assertEqual((answer["counts"], answer["gaps"]), ({kind: 1}, []))
+        for source in [
+            "const a = 'b'; export { a };",
+            "export const a = 'b';",
+            "export default f('b');",
+            "export * as a from 'b'; f('c');",
+        ]:
             self.assertEqual(self.missing(source), ['""'], source)
 
     def test_what_chaos_says_it_leaves_out_is_counted_by_its_reason(self):
