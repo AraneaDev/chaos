@@ -870,3 +870,41 @@ export default function () {
     assert_eq!(of("a + b", "a - b"), 'K');
     assert_eq!(of("amount > 100", "amount >= 100"), 'S');
 }
+
+/// A test that waits for what never comes fails after the time that the project gives it, which
+/// can be long. Its usual time is the limit, also when each mutant has a new session, and not
+/// the time of the whole first run.
+#[tokio::test]
+async fn the_limit_of_a_mutant_has_nothing_to_do_with_other_tests() {
+    let tests = r#"
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("waits", async () => {
+  const sum = total(1, 2);
+  if (sum !== 3) await new Promise(() => {});
+  expect(sum).toBe(3);
+}, 10000);
+"#;
+    let slow = r#"
+import { expect, test } from "vitest";
+import { discount } from "../src/price";
+test("slow", async () => {
+  await new Promise((ok) => setTimeout(ok, 12000));
+  expect(discount(200)).toBe(190);
+}, 60000);
+"#;
+    let files = [
+        ("tests/a.test.ts", tests),
+        ("tests/b.test.ts", slow),
+        ("setup.mjs", "export default function () {}\n"),
+        (
+            "vitest.config.mjs",
+            "export default { test: { globalSetup: ['./setup.mjs'] } };\n",
+        ),
+    ];
+    let mut world = World::new(5, &files).await.only(&[("a + b", "a - b")]);
+    world.settings.workers = Some(1);
+    let results = world.audit().await.unwrap();
+    let outcome = world.outcome(&results, "a + b", "a - b");
+    assert_eq!(letter(outcome), 'T', "{outcome:?}");
+}

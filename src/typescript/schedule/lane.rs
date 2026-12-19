@@ -207,7 +207,8 @@ impl<'a> Lane<'a> {
         };
         let files: HashSet<&PathBuf> = job.tests.iter().map(|id| &id.file).collect();
         let is_compiled = files.iter().all(|file| open.compiled.contains(*file));
-        let limit = if is_compiled {
+        // In a new session everything has to be compiled each time, so the limit counts on it.
+        let limit = if is_compiled || job.place != Where::Open {
             job.limit
         } else {
             // The first run had to read and compile everything too.

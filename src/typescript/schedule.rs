@@ -490,6 +490,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             if matches!(ran.end, JobEnd::Failed { .. }) && job.place == Where::Open {
                 // The session can be broken in a way that another one is not.
                 job.place = Where::New;
+                job.limit += self.work.first_took();
                 ran = lane.run(job).await?;
             }
             if matches!(Said::of(&ran.end), Said::Noticed(_)) {
