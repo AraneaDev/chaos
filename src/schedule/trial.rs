@@ -2,9 +2,9 @@
 //! every decision can be tested without pytest.
 
 use super::reason;
-use super::signals::{Judge, Verdict};
+use super::signals::{Judge, MOST_RERUNS, Verdict};
 use crate::mutant::Outcome;
-use crate::python::session::{JobResult, TestResult, Unfinished};
+use crate::python::session::{JobResult, Signal, TestResult, Unfinished};
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -35,11 +35,11 @@ pub enum Ended {
     TimedOut(Option<Unfinished>),
     /// It could not be run. With the signal that ended pytest itself, when that was why.
     Failed {
-        signal: Option<i32>,
+        signal: Option<Signal>,
     },
     /// A signal ended it, and nobody knows whether the tests or the machine sent that. See
     /// `signals.rs`.
-    Stopped(i32),
+    Stopped(Signal),
 }
 
 impl Ended {
@@ -53,7 +53,7 @@ impl Ended {
     }
 
     /// The signal that ended a process, as `Judge` takes it.
-    pub fn signal(&self) -> Option<i32> {
+    pub fn signal(&self) -> Option<Signal> {
         match self {
             Ended::Died(at) => at.signal,
             Ended::Failed { signal } => *signal,
@@ -126,14 +126,21 @@ impl Trial {
             lost,
             no_longer_reached: false,
             decided_by: None,
-            judge: Judge::of_a_mutant(),
+            judge: Judge::of_a_mutant(MOST_RERUNS),
         }
     }
 
     /// Leaves tests out. Only before the first job.
     pub fn keep_only(&mut self, keep: impl Fn(&str) -> bool) {
         let kept = self.tests.drain(..).filter(|t| keep(&t.test.id)).collect();
+        let reruns_left = *self.reruns_left();
         *self = Trial::new(kept, self.mutant, self.while_loading, self.lost);
+        *self.reruns_left() = reruns_left;
+    }
+
+    /// How often something of this mutant may still run again after a signal.
+    pub fn reruns_left(&mut self) -> &mut usize {
+        self.judge.reruns_left()
     }
 
     pub fn is_while_loading(&self) -> bool {
@@ -702,7 +709,7 @@ mod tests {
 
     fn stopped_by(signal: i32, finished: Vec<TestResult>) -> Ended {
         Ended::Died(Unfinished {
-            signal: Some(signal),
+            signal: Some(Signal::Number(signal)),
             ..after(finished)
         })
     }
@@ -763,7 +770,7 @@ mod tests {
     #[test]
     fn signal_to_pytest_is_judged_as_one_to_the_job() {
         let failed = || Ended::Failed {
-            signal: Some(libc::SIGKILL),
+            signal: Some(Signal::Number(libc::SIGKILL)),
         };
         let mut once = trial(&["a"]);
         once.record(failed());

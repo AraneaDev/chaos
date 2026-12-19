@@ -16,7 +16,7 @@ use crate::mutant::{Mutant, Outcome};
 use crate::project::Project;
 use crate::python::instrument::Instrumented;
 use crate::python::select::Selection;
-use crate::python::session::still_running;
+use crate::python::session::{Signal, still_running};
 use crate::sandbox::{PutBackError, Sandbox};
 use confirm::{ToConfirm, confirm};
 use first_run::first_run;
@@ -106,7 +106,7 @@ pub enum Failure {
     /// it: they pass on the original file.
     #[error("{}", stopped(*.signal, .test.as_deref()))]
     Stopped {
-        signal: i32,
+        signal: Signal,
         /// What ran then, `None` when the tests were being loaded or it is not known.
         test: Option<String>,
     },
@@ -136,25 +136,26 @@ pub enum Failure {
     Cancelled,
 }
 
-/// Only the two that a machine short of memory sends have a name.
-fn signal_name(signal: i32) -> String {
+/// How a process ended. Only the two signals that a machine short of memory sends have a name.
+fn end_by(signal: Signal) -> String {
     match signal {
-        libc::SIGTERM => format!("{signal} (SIGTERM)"),
-        libc::SIGKILL => format!("{signal} (SIGKILL)"),
-        _ => signal.to_string(),
+        Signal::Number(libc::SIGTERM) => "was stopped by signal 15 (SIGTERM)".to_string(),
+        Signal::Number(libc::SIGKILL) => "was stopped by signal 9 (SIGKILL)".to_string(),
+        Signal::Number(number) => format!("was stopped by signal {number}"),
+        Signal::Unknown => "ended, and it is not known how,".to_string(),
     }
 }
 
-fn stopped(signal: i32, test: Option<&str>) -> String {
+fn stopped(signal: Signal, test: Option<&str>) -> String {
     let what = match test {
         Some(test) => format!("ran {test}"),
         None => "loaded or ran the tests".to_string(),
     };
     format!(
-        "The test process was stopped by signal {} while it {what}. Nothing in the tests \
+        "The test process {} while it {what}. Nothing in the tests \
          explains that, and they pass on the original file. This often means the machine was \
          short of memory. Running the audit again can help",
-        signal_name(signal)
+        end_by(signal)
     )
 }
 
@@ -283,6 +284,7 @@ async fn audit<'a, P: Fn(Progress)>(
         .map(|&id| Task {
             id,
             while_loading: seen.loading.contains(&id),
+            reruns_left: signals::MOST_RERUNS,
         })
         .collect();
     let (lanes, one_worker_reason) =
@@ -445,6 +447,8 @@ impl<P: Fn(Progress)> Board<P> {
 
 /// Why a mutant has no outcome.
 pub(crate) mod reason {
+    use crate::python::session::Signal;
+
     pub const NO_TEST: &str = "no test that works by itself";
     pub const NO_RESULT: &str = "a test gave no result";
     pub const NO_JOB: &str = "its tests could not be started";
@@ -469,23 +473,33 @@ pub(crate) mod reason {
     pub const STOPPED_BY_KILL: &str = "its test process was stopped by signal 9 (SIGKILL), \
          which often means that the machine was short of memory";
 
+    pub const STOPPED_BY_UNKNOWN: &str = "its test process ended and it is not known how, which \
+         can mean that the machine was short of memory";
+
     /// For a mutant that has no outcome because of this signal, see `signals.rs`.
-    pub fn stopped(signal: i32) -> &'static str {
-        if signal == libc::SIGTERM {
-            STOPPED_BY_TERM
-        } else {
-            STOPPED_BY_KILL
+    pub fn stopped(signal: Signal) -> &'static str {
+        match signal {
+            Signal::Number(libc::SIGTERM) => STOPPED_BY_TERM,
+            Signal::Number(_) => STOPPED_BY_KILL,
+            Signal::Unknown => STOPPED_BY_UNKNOWN,
         }
     }
 
     /// The same for one that nothing has reached, when the other test files were stopped.
-    pub fn others_stopped(signal: i32) -> &'static str {
-        if signal == libc::SIGTERM {
-            "not reached by the tests that were run, and the others were stopped by signal 15 \
-             (SIGTERM)"
-        } else {
-            "not reached by the tests that were run, and the others were stopped by signal 9 \
-             (SIGKILL)"
+    pub fn others_stopped(signal: Signal) -> &'static str {
+        match signal {
+            Signal::Number(libc::SIGTERM) => {
+                "not reached by the tests that were run, and the others were stopped by signal 15 \
+                 (SIGTERM)"
+            }
+            Signal::Number(_) => {
+                "not reached by the tests that were run, and the others were stopped by signal 9 \
+                 (SIGKILL)"
+            }
+            Signal::Unknown => {
+                "not reached by the tests that were run, and it is not known how the process of \
+                 the others ended"
+            }
         }
     }
     pub const TIME_UP: &str = "the time limit was reached";

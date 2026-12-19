@@ -9,6 +9,7 @@ use chaos::project::Project;
 use chaos::python::find::{FindOptions, find_mutants};
 use chaos::python::instrument::{LeftOut, decode_source, instrument};
 use chaos::python::select::{Selection, select_tests};
+use chaos::python::session::Signal;
 use chaos::sandbox::Sandbox;
 use chaos::schedule::{Context, Failure, Progress, Results, test_mutants};
 use common::expected::{Rows, rows_of};
@@ -1097,6 +1098,19 @@ impl TheMachine {
         TheMachine(marks)
     }
 
+    /// How often the name that was called most was called, of those that begin with `begin`.
+    fn most_calls(&self, begin: &str) -> usize {
+        let mut calls = std::collections::HashMap::new();
+        for entry in fs::read_dir(self.0.path()).unwrap() {
+            let file = entry.unwrap().file_name().into_string().unwrap();
+            let (name, _) = file.rsplit_once('-').unwrap();
+            if name.starts_with(begin) {
+                *calls.entry(name.to_string()).or_insert(0) += 1;
+            }
+        }
+        calls.into_values().max().unwrap_or(0)
+    }
+
     /// How often `name` was called.
     fn calls(&self, name: &str) -> usize {
         let entries = fs::read_dir(self.0.path()).unwrap();
@@ -1212,7 +1226,7 @@ async fn signal_while_the_first_session_starts_does_not_end_the_audit() {
         matches!(
             failure,
             Failure::Stopped {
-                signal: 15,
+                signal: Signal::Number(15),
                 test: None
             }
         ),
@@ -1240,6 +1254,78 @@ fn noticed_after(extra: &str) -> (Sample, TheMachine) {
     sample.off = vec![Mutator::Return];
     let machine = TheMachine::of(&sample);
     (sample, machine)
+}
+
+/// The waiting process is held by SIGSTOP at the moment the session it forked is killed, so it
+/// tells late how that ended, or never.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn waiting_process_that_tells_late_makes_no_kill() {
+    let goes_on = "subprocess.Popen(['sh', '-c', f'sleep 0.8; kill -CONT {os.getppid()}'], \
+                   start_new_session=True)";
+    for after in [goes_on, "pass"] {
+        let (sample, machine) = loading_sample(&format!(
+            "import machine, os, price, subprocess\n\
+             parent = open(f'/proc/{{os.getppid()}}/cmdline').read()\n\
+             if price.LIMIT != 5:\n    \
+             if 'chaos_warm' in parent:\n        \
+             machine.stops('hold', [1], 19, os.getppid(), 0)\n        {after}\n    \
+             machine.stops('start', [1], 9)\n"
+        ));
+        let audit = audit_warm(&sample, WarmStart::Always).await;
+        assert!(machine.calls("hold") > 0, "no session was forked");
+        assert!(audit.all_are("survived"), "{after}: {:#?}", audit.words());
+        assert_eq!(machine.calls("start"), audit.mutants.len() + 1);
+        assert!(audit.took < Duration::from_secs(60), "{:?}", audit.took);
+    }
+}
+
+/// The same for pytest itself while it runs a job of a mutant.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn job_whose_pytest_ends_without_a_word_runs_again() {
+    let (sample, machine) = loading_sample("");
+    sample.write(
+        "tests/test_price.py",
+        "import machine, os, price\n\ndef test_limit():\n    \
+         pytest = os.getppid()\n    \
+         stat = open(f'/proc/{pytest}/stat').read()\n    \
+         warm = int(stat.rsplit(')', 1)[1].split()[1])\n    \
+         if price.LIMIT != 5 and 'chaos_warm' in open(f'/proc/{warm}/cmdline').read():\n        \
+         machine.stops('hold', [1], 19, warm, 0)\n        \
+         machine.stops('job', [1], 9, pytest, 30)\n    \
+         assert price.LIMIT\n",
+    );
+    let audit = audit_warm(&sample, WarmStart::Always).await;
+    assert!(machine.calls("job") > 0, "no session was forked");
+    assert!(audit.all_are("survived"), "{:#?}", audit.words());
+    assert!(audit.took < Duration::from_secs(60), "{:?}", audit.took);
+}
+
+/// Never the same signal twice in a row, so nothing is ever measured. A worker that is not the
+/// first gives the mutant to the first, and that one does not start to count again.
+#[tokio::test]
+async fn mutant_is_run_again_three_times_at_most_in_all_workers_together() {
+    let (mut sample, machine) = noticed_after(
+        "if not normal:\n        \
+         name = f'run-{total(1, 2)}-{total(7, 2)}'\n        \
+         machine.stops(name + 'a', range(1, 99, 2), 15)\n        \
+         machine.stops(name + 'b', range(99), 9)",
+    );
+    sample.every_change = true;
+    let audit = sample.audit_by("price.py", 2).await;
+    assert_eq!(audit.results().workers, 2);
+    let words = audit.words();
+    // Those that give 3 as well are not stopped.
+    let stopped = words.values().filter(|word| *word != "survived");
+    assert!(stopped.clone().count() > 3, "{words:#?}");
+    assert!(
+        stopped.into_iter().all(|word| word == "not measured"),
+        "{words:#?}"
+    );
+    // The first run and three more, and the one in the first worker.
+    let most = machine.most_calls("run-");
+    assert!((4..=5).contains(&most), "{most}");
 }
 
 #[tokio::test]
@@ -1350,7 +1436,7 @@ async fn test_that_the_machine_stops_in_the_first_run_is_not_blamed_on_chaos() {
     assert_eq!(
         failure,
         &Failure::Stopped {
-            signal: libc::SIGTERM,
+            signal: Signal::Number(libc::SIGTERM),
             test: Some("tests/test_price.py::test_stopped".to_string())
         }
     );
@@ -1384,7 +1470,7 @@ async fn machine_that_stops_the_run_of_all_tests_together_is_not_blamed_on_chaos
     assert_eq!(
         failure,
         &Failure::Stopped {
-            signal: libc::SIGTERM,
+            signal: Signal::Number(libc::SIGTERM),
             test: Some("tests/test_price.py::test_stopped".to_string())
         }
     );

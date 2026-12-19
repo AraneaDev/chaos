@@ -12,7 +12,7 @@ use super::lane::{Env, Halt, Lane, Open};
 use super::trial::{self, Ended, KnownTest};
 use super::{Board, Failure, Progress, reason};
 use crate::mutant::Outcome;
-use crate::python::session::Job;
+use crate::python::session::{Job, Signal};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -134,7 +134,7 @@ enum Checked {
     Passes,
     Fails,
     /// As `Ended::Stopped`.
-    Stopped(i32),
+    Stopped(Signal),
 }
 
 async fn passes_alone(lane: &mut Lane<'_>, test: String, millis: u64) -> Result<Checked, Halt> {

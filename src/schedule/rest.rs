@@ -8,6 +8,7 @@ use super::mutants::{Tested, in_own_session, in_shared_session};
 use super::trial::{Ended, Trial};
 use super::{Board, Failure, Progress, reason};
 use crate::mutant::Outcome;
+use crate::python::session::Signal;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -131,12 +132,12 @@ pub async fn try_rest<P: Fn(Progress)>(
                 } else {
                     reaching(&tried.tests, id)
                 };
-                let trial = Trial::new(tests, id, while_loading, seen.lost);
+                let mut trial = Trial::new(tests, id, while_loading, seen.lost);
                 board.begin(env, lane, &trial);
                 let tested = if while_loading {
-                    in_own_session(lane, id, trial).await
+                    in_own_session(lane, id, &mut trial).await
                 } else {
-                    in_shared_session(lane, id, trial).await
+                    in_shared_session(lane, id, &mut trial).await
                 };
                 let Tested { outcome, noticed } = match tested {
                     Ok(tested) => tested,
@@ -189,7 +190,7 @@ enum Untried {
     /// They took too long.
     TimedOut,
     /// As `Ended::Stopped`.
-    Stopped(i32),
+    Stopped(Signal),
 }
 
 /// Runs a file in one job. Only when that reaches one of `targets`, its tests run one by

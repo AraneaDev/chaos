@@ -7,7 +7,7 @@ use chaos::project::Project;
 use chaos::python::find::{FindOptions, find_mutants};
 use chaos::python::instrument::{Instrumented, instrument};
 use chaos::python::session::{
-    Job, JobEnd, JobResult, Session, SessionError, TestResult, Unfinished, Warm, WarmStart,
+    Job, JobEnd, JobResult, Session, SessionError, Signal, TestResult, Unfinished, Warm, WarmStart,
 };
 use chaos::sandbox::Sandbox;
 use std::collections::BTreeMap;
@@ -853,7 +853,7 @@ async fn pytest_that_a_signal_stops_while_it_loads_says_which_one() {
         else {
             panic!("an early end is expected");
         };
-        assert_eq!(signal, Some(number));
+        assert_eq!(signal, Some(Signal::Number(number)));
     }
 }
 
@@ -1324,7 +1324,10 @@ async fn job_whose_process_is_stopped_before_its_first_test_says_which_signal() 
         panic!("its process was stopped: {end:?}");
     };
     assert!(status.contains("SIGTERM"), "{status}");
-    assert_eq!((at.signal, at.finished.len()), (Some(libc::SIGTERM), 0));
+    assert_eq!(
+        (at.signal, at.finished.len()),
+        (Some(Signal::Number(libc::SIGTERM)), 0)
+    );
     session.close().await;
 }
 
@@ -2506,6 +2509,67 @@ async fn session_whose_waiting_process_is_killed_at_the_start_is_not_forked() {
         Err(SessionError::NotForked(_)) => {}
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("a session that starts ends with its waiting process"),
+    }
+    let _ = warm.close_or_stop(&CancellationToken::new()).await;
+}
+
+/// Only the waiting process can say how a session forked from it ended, and here it is held by
+/// SIGSTOP at that moment.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn signal_that_the_waiting_process_tells_late_or_never_is_not_lost() {
+    for late in [true, false] {
+        let world = Files::basic().world();
+        let warm = world.warm().await;
+        let (files, stop) = ([PathBuf::from("tests")], CancellationToken::new());
+        let (project, sandbox, file) = (&world.project, &world.sandbox, &world.instrumented);
+        let waiting = warm.pid();
+        // SAFETY: plain system calls on processes this test has started.
+        let kill = |pid| unsafe {
+            assert_eq!(libc::kill(waiting, libc::SIGSTOP), 0);
+            assert_eq!(libc::kill(pid, libc::SIGKILL), 0);
+        };
+        let go_on = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            if late {
+                // SAFETY: as above.
+                unsafe { libc::kill(waiting, libc::SIGCONT) };
+            }
+        });
+        let start = (&files[..], 0);
+        let forked = Session::fork_and_tell(&warm, project, sandbox, file, start, stop, kill);
+        let forked = tokio::time::timeout(Duration::from_secs(20), forked).await;
+        match forked.expect("it waits for a process that does not react") {
+            Err(SessionError::Ended { signal, .. }) if late => {
+                assert_eq!(signal, Some(Signal::Number(libc::SIGKILL)));
+            }
+            Err(SessionError::NotForked(_)) if !late => {}
+            Err(other) => panic!("{late}: {other:?}"),
+            Ok(_) => panic!("it was killed"),
+        }
+        go_on.join().unwrap();
+        warm.close_or_stop(&CancellationToken::new()).await.unwrap();
+        assert!(!alive(waiting));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn waiting_process_that_does_not_react_forks_nothing() {
+    let world = Files::basic().world();
+    let warm = world.warm().await;
+    // SAFETY: a plain system call on a process this test has started.
+    assert_eq!(unsafe { libc::kill(warm.pid(), libc::SIGSTOP) }, 0);
+    let (files, stop) = ([PathBuf::from("tests")], CancellationToken::new());
+    let (project, sandbox, file) = (&world.project, &world.sandbox, &world.instrumented);
+    let forked = Session::fork_and_tell(&warm, project, sandbox, file, (&files, 0), stop, |_| {
+        panic!("nothing was forked")
+    });
+    let forked = tokio::time::timeout(Duration::from_secs(20), forked).await;
+    match forked.expect("it waits for a process that does not react") {
+        Err(SessionError::NotForked(_)) => {}
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("nothing can fork it"),
     }
     let _ = warm.close_or_stop(&CancellationToken::new()).await;
 }

@@ -10,6 +10,7 @@ use super::{Board, Failure, Progress, reason};
 use crate::limits::{must_stop_one, worker_count};
 use crate::mutant::Outcome;
 use crate::python::instrument::{Instrumented, instrument_again};
+use crate::python::session::Signal;
 use crate::sandbox::{Made, Sandbox};
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -30,6 +31,9 @@ const STOPPED_BY_TERM: &str = "the tests were stopped by signal 15 (SIGTERM) whe
 const STOPPED_BY_KILL: &str = "the tests were stopped by signal 9 (SIGKILL) when they ran side \
      by side, which often means that the machine was short of memory";
 
+const STOPPED_BY_UNKNOWN: &str = "the tests ended when they ran side by side and it is not known \
+     how, which can mean that the machine was short of memory";
+
 /// The extra copies of the project, each with the file that was made for it.
 pub type Copies = OnceLock<Vec<(Sandbox, Instrumented)>>;
 
@@ -39,6 +43,8 @@ pub struct Task {
     pub id: u32,
     /// It is reached while the project loads, so it needs a session of its own.
     pub while_loading: bool,
+    /// How often something of it may run again after a signal, in all lanes together.
+    pub reruns_left: usize,
 }
 
 impl Task {
@@ -48,7 +54,9 @@ impl Task {
         } else {
             seen.tests_for(self.id)
         };
-        Trial::new(tests, self.id, self.while_loading, seen.lost)
+        let mut trial = Trial::new(tests, self.id, self.while_loading, seen.lost);
+        *trial.reruns_left() = self.reruns_left;
+        trial
     }
 }
 
@@ -200,7 +208,8 @@ async fn why_not_side_by_side<'a>(
                 let failed = result.tests.into_iter().filter(|test| !test.passed);
                 Ok(Ok(failed.map(|test| test.id).collect::<Vec<_>>()))
             }
-            Ok(Ended::Stopped(libc::SIGTERM)) => Ok(Err(STOPPED_BY_TERM)),
+            Ok(Ended::Stopped(Signal::Number(libc::SIGTERM))) => Ok(Err(STOPPED_BY_TERM)),
+            Ok(Ended::Stopped(Signal::Unknown)) => Ok(Err(STOPPED_BY_UNKNOWN)),
             Ok(Ended::Stopped(_)) => Ok(Err(STOPPED_BY_KILL)),
             Ok(_) | Err(Halt::Deadline | Halt::Memory) => Ok(Err(TESTS_CLASH)),
             Err(Halt::Failed(failure)) => Err(failure),
@@ -280,17 +289,18 @@ async fn test<P: Fn(Progress)>(
     lane: &mut Lane<'_>,
     seen: &Seen,
     board: &Board<P>,
-    task: Task,
+    mut task: Task,
     last: bool,
 ) -> Result<Option<Task>, Failure> {
-    let trial = task.trial(seen);
+    let mut trial = task.trial(seen);
     board.begin(env, lane, &trial);
     lane.begin();
     let tested = if task.while_loading {
-        in_own_session(lane, task.id, trial).await
+        in_own_session(lane, task.id, &mut trial).await
     } else {
-        in_shared_session(lane, task.id, trial).await
+        in_shared_session(lane, task.id, &mut trial).await
     };
+    task.reruns_left = *trial.reruns_left();
     board.end(lane);
     let load = lane.under_load();
     let not_run = |reason| Tested {
@@ -317,7 +327,11 @@ fn can_differ(outcome: &Outcome, lane: usize, load: UnderLoad) -> bool {
         // Its session may be broken in a way that the one of the first lane is not.
         Outcome::NotMeasured {
             reason:
-                reason::NO_JOB | reason::NO_SESSION | reason::STOPPED_BY_TERM | reason::STOPPED_BY_KILL,
+                reason::NO_JOB
+                | reason::NO_SESSION
+                | reason::STOPPED_BY_TERM
+                | reason::STOPPED_BY_KILL
+                | reason::STOPPED_BY_UNKNOWN,
         } => load.others_ran || lane > 0,
         Outcome::TimedOut => load.others_ran,
         _ => load.others_ran && load.too_slow,

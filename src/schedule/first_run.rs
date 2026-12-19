@@ -7,7 +7,7 @@ use super::trial::{self, Candidate, Ended, KnownTest};
 use super::{Failure, reason};
 use crate::mutant::Outcome;
 use crate::python::instrument::Instrumented;
-use crate::python::session::{Job, JobResult};
+use crate::python::session::{Job, JobResult, Signal};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -50,7 +50,7 @@ pub struct Seen {
     /// Files that pytest cannot load, after a fallback.
     pub files_skipped: usize,
     /// Tests whose process, or pytest, was stopped by a signal twice, and which one.
-    stopped: BTreeMap<String, i32>,
+    stopped: BTreeMap<String, Signal>,
     all_rings_ran: bool,
 }
 
@@ -130,7 +130,7 @@ pub enum Alone {
         reached: Vec<u32>,
     },
     /// As `Ended::Stopped`.
-    Stopped(i32),
+    Stopped(Signal),
     TimedOut,
 }
 
@@ -393,7 +393,7 @@ async fn blame_loading(
     files: &[PathBuf],
     names: Vec<String>,
     text: String,
-    signal: Option<i32>,
+    signal: Option<Signal>,
 ) -> Failure {
     lane.close().await;
     let source = unchanged(env.ctx.source);
@@ -450,7 +450,7 @@ async fn blame(
     lane: &mut Lane<'_>,
     failing: Vec<String>,
     all: &[String],
-    stopped: Option<(Option<String>, i32)>,
+    stopped: Option<(Option<String>, Signal)>,
 ) -> Failure {
     // The unchanged file takes the place of the one this session reads.
     lane.close().await;

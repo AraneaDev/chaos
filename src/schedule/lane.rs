@@ -7,7 +7,7 @@ use super::{Context, Failure};
 use crate::limits::{Process, Slot, Starved, Waiting, Watch};
 use crate::python::instrument::Instrumented;
 use crate::python::session::{
-    Job, JobEnd, LEFT_FILES, Pending, Session, SessionError, Warm, WarmStart, unusable,
+    Job, JobEnd, LEFT_FILES, Pending, Session, SessionError, Signal, Warm, WarmStart, unusable,
 };
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use std::path::{Path, PathBuf};
@@ -160,10 +160,10 @@ pub enum Start {
     Broken {
         text: String,
         places: Vec<String>,
-        signal: Option<i32>,
+        signal: Option<Signal>,
     },
     /// As `Ended::Stopped`.
-    Stopped(i32),
+    Stopped(Signal),
     TimedOut,
     /// Not the fault of the project.
     Failed(String),
@@ -179,10 +179,10 @@ pub enum Open {
     Broken {
         text: String,
         places: Vec<String>,
-        signal: Option<i32>,
+        signal: Option<Signal>,
     },
     /// As `Ended::Stopped`.
-    Stopped(i32),
+    Stopped(Signal),
     TimedOut,
 }
 
@@ -324,15 +324,17 @@ impl<'a> Lane<'a> {
     /// Starts a session in the project as it was copied, in place of the one that is open.
     /// With `forked`, the waiting process of this lane forks it; when it cannot, the audit
     /// goes on without waiting processes and this one is started anew. A start that a signal
-    /// ended is judged as `signals.rs` says, and each try may take `limit`.
+    /// ended is judged as `signals.rs` says, and each try may take `limit`. Another try takes
+    /// one of `reruns_left`.
     async fn start(
         &mut self,
         files: &[PathBuf],
         active: u32,
         limit: Duration,
         forked: bool,
+        reruns_left: &mut usize,
     ) -> Result<(Start, Duration), Halt> {
-        let mut judge = Judge::of_one_step();
+        let mut judge = Judge::of_a_start(*reruns_left);
         loop {
             let (start, took) = self.start_once(files, active, limit, forked).await?;
             let Start::Broken { signal, .. } = &start else {
@@ -340,7 +342,7 @@ impl<'a> Lane<'a> {
             };
             match judge.judge(*signal) {
                 Verdict::Stands => return Ok((start, took)),
-                Verdict::RunAgain => {}
+                Verdict::RunAgain => *reruns_left -= 1,
                 Verdict::NotMeasured { signal } => return Ok((Start::Stopped(signal), took)),
             }
         }
@@ -453,7 +455,7 @@ impl<'a> Lane<'a> {
         let mut skipped = Vec::new();
         loop {
             let limit = limit.saturating_sub(began.elapsed());
-            let (start, took) = self.start(&kept, 0, limit, false).await?;
+            let (start, took) = self.start(&kept, 0, limit, false, &mut 1).await?;
             let (text, places, signal) = match start {
                 Start::Ready => {
                     if let Some(opened) = &self.session {
@@ -529,17 +531,25 @@ impl<'a> Lane<'a> {
 
     /// Starts a session of its own for a mutant, on the files of this lane. These have
     /// loaded with nothing active.
-    pub async fn start_own(&mut self, mutant: u32, limit: Duration) -> Result<Start, Halt> {
+    pub async fn start_own(
+        &mut self,
+        mutant: u32,
+        limit: Duration,
+        reruns_left: &mut usize,
+    ) -> Result<Start, Halt> {
         let files = self.files.clone();
         let forked = self.has_warm().await?;
-        Ok(self.start(&files, mutant, limit, forked).await?.0)
+        Ok(self
+            .start(&files, mutant, limit, forked, reruns_left)
+            .await?
+            .0)
     }
 
     /// As `start_own`, forked from the waiting process of this lane, which must be there.
     pub async fn start_forked(&mut self, mutant: u32) -> Result<Start, Halt> {
         let files = self.files.clone();
         let limit = self.start_limit();
-        Ok(self.start(&files, mutant, limit, true).await?.0)
+        Ok(self.start(&files, mutant, limit, true, &mut 1).await?.0)
     }
 
     /// Whether this lane has a waiting process to fork from. Only once the check has
@@ -685,9 +695,17 @@ impl<'a> Lane<'a> {
 
     /// Runs a job in the own session of its mutant, which is started again when it is not
     /// open.
-    pub async fn run_in_own(&mut self, job: Job, limit: Duration) -> Result<Ended, Halt> {
+    pub async fn run_in_own(
+        &mut self,
+        job: Job,
+        limit: Duration,
+        reruns_left: &mut usize,
+    ) -> Result<Ended, Halt> {
         if !self.has_open(job.active) {
-            match self.start_own(job.active, self.start_limit()).await? {
+            match self
+                .start_own(job.active, self.start_limit(), reruns_left)
+                .await?
+            {
                 Start::Ready => {}
                 Start::Stopped(signal) => return Ok(Ended::Stopped(signal)),
                 // As in `run`.
@@ -737,12 +755,18 @@ impl<'a> Lane<'a> {
                 Ended::Done(result)
             }
             JobEnd::Died { at, .. } => Ended::Died(at),
-            JobEnd::Failed { .. } => Ended::Failed {
-                signal: match &mut self.session {
+            JobEnd::Failed { .. } => {
+                let signal = match &mut self.session {
                     Some(opened) if opened.session.ended() => opened.session.stopped_by().await,
                     _ => None,
-                },
-            },
+                };
+                if signal == Some(Signal::Unknown) {
+                    // The waiting process is gone or does not react.
+                    self.env.warm.turn_off(Some(why::NOT_FORKED));
+                    self.close_warm().await;
+                }
+                Ended::Failed { signal }
+            }
             JobEnd::Stopped { at } => match run.halt {
                 Some(halt) => return Err(halt),
                 None => Ended::TimedOut(at),
