@@ -4,9 +4,10 @@
 //! The runner comes from the project's `node_modules`, as pytest comes from its virtual
 //! environment. Node never does: a project must not decide which program Chaos starts.
 
+use super::scripts::{Config, Start, starts};
 use crate::config::{Settings, load_user_node};
-use crate::project::{Project, SetupError, ask};
-use serde_json::Value;
+use crate::project::{Project, SetupError, WideFolders, ask};
+use serde_json::{Map, Value};
 use std::ffi::OsString;
 use std::fmt;
 use std::io::Read;
@@ -22,7 +23,7 @@ pub enum RunnerKind {
 }
 
 impl RunnerKind {
-    const ALL: [RunnerKind; 2] = [RunnerKind::Vitest, RunnerKind::Jest];
+    pub(super) const ALL: [RunnerKind; 2] = [RunnerKind::Vitest, RunnerKind::Jest];
 
     /// The name of its package and of its command.
     pub fn name(self) -> &'static str {
@@ -141,23 +142,89 @@ fn find_runner_with(
     let packages = packages_around(project)?;
     let (package, kind) = choose(project, &packages, settings.runner)?;
     let version = installed_version(project, package, kind)?;
-    let config = match package.script_config(kind) {
-        Some(named) if !named.starts_with(&project.copy_root) => {
-            return Err(SetupError::RunnerConfigOutside {
-                config: named,
-                folder: project.copy_root.clone(),
-            });
-        }
-        Some(named) if named.is_file() => Some(named),
-        _ => package.config(kind),
-    };
+    let config = config_file(project, package, kind, settings)?;
     Ok(Runner {
         kind,
         version,
         config,
         package_root: package.folder.clone(),
-        node: find_node(&project.copy_root, node, timeout)?,
+        node: find_node(&project_folders(&project.copy_root), node, timeout)?,
     })
+}
+
+/// The config file that the tests run with: the one that is set, else the one that the
+/// `test` script names, else the one that the runner finds by itself. One that is named and
+/// cannot be used is an error, since with another one other tests would run.
+fn config_file(
+    project: &Project,
+    package: &Package,
+    kind: RunnerKind,
+    settings: &Settings,
+) -> Result<Option<PathBuf>, SetupError> {
+    let settings_file = project.root.join("chaos.toml");
+    if let Some(set) = &settings.runner_config {
+        let config = without_dots(&project.root.join(set));
+        if !config.starts_with(&project.copy_root) || !config.is_file() {
+            return Err(SetupError::InvalidValue {
+                file: settings_file,
+                key: "runner_config",
+                allowed: format!(
+                    "a file inside {} (got `{}`)",
+                    project.copy_root.display(),
+                    set.display()
+                ),
+            });
+        }
+        return Ok(Some(config));
+    }
+    let mut found: Vec<Option<PathBuf>> = vec![];
+    for start in package.test_starts() {
+        if start.kind != kind {
+            continue;
+        }
+        let problem = |problem: String| SetupError::RunnerConfig {
+            script: start.script.clone(),
+            file: package.folder.join("package.json"),
+            problem,
+            settings: settings_file.clone(),
+        };
+        let config = match &start.config {
+            Config::Found => package.config(kind),
+            Config::File(named) => {
+                let config = without_dots(&package.folder.join(named));
+                let shown = config.display();
+                if !config.starts_with(&project.copy_root) {
+                    let top = project.copy_root.display();
+                    return Err(problem(format!(
+                        "names the config file {shown}, which is not inside {top}, the folder that Chaos copies."
+                    )));
+                }
+                if !config.is_file() {
+                    return Err(problem(format!(
+                        "names the config file {shown}, which does not exist."
+                    )));
+                }
+                Some(config)
+            }
+            Config::Inline => {
+                return Err(problem(format!(
+                    "gives {kind} its settings as JSON, which Chaos does not support. Put them in a file."
+                )));
+            }
+            Config::Unclear(why) => {
+                return Err(problem(format!(
+                    "does not tell Chaos which config file the tests use, because {why}."
+                )));
+            }
+        };
+        if found.first().is_some_and(|first| *first != config) {
+            return Err(problem(format!(
+                "is one of several commands that start {kind} with different config files."
+            )));
+        }
+        found.push(config);
+    }
+    Ok(found.pop().unwrap_or_else(|| package.config(kind)))
 }
 
 /// A folder with a `package.json`.
@@ -238,50 +305,27 @@ pub(crate) fn read_package_json(folder: &Path) -> Result<Option<Value>, SetupErr
 }
 
 impl Package {
-    /// The runner that the `test` script starts, or the scripts named `test:...` when that
-    /// one starts none itself.
+    fn scripts(&self) -> Option<&Map<String, Value>> {
+        self.json.get("scripts").and_then(Value::as_object)
+    }
+
+    /// What the `test` script starts, also through other scripts.
+    fn test_starts(&self) -> Vec<Start> {
+        self.scripts().map_or(vec![], |all| starts(all, "test"))
+    }
+
+    /// The runners that the `test` script starts, or the scripts named `test:...` when that
+    /// one starts none.
     fn named_by_script(&self) -> Vec<RunnerKind> {
-        let starts = |scripts: &[&str]| -> Vec<RunnerKind> {
-            let started =
-                |kind: &RunnerKind| scripts.iter().any(|s| options_of(s, *kind).is_some());
-            RunnerKind::ALL.into_iter().filter(started).collect()
-        };
-        let main = starts(&self.scripts(|name| name == "test"));
-        if main.is_empty() {
-            starts(&self.scripts(|name| name.starts_with("test:")))
-        } else {
-            main
+        let mut found = self.test_starts();
+        if let Some(scripts) = self.scripts().filter(|_| found.is_empty()) {
+            let others = scripts.keys().filter(|name| name.starts_with("test:"));
+            found = others.flat_map(|name| starts(scripts, name)).collect();
         }
-    }
-
-    fn scripts(&self, wanted: impl Fn(&str) -> bool) -> Vec<&str> {
-        let Some(scripts) = self.json.get("scripts").and_then(Value::as_object) else {
-            return vec![];
-        };
-        let wanted = scripts.iter().filter(|(name, _)| wanted(name));
-        wanted.filter_map(|(_, script)| script.as_str()).collect()
-    }
-
-    /// The config file that the script gives the runner.
-    fn script_config(&self, kind: RunnerKind) -> Option<PathBuf> {
-        let mut scripts = self.scripts(|name| name == "test");
-        scripts.extend(self.scripts(|name| name.starts_with("test:")));
-        let mut all = scripts.iter().filter_map(|s| options_of(s, kind));
-        let named = all.find_map(|options| {
-            let mut options = options.iter();
-            while let Some(option) = options.next() {
-                if ["--config", "-c"].contains(option) {
-                    return options.next().copied();
-                }
-                let value = option.strip_prefix("--config=");
-                if let Some(value) = value.or_else(|| option.strip_prefix("-c=")) {
-                    return Some(value);
-                }
-            }
-            None
-        })?;
-        // jest also takes its settings here, as JSON.
-        (!named.starts_with('{')).then(|| without_dots(&self.folder.join(named)))
+        let kinds = RunnerKind::ALL.into_iter();
+        kinds
+            .filter(|kind| found.iter().any(|start| start.kind == *kind))
+            .collect()
     }
 
     /// The config file that the runner finds by itself in this folder.
@@ -311,29 +355,6 @@ impl Package {
             packages.is_some_and(|p| p.get(kind.name()).is_some())
         })
     }
-}
-
-/// What follows the runner in the command that starts it, `None` when the script does not.
-/// Words are split at spaces: a shell would do better, but a script that hides the runner
-/// from this has a config or a dependency that names it, or the `runner` setting.
-fn options_of(script: &str, kind: RunnerKind) -> Option<Vec<&str>> {
-    let around = |c: char| "\"'();".contains(c);
-    let mut words = script.split_whitespace();
-    let start = words.by_ref().find(|word| {
-        let word = word.trim_matches(around);
-        let name = word.rsplit('/').next().unwrap_or(word);
-        let name = name.split('@').next().unwrap_or(name);
-        let stem = ["js", "mjs"].iter().find_map(|ext| {
-            let stem = name.strip_suffix(ext)?;
-            stem.strip_suffix('.')
-        });
-        !word.starts_with('-') && stem.unwrap_or(name) == kind.name()
-    })?;
-    if start.ends_with(';') {
-        return Some(vec![]);
-    }
-    let same_command = words.take_while(|word| !["&&", "||", "|", ";", "&"].contains(word));
-    Some(same_command.map(|word| word.trim_matches(around)).collect())
 }
 
 /// Without `.` and `..`, by text alone, since the place need not exist.
@@ -425,9 +446,14 @@ fn choose<'a>(
             named.into_iter().filter(|k| kinds.contains(k)).collect()
         };
         let mut named = wanted(package.named_by_script());
+        // A word can look like a runner, so with several names only the installed ones count.
+        let is_here = |kind: &RunnerKind| installed(project, package, *kind).is_some();
+        if named.len() > 1 && named.iter().any(is_here) {
+            named.retain(is_here);
+        }
         if named.len() != 1 {
             let mut configs = wanted(package.named_by_config());
-            configs.retain(|kind| installed(project, package, *kind).is_some());
+            configs.retain(is_here);
             if named.is_empty() || configs.len() == 1 {
                 named = configs;
             }
@@ -459,11 +485,33 @@ fn choose<'a>(
     }
 }
 
-/// The Node of the user's own settings file, else the first on the path that is not in the
-/// project. `npx` and scripts put the project's `node_modules/.bin` on the path, and a
+/// The folders in which nothing may decide which Node starts: the copied one, and the top of
+/// the workspace or repository around it, which can be more than is copied. Any folder with
+/// the marks of a project counts, up to the home folder.
+fn project_folders(copy_root: &Path) -> Vec<PathBuf> {
+    const MARKS: [&str; 3] = [".git", "package.json", "pnpm-workspace.yaml"];
+    let wide = WideFolders::of_this_process();
+    let around = copy_root.ancestors().skip(1);
+    let top = around
+        .take_while(|folder| !wide.holds_more(folder))
+        .filter(|folder| {
+            MARKS
+                .iter()
+                .any(|m| folder.join(m).symlink_metadata().is_ok())
+        })
+        .last();
+    let copied = copy_root.to_path_buf();
+    top.map(Path::to_path_buf)
+        .into_iter()
+        .chain([copied])
+        .collect()
+}
+
+/// The Node of the user's own settings file, else the first on the path that the project has
+/// no say in. `npx` and scripts put the project's `node_modules/.bin` on the path, and a
 /// project must not decide which program runs.
 fn find_node(
-    copy_root: &Path,
+    project: &[PathBuf],
     source: &NodeSource,
     timeout: Duration,
 ) -> Result<PathBuf, SetupError> {
@@ -472,12 +520,12 @@ fn find_node(
         None => {
             let path = source.path.clone().unwrap_or_default();
             std::env::split_paths(&path)
-                .filter(|folder| folder.is_absolute())
+                .filter(|folder| folder.is_absolute() && !is_of_packages(folder))
                 .map(|folder| folder.join("node"))
                 .find(|node| {
                     let can_run = std::fs::metadata(node)
                         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-                    can_run && stays_outside(node, copy_root)
+                    can_run && stays_outside(node, project)
                 })
                 .ok_or(SetupError::NoNode)?
         }
@@ -491,7 +539,7 @@ fn find_node(
         .env_remove("NODE_OPTIONS");
     let answer = ask(&mut command, &node, timeout)?;
     let failed = |detail: &str| SetupError::InterpreterFailed {
-        python: node.clone(),
+        program: node.clone(),
         detail: detail.trim().to_string(),
     };
     if !answer.status.success() {
@@ -512,26 +560,50 @@ fn find_node(
         .ok_or_else(unexpected)
 }
 
-/// Whether neither the file nor any link on the way to it is in `folder`, which could change
-/// where such a link leads.
-fn stays_outside(file: &Path, folder: &Path) -> bool {
-    let mut file = file.to_path_buf();
-    for _ in 0..40 {
-        let (Some(parent), Some(name)) = (file.parent(), file.file_name()) else {
-            return false;
-        };
-        let Ok(parent) = parent.canonicalize() else {
-            return false;
-        };
-        if parent.starts_with(folder) {
+/// Whether a folder of the path is in a `node_modules`. Those are put there for the tools of
+/// some project, and which one cannot be told when projects share their packages.
+fn is_of_packages(folder: &Path) -> bool {
+    let inside = |path: &Path| path.iter().any(|part| part == "node_modules");
+    inside(folder) || folder.canonicalize().is_ok_and(|real| inside(&real))
+}
+
+/// Whether the way to the file, as written and through every link, never enters one of the
+/// folders. What is in there could change where the way leads.
+fn stays_outside(file: &Path, folders: &[PathBuf]) -> bool {
+    let is_outside = |place: &Path| !folders.iter().any(|folder| place.starts_with(folder));
+    let mut place = PathBuf::from("/");
+    let mut parts: Vec<PathBuf> = parts_reversed(file);
+    let mut links = 0;
+    while let Some(part) = parts.pop() {
+        if part == Path::new("..") {
+            place.pop();
+            continue;
+        }
+        let next = place.join(part);
+        if !is_outside(&next) {
             return false;
         }
-        match std::fs::read_link(parent.join(name)) {
-            Ok(target) => file = parent.join(target),
-            Err(_) => return true,
+        let Ok(target) = std::fs::read_link(&next) else {
+            place = next;
+            continue;
+        };
+        links += 1;
+        if links > 40 {
+            return false;
         }
+        if target.is_absolute() {
+            place = PathBuf::from("/");
+        }
+        parts.extend(parts_reversed(&target));
     }
-    false
+    true
+}
+
+/// The names and `..` in a path, the last one first.
+fn parts_reversed(path: &Path) -> Vec<PathBuf> {
+    let parts = path.components().rev();
+    let parts = parts.filter(|part| matches!(part, Component::Normal(_) | Component::ParentDir));
+    parts.map(|part| PathBuf::from(part.as_os_str())).collect()
 }
 
 #[cfg(test)]

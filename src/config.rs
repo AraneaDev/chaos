@@ -23,6 +23,9 @@ pub struct Settings {
     /// For TypeScript and JavaScript. `None` when the project does not say, and for
     /// `"pytest"`, the only runner there is for Python.
     pub runner: Option<RunnerKind>,
+    /// The config file of that runner, relative to the folder of `chaos.toml`. `None` for
+    /// the one that the `test` script uses.
+    pub runner_config: Option<PathBuf>,
     /// Sessions for mutants that work while the file loads are forked from a process that
     /// has imported the installed modules. No setting of its own: the others only to compare
     /// and to test.
@@ -51,6 +54,7 @@ impl Default for Settings {
             max_survivors: 20,
             python: None,
             runner: None,
+            runner_config: None,
             warm_start: WarmStart::WhenItPays,
         }
     }
@@ -78,6 +82,7 @@ struct RawSettings {
     memory_limit: Option<i64>,
     max_survivors: Option<i64>,
     runner: Option<String>,
+    runner_config: Option<PathBuf>,
     python: Option<PathBuf>,
 }
 
@@ -201,6 +206,13 @@ pub fn load_settings(project_root: &Path) -> Result<Settings, SetupError> {
             .map_err(|_| invalid(&file, "max_survivors", "a whole number of 0 or more"))?;
     }
     settings.python = raw.python;
+    if let Some(config) = &raw.runner_config
+        && (config.as_os_str().is_empty() || config.is_absolute())
+    {
+        let allowed = format!("a path relative to this file (got `{}`)", config.display());
+        return Err(invalid(&file, "runner_config", allowed));
+    }
+    settings.runner_config = raw.runner_config;
     settings.runner = match raw.runner.as_deref() {
         None | Some("pytest") => None,
         Some("vitest") => Some(RunnerKind::Vitest),

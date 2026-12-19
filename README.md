@@ -104,6 +104,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `memory_limit` | Megabytes that all workers together may use, which limits how many run at once | none |
 | `max_survivors` | How many places with survivors are shown | 20 |
 | `runner` | The test runner: `"pytest"`, or `"vitest"` or `"jest"` for TypeScript and JavaScript. A name of the other language is ignored | found in the project |
+| `runner_config` | The config file of vitest or jest, relative to `chaos.toml` and inside what is copied | the one of the `test` script |
 | `python` | The interpreter that runs the tests | see below |
 
 The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `exception`, `arithmetic`, `sign`, `call`, `decorator`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`. For TypeScript there are also `chain` and `regex`.
@@ -189,6 +190,14 @@ A test can start a program or a worker thread that loads the changed file itself
 ### The interpreter
 
 Chaos uses a `.venv` or `venv` in the project if there is one, else the active `VIRTUAL_ENV`, else `python3` from your path. The `python` key only works when `allow_project_commands = true` is set in your own settings file.
+
+### The runner
+
+For TypeScript and JavaScript, Chaos runs the tests with the vitest or jest in your `node_modules`. They run from the nearest package above the file that names one of the two in its `test` script or in a config file. When no package does, they run from the nearest one that depends on a runner, else from the nearest package. With a runner in every package, only the tests of the package of the file run, not those of other packages that use it.
+
+The config file is the one that the `test` script gives the runner, also when it starts the runner through another script, as with `npm run unit`. A config that only another script names is not used. When the script names none, it is the one that the runner finds by itself. Chaos stops when it cannot tell which file the script uses: when the file does not exist, when its name holds a variable, when the script changes the folder first, or when jest gets its settings as JSON. Name the file in `runner_config` then. The other options of the script, such as `--project` and `--dir`, are not used.
+
+Node is the first one on your path that is not in the project, in the workspace or repository around it, or in any `node_modules`. The `node` key in your own settings file names another.
 
 ### What is copied
 

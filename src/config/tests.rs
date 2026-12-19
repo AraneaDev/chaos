@@ -543,3 +543,18 @@ fn the_user_file_can_name_node() {
     let absent = tmp.path().join("absent.toml");
     assert_eq!(load_user_node_at(&absent, None).unwrap(), None);
 }
+
+#[test]
+fn the_config_of_the_runner_can_be_set() {
+    let dir = project_with("runner_config = \"../config/vitest.ts\"\n");
+    let settings = load_settings(dir.path()).unwrap();
+    let config = PathBuf::from("../config/vitest.ts");
+    assert_eq!(settings.runner_config, Some(config));
+    for wrong in ["", "/etc/vitest.ts"] {
+        let message = error_of(&format!("runner_config = \"{wrong}\"\n"));
+        assert!(
+            message.contains("`runner_config` must be a path"),
+            "{message}"
+        );
+    }
+}

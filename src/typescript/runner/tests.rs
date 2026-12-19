@@ -89,7 +89,8 @@ impl Fixture {
     }
 
     fn find_node(&self, node: &NodeSource) -> Result<PathBuf, SetupError> {
-        find_node(&self.base.join("repo"), node, Duration::from_secs(20))
+        let inside = project_folders(&self.base.join("repo"));
+        find_node(&inside, node, Duration::from_secs(20))
     }
 }
 
@@ -205,30 +206,58 @@ fn with_both_runners_the_project_says_which() {
     assert_eq!(f.find().unwrap().kind, RunnerKind::Jest);
 }
 
-#[test]
-fn the_config_can_be_named_in_the_script_or_be_in_package_json() {
-    let f = Fixture::new();
-    f.install("repo", "jest", JEST);
-    f.write("repo/packages/a/jest.config.js", "");
-    let other = f.write("repo/config/jest.json", "{}");
-    for option in ["--config ", "--config=", "-c "] {
-        f.write(
-            "repo/packages/a/package.json",
-            &format!(
-                "{{\"name\": \"a\", \"scripts\": {{\"test\": \"tsc -c x && jest {option}../../config/jest.json\"}}}}"
-            ),
-        );
-        assert_eq!(f.find().unwrap().config.as_ref(), Some(&other), "{option}");
+impl Fixture {
+    /// The scripts of the package `a`, as the inside of a JSON object.
+    fn scripts(&self, scripts: &[(&str, &str)]) {
+        let scripts: serde_json::Map<String, Value> = scripts
+            .iter()
+            .map(|(name, text)| (name.to_string(), Value::from(*text)))
+            .collect();
+        let json = serde_json::json!({"name": "a", "scripts": scripts});
+        self.write("repo/packages/a/package.json", &json.to_string());
     }
-    let outside = f.write("jest.json", "{}");
-    f.write(
-        "repo/packages/a/package.json",
-        "{\"name\": \"a\", \"scripts\": {\"test\": \"jest -c ../../../jest.json\"}}",
-    );
-    let text = f.error();
-    assert!(text.contains(&outside.display().to_string()), "{text}");
-    assert!(text.contains("not inside"), "{text}");
 
+    fn config_setting(&self, config: &str) -> Result<Option<PathBuf>, SetupError> {
+        let settings = Settings {
+            runner_config: Some(PathBuf::from(config)),
+            ..Settings::default()
+        };
+        let node = self.path(&["bin"]);
+        find_runner_with(&self.project(), &settings, &node, Duration::from_secs(20))
+            .map(|runner| runner.config)
+    }
+}
+
+#[test]
+fn the_config_is_the_one_of_the_test_script() {
+    let f = Fixture::new();
+    f.install("repo", "vitest", VITEST);
+    let own = f.write("repo/packages/a/vitest.config.ts", "");
+    let e2e = f.write("repo/packages/a/vitest.e2e.config.ts", "");
+    let shared = f.write("repo/config/vitest.ts", "");
+    let with_e2e = ("test:e2e", "vitest run --config vitest.e2e.config.ts");
+    let config = || f.find().unwrap().config.unwrap();
+    f.scripts(&[("test", "vitest run"), with_e2e]);
+    assert_eq!(config(), own);
+    f.scripts(&[
+        ("test", "npm run test:unit"),
+        ("test:unit", "vitest run"),
+        with_e2e,
+    ]);
+    assert_eq!(config(), own);
+    // Also when nothing that `test` runs starts the runner.
+    f.scripts(&[("test", "make test"), with_e2e]);
+    assert_eq!(config(), own);
+    f.scripts(&[("test", "npm run -s test:e2e"), with_e2e]);
+    assert_eq!(config(), e2e);
+    f.scripts(&[("test", "vitest run --config vitest.e2e.config.ts&&echo")]);
+    assert_eq!(config(), e2e);
+    f.scripts(&[("test", "tsc -c x && vitest run -c=../../config/vitest.ts")]);
+    assert_eq!(config(), shared);
+}
+
+#[test]
+fn a_config_in_package_json_is_found() {
     let f = Fixture::new();
     f.install("repo", "jest", JEST);
     let package = f.write(
@@ -236,6 +265,85 @@ fn the_config_can_be_named_in_the_script_or_be_in_package_json() {
         "{\"name\": \"a\", \"jest\": {\"testEnvironment\": \"node\"}}",
     );
     assert_eq!(f.find().unwrap().config, Some(package));
+}
+
+/// With the default config in its place the audit would run other tests than the script.
+#[test]
+fn a_config_that_cannot_be_used_is_an_error() {
+    let f = Fixture::new();
+    f.install("repo", "vitest", VITEST);
+    f.write("repo/packages/a/vitest.config.ts", "");
+    f.write("repo/packages/a/sub/vitest.sub.config.ts", "");
+    f.write("outside.ts", "");
+    for (script, expected) in [
+        (
+            "vitest run --config=vitest.gone.config.ts",
+            "packages/a/vitest.gone.config.ts, which does not exist",
+        ),
+        ("vitest run --config=$CFG", "`$CFG` holds a variable"),
+        (
+            "cd sub && vitest run -c vitest.sub.config.ts",
+            "changes the folder",
+        ),
+        (
+            "vitest run --root sub",
+            "`--root` starts vitest in another folder",
+        ),
+        (
+            "vitest run && vitest run -c sub/vitest.sub.config.ts",
+            "different config files",
+        ),
+        ("vitest run -c ../../../outside.ts", "not inside"),
+    ] {
+        f.scripts(&[("test", "npm run unit"), ("unit", script)]);
+        let text = f.error();
+        assert!(text.contains(expected), "{script}: {text}");
+        assert!(text.contains("`unit` script"), "{script}: {text}");
+        assert!(text.contains("packages/a/package.json"), "{script}: {text}");
+        assert!(text.contains("Set `runner_config` in"), "{script}: {text}");
+        assert!(text.contains("packages/a/chaos.toml"), "{script}: {text}");
+    }
+    let f = Fixture::new();
+    f.install("repo", "jest", JEST);
+    f.scripts(&[("test", "jest --config '{\"bail\": 1}'")]);
+    let text = f.error();
+    assert!(
+        text.contains("as JSON, which Chaos does not support"),
+        "{text}"
+    );
+    assert!(text.contains("Put them in a file"), "{text}");
+}
+
+#[test]
+fn the_config_can_be_set() {
+    let f = Fixture::new();
+    f.install("repo", "vitest", VITEST);
+    f.scripts(&[("test", "cd sub && vitest run -c $X")]);
+    let own = f.write("repo/packages/a/config/v.ts", "");
+    let top = f.write("repo/v.ts", "");
+    assert_eq!(f.config_setting("config/v.ts").unwrap(), Some(own));
+    assert_eq!(f.config_setting("../../v.ts").unwrap(), Some(top));
+    f.write("outside.ts", "");
+    for wrong in ["gone.ts", "../../../outside.ts", "config"] {
+        let text = f.config_setting(wrong).unwrap_err().to_string();
+        assert!(
+            text.contains("`runner_config` must be a file inside"),
+            "{text}"
+        );
+        assert!(text.contains(wrong), "{text}");
+    }
+}
+
+/// A word that only looks like a runner, as in `vitest run test/jest`, or one that is not
+/// installed, is no second runner.
+#[test]
+fn a_runner_that_is_not_installed_is_no_second_one() {
+    let f = Fixture::new();
+    f.install("repo", "vitest", VITEST);
+    for script in ["vitest run test/jest", "vitest run && npx jest"] {
+        f.scripts(&[("test", script)]);
+        assert_eq!(f.find().unwrap().kind, RunnerKind::Vitest, "{script}");
+    }
 }
 
 #[test]
@@ -346,6 +454,69 @@ fn a_node_in_the_project_is_never_used() {
     assert!(f.find_node(&NodeSource::default()).is_err());
 }
 
+/// As in a git worktree that shares the packages of another one, and with a package that is
+/// copied without the workspace around it.
+#[test]
+fn a_node_that_the_project_leads_to_is_never_used() {
+    let f = Fixture::new();
+    let repo = f.base.join("repo");
+    let planted = [
+        f.node("elsewhere/node_modules/.bin", "v22.0.0"),
+        f.node("repo/tools", "v22.0.0"),
+        f.node("shared", "v22.0.0"),
+    ];
+    let link = |to: &str, at: &str| symlink(to, f.base.join(at)).unwrap();
+    link("../elsewhere/node_modules", "repo/node_modules");
+    link("../shared", "repo/linked");
+    link("repo/linked", "by-project");
+    link("repo", "alias");
+    for folder in [
+        "repo/node_modules/.bin",
+        "elsewhere/node_modules/.bin",
+        "repo/linked",
+        "by-project",
+        "alias/linked",
+        "alias/tools",
+        "repo/packages/../../shared",
+        "shared/../repo/tools",
+    ] {
+        let source = f.path(&[folder, "bin"]);
+        let found = f.find_node(&source).unwrap();
+        assert_eq!(found, f.base.join("bin/real-node"), "{folder}");
+    }
+    // Only a package is copied, and the workspace or the repository is around it.
+    for marker in ["package.json", "pnpm-workspace.yaml", ".git"] {
+        let text = if marker == "package.json" {
+            "{\"workspaces\": []}"
+        } else {
+            ""
+        };
+        std::fs::remove_file(repo.join("package.json")).ok();
+        let marker = f.write(&format!("repo/{marker}"), text);
+        let project = Project {
+            copy_root: repo.join("packages/a"),
+            ..f.project()
+        };
+        let insides = project_folders(&project.copy_root);
+        let found = find_node(
+            &insides,
+            &f.path(&["repo/tools", "bin"]),
+            Duration::from_secs(20),
+        );
+        assert_eq!(
+            found.unwrap(),
+            f.base.join("bin/real-node"),
+            "{}",
+            marker.display()
+        );
+        std::fs::remove_file(marker).unwrap();
+    }
+    for node in planted {
+        let args = node.with_file_name("node.args");
+        assert!(!args.exists(), "{} ran", node.display());
+    }
+}
+
 #[test]
 fn the_configured_node_comes_first() {
     let f = Fixture::new();
@@ -394,7 +565,7 @@ fn a_node_that_does_not_answer_is_stopped() {
     let f = Fixture::new();
     f.write("bin/node.sleep", "");
     let error = find_node(
-        &f.base.join("repo"),
+        &[f.base.join("repo")],
         &f.path(&["bin"]),
         Duration::from_millis(300),
     );
@@ -408,6 +579,6 @@ fn the_real_node_answers() {
         path: std::env::var_os("PATH"),
         configured: None,
     };
-    let node = find_node(Path::new("/nonexistent"), &source, Duration::from_secs(20)).unwrap();
+    let node = find_node(&[], &source, Duration::from_secs(20)).unwrap();
     assert!(node.is_absolute() && node.is_file(), "{}", node.display());
 }

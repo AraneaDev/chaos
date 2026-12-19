@@ -140,15 +140,15 @@ pub enum SetupError {
         .0.display()
     )]
     PythonNeedsPermission(PathBuf),
-    #[error("Cannot start the interpreter {}: {source}", .python.display())]
+    #[error("Cannot start the interpreter {}: {source}", .program.display())]
     InterpreterStart {
-        python: PathBuf,
+        program: PathBuf,
         source: std::io::Error,
     },
-    #[error("The interpreter {} did not answer within {seconds} seconds.", .python.display())]
-    InterpreterTimeout { python: PathBuf, seconds: u64 },
-    #[error("The interpreter {} failed when asked for its versions: {detail}", .python.display())]
-    InterpreterFailed { python: PathBuf, detail: String },
+    #[error("The interpreter {} did not answer within {seconds} seconds.", .program.display())]
+    InterpreterTimeout { program: PathBuf, seconds: u64 },
+    #[error("The interpreter {} failed when asked for its versions: {detail}", .program.display())]
+    InterpreterFailed { program: PathBuf, detail: String },
     #[error("pytest is not installed for the interpreter {}. {SUPPORTED}.", .python.display())]
     NoPytest { python: PathBuf },
     #[error("The interpreter {} has pytest {found}, which is not supported. {SUPPORTED}.", .python.display())]
@@ -177,8 +177,13 @@ pub enum SetupError {
         runner: &'static str,
         found: String,
     },
-    #[error("The `test` script names the config file {}, which is not inside {}, the folder that Chaos copies.", .config.display(), .folder.display())]
-    RunnerConfigOutside { config: PathBuf, folder: PathBuf },
+    #[error("The `{script}` script in {} {problem} Set `runner_config` in {} to the config file that the tests use.", .file.display(), .settings.display())]
+    RunnerConfig {
+        script: String,
+        file: PathBuf,
+        problem: String,
+        settings: PathBuf,
+    },
     #[error(
         "Node was not found on your path. Chaos does not use one from inside the project. Install Node 22 or newer, or set `node` to its path in your own settings file ({USER_FILE})."
     )]
@@ -292,6 +297,18 @@ impl WideFolders {
     /// Why `folder` (a real path) is too wide, or `None` when it is not.
     pub(crate) fn why(&self, folder: &Path) -> Option<&'static str> {
         use std::os::unix::fs::MetadataExt;
+        if let Some(why) = self.why_shared(folder) {
+            return Some(why);
+        }
+        match fs::metadata(folder) {
+            Ok(meta) if meta.uid() == self.uid => None,
+            Ok(_) => Some("it belongs to another user"),
+            Err(_) => Some("it cannot be read"),
+        }
+    }
+
+    /// As `why`, for the reasons that do not depend on who owns the folder.
+    fn why_shared(&self, folder: &Path) -> Option<&'static str> {
         if folder.parent().is_none() {
             return Some("it is /");
         }
@@ -304,11 +321,12 @@ impl WideFolders {
         if self.temp.iter().any(|t| t == folder) {
             return Some("it is a system temporary folder");
         }
-        match fs::metadata(folder) {
-            Ok(meta) if meta.uid() == self.uid => None,
-            Ok(_) => Some("it belongs to another user"),
-            Err(_) => Some("it cannot be read"),
-        }
+        None
+    }
+
+    /// Whether `folder` can hold things that have nothing to do with a project in it.
+    pub(crate) fn holds_more(&self, folder: &Path) -> bool {
+        self.why_shared(folder).is_some()
     }
 }
 
@@ -772,7 +790,7 @@ pub(crate) fn ask(
         .process_group(0)
         .spawn()
         .map_err(|source| SetupError::InterpreterStart {
-            python: program.to_path_buf(),
+            program: program.to_path_buf(),
             source,
         })?;
     let pid = child.id();
@@ -780,7 +798,7 @@ pub(crate) fn ask(
     let err = read_capped(child.stderr.take());
     let deadline = Instant::now() + timeout;
     let timed_out = || SetupError::InterpreterTimeout {
-        python: program.to_path_buf(),
+        program: program.to_path_buf(),
         seconds: timeout.as_secs().max(1),
     };
     loop {
@@ -798,7 +816,7 @@ pub(crate) fn ask(
                 stop_tree(pid);
                 let _ = child.wait();
                 return Err(SetupError::InterpreterStart {
-                    python: program.to_path_buf(),
+                    program: program.to_path_buf(),
                     source,
                 });
             }
@@ -810,7 +828,7 @@ pub(crate) fn ask(
     let status = child
         .wait()
         .map_err(|source| SetupError::InterpreterStart {
-            python: program.to_path_buf(),
+            program: program.to_path_buf(),
             source,
         })?;
     for reader in [&out, &err] {
@@ -837,7 +855,7 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
         stderr,
     } = ask(&mut command, python, timeout)?;
     let failed = |detail: String| SetupError::InterpreterFailed {
-        python: python.to_path_buf(),
+        program: python.to_path_buf(),
         detail,
     };
     let unsupported = |found: String| SetupError::UnsupportedPython {
