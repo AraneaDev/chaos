@@ -56,8 +56,9 @@ use wire::{Answer, Extra, Live, Message, Named, Request, Run, Spec};
 const DRIVER: &str = "vitest_driver.mjs";
 /// The folder in that of the session where everything writes down what it reaches in a job.
 const REACHED: &str = "reached";
-const FILES: [(&str, &str); 5] = [
+const FILES: [(&str, &str); 6] = [
     ("chaos_runtime.js", include_str!("js/chaos_runtime.js")),
+    ("chaos_copy.mjs", include_str!("js/chaos_copy.mjs")),
     ("chaos_modules.mjs", include_str!("js/chaos_modules.mjs")),
     ("chaos_tests.mjs", include_str!("js/chaos_tests.mjs")),
     ("vitest_runner.mjs", include_str!("js/vitest_runner.mjs")),
@@ -148,6 +149,9 @@ pub struct Options {
     pub worker: usize,
     /// The mutant that is on from before the config of the project loads, 0 for none.
     pub active_from_start: u32,
+    /// What the copy has been put back to: 0 for how it was copied, and another number for each
+    /// other state. Sessions share what they have compiled only in the same one.
+    pub state: u32,
 }
 
 pub struct Session {
@@ -197,6 +201,8 @@ struct Start<'a> {
     audited: &'a Path,
     worker: usize,
     active: u32,
+    /// `Options::state`
+    state: u32,
 }
 
 impl Session {
@@ -245,6 +251,7 @@ impl Session {
             audited: &s.path_of(&p.file).canonicalize()?,
             worker: options.worker,
             active: options.active_from_start,
+            state: options.state,
         };
         let launch = Launch {
             node: runner.node.clone(),

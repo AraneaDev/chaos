@@ -1316,3 +1316,290 @@ export default "b";
 import { expect, test } from "vitest";
 import { act, net } from "../src/price";
 test("app", async () => { net(1); act(9); const { app } = await import("../src/app"); expect(app).toBe("b"); });
+
+=== pkg_main
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+import impl from "./lib";
+export const app = impl;
+--- src/lib/a.ts
+export default "a";
+--- src/lib/b.ts
+export default "b";
+--- src/lib/package.json
+{"main":"./a.ts"}
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  fs.writeFileSync(at("./lib/package.json"), n > 5 ? '{"main":"./b.ts"}' : '{"main":"./a.ts"}');
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(9); const { app } = await import("../src/app"); expect(app).toBe("b"); });
+
+=== cond_pkg_main
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+import impl from "./lib";
+export const app = impl;
+--- src/lib/a.ts
+export default "a";
+--- src/lib/b.ts
+export default "b";
+--- src/lib/package.json
+{"main":"./a.ts"}
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  if (n > 5) fs.writeFileSync(at("./lib/package.json"), '{"main":"./b.ts"}');
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(3); const { app } = await import("../src/app"); expect(app).toBe("a"); });
+
+=== cond_link_gs
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- gs.mjs
+import fs from "node:fs";
+const link = new URL("./src/current", import.meta.url);
+export default () => { if (!fs.existsSync(link)) fs.symlinkSync("v1", link); };
+--- src/app.ts
+import impl from "./current/impl";
+export const app = impl;
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  if (n > 5) { fs.rmSync(at("./current")); fs.symlinkSync("v2", at("./current")); }
+}
+export function net(a: number) { return a - 1; }
+--- src/v1/impl.ts
+export default "a";
+--- src/v2/impl.ts
+export default "b";
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(3); const { app } = await import("../src/app"); expect(app).toBe("a"); });
+--- vitest.config.mjs
+export default { test: { globalSetup: "./gs.mjs" } };
+
+=== cond_plugin_silent
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+declare const TABLE: string;
+export const app = TABLE;
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  if (n > 5) fs.writeFileSync(at("./table.txt"), "b");
+}
+export function net(a: number) { return a - 1; }
+--- src/table.txt
+a
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(3); const { app } = await import("../src/app"); expect(app).toBe("a"); });
+--- vitest.config.mjs
+import fs from "node:fs";
+const file = new URL("./src/table.txt", import.meta.url).pathname;
+const table = { name: "table", transform(code, id) {
+  if (!id.endsWith("app.ts")) return;
+  return code.replace("TABLE", JSON.stringify(fs.readFileSync(file, "utf8").trim()));
+} };
+export default { plugins: [table] };
+
+=== cond_plugin_watch
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+declare const TABLE: string;
+export const app = TABLE;
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  if (n > 5) fs.writeFileSync(at("./table.txt"), "b");
+}
+export function net(a: number) { return a - 1; }
+--- src/table.txt
+a
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(3); const { app } = await import("../src/app"); expect(app).toBe("a"); });
+--- vitest.config.mjs
+import fs from "node:fs";
+const file = new URL("./src/table.txt", import.meta.url).pathname;
+const table = { name: "table", transform(code, id) {
+  if (!id.endsWith("app.ts")) return;
+  this.addWatchFile(file);
+  return code.replace("TABLE", JSON.stringify(fs.readFileSync(file, "utf8").trim()));
+} };
+export default { plugins: [table] };
+
+=== plugin_fresh
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+declare const TABLE: string;
+export const app = TABLE;
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  fs.writeFileSync(at("./table.txt"), n > 5 ? "b" : "a");
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(9); const { app } = await import("../src/app"); expect(app).toBe("b"); });
+--- vitest.config.mjs
+import fs from "node:fs";
+const file = new URL("./src/table.txt", import.meta.url).pathname;
+const table = { name: "table", transform(code, id) {
+  if (!id.endsWith("app.ts")) return;
+  return code.replace("TABLE", JSON.stringify(fs.readFileSync(file, "utf8").trim()));
+} };
+export default { plugins: [table] };
+
+=== glob_empty
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+export const app = String(Object.keys(import.meta.glob("./gen/*.ts")).length);
+--- src/gen/keep.txt
+
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  if (n > 5) fs.writeFileSync(at("./gen/one.ts"), "export default 1;");
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(3); const { app } = await import("../src/app"); expect(app).toBe("0"); });
+
+=== glob_empty_gs
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- gs.mjs
+export default () => {};
+--- src/app.ts
+export const app = String(Object.keys(import.meta.glob("./gen/*.ts")).length);
+--- src/gen/keep.txt
+
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  if (n > 5) fs.writeFileSync(at("./gen/one.ts"), "export default 1;");
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(3); const { app } = await import("../src/app"); expect(app).toBe("0"); });
+--- vitest.config.mjs
+export default { test: { globalSetup: "./gs.mjs" } };
+
+=== cond_tsconfig
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+class A { constructor() { (this as any).set(); } set() {} }
+class B extends A { x: any; set() { this.x = 1; } }
+export const app = new B().x === 1 ? "a" : "b";
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  if (n > 5) fs.writeFileSync(at("../tsconfig.json"), '{"compilerOptions":{"target":"es2022","useDefineForClassFields":true}}');
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(3); const { app } = await import("../src/app"); expect(app).toBe("a"); });
+--- tsconfig.json
+{"compilerOptions":{"target":"es2022","useDefineForClassFields":false}}
+
+=== cond_pkg_imports
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- package.json
+{"name":"p","type":"module","imports":{"#impl":"./src/a.ts"}}
+--- src/a.ts
+export default "a";
+--- src/app.ts
+import impl from "#impl";
+export const app = impl;
+--- src/b.ts
+export default "b";
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  if (n > 5) fs.writeFileSync(at("../package.json"), '{"name":"p","type":"module","imports":{"#impl":"./src/b.ts"}}');
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(3); const { app } = await import("../src/app"); expect(app).toBe("a"); });
+
+=== cond_pkg_imports_gs
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+mutant: n > 5 => n < 5
+mutant: n > 5 => n !== 5
+--- gs.mjs
+export default () => {};
+--- package.json
+{"name":"p","type":"module","imports":{"#impl":"./src/a.ts"}}
+--- src/a.ts
+export default "a";
+--- src/app.ts
+import impl from "#impl";
+export const app = impl;
+--- src/b.ts
+export default "b";
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  if (n > 5) fs.writeFileSync(at("../package.json"), '{"name":"p","type":"module","imports":{"#impl":"./src/b.ts"}}');
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(3); const { app } = await import("../src/app"); expect(app).toBe("a"); });
+--- vitest.config.mjs
+export default { test: { globalSetup: "./gs.mjs" } };

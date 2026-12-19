@@ -33,9 +33,11 @@ pub struct Lane<'a> {
     open: Option<Opened>,
     /// A session that was started while another one ran tests.
     ahead: Option<(Session, Waiting)>,
-    /// With a global setup the files are taken as they are after the first run: what the setup
-    /// has made has to stay, since a session only makes it when it is not there.
-    keeps_setup: bool,
+    /// With a global setup the files are taken as they are after that: what it has made has to
+    /// stay, since a session only makes it when it is not there. This is the number of the setup,
+    /// and 0 when the copy is put back to how the project was copied.
+    setup: u32,
+    setups: u32,
     /// The longest it took to start a session.
     start_time: Duration,
     /// What the waiting session uses.
@@ -116,7 +118,8 @@ impl<'a> Lane<'a> {
             sandbox,
             open: None,
             ahead: None,
-            keeps_setup: false,
+            setup: 0,
+            setups: 0,
             start_time: Duration::ZERO,
             memory: 0,
             others_ran: false,
@@ -147,7 +150,7 @@ impl<'a> Lane<'a> {
         let began = Instant::now();
         self.close().await;
         self.copy_states(CopyStates::put_back_copied).await?;
-        self.keeps_setup = false;
+        self.setup = 0;
         match self.start(0, source, limit).await? {
             Start::Ready => {}
             Start::Broken(error) => return Ok(Err(Some(error))),
@@ -232,7 +235,8 @@ impl<'a> Lane<'a> {
     /// From now on the files go back to how they are now.
     async fn keep_setup(&mut self) -> Result<(), Halt> {
         self.copy_states(CopyStates::note_loaded).await?;
-        self.keeps_setup = true;
+        self.setups += 1;
+        self.setup = self.setups;
         Ok(())
     }
 
@@ -382,9 +386,15 @@ impl<'a> Lane<'a> {
         let ahead = async {
             if job.more && job.place == Where::New && self.ahead.is_none() {
                 let source = self.work.ctx.instrumented;
-                start_session(self.work, self.sandbox, (self.number, 0), source, NO_LIMIT)
-                    .await
-                    .ok()
+                start_session(
+                    self.work,
+                    self.sandbox,
+                    (self.number, 0, self.setup),
+                    source,
+                    NO_LIMIT,
+                )
+                .await
+                .ok()
             } else {
                 None
             }
@@ -432,10 +442,11 @@ impl<'a> Lane<'a> {
             }
         }
         self.close_open().await;
-        if place == Where::Untouched || !self.keeps_setup {
+        if place == Where::Untouched || self.setup == 0 {
             // Nothing may start while the files change.
             self.close().await;
             self.copy_states(CopyStates::put_back_copied).await?;
+            self.setup = 0;
         } else {
             self.copy_states(CopyStates::put_back_loaded).await?;
         }
@@ -455,11 +466,7 @@ impl<'a> Lane<'a> {
             if let Some(open) = &mut self.open {
                 open.session.know(self.work.first());
             }
-            if !self.keeps_setup {
-                self.copy_states(CopyStates::note_loaded).await?;
-            } else if place == Where::Untouched {
-                // The state after the first run is gone with what was put back.
-                self.keeps_setup = false;
+            if self.setup == 0 {
                 self.copy_states(CopyStates::note_loaded).await?;
             }
         }
@@ -476,7 +483,7 @@ impl<'a> Lane<'a> {
         let run = start_session(
             self.work,
             self.sandbox,
-            (self.number, active),
+            (self.number, active, self.setup),
             source,
             limit,
         )
@@ -543,13 +550,14 @@ fn failed(reason: String) -> Ran {
 async fn start_session(
     work: &Work<'_>,
     sandbox: &Sandbox,
-    (number, active): (usize, u32),
+    (number, active, state): (usize, u32, u32),
     source: &Instrumented,
     limit: Duration,
 ) -> Result<Run<Result<(Session, Waiting), SessionError>>, Halt> {
     let options = Options {
         worker: number,
         active_from_start: active,
+        state,
     };
     let ctx = work.ctx;
     (work.bounds)

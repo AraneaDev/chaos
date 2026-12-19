@@ -535,6 +535,17 @@ gen_two_projects KS
 gen_resolve SK
 gen_resolve_gs SK
 gen_temporary KS
+cond_pkg_imports_gs SSSS
+cond_pkg_imports SS
+pkg_main SK
+cond_pkg_main SK
+cond_link_gs SK
+cond_plugin_silent SK
+cond_plugin_watch SK
+plugin_fresh SK
+glob_empty SK
+glob_empty_gs SK
+cond_tsconfig SS
 remove SK
 remove_gs SK
 link_fresh SK

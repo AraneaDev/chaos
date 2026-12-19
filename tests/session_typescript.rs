@@ -16,6 +16,7 @@ use chaos::typescript::session::{
 };
 use std::collections::HashSet;
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
@@ -1109,6 +1110,7 @@ async fn decide(
     }
     let options = Options {
         active_from_start: if plan.from_start { id } else { 0 },
+        state: u32::from(first.global_setup),
         ..Options::default()
     };
     if !plan.from_start {
@@ -1540,6 +1542,112 @@ async fn compiled_modules_are_kept_unless_something_can_change_them() {
             }
             assert!(!world.repo.join("node_modules/.vitest-cache").exists());
         }
+    }
+}
+
+/// While nothing changes in the copy, a session compiles each file once. After a change it does so
+/// again in that run, and goes back to what it had when the copy has been put back.
+#[tokio::test]
+async fn nothing_is_compiled_again_while_the_copy_stays_as_it_is() {
+    let test = "import { expect, test } from 'vitest'; import fs from 'node:fs';\n\
+                import { total } from '../src/price';\n\
+                test('a', async () => { if (total(1, 2) !== 3) fs.writeFileSync('new.txt', '');\n\
+                expect((await import('../src/late')).late).toBe(1); });\n";
+    for major in VERSIONS {
+        let outside = TempDir::new().unwrap();
+        let log = outside.path().join("log");
+        let config = format!(
+            "import fs from 'node:fs';\n\
+             const transform = (_, id) => fs.appendFileSync({log:?}, id.split('/').pop() + ' ');\n\
+             export default {{ plugins: [{{ name: 'log', transform }}] }};\n"
+        );
+        let files = [
+            ("vitest.config.mjs", config.as_str()),
+            ("src/late.ts", "export const late = 1;\n"),
+            ("tests/price.test.ts", test),
+        ];
+        let world = World::new(major, &files).await;
+        let mut session = world.open(Options::default()).await.unwrap();
+        world.sandbox.states().note_loaded().unwrap();
+        let stop = CancellationToken::new();
+        let first = session.first_run(None, &stop).await.unwrap();
+        let (writes, reads) = (
+            world.mutant("a + b", "a - b"),
+            world.mutant("a - 1", "a + 1"),
+        );
+        let mut compiled = Vec::new();
+        for id in [reads, writes, writes, reads] {
+            world.put_back();
+            fs::write(&log, "").unwrap();
+            let result = done(&mut session, Some(id), &all(&first)).await;
+            assert_eq!(result.failure(), None);
+            compiled.push(fs::read_to_string(&log).unwrap());
+        }
+        let late = "late.ts ";
+        assert_eq!(compiled, ["", late, late, late], "vitest {major}");
+        world.put_back();
+        fs::write(&log, "").unwrap();
+        done(&mut session, Some(reads), &all(&first)).await;
+        assert_eq!(fs::read_to_string(&log).unwrap(), "", "vitest {major}");
+        session.close().await.unwrap();
+    }
+}
+
+/// Both ways to see a change in the copy: by what Linux tells, and by looking at everything.
+#[test]
+fn every_change_in_the_copy_shows() {
+    let module = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/typescript/js/chaos_copy.mjs");
+    let script = r#"
+import { Copy } from MODULE;
+import fs from "node:fs"; import assert from "node:assert"; import { execSync } from "node:child_process";
+const top = process.argv[2]; process.chdir(top);
+const sh = (text) => () => execSync(text);
+const steps = [
+  ["nothing", () => {}, false],
+  ["a file that is written over by another process", sh("echo 2 > a/b/old"), true],
+  ["its time", () => fs.utimesSync("a/b/old", 1, 1), true],
+  ["its permissions", () => fs.chmodSync("a/b/old", 0o600), true],
+  ["a new file", () => fs.writeFileSync("a/b/new", ""), true],
+  ["another name", () => fs.renameSync("a/b/new", "a/b/newer"), true],
+  ["a link that leads elsewhere", sh("ln -sfn ../a a/link"), true],
+  ["a new folder", () => fs.mkdirSync("a/c/d", { recursive: true }), true],
+  ["a file in the new folder", () => fs.writeFileSync("a/c/d/e", ""), true],
+  ["a folder in the place of another", sh("mv a/b a/gone && mv a/c a/b"), true],
+  ["a file in the folder that moved", () => fs.writeFileSync("a/b/d/e", "2"), true],
+  ["a file that is gone", () => fs.rmSync("a/b/d/e"), true],
+  ["what Vite writes for itself", sh("mkdir -p node_modules/.vite-temp && echo > node_modules/.vite-temp/x"), false],
+  ["reading", sh("cat a/gone/old; ls -R ."), false],
+  ["another copy in its place", sh("cd .. && mv copy old && cp -r old copy"), true],
+  ["a file in that", () => fs.writeFileSync(top + "/a/gone/old", "3"), true],
+];
+const watches = process.argv[3] === "true";
+const copy = new Copy(top, watches);
+for (const [what, change, shows] of steps) {
+  // The clock of the file system moves in steps. Chaos waits for the next one.
+  await new Promise((ok) => setTimeout(ok, 30));
+  copy.begin();
+  change();
+  await copy.settle();
+  assert.equal(copy.isChanged, shows, what);
+  assert.equal(copy.watches, watches);
+}
+process.exit(0);
+"#;
+    let script = script.replace("MODULE", &format!("{module:?}"));
+    for watches in [cfg!(target_os = "linux"), false] {
+        let tmp = TempDir::new().unwrap();
+        let top = tmp.path().join("copy");
+        fs::create_dir_all(top.join("a/b")).unwrap();
+        fs::create_dir(top.join("node_modules")).unwrap();
+        fs::write(top.join("a/b/old"), "1").unwrap();
+        symlink("b", top.join("a/link")).unwrap();
+        let file = tmp.path().join("script.mjs");
+        fs::write(&file, &script).unwrap();
+        let mut node = std::process::Command::new("node");
+        let args = [file.as_os_str(), top.as_os_str()];
+        let out = node.args(args).arg(watches.to_string()).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "watches: {watches}, {error}");
     }
 }
 

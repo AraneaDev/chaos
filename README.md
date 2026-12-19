@@ -251,6 +251,7 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - A process of the tests that crashes leaves no core dump, because a change can crash one many times.
 - A vitest snapshot that is not stored yet is written as vitest does it, so a test passes with it, also with a change in the code. In CI it fails. Nothing is written in your own project.
 - Chaos keeps what vitest has compiled for the length of one audit. It does not do that in a project with other plugins than those of Vite and vitest themselves, since their output can differ each time. Such an audit is slower.
+- It uses a compiled file again only while nothing has changed in the copy of the project. After a test has written something in there, the files that are asked for next are compiled again, so an audit with such tests takes longer. What a plugin reads outside the project is not looked at, and neither is what a plugin remembers itself.
 - A vitest project with a global setup gets a new session of vitest for every change, since a test can leave something behind in there. That takes longer.
 - Results can be wrong when tests keep state outside the project, such as a cache or a database.
 - A process in its own session with an emptied environment escapes if its test kills pytest itself.

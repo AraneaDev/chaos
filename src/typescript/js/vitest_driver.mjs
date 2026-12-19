@@ -98,7 +98,7 @@ const describe = (error) => short(error?.stack || error?.message || error);
 const said = (error) => ({ name: short(error?.name), message: short(error?.message ?? error) });
 
 let vitest;
-const compiled = new Modules({ ...start, temporary: os.tmpdir() });
+const compiled = new Modules({ ...start, folder, here });
 let current;
 // Whether `vitest run` fails when the teardown of a global setup does. vitest 4 only prints it.
 let teardownCounts;
@@ -290,7 +290,9 @@ async function choose(files) {
   if (files) return { all, chosen: all, unsure: new Set(), notes };
   const { config } = vitest;
   config.related = [start.audited];
-  const related = new Set((await vitest.getRelevantTestSpecifications()).map(key));
+  // vitest 4 stops when one file does not compile, which can need a file that the tests make.
+  const found = await vitest.getRelevantTestSpecifications().catch(() => []);
+  const related = new Set(found.map(key));
   config.related = undefined;
   const graphs = new Map();
   for (const { project } of all) {
@@ -543,7 +545,7 @@ async function run(specs, { active, loading, bail, files, doubtful, last }) {
   if (start.active === 0) helper.met = false;
   else if (helper.met) noteMet();
   helper.active = active || start.active;
-  compiled.begin(helper.active);
+  await compiled.begin(helper.active);
   current = { active, files, bail, order: [] };
   const { order } = current;
   let outcome = { testModules: [], unhandledErrors: [] };
@@ -653,6 +655,8 @@ const NAMES = 10;
 // folders and projects side by side, so its own order is another one each time. Only one session
 // is asked for this, and Chaos hands the files out.
 async function list({ files: asked }) {
+  // This compiles much of what the first run needs.
+  await compiled.begin(start.active);
   const { all, chosen, unsure, notes } = await choose(asked);
   const found = (spec) => (unsure.has(key(spec)) ? "unsure" : "loads");
   const files = all.map((spec) => ({
