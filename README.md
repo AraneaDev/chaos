@@ -178,6 +178,10 @@ Chaos cannot test changes in TypeScript and JavaScript yet, but `chaos audit fil
 | `regex` | In a literal and in the text given to `RegExp`: an anchor or a quantifier goes away, a class, `\d`, `\w`, `\s`, `\b` or `\p{..}` is negated and back, and a look ahead or behind into its opposite. |
 | `string` | A text or template into an empty one, and an empty one into a filled one, also when it names a method of a class. Off by default, as for Python. |
 
+Some changes are left out of a test run, each with its reason, because a build tool reads that code before it runs: the arguments of `import.meta.glob`, of `new URL(.., import.meta.url)` and of a worker made with one, and `vi.mock`, `vi.hoisted` and `jest.mock` with what is in them.
+
+An emptied block or `case` still declares its names. So where the code after it uses a `var` from that block, it finds `undefined` and not an error, and a name from an emptied `case` hides one with the same name outside the `switch`. Such a change can survive where the same edit by hand would fail.
+
 Types, imports, `declare`, overloads and the names of decorators are never changed, and neither are enums. A text that is a key in an object or the name of a field, an attribute of a JSX element, a directive, or what `require` or `Symbol` is called with is left alone too.
 
 ### The interpreter

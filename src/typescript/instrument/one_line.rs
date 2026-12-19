@@ -69,6 +69,96 @@ pub(super) fn needs_brackets(code: &str, path: &Path) -> Option<bool> {
     .flatten()
 }
 
+/// Words after which the tokenizer that Vite uses takes a `/` for the start of a regular
+/// expression, also when they name a property.
+const BEFORE_REGEX: [&str; 14] = [
+    "await",
+    "case",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "in",
+    "instanceof",
+    "new",
+    "return",
+    "throw",
+    "typeof",
+    "void",
+    "yield",
+];
+
+/// `a["default"] / b` for `a.default / b`. With the latter Vite loses its way in the rest of the
+/// file, and then refuses a file with `import.meta.glob` or an `import()` of a template.
+pub(super) fn keep_division(code: String, path: &Path) -> String {
+    if !code.contains('/') || !BEFORE_REGEX.iter().any(|word| code.contains(word)) {
+        return code;
+    }
+    let kept = read(&code, path, |text, program, range| {
+        let mut finder = Divided {
+            edits: BTreeMap::new(),
+        };
+        finder.visit_program(program);
+        let joiner = Joiner {
+            text,
+            edits: finder.edits,
+            impossible: false,
+        };
+        joiner.join(range)
+    });
+    kept.unwrap_or(code)
+}
+
+/// Finds the properties with such a name before a `/`.
+struct Divided {
+    edits: BTreeMap<(u32, u32), String>,
+}
+
+impl Divided {
+    /// Looks at what stands last in the left side of a `/`.
+    fn ends(&mut self, left: &Expression<'_>) {
+        let node = match left {
+            Expression::StaticMemberExpression(node) => node,
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::StaticMemberExpression(node) => node,
+                _ => return,
+            },
+            Expression::BinaryExpression(node) => return self.ends(&node.right),
+            Expression::UnaryExpression(node) => return self.ends(&node.argument),
+            Expression::AwaitExpression(node) => return self.ends(&node.argument),
+            _ => return,
+        };
+        let end = node.span.end;
+        self.left(node.object.span(), &node.property, node.optional, end);
+    }
+
+    fn left(&mut self, object: Range, name: &IdentifierName<'_>, optional: bool, end: u32) {
+        if name.span.end == end && BEFORE_REGEX.contains(&name.name.as_str()) {
+            let dot = if optional { "?." } else { "" };
+            let text = format!("{dot}[\"{}\"]", name.name);
+            self.edits.insert((object.end, end), text);
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Divided {
+    fn visit_binary_expression(&mut self, it: &BinaryExpression<'a>) {
+        if it.operator == BinaryOperator::Division {
+            self.ends(&it.left);
+        }
+        oxc_ast_visit::walk::walk_binary_expression(self, it);
+    }
+
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        if it.operator == AssignmentOperator::Division
+            && let AssignmentTarget::StaticMemberExpression(node) = &it.left
+        {
+            self.left(node.object.span(), &node.property, false, node.span.end);
+        }
+        oxc_ast_visit::walk::walk_assignment_expression(self, it);
+    }
+}
+
 /// Finds the outermost expression of a range.
 struct Whole {
     range: Range,
@@ -321,6 +411,26 @@ mod tests {
             assert!(joined(code).is_some(), "{code}");
         }
         assert_eq!(joined("a\n+ )"), None);
+    }
+
+    #[test]
+    fn a_division_is_not_taken_for_a_regular_expression() {
+        let kept = |code: &str| keep_division(code.to_string(), Path::new("a.ts"));
+        assert_eq!(kept("a.default / b"), "a[\"default\"] / b");
+        assert_eq!(
+            kept("(await a).default /= b.new"),
+            "(await a)[\"default\"] /= b.new"
+        );
+        assert_eq!(kept("a?.default / b"), "a?.[\"default\"] / b");
+        assert_eq!(kept("a * -b.new / c.do"), "a * -b[\"new\"] / c.do");
+        for code in [
+            "a.defaults / b",
+            "default_ / /a/",
+            "a.default * b",
+            "f(a.default) / b",
+        ] {
+            assert_eq!(kept(code), code);
+        }
     }
 
     #[test]

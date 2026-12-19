@@ -179,6 +179,65 @@ fn what_cannot_hold_a_switch_says_why() {
     assert!(!reasons.is_empty() && reasons.iter().all(|r| *r == TOO_DEEP));
 }
 
+/// Tried with Vite 8, vitest 4 and jest 30: each of these fails as a whole, or is not treated
+/// as the original is, when it has a switch.
+#[test]
+fn what_build_tools_read_has_no_switch() {
+    for (source, read) in [
+        (
+            "x = import.meta.glob('./a/*.ts', { eager: !0 });",
+            "('./a/*.ts', { eager: !0 })",
+        ),
+        (
+            "import.meta.glob<A>(['./a', `b`], { eager: true }).c;",
+            "(['./a', `b`], { eager: true })",
+        ),
+        (
+            "x = new URL(`./${a + 1}.png`, import.meta.url);",
+            "(`./${a + 1}.png`, import.meta.url)",
+        ),
+        (
+            "x = new Worker(new URL('./a', import.meta.url), { type: 'module' });",
+            "(new URL('./a', import.meta.url), { type: 'module' })",
+        ),
+        (
+            "vi.mock('a', () => ({ b: 1 + 1 }));",
+            "vi.mock('a', () => ({ b: 1 + 1 }));",
+        ),
+        ("const a = vi.hoisted(() => [1]);", "vi.hoisted(() => [1])"),
+        (
+            "await vi.hoisted(async () => [1]);",
+            "await vi.hoisted(async () => [1]);",
+        ),
+        (
+            "jest.mock('a', () => [1]).mock('b', () => { c(); });",
+            "jest.mock('a', () => [1]).mock('b', () => { c(); });",
+        ),
+    ] {
+        let found = found(source, "a.ts");
+        let made = made_from(source, "a.ts", &found);
+        let start = source.find(read).unwrap();
+        let inside = |m: &&Mutant| start <= m.span.start && m.span.end <= start + read.len();
+        let ids: Vec<u32> = found.mutants.iter().filter(inside).map(|m| m.id).collect();
+        let left: Vec<u32> = made.left_out.iter().map(|l| l.id).collect();
+        assert!(!ids.is_empty());
+        assert_eq!(left, ids, "{source}");
+        assert!(made.source.contains(read), "{}", made.source);
+    }
+    for source in [
+        "x = import.meta.env.A === 'b';",
+        "import.meta.hot?.accept(['./a'], () => { b(); });",
+        "x = import(a ? './b' : './c', { with: { type: 'json' } });",
+        "x = import(`./${a(1)}.js`); y = import('./' + a(1) + '.js');",
+        "x = import(a(1 + 1)); y = import(b || './c');",
+        "x = new URL('./a', b); y = new Worker('./a', { type: 'module' });",
+        "x = vi.fn(() => 1); vi.doMock('a', () => [1]); jest.fn(); a.mock(1);",
+        "x = require('a'); if (import.meta.vitest) { a(); }",
+    ] {
+        assert_eq!(made(source, "a.ts").left_out, [], "{source}");
+    }
+}
+
 #[test]
 fn mutants_of_another_file_are_all_left_out() {
     let other = found("x = a ? 1 : 2; if (b) { c(); }", "a.ts");

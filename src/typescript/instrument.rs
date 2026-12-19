@@ -12,7 +12,7 @@ use crate::find::Found;
 use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
 pub use crate::python::instrument::LeftOut;
 use crate::stack::on_stack;
-use one_line::{needs_brackets, one_line};
+use one_line::{keep_division, needs_brackets, one_line};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::Visit;
@@ -368,6 +368,9 @@ fn plan(
     places: &Places<'_>,
     names: &Names,
 ) -> Result<Plan, &'static str> {
+    if let Some(reason) = places.objection(m.span) {
+        return Err(reason);
+    }
     let on = names.on(m.id);
     let edit = |span, layer, open: String, close: &str| {
         let close = close.to_string();
@@ -394,6 +397,7 @@ fn plan(
                 let whole = format!("{before}{code}{}", &source[m.span.end..around.end]);
                 one_line(&whole, path).ok_or(HAS_LINES)?
             };
+            let code = keep_division(code, path);
             return Ok(Plan::Expression { around, code });
         }
         // No value: that is what a function without statements gives.

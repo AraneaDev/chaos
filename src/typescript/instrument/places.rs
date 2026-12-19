@@ -50,6 +50,8 @@ pub(super) struct Places<'a> {
     pub for_tests: HashMap<Span, usize>,
     pub constructors: HashSet<Span>,
     pub cases: HashMap<Span, Case>,
+    /// Code that a build tool reads as it is written, with the reason to leave it alone.
+    read: Vec<(Span, &'static str)>,
     above: Vec<AstKind<'a>>,
 }
 
@@ -89,6 +91,7 @@ impl<'a> Places<'a> {
             for_tests: HashMap::new(),
             constructors: HashSet::new(),
             cases: HashMap::new(),
+            read: Vec::new(),
             above: Vec::new(),
         }
     }
@@ -124,6 +127,13 @@ impl<'a> Places<'a> {
             }
         }
         self.statements.insert(span_of(around), aparts);
+    }
+
+    /// Why nothing in `span` can have a switch, if a build tool reads it.
+    pub fn objection(&self, span: Span) -> Option<&'static str> {
+        (self.read.iter())
+            .find(|(read, _)| read.start <= span.start && span.end <= read.end)
+            .map(|(_, reason)| *reason)
     }
 
     fn parts(&self, statements: &[Statement<'_>]) -> Vec<Part> {
@@ -319,6 +329,7 @@ impl<'a> Visit<'a> for Places<'a> {
         if is_expression(kind) && self.wanted.remove(&span) {
             self.place(span);
         }
+        self.read.extend(read_by_tools(kind));
         match kind {
             AstKind::Program(node) => self.comments = &node.comments,
             AstKind::ForStatement(node) if node.test.is_none() => {
@@ -383,4 +394,90 @@ fn takes_name(value: &Expression<'_>) -> bool {
         Expression::ClassExpression(node) => node.id.is_none(),
         _ => false,
     }
+}
+
+/// What Vite, vitest and jest read from the source while they compile it, where a switch makes
+/// the file fail or does not get the treatment that the original gets.
+fn read_by_tools(kind: AstKind<'_>) -> Option<(Span, &'static str)> {
+    let arguments = |callee: Range, whole: Range| span_of(Range::new(callee.end, whole.end));
+    match kind {
+        // It takes only texts, arrays and objects that are written out.
+        AstKind::CallExpression(node) if is_glob(&node.callee) => {
+            Some((arguments(node.callee.span(), node.span), GLOB))
+        }
+        // These go to the top of the file, where no `if` can go along. Babel also refuses a
+        // factory that uses a name from outside it.
+        AstKind::CallExpression(node) if is_hoisted(node) => Some((span_of(node.span), HOISTED)),
+        AstKind::ExpressionStatement(node) => {
+            let call = match node.expression.without_parentheses() {
+                Expression::AwaitExpression(node) => node.argument.without_parentheses(),
+                other => other,
+            };
+            matches!(call, Expression::CallExpression(call) if is_hoisted(call))
+                .then(|| (span_of(node.span), HOISTED))
+        }
+        // Of `new Worker(new URL(..), { type: 'module' })` the options are read as well.
+        AstKind::NewExpression(node) if is_file_url(node) || starts_worker(node) => {
+            Some((arguments(node.callee.span(), node.span), FILE_URL))
+        }
+        _ => None,
+    }
+}
+
+const GLOB: &str = "Vite reads the arguments of import.meta.glob while it compiles";
+const HOISTED: &str = "a mock is moved to the top of the file before it runs";
+const FILE_URL: &str = "Vite reads the path of a file from a URL while it compiles";
+
+fn is_import_meta(expr: &Expression<'_>) -> bool {
+    matches!(expr.get_inner_expression(), Expression::ImportMeta(_))
+}
+
+fn is_glob(callee: &Expression<'_>) -> bool {
+    matches!(callee.get_inner_expression(), Expression::StaticMemberExpression(member)
+        if member.property.name.starts_with("glob") && is_import_meta(&member.object))
+}
+
+/// `vi.mock(..)` and the like, also as the last of a chain of them.
+fn is_hoisted(call: &CallExpression<'_>) -> bool {
+    let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else {
+        return false;
+    };
+    let methods: &[&str] = match member.object.get_inner_expression() {
+        Expression::Identifier(name) if matches!(name.name.as_str(), "vi" | "vitest") => {
+            &["mock", "unmock", "hoisted"]
+        }
+        Expression::Identifier(name) if name.name == "jest" => &[
+            "mock",
+            "unmock",
+            "deepUnmock",
+            "enableAutomock",
+            "disableAutomock",
+        ],
+        Expression::CallExpression(before) => return is_hoisted(before),
+        _ => return false,
+    };
+    methods.contains(&member.property.name.as_str())
+}
+
+/// `new URL(.., import.meta.url)`.
+fn is_file_url(node: &NewExpression<'_>) -> bool {
+    let base = node.arguments.get(1).and_then(Argument::as_expression);
+    let is_own = |base: &Expression<'_>| {
+        matches!(base.get_inner_expression(), Expression::StaticMemberExpression(member)
+            if member.property.name == "url" && is_import_meta(&member.object))
+    };
+    is_named(&node.callee, &["URL"]) && base.is_some_and(is_own)
+}
+
+fn starts_worker(node: &NewExpression<'_>) -> bool {
+    let file = node.arguments.first().and_then(Argument::as_expression);
+    is_named(&node.callee, &["Worker", "SharedWorker"])
+        && file.is_some_and(|file| {
+            matches!(file.get_inner_expression(), Expression::NewExpression(url) if is_file_url(url))
+        })
+}
+
+fn is_named(expr: &Expression<'_>, names: &[&str]) -> bool {
+    matches!(expr.get_inner_expression(), Expression::Identifier(name)
+        if names.contains(&name.name.as_str()))
 }
