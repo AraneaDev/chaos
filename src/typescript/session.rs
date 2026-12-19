@@ -320,8 +320,10 @@ impl Session {
     ) -> Result<(), SessionError> {
         let mut left = self.extra_time;
         let (mut unused, mut late) = (0, 0);
-        let mut rest: VecDeque<(&Extra, bool)> = rest.iter().map(|extra| (extra, false)).collect();
-        while let Some((extra, is_second)) = rest.pop_front() {
+        // With the signal that has stopped it, when this is its second and last run.
+        let mut rest: VecDeque<(&Extra, Option<i32>)> =
+            rest.iter().map(|extra| (extra, None)).collect();
+        while let Some((extra, earlier)) = rest.pop_front() {
             // One that hangs must leave time for the ones after it.
             let limit = if extra.likely {
                 self.extra_time
@@ -356,10 +358,9 @@ impl Session {
                         let limit = if is_over { END_TIME } else { Duration::ZERO };
                         let status = live.node.end(limit).await?;
                         if let Some(signal) = signal_of(&status).filter(|_| is_over) {
-                            first.notes.push(stopped_note(signal));
-                            match is_second {
-                                false => rest.push_front((extra, true)),
-                                true => late += 1,
+                            match earlier {
+                                None => rest.push_front((extra, Some(signal))),
+                                Some(_) => late += 1,
                             }
                             continue;
                         }
@@ -373,12 +374,15 @@ impl Session {
             };
             let result: JobResult = serde_json::from_value(value).map_err(io::Error::from)?;
             if let Some(signal) = result.signal {
-                first.notes.push(stopped_note(signal));
-                match is_second {
-                    false => rest.push_front((extra, true)),
-                    true => late += 1,
+                match earlier {
+                    None => rest.push_front((extra, Some(signal))),
+                    Some(_) => late += 1,
                 }
                 continue;
+            }
+            // One that is stopped every time does that itself, and says nothing of the machine.
+            if let Some(signal) = earlier {
+                first.notes.push(stopped_note(signal));
             }
             if !first.add(result) {
                 unused += 1;

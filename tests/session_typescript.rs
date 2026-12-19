@@ -831,8 +831,9 @@ test("leaves one", () => {
         let (mut session, first) = world.start().await;
         let total = world.mutant("a + b", "a - b");
         let killed = named(&first, &["first", "is killed"]);
-        let result = done(&mut session, Some(total), &killed).await;
-        assert!(result.failure().unwrap().contains("orker"), "{result:#?}");
+        let stop = CancellationToken::new();
+        let end = session.run(Some(total), &killed, LIMIT, &stop).await;
+        assert_eq!(end.signal(), Some(libc::SIGKILL), "{end:#?}");
         let cache = world.repo.parent().unwrap().join("cache");
         let sleeping = || {
             let all = running_with(&cache).into_iter();

@@ -1126,3 +1126,43 @@ async fn a_first_run_that_is_stopped_every_time_names_the_signal() {
     assert!(text.contains("signal 9 (SIGKILL)"), "{text}");
     assert!(text.contains("short of memory"), "{text}");
 }
+
+#[tokio::test]
+async fn an_extra_file_that_is_stopped_from_outside_runs_again() {
+    // Nothing shows that this file loads the audited one, so it only runs to find out.
+    let hidden = "import { existsSync, writeFileSync } from 'node:fs';\n\
+         import { expect, test } from 'vitest';\n\
+         import { load } from 'loads-all';\n\
+         test('hidden', async () => {\n\
+           if (!existsSync('OUTSIDE/was')) {\n\
+             writeFileSync('OUTSIDE/was', '');\n\
+             writeFileSync('OUTSIDE/pid', `${process.pid}\\n`);\n\
+             await new Promise((ok) => setTimeout(ok, 60000));\n\
+           }\n\
+           expect((await load()).total(1, 2)).toBe(3);\n\
+         }, 90000);\n";
+    let user = "import { test } from 'vitest'; import { total } from '../src/price';\n\
+                test('user', () => { total(1, 2); });\n";
+    let files = [
+        (
+            "node_modules/loads-all/package.json",
+            r#"{"type": "module", "exports": "./i.js"}"#,
+        ),
+        (
+            "node_modules/loads-all/i.js",
+            "export const load = () => import(process.cwd() + '/src/' + 'price.ts');",
+        ),
+        ("tests/hidden.test.ts", hidden),
+        ("tests/user.test.ts", user),
+    ];
+    let world = World::new(5, &files).await;
+    let mut world = world.only(&[("a + b", "a - b")]);
+    world.settings.workers = Some(1);
+    let guard = stop_what_waits(&world, libc::SIGKILL);
+    let results = world.audit().await.unwrap();
+    guard.abort();
+    let outcome = world.outcome(&results, "a + b", "a - b");
+    assert_eq!(letter(outcome), 'K', "{outcome:?}");
+    let notes = world.notes.join("\n");
+    assert!(notes.contains("stopped by signal 9 (SIGKILL)"), "{notes}");
+}
