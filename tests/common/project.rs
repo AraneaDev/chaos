@@ -62,7 +62,11 @@ impl Project {
         let project = Project { tmp, repo };
         project.write(
             "chaos.toml",
-            &format!("python = {:?}\n", python().display().to_string()),
+            // Less than the default, so that a test does not take as long when its audit hangs.
+            &format!(
+                "python = {:?}\ntime_limit = 300\n",
+                python().display().to_string()
+            ),
         );
         project.write(
             "pyproject.toml",

@@ -41,7 +41,7 @@ impl Default for Settings {
             tests: None,
             strings: false,
             mutations_off: Vec::new(),
-            time_limit: Duration::from_secs(300),
+            time_limit: Duration::from_secs(900),
             workers: None,
             memory_limit_mb: None,
             max_survivors: 20,

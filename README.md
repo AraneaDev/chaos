@@ -82,7 +82,7 @@ The tool is called `audit`. Its inputs use the same limits as the command line:
 | `maxSurvivors` | Show at most this many places with survivors. |
 | `timeLimit` | Seconds for the whole audit, 1 to 86400. |
 
-Inputs that are left out come from the project's `chaos.toml`, else the defaults: no string changes, 20 places with survivors, 300 seconds. Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
+Inputs that are left out come from the project's `chaos.toml`, else the defaults: no string changes, 20 places with survivors, 900 seconds. Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
 
 - Calls run one after the other. A call that waits for another one does not use up its `timeLimit` while it waits.
 - Progress is sent when the client asks for it with a progress token, at most four times a second.
@@ -99,7 +99,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `tests` | Test paths to run, instead of choosing the test files that import the audited file | chosen from imports |
 | `strings` | Change string literals | `false` |
 | `mutations_off` | Kinds of change to skip, such as `"number"` or `"call"` | none |
-| `time_limit` | Seconds for the whole audit, 1 to 86400 | 300 |
+| `time_limit` | Seconds for the whole audit, 1 to 86400 | 900 |
 | `workers` | At most how many mutants are tested at once; free memory and cores can lower it | chosen from free memory and cores |
 | `memory_limit` | Megabytes that all workers together may use, which limits how many run at once | none |
 | `max_survivors` | How many places with survivors are shown | 20 |

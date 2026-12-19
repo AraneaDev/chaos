@@ -222,7 +222,10 @@ fn the_waiting_pytest_ends_when_chaos_is_killed() {
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     project.write(
         "chaos.toml",
-        &format!("python = {:?}\n", wrapper.display().to_string()),
+        &format!(
+            "python = {:?}\ntime_limit = 300\n",
+            wrapper.display().to_string()
+        ),
     );
     let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
     command.args(["audit", "price.py"]);
@@ -291,7 +294,7 @@ fn no_strings_wins_over_the_project_setting() {
     project.write(
         "chaos.toml",
         &format!(
-            "python = {:?}\nstrings = true\n",
+            "python = {:?}\ntime_limit = 300\nstrings = true\n",
             common::python().display().to_string()
         ),
     );

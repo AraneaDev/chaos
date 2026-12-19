@@ -46,7 +46,7 @@ struct AuditArgs {
     /// Show at most this many places with survivors
     #[arg(long, value_name = "N")]
     max_survivors: Option<usize>,
-    /// Stop after this many seconds, for the whole audit
+    /// Stop after this many seconds, for the whole audit [default: chaos.toml, else 900]
     #[arg(long, value_name = "SECONDS", value_parser = parse_time_limit)]
     time_limit: Option<Duration>,
     /// Print the report, or the list, as JSON

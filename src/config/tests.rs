@@ -18,7 +18,7 @@ fn no_file_gives_the_defaults() {
     let dir = TempDir::new().unwrap();
     let settings = load_settings(dir.path()).unwrap();
     assert_eq!(settings, Settings::default());
-    assert_eq!(settings.time_limit, Duration::from_secs(300));
+    assert_eq!(settings.time_limit, Duration::from_secs(900));
     assert_eq!(settings.max_survivors, 20);
     assert!(!settings.strings);
 }
