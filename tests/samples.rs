@@ -87,6 +87,13 @@ async fn changes_that_seem_to_break_everything_are_made_too() {
     check("unnoticed", "inbox.py").await;
 }
 
+/// A change that mostly gives the same as its neighbour still has to be made: next to a class
+/// with operators of its own it can be the only one that no test notices.
+#[tokio::test]
+async fn a_class_with_operators_of_its_own_has_survivors_that_no_neighbour_stands_for() {
+    check("own_operators", "report.py").await;
+}
+
 #[tokio::test]
 async fn code_that_shares_its_line_is_listed_as_skipped() {
     let audited = check("shared_lines", "shared.py").await;

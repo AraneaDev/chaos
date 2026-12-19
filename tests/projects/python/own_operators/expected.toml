@@ -1,0 +1,195 @@
+# Worked out by hand from the code and its tests. The comment on each row says why that
+# outcome follows. The classes in query.py give some operators a meaning of their own, so
+# one change goes unnoticed where others that mostly do the same are caught.
+
+# test_is_missing: None is not a version, so this says True
+[[mutant]]
+file = "report.py"
+line = 9
+mutator = "equality"
+replacement = "None is not version"
+outcome = "killed"
+
+# Version has no == of its own, so this is False as well
+[[mutant]]
+file = "report.py"
+line = 9
+mutator = "equality"
+replacement = "None == version"
+outcome = "survived"
+
+# test_is_missing: assert True is False
+[[mutant]]
+file = "report.py"
+line = 9
+mutator = "equality"
+replacement = "None != version"
+outcome = "killed"
+
+# test_is_missing: assert True is False
+[[mutant]]
+file = "report.py"
+line = 9
+mutator = "equality"
+replacement = "None < version"
+outcome = "killed"
+
+# test_is_missing: TypeError: '<=' not supported between instances of 'NoneType' and 'Version'
+[[mutant]]
+file = "report.py"
+line = 9
+mutator = "equality"
+replacement = "None <= version"
+outcome = "killed"
+
+# a version has a < that says False for None, and the one test of it expects False
+[[mutant]]
+file = "report.py"
+line = 9
+mutator = "equality"
+replacement = "None > version"
+outcome = "survived"
+
+# test_is_missing: TypeError: '>=' not supported between instances of 'NoneType' and 'Version'
+[[mutant]]
+file = "report.py"
+line = 9
+mutator = "equality"
+replacement = "None >= version"
+outcome = "killed"
+
+# test_is_missing: assert True is False
+[[mutant]]
+file = "report.py"
+line = 9
+mutator = "return"
+replacement = "not (None is version)"
+outcome = "killed"
+
+# test_without_date: AssertionError: assert None == [{'left_on': None}]
+[[mutant]]
+file = "report.py"
+line = 5
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# test_without_date: AssertionError: assert [] == [{'left_on': None}]
+[[mutant]]
+file = "report.py"
+line = 5
+mutator = "equality"
+replacement = "Column(\"left_on\") != None"
+outcome = "killed"
+
+# a column is not None, so every row is chosen, and the only row of the test has to be
+[[mutant]]
+file = "report.py"
+line = 5
+mutator = "equality"
+replacement = "Column(\"left_on\") is not None"
+outcome = "survived"
+
+# test_without_date: TypeError: '<' not supported between instances of 'Column' and 'NoneType'
+[[mutant]]
+file = "report.py"
+line = 5
+mutator = "equality"
+replacement = "Column(\"left_on\") < None"
+outcome = "killed"
+
+# test_title: AssertionError: assert None == '<home>'
+[[mutant]]
+file = "report.py"
+line = 13
+mutator = "return"
+replacement = "None"
+outcome = "killed"
+
+# test_title: TypeError: can only concatenate str (not "Page") to str
+[[mutant]]
+file = "report.py"
+line = 13
+mutator = "arithmetic"
+replacement = "\"<%s>\" + page"
+outcome = "killed"
+
+# test_title: TypeError: unsupported operand type(s) for -: 'str' and 'Page'
+[[mutant]]
+file = "report.py"
+line = 13
+mutator = "arithmetic"
+replacement = "\"<%s>\" - page"
+outcome = "killed"
+
+# test_title: TypeError: can't multiply sequence by non-int of type 'Page'
+[[mutant]]
+file = "report.py"
+line = 13
+mutator = "arithmetic"
+replacement = "\"<%s>\" * page"
+outcome = "killed"
+
+# test_title: TypeError: unsupported operand type(s) for /: 'str' and 'Page'
+[[mutant]]
+file = "report.py"
+line = 13
+mutator = "arithmetic"
+replacement = "\"<%s>\" / page"
+outcome = "killed"
+
+# test_title: TypeError: unsupported operand type(s) for //: 'str' and 'Page'
+[[mutant]]
+file = "report.py"
+line = 13
+mutator = "arithmetic"
+replacement = "\"<%s>\" // page"
+outcome = "killed"
+
+# test_title: TypeError: unsupported operand type(s) for ** or pow(): 'str' and 'Page'
+[[mutant]]
+file = "report.py"
+line = 13
+mutator = "arithmetic"
+replacement = "\"<%s>\" ** page"
+outcome = "killed"
+
+# test_title: TypeError: unsupported operand type(s) for >>: 'str' and 'Page'
+[[mutant]]
+file = "report.py"
+line = 13
+mutator = "arithmetic"
+replacement = "\"<%s>\" >> page"
+outcome = "killed"
+
+# test_title: TypeError: unsupported operand type(s) for <<: 'str' and 'Page'
+[[mutant]]
+file = "report.py"
+line = 13
+mutator = "arithmetic"
+replacement = "\"<%s>\" << page"
+outcome = "killed"
+
+# a page has a | that fills it in after a text, as % does
+[[mutant]]
+file = "report.py"
+line = 13
+mutator = "arithmetic"
+replacement = "\"<%s>\" | page"
+outcome = "survived"
+
+# test_title: TypeError: unsupported operand type(s) for &: 'str' and 'Page'
+[[mutant]]
+file = "report.py"
+line = 13
+mutator = "arithmetic"
+replacement = "\"<%s>\" & page"
+outcome = "killed"
+
+# test_title: TypeError: unsupported operand type(s) for ^: 'str' and 'Page'
+[[mutant]]
+file = "report.py"
+line = 13
+mutator = "arithmetic"
+replacement = "\"<%s>\" ^ page"
+outcome = "killed"
