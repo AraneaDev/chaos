@@ -59,6 +59,7 @@ STOPPED = re.compile(r"exited unexpectedly with exit code \S+ \((SIG\w+)\)")
 FAILED = "fail without any change to the code"
 # The same for a process that was stopped from outside, after which Chaos ran that part again.
 STOPPED_CHAOS = re.compile(r"stopped by signal (?:\d+ \()?(\w+)")
+UNKNOWN_END = "it is not known how"
 
 
 # --- Reading results. Tested in bench/test_compare_typescript.py. ---------------------------
@@ -160,6 +161,8 @@ def chaos_problems(report, test_files, workers):
     found = shared.chaos_problems(report, test_files, workers)
     stopped = [name for note in report["notes"] for name in STOPPED_CHAOS.findall(note)]
     found += [f"a process of Chaos was stopped by {name}, and that part ran again" for name in stopped]
+    if any(UNKNOWN_END in note for note in report["notes"]):
+        found.append(f"a process of Chaos ended, and {UNKNOWN_END}, and that part ran again")
     if count := report["not_scored"]["not_measured"]:
         why = [r for r in report["not_scored"]["reasons"] if r["kind"] == "not measured"]
         why = ", ".join(f"{r['reason']} ({r['count']})" for r in why)

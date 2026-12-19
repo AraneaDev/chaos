@@ -114,8 +114,13 @@ class ReadingChaos(unittest.TestCase):
         self.assertIn("a process of Chaos was stopped by SIGKILL, and that part ran again", problem)
         with open(os.path.join(compare.HERE, "../src/schedule.rs")) as opened:
             source = opened.read()
-            self.assertIn('"stopped by signal {}"', source)
+            self.assertIn('"was stopped by signal 9 (SIGKILL)"', source)
+            self.assertIn('"was stopped by signal {number}"', source)
             self.assertIn("so that part ran again", source)
+            self.assertIn(f"ended, and {compare.UNKNOWN_END}", source)
+        note = "In the first run the process of the tests ended, and it is not known how, so that part ran again."
+        (problem,) = compare.chaos_problems({**report, "notes": [note]}, 2, 2)
+        self.assertIn("a process of Chaos ended, and it is not known how", problem)
         some = {"total": 2, "not_measured": 2, "reasons": [{"kind": "not measured", "reason": "why", "count": 2}]}
         (problem,) = compare.chaos_problems({**report, "not_scored": some, "mutants": 4}, 2, 2)
         self.assertEqual(problem, "Chaos has no result for 2 mutants: why (2)")
