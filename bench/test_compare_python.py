@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -419,6 +420,50 @@ class KeepEvery(unittest.TestCase):
             self.assertEqual(read(one), read(two))
             self.assertNotEqual(read(one), original)
             self.assertEqual(slurp(os.path.join(project, "tests", "test_m.py"), "rb"), original)
+
+    def test_a_link_out_of_the_project_is_refused_before_anything_is_written(self):
+        writes = "#!/bin/sh\nfor file in pkg/m.py chaos.toml tests/test_m.py .pytest_cache; do echo written >> $file; done\nexit 1\n"
+        for linked in (None, "pkg", "pkg/m.py", "chaos.toml", "tests", "tests/test_m.py"):
+            for relative in (False, True):
+                for use_git in (False, True):
+                    with self.subTest(linked=linked, relative=relative, git=use_git), tempfile.TemporaryDirectory() as top:
+                        top = os.path.realpath(top)
+                        project, work, tool = (os.path.join(top, name) for name in ("p", "work", "tool"))
+                        files = {"pkg/m.py": "X = 1\n", "tests/test_m.py": SAMPLE, "chaos.toml": "workers = 9\n"}
+                        files = {os.path.join(project, name): text for name, text in files.items()}
+                        for path, text in {**files, tool: writes}.items():
+                            os.makedirs(os.path.dirname(path), exist_ok=True)
+                            with open(path, "w") as f:
+                                f.write(text)
+                        os.chmod(tool, 0o755)
+                        os.mkdir(work)
+                        if linked:
+                            path, real = os.path.join(project, linked), os.path.join(top, "real")
+                            os.rename(path, real)
+                            os.symlink(os.path.relpath(real, os.path.dirname(path)) if relative else real, path)
+                        if use_git:
+                            for command in (["init", "-q"], ["add", "-A"]):
+                                subprocess.run(["git", "-C", project, *command], check=True, capture_output=True)
+                        args = argparse.Namespace(
+                            project=project, file="pkg/m.py", tests=["tests/test_m.py"], keep_every=1,
+                            chaos=tool, cosmic_ray=tool, python=sys.executable,
+                        )  # fmt: skip
+                        for run in (lambda: cp.run_chaos(args, work, use_git), lambda: cp.run_cosmic(args, work, use_git, False)):
+                            if linked:
+                                with self.assertRaisesRegex(cp.SetupError, f"`{linked}` is a link .* leads out of the copy"):
+                                    run()
+                            else:
+                                self.assertTrue(run()["problems"])
+                        self.assertEqual({path: slurp(path) for path in files}, files)
+
+    def test_a_file_is_written_in_the_place_of_a_link(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("a", "b"):
+                with open(os.path.join(root, name), "w") as f:
+                    f.write(name)
+            os.symlink("a", os.path.join(root, "link"))
+            cp.write_file(root, os.path.join(root, "link"), "new")
+            self.assertEqual([slurp(os.path.join(root, name)) for name in ("a", "link")], ["a", "new"])
 
     def test_header_banner_and_file_name(self):
         selection = {"tests/a.py": {"total": 5, "kept": ["test_a", "T.test_c"], "left_out": ["test_b", "T.test_d", "test_e"]}}

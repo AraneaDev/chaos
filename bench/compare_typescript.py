@@ -9,12 +9,17 @@ FILE and the tests are relative to PROJECT. The project is never written to: eac
 its own copy in a short temporary folder, with the packages of the project, and the copies are
 removed afterwards, also on Ctrl-C and on errors. Stryker is installed once into a cache outside
 the repository and from there only into its own copy, in a folder where it finds the vitest of
-the project.
+the project. A project with a link to a place outside of it is refused, because the tools could
+write there through it. Only a `node_modules` that is a link is copied instead.
 
 One audit at a time, the tools take turns, and the middle run by total time counts. Both get the
 same number of workers and the same test files, and neither changes texts. With `--keep-every N`
 the 1st test function of each test file stays and every N after that, in both copies, so there
 are weak spots to find. Tests that do not run are not counted.
+
+When a process is stopped for lack of memory, or a mutant of Chaos has no result, the result does
+not count. Chaos tells of other signals only in its first run: when somebody else stops a process
+after that, it tests that mutant again and says nothing.
 
 The exit code is 0 when the result counts, 2 when it does not and 1 when nothing could run.
 """
@@ -49,6 +54,8 @@ STOPPED = re.compile(r"exited unexpectedly with exit code \S+ \((SIG\w+)\)")
 
 # As in src, which a test compares: the note about tests that fail in the first run.
 FAILED = "fail without any change to the code"
+# The same for a process that was stopped from outside, after which Chaos ran that part again.
+STOPPED_CHAOS = re.compile(r"stopped by signal (?:\d+ \()?(\w+)")
 
 
 # --- Reading results. Tested in bench/test_compare_typescript.py. ---------------------------
@@ -145,8 +152,15 @@ def stryker_problems(report, mutants, tests, log):
 
 def chaos_problems(report, test_files, workers):
     """Everything that makes a run of Chaos not count. Stryker refuses to start when a test fails
-    in the first run, and Chaos goes on without that test."""
+    in the first run, and Chaos goes on without that test. Chaos also goes on when a process is
+    stopped from outside, but only its notes about the first run say so."""
     found = shared.chaos_problems(report, test_files, workers)
+    stopped = [name for note in report["notes"] for name in STOPPED_CHAOS.findall(note)]
+    found += [f"a process of Chaos was stopped by {name}, and that part ran again" for name in stopped]
+    if count := report["not_scored"]["not_measured"]:
+        why = [r for r in report["not_scored"]["reasons"] if r["kind"] == "not measured"]
+        why = ", ".join(f"{r['reason']} ({r['count']})" for r in why)
+        found.append(f"Chaos has no result for {count} mutants: {why}")
     found += [f"Chaos did not use every test: {note}" for note in report["notes"] if FAILED in note]
     if report["unreliable_tests"]:
         found.append(f"Chaos calls tests unreliable: {report['unreliable_tests']}")
@@ -252,13 +266,14 @@ def package_folders(project):
 
 
 def copy_packages(project, dest):
-    """Copies the installed packages. They are no links to the project, because a tool can write
-    in them."""
+    """Copies the installed packages, also when their folder is a link in the project, because a
+    tool can write in them."""
     for folder in package_folders(project):
         source, target = os.path.realpath(os.path.join(project, folder)), os.path.join(dest, folder)
-        shutil.copytree(
-            source, target, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns(*NOT_COPIED)
-        )
+        # What git has of it comes along too.
+        if os.path.isdir(shared.inside(dest, target)):
+            shutil.rmtree(target)
+        shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns(*NOT_COPIED))
 
 
 def vitest_folder(dest, package):
@@ -277,9 +292,9 @@ def vitest_version(folder):
         return json.load(opened)["version"]
 
 
-def remove_other_tests(vitest, package, tests, config):
-    """Takes every test file away from a copy that vitest would run and that is not one of
-    `tests`. Returns how many."""
+def remove_other_tests(vitest, dest, package, tests, config):
+    """Takes every test file away from the copy `dest` that vitest would run for this package and
+    that is not one of `tests`. Returns how many."""
     command = ["node", os.path.join(vitest, "vitest.mjs"), "list", "--filesOnly", "--json"]
     command += ["--config", config] if config else []
     done = subprocess.run(command, cwd=package, capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -292,11 +307,14 @@ def remove_other_tests(vitest, package, tests, config):
     given = {os.path.realpath(os.path.join(package, test)) for test in tests}
     if missing := sorted(given - files):
         raise SetupError(f"vitest does not run {', '.join(os.path.relpath(each, package) for each in missing)}")
-    for file in files - given:
+    others = sorted(files - given)
+    for file in others:
         if not file.startswith(os.path.realpath(package) + os.sep):
             raise SetupError(f"{file} is a test file outside of the package")
-        os.remove(file)
-    return len(files - given)
+        shared.inside(dest, file)
+    for file in others:
+        os.remove(shared.inside(dest, file))
+    return len(others)
 
 
 def thin(args, dest, write):
@@ -319,22 +337,28 @@ def thin(args, dest, write):
         if write and left:
             if os.path.islink(path) or not os.path.realpath(path).startswith(dest + os.sep):
                 raise SetupError(f"`{test}` is a link, it is not rewritten")
-            with open(path, "wb") as opened:
-                opened.write(answer["source"].encode())
+            shared.write_file(dest, path, answer["source"])
     return selection
 
 
 def new_copy(args, work, name):
     dest = os.path.join(work, name)
     shared.copy_project(args.project, dest, args.use_git)
+    for folder in package_folders(args.project):
+        # Their packages are copied below.
+        if os.path.islink(link := os.path.join(dest, folder)):
+            shared.inside(dest, os.path.dirname(link))
+            os.unlink(link)
+    shared.refuse_links(dest)
     for needed in [args.file, *args.tests]:
         if not os.path.isfile(os.path.join(dest, needed)):
             raise SetupError(f"`{needed}` is no file in the copy of the project (is it tracked in git?)")
     if args.use_git:
         # Chaos copies the whole repository when git says that the project is part of it.
         for command in (["init", "-q"], ["add", "-A", "-f"]):
-            subprocess.run(["git", *command], cwd=dest, check=True, capture_output=True)
+            subprocess.run(["git", *command], cwd=dest, check=True, capture_output=True, env=shared.git_env())
     copy_packages(args.project, dest)
+    shared.refuse_links(dest)
     if args.keep_every > 1:
         thin(args, dest, write=True)
     return dest
@@ -358,7 +382,7 @@ class Copies:
         if self.vitest.split(".")[0] not in VITEST:
             raise SetupError(f"vitest {self.vitest} is not one of {', '.join(VITEST)}")
         self.stryker = os.path.join(stryker, self.package).rstrip("/")
-        self.removed = remove_other_tests(vitest, self.stryker, self.tests, args.vitest_config)
+        self.removed = remove_other_tests(vitest, stryker, self.stryker, self.tests, args.vitest_config)
         self.prepare_chaos()
         self.prepare_stryker()
 
@@ -368,17 +392,20 @@ class Copies:
         with open(os.path.join(config, "config.toml"), "w") as f:
             f.write(f"allowed_folders = {shared.toml_list([os.path.join(self.work, 'k')])}\n")
             f.write("allow_project_commands = true\n")
-        with open(os.path.join(self.chaos, "chaos.toml"), "w") as f:
-            f.write(f"tests = {shared.toml_list(self.tests)}\n")
-            f.write(f"workers = {self.args.workers}\nstrings = false\ntime_limit = 86400\n")
-            f.write(f'max_survivors = {shared.SURVIVOR_LIMIT}\nrunner = "vitest"\n')
-            if self.args.vitest_config:
-                f.write(f"runner_config = {shared.toml_string(self.args.vitest_config)}\n")
+        settings = (
+            f"tests = {shared.toml_list(self.tests)}\n"
+            f"workers = {self.args.workers}\nstrings = false\ntime_limit = 86400\n"
+            f'max_survivors = {shared.SURVIVOR_LIMIT}\nrunner = "vitest"\n'
+        )
+        if self.args.vitest_config:
+            settings += f"runner_config = {shared.toml_string(self.args.vitest_config)}\n"
+        shared.write_file(self.work, os.path.join(self.chaos, "chaos.toml"), settings)
 
     def prepare_stryker(self):
         # A `node_modules` of its own in the one of the project: Stryker finds its packages in
         # there first, and the vitest of the project one folder up.
         packages = os.path.join(self.stryker, "node_modules", ".stryker", "node_modules")
+        shared.inside(self.work, packages)
         shutil.copytree(stryker_gaps.installed("stryker-vitest", "--legacy-peer-deps"), packages, symlinks=True)
         scope = os.path.join(packages, "@stryker-mutator")
         self.program = os.path.join(scope, "core", "bin", "stryker.js")
@@ -386,8 +413,7 @@ class Copies:
         runner = os.path.join(scope, "vitest-runner", "dist", "src", "index.js")
         config = stryker_config(self.file, self.args.workers, runner, self.report, self.args.vitest_config)
         self.config = os.path.join(self.stryker, "stryker.compare.json")
-        with open(self.config, "w") as f:
-            json.dump(config, f)
+        shared.write_file(self.work, self.config, json.dumps(config))
 
 
 # --- One run of each tool -------------------------------------------------------------------
@@ -448,6 +474,33 @@ def run_stryker(args, copies):
     run["counts"] = stryker_counts(run["mutants"])
     run["problems"] += stryker_problems(report, run["mutants"], copies.tests, log)
     return run
+
+
+def killed_for_memory():
+    """How many processes the system has stopped for lack of memory: of the control group that
+    this script and the tools are in, or else of the whole machine."""
+    places = ["/proc/vmstat"]
+    if os.path.exists("/proc/self/cgroup"):
+        with open("/proc/self/cgroup") as opened:
+            own = [line.rstrip("\n")[3:] for line in opened if line.startswith("0::")]
+        places = [f"/sys/fs/cgroup{folder}/memory.events" for folder in own] + places
+    for path in places:
+        try:
+            with open(path) as opened:
+                return next(int(line.split()[1]) for line in opened if line.startswith("oom_kill "))
+        except (OSError, StopIteration):
+            continue
+    return 0
+
+
+def watched(run, name):
+    """One run, with what the tool itself may not say: that a process of it was stopped for lack
+    of memory. Chaos then tests that mutant again."""
+    before = killed_for_memory()
+    result = run()
+    if count := killed_for_memory() - before:
+        result["problems"].append(f"the system stopped {count} processes for lack of memory while {name} ran")
+    return result
 
 
 def probe(args, copies, line):
@@ -637,7 +690,7 @@ def run_all(args, work):
         for number in range(1, args.runs + 1):
             for name, run in (("chaos", run_chaos), ("stryker", run_stryker)):
                 print(f"run {number} of {args.runs}: {name}", file=sys.stderr, flush=True)
-                runs[name].append(run(args, copies))
+                runs[name].append(watched(lambda run=run: run(args, copies), name.capitalize()))
     except BaseException as error:
         result = compare(*runs.values())
         result.update(counts=False, incomplete=type(error).__name__)

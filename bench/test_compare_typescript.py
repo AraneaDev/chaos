@@ -1,11 +1,16 @@
 """Tests for the parts of compare_typescript.py that need neither Stryker nor Chaos, and for
 leaving out tests, which needs Node. Run by `cargo test` through tests/bench.rs."""
 
+import contextlib
+import io
+import json
 import os
+import subprocess
 import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import compare_typescript as compare  # noqa: E402
@@ -92,7 +97,7 @@ class ReadingChaos(unittest.TestCase):
             "partial": False, "stopped_at_time_limit": False, "test_files_not_tried": 0, "test_files_left_out": 0,
             "no_test_loads_file": False, "test_files_used": 2, "workers": 2, "strings": False, "survivors_hidden": 0,
             "sandbox_left_behind": None, "survivors": [entry("b")], "survived": 1, "not_reached": 0, "killed": 1,
-            "timed_out": 0, "not_scored": {"total": 0}, "mutants": 2, "unreliable_tests": [], "notes": ["A note."],
+            "timed_out": 0, "not_scored": {"total": 0, "not_measured": 0}, "mutants": 2, "unreliable_tests": [], "notes": ["A note."],
         }  # fmt: skip
         self.assertEqual(compare.chaos_problems(report, 2, 2), [])
         self.assertEqual(compare.chaos_problems(report, 2, 1), ["Chaos used 2 workers, not 1"])
@@ -103,6 +108,26 @@ class ReadingChaos(unittest.TestCase):
         self.assertIn("unreliable", compare.chaos_problems({**report, "unreliable_tests": ["a"]}, 2, 2)[0])
         with open(os.path.join(compare.HERE, "../src/typescript/schedule/first_run.rs")) as opened:
             self.assertIn(compare.FAILED, opened.read())
+        # As `stopped_note` in src writes it.
+        note = "In the first run the process of the tests was stopped by signal 9 (SIGKILL), so that part ran again."
+        (problem,) = compare.chaos_problems({**report, "notes": [note]}, 2, 2)
+        self.assertIn("a process of Chaos was stopped by SIGKILL, and that part ran again", problem)
+        with open(os.path.join(compare.HERE, "../src/schedule.rs")) as opened:
+            source = opened.read()
+            self.assertIn('"stopped by signal {}"', source)
+            self.assertIn("so that part ran again", source)
+        some = {"total": 2, "not_measured": 2, "reasons": [{"kind": "not measured", "reason": "why", "count": 2}]}
+        (problem,) = compare.chaos_problems({**report, "not_scored": some, "mutants": 4}, 2, 2)
+        self.assertEqual(problem, "Chaos has no result for 2 mutants: why (2)")
+
+    def test_a_process_that_the_system_stopped_for_memory_is_a_problem(self):
+        with mock.patch.object(compare, "killed_for_memory", side_effect=[3, 5]):
+            run = compare.watched(lambda: {"problems": ["one"]}, "Chaos")
+        self.assertEqual(run["problems"][0], "one")
+        self.assertIn("stopped 2 processes for lack of memory while Chaos ran", run["problems"][1])
+        with mock.patch.object(compare, "killed_for_memory", return_value=3):
+            self.assertEqual(compare.watched(lambda: {"problems": []}, "Chaos"), {"problems": []})
+        self.assertGreaterEqual(compare.killed_for_memory(), 0)
 
     def test_two_of_the_same_are_two(self):
         self.assertEqual(self.verdicts(1, ["b"], [], [(1, "b"), (1, "b")]), ["survived", "caught"])
@@ -167,6 +192,146 @@ class Copying(unittest.TestCase):
             self.assertEqual(compare.vitest_version(compare.vitest_folder(dest, "packages/a")), "5.1.2")
             with self.assertRaises(compare.SetupError):
                 compare.package_folder(os.path.join(project, "node_modules/vitest/.."), "x.ts")
+
+
+class Links(unittest.TestCase):
+    """The whole comparison with tools that fail and that write where the real ones can, on a
+    project where something is a link to a place outside of it."""
+
+    VITEST = """import { readdirSync } from "node:fs";
+const files = readdirSync("src").filter((file) => file.includes(".test."));
+console.log(JSON.stringify(files.map((file) => ({ file: `${process.cwd()}/src/${file}` }))));
+"""
+    WRITES = """mkdir -p .stryker-tmp node_modules/.vite node_modules/.stryker
+for file in .stryker-tmp/x node_modules/.vite/x node_modules/.stryker/x node_modules/dep/index.js src/a.ts chaos.toml
+do echo written >> $file; done
+"""
+
+    def project(self, top):
+        fakes = os.path.join(top, "fakes")
+        for file, text in {
+            "p/package.json": "{}",
+            "p/node_modules/vitest/package.json": '{"version": "5.1.2"}',
+            "p/node_modules/vitest/vitest.mjs": self.VITEST,
+            "p/packages/a/package.json": "{}",
+            "p/packages/a/chaos.toml": "workers = 9\n",
+            "p/packages/a/stryker.compare.json": "{}",
+            "p/packages/a/src/a.ts": "export const a = 1;\n",
+            "p/packages/a/src/a.test.ts": "test('one', () => {});\ntest('two', () => {});\n",
+            "p/packages/a/src/other.test.ts": "test('other', () => {});\n",
+            "p/packages/a/node_modules/dep/index.js": "1\n",
+            "fakes/chaos": f"#!/bin/sh\n[ $1 = audit ] || exit 0\n{self.WRITES}exit 1\n",
+            "fakes/modules/@stryker-mutator/core/bin/stryker.js": "import { execFileSync } from 'node:child_process';\n"
+            f"execFileSync('sh', ['-c', {json.dumps(self.WRITES)}]);\nprocess.exit(1);\n",
+            "fakes/modules/@stryker-mutator/core/package.json": '{"type": "module"}',
+        }.items():
+            path = os.path.join(top, file)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as opened:
+                opened.write(text)
+        os.chmod(os.path.join(fakes, "chaos"), 0o755)
+        return os.path.join(top, "p"), fakes
+
+    def everything(self, top):
+        """Every file with its bytes and every link with its target, without what git keeps."""
+        found = {}
+        for folder, names, files in os.walk(top):
+            names[:] = [name for name in names if name != ".git"]
+            for path in (os.path.join(folder, name) for name in names + files):
+                if os.path.islink(path):
+                    found[path] = os.readlink(path)
+                elif os.path.isfile(path):
+                    with open(path, "rb") as opened:
+                        found[path] = (os.stat(path).st_mode, opened.read())
+                else:
+                    found[path] = None
+        return found
+
+    def check(self, linked, refused, relative=False, git=False):
+        with tempfile.TemporaryDirectory() as top, tempfile.TemporaryDirectory(dir="/tmp") as away:
+            top = os.path.realpath(top)
+            project, fakes = self.project(top)
+            if linked:
+                path, real = os.path.join(project, linked), os.path.join(top, "real")
+                os.rename(path, real)
+                os.symlink(os.path.relpath(real, os.path.dirname(path)) if relative else real, path)
+            if git:
+                for command in (["init", "-q"], ["add", "-A", "-f"]):
+                    subprocess.run(["git", "-C", project, *command], check=True, capture_output=True)
+            before = self.everything(top)
+            installed = compare.stryker_gaps.installed
+            modules = os.path.join(fakes, "modules")
+            fake = mock.patch.object(
+                compare.stryker_gaps, "installed",
+                lambda name, *flags: modules if name == "stryker-vitest" else installed(name, *flags),
+            )  # fmt: skip
+            out, tests = os.path.join(away, "out"), "packages/a/src/a.test.ts"
+            arguments = [project, "packages/a/src/a.ts", "--tests", tests, "--keep-every", "2", "--runs", "1"]
+            arguments += ["--chaos", os.path.join(fakes, "chaos"), "--out", out, "--tmp-base", away]
+            said, quiet = None, io.StringIO()
+            with fake, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                try:
+                    compare.main(arguments)
+                except compare.SetupError as error:
+                    said = str(error)
+            self.assertEqual(self.everything(top), before)
+            if refused:
+                self.assertIn("leads out of the copy", said or "nothing")
+                self.assertIn(linked, said)
+                self.assertNotIn("run 1", quiet.getvalue())
+            else:
+                self.assertIsNone(said)
+                self.assertIn("run 1 of 1: stryker", quiet.getvalue())
+
+    def check_all(self, linked, refused=True):
+        for relative in (False, True):
+            for git in (False, True):
+                with self.subTest(linked=linked, relative=relative, git=git):
+                    self.check(linked, refused, relative, git)
+
+    def test_a_project_without_links_stays_as_it_was(self):
+        self.check_all(None, refused=False)
+
+    def test_the_package_is_a_link(self):
+        self.check_all("packages/a")
+
+    def test_a_folder_above_the_package_is_a_link(self):
+        self.check_all("packages")
+
+    def test_the_settings_of_chaos_are_a_link(self):
+        self.check_all("packages/a/chaos.toml")
+
+    def test_the_settings_for_stryker_are_a_link(self):
+        self.check_all("packages/a/stryker.compare.json")
+
+    def test_the_file_or_a_test_file_is_a_link(self):
+        for file in ("a.ts", "a.test.ts", "other.test.ts"):
+            self.check_all(f"packages/a/src/{file}")
+
+    def test_the_packages_are_a_link(self):
+        for folder in ("packages/a/node_modules", "node_modules"):
+            self.check_all(folder, refused=False)
+
+    def test_one_package_is_a_link(self):
+        self.check_all("packages/a/node_modules/dep")
+
+    def test_links_inside_the_project_are_fine(self):
+        with tempfile.TemporaryDirectory() as top:
+            top = os.path.realpath(top)
+            for path in ("w/k/real", "away"):
+                os.makedirs(os.path.join(top, path))
+            copy = os.path.join(top, "w/k")
+            os.symlink("real", os.path.join(copy, "link"))
+            os.symlink("link/missing", os.path.join(copy, "broken"))
+            compare.shared.refuse_links(copy)
+            # In the work folder, and not in the copy.
+            os.symlink("../../away", os.path.join(copy, "real/out"))
+            os.symlink("real/out", os.path.join(copy, "twice"))
+            with self.assertRaisesRegex(compare.SetupError, "leads out of the copy"):
+                compare.shared.refuse_links(copy)
+            with self.assertRaises(compare.SetupError):
+                compare.shared.inside(copy, os.path.join(copy, "twice/new.txt"))
+            self.assertEqual(os.listdir(os.path.join(top, "away")), [])
 
 
 class LeavingOutTests(unittest.TestCase):

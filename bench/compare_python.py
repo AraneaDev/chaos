@@ -4,7 +4,9 @@ cosmic-ray finds, and how much faster is it per tested mutant?
 
 Standard library only. One audit at a time, tools alternate, and the middle run by total
 time counts. The project given is never written to: each tool works on its own copy in a
-short temporary folder, which is removed afterwards, also on Ctrl-C and on errors.
+short temporary folder, which is removed afterwards, also on Ctrl-C and on errors. A
+project with a link to a place outside of it is refused, because the tools could write there
+through it.
 
     python3 bench/compare_python.py PROJECT FILE --tests TEST [TEST ...] \\
         --python PYTHON --chaos CHAOS --cosmic-ray COMMAND --out FOLDER [--runs 3]
@@ -510,9 +512,49 @@ def result_base(out, file, stamp, keep_every):
 def is_git_project(project):
     done = subprocess.run(
         ["git", "-C", project, "rev-parse", "--is-inside-work-tree"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, env=git_env(),
     )  # fmt: skip
     return done.returncode == 0 and done.stdout.strip() == "true"
+
+
+def inside(work, path):
+    """`path`, when it really is in the folder `work`. To be asked right before something there
+    is written, changed or deleted: a folder above it or the file itself can be a link."""
+    real = os.path.realpath(path)
+    if not (real + os.sep).startswith(os.path.realpath(work) + os.sep):
+        raise SetupError(f"{path} is really {real}, so it is not written to")
+    return path
+
+
+def write_file(work, path, text):
+    """Writes a file of the script itself, in the place of what is there."""
+    inside(work, path)
+    if os.path.lexists(path):
+        os.unlink(path)
+    with open(path, "x", encoding="utf-8", newline="") as f:
+        f.write(text)
+
+
+def refuse_links(dest):
+    """A copy has no link to a place outside of it. The tools, the tests and this script write in
+    the copy, and through such a link they would write in the project or somewhere else."""
+    real = os.path.realpath(dest)
+    for folder, names, files in os.walk(dest):
+        for path in (os.path.join(folder, name) for name in names + files):
+            if not os.path.islink(path):
+                continue
+            target = os.path.realpath(path)
+            if not (target + os.sep).startswith(real + os.sep):
+                raise SetupError(
+                    f"`{os.path.relpath(path, dest)}` is a link to {os.readlink(path)}, which leads out of the "
+                    "copy of the project: what the tools write there would not stay in the copy"
+                )
+
+
+def git_env():
+    """Without what makes git use another repository than the one of the folder it is started in."""
+    other = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
+    return {name: value for name, value in os.environ.items() if name not in other}
 
 
 def copy_project(project, dest, use_git):
@@ -521,7 +563,7 @@ def copy_project(project, dest, use_git):
     without caches and virtual environments."""
     if use_git:
         listed = subprocess.run(
-            ["git", "-C", project, "ls-files", "-z"], capture_output=True, check=True
+            ["git", "-C", project, "ls-files", "-z"], capture_output=True, check=True, env=git_env()
         ).stdout
         os.makedirs(dest)
         for raw in filter(None, listed.split(b"\0")):
@@ -531,7 +573,7 @@ def copy_project(project, dest, use_git):
             if not os.path.lexists(src) or (os.path.isdir(src) and not os.path.islink(src)):
                 continue
             target = os.path.join(dest, rel)
-            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.makedirs(os.path.dirname(inside(dest, target)), exist_ok=True)
             shutil.copy2(src, target, follow_symlinks=False)
         # Chaos finds the project folder by `.git`. The copy has none of the history.
         os.makedirs(os.path.join(dest, ".git"), exist_ok=True)
@@ -622,6 +664,7 @@ def has_plugin(python, package):
 def new_copy(args, work, name, use_git):
     dest = os.path.join(work, name)
     copy_project(args.project, dest, use_git)
+    refuse_links(dest)
     for needed in [args.file, *args.tests]:
         if not os.path.exists(os.path.join(dest, needed)):
             raise SetupError(f"`{needed}` is not in the copy of the project (is it tracked in git?)")
@@ -654,11 +697,13 @@ def prepare_chaos(args, work, use_git):
     with open(os.path.join(config_home, "chaos", "config.toml"), "w") as f:
         f.write(f"allowed_folders = {toml_list([os.path.realpath(dest)])}\n")
         f.write("allow_project_commands = true\n")
-    with open(os.path.join(dest, "chaos.toml"), "w") as f:
-        f.write(f"tests = {toml_list(args.tests)}\n")
-        f.write("workers = 1\nstrings = false\ntime_limit = 86400\n")
-        f.write(f"max_survivors = {SURVIVOR_LIMIT}\n")
-        f.write(f"python = {toml_string(os.path.abspath(args.python))}\n")
+    settings = (
+        f"tests = {toml_list(args.tests)}\n"
+        "workers = 1\nstrings = false\ntime_limit = 86400\n"
+        f"max_survivors = {SURVIVOR_LIMIT}\n"
+        f"python = {toml_string(os.path.abspath(args.python))}\n"
+    )
+    write_file(work, os.path.join(dest, "chaos.toml"), settings)
     env = child_env(XDG_CONFIG_HOME=config_home, XDG_CACHE_HOME=os.path.join(work, "c"))
     return dest, env
 
