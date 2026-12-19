@@ -1264,6 +1264,29 @@ def test_fine():
     session.close().await;
 }
 
+/// A job whose process is stopped by a signal before its first test has started is still a
+/// process that was stopped, and not a job that could not be run.
+#[tokio::test]
+async fn job_whose_process_is_stopped_before_its_first_test_says_which_signal() {
+    let files = Files::with_tests("def test_fine():\n    pass\n");
+    files.write(
+        "conftest.py",
+        "import os, signal\n\n\
+         # Right after the fork of a job, before the plugin has said anything.\n\
+         os.register_at_fork(\n    \
+         after_in_child=lambda: os.kill(os.getpid(), signal.SIGTERM)\n)\n",
+    );
+    let world = files.world();
+    let session = world.start().await;
+    let end = end_of(&session, 0, &["test_fine"]).await;
+    let JobEnd::Died { status, at } = end else {
+        panic!("its process was stopped: {end:?}");
+    };
+    assert!(status.contains("SIGTERM"), "{status}");
+    assert_eq!((at.signal, at.finished.len()), (Some(libc::SIGTERM), 0));
+    session.close().await;
+}
+
 #[tokio::test]
 async fn job_that_is_stopped_halfway_keeps_what_it_knew() {
     let world = Files::with_tests(

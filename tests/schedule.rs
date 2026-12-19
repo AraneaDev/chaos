@@ -1138,6 +1138,62 @@ async fn test_that_the_machine_stops_in_the_first_run_is_not_blamed_on_chaos() {
 }
 
 #[tokio::test]
+async fn machine_that_stops_the_run_of_all_tests_together_is_not_blamed_on_chaos() {
+    // `test_dep` needs what `test_setup` leaves behind, so alone it fails. `test_stopped` is
+    // only stopped when it runs after that, so only together with the others, and twice.
+    let marks = tempfile::tempdir().unwrap();
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        &format!(
+            "import os, signal\nfrom price import total\n\nSTATE = []\n\n\
+             def test_setup():\n    assert total(1, 2) == 3\n    STATE.append(1)\n\n\
+             def test_stopped():\n    \
+             if STATE and len(os.listdir({0:?})) < 2:\n        \
+             open(os.path.join({0:?}, str(os.getpid())), 'w').close()\n        \
+             os.kill(os.getpid(), signal.SIGTERM)\n\n\
+             def test_dep():\n    assert STATE\n",
+            marks.path()
+        ),
+    );
+    let audit = sample.audit("price.py").await;
+    let failure = audit.failure();
+    assert_eq!(
+        failure,
+        &Failure::Stopped {
+            signal: libc::SIGTERM,
+            test: "tests/test_price.py::test_stopped".to_string()
+        }
+    );
+}
+
+#[tokio::test]
+async fn machine_that_stops_the_run_on_the_original_file_is_run_again() {
+    // It fails on the prepared file, and passes on the original, which is stopped twice in a
+    // row before that. Those are not failures of the tests.
+    let marks = tempfile::tempdir().unwrap();
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        &format!(
+            "import os, signal, price\n\n\
+             def test_names():\n    \
+             names = [n for n in vars(price) if not n.startswith('__')]\n    \
+             if names == ['total'] and len(os.listdir({0:?})) < 2:\n        \
+             open(os.path.join({0:?}, str(os.getpid())), 'w').close()\n        \
+             os.kill(os.getpid(), signal.SIGTERM)\n    \
+             assert names == ['total']\n",
+            marks.path()
+        ),
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(
+        audit.failure(),
+        &Failure::BrokenByChaos {
+            names: names(&["test_names"])
+        }
+    );
+}
+
+#[tokio::test]
 async fn test_that_hangs_in_the_first_run_is_named() {
     test_that_hangs_in_the_first_run_is_named_case().await;
 }

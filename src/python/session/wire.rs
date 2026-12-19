@@ -290,6 +290,14 @@ impl Jobs {
                     at.signal = signal_of(&status);
                     JobEnd::Died { status, at }
                 }
+                // Before its first test, but it did not end by itself.
+                (None, None) if signal_of(&status).is_some() => {
+                    let at = Unfinished {
+                        signal: signal_of(&status),
+                        ..Unfinished::default()
+                    };
+                    JobEnd::Died { status, at }
+                }
                 (None, None) => failed(&format!("the process of the job {status}")),
             };
             // Nobody listens when the future of `Session::run` was dropped.

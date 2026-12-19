@@ -52,7 +52,7 @@ impl Ended {
 }
 
 /// The signals that a program that guards the memory sends, as the kernel does.
-fn sent_by_machines(signal: i32) -> bool {
+pub(super) fn sent_by_machines(signal: i32) -> bool {
     matches!(signal, libc::SIGTERM | libc::SIGKILL)
 }
 

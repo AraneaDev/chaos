@@ -140,7 +140,9 @@ pub async fn run_alone(
     id: &str,
     limit: Duration,
 ) -> Result<Alone, Halt> {
-    let end = lane.run(plain_job(vec![id.to_string()]), limit).await?;
+    let end = lane
+        .run_twice_if_stopped(plain_job(vec![id.to_string()]), limit)
+        .await?;
     let mut result = match end {
         Ended::Done(result) => result,
         Ended::TimedOut(_) => return Ok(Alone::TimedOut),
@@ -327,8 +329,18 @@ async fn settle(
         .cloned()
         .collect();
     let usual = trial::limit(seen.tests.iter().map(|m| m.test.millis).sum());
-    let together = lane.run(plain_job(all.clone()), left.max(usual)).await;
+    let together = lane
+        .run_twice_if_stopped(plain_job(all.clone()), left.max(usual))
+        .await;
     let together = or_at_limit(together, Ended::TimedOut(None))?;
+    let mut stopped_together = None;
+    if let Ended::Died(at) = &together
+        && let (Some(signal), Some(id)) = (at.signal, all.get(at.finished.len()))
+    {
+        // The test that was running is the one after those that had ended.
+        seen.stopped.insert(id.clone(), signal);
+        stopped_together = Some((id.clone(), signal));
+    }
     if let Ended::Done(result) = &together {
         seen.note(result, env.ctx.token);
         seen.unreliably_reached.extend(&result.loading);
@@ -352,7 +364,8 @@ async fn settle(
     }
     let stopped = still_failing
         .iter()
-        .find_map(|id| Some((id.clone(), *seen.stopped.get(id)?)));
+        .find_map(|id| Some((id.clone(), *seen.stopped.get(id)?)))
+        .or(stopped_together);
     Err(blame(env, lane, still_failing, &all, stopped).await)
 }
 
@@ -466,7 +479,7 @@ async fn failing_in(
     let mut output = String::new();
     for id in failing {
         let end = lane
-            .run(plain_job(vec![id.clone()]), env.left() / 2)
+            .run_twice_if_stopped(plain_job(vec![id.clone()]), env.left() / 2)
             .await?;
         let results = end.results();
         if !results.iter().any(|test| test.passed) {
@@ -478,7 +491,9 @@ async fn failing_in(
         }
     }
     if !alone.is_empty() {
-        let end = lane.run(plain_job(all), env.left() / 2).await?;
+        let end = lane
+            .run_twice_if_stopped(plain_job(all), env.left() / 2)
+            .await?;
         let results = end.results();
         alone.retain(|id| !results.iter().any(|test| test.passed && test.id == *id));
     }
