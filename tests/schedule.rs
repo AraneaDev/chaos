@@ -1035,6 +1035,43 @@ async fn spoils_only_itself(signal: &str) {
     assert_eq!(word(audit.of("a + b", "a - b")), "killed");
 }
 
+/// A test that stops its own process with `signal` when the mutant is active, as long as
+/// fewer than `times` marks are in `marks`. That is what the machine does with a process that
+/// takes too much memory.
+fn stopped_by_the_machine(signal: &str, marks: &Path, times: usize) -> Sample {
+    let mut sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        &format!(
+            "import os, signal\nfrom price import total\n\n\
+             def test_total():\n    if total(1, 2) != 3:\n        \
+             if len(os.listdir({marks:?})) < {times}:\n            \
+             open(os.path.join({marks:?}, str(os.getpid())), 'w').close()\n            \
+             os.kill(os.getpid(), signal.{signal})\n"
+        ),
+    );
+    sample.off = vec![Mutator::Return];
+    sample
+}
+
+#[tokio::test]
+async fn signal_from_outside_during_a_mutant_is_not_a_kill() {
+    let marks = tempfile::tempdir().unwrap();
+    let sample = stopped_by_the_machine("SIGTERM", marks.path(), 1);
+    let audit = sample.audit("price.py").await;
+    assert_eq!(audit.words().len(), 1);
+    assert!(audit.all_are("survived"), "{:#?}", audit.words());
+}
+
+#[tokio::test]
+async fn mutant_that_stops_its_own_process_every_time_is_a_kill() {
+    for signal in ["SIGTERM", "SIGKILL", "SIGSEGV"] {
+        let marks = tempfile::tempdir().unwrap();
+        let sample = stopped_by_the_machine(signal, marks.path(), usize::MAX);
+        let audit = sample.audit("price.py").await;
+        assert!(audit.all_are("killed"), "{signal}: {:#?}", audit.words());
+    }
+}
+
 // --- The first run --------------------------------------------------------------------
 
 fn names(tests: &[&str]) -> Vec<String> {
@@ -1065,6 +1102,39 @@ async fn test_that_dies_in_the_first_run_fails() {
         failing_names(audit.failure()),
         names(&["test_dies", "test_kills"])
     );
+}
+
+#[tokio::test]
+async fn test_that_the_machine_stops_in_the_first_run_is_not_blamed_on_chaos() {
+    // It is stopped twice, alone and together with the others, and then it is left alone,
+    // also on the file as it was.
+    let marks = tempfile::tempdir().unwrap();
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b\n",
+        &format!(
+            "import os, signal\nfrom price import total\n\n\
+             def test_total():\n    assert total(1, 2) == 3\n\n\
+             def test_stopped():\n    \
+             if len(os.listdir({0:?})) < 2:\n        \
+             open(os.path.join({0:?}, str(os.getpid())), 'w').close()\n        \
+             os.kill(os.getpid(), signal.SIGTERM)\n",
+            marks.path()
+        ),
+    );
+    let audit = sample.audit("price.py").await;
+    let failure = audit.failure();
+    assert_eq!(
+        failure,
+        &Failure::Stopped {
+            signal: libc::SIGTERM,
+            test: "tests/test_price.py::test_stopped".to_string()
+        }
+    );
+    let text = failure.to_string();
+    for part in ["stopped by signal 15 (SIGTERM)", "short of memory", "again"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains("_chaos_sys"), "{text}");
 }
 
 #[tokio::test]

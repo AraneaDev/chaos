@@ -47,6 +47,11 @@ impl Ended {
     }
 }
 
+/// The signals that a program that guards the memory sends, as the kernel does.
+fn sent_by_machines(signal: i32) -> bool {
+    matches!(signal, libc::SIGTERM | libc::SIGKILL)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// Run these tests in one new child, up to the first that fails.
@@ -81,6 +86,8 @@ pub struct Trial {
     no_longer_reached: bool,
     outcome: Option<Outcome>,
     decided_by: Option<usize>,
+    /// A job that a signal from outside may have ended has been run again.
+    retried: bool,
 }
 
 /// The test at `position` of `job` went wrong, after others in the same child that may have
@@ -109,6 +116,7 @@ impl Trial {
             lost,
             no_longer_reached: false,
             decided_by: None,
+            retried: false,
         }
     }
 
@@ -192,6 +200,13 @@ impl Trial {
                         self.one_by_one(&job[failed.max(1)..]);
                     }
                 }
+            }
+            // The mutant can have done that, but so can a machine that is short of memory,
+            // and then it says nothing. The same job gives the same end if the mutant does
+            // it, and if it does not, the result of this one is not used.
+            Ended::Died(at) if !self.retried && at.signal.is_some_and(sent_by_machines) => {
+                self.retried = true;
+                self.jobs.push_front(job);
             }
             Ended::Died(at) => self.ended_halfway(job, &at, false),
             Ended::TimedOut(Some(at)) => self.ended_halfway(job, &at, true),
@@ -379,6 +394,7 @@ mod tests {
         Unfinished {
             finished,
             lost_process: false,
+            signal: None,
         }
     }
 
@@ -668,6 +684,44 @@ mod tests {
         assert_eq!(outcome_of(&none), not_measured(reason::NO_TEST));
     }
 
+    fn stopped_by(signal: i32, finished: Vec<TestResult>) -> Ended {
+        Ended::Died(Unfinished {
+            signal: Some(signal),
+            ..after(finished)
+        })
+    }
+
+    #[test]
+    fn process_stopped_by_term_or_kill_is_run_again_before_it_is_a_kill() {
+        for signal in [libc::SIGTERM, libc::SIGKILL] {
+            let mut trial = trial(&["a", "b"]);
+            trial.record(stopped_by(signal, vec![pass("a")]));
+            // The same job again, from its first test, and not a check or a verdict.
+            assert_eq!(tests_of(&trial), ["a", "b"], "{signal}");
+            trial.record(done(vec![pass("a"), pass("b")]));
+            assert_eq!(outcome_of(&trial), Outcome::Survived { tests_run: 2 });
+        }
+    }
+
+    #[test]
+    fn process_that_is_stopped_again_by_the_same_job_is_the_mutant() {
+        for signal in [libc::SIGTERM, libc::SIGKILL] {
+            let mut trial = trial(&["a", "b"]);
+            trial.record(stopped_by(signal, vec![]));
+            trial.record(stopped_by(signal, vec![]));
+            assert_eq!(outcome_of(&trial), killed("a"), "{signal}");
+        }
+    }
+
+    #[test]
+    fn other_signals_are_the_mutant_at_once() {
+        for signal in [libc::SIGSEGV, libc::SIGABRT, libc::SIGINT] {
+            let mut trial = trial(&["a", "b"]);
+            trial.record(stopped_by(signal, vec![]));
+            assert_eq!(outcome_of(&trial), killed("a"), "{signal}");
+        }
+    }
+
     #[test]
     fn lost_process_spoils_a_survivor_and_not_a_kill() {
         let lost = |tests| match done(tests) {
@@ -693,6 +747,7 @@ mod tests {
         halfway.record(Ended::Died(Unfinished {
             finished: vec![pass("a")],
             lost_process: true,
+            signal: None,
         }));
         halfway.record_check(false);
         halfway.record(done(vec![pass("b")]));

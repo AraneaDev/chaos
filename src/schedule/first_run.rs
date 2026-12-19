@@ -7,7 +7,7 @@ use super::{Failure, reason};
 use crate::mutant::Outcome;
 use crate::python::instrument::Instrumented;
 use crate::python::session::{Job, JobResult};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,8 @@ pub struct Seen {
     pub files_used: usize,
     /// Files that pytest cannot load, after a fallback.
     pub files_skipped: usize,
+    /// Tests whose process was stopped by a signal when they ran alone, and which one.
+    stopped: BTreeMap<String, i32>,
     all_rings_ran: bool,
 }
 
@@ -144,6 +146,9 @@ pub async fn run_alone(
         Ended::TimedOut(_) => return Ok(Alone::TimedOut),
         Ended::Died(at) => {
             seen.lost |= at.lost_process;
+            if let Some(signal) = at.signal {
+                seen.stopped.insert(id.to_string(), signal);
+            }
             return Ok(Alone::Failed {
                 reached: Vec::new(),
             });
@@ -333,18 +338,22 @@ async fn settle(
     let mut still_failing = Vec::new();
     for (id, reached) in failing {
         match results.iter().find(|test| test.id == id && test.passed) {
-            Some(test) => {
+            // A process that a signal ended says nothing about the order of the tests.
+            Some(test) if !seen.stopped.contains_key(&id) => {
                 seen.unreliably_reached.extend(reached);
                 seen.unreliably_reached.extend(&test.reached);
                 seen.unreliable.push(id);
             }
-            None => still_failing.push(id),
+            _ => still_failing.push(id),
         }
     }
     if still_failing.is_empty() {
         return Ok(());
     }
-    Err(blame(env, lane, still_failing, &all).await)
+    let stopped = still_failing
+        .iter()
+        .find_map(|id| Some((id.clone(), *seen.stopped.get(id)?)));
+    Err(blame(env, lane, still_failing, &all, stopped).await)
 }
 
 /// Pytest cannot load `files`. Loads them with the file as it was, to know whether they or
@@ -406,6 +415,7 @@ async fn blame(
     lane: &mut Lane<'_>,
     failing: Vec<String>,
     all: &[String],
+    stopped: Option<(String, i32)>,
 ) -> Failure {
     // The unchanged file takes the place of the one this session reads.
     lane.close().await;
@@ -421,7 +431,11 @@ async fn blame(
             output: String::new(),
         },
         Err(Halt::Failed(failure)) => failure,
-        Ok((names, _)) if names.is_empty() => Failure::BrokenByChaos { names: failing },
+        // A process that was stopped from outside, and tests that pass on the original.
+        Ok((names, _)) if names.is_empty() => match stopped {
+            Some((test, signal)) => Failure::Stopped { signal, test },
+            None => Failure::BrokenByChaos { names: failing },
+        },
         Ok((names, output)) => Failure::TestsFail { names, output },
     }
 }

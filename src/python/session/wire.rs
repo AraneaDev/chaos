@@ -1,6 +1,6 @@
 //! The connections with pytest and its children, and which job each message belongs to.
 
-use super::{Job, JobEnd, JobResult, TestResult, Unfinished};
+use super::{Job, JobEnd, JobResult, TestResult, Unfinished, signal_of};
 use crate::limits::Process;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -286,7 +286,10 @@ impl Jobs {
         if let Some(entry) = entry {
             let end = match (entry.answer, entry.at) {
                 (Some(answer), _) => answer,
-                (None, Some(at)) => JobEnd::Died { status, at },
+                (None, Some(mut at)) => {
+                    at.signal = signal_of(&status);
+                    JobEnd::Died { status, at }
+                }
                 (None, None) => failed(&format!("the process of the job {status}")),
             };
             // Nobody listens when the future of `Session::run` was dropped.
