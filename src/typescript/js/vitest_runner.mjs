@@ -13,12 +13,13 @@ import process from "node:process";
 import { fileKey, keyOf, testsOf } from "./chaos_tests.mjs";
 
 // Taken before any code of the project runs. Tests put spies on what is built in, and many
-// functions of `fs` call others through the object that the spy is on. These three do not.
+// functions of `fs` call others through the object that the spy is on. These four do not.
 // Contexts share `fs`, so the first one in this process holds them for the others.
 const HELD = Symbol.for("chaos.held");
 if (!process[HELD]) {
-  const { openSync, writeSync, closeSync } = fs;
-  Object.defineProperty(process, HELD, { value: { openSync, writeSync, closeSync } });
+  const { openSync, writeSync, closeSync, renameSync } = fs;
+  const value = { openSync, writeSync, closeSync, renameSync };
+  Object.defineProperty(process, HELD, { value });
 }
 const held = process[HELD];
 const { apply } = Reflect;
@@ -107,9 +108,15 @@ function turnOn(chaos) {
   announce(chaos);
 }
 
-// For programs and worker threads that the tests start. See `join` in `chaos_runtime.js`.
+// For programs and worker threads that the tests start. See `join` in `chaos_runtime.js`. They
+// find the file with `CHAOS_MUTANT`, which stays the same: tests copy and compare the environment.
 function announce({ helper, job, file }) {
-  if (file) process.env.CHAOS_MUTANT = `${helper.id}:${job.reached}/${file.id}`;
+  if (!file) return;
+  const open = held.openSync(`${job.now}.new`, "w");
+  held.writeSync(open, `${helper.id}\n${job.reached}/${file.id}`);
+  held.closeSync(open);
+  // So that nothing can read half of it.
+  held.renameSync(`${job.now}.new`, job.now);
 }
 
 // Notes at once that the mutant is reached, for when this process does not get to its end.

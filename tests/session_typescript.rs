@@ -976,7 +976,11 @@ impl Case {
     fn all(major: u32) -> Vec<Case> {
         let long = format!("// {}", "x".repeat(3000));
         let port = (45670 + major).to_string();
-        let text = include_str!("projects/typescript/cases.txt")
+        let text = std::env::var("CHAOS_CASES_FILE")
+            .map_or_else(
+                |_| include_str!("projects/typescript/cases.txt").to_string(),
+                |path| fs::read_to_string(path).unwrap(),
+            )
             .replace("\nLONG\n", &format!("\n{long}\n"))
             .replace("PORT", &port);
         let mut cases: Vec<Case> = Vec::new();
@@ -1051,17 +1055,27 @@ enum Verdict {
     Killed,
     Survived,
     NotDecided,
+    /// The session could not run it.
+    Error,
 }
 
-fn verdict(end: &JobEnd, what: &str) -> Verdict {
+/// `off` says that no mutant was on.
+fn verdict(end: &JobEnd, off: bool, what: &str) -> Verdict {
     match end {
         JobEnd::Done(result) | JobEnd::Undecided(result) if result.failure().is_some() => {
-            Verdict::Killed
+            if result.reached || off {
+                Verdict::Killed
+            } else {
+                Verdict::NotDecided
+            }
         }
         JobEnd::Died { .. } | JobEnd::TimedOut { .. } => Verdict::Killed,
         JobEnd::Done(_) => Verdict::Survived,
         JobEnd::Undecided(_) => Verdict::NotDecided,
-        JobEnd::Stopped { .. } | JobEnd::Failed { .. } => panic!("{what}: {end:?}"),
+        JobEnd::Stopped { .. } | JobEnd::Failed { .. } => {
+            eprintln!("{what}: {end:?}");
+            Verdict::Error
+        }
     }
 }
 
@@ -1083,22 +1097,28 @@ async fn decide(
         ..Options::default()
     };
     if !plan.from_start {
+        let mut is_killed = false;
         for tests in [&plan.reaching, &plan.whole] {
             let end = session.run(Some(id), tests, limit, &stop).await;
-            match verdict(&end, what) {
+            match verdict(&end, false, what) {
                 Verdict::Killed => {
                     // These tests may fail on their own.
                     let off = session.run(None, tests, limit, &stop).await;
-                    if verdict(&off, what) == Verdict::Survived {
+                    if verdict(&off, true, what) == Verdict::Survived {
+                        is_killed = true;
                         break;
                     }
                 }
-                Verdict::Survived => return Verdict::Survived,
+                found @ (Verdict::Survived | Verdict::Error) => return found,
                 Verdict::NotDecided => {}
             }
         }
         if !first.global_setup {
-            return Verdict::Killed;
+            return if is_killed {
+                Verdict::Killed
+            } else {
+                Verdict::NotDecided
+            };
         }
     }
     // What an earlier mutant has changed in the global setup is not there in a new session.
@@ -1106,10 +1126,11 @@ async fn decide(
     fresh.know(first);
     let end = fresh.run(Some(id), &plan.whole, limit, &stop).await;
     fresh.close().await.unwrap();
-    verdict(&end, what)
+    verdict(&end, false, what)
 }
 
-/// Runs all of `cases.txt`, or those named in `CHAOS_CASES`, and compares each outcome.
+/// Runs all of `cases.txt` or of `CHAOS_CASES_FILE`, or those named in `CHAOS_CASES`, and
+/// compares each outcome.
 async fn compare_with_plain(major: u32) {
     let only = std::env::var("CHAOS_CASES").ok();
     let mut wrong = Vec::new();
@@ -1213,5 +1234,74 @@ test("breaks", () => {
             }
             session.close().await.unwrap();
         }
+    }
+}
+
+#[tokio::test]
+async fn a_note_says_what_did_not_run_and_the_setting_chooses() {
+    let plain = "import { test } from 'vitest'; test('plain', () => {});";
+    let user = "import { test } from 'vitest'; import { total } from '../src/price';
+                test('user', () => { total(1, 2); });";
+    let starts = "import { test } from 'vitest'; import { x } from 'tinyexec';
+                  test('starts', () => { x; '--permission'; });";
+    let context = "import { test } from 'vitest'; import vm from 'node:vm';
+                   test('context', () => { vm; '../src/price.ts'; });";
+    let broken = "import { createRequire } from 'node:module'; throw new Error('broken');";
+    let files = [
+        ("tests/broken.test.ts", broken),
+        ("tests/context.test.ts", context),
+        ("tests/plain.test.ts", plain),
+        ("tests/plain2.test.ts", plain),
+        ("tests/starts.test.ts", starts),
+        ("tests/user.test.ts", user),
+    ];
+    for major in VERSIONS {
+        let world = World::new(major, &files).await;
+        let (mut session, first) = world.start().await;
+        let ran: Vec<_> = first.files.iter().map(|file| file.file.clone()).collect();
+        assert_eq!(ran, [Path::new("tests/user.test.ts")]);
+        assert_eq!(first.notes.len(), 4, "{:#?}", first.notes);
+        for text in [
+            "tests/context.test.ts runs code in a context of its own",
+            "tests/starts.test.ts starts Node with --permission",
+            "tests/broken.test.ts fails before it has loaded src/price.ts",
+            "2 of 6 test files did not run: nothing in their source leads to src/price.ts",
+        ] {
+            assert!(
+                first.notes.iter().any(|note| note.starts_with(text)),
+                "{text}"
+            );
+        }
+
+        let chosen = ["tests/plain.test.ts", "tests/user.test.ts"].map(PathBuf::from);
+        let stop = CancellationToken::new();
+        let first = session.first_run(Some(&chosen), &stop).await.unwrap();
+        let mut ran: Vec<_> = first.files.iter().map(|file| file.file.clone()).collect();
+        ran.sort();
+        assert_eq!(ran, chosen);
+        assert_eq!(first.notes, Vec::<String>::new());
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_test_that_vitest_refuses_fails_the_first_run() {
+    let files = [
+        (
+            "vitest.config.mjs",
+            "export default { test: { allowOnly: false } };",
+        ),
+        (
+            "tests/a.test.ts",
+            "import { test } from 'vitest'; import { total } from '../src/price';
+             test.only('a', () => { total(1, 2); });",
+        ),
+    ];
+    for major in VERSIONS {
+        let world = World::new(major, &files).await;
+        let (session, first) = world.start().await;
+        assert_eq!(first.tests[0].state, State::Failed);
+        assert!(first.tests[0].message.contains(".only"), "{first:#?}");
+        session.close().await.unwrap();
     }
 }

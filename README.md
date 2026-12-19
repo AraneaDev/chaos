@@ -184,7 +184,13 @@ An emptied block or `case` still declares its names. So where the code after it 
 
 Types, imports, `declare`, overloads and the names of decorators are never changed, and neither are enums. A text that is a key in an object or the name of a field, an attribute of a JSX element, a directive, or what `require` or `Symbol` is called with is left alone too.
 
-A test can start a program or a worker thread that loads the changed file itself. It learns from the environment which change is switched on. A test that gives it an environment of its own without `CHAOS_MUTANT` (so `env: {}`, and not `{ ...process.env, .. }`) gets the original code there, and Chaos does not notice.
+The first run takes the test files whose imports lead to the changed file. Those whose source does not show what they load run once too, for example because they start a program, and so does every test file when a global setup may load the changed file. A note says how many test files did not run. If one of them matters, name the test files in the `tests` setting: then exactly those run, all of them.
+
+A test can start a program or a worker thread that loads the changed file itself. It learns from the environment which change is switched on. In these cases Chaos does not notice what happens there, so a change can look as if no test notices or reaches it:
+
+- The test gives the program an environment of its own without `CHAOS_MUTANT` (so `env: {}`, and not `{ ...process.env, .. }`). It then runs the original code.
+- The program may not read or write files in the cache folder, as with `node --permission`. Without reading it runs the original code, and without writing it cannot tell what it reached.
+- The test reads the changed file and runs its text in a new context with `vm.runInNewContext` and the like. That runs the original code, unless the context gets `process`. A note names test files that look like it.
 
 ### The interpreter
 

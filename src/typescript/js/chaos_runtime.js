@@ -13,7 +13,7 @@
 // the test that runs by then, or in `loading` between tests.
 //
 // A program or a worker thread that a test starts has a scope of its own. There the file makes
-// the helper, which then finds in `CHAOS_MUTANT` what is switched on and where to write down
+// the helper, which then finds with `CHAOS_MUTANT` what is switched on and where to write down
 // what is reached. It can be ended at any moment, so it writes at once.
 //
 // Tests change what is built in, and then look at it or forget to put it back. So what is
@@ -114,18 +114,19 @@ globalThis.__chaos ||
         this.forget();
         return this.reached;
       },
-      // Does what `CHAOS_MUTANT` says, which is `<id>:<file>`, in what a test has started.
+      // Switches on what is on now, in what a test has started. `CHAOS_MUTANT` is a file with
+      // the id and, on the next line, the file to write down in what is reached.
       join() {
         const process = globalThis.process;
-        const text = process?.env?.CHAOS_MUTANT;
-        const fs = text && process.getBuiltinModule?.("fs");
+        const now = process?.env?.CHAOS_MUTANT;
+        const fs = now && process.getBuiltinModule?.("fs");
         if (!fs) return this;
-        const colon = text.indexOf(":");
-        this.id = globalThis.Number(text.slice(0, colon));
         const write = fs.writeSync;
         let file;
         try {
-          file = fs.openSync(text.slice(colon + 1), "a");
+          const [id, record] = fs.readFileSync(now, "utf8").split("\n");
+          this.id = globalThis.Number(id);
+          file = fs.openSync(record, "a");
         } catch {
           return this;
         }
