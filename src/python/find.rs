@@ -1457,9 +1457,13 @@ impl<'a> Visitor<'a> for Finder<'a> {
                 self.loop_bodies(&node.body, &node.orelse);
             }
             Stmt::For(node) => {
-                if !is_empty_sequence(&node.iter) {
+                // An empty tuple in an `async for` already fails, and `[]` makes it fail with
+                // the name of the other type in its message.
+                let in_other_way =
+                    node.is_async && matches!(&*node.iter, Expr::Tuple(t) if t.elts.is_empty());
+                if !is_empty_sequence(&node.iter) || in_other_way {
                     let range = node.iter.range();
-                    if node.is_async {
+                    if node.is_async && !in_other_way {
                         let (shown, written) = (NO_ITEMS_SHOWN, NO_ITEMS);
                         let (shown, written) = (shown.to_string(), Some(written.to_string()));
                         self.emit_written(Mutator::Loop, range, shown, written);
@@ -3033,6 +3037,17 @@ mod tests {
         assert_eq!(written, [("no items", "_chaos_rt.NO_ITEMS"), ("[]", "[]")]);
         let src = src.replace("in a:", "in []:");
         assert!(none(&src, Loop), "{:?}", of(&src, Loop));
+    }
+    #[test]
+    fn an_async_loop_over_an_empty_tuple_fails_in_another_way_with_a_list() {
+        // Both raise a TypeError, whose message names the type. Cosmic-ray makes this one.
+        let src = "async def f(a):\n    async for x in ():\n        pass\n";
+        let got = of(src, Loop);
+        let written: Vec<_> = got.iter().map(|m| (&*m.replacement, m.code())).collect();
+        assert_eq!(written, [("[]", "[]")]);
+        // Over nothing in a loop that is not async, a tuple and a list are the same.
+        let src = "async def f(a):\n    for x in ():\n        pass\n";
+        assert!(none(src, Loop), "{:?}", of(src, Loop));
     }
     #[test]
     fn comprehensions_and_empty_loops_are_left_alone() {
