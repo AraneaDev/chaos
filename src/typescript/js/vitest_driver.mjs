@@ -12,10 +12,8 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   renameSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
@@ -154,7 +152,8 @@ async function open() {
     if (seed >= began && seed <= Date.now()) config.sequence.seed = 1;
   }
   keepOrder();
-  return { version: manifest.version };
+  const own = [vitest, ...vitest.projects].flatMap((one) => [one._tmpDir, one.tmpDir]);
+  return { setup: hasSetup(), own: own.filter((one) => typeof one === "string") };
 }
 
 // vitest puts the files that failed or took long in the last run first. Files can share a
@@ -531,33 +530,6 @@ function readLines(file) {
   return { ids, tokens, met };
 }
 
-// What was in the temporary folder before any test ran, so also what the config has put there.
-const temporary = os.tmpdir();
-let keptTemporary;
-
-// A test can find there what an earlier mutant has made it write. With a global setup each mutant
-// has a session of its own, and what that setup is using has to stay.
-function emptyTemporary() {
-  if (hasSetup() || !realpathSync(temporary).startsWith(folder)) return;
-  const all = () => readdirSync(temporary, { recursive: true }).map(String);
-  // vitest has files of its own in there, which it writes once.
-  const own = [vitest, ...vitest.projects].flatMap((one) => [one._tmpDir, one.tmpDir]);
-  const isOwn = (name) =>
-    own.some((one) => one && path.join(temporary, name, path.sep).startsWith(one + path.sep));
-  if (!keptTemporary) {
-    keptTemporary = new Set(all());
-    return;
-  }
-  for (const name of all()) {
-    if (keptTemporary.has(name) || isOwn(name)) continue;
-    try {
-      rmSync(path.join(temporary, name), { recursive: true, force: true });
-    } catch (error) {
-      console.error(error);
-    }
-  }
-}
-
 const everyProject = () =>
   [...new Set([vitest.getRootProject?.(), ...vitest.projects])].filter(Boolean);
 const hasSetup = () => everyProject().some((one) => one.config.globalSetup?.length > 0);
@@ -619,8 +591,8 @@ async function setUpOthers(specs) {
 async function run(specs, { active, loading, bail, files, doubtful, last }) {
   const job = { active, loading, bail, files: files ?? {}, worker: start.worker };
   Object.assign(job, { reached: reachedPath, now: nowPath, audited: start.audited });
-  rmSync(reachedPath, { recursive: true, force: true });
-  mkdirSync(reachedPath);
+  // Chaos has deleted the one of the job before, and what that left in the temporary folder.
+  mkdirSync(reachedPath, { recursive: true });
   Object.assign(job, { outside: [start.active, outsidePath] });
   // The runner writes there what is on, once a worker is there.
   noTestRuns();
@@ -632,7 +604,6 @@ async function run(specs, { active, loading, bail, files, doubtful, last }) {
   if (start.active === 0) helper.met = false;
   else if (helper.met) noteMet();
   helper.active = active || start.active;
-  emptyTemporary();
   current = { active, files, bail, order: [] };
   const { order } = current;
   let outcome = { testModules: [], unhandledErrors: [] };

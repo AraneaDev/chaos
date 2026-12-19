@@ -3,7 +3,8 @@
 //! `js/vitest_driver.mjs` is the other side. Both send one JSON value per line over a socket,
 //! since the project writes to the usual output. The driver says first
 //!
-//! - `{"ready": ..}`, or `{"error": text}` when vitest cannot load the project.
+//! - `{"ready": {"setup", "own"}}`, or `{"error": text}` when vitest cannot load the project.
+//!   `own` has the temporary folders of vitest, and `setup` tells of a global setup.
 //!
 //! Then it gets one request at a time:
 //!
@@ -29,7 +30,7 @@ pub use results::{
 use crate::limits::Process;
 use crate::project::{Project, SetupError};
 use crate::python::session::{self, Signal, private_folder, put_file, still_running};
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Runtime, Sandbox};
 use crate::schedule::signals::sent_by_machines;
 use crate::schedule::{stopped_by, stopped_note};
 use crate::typescript::instrument::Instrumented;
@@ -40,8 +41,8 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
 use tokio::process::Command;
@@ -49,6 +50,8 @@ use tokio_util::sync::CancellationToken;
 use wire::{Answer, Extra, Live, Message, Named, Request, Run, Spec};
 
 const DRIVER: &str = "vitest_driver.mjs";
+/// The folder in that of the session where everything writes down what it reaches in a job.
+const REACHED: &str = "reached";
 const FILES: [(&str, &str); 4] = [
     ("chaos_runtime.js", include_str!("js/chaos_runtime.js")),
     ("chaos_tests.mjs", include_str!("js/chaos_tests.mjs")),
@@ -157,7 +160,10 @@ struct Launch {
     node: PathBuf,
     /// Where the tests run, in the copy.
     root: PathBuf,
-    runtime: PathBuf,
+    runtime: Runtime,
+    runtime_path: PathBuf,
+    /// The name of the folder of the session in there, and its path.
+    name: String,
     folder: PathBuf,
     socket: PathBuf,
     /// The copy and the project, to give paths back as the project has them.
@@ -207,6 +213,7 @@ impl Session {
         started: impl FnOnce(libc::pid_t),
     ) -> Result<Session, SessionError> {
         let name = format!("n-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
+        s.runtime().check()?;
         prepare(p, s, i, &name)?;
         let copy_root = p.copy_root.canonicalize()?;
         let folder = s.runtime_dir().join(&name);
@@ -229,7 +236,9 @@ impl Session {
             node: runner.node.clone(),
             start: serde_json::to_string(&start).map_err(io::Error::from)?,
             root,
-            runtime: s.runtime_dir().to_path_buf(),
+            runtime: s.runtime().clone(),
+            runtime_path: s.runtime_dir().to_path_buf(),
+            name,
             folder,
             socket,
             copy: s.path_of(&copy_root).canonicalize()?,
@@ -269,17 +278,27 @@ impl Session {
         Ok(value["setup"] == true)
     }
 
+    /// The process of this session, without what the job before has left. Starts one when there is
+    /// none.
+    async fn clean_live(&mut self, stop: &CancellationToken) -> Result<&mut Live, SessionError> {
+        let live = match self.live.take() {
+            Some(live) if live.clear().await => live,
+            Some(mut live) => {
+                live.node.end(Duration::ZERO).await?;
+                self.launch.start(stop, |_| {}).await?
+            }
+            None => self.launch.start(stop, |_| {}).await?,
+        };
+        Ok(self.live.insert(live))
+    }
+
     /// For what is no run of chosen tests.
     async fn ask_now(
         &mut self,
         request: &Request<'_>,
         stop: &CancellationToken,
     ) -> Result<serde_json::Value, SessionError> {
-        let live = match self.live.take() {
-            Some(live) => live,
-            None => self.launch.start(stop, |_| {}).await?,
-        };
-        let live = self.live.insert(live);
+        let live = self.clean_live(stop).await?;
         match live.ask(request, None, stop, &mut Vec::new()).await.0 {
             Answer::Result(value) => Ok(value),
             Answer::Failed(text) => Err(SessionError::Run(text)),
@@ -411,11 +430,7 @@ impl Session {
                 late.push(name(extra));
                 continue;
             }
-            let live = match self.live.take() {
-                Some(live) => live,
-                None => self.launch.start(stop, |_| {}).await?,
-            };
-            let live = self.live.insert(live);
+            let live = self.clean_live(stop).await?;
             let began = Instant::now();
             let request = Request::Extra(extra);
             peak();
@@ -507,6 +522,7 @@ impl Session {
             return failed("the session does not know the first run".to_string());
         };
         let plan = mutant.map(|id| first.plan(id)).unwrap_or_default();
+        let teardown_fails = first.teardown_fails;
         match self.active_from_start {
             0 if plan.from_start => {
                 return failed("this mutant needs a session that starts with it".to_string());
@@ -520,19 +536,19 @@ impl Session {
             // The future of the job before was dropped.
             self.live = None;
         }
-        let mut live = match self.live.take() {
-            Some(live) => live,
-            None => match self.launch.start(stop, |_| {}).await {
-                Ok(live) => live,
-                Err(SessionError::Stopped { .. }) => return stopped(Vec::new()),
-                Err(error) => return failed(error.to_string()),
-            },
+        match self.clean_live(stop).await {
+            Ok(_) => {}
+            Err(SessionError::Stopped { .. }) => return stopped(Vec::new()),
+            Err(error) => return failed(error.to_string()),
+        }
+        let Some(mut live) = self.live.take() else {
+            return failed("there is no process".to_string());
         };
         let request = Request::Run(Run {
             active: mutant.unwrap_or(0),
             loading: plan.loading,
             bail: u32::from(mutant.is_some() && self.stops_at_first),
-            last: self.only_one && !first.teardown_fails,
+            last: self.only_one && !teardown_fails,
             specs: self.specs(tests, plan.loading),
         });
         let mut finished = Vec::new();
@@ -729,29 +745,18 @@ impl Launch {
         stop: &CancellationToken,
         started: impl FnOnce(libc::pid_t),
     ) -> Result<Live, SessionError> {
-        for path in [&self.folder, &self.socket] {
-            let removed = if path.is_dir() {
-                std::fs::remove_dir_all(path)
-            } else {
-                std::fs::remove_file(path)
-            };
-            match removed {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-                _ => {}
-            }
-        }
-        let temporary = self.folder.join("t");
-        private_folder(&temporary)?;
+        self.runtime.remove(&format!("{}.sock", self.name))?;
+        let folder = self.runtime.session_folder(&self.name)?;
         let start = self.folder.join("start.json");
         std::fs::write(&start, &self.start)?;
         let listener = UnixListener::bind(&self.socket)?;
         let mut command = Command::new(&self.node);
         command
-            .arg(self.runtime.join(DRIVER))
+            .arg(self.runtime_path.join(DRIVER))
             .arg(&start)
             .current_dir(&self.root)
             .env("PWD", &self.root)
-            .env("TMPDIR", &temporary)
+            .env("TMPDIR", folder.temporary())
             .env("CHAOS_SESSION", &self.folder);
         let mut node = Node::start(command, &self.folder).map_err(|source| {
             let node = self.node.clone();
@@ -773,14 +778,20 @@ impl Launch {
                 SessionError::Ended { status, output }
             });
         };
-        let mut live = Live::new(node, stream);
+        let mut live = Live::new(node, stream, folder);
         let first = tokio::select! {
             biased;
             first = live.next() => first,
             _ = stop.cancelled() => None,
         };
         match first {
-            Some(Message::Ready(_)) => {
+            Some(Message::Ready(ready)) => {
+                // What a global setup is using has to stay, and then each mutant has a session of
+                // its own.
+                if !ready.setup {
+                    let mut folder = live.folder.lock().unwrap_or_else(PoisonError::into_inner);
+                    folder.note_temporary(&ready.own)?;
+                }
                 live.busy = false;
                 Ok(live)
             }
@@ -795,7 +806,7 @@ impl Launch {
     /// Whether a mutant has been reached in the job that runs, as far as was written down. What
     /// runs the tests does so before anything else, so this holds when it has been killed.
     fn was_met(&self) -> bool {
-        let Ok(entries) = std::fs::read_dir(self.folder.join("reached")) else {
+        let Ok(entries) = std::fs::read_dir(self.folder.join(REACHED)) else {
             return false;
         };
         let text = |entry: io::Result<std::fs::DirEntry>| std::fs::read(entry.ok()?.path()).ok();

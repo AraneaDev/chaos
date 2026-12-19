@@ -13,6 +13,7 @@
 mod packages;
 mod remove;
 mod restore;
+mod session_folder;
 
 use crate::config::{home_folder, passwd_home};
 use crate::project::{Language, Project, SetupError};
@@ -24,6 +25,7 @@ use remove::{
 };
 pub use restore::PutBackError;
 use restore::{Contents, Holds, Node, Stamp, States};
+pub use session_folder::{Runtime, SessionFolder};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -65,6 +67,8 @@ pub struct Sandbox {
     original_copy_root: PathBuf,
     root: PathBuf,
     runtime: PathBuf,
+    /// The same folder, held open.
+    opened_runtime: Option<Runtime>,
     states: CopyStates,
     cache: PathBuf,
     made: Made,
@@ -189,6 +193,7 @@ impl Sandbox {
             deleted: false,
             copy: folder.join(COPY_DIR),
             runtime: folder.join(RUNTIME_DIR),
+            opened_runtime: None,
             root: folder.join(COPY_DIR).join(&root_rel),
             original_copy_root: copy_root.clone(),
             folder,
@@ -208,6 +213,9 @@ impl Sandbox {
                 .map_err(|e| problem(format!("cannot create {}: {e}", path.display())))
         };
         private(&sandbox.runtime)?;
+        let runtime = Runtime::open(&sandbox.runtime)
+            .map_err(|e| problem(format!("cannot open {}: {e}", sandbox.runtime.display())))?;
+        sandbox.opened_runtime = Some(runtime);
         let is_node = Language::of(&project.file) == Some(Language::TypeScript);
         let copier = Copier {
             copy_root: &copy_root,
@@ -310,6 +318,12 @@ impl Sandbox {
     /// For sockets and other files of the run. Not part of the copy.
     pub fn runtime_dir(&self) -> &Path {
         &self.runtime
+    }
+
+    /// The runtime folder, to make and delete things in it whatever the tests did to its path.
+    pub fn runtime(&self) -> &Runtime {
+        let runtime = self.opened_runtime.as_ref();
+        runtime.expect("it was opened when the sandbox was made")
     }
 
     /// The socket path for `name` in the runtime folder, refused when it is too long.

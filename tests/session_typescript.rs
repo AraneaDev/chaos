@@ -1604,3 +1604,130 @@ async fn a_test_that_crashes_leaves_no_dump() {
     assert_eq!(first.tests[0].state, State::Passed, "{first:#?}");
     session.close().await.unwrap();
 }
+
+/// Everything below a folder: folders, files with their contents, and links with where they lead.
+fn tree(folder: &Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut visit = vec![folder.to_path_buf()];
+    while let Some(at) = visit.pop() {
+        for entry in fs::read_dir(&at).unwrap() {
+            let path = entry.unwrap().path();
+            let what = match path.symlink_metadata().unwrap().file_type() {
+                kind if kind.is_symlink() => format!("-> {:?}", fs::read_link(&path).unwrap()),
+                kind if kind.is_dir() => {
+                    visit.push(path.clone());
+                    "folder".to_string()
+                }
+                _ => format!("{:?}", fs::read(&path).unwrap()),
+            };
+            lines.push(format!("{} {what}", path.display()));
+        }
+    }
+    lines.sort();
+    lines
+}
+
+/// The temporary folder of the only session of this world.
+fn temporary_folder(world: &World) -> PathBuf {
+    let entries = fs::read_dir(world.sandbox.runtime_dir()).unwrap();
+    let folders = entries.map(|entry| entry.unwrap().path().join("t"));
+    let mut folders = folders.filter(|path| path.symlink_metadata().is_ok());
+    folders.next().expect("the session has a folder")
+}
+
+#[tokio::test]
+async fn links_in_the_temporary_folder_lead_to_nothing_that_is_deleted() {
+    // `outside` is a folder of the user, in which something appears while the audit runs.
+    let link = "import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';\n\
+                const link = (to, name) => { const at = path.join(os.tmpdir(), name);\n\
+                  fs.rmSync(at, { force: true }); fs.symlinkSync(to, at); };\n\
+                const links = (name) => { const to = 'OUTSIDE';\n\
+                  const near = path.relative(fs.realpathSync(os.tmpdir()), to);\n\
+                  link(to, name + '-folder'); link(near, name + '-near');\n\
+                  link(to + '/own.txt', name + '-file'); link(near + '/own.txt', name + '-near-file');\n\
+                  link('nowhere', name + '-broken'); link('.', name + '-circle'); };\n";
+    let test = "import { expect, test } from 'vitest'; import { total } from '../src/price';\n\
+                test('a', () => { links('made'); const at = path.join(os.tmpdir(), 'kept');\n\
+                  fs.writeFileSync(at + '/more.txt', 'x'); fs.mkdirSync(at + '/locked');\n\
+                  fs.symlinkSync('..', at + '/locked/one'); fs.symlinkSync('OUTSIDE', at + '/locked/two');\n\
+                  fs.chmodSync(at + '/locked', 0); expect(total(1, 2)).toBe(3); });\n";
+    for major in VERSIONS {
+        let base = tempfile::tempdir().unwrap();
+        let outside = base.path().canonicalize().unwrap();
+        fs::create_dir_all(outside.join("deep/er")).unwrap();
+        fs::write(outside.join("own.txt"), "own").unwrap();
+        fs::write(outside.join("deep/er/own.txt"), "own too").unwrap();
+        let place = |text: &str| text.replace("OUTSIDE", outside.to_str().unwrap());
+        let config = place(&format!(
+            "{link} links('kept');\n\
+             fs.mkdirSync(os.tmpdir() + '/kept', {{ recursive: true }}); export default {{}};"
+        ));
+        let test = place(&format!("// @ts-nocheck\n{link}{test}"));
+        let files = [
+            ("vitest.config.mjs", &*config),
+            ("tests/price.test.ts", &*test),
+        ];
+        let world = World::new(major, &files).await;
+        let (mut session, first) = world.start().await;
+        assert_eq!(first.tests[0].state, State::Passed, "{first:#?}");
+        fs::write(outside.join("mine.txt"), "of the user").unwrap();
+        fs::write(outside.join("deep/er/mine.txt"), "of the user").unwrap();
+        let before = tree(&outside);
+        let tests = first.plan(world.mutant("a + b", "a - b")).whole;
+        for id in [Some(world.mutant("a + b", "a - b")), None, None] {
+            let began = Instant::now();
+            let result = done(&mut session, id, &tests).await;
+            assert_eq!(result.failure().is_some(), id.is_some(), "{result:#?}");
+            assert!(began.elapsed() < Duration::from_secs(15));
+            assert_eq!(tree(&outside), before, "vitest {major}");
+        }
+        let temporary = temporary_folder(&world);
+        assert!(temporary.join("kept-folder").is_symlink(), "vitest {major}");
+        session.close().await.unwrap();
+        drop(world);
+        assert_eq!(tree(&outside), before, "vitest {major}");
+    }
+}
+
+#[tokio::test]
+async fn a_temporary_folder_that_became_a_link_is_not_followed() {
+    for major in VERSIONS {
+        // The folder itself, and the one it is in.
+        for place in ["os.tmpdir()", "path.dirname(os.tmpdir())"] {
+            let outside = tempfile::tempdir().unwrap();
+            let outside = outside.path().canonicalize().unwrap();
+            fs::create_dir_all(outside.join("t/deep")).unwrap();
+            fs::create_dir_all(outside.join("reached")).unwrap();
+            for name in ["own.txt", "t/own.txt", "t/deep/own.txt", "reached/own.txt"] {
+                fs::write(outside.join(name), "own").unwrap();
+            }
+            let test = format!(
+                "import {{ test }} from 'vitest'; import {{ total }} from '../src/price';\n\
+                 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';\n\
+                 test('a', () => {{ if (total(1, 2) === 3) return; const at = {place};\n\
+                   fs.renameSync(at, at + '-away'); fs.symlinkSync({:?}, at); }});\n",
+                outside
+            );
+            let world = World::new(major, &[("tests/price.test.ts", &*test)]).await;
+            let (mut session, first) = world.start().await;
+            let id = world.mutant("a + b", "a - b");
+            let tests = first.plan(id).whole;
+            for id in [Some(id), None, Some(id), None] {
+                let end = run(&mut session, id, &tests).await;
+                if id.is_none() {
+                    let is_fine = matches!(&end, JobEnd::Done(r) if r.failure().is_none());
+                    assert!(is_fine, "vitest {major}, {place}: {end:#?}");
+                }
+                for name in ["own.txt", "t/own.txt", "t/deep/own.txt", "reached/own.txt"] {
+                    assert!(
+                        outside.join(name).exists(),
+                        "vitest {major}, {place}: {name}"
+                    );
+                }
+            }
+            session.close().await.unwrap();
+            drop(world);
+            assert!(outside.join("t/deep/own.txt").exists());
+        }
+    }
+}

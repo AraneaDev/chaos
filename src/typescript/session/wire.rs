@@ -2,13 +2,14 @@
 
 use super::node::Node;
 use super::results::TestResult;
-use super::{END_TIME, SessionError};
+use super::{END_TIME, REACHED, SessionError};
 use crate::limits::{Process, Starved, end_orphans, orphans};
-use serde::de::IgnoredAny;
+use crate::sandbox::SessionFolder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
@@ -29,6 +30,7 @@ pub(super) struct Live {
     pub(super) busy: bool,
     /// What the global setup has left running on its own.
     pub(super) helpers: HashSet<Process>,
+    pub(super) folder: Arc<Mutex<SessionFolder>>,
 }
 
 #[derive(Serialize)]
@@ -85,9 +87,17 @@ pub(super) struct Named<'a> {
 }
 
 #[derive(Deserialize)]
+pub(super) struct Ready {
+    /// The project has a global setup.
+    pub(super) setup: bool,
+    /// The temporary folders of vitest itself, which it writes once.
+    pub(super) own: Vec<PathBuf>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Message {
-    Ready(IgnoredAny),
+    Ready(Ready),
     Error(String),
     Test(TestResult),
     /// A worker was stopped by this signal, which vitest did not send.
@@ -108,7 +118,7 @@ pub(super) enum Answer {
 }
 
 impl Live {
-    pub(super) fn new(node: Node, stream: UnixStream) -> Live {
+    pub(super) fn new(node: Node, stream: UnixStream, folder: SessionFolder) -> Live {
         let (read, write) = stream.into_split();
         Live {
             node,
@@ -116,7 +126,20 @@ impl Live {
             write,
             busy: true,
             helpers: HashSet::new(),
+            folder: Arc::new(Mutex::new(folder)),
         }
+    }
+
+    /// Deletes what the job before has left, on a thread that may block. False when a test has put
+    /// something else in the place of the folder of this session, which then is of no use.
+    pub(super) async fn clear(&self) -> bool {
+        let folder = Arc::clone(&self.folder);
+        let clearing = tokio::task::spawn_blocking(move || {
+            let mut folder = folder.lock().unwrap_or_else(PoisonError::into_inner);
+            folder.clear(REACHED);
+            folder.is_in_place()
+        });
+        clearing.await.unwrap_or(false)
     }
 
     pub(super) async fn send(&mut self, request: &Request<'_>) -> io::Result<()> {
