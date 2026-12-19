@@ -213,6 +213,26 @@ fn what_build_tools_read_has_no_switch() {
             "jest.mock('a', () => [1]).mock('b', () => { c(); });",
             "jest.mock('a', () => [1]).mock('b', () => { c(); });",
         ),
+        (
+            "import { vi } from 'vitest'; vi.mock('a', () => [1]);",
+            "vi.mock('a', () => [1]);",
+        ),
+        (
+            "import { jest as j } from '@jest/globals'; j.mock('a', () => [1]);",
+            "j.mock('a', () => [1]);",
+        ),
+        (
+            "import * as g from '@jest/globals'; g.jest.mock('a', () => [1]);",
+            "g.jest.mock('a', () => [1]);",
+        ),
+        (
+            "declare const jest: any; jest.mock('a', () => [1]);",
+            "jest.mock('a', () => [1]);",
+        ),
+        (
+            "function f(vi) { vi.a(); } vi.mock('a', () => [1]);",
+            "vi.mock('a', () => [1]);",
+        ),
     ] {
         let found = found(source, "a.ts");
         let made = made_from(source, "a.ts", &found);
@@ -233,6 +253,12 @@ fn what_build_tools_read_has_no_switch() {
         "x = new URL('./a', b); y = new Worker('./a', { type: 'module' });",
         "x = vi.fn(() => 1); vi.doMock('a', () => [1]); jest.fn(); a.mock(1);",
         "x = require('a'); if (import.meta.vitest) { a(); }",
+        // A name of the file itself is not the mock object.
+        "function f(vi) { vi.mock('a', () => [1]); }",
+        "const f = ({ jest }) => jest.mock('a', () => [1]).mock('b', () => [1]);",
+        "const vi = make(); vi.hoisted(() => [1]);",
+        "import { vi } from './shop'; vi.mock('a', () => [1]);",
+        "import { expect as vi } from 'vitest'; vi.mock('a', () => [1]);",
     ] {
         assert_eq!(made(source, "a.ts").left_out, [], "{source}");
     }

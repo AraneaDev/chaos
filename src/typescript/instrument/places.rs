@@ -2,6 +2,7 @@
 
 use super::*;
 use oxc_ast::AstKind;
+use oxc_semantic::{ReferenceId, SemanticBuilder};
 use std::collections::HashMap;
 
 /// A statement that a switch begins or ends. A bracket at its start would go on with a line
@@ -52,6 +53,7 @@ pub(super) struct Places<'a> {
     pub cases: HashMap<Span, Case>,
     /// Code that a build tool reads as it is written, with the reason to leave it alone.
     read: Vec<(Span, &'static str)>,
+    mocks: Mocks,
     above: Vec<AstKind<'a>>,
 }
 
@@ -92,6 +94,7 @@ impl<'a> Places<'a> {
             constructors: HashSet::new(),
             cases: HashMap::new(),
             read: Vec::new(),
+            mocks: Mocks::default(),
             above: Vec::new(),
         }
     }
@@ -329,9 +332,12 @@ impl<'a> Visit<'a> for Places<'a> {
         if is_expression(kind) && self.wanted.remove(&span) {
             self.place(span);
         }
-        self.read.extend(read_by_tools(kind));
+        self.read.extend(read_by_tools(kind, &self.mocks));
         match kind {
-            AstKind::Program(node) => self.comments = &node.comments,
+            AstKind::Program(node) => {
+                self.comments = &node.comments;
+                self.mocks = Mocks::of(node);
+            }
             AstKind::ForStatement(node) if node.test.is_none() => {
                 self.for_tests
                     .extend(self.for_test(node).map(|at| (span, at)));
@@ -398,7 +404,7 @@ fn takes_name(value: &Expression<'_>) -> bool {
 
 /// What Vite, vitest and jest read from the source while they compile it, where a switch makes
 /// the file fail or does not get the treatment that the original gets.
-fn read_by_tools(kind: AstKind<'_>) -> Option<(Span, &'static str)> {
+fn read_by_tools(kind: AstKind<'_>, mocks: &Mocks) -> Option<(Span, &'static str)> {
     let arguments = |callee: Range, whole: Range| span_of(Range::new(callee.end, whole.end));
     match kind {
         // It takes only texts, arrays and objects that are written out.
@@ -407,13 +413,15 @@ fn read_by_tools(kind: AstKind<'_>) -> Option<(Span, &'static str)> {
         }
         // These go to the top of the file, where no `if` can go along. Babel also refuses a
         // factory that uses a name from outside it.
-        AstKind::CallExpression(node) if is_hoisted(node) => Some((span_of(node.span), HOISTED)),
+        AstKind::CallExpression(node) if mocks.are_hoisted(node) => {
+            Some((span_of(node.span), HOISTED))
+        }
         AstKind::ExpressionStatement(node) => {
             let call = match node.expression.without_parentheses() {
                 Expression::AwaitExpression(node) => node.argument.without_parentheses(),
                 other => other,
             };
-            matches!(call, Expression::CallExpression(call) if is_hoisted(call))
+            matches!(call, Expression::CallExpression(call) if mocks.are_hoisted(call))
                 .then(|| (span_of(node.span), HOISTED))
         }
         // Of `new Worker(new URL(..), { type: 'module' })` the options are read as well.
@@ -437,26 +445,105 @@ fn is_glob(callee: &Expression<'_>) -> bool {
         if member.property.name.starts_with("glob") && is_import_meta(&member.object))
 }
 
-/// `vi.mock(..)` and the like, also as the last of a chain of them.
-fn is_hoisted(call: &CallExpression<'_>) -> bool {
-    let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else {
-        return false;
-    };
-    let methods: &[&str] = match member.object.get_inner_expression() {
-        Expression::Identifier(name) if matches!(name.name.as_str(), "vi" | "vitest") => {
-            &["mock", "unmock", "hoisted"]
+/// Where the file uses the mock object of its runner, and not something of its own that has the
+/// same name.
+#[derive(Default)]
+struct Mocks {
+    vitest: HashSet<ReferenceId>,
+    jest: HashSet<ReferenceId>,
+    /// `import * as g from '@jest/globals'`, where it is `g.jest`.
+    jest_globals: HashSet<ReferenceId>,
+}
+
+impl Mocks {
+    fn of(program: &Program<'_>) -> Self {
+        let semantic = SemanticBuilder::new().build(program).semantic;
+        let scoping = semantic.scoping();
+        let mut mocks = Mocks::default();
+        // `declare const jest: any` only tells the type of the global one.
+        let ambient = |name: &str| {
+            let symbol = scoping.get_root_binding(Ident::from(name));
+            symbol.filter(|&symbol| scoping.symbol_flags(symbol).is_ambient())
+        };
+        for (names, uses) in [
+            (&["vi", "vitest"][..], &mut mocks.vitest),
+            (&["jest"][..], &mut mocks.jest),
+        ] {
+            for name in names {
+                let global = scoping
+                    .root_unresolved_references()
+                    .get(&Ident::from(*name));
+                uses.extend(global.into_iter().flatten());
+                if let Some(symbol) = ambient(name) {
+                    uses.extend(scoping.get_resolved_reference_ids(symbol));
+                }
+            }
         }
-        Expression::Identifier(name) if name.name == "jest" => &[
-            "mock",
-            "unmock",
-            "deepUnmock",
-            "enableAutomock",
-            "disableAutomock",
-        ],
-        Expression::CallExpression(before) => return is_hoisted(before),
-        _ => return false,
-    };
-    methods.contains(&member.property.name.as_str())
+        for statement in &program.body {
+            let Statement::ImportDeclaration(import) = statement else {
+                continue;
+            };
+            for specifier in import.specifiers.iter().flatten() {
+                let local = specifier.local();
+                let uses = match (import.source.value.as_str(), specifier) {
+                    // vitest goes by the name in the file.
+                    (Some("vitest"), ImportDeclarationSpecifier::ImportSpecifier(node))
+                        if matches!(node.imported.name().as_str(), "vi" | "vitest")
+                            && matches!(local.name.as_str(), "vi" | "vitest") =>
+                    {
+                        &mut mocks.vitest
+                    }
+                    (Some("@jest/globals"), ImportDeclarationSpecifier::ImportSpecifier(node))
+                        if node.imported.name() == "jest" =>
+                    {
+                        &mut mocks.jest
+                    }
+                    (
+                        Some("@jest/globals"),
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(_),
+                    ) => &mut mocks.jest_globals,
+                    _ => continue,
+                };
+                uses.extend(scoping.get_resolved_reference_ids(local.symbol_id()));
+            }
+        }
+        mocks
+    }
+
+    /// `vi.mock(..)` and the like, also as the last of a chain of them.
+    fn are_hoisted(&self, call: &CallExpression<'_>) -> bool {
+        let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else {
+            return false;
+        };
+        let is_use = |uses: &HashSet<ReferenceId>, name: &IdentifierReference<'_>| {
+            (name.reference_id.get()).is_some_and(|id| uses.contains(&id))
+        };
+        let is_jest = match member.object.get_inner_expression() {
+            Expression::Identifier(name) if is_use(&self.vitest, name) => false,
+            Expression::Identifier(name) if is_use(&self.jest, name) => true,
+            Expression::StaticMemberExpression(jest)
+                if jest.property.name == "jest"
+                    && matches!(jest.object.get_inner_expression(), Expression::Identifier(all)
+                        if is_use(&self.jest_globals, all)) =>
+            {
+                true
+            }
+            Expression::CallExpression(before) => return self.are_hoisted(before),
+            _ => return false,
+        };
+        let methods: &[&str] = if is_jest {
+            &[
+                "mock",
+                "unmock",
+                "deepUnmock",
+                "enableAutomock",
+                "disableAutomock",
+            ]
+        } else {
+            &["mock", "unmock", "hoisted"]
+        };
+        methods.contains(&member.property.name.as_str())
+    }
 }
 
 /// `new URL(.., import.meta.url)`.
