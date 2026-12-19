@@ -52,8 +52,9 @@ use wire::{Answer, Extra, Live, Message, Named, Request, Run, Spec};
 const DRIVER: &str = "vitest_driver.mjs";
 /// The folder in that of the session where everything writes down what it reaches in a job.
 const REACHED: &str = "reached";
-const FILES: [(&str, &str); 4] = [
+const FILES: [(&str, &str); 5] = [
     ("chaos_runtime.js", include_str!("js/chaos_runtime.js")),
+    ("chaos_modules.mjs", include_str!("js/chaos_modules.mjs")),
     ("chaos_tests.mjs", include_str!("js/chaos_tests.mjs")),
     ("vitest_runner.mjs", include_str!("js/vitest_runner.mjs")),
     (DRIVER, include_str!("js/vitest_driver.mjs")),
@@ -180,6 +181,8 @@ struct Start<'a> {
     folder: &'a Path,
     /// Where vitest keeps what it has compiled, for every session in this copy.
     modules: &'a Path,
+    /// The copy of everything that can change during an audit.
+    copy: &'a Path,
     root: &'a Path,
     config: Option<PathBuf>,
     audited: &'a Path,
@@ -222,10 +225,12 @@ impl Session {
         let socket = s.socket_path(&format!("{name}.sock"))?;
         let modules = s.runtime_dir().join("modules");
         private_folder(&modules)?;
+        let copy = s.path_of(&copy_root).canonicalize()?;
         let start = Start {
             socket: &socket,
             folder: &folder,
             modules: &modules,
+            copy: &copy,
             root: &root,
             config: runner.config.as_ref().map(|config| s.path_of(config)),
             audited: &s.path_of(&p.file).canonicalize()?,
@@ -241,7 +246,7 @@ impl Session {
             name,
             folder,
             socket,
-            copy: s.path_of(&copy_root).canonicalize()?,
+            copy,
             project_root: p.root.clone(),
             sandbox_root: s.path_of(&p.root),
         };

@@ -533,6 +533,13 @@ exit_forks KK
 close_fds_forks KK
 left_forks KKK
 exit_threads KK
+gen_fresh KS
+gen_content KS
+gen_plugin KS
+gen_two_projects KS
+gen_resolve SK
+gen_resolve_gs SK
+gen_temporary KS
 aborts KK
 close_fds_threads KK
 left_threads KKK

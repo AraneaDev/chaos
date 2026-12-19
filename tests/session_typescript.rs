@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
@@ -1468,6 +1468,17 @@ fn kept_modules(world: &World) -> Vec<String> {
         .collect()
 }
 
+/// The names of what vitest keeps, and when each was made.
+fn kept_since(world: &World) -> Vec<(PathBuf, SystemTime)> {
+    let files = fs::read_dir(world.sandbox.runtime_dir().join("modules")).unwrap();
+    let files = files.map(|entry| entry.unwrap());
+    let files = files.filter(|entry| entry.file_name().len() == 40);
+    let made = |entry: fs::DirEntry| (entry.path(), entry.metadata().unwrap().modified().unwrap());
+    let mut files: Vec<_> = files.map(made).collect();
+    files.sort();
+    files
+}
+
 #[tokio::test]
 async fn compiled_modules_are_kept_unless_something_can_change_them() {
     let test = "import { expect, test } from 'vitest'; import { total } from '../src/price';\n\
@@ -1505,6 +1516,7 @@ async fn compiled_modules_are_kept_unless_something_can_change_them() {
             let result = done(&mut session, Some(id), &first.plan(id).whole).await;
             assert!(result.failure().is_some());
             session.close().await.unwrap();
+            let made = kept_since(&world);
             // With a mutant nothing is added, and the next session does not need to either.
             let options = Options::default();
             let mut session = world.open(options).await.unwrap();
@@ -1516,6 +1528,7 @@ async fn compiled_modules_are_kept_unless_something_can_change_them() {
             session.close().await.unwrap();
             if !config.contains("Date.now") {
                 assert_eq!(kept_modules(&world).len(), before.len());
+                assert_eq!(kept_since(&world), made, "nothing is compiled again");
             }
             assert!(!world.repo.join("node_modules/.vitest-cache").exists());
         }

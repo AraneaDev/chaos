@@ -1095,3 +1095,150 @@ test("late", () => { spawn(process.execPath, ["bin/late.mjs", "late.out"], { det
 import { expect, test } from "vitest";
 import { total } from "../src/price";
 test("check", async () => { await new Promise((r) => setTimeout(r, 1000)); expect(total(1, 2)).toBe(3); });
+
+=== gen_fresh
+repeat: 2
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- src/price.ts
+import fs from "node:fs";
+export function build(a: number, b: number) {
+  fs.writeFileSync(new URL("./gen.ts", import.meta.url), `export const sum: number = ${a + b};`);
+  fs.writeFileSync(new URL("./data.json", import.meta.url), JSON.stringify({ sum: a + b }));
+}
+export function net(a: number) { return a - 1; }
+--- src/use.ts
+import data from "./data.json";
+import { sum } from "./gen";
+export const all = [sum, data.sum];
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { build, net } from "../src/price";
+test("writes", async () => { net(1); build(4, 2); const { all } = await import("../src/use"); expect(all).toEqual([6, 6]); });
+
+=== gen_content
+repeat: 2
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- src/gen.ts
+export const sum: number = 0;
+--- src/use.ts
+export { sum } from "./gen";
+--- src/price.ts
+import fs from "node:fs";
+export function build(a: number, b: number) {
+  fs.writeFileSync(new URL("./gen.ts", import.meta.url), `export const sum: number = ${a + b};`);
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { build, net } from "../src/price";
+test("writes", async () => { net(1); build(4, 2); const { sum } = await import("../src/use"); expect(sum).toBe(6); });
+
+=== gen_plugin
+repeat: 2
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- vitest.config.mjs
+export default { plugins: [{ name: "same", transform: (code) => code + "\n" }] };
+--- src/gen.ts
+export const sum: number = 0;
+--- src/use.ts
+export { sum } from "./gen";
+--- src/price.ts
+import fs from "node:fs";
+export function build(a: number, b: number) {
+  fs.writeFileSync(new URL("./gen.ts", import.meta.url), `export const sum: number = ${a + b};`);
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { build, net } from "../src/price";
+test("writes", async () => { net(1); build(4, 2); const { sum } = await import("../src/use"); expect(sum).toBe(6); });
+
+=== gen_two_projects
+repeat: 2
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- vitest.config.mjs
+export default { test: { projects: [
+  { test: { name: "one", include: ["tests/*.test.ts"] } },
+  { define: { OTHER: "6" }, test: { name: "two", include: ["tests/*.test.ts"] } },
+] } };
+--- src/gen.ts
+export const sum: number = 0;
+--- src/use.ts
+export { sum } from "./gen";
+--- src/price.ts
+import fs from "node:fs";
+export function build(a: number, b: number) {
+  fs.writeFileSync(new URL("./gen.ts", import.meta.url), `export const sum: number = ${a + b};`);
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { build, net } from "../src/price";
+test("writes", async () => { net(1); if (typeof OTHER === "undefined") return; build(4, 2); const { sum } = await import("../src/use"); expect(sum).toBe(6); });
+
+=== gen_resolve
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/impl.ts
+export const impl: string = "ts";
+--- src/load.ts
+export const get = async () => (await import("./impl")).impl;
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL("./" + name, import.meta.url);
+export function write(n: number) {
+  for (const name of ["impl.js", "other.js"]) fs.rmSync(at(name), { force: true });
+  fs.writeFileSync(at(n > 5 ? "impl.js" : "other.js"), "export const impl = 'js';");
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { net, write } from "../src/price";
+test("writes", async () => { net(1); write(3); const { get } = await import("../src/load"); expect(await get()).toBe("ts"); });
+
+=== gen_resolve_gs
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- vitest.config.mjs
+export default { test: { globalSetup: "./gs.mjs" } };
+--- gs.mjs
+export default () => {};
+--- src/impl.ts
+export const impl: string = "ts";
+--- src/load.ts
+export const get = async () => (await import("./impl")).impl;
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL("./" + name, import.meta.url);
+export function write(n: number) {
+  for (const name of ["impl.js", "other.js"]) fs.rmSync(at(name), { force: true });
+  fs.writeFileSync(at(n > 5 ? "impl.js" : "other.js"), "export const impl = 'js';");
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { net, write } from "../src/price";
+test("writes", async () => { net(1); write(3); const { get } = await import("../src/load"); expect(await get()).toBe("ts"); });
+
+=== gen_temporary
+repeat: 2
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- src/price.ts
+import fs from "node:fs";
+import os from "node:os";
+export function build(a: number, b: number) {
+  fs.writeFileSync(os.tmpdir() + "/gen.ts", `export const sum: number = ${a + b};`);
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import os from "node:os";
+import { build, net } from "../src/price";
+test("writes", async () => { net(1); build(4, 2); const { sum } = await import(os.tmpdir() + "/gen.ts"); expect(sum).toBe(6); });

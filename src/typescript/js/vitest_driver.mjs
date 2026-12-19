@@ -21,6 +21,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { Modules } from "./chaos_modules.mjs";
 import { fileKey, keyOf, testsOf } from "./chaos_tests.mjs";
 
 // A config or a global setup runs in here and can change these.
@@ -97,6 +98,7 @@ const describe = (error) => short(error?.stack || error?.message || error);
 const said = (error) => ({ name: short(error?.name), message: short(error?.message ?? error) });
 
 let vitest;
+const compiled = new Modules({ ...start, temporary: os.tmpdir() });
 let current;
 // Whether `vitest run` fails when the teardown of a global setup does. vitest 4 only prints it.
 let teardownCounts;
@@ -115,8 +117,8 @@ async function open() {
   const began = Date.now();
   // A project can name a folder for what Vite keeps that every copy of it would share, and the
   // project too.
-  const create = (modules) => createVitest("test", {
-    ...(major >= 5 ? modules : { experimental: modules }),
+  const create = (kept) => createVitest("test", {
+    ...(major >= 5 ? kept : { experimental: kept }),
     root: start.root,
     config: start.config ?? undefined,
     watch: false,
@@ -131,7 +133,7 @@ async function open() {
     reporters: [reporter],
   }, { cacheDir: path.join(folder, "cache") });
   vitest = await create({ fsModuleCache: true, fsModuleCachePath: start.modules });
-  if (!keepModules(vitest._fsCache ?? vitest.cache?._modules)) {
+  if (!compiled.keep(vitest._fsCache ?? vitest.cache?._modules)) {
     await vitest.close();
     vitest = await create({ fsModuleCache: false });
   }
@@ -151,6 +153,7 @@ async function open() {
     const { seed } = config.sequence;
     if (seed >= began && seed <= Date.now()) config.sequence.seed = 1;
   }
+  compiled.watch(vitest, everyProject());
   keepOrder();
   const own = [vitest, ...vitest.projects].flatMap((one) => [one._tmpDir, one.tmpDir]);
   return { setup: hasSetup(), own: own.filter((one) => typeof one === "string") };
@@ -178,75 +181,6 @@ function keepOrder() {
   }
   if (cache._update) cache._update = async () => {};
   if (cache.getTestSpecificationResult) cache.getTestSpecificationResult = () => undefined;
-}
-
-// The plugins of Vite and vitest, which make the same of the same file. Others can look at the
-// time or at another file, and so can a transform of their own in an option of these.
-const OWN_PLUGINS = new Set(
-  `alias commonjs vitest builtin:oxc-runtime builtin:vite-json builtin:vite-alias builtin:vite-resolve
-  vite:asset vite:asset-import-meta-url vite:build-html vite:build-metadata
-  vite:bundled-dev-client-imports vite:client-inject vite:css vite:css-analysis vite:css-post
-  vite:data-uri vite:define vite:dynamic-import-vars vite:esbuild vite:forward-console
-  vite:html-inline-proxy vite:import-analysis vite:import-glob vite:json
-  vite:modulepreload-polyfill vite:optimized-deps vite:oxc vite:pre-alias vite:resolve
-  vite:resolve-builtin vite:resolve-builtin:get-environment vite:resolve-dev vite:wasm-fallback
-  vite:wasm-helper vite:watch-package-data vite:worker vite:worker-import-meta-url
-  vitest:automock vitest:browser:loader vitest:browser:loader:post vitest:capture-raw-test-config
-  vitest:config vitest:config:append vitest:config:cli vitest:config:server
-  vitest:config:server-defaults vitest:coverage-transform vitest:css-disable
-  vitest:css-empty-post vitest:environments-module-runner vitest:meta-env-replacer vitest:mocks
-  vitest:normalize-optimizer vitest:normalize-url vitest:resolve-builtin vitest:resolve-core
-  vitest:resolve-root vitest:ssr-module-runner-fixer vitest:test-config
-  vitest:ui-injector`.split(/\s+/),
-);
-// An import with a name that is not just text can stand for all files that fit.
-const CHOOSES = /\bimport\s*\(\s*(?:\/\*[^]*?\*\/\s*)*(?!["'\s])|\bimport\.meta\.glob/;
-
-// Each session would compile everything again. vitest can keep that in a folder, here one of the
-// audit. The name of what it keeps has the text of the file in it, so a file with other switches
-// is another one. What else can make a difference is not kept, or is put in the name.
-// False when this vitest does it in a way that is not known here.
-function keepModules(cache) {
-  // Older ones have nothing like it.
-  if (!cache) return true;
-  const original = cache.generateCachePath;
-  if (!original || !cache.saveMemoryCache) return false;
-  const settings = new Map();
-  const settingsOf = (config, vite) => {
-    if (!settings.has(config)) settings.set(config, describeSettings(config, vite));
-    return settings.get(config);
-  };
-  cache.generateCachePath = function (config, environment, id, text) {
-    const never = () => {
-      this.saveMemoryCache(environment, id, null);
-      return null;
-    };
-    const made = settingsOf(config, environment.config);
-    // With a mutant that was on while the config loaded, that can be another config.
-    if (made === undefined || start.active !== 0) return never();
-    // What vitest loads in its own process, such as a global setup. vitest 4 reads that back as
-    // bytes, and then ends by the first error that comes with a place in the code.
-    if (environment.name === "__vitest__") return never();
-    if (!/\.(?:[cm]?[jt]sx?|json)$/.test(id) || CHOOSES.test(text)) return never();
-    const found = original.call(this, config, environment, id, `${text}\n${made}`);
-    // A mutant can make files, and then an import leads somewhere else.
-    if (found && current?.active && !existsSync(found)) return never();
-    return found;
-  };
-  return true;
-}
-
-// What decides how a file is compiled, and `undefined` when that cannot be told.
-function describeSettings(config, vite) {
-  if (!vite.plugins.every((plugin) => OWN_PLUGINS.has(plugin.name))) return;
-  let isPlain = true;
-  const { define, oxc, esbuild, json, resolve, env, mode, assetsInclude } = vite;
-  const all = { define, oxc, esbuild, json, resolve, env, mode, assetsInclude, own: config.defines };
-  const text = stringify(all, (name, value) => {
-    if (typeof value === "function" && name !== "assetsInclude") isPlain = false;
-    return value instanceof RegExp ? String(value) : value;
-  });
-  return isPlain ? text : undefined;
 }
 
 // Where `import "vitest"` in the project leads.
@@ -604,6 +538,7 @@ async function run(specs, { active, loading, bail, files, doubtful, last }) {
   if (start.active === 0) helper.met = false;
   else if (helper.met) noteMet();
   helper.active = active || start.active;
+  compiled.begin(helper.active);
   current = { active, files, bail, order: [] };
   const { order } = current;
   let outcome = { testModules: [], unhandledErrors: [] };
