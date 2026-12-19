@@ -144,8 +144,10 @@ pub fn load_settings(project_root: &Path) -> Result<Settings, SetupError> {
         }
     }
     let raw: RawSettings = toml::from_str(&text).map_err(|e| bad_file(&file, &e))?;
-    let mut settings = Settings::default();
-    settings.exclude = raw.exclude.unwrap_or_default();
+    let mut settings = Settings {
+        exclude: raw.exclude.unwrap_or_default(),
+        ..Settings::default()
+    };
     check_relative(&file, "exclude", &settings.exclude)?;
     if let Some(tests) = &raw.tests {
         check_relative(&file, "tests", tests)?;

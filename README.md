@@ -194,6 +194,8 @@ Chaos copies the project into `~/.cache/chaos` for the length of an audit, and t
 
 The copy root is the project folder, or the git repository around it when git tracks the project there. Chaos asks git with your own git configuration, and switches off the file system monitor, the one setting of a repository that could make git run a command. A repository above the project's own folder (the one with its project file) is used only when it tracks that project file or the audited file; a stray `git init` higher up tracks nothing, so then only the project folder is copied. A monorepo whose project file is not committed yet therefore gets the narrower copy. Outside git, or when git is missing or fails, Chaos copies only the project folder and says so. An untracked repository inside the copy, such as a cloned dependency, is copied too and named in the report. Virtual environments are never copied: Chaos uses them where they are.
 
+For TypeScript and JavaScript the copy gets its own `node_modules` folders. They hold a link to each installed package, so the packages are used where they are, and the packages of your own workspace are those of the copy. Caches such as `node_modules/.vite` and the stores `.pnpm-store` and `.yarn/cache` are left out.
+
 Three settings cannot be set in a project, because a project must not decide what Chaos may copy or run. They go in `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`:
 
 ```toml
@@ -209,7 +211,7 @@ Some folders hold far more than one project, so Chaos never copies everything be
 ## Limits
 
 - Tests run as normal programs, so only audit code you trust. A project's own `.venv/bin/python` is started without asking. The copy keeps tests from changing your project by accident; it does not stop a test that means harm. For code you do not trust, run Chaos in a container or a virtual machine.
-- A virtual environment in the project is used where it is, not copied, and so is `node_modules`. A test that writes into either changes the original.
+- A virtual environment in the project is used where it is, not copied, and so are the packages in `node_modules`. A test that writes into either changes the original. New files next to those packages, such as a cache, stay in the copy.
 - The copies live in `$XDG_CACHE_HOME/chaos/sandboxes`, else `~/.cache/chaos/sandboxes`, and are deleted at the end. Every worker has its own copy, so a 1 GB project with four workers needs about 4 GB there, less on a file system that shares blocks between copies. Chaos makes no extra copies once less than 512 MB would be left.
 - A Unix socket path is limited to about 100 bytes, and the sockets live in that cache folder. When its path is too long, Chaos says so: set `XDG_CACHE_HOME` to a shorter folder.
 - A mutant that takes far longer than usual counts as timed out. On Linux, time in which other programs kept it from running does not count, up to 60 seconds. On macOS it does count, so leave the machine some room there.

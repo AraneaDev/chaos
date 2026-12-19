@@ -10,11 +10,12 @@
 //!     r/   runtime files, outside the copy so no test that lists project files sees them
 //! ```
 
+mod packages;
 mod remove;
 mod restore;
 
 use crate::config::{home_folder, passwd_home};
-use crate::project::{Project, SetupError};
+use crate::project::{Language, Project, SetupError};
 pub use remove::JobFolders;
 use remove::{
     DIR_FLAGS, LOCK_FILE, c_string, fchmod, fstat, lock_exclusive, open_checked, open_plain_dir,
@@ -36,6 +37,7 @@ use std::time::{Duration, Instant};
 /// Never copied, wherever they are in the project. A virtual environment (a folder with
 /// `pyvenv.cfg`, whatever its name) and a build folder (`target` with a `CACHEDIR.TAG`) are
 /// left out too, but by what they hold, since `venv` and `target` are also package names.
+/// The copy of a Node project gets a `node_modules` of its own, see `packages`.
 const NOT_COPIED: [&str; 9] = [
     ".git",
     ".hg",
@@ -210,6 +212,7 @@ impl Sandbox {
             dest_root: &sandbox.copy,
             rules: &rules,
             sandboxes: &sandboxes,
+            node: Language::of(&project.file) == Some(Language::TypeScript),
             written: AtomicU64::new(0),
             folders: Mutex::new(BTreeMap::new()),
         };
@@ -517,6 +520,8 @@ struct Copier<'a> {
     /// Where all sandboxes live. When it lies inside the project it is not copied, or a
     /// sandbox would hold a copy of itself.
     sandboxes: &'a Path,
+    /// Whether the tests run in Node and need `node_modules`.
+    node: bool,
     /// Bytes that were copied and not shared with the original.
     written: AtomicU64,
     /// The size of the files in each folder at the top of the copy, `.` for those in the
@@ -613,7 +618,15 @@ impl Copier<'_> {
             let rel = rel.join(entry.file_name());
             let target = dst.join(entry.file_name());
             let kind = entry.file_type().map_err(|e| self.failed(&path, e))?;
-            if self.rules.skips(&rel, &path, kind.is_dir()) || path == self.sandboxes {
+            if self.node && entry.file_name() == packages::MODULES {
+                let node = self.copy_modules(&path, &target)?;
+                children.extend(node.map(|node| (c_string(&entry.file_name()), node)));
+                continue;
+            }
+            if self.rules.skips(&rel, &path, kind.is_dir())
+                || path == self.sandboxes
+                || (self.node && packages::is_store(&rel))
+            {
                 continue;
             }
             let node = if kind.is_symlink() {
@@ -655,7 +668,7 @@ impl Copier<'_> {
     /// What the copy of a link points to. A link to a place in the project points to the
     /// matching place in the copy, also when nothing is there, so a write through it cannot
     /// reach the original. Only a virtual environment and `node_modules` are used from where
-    /// they are. A link to somewhere else keeps pointing to the same real place, which for a
+    /// they are, and the latter only when the copy has none of its own. A link to somewhere else keeps pointing to the same real place, which for a
     /// relative link means an absolute path, since the relative one would not resolve after
     /// the move.
     fn link_text(&self, src: &Path, text: &Path, parent_rel: &Path) -> PathBuf {
@@ -664,7 +677,8 @@ impl Copier<'_> {
             return text.to_path_buf();
         };
         let inside = relative_to(&real, self.copy_root)
-            .filter(|rel| !self.is_environment(rel) && !real.starts_with(self.sandboxes));
+            .filter(|rel| self.node || !in_modules(rel))
+            .filter(|rel| !self.in_virtual_environment(rel) && !real.starts_with(self.sandboxes));
         match inside {
             Some(target_rel) if text.is_relative() => relative_path(parent_rel, &target_rel),
             Some(target_rel) => self.dest_root.join(target_rel),
@@ -677,12 +691,20 @@ impl Copier<'_> {
     /// are used from where they are. A build folder is left out of the copy like them, but
     /// tests may write there, so a link into it must not reach the original.
     fn is_environment(&self, rel: &Path) -> bool {
+        in_modules(rel) || self.in_virtual_environment(rel)
+    }
+
+    fn in_virtual_environment(&self, rel: &Path) -> bool {
         let mut folder = self.copy_root.to_path_buf();
         rel.iter().any(|part| {
             folder.push(part);
-            part == "node_modules" || fs::symlink_metadata(folder.join("pyvenv.cfg")).is_ok()
+            fs::symlink_metadata(folder.join("pyvenv.cfg")).is_ok()
         })
     }
+}
+
+fn in_modules(rel: &Path) -> bool {
+    rel.iter().any(|part| part == packages::MODULES)
 }
 
 /// Follows a link as far as it leads, also over parts that do not exist yet and through

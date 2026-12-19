@@ -1028,3 +1028,181 @@ fn mount_body() {
     let _next = w.create(&project, &[]);
     assert!(!folder.exists(), "the sandbox was not cleaned up later");
 }
+
+/// What an entry of the copy really is, `None` when nothing is there.
+fn real(path: PathBuf) -> Option<PathBuf> {
+    path.canonicalize().ok()
+}
+
+/// A workspace as npm lays it out, with the packages `a` and `b`, and `a` to audit.
+fn npm_workspace(w: &World) -> Project {
+    w.write("repo/package.json", "{}");
+    w.write("repo/packages/a/package.json", "{}");
+    w.write("repo/packages/b/package.json", "{}");
+    w.write("repo/packages/b/index.ts", "export const b = 1;\n");
+    let file = w.write("repo/packages/a/price.ts", "export const a = 1;\n");
+    w.write("repo/node_modules/ms/index.js", "ms");
+    w.write("repo/node_modules/ms/node_modules/deep/index.js", "deep");
+    w.write("repo/node_modules/@types/node/index.d.ts", "types");
+    w.write("repo/node_modules/.package-lock.json", "{}");
+    fs::create_dir_all(w.repo().join("node_modules/@ws")).unwrap();
+    fs::create_dir_all(w.repo().join("node_modules/.bin")).unwrap();
+    let link = |to: &str, at: &str| symlink(to, w.repo().join("node_modules").join(at)).unwrap();
+    link("../../packages/a", "@ws/a");
+    link("../../packages/b", "@ws/b");
+    link("../packages/b", "plain-b");
+    link("../ms/index.js", ".bin/ms");
+    link("../../packages/b/index.ts", ".bin/b");
+    Project {
+        root: w.repo().join("packages/a"),
+        file,
+        ..w.project("repo", "repo")
+    }
+}
+
+#[test]
+fn node_modules_is_a_folder_of_links() {
+    let w = World::new();
+    let project = npm_workspace(&w);
+    let before = fingerprint(&w.repo());
+    let sandbox = w.create(&project, &[]);
+    let copy = sandbox.path_of(&w.repo());
+    let modules = copy.join("node_modules");
+    let original = w.repo().join("node_modules");
+    let is_link = |path: &Path| fs::symlink_metadata(path).unwrap().is_symlink();
+    for folder in ["", "@types", "@ws", ".bin"] {
+        assert!(!is_link(&modules.join(folder)), "{folder}");
+    }
+    for package in ["ms", "@types/node", ".bin/ms"] {
+        assert!(is_link(&modules.join(package)), "{package}");
+        let there = real(original.join(package));
+        assert_eq!(real(modules.join(package)), there, "{package}");
+    }
+    let lock = modules.join(".package-lock.json");
+    assert!(!is_link(&lock), "a write to it would reach the project");
+    assert_eq!(fs::read_to_string(lock).unwrap(), "{}");
+    // The packages of the workspace are those of the copy.
+    let b = copy.canonicalize().unwrap().join("packages/b");
+    assert_eq!(real(modules.join("@ws/b")), Some(b.clone()));
+    assert_eq!(real(modules.join("plain-b")), Some(b.clone()));
+    assert_eq!(real(modules.join(".bin/b")), Some(b.join("index.ts")));
+
+    // What tools write there stays in the copy.
+    for new in [".vite/vitest/results.json", "new/index.js", "@ws/c/x.js"] {
+        let new = modules.join(new);
+        fs::create_dir_all(new.parent().unwrap()).unwrap();
+        fs::write(new, "x").unwrap();
+    }
+    assert_eq!(fingerprint(&w.repo()), before);
+    sandbox.states().put_back_copied().unwrap();
+    assert!(!modules.join(".vite").exists());
+    assert_eq!(real(modules.join("ms")), real(original.join("ms")));
+    assert_eq!(sandbox.delete(), None);
+    assert_eq!(fingerprint(&w.repo()), before);
+}
+
+#[test]
+fn a_pnpm_workspace_uses_its_store_and_its_own_packages() {
+    let w = World::new();
+    let project = npm_workspace(&w);
+    let stored = "repo/node_modules/.pnpm/ms@2.1.3/node_modules/ms";
+    w.write(&format!("{stored}/index.js"), "stored");
+    w.write("repo/packages/a/node_modules/.bin/tool", "#!/bin/sh\n");
+    let own = w.repo().join("packages/a/node_modules");
+    fs::create_dir_all(own.join("@ws")).unwrap();
+    symlink(
+        "../../../node_modules/.pnpm/ms@2.1.3/node_modules/ms",
+        own.join("ms"),
+    )
+    .unwrap();
+    symlink("../../../b", own.join("@ws/b")).unwrap();
+    let sandbox = w.create(&project, &[]);
+    let modules = sandbox.root().join("node_modules");
+    assert_eq!(real(modules.join("ms")), real(w.base.join(stored)));
+    let b = sandbox.path_of(&w.repo().join("packages/b"));
+    assert_eq!(real(modules.join("@ws/b")), real(b));
+    // Some of these scripts look for their package beside their real place.
+    let tool = fs::symlink_metadata(modules.join(".bin/tool")).unwrap();
+    assert!(tool.is_file());
+    let in_store = sandbox.path_of(&w.base.join(stored)).join("index.js");
+    assert_eq!(fs::read_to_string(in_store).unwrap(), "stored");
+}
+
+/// Vite, vitest and others keep their caches in `node_modules`. A link to one that is there
+/// already would let the run write into the project.
+#[test]
+fn caches_in_node_modules_do_not_reach_the_copy() {
+    let w = World::new();
+    let project = npm_workspace(&w);
+    for cache in [".vite", ".vitest", ".cache", ".tmp"] {
+        w.write(&format!("repo/node_modules/{cache}/x"), "old");
+    }
+    w.write("repo/node_modules/.prisma/client/index.js", "made");
+    symlink("node_modules/.cache", w.repo().join("cache")).unwrap();
+    let before = fingerprint(&w.repo());
+    let sandbox = w.create(&project, &[]);
+    let copy = sandbox.path_of(&w.repo());
+    for cache in [".vite", ".vitest", ".cache", ".tmp"] {
+        let cache = copy.join("node_modules").join(cache);
+        assert!(fs::symlink_metadata(&cache).is_err(), "{}", cache.display());
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("x"), "new").unwrap();
+    }
+    fs::write(copy.join("cache/y"), "through a link").unwrap();
+    assert!(copy.join("node_modules/.prisma/client/index.js").is_file());
+    assert_eq!(fingerprint(&w.repo()), before);
+}
+
+/// As in a second git worktree that shares the packages of the first.
+#[test]
+fn a_node_modules_that_is_a_link_becomes_a_folder_too() {
+    let w = World::new();
+    let project = npm_workspace(&w);
+    w.write("elsewhere/node_modules/left/index.js", "l");
+    w.write("elsewhere/node_modules/.package-lock.json", "{}");
+    let own = w.repo().join("packages/a/node_modules");
+    symlink(w.base.join("elsewhere/node_modules"), &own).unwrap();
+    symlink("nowhere", w.repo().join("packages/b/node_modules")).unwrap();
+    let before = fingerprint(&w.base.join("elsewhere"));
+    let sandbox = w.create(&project, &[]);
+    let modules = sandbox.root().join("node_modules");
+    assert!(!fs::symlink_metadata(&modules).unwrap().is_symlink());
+    assert_eq!(
+        fs::read_to_string(modules.join("left/index.js")).unwrap(),
+        "l"
+    );
+    fs::write(modules.join("new"), "x").unwrap();
+    fs::write(modules.join(".package-lock.json"), "x").unwrap();
+    assert_eq!(fingerprint(&w.base.join("elsewhere")), before);
+}
+
+/// The packages can hold 100,000 files, so nothing below the links may be looked at.
+#[test]
+fn what_is_in_the_packages_is_not_read() {
+    let w = World::new();
+    let project = npm_workspace(&w);
+    let closed = w.repo().join("node_modules/closed");
+    fs::create_dir(&closed).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    // `exclude` is for what is copied, and these are links.
+    let sandbox = w.try_create(&project, &["node_modules"]);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    let sandbox = sandbox.unwrap();
+    let modules = sandbox.path_of(&w.repo().join("node_modules"));
+    assert_eq!(real(modules.join("closed")), real(closed));
+}
+
+/// The stores of package managers hold every version of every package.
+#[test]
+fn package_stores_are_not_copied() {
+    let w = World::new();
+    let project = npm_workspace(&w);
+    w.write("repo/.pnpm-store/v10/files/00/x", "x");
+    w.write("repo/.yarn/cache/ms.zip", "x");
+    w.write("repo/.yarn/plugins/p.cjs", "x");
+    let sandbox = w.create(&project, &[]);
+    let copy = sandbox.path_of(&w.repo());
+    assert!(!copy.join(".pnpm-store").exists());
+    assert!(!copy.join(".yarn/cache").exists());
+    assert!(copy.join(".yarn/plugins/p.cjs").exists());
+}
