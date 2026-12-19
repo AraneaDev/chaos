@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "dependencies": {
+    "@stryker-mutator/instrumenter": "10.2.0"
+  }
+}
