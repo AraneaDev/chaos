@@ -19,7 +19,7 @@ const MAX_DEPTH: usize = 10_000;
 const BRACKET: usize = 5;
 
 /// Words that nest what follows them without a bracket.
-const NESTING_WORDS: [&str; 21] = [
+const NESTING_WORDS: [&str; 22] = [
     "as",
     "await",
     "class",
@@ -37,6 +37,7 @@ const NESTING_WORDS: [&str; 21] = [
     "readonly",
     "satisfies",
     "typeof",
+    "unique",
     "void",
     "while",
     "with",
@@ -74,7 +75,7 @@ pub fn parse<'a>(
     if !kind.is_typescript() {
         kind = kind.with_jsx(true);
     }
-    check_depth(source, kind.is_jsx())?;
+    check_depth(source, kind.is_jsx(), kind.is_typescript())?;
     let failure = match parse_as(allocator, source, kind) {
         Ok(program) => return Ok(program),
         Err(failure) => failure,
@@ -110,7 +111,8 @@ fn line_of(source: &str, offset: usize) -> u32 {
 }
 
 /// Words that go on with what stands before them, also after a brace or on a line of their own.
-const CONTINUING: [&str; 9] = [
+/// So does the `while` of a `do`.
+const CONTINUING: [&str; 8] = [
     "as",
     "catch",
     "else",
@@ -119,15 +121,22 @@ const CONTINUING: [&str; 9] = [
     "in",
     "instanceof",
     "satisfies",
-    "while",
 ];
 
-/// Words that nest and that can be the first of a statement or a member after one without a
-/// semicolon.
-const STARTING: [&str; 2] = ["class", "readonly"];
-
 /// Words after which the same statement or type goes on.
-const BEFORE_MORE: [&str; 4] = ["extends", "infer", "keyof", "readonly"];
+const BEFORE_MORE: [&str; 11] = [
+    "abstract",
+    "as",
+    "asserts",
+    "class",
+    "extends",
+    "infer",
+    "is",
+    "keyof",
+    "readonly",
+    "satisfies",
+    "unique",
+];
 
 /// Words with brackets behind them after which a statement comes.
 const HEADS: [&str; 4] = ["for", "if", "while", "with"];
@@ -143,45 +152,144 @@ enum Passed {
     Word,
 }
 
-/// What the scan is inside of, with the links before it.
+/// What the scan is inside of.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Around {
+    File,
     /// A JSX element, or what looks like one.
-    Element(usize),
-    Bracket(usize),
+    Element,
+    /// What could be the arguments of a type. A comparison looks the same.
+    Angle,
+    Bracket,
     /// The brackets of one of `HEADS`.
-    Head(usize),
-    Template(usize),
+    Head,
+    /// Those of the `while` of a `do`.
+    DoHead,
+    Template,
+}
+
+impl Around {
+    fn cost(self) -> usize {
+        match self {
+            Around::File | Around::Template => 0,
+            Around::Angle => 1,
+            _ => BRACKET,
+        }
+    }
+}
+
+/// What nests between two brackets.
+#[derive(Clone, Copy)]
+struct Level {
+    around: Around,
+    /// Operators and the like since the last separator.
+    links: usize,
+    /// Calls and the like that stand right behind each other. The next operator takes all of them
+    /// for one value.
+    chain: usize,
+    /// The links before the separators in this statement: an `else` goes on with what stands
+    /// before it.
+    ended: usize,
+    /// Each `do` in this statement that has no `while` yet.
+    open_dos: usize,
+}
+
+impl Level {
+    fn new(around: Around) -> Self {
+        Level {
+            around,
+            links: 0,
+            chain: 0,
+            ended: 0,
+            open_dos: 0,
+        }
+    }
+
+    fn deep(&self) -> usize {
+        self.links + self.chain
+    }
+
+    fn separate(&mut self) {
+        self.ended = self.ended.max(self.deep());
+        (self.links, self.chain) = (0, 0);
+    }
+}
+
+/// All that the scan is inside of.
+struct Levels {
+    current: Level,
+    around: Vec<Level>,
+    /// How deep the levels around the current one are together.
+    outer: usize,
+}
+
+impl Levels {
+    fn open(&mut self, around: Around) {
+        self.outer += self.current.deep() + around.cost();
+        self.around.push(self.current);
+        self.current = Level::new(around);
+    }
+
+    /// Goes back to the level around this one, and gives the one that ends.
+    fn close(&mut self) -> Level {
+        let Some(before) = self.around.pop() else {
+            return self.current;
+        };
+        self.outer -= before.deep() + self.current.around.cost();
+        std::mem::replace(&mut self.current, before)
+    }
+
+    /// Ends each `<` that had no `>`. What stands behind it still belongs to the same statement.
+    fn close_angles(&mut self) {
+        while self.current.around == Around::Angle {
+            let inner = self.close();
+            self.current.links += inner.deep().max(inner.ended) + 1;
+        }
+    }
+
+    fn start_statement(&mut self) {
+        self.close_angles();
+        self.current = Level::new(self.current.around);
+    }
+
+    fn depth(&self) -> usize {
+        self.outer + self.current.deep()
+    }
 }
 
 /// A rough scan that only has to catch what could overflow the stack. A wrong guess on odd
 /// source costs a false refusal at worst, and only when it is extreme.
-fn check_depth(source: &str, jsx: bool) -> Result<(), SyntaxFailure> {
+fn check_depth(source: &str, jsx: bool, typed: bool) -> Result<(), SyntaxFailure> {
     let bytes = source.as_bytes();
-    let mut around: Vec<Around> = Vec::new();
-    // Operators and the like since the last separator here, and all that is around.
-    let (mut links, mut outer) = (0usize, 0usize);
+    let mut levels = Levels {
+        current: Level::new(Around::File),
+        around: Vec::new(),
+        outer: 0,
+    };
     let mut passed = Passed::Operator;
     let mut fresh_line = false;
-    // Whether the word just passed is one of `HEADS`.
-    let mut head = false;
-    // The links before the last semicolon: an `else` goes on with what stands before it.
-    let mut ended = 0usize;
+    // Whether a semicolon was the last thing.
+    let mut stopped = false;
+    // What the brackets right behind the word just passed are.
+    let mut head = None;
+    // The last byte that is no space and no part of a comment.
+    let mut last = b';';
     let mut i = 0;
     while let Some(&b) = bytes.get(i) {
-        if let Some(Around::Template(before)) = around.last() {
+        let in_element = levels.current.around == Around::Element;
+        if levels.current.around == Around::Template {
             match b {
                 b'\\' => i += 1,
                 b'`' => {
-                    links = *before;
-                    outer -= links;
-                    around.pop();
+                    levels.close();
                     passed = Passed::Value;
+                    last = b;
                 }
                 b'$' if bytes.get(i + 1) == Some(&b'{') => {
                     i += 1;
-                    around.push(Around::Bracket(0));
-                    outer += BRACKET;
+                    levels.open(Around::Bracket);
                     passed = Passed::Operator;
+                    last = b'{';
                 }
                 _ => {}
             }
@@ -189,145 +297,6 @@ fn check_depth(source: &str, jsx: bool) -> Result<(), SyntaxFailure> {
             continue;
         }
         match b {
-            // `</a>` or `/>`.
-            b'<' | b'/'
-                if in_element(&around)
-                    && bytes.get(i + 1) == Some(if b == b'<' { &b'/' } else { &b'>' }) =>
-            {
-                if let Some(Around::Element(before)) = around.pop() {
-                    links = before;
-                    outer -= links + BRACKET;
-                }
-                i = (bytes[i..].iter())
-                    .position(|b| *b == b'>')
-                    .map_or(bytes.len(), |n| i + n);
-                passed = Passed::Value;
-            }
-            // A shift, whose second half looks like the start of an element.
-            b'<' if passed == Passed::Value && bytes.get(i + 1) == Some(&b'<') => {
-                i += 1;
-                links += 1;
-                passed = Passed::Operator;
-            }
-            b'<' if jsx
-                && (passed == Passed::Operator || in_element(&around))
-                && (bytes.get(i + 1))
-                    .is_some_and(|b| *b == b'>' || is_name(*b) && !b.is_ascii_digit()) =>
-            {
-                around.push(Around::Element(links));
-                outer += links + BRACKET;
-                links = 0;
-            }
-            b'\'' | b'"' if in_element(&around) && bytes[i - 1] != b'=' => {}
-            b'/' | b'`' | b'(' | b')' | b'[' | b']' if in_element(&around) => {}
-            b'(' | b'[' | b'{' => {
-                around.push(if head && b == b'(' {
-                    Around::Head(links)
-                } else {
-                    Around::Bracket(links)
-                });
-                outer += links + BRACKET;
-                links = 0;
-                passed = Passed::Operator;
-            }
-            b')' | b']' | b'}' => {
-                passed = match b {
-                    b'}' => Passed::ClosingBrace,
-                    _ => Passed::Value,
-                };
-                // A cast looks like an element that is never closed.
-                while let Some(
-                    Around::Element(before) | Around::Bracket(before) | Around::Head(before),
-                ) = around.last()
-                {
-                    links = *before;
-                    outer -= links + BRACKET;
-                    match around.pop() {
-                        Some(Around::Element(_)) => {}
-                        Some(Around::Head(_)) => {
-                            passed = Passed::Operator;
-                            break;
-                        }
-                        _ => break,
-                    }
-                }
-            }
-            b'`' => {
-                around.push(Around::Template(links));
-                outer += links;
-                links = 0;
-            }
-            b'\'' | b'"' => {
-                i = end_of_text(bytes, i + 1, b);
-                passed = Passed::Value;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                i = end_of_line(bytes, i);
-                continue;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = source[i + 2..]
-                    .find("*/")
-                    .map_or(bytes.len(), |n| i + n + 4);
-                continue;
-            }
-            b'/' if passed != Passed::Value => {
-                i = end_of_regex(bytes, i + 1);
-                passed = Passed::Value;
-            }
-            // Both stand behind a value here, so a `<` or a `/` after them is an operator.
-            b'+' | b'-'
-                if passed == Passed::Value && !fresh_line && bytes.get(i + 1) == Some(&b) =>
-            {
-                i += 1;
-                links += 1;
-            }
-            b'!' if passed == Passed::Value && !fresh_line && bytes.get(i + 1) != Some(&b'=') => {
-                links += 1;
-            }
-            b';' | b',' => {
-                ended = links;
-                links = 0;
-                passed = Passed::Operator;
-            }
-            _ if is_name(b) => {
-                let end = (bytes[i..].iter())
-                    .position(|b| !is_name(*b))
-                    .map_or(bytes.len(), |n| i + n);
-                let word = &source[i..end];
-                let nests = NESTING_WORDS.contains(&word);
-                // A new statement, also without a semicolon before it. After a brace it needs no
-                // line of its own: minified code has everything on one.
-                if match passed {
-                    Passed::Operator | Passed::Word => false,
-                    Passed::Value => {
-                        fresh_line
-                            && (!nests || STARTING.contains(&word))
-                            && !CONTINUING.contains(&word)
-                    }
-                    Passed::ClosingBrace => !CONTINUING.contains(&word),
-                } {
-                    links = 0;
-                }
-                if word == "else" {
-                    links = links.max(ended);
-                }
-                links += usize::from(nests);
-                head = HEADS.contains(&word) && (i == 0 || bytes[i - 1] != b'.');
-                passed = if BEFORE_REGEX.contains(&word) {
-                    Passed::Operator
-                } else if BEFORE_MORE.contains(&word) {
-                    Passed::Word
-                } else {
-                    Passed::Value
-                };
-                i = end;
-                fresh_line = false;
-                if outer + links > MAX_DEPTH {
-                    return Err(too_deep(source, i - 1));
-                }
-                continue;
-            }
             b'\n' => {
                 fresh_line = true;
                 i += 1;
@@ -337,19 +306,223 @@ fn check_depth(source: &str, jsx: bool) -> Result<(), SyntaxFailure> {
                 i += 1;
                 continue;
             }
+            b'/' if bytes.get(i + 1) == Some(&b'/') && !in_element => {
+                i = end_of_line(bytes, i);
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let end = source[i + 2..].find("*/").map(|n| i + n + 4);
+                // Between tags this is text, with the elements that stand in it.
+                if in_element {
+                    let text = &bytes[i..end.unwrap_or(i)];
+                    levels.current.links += text.iter().filter(|b| **b == b'<').count();
+                }
+                match end {
+                    None if in_element => {}
+                    end => {
+                        i = end.unwrap_or(bytes.len());
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let word = word_at(source, i);
+        // `a.if` and `a.#if` are no keywords, and `...` is no dot.
+        let is_property = last == b'#' || last == b'.' && !source[..i].trim_end().ends_with("...");
+        let ends_do = word == "while" && levels.current.open_dos > 0 && !is_property;
+        let goes_on = ends_do || CONTINUING.contains(&word);
+        if stopped && !goes_on && b != b';' {
+            (levels.current.ended, levels.current.open_dos) = (0, 0);
+        }
+        stopped = false;
+        match b {
+            // `</a>` or `/>`.
+            b'<' | b'/'
+                if in_element
+                    && bytes.get(i + 1) == Some(if b == b'<' { &b'/' } else { &b'>' }) =>
+            {
+                levels.close();
+                i = (bytes[i..].iter())
+                    .position(|b| *b == b'>')
+                    .map_or(bytes.len(), |n| i + n);
+                passed = Passed::Value;
+            }
+            // A shift, whose second half looks like the start of an element.
+            b'<' if !typed && passed == Passed::Value && bytes.get(i + 1) == Some(&b'<') => {
+                i += 1;
+                levels.current.links += 1;
+                passed = Passed::Operator;
+            }
+            b'<' if jsx
+                && (passed == Passed::Operator && last != b'<' || in_element)
+                && starts_element(&source[i + 1..]) =>
+            {
+                levels.open(Around::Element);
+            }
+            b'<' if typed && !in_element => {
+                levels.open(Around::Angle);
+                passed = Passed::Operator;
+            }
+            b'>' if levels.current.around == Around::Angle && last != b'=' => {
+                let inner = levels.close();
+                levels.current.links += inner.deep().max(inner.ended) + 1;
+                passed = Passed::Operator;
+            }
+            b'\'' | b'"' if in_element && last != b'=' => {}
+            b'/' | b'`' | b'(' | b')' | b'[' | b']' if in_element => {}
+            b'(' | b'[' | b'{' => {
+                let around = head.filter(|_| b == b'(').unwrap_or(Around::Bracket);
+                if b != b'{' && passed == Passed::Value && around == Around::Bracket {
+                    levels.current.chain += 1;
+                }
+                levels.open(around);
+                passed = Passed::Operator;
+            }
+            b')' | b']' | b'}' => {
+                // A cast looks like an element that is never closed.
+                while matches!(levels.current.around, Around::Element | Around::Angle) {
+                    levels.close();
+                }
+                passed = match (levels.close().around, b) {
+                    (Around::Head, _) => Passed::Operator,
+                    (Around::DoHead, _) => {
+                        levels.current.separate();
+                        stopped = true;
+                        Passed::Operator
+                    }
+                    (_, b'}') => Passed::ClosingBrace,
+                    _ => Passed::Value,
+                };
+            }
+            b'`' => {
+                if passed == Passed::Value {
+                    levels.current.chain += 1;
+                }
+                levels.open(Around::Template);
+            }
+            b'\'' | b'"' => {
+                i = end_of_text(bytes, i + 1, b);
+                passed = Passed::Value;
+            }
+            b'/' if passed != Passed::Value => {
+                let end = end_of_regex(bytes, i + 1);
+                // Behind a brace it can also be a division. Then all that opens here nests.
+                if passed == Passed::ClosingBrace {
+                    let skipped = &bytes[i..end.min(bytes.len())];
+                    let opens = |b: &&u8| matches!(**b, b'(' | b'[' | b'{');
+                    let opened = skipped.iter().filter(opens).count();
+                    levels.current.links += 1 + opened * BRACKET;
+                }
+                i = end;
+                passed = Passed::Value;
+            }
+            // Both stand behind a value here, so a `<` or a `/` after them is an operator.
+            b'+' | b'-'
+                if passed == Passed::Value && !fresh_line && bytes.get(i + 1) == Some(&b) =>
+            {
+                i += 1;
+                levels.current.links += 1;
+            }
+            b'!' if passed == Passed::Value && !fresh_line && bytes.get(i + 1) != Some(&b'=') => {
+                levels.current.links += 1;
+            }
+            b',' => {
+                levels.current.separate();
+                passed = Passed::Operator;
+            }
+            b';' => {
+                if !in_element {
+                    levels.close_angles();
+                }
+                levels.current.separate();
+                stopped = true;
+                passed = Passed::Operator;
+            }
+            _ if !word.is_empty() => {
+                // A new statement, also without a semicolon before it. After a brace it needs no
+                // line of its own: minified code has everything on one.
+                if !goes_on
+                    && match passed {
+                        Passed::Operator | Passed::Word => false,
+                        Passed::Value => fresh_line,
+                        Passed::ClosingBrace => true,
+                    }
+                {
+                    levels.start_statement();
+                }
+                let level = &mut levels.current;
+                if ends_do || word == "else" {
+                    level.links = level.links.max(level.ended);
+                }
+                if is_property {
+                    passed = Passed::Value;
+                    head = None;
+                } else {
+                    level.links += usize::from(NESTING_WORDS.contains(&word));
+                    level.open_dos += usize::from(word == "do");
+                    level.open_dos -= usize::from(ends_do);
+                    head = match word {
+                        // `for await (..)`
+                        "await" => head,
+                        _ if ends_do => Some(Around::DoHead),
+                        _ => HEADS.contains(&word).then_some(Around::Head),
+                    };
+                    passed = if BEFORE_REGEX.contains(&word) {
+                        Passed::Operator
+                    } else if BEFORE_MORE.contains(&word) {
+                        Passed::Word
+                    } else {
+                        Passed::Value
+                    };
+                }
+                i += word.len();
+                last = bytes[i - 1];
+                fresh_line = false;
+                if levels.depth() > MAX_DEPTH {
+                    return Err(too_deep(source, i - 1));
+                }
+                continue;
+            }
             b'#' | b'@' | b'\\' => {}
             _ => {
-                links += 1;
+                let level = &mut levels.current;
+                // A dot goes on with the chain.
+                if b != b'.' && b != b'?' {
+                    level.chain = 0;
+                }
+                level.links += 1;
                 passed = Passed::Operator;
             }
         }
-        if outer + links > MAX_DEPTH {
+        if levels.depth() > MAX_DEPTH {
             return Err(too_deep(source, i));
         }
-        (fresh_line, head) = (false, false);
+        (fresh_line, head) = (false, None);
+        last = b;
         i += 1;
     }
     Ok(())
+}
+
+/// The word that starts here, or nothing.
+fn word_at(source: &str, at: usize) -> &str {
+    let length = (source.as_bytes()[at..].iter())
+        .take_while(|b| is_name(**b))
+        .count();
+    &source[at..at + length]
+}
+
+/// Whether `<` before this starts an element. `<T,>(a: T) => a` and `<T extends A>` do not.
+fn starts_element(rest: &str) -> bool {
+    let name = word_at(rest, 0);
+    let after = rest[name.len()..].trim_start();
+    if name.is_empty() {
+        return rest.starts_with('>');
+    }
+    !name.starts_with(|c: char| c.is_ascii_digit())
+        && !after.starts_with(',')
+        && !(after.starts_with("extends ") && after.len() < rest.len() - name.len())
 }
 
 fn too_deep(source: &str, at: usize) -> SyntaxFailure {
@@ -357,11 +530,6 @@ fn too_deep(source: &str, at: usize) -> SyntaxFailure {
         line: line_of(source, at),
         message: "the code is nested too deep".to_string(),
     }
-}
-
-/// Whether what stands right here is the tag of a JSX element or the text in it.
-fn in_element(around: &[Around]) -> bool {
-    matches!(around.last(), Some(Around::Element(_)))
 }
 
 /// Anything outside ASCII can only be part of a name here.
@@ -503,7 +671,7 @@ mod tests {
             let (mut fits, mut refused) = (1, MAX_DEPTH + 1);
             while refused - fits > 1 {
                 let middle = fits.midpoint(refused);
-                match check_depth(&nested(shape, middle), true) {
+                match check_depth(&nested(shape, middle), true, true) {
                     Ok(()) => fits = middle,
                     Err(_) => refused = middle,
                 }
@@ -523,13 +691,94 @@ mod tests {
     #[test]
     fn too_deep_source_is_refused_and_names_the_line() {
         for shape in SHAPES {
-            let error = check_depth(&format!("\n{}", nested(shape, 100_000)), true);
+            let error = check_depth(&format!("\n{}", nested(shape, 100_000)), true, true);
             let error = error.expect_err(shape.1);
             if !shape.1.contains('\n') {
                 assert_eq!(error.line, 2, "{shape:?}");
             }
             assert!(error.message.contains("too deep"), "{shape:?}");
         }
+    }
+
+    /// Where a level can end without a bracket, with the extension of the file, what stands
+    /// before it, one level and what stands behind the last.
+    const OPEN_SHAPES: [(&str, &str, &str, &str); 50] = [
+        ("js", "", "if(a)b,c;else ", "d;"),
+        ("js", "", "if(a)do x;while(0);else ", "d;"),
+        ("js", "", "if(a)do x;while(0)\nelse ", "d;"),
+        ("js", "", "if(a)b,function(){c;d};else ", "d;"),
+        (
+            "js",
+            "async function f(){\n",
+            "for await(a of b)\nc:\n",
+            ";}",
+        ),
+        ("js", "x=", "class\nA extends ", "B{}"),
+        ("js", "x=", "class A extends ", "B{}"),
+        ("ts", "type T=", "abstract new(x:a)=>x is\n", "b;"),
+        ("ts", "type T=", "(x:a)=>asserts x is\n", "b;"),
+        ("ts", "x=a", " as\nb", ";"),
+        ("ts", "x=a", " satisfies\nb", ";"),
+        ("ts", "type T=", "A<b,", "c;"),
+        ("ts", "type T=", "A<b,c<d>,", "c;"),
+        ("ts", "let x:", "Map<string,", "c;"),
+        ("ts", "class C implements ", "A<b,", " c{}"),
+        ("ts", "x=f<", "A<b,", "c;"),
+        ("ts", "type T=", "<A,>()=>", "b;"),
+        ("ts", "type T=", "<A,B extends C<D,E>>()=>", "b;"),
+        ("ts", "type T=", "A<<B,>()=>", "b;"),
+        ("js", "a", "()", ";"),
+        ("js", "a", "\n(1)", ";"),
+        ("js", "a", "(b,c)", ";"),
+        ("js", "a", "[0]", ";"),
+        ("js", "a", "``", ";"),
+        ("js", "a", "?.b", ";"),
+        ("js", "a", "?.()", ";"),
+        ("js", "a", "\n.b()", ";"),
+        ("ts", "type T=a", "[]", ";"),
+        ("ts", "type T=a", "[0]", ";"),
+        ("ts", "@a", "()", " class A{}"),
+        ("js", "x=", "{}/({}/", "1;"),
+        ("js", "x=", "{}/((((({}/", "1;"),
+        ("js", "x=", "function(){}/(function(){}/", "1;"),
+        ("js", "x=", "a. if(1)/(a. if(1)/", "1;"),
+        ("js", "x=", "a.#if(1)/(a.#if(1)/", "1;"),
+        ("js", "x=", "a.case/((((((((a.case/", "1;"),
+        ("jsx", "x=", "<a b= \"}\">", ";"),
+        ("jsx", "x=", "<a /*}*/>", ";"),
+        ("jsx", "x=", "<a /*<b>*/>", ";"),
+        ("jsx", "x=", "<>\nb;c,\nd", ";"),
+        ("jsx", "x=", "<a b=<a>;,c</a> d=", ";"),
+        ("ts", "type T=", "unique ", "symbol;"),
+        ("ts", "type T=", "keyof\n", "b;"),
+        ("ts", "type T=a extends ", "infer U extends ", "b?c:d;"),
+        ("ts", "x=a", "!", ";"),
+        ("ts", "type T=", "import(\"a\",", "b;"),
+        ("ts", "type T=", "|(", "b;"),
+        ("js", "x=", "(a,b)=>", "c;"),
+        ("js", "x=", "async a=>\n", "c;"),
+        ("js", "x=a", " in\nb", ";"),
+    ];
+
+    fn check(source: &str, extension: &str) -> Result<(), SyntaxFailure> {
+        let typed = extension.starts_with("ts");
+        check_depth(source, extension != "ts", typed)
+    }
+
+    #[test]
+    fn levels_without_a_bracket_count_too() {
+        let mut wrong = Vec::new();
+        for shape in OPEN_SHAPES {
+            let (extension, before, level, after) = shape;
+            let source = |levels| format!("{before}{}{after}", level.repeat(levels));
+            if check(&source(40_000), extension).is_ok() {
+                wrong.push(format!("{shape:?} is let through"));
+            }
+            if let Err(error) = check(&source(100), extension) {
+                wrong.push(format!("{shape:?} is refused: {error}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
@@ -554,9 +803,31 @@ mod tests {
             "if (a)\n  b()\nelse\n  c()\nd()\n",
             "const a = Symbol.for(b)\n",
             "a = b\n++c\n!d\n",
+            "if (a)\n  b()\n",
+            "for (const a of b)\n  c()\n",
+            "while(a){b}",
+            "while (a) b()\n",
+            "do a(); while (b)\nc()\n",
+            "do{a}while(b);",
+            "await a()\nawait b()\n",
+            "new A()\ntypeof b\nvoid c\n",
+            "a;while(b)c;while(d)e;",
+            "a(b)+c(d);e=a<b&&c>d;",
+            "const a = b < c\nconst d = e < f\n",
+            "let a: Map<b, c>;let d = e < f, g = h < i;\n",
+            "const a = b(c)\n  .d(e, f < g)\n  .h()\n",
+            "a={}\n/(/.test(b);\n",
+            "if (a) {}\n/[(\"]/.test(b);\n",
+            "<T,>(a: T) => a;",
             "a = \"(((\" + '[[[' /* ((( */; // (((\n",
         ] {
-            assert_eq!(check_depth(&line.repeat(50_000), true), Ok(()), "{line}");
+            for extension in ["js", "ts", "tsx"] {
+                // Only with JSX is this an element.
+                if extension != "ts" || !line.contains("</b>") {
+                    let source = line.repeat(50_000);
+                    assert_eq!(check(&source, extension), Ok(()), "{extension}: {line}");
+                }
+            }
         }
     }
 
