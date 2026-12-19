@@ -17,28 +17,31 @@
 //! comes `{"test": ..}` for each test that has ended.
 
 mod node;
+mod results;
+mod wire;
 
-use crate::limits::{Process, Starved, end_orphans, orphans};
+pub use results::{
+    Failure, FirstRun, JobResult, Lost, Outside, Plan, State, TestFile, TestId, TestResult,
+};
+
+use crate::limits::Process;
 use crate::project::{Project, SetupError};
 use crate::python::session::{private_folder, put_file, still_running};
 use crate::sandbox::Sandbox;
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::runner::Runner;
 use node::Node;
-use serde::de::IgnoredAny;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use std::time::Duration;
 use tokio::net::UnixListener;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
+use wire::{Answer, Live, Message, Named, Request, Run, Spec};
 
 const DRIVER: &str = "vitest_driver.mjs";
 const FILES: [(&str, &str); 4] = [
@@ -51,8 +54,6 @@ const FILES: [(&str, &str); 4] = [
 const CLEAN_UP_TIME: Duration = Duration::from_secs(5);
 /// How long the driver gets to end once its connection is closed, which takes no work.
 const END_TIME: Duration = Duration::from_millis(500);
-/// How often the time that other programs took is looked at.
-const LOOK_EVERY: Duration = Duration::from_millis(250);
 
 /// Several sessions can share one sandbox, and need different file names.
 static NEXT_SESSION: AtomicU32 = AtomicU32::new(1);
@@ -79,180 +80,23 @@ pub enum SessionError {
     Stopped { output: String },
 }
 
-/// Which test. The same in every session of the same copy.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct TestId {
-    /// The vitest project, empty when there is only one without a name.
-    pub project: String,
-    /// Relative to `Project::copy_root`.
-    pub file: PathBuf,
-    /// Those of the groups around it and its own.
-    pub names: Vec<String>,
-    /// Which one it is of those with the same names, from 0.
-    pub nth: u32,
-    /// The id vitest gives it, from its place in the file. A name can have the time in it, so
-    /// this is what it is chosen by when its file loads as it did before.
-    pub task: String,
-}
-
-impl fmt::Display for TestId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !self.project.is_empty() {
-            write!(f, "[{}] ", self.project)?;
-        }
-        write!(f, "{}", self.file.display())?;
-        for name in &self.names {
-            write!(f, " > {name}")?;
-        }
-        if self.nth > 0 {
-            write!(f, " ({})", self.nth + 1)?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum State {
-    /// As vitest counts it, so also a test that is expected to fail and did.
-    Passed,
-    Failed,
-    /// Skipped by the project or marked as todo. It says nothing about a mutant.
-    Skipped,
-    /// Its process ended before it did.
-    Unfinished,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct TestResult {
-    pub id: TestId,
-    pub state: State,
-    pub millis: u64,
-    /// What vitest says about the failure, else empty.
-    pub message: String,
-    /// Ids of the mutants the test reached, also in its `beforeEach` and the like. Tests that
-    /// ran at the same time share theirs. The ids in `TestFile::loading` come on top of these.
-    #[serde(default)]
-    pub reached: Vec<u32>,
-}
-
-/// What was measured for a test file as a whole.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct TestFile {
-    pub project: String,
-    /// As in `TestId`.
-    pub file: PathBuf,
-    /// Ids reached outside of a test: while modules load and in hooks around a group. Every
-    /// test of the file counts as reaching them.
-    pub loading: Vec<u32>,
-    /// Of the instrumented files that were loaded. Empty when the audited file was not.
-    pub tokens: Vec<String>,
-    /// Loaded files with the name of the audited file, when that itself was not loaded.
-    pub others: Vec<PathBuf>,
-}
-
-/// A failure that belongs to no test.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Failure {
-    pub name: String,
-    pub message: String,
-    /// The test file that did not load, or where a hook around a group failed. `None` for an
-    /// error that nothing caught.
-    #[serde(default)]
-    pub file: Option<PathBuf>,
-}
-
-impl Failure {
-    /// Without the numbers, which can be a time or a port.
-    fn key(&self) -> (Option<&Path>, &str, String) {
-        let text = self.message.chars().filter(|c| !c.is_ascii_digit());
-        (self.file.as_deref(), &self.name, text.collect())
-    }
-}
-
-/// What the Node process of the session itself has loaded, for the config or a global setup of
-/// the project. That happens once and comes before any test.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct Outside {
-    /// A mutant in here needs a session of its own, with `Options::active_from_start`.
-    pub ids: Vec<u32>,
-    pub tokens: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FirstRun {
-    pub tests: Vec<TestResult>,
-    pub files: Vec<TestFile>,
-    /// Files and groups that fail, whatever their tests do.
-    pub errors: Vec<Failure>,
-    /// Errors that nothing caught.
-    pub unhandled: Vec<Failure>,
-    pub outside: Outside,
-    /// What was left out, one sentence each.
-    pub notes: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct JobResult {
-    /// With a mutant, nothing after the first failure.
-    pub tests: Vec<TestResult>,
-    pub files: Vec<TestFile>,
-    /// Without those of the first run, as for `unhandled`.
-    pub errors: Vec<Failure>,
-    pub unhandled: Vec<Failure>,
-    pub outside: Outside,
-    /// How long other programs kept it from running. A test that ran out of time may have done
-    /// so for that.
-    #[serde(skip)]
-    pub starved: Duration,
-    /// Tests that were asked for and are gone. Only a mutant that is on while the file loads
-    /// can do that, and a run of the whole project would not notice.
-    #[serde(skip)]
-    pub missing: Vec<TestId>,
-}
-
-impl JobResult {
-    /// Why a run of these tests fails, `None` when it passes.
-    pub fn failure(&self) -> Option<String> {
-        let test = self.tests.iter().find(|test| test.state == State::Failed);
-        test.map(|test| format!("{}: {}", test.id, test.message))
-            .or_else(|| {
-                let error = self.errors.iter().chain(&self.unhandled).next()?;
-                Some(match &error.file {
-                    Some(file) => format!("{}: {}", file.display(), error.message),
-                    None => format!("{}: {}", error.name, error.message),
-                })
-            })
-    }
-
-    /// Whether this run came by the mutant at all.
-    pub fn reached(&self, id: u32) -> bool {
-        self.tests.iter().any(|test| test.reached.contains(&id))
-            || self.files.iter().any(|file| file.loading.contains(&id))
-            || self.outside.ids.contains(&id)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobEnd {
+    /// Something failed, or every test that can notice the mutant has passed.
     Done(JobResult),
+    /// All that was asked for has passed, but `Plan::whole` has more. This is not a survivor.
+    Undecided(JobResult),
     /// What ran the tests ended before they did, and nothing had failed.
     Died {
         status: String,
         finished: Vec<TestResult>,
     },
     /// It took longer than its limit, with the time that others took added.
-    TimedOut {
-        finished: Vec<TestResult>,
-    },
+    TimedOut { finished: Vec<TestResult> },
     /// It was cancelled.
-    Stopped {
-        finished: Vec<TestResult>,
-    },
+    Stopped { finished: Vec<TestResult> },
     /// The job could not be run, which says nothing about its tests.
-    Failed {
-        reason: String,
-    },
+    Failed { reason: String },
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -268,8 +112,9 @@ pub struct Session {
     launch: Launch,
     /// `None` after a job that had to be killed. The next one starts another.
     live: Option<Live>,
-    /// The tests of the first run.
-    known: Vec<TestId>,
+    /// `Options::active_from_start`
+    active_from_start: u32,
+    first: Option<FirstRun>,
     /// The failures of the first run, as `Failure::key`.
     usual: HashSet<(Option<PathBuf>, String, String)>,
 }
@@ -289,16 +134,6 @@ struct Launch {
     start: String,
 }
 
-struct Live {
-    node: Node,
-    lines: Lines<BufReader<OwnedReadHalf>>,
-    write: OwnedWriteHalf,
-    /// A request was sent and not answered yet. It stays set when its future is dropped.
-    busy: bool,
-    /// What the global setup has left running on its own.
-    helpers: HashSet<Process>,
-}
-
 /// What `vitest_driver.mjs` reads when it starts.
 #[derive(Serialize)]
 struct Start<'a> {
@@ -309,57 +144,6 @@ struct Start<'a> {
     audited: &'a Path,
     worker: usize,
     active: u32,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Request<'a> {
-    First { files: Option<Vec<PathBuf>> },
-    Run(Run<'a>),
-    Close(bool),
-}
-
-#[derive(Serialize)]
-struct Run<'a> {
-    active: u32,
-    loading: bool,
-    bail: u32,
-    specs: Vec<Spec<'a>>,
-}
-
-#[derive(Serialize)]
-struct Spec<'a> {
-    project: &'a str,
-    file: PathBuf,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    only: Option<Vec<&'a str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    skip: Option<Vec<Named<'a>>>,
-}
-
-#[derive(Serialize)]
-struct Named<'a> {
-    names: &'a [String],
-    nth: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Message {
-    Ready(IgnoredAny),
-    Error(String),
-    Test(TestResult),
-    Result(serde_json::Value),
-    Failed(String),
-}
-
-/// How a request ended.
-enum Answer {
-    Result(serde_json::Value),
-    Failed(String),
-    Ended,
-    TimedOut,
-    Stopped,
 }
 
 impl Session {
@@ -405,7 +189,8 @@ impl Session {
         Ok(Session {
             launch,
             live,
-            known: Vec::new(),
+            active_from_start: options.active_from_start,
+            first: None,
             usual: HashSet::new(),
         })
     }
@@ -413,6 +198,12 @@ impl Session {
     /// Runs `test_files`, given as paths in the original project or relative to its root, or
     /// without them every test file that loads the audited file. Nothing is switched on, and
     /// the notes say what was left out. The session remembers the outcome as `know` does.
+    ///
+    /// When the source does not tell whether a file loads it, that file runs too, and is left
+    /// out of the answer when it did not.
+    ///
+    /// This has no limit of its own, since nobody knows yet how long the tests take. Cancel
+    /// `stop` when it has taken too long.
     pub async fn first_run(
         &mut self,
         test_files: Option<&[PathBuf]>,
@@ -439,6 +230,9 @@ impl Session {
         let launch = &self.launch;
         launch.name_files(&mut first.tests, &mut first.files);
         launch.name_failures(&mut first.errors);
+        for path in &mut first.others {
+            launch.name_file(path);
+        }
         for note in &mut first.notes {
             *note = note.replace(&*launch.copy.join("").to_string_lossy(), "");
         }
@@ -449,20 +243,19 @@ impl Session {
     /// Tells this session what the first run of another one gave: which tests there are, and
     /// what fails without a mutant.
     pub fn know(&mut self, first: &FirstRun) {
-        self.known = first.tests.iter().map(|test| test.id.clone()).collect();
-        self.usual = (first.errors.iter().chain(&first.unhandled))
-            .map(|failure| {
-                let (file, name, text) = failure.key();
-                (file.map(Path::to_path_buf), name.to_string(), text)
-            })
-            .collect();
+        let failures = first.errors.iter().chain(&first.unhandled);
+        self.usual = failures.map(Failure::key).collect();
+        self.first = Some(first.clone());
     }
 
     /// Runs `tests` with `mutant` switched on, and nothing more once something has failed.
+    /// They run in the order of the first run, which this session must know. What to run is in
+    /// `FirstRun::plan`.
     ///
-    /// With `loading` the mutant is on from before the test files load, and else only while a
-    /// test runs. A file that loads with a mutant can have other tests than before. So then all
-    /// its tests run but those of the first run that are not in `tests`.
+    /// The mutant is on from before the test files load when those reach it then, and else from
+    /// the first test on, until their process ends. A file that loads with a mutant can have
+    /// other tests than before. So then all its tests run but those of the first run that are
+    /// not in `tests`.
     ///
     /// When it takes longer than `limit`, or `stop` is cancelled, or this future is dropped,
     /// Node and everything it started are killed, and the next call starts them again. That
@@ -472,10 +265,22 @@ impl Session {
         &mut self,
         mutant: Option<u32>,
         tests: &[TestId],
-        loading: bool,
         limit: Duration,
         stop: &CancellationToken,
     ) -> JobEnd {
+        let Some(first) = &self.first else {
+            return failed("the session does not know the first run".to_string());
+        };
+        let plan = mutant.map(|id| first.plan(id)).unwrap_or_default();
+        match self.active_from_start {
+            0 if plan.from_start => {
+                return failed("this mutant needs a session that starts with it".to_string());
+            }
+            id if id != 0 && mutant != Some(id) => {
+                return failed(format!("this session has started with mutant {id}"));
+            }
+            _ => {}
+        }
         if self.live.as_ref().is_some_and(|live| live.busy) {
             // The future of the job before was dropped.
             self.live = None;
@@ -490,9 +295,9 @@ impl Session {
         };
         let request = Request::Run(Run {
             active: mutant.unwrap_or(0),
-            loading,
+            loading: plan.loading,
             bail: u32::from(mutant.is_some()),
-            specs: self.specs(tests, loading),
+            specs: self.specs(tests, plan.loading),
         });
         let mut finished = Vec::new();
         let (answer, starved) = live.ask(&request, Some(limit), stop, &mut finished).await;
@@ -523,7 +328,7 @@ impl Session {
             self.live = Some(live);
         }
         match serde_json::from_value(value) {
-            Ok(result) => self.judge(result, tests, loading, starved),
+            Ok(result) => self.judge(result, tests, &plan, starved),
             Err(error) => failed(format!("the answer of the driver cannot be read: {error}")),
         }
     }
@@ -532,30 +337,34 @@ impl Session {
         &self,
         mut result: JobResult,
         tests: &[TestId],
-        loading: bool,
+        plan: &Plan,
         starved: Duration,
     ) -> JobEnd {
         self.launch.name_files(&mut result.tests, &mut result.files);
         self.launch.name_failures(&mut result.errors);
+        for lost in &mut result.lost {
+            self.launch.name_file(&mut lost.file);
+        }
         result.starved = starved;
         for failures in [&mut result.errors, &mut result.unhandled] {
-            failures.retain(|failure| {
-                let (file, name, text) = failure.key();
-                !(self.usual).contains(&(file.map(Path::to_path_buf), name.to_string(), text))
-            });
+            failures.retain(|failure| !self.usual.contains(&failure.key()));
         }
         if result.failure().is_some() {
             result.tests.retain(|test| test.state != State::Unfinished);
             return JobEnd::Done(result);
         }
-        if let Some(test) = (result.tests.iter()).find(|test| test.state == State::Unfinished) {
-            let status = format!("vitest did not end {}", test.id);
+        let unfinished = result.tests.iter().find(|t| t.state == State::Unfinished);
+        let left = (unfinished.map(|test| test.id.to_string()))
+            .or_else(|| Some(result.lost.first()?.file.display().to_string()));
+        if let Some(left) = left {
+            let status = format!("vitest did not end {left}");
             let finished = result.tests.into_iter();
             return JobEnd::Died {
                 status,
                 finished: finished.filter(|t| t.state != State::Unfinished).collect(),
             };
         }
+        let loading = plan.loading;
         // Names say which test it is when the file loads another way, and places when not.
         let key = |id: &TestId| {
             let names = loading.then(|| (id.names.clone(), id.nth));
@@ -565,17 +374,31 @@ impl Session {
         let there: HashSet<_> = result.tests.iter().map(|test| key(&test.id)).collect();
         let missing = tests.iter().filter(|id| !there.contains(&key(id)));
         result.missing = missing.cloned().collect();
-        match result.missing.first() {
-            Some(id) if !loading => failed(format!("vitest has not run {id}")),
-            _ => JobEnd::Done(result),
+        if let Some(id) = result.missing.first()
+            && !loading
+        {
+            return failed(format!("vitest has not run {id}"));
+        }
+        let asked: HashSet<&TestId> = tests.iter().collect();
+        if plan.whole.iter().all(|id| asked.contains(id)) {
+            JobEnd::Done(result)
+        } else {
+            JobEnd::Undecided(result)
         }
     }
 
-    /// The test files in the order of `tests`, with which of their tests to run.
-    fn specs<'a>(&'a self, tests: &'a [TestId], loading: bool) -> Vec<Spec<'a>> {
+    /// The test files in the order of the first run, with which of their tests to run.
+    fn specs<'a>(&'a self, tests: &[TestId], loading: bool) -> Vec<Spec<'a>> {
+        let asked: HashSet<&TestId> = tests.iter().collect();
+        let known = || {
+            self.first
+                .iter()
+                .flat_map(|first| &first.tests)
+                .map(|t| &t.id)
+        };
         let mut specs: Vec<Spec<'a>> = Vec::new();
         let mut places: HashMap<(&str, &Path), usize> = HashMap::new();
-        for id in tests {
+        for id in known().filter(|id| asked.contains(id)) {
             let place = *places.entry((&id.project, &id.file)).or_insert_with(|| {
                 specs.push(Spec {
                     project: &id.project,
@@ -590,8 +413,7 @@ impl Session {
             }
         }
         if loading {
-            let asked: HashSet<&TestId> = tests.iter().collect();
-            for id in self.known.iter().filter(|id| !asked.contains(id)) {
+            for id in known().filter(|id| !asked.contains(id)) {
                 if let Some(&place) = places.get(&(id.project.as_str(), id.file.as_path()))
                     && let Some(skip) = &mut specs[place].skip
                 {
@@ -679,14 +501,7 @@ impl Launch {
                 SessionError::Ended { status, output }
             });
         };
-        let (read, write) = stream.into_split();
-        let mut live = Live {
-            node,
-            lines: BufReader::new(read).lines(),
-            write,
-            busy: true,
-            helpers: HashSet::new(),
-        };
+        let mut live = Live::new(node, stream);
         let first = tokio::select! {
             biased;
             first = live.next() => first,
@@ -735,98 +550,6 @@ impl Launch {
     fn name_file(&self, path: &mut PathBuf) {
         if let Ok(inside) = path.strip_prefix(&self.copy) {
             *path = inside.to_path_buf();
-        }
-    }
-}
-
-impl Live {
-    async fn send(&mut self, request: &Request<'_>) -> io::Result<()> {
-        let mut line = serde_json::to_string(request)?;
-        line.push('\n');
-        self.write.write_all(line.as_bytes()).await
-    }
-
-    /// The next message, `None` when the driver is gone.
-    async fn next(&mut self) -> Option<Message> {
-        let line = self.lines.next_line().await.ok()??;
-        let message = serde_json::from_str(&line);
-        Some(message.unwrap_or_else(|error| {
-            Message::Failed(format!("a message of the driver cannot be read: {error}"))
-        }))
-    }
-
-    /// Sends a request and waits for its answer. Also gives how long others kept it waiting.
-    async fn ask(
-        &mut self,
-        request: &Request<'_>,
-        limit: Option<Duration>,
-        stop: &CancellationToken,
-        finished: &mut Vec<TestResult>,
-    ) -> (Answer, Duration) {
-        self.busy = true;
-        let began = Instant::now();
-        let mut starved = Starved::new(&self.node.pids());
-        let mut waited = Duration::ZERO;
-        // An error here means that it is gone, which the reading notices too.
-        let _ = self.send(request).await;
-        loop {
-            let left = limit.map(|limit| (limit + waited).saturating_sub(began.elapsed()));
-            let look = LOOK_EVERY.min(left.unwrap_or(LOOK_EVERY));
-            let message = tokio::select! {
-                biased;
-                message = self.next() => message,
-                _ = stop.cancelled() => return (Answer::Stopped, waited),
-                _ = tokio::time::sleep(look) => {
-                    waited = starved.so_far(&self.node.pids());
-                    if limit.is_some_and(|limit| began.elapsed() >= limit + waited) {
-                        return (Answer::TimedOut, waited);
-                    }
-                    continue;
-                }
-            };
-            let answer = match message {
-                Some(Message::Test(test)) => {
-                    finished.push(test);
-                    continue;
-                }
-                Some(Message::Result(value)) => Answer::Result(value),
-                Some(Message::Failed(text) | Message::Error(text)) => Answer::Failed(text),
-                Some(Message::Ready(_)) => continue,
-                None => return (Answer::Ended, waited),
-            };
-            self.busy = false;
-            return (answer, waited);
-        }
-    }
-
-    async fn orphans(&self, folder: &Path) -> HashSet<Process> {
-        let (id, folder) = (self.node.id(), folder.to_path_buf());
-        let look = tokio::task::spawn_blocking(move || orphans(id, &folder));
-        look.await.unwrap_or_default()
-    }
-
-    async fn end_orphans(&self, folder: &Path) -> Vec<Process> {
-        let (id, folder) = (self.node.id(), folder.to_path_buf());
-        let keep = self.helpers.clone();
-        let end = tokio::task::spawn_blocking(move || end_orphans(id, &folder, &keep));
-        end.await.unwrap_or_default()
-    }
-
-    async fn gone(mut self, stop: &CancellationToken) -> SessionError {
-        let time = if stop.is_cancelled() {
-            Duration::ZERO
-        } else {
-            END_TIME
-        };
-        let status = match self.node.end(time).await {
-            Ok(status) => status,
-            Err(error) => return error,
-        };
-        let output = self.node.output().await;
-        if stop.is_cancelled() {
-            SessionError::Stopped { output }
-        } else {
-            SessionError::Ended { status, output }
         }
     }
 }

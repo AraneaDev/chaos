@@ -12,6 +12,13 @@
 // `loading` before each test file. Work that a test leaves running notes what it reaches in
 // the test that runs by then, or in `loading` between tests.
 //
+// A program or a worker thread that a test starts has a scope of its own. There the file makes
+// the helper, which then finds in `CHAOS_MUTANT` what is switched on and where to write down
+// what is reached. It can be ended at any moment, so it writes at once.
+//
+// Tests change what is built in, and then look at it or forget to put it back. So what is
+// needed later is held here from the start, and called through `apply`.
+//
 // `instrument.rs` writes this file into the audited one, on one line. So it has to stay a
 // single expression, a comment has a line of its own, and what is built in is reached through
 // `globalThis`, because the audited file can have a `Set` of its own.
@@ -20,6 +27,11 @@ globalThis.__chaos ||
     configurable: true,
     writable: true,
     value: {
+      apply: globalThis.Reflect.apply,
+      add: globalThis.Set.prototype.add,
+      fill: globalThis.Uint8Array.prototype.fill,
+      Set: globalThis.Set,
+      Numbers: globalThis.Uint8Array,
       // The mutant that is switched on, 0 for none. Set `active` to change it.
       id: 0,
       // Ids reached by the test that runs, and ids reached at any other time.
@@ -36,6 +48,11 @@ globalThis.__chaos ||
       seen: new globalThis.Uint8Array(1024),
       // With the ones that were too short for a file that came later.
       every: [],
+      // Whether the place of the mutant was reached while that was switched on.
+      met: false,
+      // What gets a line of text for that, and in another process also for all that is reached.
+      tell: undefined,
+      told: false,
       get active() {
         return this.id;
       },
@@ -46,8 +63,8 @@ globalThis.__chaos ||
       // Gives the numbers above, with room for this id.
       room(last) {
         if (last >= this.seen.length) {
-          this.every.push(this.seen);
-          this.seen = new globalThis.Uint8Array(last + 1);
+          this.every[this.every.length] = this.seen;
+          this.seen = new this.Numbers(last + 1);
         }
         return this.seen;
       },
@@ -55,21 +72,29 @@ globalThis.__chaos ||
       // tells whether one of them is switched on.
       ask(first, last) {
         const on = this.id >= first && this.id <= last;
+        if (on && !this.met) {
+          this.met = true;
+          this.tell?.("met");
+        }
         if (this.seen[first] === 0) {
           const ids = this.testing && this.depth === 0 ? this.reached : this.loading;
           for (let id = first; id <= last; id++) {
-            ids.add(id);
+            this.apply(this.add, ids, [id]);
             this.seen[id] = on ? 2 : 1;
           }
+          if (this.told) this.tell(first + " " + last);
         }
         return on;
       },
       forget() {
-        this.seen.fill(0);
-        for (const seen of this.every) seen.fill(0);
+        this.apply(this.fill, this.seen, [0]);
+        for (let at = 0; at < this.every.length; at++) {
+          this.apply(this.fill, this.every[at], [0]);
+        }
       },
       begin(token) {
-        this.tokens.add(token);
+        this.apply(this.add, this.tokens, [token]);
+        if (this.told) this.tell("token " + token);
         this.depth++;
         this.forget();
       },
@@ -80,7 +105,7 @@ globalThis.__chaos ||
       start() {
         this.testing = true;
         this.depth = 0;
-        this.reached = new globalThis.Set();
+        this.reached = new this.Set();
         this.forget();
       },
       // Gives what the test has reached.
@@ -89,5 +114,28 @@ globalThis.__chaos ||
         this.forget();
         return this.reached;
       },
+      // Does what `CHAOS_MUTANT` says, which is `<id>:<file>`, in what a test has started.
+      join() {
+        const process = globalThis.process;
+        const text = process?.env?.CHAOS_MUTANT;
+        const fs = text && process.getBuiltinModule?.("fs");
+        if (!fs) return this;
+        const colon = text.indexOf(":");
+        this.id = globalThis.Number(text.slice(0, colon));
+        const write = fs.writeSync;
+        let file;
+        try {
+          file = fs.openSync(text.slice(colon + 1), "a");
+        } catch {
+          return this;
+        }
+        this.told = true;
+        this.tell = (line) => {
+          try {
+            write(file, line + "\n");
+          } catch {}
+        };
+        return this;
+      },
     },
-  }).__chaos
+  }).__chaos.join()

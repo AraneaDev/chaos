@@ -184,6 +184,8 @@ An emptied block or `case` still declares its names. So where the code after it 
 
 Types, imports, `declare`, overloads and the names of decorators are never changed, and neither are enums. A text that is a key in an object or the name of a field, an attribute of a JSX element, a directive, or what `require` or `Symbol` is called with is left alone too.
 
+A test can start a program or a worker thread that loads the changed file itself. It learns from the environment which change is switched on. A test that gives it an environment of its own without `CHAOS_MUTANT` (so `env: {}`, and not `{ ...process.env, .. }`) gets the original code there, and Chaos does not notice.
+
 ### The interpreter
 
 Chaos uses a `.venv` or `venv` in the project if there is one, else the active `VIRTUAL_ENV`, else `python3` from your path. The `python` key only works when `allow_project_commands = true` is set in your own settings file.

@@ -59,17 +59,7 @@ impl World {
             .unwrap();
         let base = tmp.path().canonicalize().unwrap();
         let repo = base.join("repo");
-        let write = |name: &str, text: &str| {
-            let path = repo.join(name);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        };
-        write("package.json", r#"{"type": "module"}"#);
-        write("src/price.ts", PRICE);
-        for (name, text) in files {
-            write(name, text);
-        }
-        link_packages(&common::vitest_modules(major), &repo.join("node_modules"));
+        lay_out(&repo, major, files);
 
         let file = repo.join("src/price.ts");
         let settings = Settings::default();
@@ -120,10 +110,10 @@ impl World {
     }
 
     /// The outcome in a session that has done nothing else.
-    async fn fresh(&self, first: &FirstRun, id: Option<u32>, loading: bool) -> Vec<String> {
+    async fn fresh(&self, first: &FirstRun, id: Option<u32>) -> Vec<String> {
         let mut session = self.open(Options::default()).await.unwrap();
         session.know(first);
-        let end = run(&mut session, id, &all(first), loading).await;
+        let end = run(&mut session, id, &all(first)).await;
         session.close().await.unwrap();
         outcome(&end)
     }
@@ -131,6 +121,19 @@ impl World {
     fn copy(&self, name: &str) -> PathBuf {
         self.sandbox.path_of(&self.project.copy_root).join(name)
     }
+}
+
+fn lay_out(repo: &Path, major: u32, files: &[(&str, &str)]) {
+    let usual = [
+        ("package.json", r#"{"type": "module"}"#),
+        ("src/price.ts", PRICE),
+    ];
+    for (name, text) in usual.iter().chain(files) {
+        let path = repo.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    link_packages(&common::vitest_modules(major), &repo.join("node_modules"));
 }
 
 /// As npm would leave them, with each package a link.
@@ -154,14 +157,15 @@ fn named(first: &FirstRun, names: &[&str]) -> Vec<TestId> {
     ids.filter(wanted).cloned().collect()
 }
 
-async fn run(s: &mut Session, id: Option<u32>, tests: &[TestId], loading: bool) -> JobEnd {
+async fn run(s: &mut Session, id: Option<u32>, tests: &[TestId]) -> JobEnd {
     let stop = CancellationToken::new();
-    s.run(id, tests, loading, LIMIT, &stop).await
+    s.run(id, tests, LIMIT, &stop).await
 }
 
-async fn done(s: &mut Session, id: Option<u32>, tests: &[TestId], loading: bool) -> JobResult {
-    match run(s, id, tests, loading).await {
-        JobEnd::Done(result) => result,
+/// What ran, whether it decides about the mutant or not.
+async fn done(s: &mut Session, id: Option<u32>, tests: &[TestId]) -> JobResult {
+    match run(s, id, tests).await {
+        JobEnd::Done(result) | JobEnd::Undecided(result) => result,
         other => panic!("{other:#?}"),
     }
 }
@@ -174,7 +178,7 @@ fn names(result: &JobResult) -> Vec<String> {
 /// What has to be the same in a session that ran other mutants.
 fn outcome(end: &JobEnd) -> Vec<String> {
     match end {
-        JobEnd::Done(result) => {
+        JobEnd::Done(result) | JobEnd::Undecided(result) => {
             let failures = result.errors.iter().chain(&result.unhandled);
             let mut lines = names(result);
             lines.extend(result.tests.iter().map(|t| t.message.clone()));
@@ -279,13 +283,15 @@ test.concurrent("two", async () => expect(total(1, 1)).toBe(2));
             assert!(test.reached.contains(&id), "{}", test.id);
             // By its id, and by its names for a mutant that is on while the file loads. The
             // name with the time in it is another one each time.
-            for loading in [false, true] {
+            let rate = world.mutant("10 + 2", "10 - 2");
+            for id in [None, Some(rate)] {
+                let loading = id.is_some();
                 let timed = test.id.names[0].starts_with("at ");
                 if loading && timed {
                     continue;
                 }
                 let only = std::slice::from_ref(&test.id);
-                let result = done(&mut session, None, only, loading).await;
+                let result = done(&mut session, id, only).await;
                 let mut ran: Vec<_> = result.tests.iter().map(|t| t.id.task.clone()).collect();
                 if loading {
                     ran.retain(|task| *task != first.tests[10].id.task);
@@ -295,12 +301,12 @@ test.concurrent("two", async () => expect(total(1, 1)).toBe(2));
         }
         let second = first.tests[3].id.clone();
         assert_eq!((second.names.join(""), second.nth), ("same".into(), 1));
-        let result = done(&mut session, Some(id), &[second], false).await;
+        let result = done(&mut session, Some(id), &[second]).await;
         assert_eq!(names(&result), ["Failed tests/price.test.ts > same (2)"]);
         let first_same = first.tests[2].id.clone();
-        let result = done(&mut session, Some(id), &[first_same], false).await;
+        let result = done(&mut session, Some(id), &[first_same]).await;
         assert_eq!(result.failure(), None);
-        assert!(result.reached(id));
+        assert!(result.reached);
         session.close().await.unwrap();
     }
 }
@@ -350,26 +356,19 @@ async fn a_run_is_as_the_first_one_in_every_pool() {
                 assert!(reached(&first, "totals").contains(&total), "{what}");
                 assert!(first.files[0].loading.contains(&rate), "{what}");
                 let mut seen = Vec::new();
-                for (id, loading) in [
-                    (Some(total), false),
-                    (Some(rate), true),
-                    (Some(total), true),
-                    (None, false),
-                    (Some(rate), true),
-                    (Some(total), false),
-                ] {
-                    let end = run(&mut session, id, &all(&first), loading).await;
-                    seen.push(((id, loading), outcome(&end)));
+                for id in [Some(total), Some(rate), None, Some(rate), Some(total)] {
+                    let end = run(&mut session, id, &all(&first)).await;
+                    seen.push((id, outcome(&end)));
                 }
                 let passes = |at: usize| seen[at].1.iter().all(|line| !line.starts_with("Fail"));
                 let passed: Vec<bool> = (0..seen.len()).map(passes).collect();
                 assert_eq!(
                     passed,
-                    [false, false, false, true, false, false],
+                    [false, false, true, false, false],
                     "{what}: {seen:#?}"
                 );
-                for ((id, loading), outcome) in &seen[..4] {
-                    let fresh = world.fresh(&first, *id, *loading).await;
+                for (id, outcome) in &seen[..3] {
+                    let fresh = world.fresh(&first, *id).await;
                     assert_eq!(*outcome, fresh, "{what}");
                 }
                 session.close().await.unwrap();
@@ -396,10 +395,10 @@ test("sleeps", () => net(1) === 0 || new Promise(() => {}), 1e9);
         for name in ["loops", "sleeps"] {
             let limit = Duration::from_secs(3);
             let tests = named(&first, &["first", name]);
-            let end = session.run(Some(net), &tests, false, limit, &stop).await;
+            let end = session.run(Some(net), &tests, limit, &stop).await;
             assert!(matches!(end, JobEnd::TimedOut { .. }), "{end:?}");
             assert_eq!(session.node(), None);
-            let next = done(&mut session, None, &all(&first), false).await;
+            let next = done(&mut session, None, &all(&first)).await;
             assert_eq!(names(&next).len(), 3);
         }
         assert_ne!(session.node(), Some(node));
@@ -411,15 +410,15 @@ test("sleeps", () => net(1) === 0 || new Promise(() => {}), 1e9);
             tokio::time::sleep(Duration::from_secs(2)).await;
             soon.cancel();
         };
-        let (end, ()) = tokio::join!(session.run(Some(net), &loops, false, LIMIT, &soon), cancel);
+        let (end, ()) = tokio::join!(session.run(Some(net), &loops, LIMIT, &soon), cancel);
         assert!(matches!(end, JobEnd::Stopped { .. }), "{end:?}");
         assert!(began.elapsed() < Duration::from_secs(10));
 
         // A future that is dropped leaves nothing running either.
-        let job = session.run(Some(net), &loops, false, LIMIT, &stop);
+        let job = session.run(Some(net), &loops, LIMIT, &stop);
         let dropped = tokio::time::timeout(Duration::from_secs(3), job).await;
         assert!(dropped.is_err());
-        let next = done(&mut session, None, &all(&first), false).await;
+        let next = done(&mut session, None, &all(&first)).await;
         assert_eq!(next.failure(), None);
         session.close().await.unwrap();
         let cache = world.repo.parent().unwrap().join("cache");
@@ -431,6 +430,15 @@ test("sleeps", () => net(1) === 0 || new Promise(() => {}), 1e9);
 fn running_with(folder: &Path) -> Vec<String> {
     let wanted = folder.to_str().unwrap();
     let mut found = Vec::new();
+    if !cfg!(target_os = "linux") {
+        let listed = std::process::Command::new("ps")
+            .args(["-axEww", "-o", "command="])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&listed.stdout).into_owned();
+        let lines = text.lines().filter(|line| line.contains(wanted));
+        return lines.map(str::to_string).collect();
+    }
     for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
         let read = |name: &str| fs::read(entry.path().join(name)).unwrap_or_default();
         let command = String::from_utf8_lossy(&read("cmdline")).replace('\0', " ");
@@ -469,7 +477,7 @@ test("missing file", () => expect("x").toMatchFileSnapshot("./new.txt"));
             assert_eq!(states, [Passed, Passed, Failed, Failed, Failed]);
             let id = Some(world.mutant("a + b", "a - b"));
             for name in ["stored", "inline"] {
-                let result = done(&mut session, id, &named(&first, &[name]), false).await;
+                let result = done(&mut session, id, &named(&first, &[name])).await;
                 assert_eq!(result.tests[0].state, Failed, "{name}");
             }
             session.close().await.unwrap();
@@ -554,7 +562,7 @@ afterAll(() => { total(2, 2); });
             ("repeats", State::Failed),
             ("passes the third time", State::Passed),
         ] {
-            let result = done(&mut session, Some(total), &named(&first, &[name]), false).await;
+            let result = done(&mut session, Some(total), &named(&first, &[name])).await;
             assert_eq!(result.tests[0].state, state, "{name}: {result:#?}");
         }
         session.close().await.unwrap();
@@ -589,23 +597,18 @@ describe("group", () => {
         let net = world.mutant("a - 1", "a + 1");
         let usual = named(&first, &["usual"]);
         assert_eq!(
-            done(&mut session, Some(total), &usual, false)
-                .await
-                .failure(),
+            done(&mut session, Some(total), &usual).await.failure(),
             None
         );
         for (name, text) in [("rejects", "new"), ("throws later", "later")] {
-            let result = done(&mut session, Some(total), &named(&first, &[name]), false).await;
+            let result = done(&mut session, Some(total), &named(&first, &[name])).await;
             assert_eq!(result.failure(), Some(format!("Error: {text}")));
         }
         assert!(first.files[0].loading.contains(&net));
         let group = named(&first, &["group/grouped"]);
-        let result = done(&mut session, Some(net), &group, true).await;
+        let result = done(&mut session, Some(net), &group).await;
         assert_eq!(result.failure().unwrap(), "tests/price.test.ts: hook");
-        assert_eq!(
-            done(&mut session, None, &usual, false).await.failure(),
-            None
-        );
+        assert_eq!(done(&mut session, None, &usual).await.failure(), None);
         session.close().await.unwrap();
     }
 }
@@ -619,6 +622,7 @@ async fn several_projects_run_and_what_is_left_out_is_said() {
                { test: { name: 'one', include: ['tests/*.test.ts'], env: { P: 'one' } } },
                { test: { name: 'two', include: ['tests/*.test.ts'], env: { P: 'two' },
                          pool: 'threads' } },
+               { test: { name: 'own', include: ['tests/*.test.ts'], pool: './pool.mjs' } },
                { test: { name: 'types', include: [],
                          typecheck: { enabled: true, include: ['tests/*.test-d.ts'] } } },
              ] } };",
@@ -648,14 +652,18 @@ test("adds", () => expect(total(1, process.env.P === "one" ? 0 : 1)).toBe(
                 "[two] tests/price.test.ts > adds"
             ]
         );
-        assert_eq!(
-            first.notes,
-            ["1 test file of the vitest project \"types\" left out: they only check types."]
-        );
+        assert_eq!(first.notes.len(), 2, "{:?}", first.notes);
+        for note in [
+            "1 test file of the vitest project \"own\" left out: they run in the pool \"./pool.mjs\", \
+             which Chaos does not know.",
+            "1 test file of the vitest project \"types\" left out: they only check types.",
+        ] {
+            assert!(first.notes.iter().any(|n| n == note), "{:?}", first.notes);
+        }
         let total = Some(world.mutant("a + b", "a - b"));
-        let one = done(&mut session, total, &all(&first)[..1], false).await;
+        let one = done(&mut session, total, &all(&first)[..1]).await;
         assert_eq!(one.failure(), None);
-        let two = done(&mut session, total, &all(&first)[1..], false).await;
+        let two = done(&mut session, total, &all(&first)[1..]).await;
         assert_eq!(names(&two), ["Failed [two] tests/price.test.ts > adds"]);
         session.close().await.unwrap();
     }
@@ -716,7 +724,7 @@ async fn files_that_load_the_audited_one_in_another_way_are_found() {
         };
         let mut session = world.open(options).await.unwrap();
         session.know(&first);
-        let result = done(&mut session, Some(rate), &all(&first), true).await;
+        let result = done(&mut session, Some(rate), &all(&first)).await;
         assert_eq!(result.tests[0].state, State::Failed);
         session.close().await.unwrap();
         drop(world);
@@ -732,6 +740,7 @@ async fn files_that_load_the_audited_one_in_another_way_are_found() {
         let world = World::new(major, &files).await;
         let (mut session, first) = world.start().await;
         assert_eq!((first.tests.len(), first.files.len()), (0, 0));
+        assert_eq!(first.others, [Path::new("dist/price.js")]);
         let stop = CancellationToken::new();
         let chosen = [
             PathBuf::from("tests/plain.test.ts"),
@@ -740,7 +749,7 @@ async fn files_that_load_the_audited_one_in_another_way_are_found() {
         let first = session.first_run(Some(&chosen), &stop).await.unwrap();
         assert_eq!(all(&first).len(), 1);
         assert!(first.files[0].tokens.is_empty());
-        assert_eq!(first.files[0].others, [Path::new("dist/price.js")]);
+        assert_eq!(first.others, [Path::new("dist/price.js")]);
         assert_eq!(first.notes, ["vitest has no test file tests/none.test.ts."]);
         session.close().await.unwrap();
     }
@@ -784,7 +793,7 @@ test("loads", async () => { await import("../src/price").catch(() => {}); });
         };
         let listed = of("price.test.ts");
         assert_eq!(listed.len(), 2, "{first:#?}");
-        let result = done(&mut session, Some(list), &listed, true).await;
+        let result = done(&mut session, Some(list), &listed).await;
         assert_eq!(
             names(&result),
             [
@@ -793,12 +802,12 @@ test("loads", async () => { await import("../src/price").catch(() => {}); });
             ]
         );
         // With the file that cannot be loaded there are no tests at all.
-        let result = done(&mut session, Some(size), &listed, true).await;
+        let result = done(&mut session, Some(size), &listed).await;
         assert_eq!(result.failure().unwrap(), "tests/price.test.ts: size");
         // A test that catches it passes, as it would anywhere.
-        let result = done(&mut session, Some(size), &of("caught.test.ts"), true).await;
+        let result = done(&mut session, Some(size), &of("caught.test.ts")).await;
         assert_eq!(result.failure(), None);
-        assert!(result.reached(size));
+        assert!(result.reached);
         session.close().await.unwrap();
     }
 }
@@ -821,7 +830,7 @@ test("leaves one", () => {
         let (mut session, first) = world.start().await;
         let total = world.mutant("a + b", "a - b");
         let killed = named(&first, &["first", "is killed"]);
-        let result = done(&mut session, Some(total), &killed, false).await;
+        let result = done(&mut session, Some(total), &killed).await;
         assert!(result.failure().unwrap().contains("orker"), "{result:#?}");
         let cache = world.repo.parent().unwrap().join("cache");
         let sleeping = || {
@@ -831,12 +840,7 @@ test("leaves one", () => {
         let before = sleeping();
         let leaves = named(&first, &["leaves one"]);
         let net = world.mutant("a - 1", "a + 1");
-        assert_eq!(
-            done(&mut session, Some(net), &leaves, false)
-                .await
-                .failure(),
-            None
-        );
+        assert_eq!(done(&mut session, Some(net), &leaves).await.failure(), None);
         assert_eq!(sleeping(), before);
         session.close().await.unwrap();
         assert_eq!(sleeping(), 0);
@@ -910,9 +914,304 @@ async fn files_that_share_a_process_share_what_it_has_loaded() {
             assert!(file.loading.contains(&rate), "{file:?}");
         }
         for id in all(&first) {
-            let result = done(&mut session, Some(rate), &[id], true).await;
+            let result = done(&mut session, Some(rate), &[id]).await;
             assert_eq!(result.tests[0].state, State::Failed);
         }
         session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_nobody_reads_ends_at_its_limit() {
+    // More than fits in the socket, as the names of the tests to leave out.
+    let source = r#"
+import { test } from "vitest";
+import { rate } from "../src/price";
+test("short", () => { rate; });
+test("long ".repeat(200_000), () => {});
+"#;
+    for major in VERSIONS {
+        let world = World::new(major, &[("tests/price.test.ts", source)]).await;
+        let (mut session, first) = world.start().await;
+        let rate = world.mutant("10 + 2", "10 - 2");
+        let short = named(&first, &["short"]);
+        let soon = CancellationToken::new();
+        for limit in [Duration::from_secs(1), LIMIT] {
+            // A new one after the first time.
+            done(&mut session, None, &short).await;
+            let node = session.node().unwrap();
+            unsafe { libc::kill(node, libc::SIGSTOP) };
+            let began = Instant::now();
+            if limit == LIMIT {
+                let soon = soon.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    soon.cancel();
+                });
+            }
+            let end = session.run(Some(rate), &short, limit, &soon).await;
+            let is_right = match end {
+                JobEnd::TimedOut { .. } => limit != LIMIT,
+                JobEnd::Stopped { .. } => limit == LIMIT,
+                _ => false,
+            };
+            assert!(is_right, "{limit:?}: {end:?}");
+            assert!(began.elapsed() < Duration::from_secs(20));
+        }
+        session.close().await.unwrap();
+    }
+}
+
+/// One of `cases.txt`.
+struct Case {
+    name: String,
+    limit: Duration,
+    repeat: usize,
+    /// What to replace and with what.
+    mutants: Vec<(String, String)>,
+    files: Vec<(String, String)>,
+}
+
+impl Case {
+    fn all(major: u32) -> Vec<Case> {
+        let long = format!("// {}", "x".repeat(3000));
+        let port = (45670 + major).to_string();
+        let text = include_str!("projects/typescript/cases.txt")
+            .replace("\nLONG\n", &format!("\n{long}\n"))
+            .replace("PORT", &port);
+        let mut cases: Vec<Case> = Vec::new();
+        for line in text.lines().skip_while(|line| !line.starts_with("=== ")) {
+            if let Some(name) = line.strip_prefix("=== ") {
+                cases.push(Case {
+                    name: name.to_string(),
+                    limit: LIMIT,
+                    repeat: 1,
+                    mutants: Vec::new(),
+                    files: Vec::new(),
+                });
+                continue;
+            }
+            let case = cases.last_mut().unwrap();
+            if let Some(path) = line.strip_prefix("--- ") {
+                case.files.push((path.to_string(), String::new()));
+            } else if let Some((_, text)) = case.files.last_mut() {
+                text.push_str(line);
+                text.push('\n');
+            } else if let Some(change) = line.strip_prefix("mutant: ") {
+                let (from, to) = change.split_once(" => ").unwrap();
+                case.mutants.push((from.to_string(), to.to_string()));
+            } else if let Some(seconds) = line.strip_prefix("limit: ") {
+                case.limit = Duration::from_secs(seconds.parse().unwrap());
+            } else if let Some(times) = line.strip_prefix("repeat: ") {
+                case.repeat = times.parse().unwrap();
+            }
+        }
+        cases
+    }
+}
+
+/// Whether `vitest run` fails on a copy of the project that was never tested, with the mutant
+/// typed into the file.
+async fn plain_fails(world: &World, case: &Case, files: &[(&str, &str)], id: Option<u32>) -> bool {
+    let tmp = tempfile::Builder::new()
+        .prefix("p")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let repo = tmp.path().canonicalize().unwrap().join("repo");
+    lay_out(&repo, world.runner.version.major, files);
+    if let Some(id) = id {
+        let mutant = world.mutants.iter().find(|mutant| mutant.id == id).unwrap();
+        let file = repo.join("src/price.ts");
+        let mut source = fs::read_to_string(&file).unwrap();
+        source.replace_range(mutant.span.start..mutant.span.end, mutant.code());
+        fs::write(&file, source).unwrap();
+    }
+    let mut command = tokio::process::Command::new(&world.runner.node);
+    command
+        .args(["node_modules/vitest/vitest.mjs", "run"])
+        // The order of files is only fixed when one worker runs them.
+        .args(["--no-file-parallelism", "--maxWorkers=1"])
+        .current_dir(&repo)
+        .env("CI", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    let mut plain = command.spawn().unwrap();
+    let group = plain.id().unwrap() as libc::pid_t;
+    let ended = tokio::time::timeout(case.limit * 2, plain.wait()).await;
+    // What its tests have started stays in its group.
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+    let _ = plain.wait().await;
+    !ended.is_ok_and(|status| status.unwrap().success())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Killed,
+    Survived,
+    NotDecided,
+}
+
+fn verdict(end: &JobEnd, what: &str) -> Verdict {
+    match end {
+        JobEnd::Done(result) | JobEnd::Undecided(result) if result.failure().is_some() => {
+            Verdict::Killed
+        }
+        JobEnd::Died { .. } | JobEnd::TimedOut { .. } => Verdict::Killed,
+        JobEnd::Done(_) => Verdict::Survived,
+        JobEnd::Undecided(_) => Verdict::NotDecided,
+        JobEnd::Stopped { .. } | JobEnd::Failed { .. } => panic!("{what}: {end:?}"),
+    }
+}
+
+/// Decides about a mutant as an audit has to.
+async fn decide(
+    world: &World,
+    session: &mut Session,
+    first: &FirstRun,
+    (id, limit): (u32, Duration),
+    what: &str,
+) -> Verdict {
+    let stop = CancellationToken::new();
+    let plan = first.plan(id);
+    if plan.whole.is_empty() {
+        return Verdict::Survived;
+    }
+    let options = Options {
+        active_from_start: if plan.from_start { id } else { 0 },
+        ..Options::default()
+    };
+    if !plan.from_start {
+        for tests in [&plan.reaching, &plan.whole] {
+            let end = session.run(Some(id), tests, limit, &stop).await;
+            match verdict(&end, what) {
+                Verdict::Killed => {
+                    // These tests may fail on their own.
+                    let off = session.run(None, tests, limit, &stop).await;
+                    if verdict(&off, what) == Verdict::Survived {
+                        break;
+                    }
+                }
+                Verdict::Survived => return Verdict::Survived,
+                Verdict::NotDecided => {}
+            }
+        }
+        if !first.global_setup {
+            return Verdict::Killed;
+        }
+    }
+    // What an earlier mutant has changed in the global setup is not there in a new session.
+    let mut fresh = world.open(options).await.unwrap();
+    fresh.know(first);
+    let end = fresh.run(Some(id), &plan.whole, limit, &stop).await;
+    fresh.close().await.unwrap();
+    verdict(&end, what)
+}
+
+/// Runs all of `cases.txt`, or those named in `CHAOS_CASES`, and compares each outcome.
+async fn compare_with_plain(major: u32) {
+    let only = std::env::var("CHAOS_CASES").ok();
+    let mut wrong = Vec::new();
+    for case in Case::all(major) {
+        if only
+            .as_ref()
+            .is_some_and(|only| !only.split(',').any(|name| name == case.name))
+        {
+            continue;
+        }
+        let files: Vec<_> = (case.files.iter())
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+            .collect();
+        let world = World::new(major, &files).await;
+        let what = format!("vitest {major}, {}", case.name);
+        let red = plain_fails(&world, &case, &files, None).await;
+        let mut session = world.open(Options::default()).await.unwrap();
+        let first = match session.first_run(None, &CancellationToken::new()).await {
+            Ok(first) => first,
+            Err(error) => {
+                wrong.push(format!("{what}: {error}"));
+                continue;
+            }
+        };
+        let failed = first.tests.iter().any(|test| test.state == State::Failed);
+        if red != (failed || !first.errors.is_empty() || !first.unhandled.is_empty()) {
+            wrong.push(format!(
+                "{what}: without a mutant plain vitest fails: {red}"
+            ));
+        }
+        if red {
+            continue;
+        }
+        let mut plain = std::collections::HashMap::new();
+        for change in case
+            .mutants
+            .iter()
+            .cycle()
+            .take(case.mutants.len() * case.repeat)
+        {
+            let what = format!("{what}, {} => {}", change.0, change.1);
+            let id = world.mutant(&change.0, &change.1);
+            let found = decide(&world, &mut session, &first, (id, case.limit), &what).await;
+            let fails = match plain.get(&id) {
+                Some(fails) => *fails,
+                None => plain_fails(&world, &case, &files, Some(id)).await,
+            };
+            plain.insert(id, fails);
+            let expected = if fails {
+                Verdict::Killed
+            } else {
+                Verdict::Survived
+            };
+            if found != expected {
+                wrong.push(format!("{what}: {found:?}, plain vitest says {expected:?}"));
+            }
+        }
+        session.close().await.unwrap();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_run_is_as_plain_vitest_4_with_the_change_typed_in() {
+    compare_with_plain(4).await;
+}
+
+#[tokio::test]
+async fn a_run_is_as_plain_vitest_5_with_the_change_typed_in() {
+    compare_with_plain(5).await;
+}
+
+#[tokio::test]
+async fn a_test_that_breaks_vitest_itself_is_an_error_and_no_empty_record() {
+    let source = r#"
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("breaks", () => {
+  globalThis.Map = class {} as any;
+  Array.prototype.map = () => [] as any;
+  expect(total(1, 2)).toBe(3);
+});
+"#;
+    for major in VERSIONS {
+        for pool in ["forks", "threads"] {
+            let config = format!("export default {{ test: {{ pool: '{pool}' }} }};");
+            let files = [
+                ("vitest.config.mjs", config.as_str()),
+                ("tests/a.test.ts", source),
+            ];
+            let world = World::new(major, &files).await;
+            let mut session = world.open(Options::default()).await.unwrap();
+            let first = session.first_run(None, &CancellationToken::new()).await;
+            match first {
+                Err(SessionError::Run(text)) => assert!(text.contains("no record"), "{text}"),
+                Ok(first) => assert!(
+                    !first.errors.is_empty() || !first.unhandled.is_empty(),
+                    "{first:#?}"
+                ),
+                Err(error) => panic!("{error}"),
+            }
+            session.close().await.unwrap();
+        }
     }
 }

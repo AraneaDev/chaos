@@ -1,0 +1,191 @@
+//! The messages between Chaos and the driver, and the process that answers them.
+
+use super::node::Node;
+use super::results::TestResult;
+use super::{END_TIME, SessionError};
+use crate::limits::{Process, Starved, end_orphans, orphans};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio_util::sync::CancellationToken;
+
+/// How often the time that other programs took is looked at.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+
+pub(super) struct Live {
+    pub(super) node: Node,
+    lines: Lines<BufReader<OwnedReadHalf>>,
+    write: OwnedWriteHalf,
+    /// A request was sent and not answered yet. It stays set when its future is dropped.
+    pub(super) busy: bool,
+    /// What the global setup has left running on its own.
+    pub(super) helpers: HashSet<Process>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Request<'a> {
+    First { files: Option<Vec<PathBuf>> },
+    Run(Run<'a>),
+    Close(bool),
+}
+
+#[derive(Serialize)]
+pub(super) struct Run<'a> {
+    pub(super) active: u32,
+    pub(super) loading: bool,
+    pub(super) bail: u32,
+    pub(super) specs: Vec<Spec<'a>>,
+}
+
+#[derive(Serialize)]
+pub(super) struct Spec<'a> {
+    pub(super) project: &'a str,
+    pub(super) file: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) only: Option<Vec<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) skip: Option<Vec<Named<'a>>>,
+}
+
+#[derive(Serialize)]
+pub(super) struct Named<'a> {
+    pub(super) names: &'a [String],
+    pub(super) nth: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Message {
+    Ready(IgnoredAny),
+    Error(String),
+    Test(TestResult),
+    Result(serde_json::Value),
+    Failed(String),
+}
+
+/// How a request ended.
+pub(super) enum Answer {
+    Result(serde_json::Value),
+    Failed(String),
+    Ended,
+    TimedOut,
+    Stopped,
+}
+
+impl Live {
+    pub(super) fn new(node: Node, stream: UnixStream) -> Live {
+        let (read, write) = stream.into_split();
+        Live {
+            node,
+            lines: BufReader::new(read).lines(),
+            write,
+            busy: true,
+            helpers: HashSet::new(),
+        }
+    }
+
+    pub(super) async fn send(&mut self, request: &Request<'_>) -> io::Result<()> {
+        let mut line = serde_json::to_string(request)?;
+        line.push('\n');
+        self.write.write_all(line.as_bytes()).await
+    }
+
+    /// The next message, `None` when the driver is gone.
+    pub(super) async fn next(&mut self) -> Option<Message> {
+        let line = self.lines.next_line().await.ok()??;
+        let message = serde_json::from_str(&line);
+        Some(message.unwrap_or_else(|error| {
+            Message::Failed(format!("a message of the driver cannot be read: {error}"))
+        }))
+    }
+
+    /// Sends a request and waits for its answer. Also gives how long others kept it waiting.
+    pub(super) async fn ask(
+        &mut self,
+        request: &Request<'_>,
+        limit: Option<Duration>,
+        stop: &CancellationToken,
+        finished: &mut Vec<TestResult>,
+    ) -> (Answer, Duration) {
+        self.busy = true;
+        let began = Instant::now();
+        let mut starved = Starved::new(&self.node.pids());
+        let mut waited = Duration::ZERO;
+        // A driver that hangs does not read, and a long request then does not fit.
+        tokio::select! {
+            biased;
+            // An error here means that it is gone, which the reading notices too.
+            _ = self.send(request) => {}
+            _ = stop.cancelled() => return (Answer::Stopped, waited),
+            _ = tokio::time::sleep(limit.unwrap_or(Duration::MAX)) => {
+                return (Answer::TimedOut, waited);
+            }
+        }
+        loop {
+            let left = limit.map(|limit| (limit + waited).saturating_sub(began.elapsed()));
+            let look = LOOK_EVERY.min(left.unwrap_or(LOOK_EVERY));
+            let message = tokio::select! {
+                biased;
+                message = self.next() => message,
+                _ = stop.cancelled() => return (Answer::Stopped, waited),
+                _ = tokio::time::sleep(look) => {
+                    waited = starved.so_far(&self.node.pids());
+                    if limit.is_some_and(|limit| began.elapsed() >= limit + waited) {
+                        return (Answer::TimedOut, waited);
+                    }
+                    continue;
+                }
+            };
+            let answer = match message {
+                Some(Message::Test(test)) => {
+                    finished.push(test);
+                    continue;
+                }
+                Some(Message::Result(value)) => Answer::Result(value),
+                Some(Message::Failed(text) | Message::Error(text)) => Answer::Failed(text),
+                Some(Message::Ready(_)) => continue,
+                None => return (Answer::Ended, waited),
+            };
+            self.busy = false;
+            return (answer, waited);
+        }
+    }
+
+    pub(super) async fn orphans(&self, folder: &Path) -> HashSet<Process> {
+        let (id, folder) = (self.node.id(), folder.to_path_buf());
+        let look = tokio::task::spawn_blocking(move || orphans(id, &folder));
+        look.await.unwrap_or_default()
+    }
+
+    pub(super) async fn end_orphans(&self, folder: &Path) -> Vec<Process> {
+        let (id, folder) = (self.node.id(), folder.to_path_buf());
+        let keep = self.helpers.clone();
+        let end = tokio::task::spawn_blocking(move || end_orphans(id, &folder, &keep));
+        end.await.unwrap_or_default()
+    }
+
+    pub(super) async fn gone(mut self, stop: &CancellationToken) -> SessionError {
+        let time = if stop.is_cancelled() {
+            Duration::ZERO
+        } else {
+            END_TIME
+        };
+        let status = match self.node.end(time).await {
+            Ok(status) => status,
+            Err(error) => return error,
+        };
+        let output = self.node.output().await;
+        if stop.is_cancelled() {
+            SessionError::Stopped { output }
+        } else {
+            SessionError::Ended { status, output }
+        }
+    }
+}

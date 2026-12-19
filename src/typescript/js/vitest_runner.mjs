@@ -4,29 +4,55 @@
 //
 // This is a runner and not a setup file, because a hook of a setup file runs before or after
 // those of the tests depending on the settings of the user, and some run around all of them.
+//
+// What is measured goes to the driver in `meta` of a test and of a file, so in the message of
+// vitest with the result itself. There is no result without it that looks complete.
 import fs from "node:fs";
 import path from "node:path";
+import process from "node:process";
 import { fileKey, keyOf, testsOf } from "./chaos_tests.mjs";
 
-// Held here, because tests put spies on `fs`.
-const { appendFileSync, readFileSync } = fs;
+// Taken before any code of the project runs. Tests put spies on what is built in, and many
+// functions of `fs` call others through the object that the spy is on. These three do not.
+// Contexts share `fs`, so the first one in this process holds them for the others.
+const HELD = Symbol.for("chaos.held");
+if (!process[HELD]) {
+  const { openSync, writeSync, closeSync } = fs;
+  Object.defineProperty(process, HELD, { value: { openSync, writeSync, closeSync } });
+}
+const held = process[HELD];
+const { apply } = Reflect;
+const { forEach } = Set.prototype;
 const { basename } = path;
 
-export function withChaos(Base, jobPath) {
+export function withChaos(Base) {
   return class extends Base {
     constructor(config) {
       super(config);
       const helper = globalThis.__chaos;
-      const job = JSON.parse(readFileSync(jobPath, "utf8"));
-      // A worker that is shared by test files keeps the modules that it has loaded, so what
-      // they have reached then counts for each file that comes later: nothing is emptied.
-      helper.active = job.loading ? job.active : 0;
+      const job = globalThis.__vitest_worker__.providedContext.__chaos;
       config.bail = job.bail;
       config.snapshotOptions.updateSnapshot = "none";
       numberWorker(job.worker);
-      Object.defineProperty(this, "__chaos", {
-        value: { helper, job, running: new Set(), reached: {}, project: config.name ?? "" },
-      });
+      const chaos = {
+        helper,
+        job,
+        file: undefined,
+        // The tests that run now, by id.
+        running: { __proto__: null },
+        count: 0,
+        project: config.name ?? "",
+        shared: config.isolate === false,
+      };
+      Object.defineProperty(this, "__chaos", { value: chaos });
+      helper.tell = () => tell(chaos);
+      if (job.loading) turnOn(chaos);
+    }
+
+    async onCollectStart(file) {
+      this.__chaos.file = file;
+      announce(this.__chaos);
+      await super.onCollectStart?.(file);
     }
 
     async onCollected(files) {
@@ -38,15 +64,27 @@ export function withChaos(Base, jobPath) {
       }
     }
 
+    async onBeforeRunSuite(suite) {
+      await super.onBeforeRunSuite?.(suite);
+      // For a file that does not get any further than this.
+      if (suite.file === suite) note(this.__chaos, suite, false);
+    }
+
+    async onAfterRunSuite(suite) {
+      await super.onAfterRunSuite?.(suite);
+      if (suite.file === suite) note(this.__chaos, suite, true);
+    }
+
     async onBeforeRunTask(test) {
       await super.onBeforeRunTask?.(test);
       if (test.mode !== "run" && test.mode !== "queued") return;
-      const { helper, job, running } = this.__chaos;
-      if (running.size === 0) {
-        helper.start();
-        if (!job.loading) helper.active = job.active;
-      }
-      running.add(test);
+      const chaos = this.__chaos;
+      if (chaos.count === 0) chaos.helper.start();
+      // It stays on until this worker ends: what a test has changed while it was on can reach
+      // it later, in a hook or in the next test.
+      if (!chaos.job.loading) turnOn(chaos);
+      chaos.running[test.id] = true;
+      chaos.count++;
     }
 
     async onTaskFinished(test) {
@@ -59,49 +97,78 @@ export function withChaos(Base, jobPath) {
       await super.onAfterRunTask?.(test);
       ended(this.__chaos, test);
     }
-
-    async onAfterRunFiles(files) {
-      await super.onAfterRunFiles?.(files);
-      const { helper, job, project, reached } = this.__chaos;
-      const tokens = [...helper.tokens];
-      for (const file of files) {
-        const line = {
-          project,
-          file: file.filepath,
-          reached,
-          loading: [...helper.loading],
-          tokens,
-          others: tokens.length > 0 ? [] : othersLike(job.audited),
-        };
-        appendFileSync(job.record, `${JSON.stringify(line)}\n`);
-      }
-      this.__chaos.reached = {};
-    }
   };
+}
+
+function turnOn(chaos) {
+  const { helper, job } = chaos;
+  if (helper.id === job.active) return;
+  helper.active = job.active;
+  announce(chaos);
+}
+
+// For programs and worker threads that the tests start. See `join` in `chaos_runtime.js`.
+function announce({ helper, job, file }) {
+  if (file) process.env.CHAOS_MUTANT = `${helper.id}:${job.reached}/${file.id}`;
+}
+
+// Notes at once that the mutant is reached, for when this process does not get to its end.
+function tell({ job, file }) {
+  try {
+    const open = held.openSync(`${job.reached}/${file?.id ?? "start"}`, "a");
+    held.writeSync(open, "met\n");
+    held.closeSync(open);
+  } catch {
+    // `meta` has it as well.
+  }
 }
 
 // Tests that run at the same time share what they reach, since nothing tells them apart. Each
 // then has more than it reached itself, and never less.
 function ended(chaos, test) {
-  const { helper, job, running, reached } = chaos;
-  if (!running.delete(test)) return;
-  const ids = running.size === 0 ? helper.take() : helper.reached;
-  reached[test.id] = [...ids];
-  if (running.size === 0 && !job.loading) helper.active = 0;
+  if (!chaos.running[test.id]) return;
+  delete chaos.running[test.id];
+  chaos.count--;
+  const { helper } = chaos;
+  test.meta.__chaos = { reached: list(chaos.count === 0 ? helper.take() : helper.reached) };
+}
+
+// A worker that is shared by test files keeps the modules that it has loaded, so what they have
+// reached then counts for each file that comes later: nothing is emptied.
+function note({ helper, job, shared }, file, complete) {
+  const tokens = list(helper.tokens);
+  file.meta.__chaos = {
+    complete,
+    shared,
+    met: helper.met,
+    loading: list(helper.loading),
+    tokens,
+    others: tokens.length > 0 ? [] : othersLike(job.audited),
+  };
+}
+
+function list(set) {
+  const all = [];
+  apply(forEach, set, [(one) => (all[all.length] = one)]);
+  return all;
 }
 
 // Leaves the other tests out, and the groups that are then empty with their hooks, as vitest
 // does itself. Not every vitest 4 can be asked for tests by their id.
 function select(file, { only, skip }) {
-  const wanted = only && new Set(only);
-  const unwanted = new Set(skip?.map(keyOf));
+  const named = { __proto__: null };
+  for (const id of only ?? []) named[id] = true;
+  for (const test of skip ?? []) named[keyOf(test)] = true;
   for (const { task, key } of testsOf(file)) {
-    if (wanted ? wanted.has(task.id) : !unwanted.has(key)) continue;
+    if (only ? named[task.id] : !named[key]) continue;
     if (task.mode === "run" || task.mode === "queued") leaveOut(task);
   }
   const close = (suite) => {
-    for (const task of suite.tasks) if (task.type === "suite") close(task);
-    const runs = suite.tasks.some((task) => task.mode === "run" || task.mode === "queued");
+    let runs = false;
+    for (const task of suite.tasks) {
+      if (task.type === "suite") close(task);
+      runs ||= task.mode === "run" || task.mode === "queued";
+    }
     if (!runs && suite.tasks.length > 0 && suite.mode === "run" && !suite.result) leaveOut(suite);
   };
   close(file);
@@ -116,10 +183,10 @@ function leaveOut(task) {
 // database. Each session has one worker at a time and would give it the same number.
 const SESSIONS = 64;
 function numberWorker(session) {
-  process.env.VITEST_POOL_ID = String(session + 1);
+  process.env.VITEST_POOL_ID = `${session + 1}`;
   for (const name of ["VITEST_WORKER_ID", "JEST_WORKER_ID"]) {
-    const number = Number(process.env[name]);
-    if (number > 0) process.env[name] = String((number - 1) * SESSIONS + session + 1);
+    const number = +process.env[name];
+    if (number > 0) process.env[name] = `${(number - 1) * SESSIONS + session + 1}`;
   }
 }
 
@@ -127,10 +194,12 @@ function numberWorker(session) {
 function othersLike(audited) {
   const name = (file) => basename(file).replace(/\.[cm]?[jt]sx?$/, "");
   const modules = globalThis.__vitest_worker__?.evaluatedModules?.idToModuleMap;
-  const found = new Set();
+  const found = { __proto__: null };
   for (const [id, module] of modules ?? []) {
     const file = (module.file ?? id).replace(/^file:\/\//, "").replace(/\?.*$/, "");
-    if (file !== audited && name(file) === name(audited)) found.add(file);
+    if (file !== audited && name(file) === name(audited)) found[file] = true;
   }
-  return [...found];
+  const all = [];
+  for (const file in found) all[all.length] = file;
+  return all;
 }
