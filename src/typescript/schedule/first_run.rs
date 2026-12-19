@@ -1,0 +1,339 @@
+//! The run without a mutant, and who is at fault when something fails in it.
+
+use super::lane::Lane;
+use super::{Work, close_all};
+use crate::schedule::Failure;
+use crate::schedule::bounds::Halt;
+use crate::schedule::together::{TESTS_CLASH, join_all};
+use crate::typescript::instrument::Instrumented;
+use crate::typescript::session::{Failure as Problem, FirstRun, SessionError, State, TestId};
+use std::collections::{BTreeSet, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// How many names a note has at most.
+const NAMES: usize = 10;
+
+/// What the first run has shown.
+pub struct Seen {
+    pub first: FirstRun,
+    pub took: Duration,
+    /// Tests that failed once and not again, which can say nothing.
+    pub unreliable: Vec<String>,
+    /// The audited file was loaded.
+    pub loaded: bool,
+    /// Something did not run to its end, so more can reach the file than is known.
+    pub is_incomplete: bool,
+}
+
+/// Runs the tests without a mutant, for at most half of the time. The lanes share the files.
+/// When something goes wrong that way, the first lane runs all of them, and the others go when
+/// that shows that the tests cannot run side by side. Then the answer says so.
+pub async fn first_runs(
+    work: &Work<'_>,
+    lanes: &mut Vec<Lane<'_>>,
+    notes: &mut Vec<String>,
+) -> Result<(Seen, Option<&'static str>), Failure> {
+    let end = Instant::now() + work.bounds.left() / 2;
+    let asked = asked(work);
+    let asked = asked.as_deref();
+    let source = work.ctx.instrumented;
+    let mut failed = None;
+    if lanes.len() > 1 {
+        let count = lanes.len();
+        let part = async |lane: &mut Lane<'_>| {
+            let began = Instant::now();
+            let part = (lane.number(), count);
+            (
+                run(work, lane, asked, part, source, end).await,
+                began.elapsed(),
+            )
+        };
+        let runs = lanes.iter_mut().map(|lane| Box::pin(part(lane)));
+        let mut parts = Vec::new();
+        // What it would have taken one lane.
+        let mut took = Duration::ZERO;
+        for (run, time) in join_all(runs.collect()).await {
+            took += time;
+            match run {
+                Ok(Ok(first)) => parts.push(first),
+                // One lane needs less memory, and shows whether the error has to do with it.
+                Ok(Err(_)) | Err(Failure::NotEnoughMemory { .. }) => {}
+                Err(failure) => return Err(failure),
+            }
+        }
+        if work.bounds.stop.is_cancelled() {
+            return Err(Failure::Cancelled);
+        }
+        if parts.len() == count
+            && let Some(first) = FirstRun::joined(parts)
+        {
+            let wrong = Failed::of(&first);
+            if wrong.is_empty() {
+                let seen = judge(work, &mut lanes[0], (Ok(first), took), end, notes).await?;
+                return Ok((seen, None));
+            }
+            failed = Some(wrong);
+        }
+        close_all(&mut lanes[1..]).await;
+    }
+    let began = Instant::now();
+    let all = run(work, &mut lanes[0], asked, (0, 1), source, end).await?;
+    let took = began.elapsed();
+    let seen = judge(work, &mut lanes[0], (all, took), end, notes).await?;
+    let mut clash = None;
+    if lanes.len() > 1 {
+        let is_same = failed.is_some_and(|failed| {
+            let alone = Failed::of(&seen.first);
+            failed.without(&alone).is_empty()
+        });
+        if !is_same {
+            lanes.truncate(1);
+            clash = Some(TESTS_CLASH);
+        }
+    }
+    Ok((seen, clash))
+}
+
+type Ran = Result<Result<FirstRun, SessionError>, Failure>;
+
+/// The test files of the setting `tests`, as files or folders.
+fn asked(work: &Work<'_>) -> Option<Vec<PathBuf>> {
+    let tests = work.ctx.settings.tests.as_ref()?;
+    let in_project = |test: &String| work.ctx.project.root.join(test);
+    Some(tests.iter().map(in_project).collect())
+}
+
+/// What the first run says. What fails there is run on the file of the project too. When it
+/// fails there as well it is left out, with a note.
+async fn judge(
+    work: &Work<'_>,
+    lane: &mut Lane<'_>,
+    (ran, mut took): (Result<FirstRun, SessionError>, Duration),
+    end: Instant,
+    notes: &mut Vec<String>,
+) -> Result<Seen, Failure> {
+    let ctx = work.ctx;
+    let mut first = match ran {
+        Ok(first) => first,
+        Err(error) => {
+            // Perhaps that is the work of the switches.
+            let unchanged = Instrumented::unchanged(ctx.source);
+            let text = error.to_string();
+            let asked = asked(work);
+            return Err(
+                match run(work, lane, asked.as_deref(), (0, 1), &unchanged, end).await? {
+                    Ok(_) => Failure::BrokenBySwitches { names: vec![text] },
+                    Err(_) => Failure::Runner { text },
+                },
+            );
+        }
+    };
+    let failed = Failed::of(&first);
+    let mut unreliable = Vec::new();
+    if !failed.is_empty() {
+        let own = on_original(work, lane, &first, end).await?;
+        let suspects = failed.without(&own);
+        if !suspects.is_empty() {
+            let began = Instant::now();
+            let files = files_of(work, &first);
+            let again = run(work, lane, Some(&files), (0, 1), ctx.instrumented, end).await?;
+            let again = again.map_err(|error| Failure::Runner {
+                text: error.to_string(),
+            })?;
+            let still = Failed::of(&again).without(&own);
+            let names = still.in_both(&suspects);
+            if !names.is_empty() {
+                return Err(Failure::BrokenBySwitches { names });
+            }
+            unreliable = suspects.names();
+            unreliable.extend(still.names());
+            // What has failed once is not used, whatever it did the other time.
+            let notes = std::mem::take(&mut first.notes);
+            first = merged(again, &failed);
+            first.notes = notes;
+            took = began.elapsed();
+        }
+        if !first.tests.iter().any(|test| test.state == State::Passed) {
+            return Err(Failure::TestsFail {
+                names: Failed::of(&first).names(),
+                output: String::new(),
+            });
+        }
+        let names: Vec<String> = (failed.names().into_iter())
+            .filter(|name| !unreliable.contains(name))
+            .collect();
+        if !names.is_empty() {
+            notes.push(format!(
+                "These fail without any change to the code, so their results are not used: {}.",
+                listed(&names)
+            ));
+        }
+    }
+    for note in &first.notes {
+        if !notes.contains(note) {
+            notes.push(note.clone());
+        }
+    }
+    let token = |tokens: &[String]| tokens.iter().any(|token| token == ctx.token);
+    let loaded = token(&first.outside.tokens) || first.files.iter().any(|f| token(&f.tokens));
+    let shown: Vec<String> = first
+        .others
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    if !loaded && let Some(path) = first.others.first() {
+        return Err(Failure::OtherCopyLoaded { path: path.clone() });
+    }
+    if !shown.is_empty() {
+        notes.push(format!(
+            "Some tests load another copy of this file, in which nothing is changed: {}. They \
+             cannot notice a change.",
+            listed(&shown)
+        ));
+    }
+    let is_incomplete = !first.errors.is_empty()
+        || !unreliable.is_empty()
+        || (first.tests.iter()).any(|t| matches!(t.state, State::Failed | State::Unfinished));
+    Ok(Seen {
+        first,
+        took,
+        unreliable,
+        loaded,
+        is_incomplete,
+    })
+}
+
+async fn run(
+    work: &Work<'_>,
+    lane: &mut Lane<'_>,
+    files: Option<&[PathBuf]>,
+    part: (usize, usize),
+    source: &Instrumented,
+    end: Instant,
+) -> Ran {
+    let limit = end.saturating_duration_since(Instant::now());
+    let runner = work.ctx.runner.kind.name();
+    match lane.first_run(files, part, source, limit).await {
+        Ok(Ok(first)) => Ok(Ok(first)),
+        Ok(Err(Some(error))) => Ok(Err(error)),
+        Ok(Err(None)) | Err(Halt::Deadline) => Err(Failure::TooSlowFor { runner }),
+        Err(Halt::Memory) => Err(Failure::NotEnoughMemory { running: None }),
+        Err(Halt::Failed(failure)) => Err(failure),
+    }
+}
+
+/// What fails on the file as the project has it.
+async fn on_original(
+    work: &Work<'_>,
+    lane: &mut Lane<'_>,
+    first: &FirstRun,
+    end: Instant,
+) -> Result<Failed, Failure> {
+    let unchanged = Instrumented::unchanged(work.ctx.source);
+    let files = files_of(work, first);
+    match run(work, lane, Some(&files), (0, 1), &unchanged, end).await? {
+        Ok(first) => Ok(Failed::of(&first)),
+        Err(error) => Err(Failure::Runner {
+            text: error.to_string(),
+        }),
+    }
+}
+
+/// The test files of a run, in the copy.
+fn files_of(work: &Work<'_>, first: &FirstRun) -> Vec<PathBuf> {
+    let ctx = work.ctx;
+    let top = ctx.sandbox.path_of(&ctx.project.copy_root);
+    first.files.iter().map(|f| top.join(&f.file)).collect()
+}
+
+/// The second run, without the results of what failed in the first.
+fn merged(mut again: FirstRun, failed: &Failed) -> FirstRun {
+    for test in &mut again.tests {
+        if failed.tests.contains(&test.id) {
+            test.state = State::Failed;
+        }
+    }
+    again
+}
+
+fn listed(names: &[String]) -> String {
+    let mut text = names[..names.len().min(NAMES)].join(", ");
+    if names.len() > NAMES {
+        text.push_str(&format!(" and {} more", names.len() - NAMES));
+    }
+    text
+}
+
+/// What does not pass in a run without a mutant.
+#[derive(Debug, Default)]
+struct Failed {
+    tests: HashSet<TestId>,
+    /// In the order of the run.
+    ordered: Vec<TestId>,
+    files: BTreeSet<PathBuf>,
+    /// Errors that nothing caught. They can say something else every time, so only whether
+    /// there are any is compared.
+    unhandled: BTreeSet<String>,
+}
+
+impl Failed {
+    fn of(first: &FirstRun) -> Failed {
+        let state = |test: &State| matches!(test, State::Failed | State::Unfinished);
+        let ordered: Vec<TestId> = (first.tests.iter())
+            .filter(|test| state(&test.state))
+            .map(|test| test.id.clone())
+            .collect();
+        let name = |problem: &Problem| format!("{}: {}", problem.name, problem.message);
+        Failed {
+            tests: ordered.iter().cloned().collect(),
+            ordered,
+            files: first.errors.iter().filter_map(|e| e.file.clone()).collect(),
+            unhandled: first.unhandled.iter().map(name).collect(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tests.is_empty() && self.files.is_empty() && self.unhandled.is_empty()
+    }
+
+    /// What is in here and does not fail in `other` too.
+    fn without(&self, other: &Failed) -> Failed {
+        let ordered = self.ordered.iter().filter(|id| !other.tests.contains(id));
+        let ordered: Vec<TestId> = ordered.cloned().collect();
+        let unhandled = if other.unhandled.is_empty() {
+            self.unhandled.clone()
+        } else {
+            BTreeSet::new()
+        };
+        Failed {
+            tests: ordered.iter().cloned().collect(),
+            ordered,
+            files: self.files.difference(&other.files).cloned().collect(),
+            unhandled,
+        }
+    }
+
+    fn in_both(&self, other: &Failed) -> Vec<String> {
+        let gone = Failed {
+            unhandled: if other.unhandled.is_empty() {
+                self.unhandled.clone()
+            } else {
+                BTreeSet::new()
+            },
+            ..self.without(other)
+        };
+        let gone = gone.names();
+        let names = self.names().into_iter();
+        names.filter(|name| !gone.contains(name)).collect()
+    }
+
+    fn names(&self) -> Vec<String> {
+        let tests = self.ordered.iter().map(ToString::to_string);
+        let files = self.files.iter().map(|file| file.display().to_string());
+        tests
+            .chain(files)
+            .chain(self.unhandled.iter().cloned())
+            .collect()
+    }
+}

@@ -409,6 +409,69 @@ async fn cancel_stops_the_tests() {
     );
 }
 
+/// A project for vitest. `slow` is a test that takes 30 seconds.
+fn typescript_project(slow: bool) -> Project {
+    let project = Project::new();
+    project.write("package.json", r#"{"type": "module"}"#);
+    project.write("chaos.toml", "workers = 1\n");
+    project.write(
+        "price.ts",
+        "export function total(a: number, b: number) {\n  return a + b;\n}\n",
+    );
+    let wait = if slow { 30_000 } else { 0 };
+    let tests = format!(
+        "import {{ expect, test }} from 'vitest';\nimport {{ total }} from './price';\n\
+         test('total', async () => {{\n  expect(total(1, 2)).toBe(3);\n\
+           await new Promise((ok) => setTimeout(ok, {wait}));\n}}, 60000);\n"
+    );
+    project.write("price.test.ts", &tests);
+    let packages = project.repo.join("node_modules");
+    std::fs::create_dir_all(&packages).unwrap();
+    for entry in std::fs::read_dir(common::vitest_modules(5)).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), packages.join(entry.file_name())).unwrap();
+    }
+    project
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_typescript_file_is_audited() {
+    let project = typescript_project(false);
+    let server = Server::start(&project).await;
+    let result = call(&server, json!({"file": "price.ts"})).await;
+    assert_eq!(result["isError"], json!(false), "{result}");
+    let data = &result["structuredContent"];
+    assert_eq!(data["survived"], 0, "{result}");
+    assert!(data["killed"].as_u64().unwrap() > 3, "{result}");
+    assert!(!text_of(&result).contains("pytest"), "{result}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_stops_the_tests_of_a_typescript_file() {
+    let project = typescript_project(true);
+    let server = Server::start(&project).await;
+    let request = CallToolRequest::new(audit_call(json!({"file": "price.ts"})));
+    let handle = server
+        .client
+        .send_cancellable_request(
+            ClientRequest::CallToolRequest(request),
+            PeerRequestOptions::no_options(),
+        )
+        .await
+        .unwrap();
+    wait_for_sandbox(&project);
+    wait_until("vitest did not start", Duration::from_secs(30), || {
+        !processes_in(&project.base(), server.pid).is_empty()
+    });
+    handle.cancel(Some("test".into())).await.unwrap();
+    wait_until("vitest was still running", Duration::from_secs(5), || {
+        processes_in(&project.base(), server.pid).is_empty()
+    });
+    wait_until("the sandbox was left", Duration::from_secs(5), || {
+        project.sandboxes() == 0
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_calls_run_in_turn() {
     let project = Project::priced();

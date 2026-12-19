@@ -119,6 +119,7 @@ impl<'a> Bounds<'a> {
             result,
             halt,
             others_ran: slot.others_ran(),
+            used: slot.most_used(),
         })
     }
 
@@ -149,4 +150,6 @@ pub struct Run<T> {
     /// Why it was stopped, `None` also when that was at its own limit.
     pub halt: Option<Halt>,
     pub others_ran: bool,
+    /// The most memory it was seen to use, above what its process had used before.
+    pub used: u64,
 }

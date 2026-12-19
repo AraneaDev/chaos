@@ -1,6 +1,6 @@
 # Chaos
 
-Chaos is a mutation testing tool for Python, written in Rust. It changes one source file in small ways, for example `>` to `>=`, and runs your tests against each change. A change that no test notices is a place where your tests are weak.
+Chaos is a mutation testing tool for Python, TypeScript and JavaScript, written in Rust. It changes one source file in small ways, for example `>` to `>=`, and runs your tests against each change. A change that no test notices is a place where your tests are weak.
 
 It works on one file at a time and never writes to your project. It runs the tests in a copy.
 
@@ -14,7 +14,7 @@ cargo build --release
 
 The binary is `target/release/chaos`.
 
-Chaos supports Linux and macOS, Python 3.11 and newer, and pytest 9. Other versions are refused with a message. I have never run it on a real Mac yet.
+Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScript and JavaScript with vitest 4 or 5. Other versions are refused with a message. Projects that test with jest can only be listed so far. I have never run it on a real Mac yet.
 
 ## Use
 
@@ -76,7 +76,7 @@ The tool is called `audit`. Its inputs use the same limits as the command line:
 
 | Input | Meaning |
 |---|---|
-| `file` | The Python file to audit. Required. |
+| `file` | The Python, TypeScript or JavaScript file to audit. Required. |
 | `lines` | `{"start": 10, "end": 40}`. Both start at 1, and `end` is not before `start`. |
 | `strings` | Also change string literals. |
 | `maxSurvivors` | Show at most this many places with survivors. |
@@ -158,7 +158,7 @@ VariableReplacer and VariableInserter are no part of that: they only run for a n
 
 ### TypeScript and JavaScript
 
-Chaos cannot test changes in TypeScript and JavaScript yet, but `chaos audit file.ts --list` prints them. It reads `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` and `.cjs`, and no `.d.ts` files, which hold only types. The project folder is the nearest one with a `package.json`, else as for Python. The kinds of change have the same names as for Python:
+Chaos tests changes in TypeScript and JavaScript with the vitest of the project. With jest it only prints them, with `chaos audit file.ts --list`. It reads `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` and `.cjs`, and no `.d.ts` files, which hold only types. The project folder is the nearest one with a `package.json`, else as for Python. The kinds of change have the same names as for Python:
 
 | Kind | Change |
 |---|---|
@@ -231,6 +231,9 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - An editable install plus a test that starts Python with an empty environment loads the original file, and Chaos does not notice.
 - Source files that pytest collects through `--doctest-modules` are not used as tests.
 - A test that fails at random can give a false kill.
+- For TypeScript and JavaScript only the tests of the nearest package run. Tests of other packages in a workspace do not, and the report says so. Tests that run in a browser or only check types are left out too.
+- Tests that fail without any change are left out for TypeScript and JavaScript, and the report names them. A change that only they would notice survives or is not measured. For Python such a test stops the audit.
+- A vitest project with a global setup gets a new session of vitest for every change, since a test can leave something behind in there. That takes longer.
 - Results can be wrong when tests keep state outside the project, such as a cache or a database.
 - A process in its own session with an emptied environment escapes if its test kills pytest itself.
 - A test file or `conftest.py` cannot be audited. Audit the code it tests instead.

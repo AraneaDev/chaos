@@ -158,6 +158,19 @@ impl Session {
         options: Options,
         stop: &CancellationToken,
     ) -> Result<Session, SessionError> {
+        Session::start_and_tell(p, runner, s, i, options, stop, |_| {}).await
+    }
+
+    /// As `start`. `started` gets the id of the process as soon as there is one.
+    pub async fn start_and_tell(
+        p: &Project,
+        runner: &Runner,
+        s: &Sandbox,
+        i: &Instrumented,
+        options: Options,
+        stop: &CancellationToken,
+        started: impl FnOnce(libc::pid_t),
+    ) -> Result<Session, SessionError> {
         let name = format!("n-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
         prepare(p, s, i, &name)?;
         let copy_root = p.copy_root.canonicalize()?;
@@ -185,7 +198,7 @@ impl Session {
             project_root: p.root.clone(),
             sandbox_root: s.path_of(&p.root),
         };
-        let live = Some(launch.start(stop).await?);
+        let live = Some(launch.start(stop, started).await?);
         Ok(Session {
             launch,
             live,
@@ -195,9 +208,10 @@ impl Session {
         })
     }
 
-    /// Runs `test_files`, given as paths in the original project or relative to its root, or
-    /// without them every test file that loads the audited file. Nothing is switched on, and
-    /// the notes say what was left out. The session remembers the outcome as `know` does.
+    /// Runs `test_files`, given as paths in the original project or relative to its root. A
+    /// folder stands for the test files in it. Without them every test file that loads the
+    /// audited file runs. Nothing is switched on, and the notes say what was left out. The
+    /// session remembers the outcome as `know` does.
     ///
     /// When the source does not tell whether a file loads it, that file runs too, and is left
     /// out of the answer when it did not.
@@ -209,14 +223,26 @@ impl Session {
         test_files: Option<&[PathBuf]>,
         stop: &CancellationToken,
     ) -> Result<FirstRun, SessionError> {
+        self.first_part(test_files, (0, 1), stop).await
+    }
+
+    /// One part of the first run, when several sessions share it: the number of this one, from
+    /// 0, and how many there are. Files that share a process are all in the first part.
+    /// `FirstRun::joined` puts the parts together, which every session then has to know.
+    pub async fn first_part(
+        &mut self,
+        test_files: Option<&[PathBuf]>,
+        part: (usize, usize),
+        stop: &CancellationToken,
+    ) -> Result<FirstRun, SessionError> {
         let files = test_files.map(|files| files.iter().map(|f| self.launch.in_copy(f)).collect());
         let live = match self.live.take() {
             Some(live) => live,
-            None => self.launch.start(stop).await?,
+            None => self.launch.start(stop, |_| {}).await?,
         };
         let live = self.live.insert(live);
         let mut finished = Vec::new();
-        let request = Request::First { files };
+        let request = Request::First { files, part };
         let (answer, _) = live.ask(&request, None, stop, &mut finished).await;
         let value = match answer {
             Answer::Result(value) => value,
@@ -287,7 +313,7 @@ impl Session {
         }
         let mut live = match self.live.take() {
             Some(live) => live,
-            None => match self.launch.start(stop).await {
+            None => match self.launch.start(stop, |_| {}).await {
                 Ok(live) => live,
                 Err(SessionError::Stopped { .. }) => return stopped(Vec::new()),
                 Err(error) => return failed(error.to_string()),
@@ -457,7 +483,11 @@ impl Session {
 }
 
 impl Launch {
-    async fn start(&self, stop: &CancellationToken) -> Result<Live, SessionError> {
+    async fn start(
+        &self,
+        stop: &CancellationToken,
+        started: impl FnOnce(libc::pid_t),
+    ) -> Result<Live, SessionError> {
         for path in [&self.folder, &self.socket] {
             let removed = if path.is_dir() {
                 std::fs::remove_dir_all(path)
@@ -486,6 +516,7 @@ impl Launch {
             let node = self.node.clone();
             SessionError::Start { node, source }
         })?;
+        started(node.id());
         let stream = tokio::select! {
             biased;
             accepted = listener.accept() => Some(accepted?.0),

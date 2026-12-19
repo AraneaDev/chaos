@@ -57,6 +57,8 @@ struct Watched {
     /// In how many looks in a row the machine was critical while this ran alone.
     critical_alone: u32,
     used: u64,
+    /// The highest that `used` has been.
+    most: u64,
     /// `used` was measured in the exact way.
     exact: bool,
     /// What is below pytest and did not wait there before this job.
@@ -179,6 +181,7 @@ impl<'a> Watch<'a> {
                 began_critical,
                 critical_alone: 0,
                 used: 0,
+                most: 0,
                 exact: false,
                 processes: Vec::new(),
                 stop,
@@ -347,6 +350,7 @@ impl Watched {
         let all = below(processes, pytest);
         let used = resident(processes, all.iter().chain([&pytest]));
         self.used = used.saturating_sub(self.waiting.memory);
+        self.most = self.most.max(self.used);
         self.exact = false;
         if let Some(helpers) = &self.waiting.helpers {
             let own = below_without(processes, pytest, helpers).into_iter();
@@ -399,6 +403,11 @@ impl Slot<'_> {
     /// Whether it was stopped for its memory.
     pub fn stopped(&self) -> bool {
         self.with(|job| job.stopped)
+    }
+
+    /// The most memory it was seen to use, as far as the watch has looked.
+    pub fn most_used(&self) -> u64 {
+        self.with(|job| job.most)
     }
 
     /// The processes of the job as last listed, a moment ago, and pytest itself.

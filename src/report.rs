@@ -4,12 +4,15 @@
 
 use crate::audit::Listing;
 use crate::mutant::{Mutant, Mutator, Outcome, RAISES, Skipped};
+use crate::project::Language;
 use crate::python::instrument::{LeftOut, NOT_VALID};
 use crate::schedule::{Results, reason};
+use crate::typescript::instrument::BREAKS_FILE;
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::path::Path;
 
 /// Worst first: the mutators whose survival says most about the tests come first.
 const ORDER: [Mutator; 20] = [
@@ -67,6 +70,42 @@ fn hint(mutator: Mutator) -> &'static str {
 /// For a change that mostly raises a `TypeError`. A class can take it after all.
 const RAISES_HINT: &str =
     "No test notices this change, which can raise a TypeError that the code around may catch.";
+
+/// The hints for TypeScript that differ, because the code there reads otherwise.
+fn typescript_hint(mutant: &Mutant) -> Option<&'static str> {
+    let (original, replacement) = (mutant.original.as_str(), mutant.replacement.as_str());
+    Some(match mutant.mutator {
+        Mutator::Condition if replacement == "true" => {
+            "No test notices when this condition is always true."
+        }
+        // The test of a loop that has none becomes one.
+        Mutator::Condition => "No test notices when this condition is always false.",
+        Mutator::Logic if original.starts_with('!') && original[1..].trim() == replacement => {
+            "No test notices when this `!` is left out."
+        }
+        Mutator::Logic => {
+            let count = |text: &str, operator: &str| text.matches(operator).count();
+            let mut operators = ["&&", "||", "??"].into_iter();
+            if operators.any(|o| count(original, o) != count(replacement, o)) {
+                "No test tells this `&&`, `||` or `??` from the changed one."
+            } else {
+                "No test tells this call from the changed one."
+            }
+        }
+        Mutator::Boolean => "No test tells this true or false from its opposite.",
+        Mutator::Collection if matches!(original, "[]" | "{}") || original.ends_with("()") => {
+            "No test notices when something is in this collection."
+        }
+        _ => return None,
+    })
+}
+
+fn hint_in(mutant: &Mutant, language: Language) -> &'static str {
+    match language {
+        Language::Python => hint_of(mutant),
+        Language::TypeScript => typescript_hint(mutant).unwrap_or_else(|| hint_of(mutant)),
+    }
+}
 
 /// The hint for one mutant: the one of its mutator, except for the changes that mean
 /// something else than the rest of their mutator.
@@ -216,9 +255,9 @@ pub struct Report {
     pub still_running: Option<String>,
     pub workers: usize,
     pub one_worker_reason: Option<String>,
-    /// Why each mutant that works while loading got a new pytest after all.
+    /// For Python: why each mutant that works while loading got a new pytest after all.
     pub warm_off: Option<String>,
-    /// Packages that the process for those sessions did not import ahead.
+    /// For Python: packages that the process for those sessions did not import ahead.
     pub warm_left_out: Vec<String>,
     /// The places with survivors that are shown, worst first. One entry can hold several of
     /// the mutants that `survived` counts.
@@ -356,7 +395,7 @@ impl Report {
             not_run: of_kind(NOT_RUN),
             reasons,
         };
-        let mut survivors = entries(missed);
+        let mut survivors = entries(missed, language_of(&facts.file));
         let survivors_hidden = survivors.len().saturating_sub(facts.max_survivors);
         survivors.truncate(facts.max_survivors);
         unreached.sort_by_key(|m| (m.line, m.column, m.id));
@@ -418,7 +457,9 @@ impl Report {
             "{}   {score}   {} mutants   {}s",
             self.file, self.mutants, self.seconds
         );
-        let reached = if self.test_files_not_tried > 0 {
+        // The tests of other packages and those in a browser never run for TypeScript.
+        let is_python = language_of(&self.file) == Language::Python;
+        let reached = if self.test_files_not_tried > 0 || !is_python {
             "the tests that ran"
         } else {
             "any test"
@@ -471,7 +512,8 @@ impl Report {
         out.push('\n');
         // What is unexpected says why. Places that cannot be switched are routine, a change that
         // breaks the file is a fault of Chaos.
-        let routine = |r: &&ReasonCount| r.kind == SWITCH && r.reason != NOT_VALID;
+        let fault = |reason: &str| reason == NOT_VALID || reason == BREAKS_FILE;
+        let routine = |r: &&ReasonCount| r.kind == SWITCH && !fault(&r.reason);
         for r in n.reasons.iter().filter(|r| !routine(r)) {
             let _ = writeln!(out, "  {} {}: {}", r.count, r.kind, r.reason);
         }
@@ -517,7 +559,10 @@ impl Report {
             );
         }
         if self.no_test_loads_file {
-            out.push_str("No test loads this file.\n");
+            out.push_str(match language_of(&self.file) {
+                Language::Python => "No test loads this file.\n",
+                Language::TypeScript => "None of the tests that ran loads this file.\n",
+            });
         } else if self.killed + self.timed_out == 0 && self.score.is_some() {
             out.push_str(
                 "Nothing was caught. Check that the tests assert something. The setup can be the cause too: tests that do not reach this code, or a copy of the project that lacks a file they need.\n",
@@ -605,14 +650,14 @@ impl Report {
 }
 
 /// The survivors as entries, worst first: one for each place and mutator.
-fn entries(mut missed: Vec<&Mutant>) -> Vec<Survivor> {
+fn entries(mut missed: Vec<&Mutant>, language: Language) -> Vec<Survivor> {
     let place = |m: &Mutant| (rank(m.mutator), m.line, m.column, m.span.start, m.span.end);
     missed.sort_by_key(|m| (place(m), m.id));
     missed
         .chunk_by(|a, b| place(a) == place(b))
         .map(|here| {
             let mut hints: Vec<String> = Vec::new();
-            for hint in here.iter().map(|m| hint_of(m)) {
+            for hint in here.iter().map(|m| hint_in(m, language)) {
                 if !hints.iter().any(|h| h == hint) {
                     hints.push(hint.to_string());
                 }
@@ -673,11 +718,15 @@ pub fn list_text(listing: &Listing) -> String {
             left_out.len()
         );
     }
-    let broken = (left_out.iter()).filter(|(_, reason)| *reason == NOT_VALID);
-    match broken.count() {
-        0 => {}
-        count => {
-            let _ = writeln!(out, "  {count} {SWITCH}: {NOT_VALID}");
+    for fault in [NOT_VALID, BREAKS_FILE] {
+        match (left_out.iter())
+            .filter(|(_, reason)| *reason == fault)
+            .count()
+        {
+            0 => {}
+            count => {
+                let _ = writeln!(out, "  {count} {SWITCH}: {fault}");
+            }
         }
     }
     out
@@ -748,6 +797,11 @@ pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
 const SWITCH: &str = "could not be switched";
 const NOT_MEASURED: &str = "not measured";
 const NOT_RUN: &str = "not run";
+
+/// Every file that can be audited says its language in its name.
+fn language_of(file: &str) -> Language {
+    Language::of(Path::new(file)).unwrap_or(Language::Python)
+}
 
 fn files(n: usize) -> String {
     let word = if n == 1 { "test file" } else { "test files" };
@@ -1520,5 +1574,70 @@ Survived, worst first (10 of 10 places):
         let mut without = report.clone();
         without.not_reached_mutants.clear();
         assert_eq!(report.text(), without.text());
+    }
+
+    #[test]
+    fn hints_for_typescript_speak_its_language() {
+        let source = "const f = (a: boolean, b: string[]) => {\n  if (!a && b.some((x) => x)) g();\n  return a ? [] : true;\n};\n";
+        let file = Path::new("x.ts");
+        let found =
+            crate::typescript::find::find_mutants(source, file, &FindOptions::default()).unwrap();
+        let hint = |original: &str, replacement: &str| {
+            let mut mutants = found.mutants.iter();
+            let mutant = mutants.find(|m| m.original == original && m.replacement == replacement);
+            hint_in(mutant.unwrap(), Language::TypeScript)
+        };
+        let test = "!a && b.some((x) => x)";
+        assert!(hint(test, "true").contains("always true"));
+        assert!(hint(test, "false").contains("always false"));
+        assert!(hint(test, "!a || b.some((x) => x)").contains("`&&`"));
+        assert!(hint("b.some((x) => x)", "b.every((x) => x)").contains("this call"));
+        assert!(hint("!a", "a").contains("`!` is left out"));
+        assert!(hint("true", "false").contains("true or false"));
+        assert!(hint("[]", "[\"chaos\"]").contains("something is in"));
+        for mutant in &found.mutants {
+            let hint = hint_in(mutant, Language::TypeScript);
+            for word in ["True", "False", "`not`", "dict", "and, or"] {
+                assert!(!hint.contains(word), "{mutant:?}: {hint}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_report_on_typescript_claims_no_more_than_what_ran() {
+        let found = crate::typescript::find::find_mutants(
+            "export const a = () => 1;\n",
+            Path::new("x.ts"),
+            &FindOptions::default(),
+        )
+        .unwrap();
+        let results = Results {
+            outcomes: (found.mutants.iter())
+                .map(|m| (m.id, Outcome::NotReached))
+                .collect(),
+            no_test_loads_file: true,
+            ..Results::default()
+        };
+        let report = Report::build(&Facts {
+            file: "src/x.ts".into(),
+            seconds: 1,
+            strings: false,
+            lines: None,
+            max_survivors: 20,
+            mutants: &found.mutants,
+            skipped: &[],
+            left_out: &[],
+            results: Some(&results),
+        });
+        let text = report.text();
+        assert!(
+            text.contains("not reached by the tests that ran\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("None of the tests that ran loads this file."),
+            "{text}"
+        );
+        assert!(!text.contains("pytest"), "{text}");
     }
 }

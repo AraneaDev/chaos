@@ -103,6 +103,14 @@ pub enum Failure {
         .names.join(", ")
     )]
     BrokenByChaos { names: Vec<String> },
+    /// As `BrokenByChaos`, for the switches in a TypeScript file.
+    #[error(
+        "These pass on the original file and fail on the copy Chaos has prepared: {}. A \
+         possible cause is that they look at the text of the file or of its functions, or \
+         build the file with a tool that does not take what Chaos has put in",
+        .names.join(", ")
+    )]
+    BrokenBySwitches { names: Vec<String> },
     #[error("The tests load another copy of the file: {}", .path.display())]
     OtherCopyLoaded { path: PathBuf },
     #[error("pytest cannot load the tests:\n{text}")]
@@ -115,6 +123,15 @@ pub enum Failure {
         finished: usize,
         total: usize,
     },
+    /// The same for a runner that does not tell how far it was.
+    #[error(
+        "The tests take too long for the time limit: after half of it, {runner} was still \
+         loading or running them"
+    )]
+    TooSlowFor { runner: &'static str },
+    /// The runner could not load the project or run its tests, as it says itself.
+    #[error("{text}")]
+    Runner { text: String },
     #[error("{} has changed since the audit started. Start it again", .path.display())]
     ProjectChanged { path: PathBuf },
     /// The next result could be the work of the mutant before it.
@@ -453,6 +470,11 @@ pub(crate) mod reason {
     pub const ALL_UNRELIABLE: &str = "all tests depend on other tests";
     pub const RINGS_LEFT_OUT: &str =
         "not reached by the tests that were run, and there was no time for the others";
+    pub const OTHER_CAUSE: &str = "its tests failed without reaching it";
+    pub const BUSY: &str =
+        "a test ran out of time while other programs kept the machine from running it";
+    pub const UNFINISHED: &str =
+        "not reached by the tests that work, and others failed before they could reach it";
     pub const NO_MEMORY: &str = "not enough memory";
     pub const TIME_UP: &str = "the time limit was reached";
 }

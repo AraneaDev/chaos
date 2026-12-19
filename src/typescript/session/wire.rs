@@ -31,7 +31,11 @@ pub(super) struct Live {
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Request<'a> {
-    First { files: Option<Vec<PathBuf>> },
+    First {
+        files: Option<Vec<PathBuf>>,
+        /// Which part this is, counted from 0, and of how many.
+        part: (usize, usize),
+    },
     Run(Run<'a>),
     Close(bool),
 }

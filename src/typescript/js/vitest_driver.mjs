@@ -197,8 +197,10 @@ async function choose(files) {
   const notes = [];
   const all = [];
   const left = new Map();
+  // Each can be a folder too.
+  const isIn = (file, asked) => file === asked || file.startsWith(asked + path.sep);
   for (const spec of await vitest.globTestSpecifications()) {
-    if (files && !files.includes(spec.moduleId)) continue;
+    if (files && !files.some((asked) => isIn(spec.moduleId, asked))) continue;
     if (POOLS.includes(spec.pool)) {
       all.push(spec);
       continue;
@@ -217,7 +219,7 @@ async function choose(files) {
     notes.push(`${count} test file${count === 1 ? "" : "s"}${where} left out: they ${what}.`);
   }
   for (const file of files ?? []) {
-    const known = all.some((spec) => spec.moduleId === file) || left.size > 0;
+    const known = all.some((spec) => isIn(spec.moduleId, file)) || left.size > 0;
     if (!known) notes.push(`vitest has no test file ${file}.`);
   }
   if (files) return { all, chosen: all, unsure: new Set(), notes };
@@ -437,12 +439,15 @@ function outside() {
 
 const PARTS = ["tests", "errors", "unhandled", "files", "lost"];
 
-async function firstRun({ files }) {
-  const { all, chosen, unsure, notes } = await choose(files);
+async function firstRun({ files, part: [number, count] }) {
+  const { all, chosen: every, unsure, notes } = await choose(files);
+  // Those that share a process have to stay together.
+  const isMine = (spec, at) => (isShared(spec.project) ? 0 : at % count) === number;
+  const chosen = every.filter(isMine);
   const job = { active: 0, loading: false, bail: 0 };
   const result = await run(chosen, job);
   // What loads it in this process can be a server that any test talks to.
-  const rest = all.filter((spec) => !chosen.includes(spec));
+  const rest = all.filter((spec) => !every.includes(spec)).filter(isMine);
   if (rest.length > 0 && result.outside.tokens.length > 0) {
     const more = await run(rest, job);
     for (const part of PARTS) result[part].push(...more[part]);
@@ -453,12 +458,12 @@ async function firstRun({ files }) {
   for (const { file } of result.lost) {
     notes.push(`The tests of ${file} are not used: their process ended before they did.`);
   }
-  const projects = new Set([vitest.getRootProject?.(), ...chosen.map((spec) => spec.project)]);
+  const projects = new Set([vitest.getRootProject?.(), ...every.map((spec) => spec.project)]);
   const globalSetup = [...projects].some((project) => project?.config.globalSetup?.length > 0);
   if (globalSetup) {
     notes.push(
-      "The project has a global setup, which runs once for many mutants. What a test changes " +
-        "there stays for the next mutant.",
+      "The project has a global setup. What a test changes in there could still be there for " +
+        "the next mutant, so each gets a new session of vitest, which takes longer.",
     );
   }
   return { ...result, others, globalSetup, notes };

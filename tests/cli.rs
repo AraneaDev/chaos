@@ -585,12 +585,13 @@ fn list_of_a_typescript_file_as_json_has_the_place_of_each_mutant() {
 }
 
 #[test]
-fn a_typescript_file_can_only_be_listed_so_far() {
+fn a_typescript_file_needs_a_runner_of_its_own() {
     let project = Project::priced();
+    project.write("package.json", "{}");
     project.write("price.ts", "export const a = 1;\n");
     let (code, out, err) = run(&project, &["audit", "price.ts"]);
     assert_eq!((code, out.as_str()), (1, ""));
-    assert!(err.contains("`chaos audit <file> --list`"), "{err}");
+    assert!(err.contains("vitest") && !err.contains("pytest"), "{err}");
     project.write("price.ts", "export const = 1;\n");
     let (code, _, err) = run(&project, &["audit", "price.ts", "--list"]);
     assert_eq!(code, 1);

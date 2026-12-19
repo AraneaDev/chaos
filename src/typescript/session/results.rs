@@ -178,6 +178,35 @@ pub struct Plan {
 }
 
 impl FirstRun {
+    /// The parts of a first run as one. `None` when there are none, or when the sessions do not
+    /// agree on what they have loaded themselves: then one can have left out a file that
+    /// another would have kept.
+    pub fn joined(parts: Vec<FirstRun>) -> Option<FirstRun> {
+        let mut parts = parts.into_iter();
+        let mut first = parts.next()?;
+        for part in parts {
+            if part.outside != first.outside {
+                return None;
+            }
+            first.tests.extend(part.tests);
+            first.files.extend(part.files);
+            first.errors.extend(part.errors);
+            first.unhandled.extend(part.unhandled);
+            first.global_setup |= part.global_setup;
+            for path in part.others {
+                if !first.others.contains(&path) {
+                    first.others.push(path);
+                }
+            }
+            for note in part.notes {
+                if !first.notes.contains(&note) {
+                    first.notes.push(note);
+                }
+            }
+        }
+        Some(first)
+    }
+
     /// Which tests decide about mutant `id`.
     pub fn plan(&self, id: u32) -> Plan {
         let from_start = self.outside.ids.contains(&id);

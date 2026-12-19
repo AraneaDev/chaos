@@ -5,14 +5,15 @@
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::find::{FindError, FindOptions, Found};
 use crate::mutant::{Mutant, Skipped};
-use crate::project::{Language, SetupError, locate, open_project};
+use crate::project::{Language, Project, SetupError, locate, open_project};
 use crate::python::compiler::Compiler;
-use crate::python::instrument::{DecodeError, decode_source, instrument, instrument_for};
+use crate::python::instrument::{DecodeError, LeftOut, decode_source, instrument, instrument_for};
 use crate::python::parse::NoStack;
 use crate::python::select::select_tests;
 use crate::report::{Facts, LineRange, Report};
 use crate::sandbox::Sandbox;
-use crate::schedule::{Context, Failure, Progress, test_mutants};
+use crate::schedule::{Context, Failure, Progress, Results, test_mutants};
+use crate::typescript::runner::{Runner, RunnerKind, find_runner};
 use crate::{python, typescript};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
@@ -76,7 +77,7 @@ pub enum AuditError {
     Decode { file: PathBuf, error: DecodeError },
     #[error("{}: {error}", .file.display())]
     Find { file: PathBuf, error: FindError },
-    #[error("{} is not Python. Chaos cannot test changes in TypeScript and JavaScript yet. `chaos audit <file> --list` prints them.", .0.display())]
+    #[error("The tests of {} run with jest. Chaos can only test changes with vitest so far. `chaos audit <file> --list` prints them. When the project has vitest too, set `runner = \"vitest\"` in chaos.toml.", .0.display())]
     OnlyListed(PathBuf),
     #[error("{0}")]
     NoStack(#[from] NoStack),
@@ -133,19 +134,13 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     let (source, found) =
         read_and_find(&location.file, language, &settings, request.lines.clone())?;
     let file = shown_name(&location.file, &location.root);
-    if language != Language::Python {
-        return Ok(Listing {
-            file,
-            mutants: found.mutants,
-            skipped: found.skipped,
-            left_out: Vec::new(),
-        });
-    }
     // Whether a mutant can be switched depends on the source alone, so writing the switches
     // in memory tells which ones an audit would leave out, without running anything.
-    let written = instrument(&source, &found.mutants, "list", Path::new("/"))?;
-    let reasons: HashMap<u32, &'static str> =
-        (written.left_out.iter().map(|l| (l.id, l.reason))).collect();
+    let left_out = match language {
+        Language::Python => instrument(&source, &found.mutants, "list", Path::new("/"))?.left_out,
+        Language::TypeScript => switch_in(&source, &location.file, &found, "list").left_out,
+    };
+    let reasons: HashMap<u32, &'static str> = left_out.iter().map(|l| (l.id, l.reason)).collect();
     let (mut mutants, mut left_out) = (Vec::new(), Vec::new());
     for mutant in found.mutants {
         match reasons.get(&mutant.id) {
@@ -158,6 +153,26 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
         mutants,
         skipped: found.skipped,
         left_out,
+    })
+}
+
+/// Writes the switches of a TypeScript file. When it can have none, every mutant is left out.
+fn switch_in(
+    source: &str,
+    file: &Path,
+    found: &Found,
+    token: &str,
+) -> typescript::instrument::Instrumented {
+    typescript::instrument::instrument(source, file, found, token).unwrap_or_else(|skipped| {
+        let mut unchanged = typescript::instrument::Instrumented::unchanged(source);
+        let mutants = found.mutants.iter().zip(skipped);
+        unchanged.left_out = mutants
+            .map(|(m, skipped)| LeftOut {
+                id: m.id,
+                reason: skipped.reason,
+            })
+            .collect();
+        unchanged
     })
 }
 
@@ -230,9 +245,7 @@ async fn audit_located(
     location: crate::project::Location,
     notes: &mut Vec<String>,
 ) -> Result<Report, AuditError> {
-    if location.language != Language::Python {
-        return Err(AuditError::OnlyListed(location.file));
-    }
+    let language = location.language;
     let mut settings = load_settings(&location.root)?;
     if let Some(strings) = request.strings {
         settings.strings = strings;
@@ -251,12 +264,7 @@ async fn audit_located(
     })
     .await??;
     notes.clone_from(&project.notes);
-    let (source, found) = read_and_find(
-        &project.file,
-        Language::Python,
-        &settings,
-        request.lines.clone(),
-    )?;
+    let (source, found) = read_and_find(&project.file, language, &settings, request.lines.clone())?;
     check(&stop)?;
 
     let shown = shown_name(&project.file, &project.root);
@@ -288,6 +296,10 @@ async fn audit_located(
         return Ok(report);
     }
 
+    let runner = match language {
+        Language::Python => None,
+        Language::TypeScript => Some(runner_for(&project, &settings, notes).await?),
+    };
     let sandbox = blocking({
         let project = project.clone();
         let exclude = settings.exclude.clone();
@@ -299,41 +311,22 @@ async fn audit_located(
     // caller prints anything, and a copy that stays is named in the result.
     let outcome = async {
         check(&stop)?;
-        let token = random_token();
-        let instrumented = blocking({
-            let (python, source) = (project.python.clone(), source.clone());
-            let (mutants, token) = (found.mutants.clone(), token.clone());
-            let runtime = sandbox.runtime_dir().to_path_buf();
-            move || {
-                let compiler = Compiler::start(&python, deadline);
-                instrument_for(compiler, &source, &mutants, &token, &runtime)
-            }
-        })
-        .await??;
-        let selection = blocking({
-            let project = project.clone();
-            let settings = settings.clone();
-            move || select_tests(&project, &settings)
-        })
-        .await??;
-        check(&stop)?;
-
-        let context = Context {
+        let steps = Steps {
             project: &project,
+            settings: &settings,
             sandbox: &sandbox,
             source: &source,
-            instrumented: &instrumented,
-            token: &token,
-            mutants: &found.mutants,
-            selection: &selection,
-            settings: &settings,
+            found: &found,
+            token: &random_token(),
             deadline,
-            machine: &crate::limits::Machine::now,
         };
-        let results = test_mutants(&context, stop, progress).await?;
+        let (results, left_out) = match &runner {
+            None => steps.python(stop, progress).await?,
+            Some(runner) => steps.typescript(runner, stop, progress, notes).await?,
+        };
         let report = Report::build(&facts!(
             Some(&results),
-            &instrumented.left_out,
+            &left_out,
             began.elapsed().as_secs()
         ));
         Ok::<Report, AuditError>(report)
@@ -352,6 +345,110 @@ async fn audit_located(
             folder,
         }),
         (Err(error), None) => Err(error),
+    }
+}
+
+/// The runner of a TypeScript project, with what the person should know about it.
+async fn runner_for(
+    project: &Project,
+    settings: &Settings,
+    notes: &mut Vec<String>,
+) -> Result<Runner, AuditError> {
+    let (opened, settings) = (project.clone(), settings.clone());
+    let runner = blocking(move || find_runner(&opened, &settings)).await??;
+    if runner.kind == RunnerKind::Jest {
+        return Err(AuditError::OnlyListed(project.file.clone()));
+    }
+    notes.extend(runner.notes.iter().cloned());
+    if typescript::workspace::is_part(&runner.package_root, &project.copy_root) {
+        let package = shown_name(&runner.package_root, &project.copy_root);
+        notes.push(format!(
+            "Only the tests of the package {package} ran. Those of other packages in the workspace did not, also when they use this file."
+        ));
+    }
+    Ok(runner)
+}
+
+/// The steps from the copy to the results, which differ by language.
+struct Steps<'a> {
+    project: &'a Project,
+    settings: &'a Settings,
+    sandbox: &'a Sandbox,
+    source: &'a str,
+    found: &'a Found,
+    token: &'a str,
+    deadline: Instant,
+}
+
+impl Steps<'_> {
+    async fn python(
+        self,
+        stop: CancellationToken,
+        progress: impl Fn(Progress),
+    ) -> Result<(Results, Vec<LeftOut>), AuditError> {
+        let deadline = self.deadline;
+        let instrumented = blocking({
+            let (python, source) = (self.project.python.clone(), self.source.to_string());
+            let (mutants, token) = (self.found.mutants.clone(), self.token.to_string());
+            let runtime = self.sandbox.runtime_dir().to_path_buf();
+            move || {
+                let compiler = Compiler::start(&python, deadline);
+                instrument_for(compiler, &source, &mutants, &token, &runtime)
+            }
+        })
+        .await??;
+        let selection = blocking({
+            let project = self.project.clone();
+            let settings = self.settings.clone();
+            move || select_tests(&project, &settings)
+        })
+        .await??;
+        check(&stop)?;
+
+        let context = Context {
+            project: self.project,
+            sandbox: self.sandbox,
+            source: self.source,
+            instrumented: &instrumented,
+            token: self.token,
+            mutants: &self.found.mutants,
+            selection: &selection,
+            settings: self.settings,
+            deadline,
+            machine: &crate::limits::Machine::now,
+        };
+        let results = test_mutants(&context, stop, progress).await?;
+        Ok((results, instrumented.left_out))
+    }
+
+    async fn typescript(
+        self,
+        runner: &Runner,
+        stop: CancellationToken,
+        progress: impl Fn(Progress),
+        notes: &mut Vec<String>,
+    ) -> Result<(Results, Vec<LeftOut>), AuditError> {
+        let instrumented = blocking({
+            let (source, file) = (self.source.to_string(), self.project.file.clone());
+            let (found, token) = (self.found.clone(), self.token.to_string());
+            move || switch_in(&source, &file, &found, &token)
+        })
+        .await?;
+        check(&stop)?;
+        let context = typescript::schedule::Context {
+            project: self.project,
+            runner,
+            sandbox: self.sandbox,
+            source: self.source,
+            instrumented: &instrumented,
+            token: self.token,
+            mutants: &self.found.mutants,
+            settings: self.settings,
+            deadline: self.deadline,
+            machine: &crate::limits::Machine::now,
+        };
+        let results = typescript::schedule::test_mutants(&context, stop, progress, notes).await?;
+        Ok((results, instrumented.left_out))
     }
 }
 

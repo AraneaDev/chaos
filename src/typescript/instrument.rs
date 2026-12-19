@@ -36,6 +36,16 @@ pub struct Instrumented {
 }
 
 impl Instrumented {
+    /// The file as it is in the project, with no mutant in it.
+    pub fn unchanged(source: &str) -> Instrumented {
+        Instrumented {
+            source: source.to_string(),
+            switched: Vec::new(),
+            left_out: Vec::new(),
+            checked_from: None,
+        }
+    }
+
     /// Whether a type checker still looks at `source`. TypeScript only reads `@ts-nocheck` in a
     /// line comment above all code, so a file that starts with code on its first line has no
     /// room for it without moving its lines.
@@ -58,7 +68,8 @@ const NO_TYPE_CHECK: &str = "// @ts-nocheck";
 const BOM: &str = "\u{feff}";
 
 const NO_THREAD: &str = "cannot start a thread with enough stack to read the file";
-const BREAKS_FILE: &str = "the file cannot be read with it";
+/// A fault of Chaos, since it only makes changes that should be valid.
+pub const BREAKS_FILE: &str = "the file cannot be read with it";
 const HAS_LINES: &str = "needs line ends that cannot be written another way";
 const TOO_DEEP: &str = "inside of too many other mutants";
 const CONSTRUCTOR: &str = "only a method with this name written out is the constructor";

@@ -20,6 +20,11 @@ pub(crate) fn around<'a>(start: &'a Path, boundary: &Path) -> Option<&'a Path> {
     Some(top.unwrap_or(package))
 }
 
+/// Whether `package` is one of the packages of a workspace below `boundary`, and not its top.
+pub(crate) fn is_part(package: &Path, boundary: &Path) -> bool {
+    around(package, boundary).is_some_and(|top| top != package && package.starts_with(top))
+}
+
 /// A file that cannot be read says nothing here. It may belong to something else.
 fn package_json(folder: &Path) -> Option<Value> {
     read_package_json(folder).ok().flatten()

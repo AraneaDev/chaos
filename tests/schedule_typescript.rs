@@ -1,0 +1,732 @@
+//! An audit of a TypeScript file, against real vitest 4 and 5.
+
+mod common;
+
+use chaos::config::{Settings, UserSettings};
+use chaos::find::FindOptions;
+use chaos::limits::Machine;
+use chaos::mutant::{Mutant, Outcome};
+use chaos::project::{Project, locate, open_project};
+use chaos::sandbox::Sandbox;
+use chaos::schedule::{Failure, Results};
+use chaos::typescript::find::find_mutants;
+use chaos::typescript::instrument::instrument;
+use chaos::typescript::runner::find_runner;
+use chaos::typescript::schedule::{Context, test_mutants};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio_util::sync::CancellationToken;
+
+const TOKEN: &str = "tok";
+const VERSIONS: [u32; 2] = [4, 5];
+/// The machine is shared with the person who works on it, and each audit has up to two workers.
+static AUDITS: Semaphore = Semaphore::const_new(1);
+
+const PRICE: &str = "\
+export function total(a: number, b: number) {
+  return a + b;
+}
+export function discount(amount: number) {
+  return amount > 100 ? amount - 10 : amount;
+}
+export function unused(a: number) {
+  return -a;
+}
+";
+/// The file that the projects of `cases.txt` are about.
+const OTHER_PRICE: &str = "\
+export const rate = 10 + 2;
+export function total(a: number, b: number) {
+  return a + b;
+}
+export function net(a: number) {
+  return a - 1;
+}
+";
+const TESTS: &str = r#"
+import { expect, test } from "vitest";
+import { discount, total } from "../src/price";
+test("total", () => { expect(total(1, 2)).toBe(3); });
+test("discount", () => { expect(discount(200)).toBe(190); expect(discount(50)).toBe(50); });
+"#;
+
+/// A project in a temporary folder, with room beside it for what tests keep outside of it.
+struct World {
+    tmp: TempDir,
+    repo: PathBuf,
+    /// Only these changes of `src/price.ts` are tested, as original and replacement.
+    only: Vec<(String, String)>,
+    settings: Settings,
+    notes: Vec<String>,
+    mutants: Vec<Mutant>,
+    _permit: SemaphorePermit<'static>,
+}
+
+impl World {
+    async fn new(major: u32, files: &[(&str, &str)]) -> World {
+        let permit = AUDITS.acquire().await.unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("c")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let repo = base.join("repo");
+        let usual = [
+            ("package.json", r#"{"type": "module"}"#),
+            ("src/price.ts", PRICE),
+        ];
+        for (name, text) in usual.iter().chain(files) {
+            let path = repo.join(name);
+            let text = text.replace("OUTSIDE", base.to_str().unwrap());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let packages = repo.join("node_modules");
+        fs::create_dir_all(&packages).unwrap();
+        for entry in fs::read_dir(common::vitest_modules(major)).unwrap() {
+            let entry = entry.unwrap();
+            symlink(entry.path(), packages.join(entry.file_name())).unwrap();
+        }
+        World {
+            tmp,
+            repo,
+            only: Vec::new(),
+            settings: Settings {
+                workers: Some(2),
+                ..Settings::default()
+            },
+            notes: Vec::new(),
+            mutants: Vec::new(),
+            _permit: permit,
+        }
+    }
+
+    fn base(&self) -> PathBuf {
+        self.tmp.path().canonicalize().unwrap()
+    }
+
+    fn only(mut self, changes: &[(&str, &str)]) -> World {
+        let owned = |(from, to): &(&str, &str)| (from.to_string(), to.to_string());
+        self.only = changes.iter().map(owned).collect();
+        self
+    }
+
+    fn open(&self) -> Project {
+        let user = UserSettings {
+            allowed_folders: vec![self.base()],
+            allow_project_commands: false,
+        };
+        let location = locate(&self.repo.join("src/price.ts"), &user).unwrap();
+        open_project(location, &self.settings, &user).unwrap()
+    }
+
+    async fn audit(&mut self) -> Result<Results, Failure> {
+        self.audit_until(&CancellationToken::new()).await
+    }
+
+    async fn audit_until(&mut self, stop: &CancellationToken) -> Result<Results, Failure> {
+        let project = self.open();
+        let runner = find_runner(&project, &self.settings).unwrap();
+        let sandbox = Sandbox::create_in(&project, &[], &self.base().join("cache")).unwrap();
+        let source = fs::read_to_string(&project.file).unwrap();
+        let mut found = find_mutants(&source, &project.file, &FindOptions::default()).unwrap();
+        if !self.only.is_empty() {
+            let change = |m: &Mutant| (m.original.clone(), m.replacement.clone());
+            found.mutants.retain(|m| self.only.contains(&change(m)));
+            let has =
+                |wanted: &(String, String)| found.mutants.iter().any(|m| change(m) == *wanted);
+            assert!(self.only.iter().all(has), "{found:#?}");
+        }
+        self.mutants = found.mutants.clone();
+        let instrumented = instrument(&source, &project.file, &found, TOKEN).unwrap();
+        let context = Context {
+            project: &project,
+            runner: &runner,
+            sandbox: &sandbox,
+            source: &source,
+            instrumented: &instrumented,
+            token: TOKEN,
+            mutants: &found.mutants,
+            settings: &self.settings,
+            deadline: Instant::now() + self.settings.time_limit,
+            machine: &Machine::now,
+        };
+        let results = test_mutants(&context, stop.clone(), |_| {}, &mut self.notes).await;
+        drop(sandbox);
+        let left = fs::read_dir(self.base().join("cache/chaos/sandboxes")).unwrap();
+        let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();
+        assert!(!left.iter().any(|path| path.is_dir()), "{left:?}");
+        let running = processes_in(&self.base());
+        assert!(running.is_empty(), "{running:?}");
+        results
+    }
+
+    fn outcome<'a>(&self, results: &'a Results, original: &str, replacement: &str) -> &'a Outcome {
+        let found =
+            (self.mutants.iter()).find(|m| m.original == original && m.replacement == replacement);
+        let found =
+            found.unwrap_or_else(|| panic!("{original} -> {replacement}: {:#?}", self.mutants));
+        &results.outcomes[&found.id]
+    }
+}
+
+/// The outcome as one letter, to compare many at once.
+fn letter(outcome: &Outcome) -> char {
+    match outcome {
+        Outcome::Killed { .. } => 'K',
+        Outcome::TimedOut => 'T',
+        Outcome::Survived { .. } => 'S',
+        Outcome::NotReached => 'N',
+        Outcome::NotMeasured { .. } => '?',
+        Outcome::NotRun { .. } => '-',
+    }
+}
+
+fn reason(outcome: &Outcome) -> &str {
+    match outcome {
+        Outcome::NotMeasured { reason } | Outcome::NotRun { reason } => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Processes that run in this folder or have it in their command.
+fn processes_in(base: &Path) -> Vec<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-eo", "pid=,args="])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let of_base = |line: &&str| line.contains(base.to_str().unwrap()) && !line.contains(" ps ");
+    text.lines().filter(of_base).map(str::to_string).collect()
+}
+
+/// Runs the program as a person would.
+fn chaos(world: &World, args: &[&str]) -> (i32, String, String) {
+    let base = world.base();
+    let config = base.join("cfg/chaos");
+    fs::create_dir_all(&config).unwrap();
+    let allowed = format!("allowed_folders = [{:?}]\n", base.display().to_string());
+    fs::write(config.join("config.toml"), allowed).unwrap();
+    let settings = world.repo.join("chaos.toml");
+    if !settings.exists() {
+        fs::write(settings, "workers = 2\n").unwrap();
+    }
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_chaos"))
+        .args(args)
+        .current_dir(&world.repo)
+        .env("XDG_CONFIG_HOME", base.join("cfg"))
+        .env("XDG_CACHE_HOME", base.join("cache"))
+        .output()
+        .unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let code = output.status.code().unwrap();
+    (code, text(&output.stdout), text(&output.stderr))
+}
+
+#[tokio::test]
+async fn an_audit_gives_a_full_report() {
+    for major in VERSIONS {
+        let world = World::new(major, &[("tests/price.test.ts", TESTS)]).await;
+        let (code, out, err) = chaos(&world, &["audit", "src/price.ts", "--json"]);
+        assert_eq!(code, 0, "{err}");
+        let json: Value = serde_json::from_str(&out).unwrap();
+        let number = |key: &str| json[key].as_u64().unwrap();
+        assert_eq!(number("not_reached"), 5, "{json}");
+        assert_eq!(json["not_scored"]["total"], 0, "{json}");
+        assert_eq!(json["test_files_used"], 1);
+        let survivors: Vec<_> = (json["survivors"].as_array().unwrap().iter())
+            .flat_map(|s| s["replacements"].as_array().unwrap())
+            .map(|text| text.as_str().unwrap())
+            .collect();
+        assert!(survivors.contains(&"amount >= 100"), "{survivors:?}");
+        assert!(!survivors.contains(&"a - b"), "{survivors:?}");
+        let found = number("killed") + number("survived") + number("not_reached");
+        assert_eq!(found, number("mutants"), "{json}");
+    }
+}
+
+#[tokio::test]
+async fn the_outcomes_do_not_depend_on_what_an_earlier_mutant_left() {
+    // `a - b` leaves a file in the project, which would make `clean` fail from then on.
+    let tests = r#"
+import { existsSync, writeFileSync } from "node:fs";
+import { expect, test } from "vitest";
+import { discount, total } from "../src/price";
+test("clean", () => { expect(existsSync("left.txt")).toBe(false); });
+test("total", () => { if (total(1, 2) !== 3) writeFileSync("left.txt", ""); });
+test("discount", () => { expect(discount(200)).toBe(190); });
+"#;
+    let world = World::new(5, &[("tests/price.test.ts", tests)]).await;
+    let mut world = world.only(&[
+        ("a + b", "a - b"),
+        ("amount > 100", "amount >= 100"),
+        ("amount - 10", "amount + 10"),
+    ]);
+    world.settings.workers = Some(1);
+    let results = world.audit().await.unwrap();
+    let of = |from, to| letter(world.outcome(&results, from, to));
+    assert_eq!(of("a + b", "a - b"), 'S');
+    assert_eq!(of("amount > 100", "amount >= 100"), 'S');
+    assert_eq!(of("amount - 10", "amount + 10"), 'K');
+    assert!(!world.repo.join("left.txt").exists());
+}
+
+#[tokio::test]
+async fn an_endless_loop_times_out_and_the_next_mutants_are_right() {
+    let source = "\
+export function count(n: number) {
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += 2;
+  return sum;
+}
+export function twice(a: number) {
+  return a * 2;
+}
+";
+    let tests = r#"
+import { expect, test } from "vitest";
+import { count, twice } from "../src/price";
+test("count", () => { expect(count(3)).toBe(6); });
+test("twice", () => { expect(twice(2)).toBeTypeOf("number"); });
+"#;
+    for major in VERSIONS {
+        let files = [("src/price.ts", source), ("tests/price.test.ts", tests)];
+        let mut world = World::new(major, &files).await.only(&[
+            ("i++", "i--"),
+            ("i < n", "i <= n"),
+            ("a * 2", "a / 2"),
+        ]);
+        world.settings.workers = Some(1);
+        let results = world.audit().await.unwrap();
+        let of = |from, to| letter(world.outcome(&results, from, to));
+        assert_eq!(of("i++", "i--"), 'T', "vitest {major}");
+        assert_eq!(of("i < n", "i <= n"), 'K', "vitest {major}");
+        assert_eq!(of("a * 2", "a / 2"), 'S', "vitest {major}");
+        assert!(!results.partial);
+    }
+}
+
+#[tokio::test]
+async fn a_test_that_fails_anyway_kills_nothing_and_is_named() {
+    let tests = format!(
+        "{TESTS}test('red', () => {{ expect(total(1, 1)).toBe(5); }});\n\
+         test('only red', async () => {{\n\
+           const {{ unused }} = await import('../src/price'); expect(unused(1)).toBe(5);\n}});\n"
+    );
+    let mut world = World::new(5, &[("tests/price.test.ts", &tests)]).await;
+    let results = world.audit().await.unwrap();
+    let of = |from, to| world.outcome(&results, from, to);
+    assert_eq!(letter(of("a + b", "a - b")), 'K');
+    assert_eq!(letter(of("amount > 100", "amount >= 100")), 'S');
+    // Only a test that cannot be used comes by here, so this is not "no test reaches it".
+    assert_eq!(letter(of("-a", "+a")), '?');
+    let notes = world.notes.join("\n");
+    assert!(notes.contains("red"), "{notes}");
+    assert!(notes.contains("fail without any change"), "{notes}");
+    assert_eq!(results.tests_used, 2);
+}
+
+#[tokio::test]
+async fn when_no_test_passes_there_is_an_error() {
+    let tests = r#"
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("red", () => { expect(total(1, 1)).toBe(5); });
+"#;
+    let mut world = World::new(5, &[("tests/price.test.ts", tests)]).await;
+    let Err(Failure::TestsFail { names, .. }) = world.audit().await else {
+        panic!("the tests fail");
+    };
+    assert!(names.iter().any(|name| name.contains("red")), "{names:?}");
+}
+
+#[tokio::test]
+async fn a_test_that_only_fails_with_the_switches_is_the_fault_of_chaos() {
+    let tests = format!(
+        "{TESTS}import {{ readFileSync }} from 'node:fs';\n\
+         test('source', () => {{\n\
+           expect(readFileSync('src/price.ts', 'utf8')).toContain('return a + b;');\n}});\n"
+    );
+    let mut world = World::new(5, &[("tests/price.test.ts", &tests)]).await;
+    let Err(Failure::BrokenBySwitches { names }) = world.audit().await else {
+        panic!("the switches change the text of the file");
+    };
+    assert!(names.len() == 1 && names[0].contains("source"), "{names:?}");
+}
+
+#[tokio::test]
+async fn a_test_that_fails_once_is_left_out() {
+    let tests = format!(
+        "{TESTS}import {{ existsSync, writeFileSync }} from 'node:fs';\n\
+         test('flaky', () => {{\n\
+           const ran = existsSync('OUTSIDE/ran'); writeFileSync('OUTSIDE/ran', '');\n\
+           expect(ran).toBe(true);\n}});\n"
+    );
+    let mut world = World::new(5, &[("tests/price.test.ts", &tests)]).await;
+    world.settings.workers = Some(1);
+    let results = world.audit().await.unwrap();
+    let unreliable = &results.unreliable_tests;
+    assert!(
+        unreliable.len() == 1 && unreliable[0].contains("flaky"),
+        "{unreliable:?}"
+    );
+    assert_eq!(letter(world.outcome(&results, "a + b", "a - b")), 'K');
+    assert_eq!(
+        letter(world.outcome(&results, "amount > 100", "amount >= 100")),
+        'S'
+    );
+}
+
+#[tokio::test]
+async fn what_a_mutant_breaks_outside_of_the_project_kills_no_other() {
+    // Once `a - b` has run, `shared` fails for good.
+    let tests = r#"
+import { existsSync, writeFileSync } from "node:fs";
+import { expect, test } from "vitest";
+import { discount, total } from "../src/price";
+test("shared", () => {
+  if (total(1, 2) !== 3) writeFileSync("OUTSIDE/broken", "");
+  discount(200);
+  expect(existsSync("OUTSIDE/broken")).toBe(false);
+});
+"#;
+    let world = World::new(5, &[("tests/price.test.ts", tests)]).await;
+    let mut world = world.only(&[
+        ("a + b", "a - b"),
+        ("amount > 100", "amount >= 100"),
+        ("amount - 10", "amount + 10"),
+    ]);
+    world.settings.workers = Some(1);
+    let results = world.audit().await.unwrap();
+    for (from, to) in [
+        ("amount > 100", "amount >= 100"),
+        ("amount - 10", "amount + 10"),
+    ] {
+        let outcome = world.outcome(&results, from, to);
+        assert_eq!(letter(outcome), '?', "{outcome:?}");
+    }
+}
+
+#[tokio::test]
+async fn tests_that_cannot_run_side_by_side_get_one_worker() {
+    let tests = format!(
+        "{TESTS}import net from 'node:net';\n\
+         test('port', async () => {{\n\
+           const server = net.createServer();\n\
+           await new Promise<void>((ok, no) => {{\n\
+             server.on('error', no); server.listen(45682, '127.0.0.1', ok); }});\n\
+           expect(discount(200)).toBe(190);\n\
+           await new Promise((ok) => setTimeout(ok, 1500));\n\
+           await new Promise((ok) => server.close(ok));\n}});\n"
+    );
+    let world = World::new(5, &[("tests/price.test.ts", &tests)]).await;
+    let mut world = world.only(&[("a + b", "a - b"), ("amount > 100", "amount >= 100")]);
+    let results = world.audit().await.unwrap();
+    assert_eq!(results.workers, 1);
+    assert!(results.one_worker_reason.is_some());
+    assert_eq!(letter(world.outcome(&results, "a + b", "a - b")), 'K');
+    assert_eq!(
+        letter(world.outcome(&results, "amount > 100", "amount >= 100")),
+        'S'
+    );
+}
+
+#[tokio::test]
+async fn what_there_was_no_time_for_is_not_run() {
+    let slow = format!(
+        "{TESTS}import {{ beforeEach }} from 'vitest';\n\
+         beforeEach(async () => {{ await new Promise((ok) => setTimeout(ok, 1200)); }});\n"
+    );
+    let mut world = World::new(5, &[("tests/price.test.ts", &slow)]).await;
+    world.settings.workers = Some(1);
+    world.settings.time_limit = Duration::from_secs(14);
+    let began = Instant::now();
+    let results = world.audit().await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(25));
+    assert!(results.partial);
+    let letters: String = results.outcomes.values().map(letter).collect();
+    assert_eq!(letters.len(), world.mutants.len());
+    assert!(letters.contains('-') && letters.contains('K'), "{letters}");
+    for outcome in results.outcomes.values() {
+        if letter(outcome) == '-' {
+            assert!(reason(outcome).contains("time limit"), "{outcome:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_audit_leaves_nothing() {
+    let slow = format!(
+        "{TESTS}test('slow', async () => {{\n\
+           discount(200); await new Promise((ok) => setTimeout(ok, 30000));\n}}, 60000);\n"
+    );
+    let mut world = World::new(5, &[("tests/price.test.ts", &slow)]).await;
+    let stop = CancellationToken::new();
+    let later = stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        later.cancel();
+    });
+    let began = Instant::now();
+    let results = world.audit_until(&stop).await;
+    assert!(matches!(results, Err(Failure::Cancelled)), "{results:?}");
+    assert!(began.elapsed() < Duration::from_secs(15));
+}
+
+#[tokio::test]
+async fn a_file_that_no_test_loads_is_not_reached() {
+    let tests =
+        "import { expect, test } from 'vitest';\ntest('a', () => { expect(1).toBe(1); });\n";
+    let mut world = World::new(5, &[("tests/a.test.ts", tests)]).await;
+    let results = world.audit().await.unwrap();
+    assert!(results.no_test_loads_file);
+    assert!(results.outcomes.values().all(|o| letter(o) == 'N'));
+}
+
+#[tokio::test]
+async fn tests_of_a_build_of_the_file_are_an_error() {
+    let tests = r#"
+import { expect, test } from "vitest";
+import { total } from "../lib/price.js";
+test("total", () => { expect(total(1, 2)).toBe(3); });
+"#;
+    let built = "export function total(a, b) {\n  return a + b;\n}\n";
+    let files = [("tests/a.test.ts", tests), ("lib/price.js", built)];
+    let mut world = World::new(5, &files).await;
+    let Err(Failure::OtherCopyLoaded { path }) = world.audit().await else {
+        panic!("the tests load the build");
+    };
+    assert!(path.ends_with("lib/price.js"), "{path:?}");
+}
+
+/// What plain vitest says about the mutants of `cases.txt`, with each typed into the file.
+const CASES: &str = "\
+spy_write KK
+json_spy K
+dynamic_other K
+dynamic_self KK
+file_fixture K
+memo K
+before_all_depends S
+names KKK
+global_setup_state S
+child_process K
+worker_thread K
+only_child K
+exit_forks KK
+close_fds_forks KK
+left_forks KKK
+exit_threads KK
+close_fds_threads KK
+left_threads KKK
+snap KK
+projects K
+shared SS
+in_source K
+late K
+after_all K
+fake_timers KK
+write_file_mock K
+order_flip KS
+order_flip2 KS
+stack KK
+stack2 KK
+mock_fs_shared KK
+mock_fs K
+spy_read_shared KK
+spy_restored K
+spy_beforeall K
+ways K
+after_off K
+flip KS
+flip_survive KKKK
+global_flag K
+only_require K
+only_actual K
+require_and_plain K
+fork KK
+spawn KK
+only_worker KK
+worker_in_threads K
+server_in_global_setup KS
+shuffle KS
+own_sequencer KS
+";
+
+#[tokio::test]
+async fn hard_cases_come_out_as_with_plain_vitest() {
+    let text = include_str!("projects/typescript/cases.txt");
+    let expected: HashMap<&str, &str> = (CASES.lines())
+        .filter_map(|line| line.split_once(' '))
+        .collect();
+    let only = std::env::var("CHAOS_CASES").ok();
+    let mut wrong = Vec::new();
+    for case in text.split("\n=== ").skip(1) {
+        let (name, rest) = case.split_once('\n').unwrap();
+        let chosen = |only: &String| only.split(',').any(|o| o == name);
+        if !only.as_ref().is_none_or(chosen) {
+            continue;
+        }
+        let Some(letters) = expected.get(name) else {
+            continue;
+        };
+        let (head, files) = rest.split_once("--- ").unwrap();
+        let long = format!("\n// {}\n", "x".repeat(3000));
+        let files = files.replace("\nLONG\n", &long).replace("PORT", "45683");
+        let mut all = vec![("src/price.ts", OTHER_PRICE)];
+        all.extend(files.split("\n--- ").map(|f| f.split_once('\n').unwrap()));
+        let changes: Vec<(&str, &str)> = (head.lines())
+            .filter_map(|line| line.strip_prefix("mutant: ")?.split_once(" => "))
+            .collect();
+        let mut world = World::new(5, &all).await.only(&changes);
+        let what = match world.audit().await {
+            Ok(results) => (changes.iter())
+                .map(|(from, to)| match world.outcome(&results, from, to) {
+                    Outcome::TimedOut => 'K',
+                    Outcome::NotReached => 'S',
+                    other => letter(other),
+                })
+                .collect(),
+            Err(failure) => format!("{failure:?}"),
+        };
+        if what != **letters {
+            wrong.push(format!("{name}: {what}, plain vitest says {letters}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn the_flags_of_the_command_work() {
+    let world = World::new(5, &[("tests/price.test.ts", TESTS)]).await;
+    let (code, out, err) = chaos(&world, &["audit", "src/price.ts", "--lines", "5-5"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("amount >= 100"), "{out}");
+    assert!(!out.contains("a - b") && !out.contains("pytest"), "{out}");
+    let few = [
+        "audit",
+        "src/price.ts",
+        "--lines",
+        "5",
+        "--max-survivors",
+        "1",
+    ];
+    let (code, out, err) = chaos(&world, &[&few[..], &["--json"]].concat());
+    assert_eq!(code, 0, "{err}");
+    let json: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["survivors"].as_array().unwrap().len(), 1, "{json}");
+    assert!(json["survivors_hidden"].as_u64().unwrap() > 0, "{json}");
+    let (code, _, err) = chaos(&world, &["audit", "src/price.ts", "--time-limit", "0"]);
+    assert_ne!(code, 0, "{err}");
+}
+
+#[tokio::test]
+async fn strings_are_changed_only_when_asked() {
+    let source = "export function name() {\n  return \"abc\";\n}\n";
+    let tests = "import { expect, test } from 'vitest';\nimport { name } from '../src/price';\n\
+                 test('name', () => { expect(name()).toBe('abc'); });\n";
+    let files = [("src/price.ts", source), ("tests/a.test.ts", tests)];
+    let world = World::new(5, &files).await;
+    let mut counts = Vec::new();
+    for more in [&[][..], &["--strings"]] {
+        let args = [&["audit", "src/price.ts", "--json"], more].concat();
+        let (code, out, err) = chaos(&world, &args);
+        assert_eq!(code, 0, "{err}");
+        let json: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["survived"], 0, "{json}");
+        counts.push(json["killed"].as_u64().unwrap());
+    }
+    assert!(counts[1] > counts[0], "{counts:?}");
+}
+
+#[tokio::test]
+async fn one_package_of_a_workspace_says_that_the_others_did_not_run() {
+    let files = [
+        (
+            "package.json",
+            r#"{"type": "module", "workspaces": ["packages/*"]}"#,
+        ),
+        (
+            "packages/a/package.json",
+            r#"{"name": "a", "type": "module", "devDependencies": {"vitest": "5"}}"#,
+        ),
+        ("packages/a/src/price.ts", PRICE),
+        ("packages/a/tests/price.test.ts", TESTS),
+        (
+            "packages/b/package.json",
+            r#"{"name": "b", "type": "module"}"#,
+        ),
+    ];
+    let world = World::new(5, &files).await;
+    let args = ["audit", "packages/a/src/price.ts", "--lines", "2", "--json"];
+    let (code, out, err) = chaos(&world, &args);
+    assert_eq!(code, 0, "{err}");
+    let json: Value = serde_json::from_str(&out).unwrap();
+    let notes = json["notes"].to_string();
+    assert!(
+        notes.contains("packages/a") && notes.contains("other packages"),
+        "{notes}"
+    );
+    assert!(json["killed"].as_u64().unwrap() > 0, "{json}");
+}
+
+#[tokio::test]
+async fn jest_is_refused_for_now() {
+    let world = World::new(5, &[("jest.config.js", "export default {};\n")]).await;
+    let packages = world.repo.join("node_modules");
+    fs::remove_dir_all(&packages).unwrap();
+    for (file, text) in [
+        (
+            "jest/package.json",
+            r#"{"name": "jest", "version": "30.0.0"}"#,
+        ),
+        ("jest/bin/jest.js", ""),
+    ] {
+        let path = packages.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let (code, out, err) = chaos(&world, &["audit", "src/price.ts"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("run with jest"), "{err}");
+    let (code, out, err) = chaos(&world, &["audit", "src/price.ts", "--list"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("a - b"), "{out}");
+}
+
+#[tokio::test]
+async fn the_workers_share_the_test_files() {
+    let of = |name: &str, call: &str| {
+        format!(
+            "import {{ expect, test }} from 'vitest';\nimport {{ {name} }} from '../src/price';\n\
+             test('{name}', () => {{ expect({name}({call})); }});\n\
+             test('{name} is right', () => {{ expect({name}({call})).toBe(3); }});\n"
+        )
+    };
+    let (total, discount, unused) = (of("total", "1, 2"), of("discount", "3"), of("unused", "-3"));
+    let files = [
+        ("tests/total.test.ts", &*total),
+        ("tests/discount.test.ts", &discount),
+        ("tests/unused.test.ts", &unused),
+    ];
+    for major in VERSIONS {
+        let mut world = World::new(major, &files).await;
+        let results = world.audit().await.unwrap();
+        assert_eq!((results.workers, results.files_used), (2, 3));
+        assert_eq!(results.tests_used, 6);
+        for (from, to, letter_of) in [
+            ("a + b", "a - b", 'K'),
+            ("-a", "a", 'K'),
+            ("amount > 100", "amount >= 100", 'S'),
+        ] {
+            let outcome = world.outcome(&results, from, to);
+            assert_eq!(letter(outcome), letter_of, "{from} -> {to}: {outcome:?}");
+        }
+    }
+}

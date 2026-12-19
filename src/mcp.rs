@@ -46,7 +46,7 @@ pub enum ServeError {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct AuditInput {
-    /// The Python file to audit, absolute or relative to the folder the server runs in.
+    /// The Python, TypeScript or JavaScript file to audit, absolute or relative to the folder the server runs in.
     file: String,
     /// Only change these lines. Both numbers start at 1, and `end` is not before `start`.
     lines: Option<Lines>,

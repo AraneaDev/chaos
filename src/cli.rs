@@ -16,7 +16,11 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
-#[command(name = "chaos", version, about = "Mutation testing for Python")]
+#[command(
+    name = "chaos",
+    version,
+    about = "Mutation testing for Python, TypeScript and JavaScript"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -24,7 +28,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Change one Python file in small ways and see whether the tests notice
+    /// Change one source file in small ways and see whether the tests notice
     Audit(AuditArgs),
     /// Serve the audit as an MCP tool over stdin and stdout
     Mcp,
@@ -32,7 +36,7 @@ enum Command {
 
 #[derive(clap::Args)]
 struct AuditArgs {
-    /// The Python file to audit, or with --list a TypeScript or JavaScript file
+    /// The Python, TypeScript or JavaScript file to audit
     file: PathBuf,
     /// Only mutate these lines, as 10-40 or 12
     #[arg(long, value_parser = parse_lines)]
