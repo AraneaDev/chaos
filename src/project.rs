@@ -5,6 +5,7 @@ pub mod git;
 
 use crate::config::{Settings, UserSettings};
 use crate::limits::stop_tree;
+use crate::typescript::workspace;
 use std::fs;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
@@ -340,39 +341,25 @@ pub(crate) fn locate_with(
     wide: &WideFolders,
 ) -> Result<Location, SetupError> {
     let (real, language) = real_source_file(file)?;
-    // Entries that cannot be resolved are dropped, so an empty or relative path can
-    // never match anything.
-    let allowed: Vec<PathBuf> = user
-        .allowed_folders
-        .iter()
-        .filter(|folder| folder.is_absolute())
-        .filter_map(|folder| folder.canonicalize().ok())
-        .filter(|folder| folder.is_dir())
-        .collect();
-    // Whole path parts, never text prefixes: /a/project-2 is not inside /a/project. The
-    // widest folder bounds the search, so adding a narrower one changes nothing.
-    let boundary = allowed
-        .iter()
-        .filter(|folder| real.starts_with(folder))
-        .min_by_key(|folder| folder.components().count())
-        .ok_or_else(|| {
-            if user.allowed_folders.is_empty() {
-                SetupError::NoAllowedFolder {
-                    file: real.clone(),
-                    config: crate::config::user_config_path()
-                        .map_or_else(|| USER_FILE.to_string(), |p| p.display().to_string()),
-                }
-            } else {
-                SetupError::OutsideAllowed {
-                    file: real.clone(),
-                    allowed: allowed
-                        .iter()
-                        .map(|f| f.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                }
+    let allowed = allowed_folders(user);
+    let boundary = widest_around(&allowed, &real).ok_or_else(|| {
+        if user.allowed_folders.is_empty() {
+            SetupError::NoAllowedFolder {
+                file: real.clone(),
+                config: crate::config::user_config_path()
+                    .map_or_else(|| USER_FILE.to_string(), |p| p.display().to_string()),
             }
-        })?;
+        } else {
+            SetupError::OutsideAllowed {
+                file: real.clone(),
+                allowed: allowed
+                    .iter()
+                    .map(|f| f.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }
+        }
+    })?;
     let file_dir = real.parent().unwrap_or(&real);
     let mut notes = vec![];
     let git =
@@ -470,6 +457,25 @@ pub(crate) fn locate_with(
     })
 }
 
+/// The folders that Chaos may use, as real paths. Entries that cannot be resolved are
+/// dropped, so an empty or relative path can never match anything.
+fn allowed_folders(user: &UserSettings) -> Vec<PathBuf> {
+    user.allowed_folders
+        .iter()
+        .filter(|folder| folder.is_absolute())
+        .filter_map(|folder| folder.canonicalize().ok())
+        .filter(|folder| folder.is_dir())
+        .collect()
+}
+
+/// The widest of the allowed folders that holds `path`. It bounds a search, so adding a
+/// narrower one changes nothing. Whole path parts count, never text prefixes: /a/project-2
+/// is not inside /a/project.
+fn widest_around<'a>(allowed: &'a [PathBuf], path: &Path) -> Option<&'a PathBuf> {
+    let around = allowed.iter().filter(|folder| path.starts_with(folder));
+    around.min_by_key(|folder| folder.components().count())
+}
+
 pub fn open_project(
     location: Location,
     settings: &Settings,
@@ -507,6 +513,9 @@ pub fn open_project_with(
         // only the project's own folder is copied then.
         location.copy_root = location.root.clone();
     }
+    if !location.in_git && location.language == Language::TypeScript {
+        widen_to_workspace(&mut location, user, &mut notes);
+    }
     Ok(Project {
         copy_root: location.copy_root,
         root: location.root,
@@ -517,6 +526,26 @@ pub fn open_project_with(
         plugins: info.plugins,
         notes,
     })
+}
+
+/// Outside git only the folder with the nearest `package.json` is copied, which is too
+/// little for a package of a workspace. No folder comes in that is not allowed.
+fn widen_to_workspace(location: &mut Location, user: &UserSettings, notes: &mut Vec<String>) {
+    let allowed = allowed_folders(user);
+    let wider = widest_around(&allowed, &location.root)
+        .and_then(|boundary| workspace::around(&location.root, boundary))
+        .filter(|folder| WideFolders::of_this_process().why(folder).is_none());
+    let Some(wider) = wider else {
+        return;
+    };
+    if location.copy_root.starts_with(wider) && location.copy_root != wider {
+        notes.push(format!(
+            "{} is copied, because {} is part of the workspace or package there.",
+            wider.display(),
+            location.root.display()
+        ));
+        location.copy_root = wider.to_path_buf();
+    }
 }
 
 /// Names the untracked nested repositories below the copy root in the notes. False when

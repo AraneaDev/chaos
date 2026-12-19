@@ -835,3 +835,75 @@ fn a_folder_of_another_user_is_wide() {
         Some("it belongs to another user")
     );
 }
+
+/// Opens `file` in a folder that is in no repository. `declared` is a file at its top and
+/// the text of it.
+fn open_in_workspace(declared: (&str, &str), file: &str) -> (Fixture, Project) {
+    let f = Fixture::new();
+    f.write("top/package.json", r#"{"name": "all"}"#);
+    f.write(&format!("top/{}", declared.0), declared.1);
+    f.write("top/packages/a/package.json", r#"{"name": "a"}"#);
+    f.write("top/other/b/package.json", r#"{"name": "b"}"#);
+    let file = f.write(&format!("top/{file}"), "");
+    let user = f.allow("top");
+    let location = locate(&file, &user).unwrap();
+    let project = open_project(location, &Settings::default(), &user).unwrap();
+    (f, project)
+}
+
+/// The packages of a workspace use each other and one `node_modules` at its top.
+#[test]
+fn outside_git_the_whole_workspace_is_copied() {
+    for declared in [
+        ("package.json", r#"{"workspaces": ["packages/*"]}"#),
+        (
+            "package.json",
+            r#"{"workspaces": {"packages": ["./packages/a/"]}}"#,
+        ),
+        ("package.json", r#"{"workspaces": ["**", "!other/**"]}"#),
+        (
+            "pnpm-workspace.yaml",
+            "packages:\n  # ours\n  - 'packages/*' # all\n\ncatalog:\n  - 'other/*'\n",
+        ),
+        (
+            "pnpm-workspace.yaml",
+            "a: 1\npackages: [\"x\", \"packages/**\"]\n",
+        ),
+    ] {
+        let (f, project) = open_in_workspace(declared, "packages/a/src/x.ts");
+        let top = f.base.join("top");
+        assert_eq!(project.copy_root, top, "{declared:?}");
+        assert_eq!(project.root, top.join("packages/a"));
+        let notes = project.notes.join("\n");
+        assert!(notes.contains("is part of the workspace"), "{notes}");
+        // Nothing widens for a package that the workspace does not name.
+        let (f, project) = open_in_workspace(declared, "other/b/x.ts");
+        assert_eq!(
+            project.copy_root,
+            f.base.join("top/other/b"),
+            "{declared:?}"
+        );
+        assert!(project.notes.is_empty(), "{:?}", project.notes);
+    }
+}
+
+#[test]
+fn a_workspace_outside_the_allowed_folders_is_not_copied() {
+    let f = Fixture::new();
+    f.write("top/package.json", r#"{"workspaces": ["packages/*"]}"#);
+    f.write("top/packages/a/package.json", r#"{"name": "a"}"#);
+    let file = f.write("top/packages/a/x.ts", "");
+    let user = f.allow("top/packages");
+    let location = locate(&file, &user).unwrap();
+    let project = open_project(location, &Settings::default(), &user).unwrap();
+    assert_eq!(project.copy_root, f.base.join("top/packages/a"));
+}
+
+/// A `package.json` that only sets the module type is no package, so the one above it is
+/// what has to be copied.
+#[test]
+fn outside_git_the_whole_package_is_copied() {
+    let declared = ("packages/a/src/package.json", r#"{"type": "module"}"#);
+    let (f, project) = open_in_workspace(declared, "packages/a/src/x.ts");
+    assert_eq!(project.copy_root, f.base.join("top/packages/a"));
+}
