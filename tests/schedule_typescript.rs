@@ -505,7 +505,8 @@ test("total", () => { expect(total(1, 2)).toBe(3); });
     assert!(path.ends_with("lib/price.js"), "{path:?}");
 }
 
-/// What plain vitest says about the mutants of `cases.txt`, with each typed into the file.
+/// What plain vitest says about the mutants of `cases.txt`, with each typed into the file: `K` when
+/// it fails and `S` when it passes. A name that is not in there is passed over.
 const CASES: &str = "\
 spy_write KK
 json_spy K
@@ -557,6 +558,21 @@ worker_in_threads K
 server_in_global_setup KS
 shuffle KS
 own_sequencer KS
+env_compare_top SK
+env_frozen SK
+env_child_prints_top S
+env_child_only_when_on K
+env_restore_after_each SS
+env_shared_base KK
+tinyexec_cli K
+shell_script K
+virtual_module K
+only_appears K
+mocks_folder K
+mocks_package K
+serializer_file K
+lazy_server K
+context_with_process K
 ";
 
 #[tokio::test]
