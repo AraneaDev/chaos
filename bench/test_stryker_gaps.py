@@ -131,16 +131,43 @@ class Gaps(unittest.TestCase):
 
     def test_what_chaos_fills_with_its_own_text_is_an_exception(self):
         for source, original, written in [
-            ("x = '';", "''", '"chaos"'),
-            ("x = ``;", "``", "`chaos`"),
-            ("x = [];", "[]", '["chaos"]'),
+            ("x = '';", "''", '"Changed the text!"'),
+            ("x = ``;", "``", "`Changed the text!`"),
+            ("x = [];", "[]", '["Changed the item"]'),
         ]:
             answer = self.compare(source, (original, written))
             self.assertEqual(answer["gaps"], [], source)
-            self.assertEqual(answer["counts"], {"exception: another text in what was empty": 1})
+            self.assertEqual(answer["counts"], {"exception: another text of the same shape in what was empty": 1})
             self.assertEqual(len(self.missing(source)), 1, source)
-        # Only for what was empty.
-        self.assertEqual(self.missing("x = 'a';", ("'a'", '"chaos"')), ['""'])
+            # Any other text could be noticed by code that does not notice that of Stryker.
+            for other in ["chaos", "Changed the text", "Changed the items", "Changed_the text!"]:
+                text = written.replace("Changed the text!", other).replace("Changed the item", other)
+                if text != written:
+                    self.assertEqual(len(self.missing(source, (original, text))), 1, text)
+        # Only for what was empty, and only at the same place.
+        self.assertEqual(self.missing("x = 'a';", ("'a'", '"Changed the text!"')), ['""'])
+        source = "x = ['', ''];"
+        first = change(source, "''", '"Changed the text!"')
+        self.assertEqual(len(self.missing(source, first)), 2)
+
+    def test_the_texts_are_those_of_chaos_and_have_the_shape_of_those_of_stryker(self):
+        with open(os.path.join(HERE, "stryker_gaps.mjs")) as opened:
+            pairs = re.findall(r"^const (TEXT|ITEM) = { stryker: '(.*)', chaos: '(.*)' }$", opened.read(), re.M)
+        with open(os.path.join(HERE, "../src/typescript/find/literals.rs")) as opened:
+            source = opened.read()
+        self.assertEqual([name for name, _, _ in pairs], ["TEXT", "ITEM"])
+        for name, theirs, ours in pairs:
+            self.assertIn(f'const {name}: &str = "{ours}";', source)
+            shape = [re.sub("[a-z]", "a", re.sub("[A-Z]", "A", text)) for text in (theirs, ours)]
+            self.assertEqual(shape[0], shape[1])
+
+    def test_the_name_of_an_export_is_an_exception_and_no_other_text_is(self):
+        kind = "exception: the name of an export, with which Stryker stops on the whole file"
+        answer = self.compare("const a = 1; export { a as 'b' };")
+        self.assertEqual(answer["counts"], {kind: 1})
+        self.assertEqual(answer["gaps"], [])
+        for source in ["const a = 'b'; export { a };", "export const a = 'b';", "export default f('b');"]:
+            self.assertEqual(self.missing(source), ['""'], source)
 
     def test_what_chaos_says_it_leaves_out_is_counted_by_its_reason(self):
         source = "x = a + b;"

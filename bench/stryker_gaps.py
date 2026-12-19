@@ -12,10 +12,15 @@ written into the file, and the trees are compared without places, brackets, comm
 A change of Stryker that Chaos does not make is printed, with what Chaos makes at that place,
 unless it changes nothing, does not compile, or is one of these:
 
-- An exception. There is one, `another text in what was empty`: Stryker fills an empty text or
-  array with "Stryker was here" and Chaos with "chaos". It only holds where Chaos makes the same
-  change with its own text. No code knows either text, so a test that lives with the one lives
-  with the other, unless it looks at how long the text is or at the spaces in it.
+- An exception, of which there are two.
+  `another text of the same shape in what was empty`: Stryker fills an empty text with "Stryker
+  was here!" and Chaos with "Changed the text!", and an empty array with one text in the same
+  way. It only holds where Chaos makes the same change with exactly that text. The two are as
+  long as each other, with the spaces, the capital and the `!` in the same places, so only code
+  that looks for certain letters can tell them apart.
+  `the name of an export, with which Stryker stops on the whole file`: the instrumenter lists
+  `export { a as "" }` for `export { a as "b" }`, but no run of Stryker gets to it. It says that
+  it could not place the mutant and stops.
 - What Chaos lists itself as left out or skipped, with its reason. An audit counts those and
   does not call them caught.
 

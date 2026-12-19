@@ -7,6 +7,7 @@
 mod one_line;
 mod places;
 
+use super::find::EMPTY_ARROW;
 use super::parse::{STACK_BYTES, parse};
 use crate::find::Found;
 use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
@@ -17,7 +18,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::Visit;
 use oxc_span::{GetSpan, Span as Range};
-use places::{Part, Places};
+use places::{Name, Part, Places};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -83,6 +84,7 @@ const HAS_LINES: &str = "needs line ends that cannot be written another way";
 const TOO_DEEP: &str = "inside of too many other mutants";
 const CONSTRUCTOR: &str = "only a method with this name written out is the constructor";
 const CASE_DECLARES: &str = "the case declares something that cannot be skipped";
+const LOSES_NAME: &str = "the function gets its name from a key that is worked out";
 const NOT_FOUND: &str = "not in the source";
 
 /// How many switches go around each other. Node reads calls nested about 600 deep when each has
@@ -405,6 +407,22 @@ fn plan(
     let edits = match m.place {
         Place::Expression => {
             let around = *places.around.get(&m.span).ok_or(NOT_FOUND)?;
+            match places.named.get(&around) {
+                Some(Name::Unknown) => return Err(LOSES_NAME),
+                // The whole property, so that the key is worked out once.
+                Some(Name::Computed { key, property }) => {
+                    let key = one_line(&source[key.start..key.end], path).ok_or(HAS_LINES)?;
+                    let code = one_line(m.code(), path).ok_or(HAS_LINES)?;
+                    let open = format!("...({on}?{{[{key}]:{code}}}:{{");
+                    return Ok(Plan::Edits(vec![edit(
+                        *property,
+                        Layer::Expression,
+                        open,
+                        "})",
+                    )]));
+                }
+                Some(Name::Known(_)) | None => {}
+            }
             let brackets = needs_brackets(m.code(), path).ok_or(BREAKS_FILE)?;
             let code = one_line(m.code(), path).ok_or(HAS_LINES)?;
             let code = if around == m.span {
@@ -558,7 +576,11 @@ fn edits_of(
     for ((start, end), codes) in &switches {
         let (start, end) = (*start, *end);
         let span = Span { start, end };
-        edits.push(switch(span, codes, names));
+        let name = match places.named.get(&span) {
+            Some(Name::Known(name)) => Some(name.as_str()),
+            _ => None,
+        };
+        edits.push(switch(span, codes, names, name));
         for apart in places.statements.get(&span).into_iter().flatten() {
             let key = (apart.span.start, apart.span.end);
             let (before, after) = statements.entry(key).or_default();
@@ -580,7 +602,14 @@ fn edits_of(
 /// One question about all mutants of an expression, so code without an active mutant asks once
 /// in each place. The original comes last, so that nothing has to be written after it that a
 /// reader could take for the type of an arrow function.
-fn switch(span: Span, codes: &[(u32, &str)], names: &Names) -> Edit {
+///
+/// A function that stands right behind `a =` is called `a`, and one in a switch is not. So it
+/// gets its `name` as the value of a property instead.
+fn switch(span: Span, codes: &[(u32, &str)], names: &Names, name: Option<&str>) -> Edit {
+    let (before, after) = match name {
+        Some(name) => (format!("({{[{name}]:("), format!(")}})[{name}]")),
+        None => (String::new(), String::new()),
+    };
     let ids: Vec<u32> = codes.iter().map(|(id, _)| *id).collect();
     let mut open = format!("({}?", names.any(&ids));
     for (index, (id, code)) in codes.iter().enumerate() {
@@ -589,16 +618,18 @@ fn switch(span: Span, codes: &[(u32, &str)], names: &Names) -> Edit {
         }
         match *code {
             "true" | "false" | "undefined" => open.push_str(code),
+            EMPTY_ARROW => open.push_str(&format!("{before}({code}){after}")),
             code => open.push_str(&format!("({code})")),
         }
         open.push(':');
     }
+    open.push_str(&before);
     open.push('(');
     Edit {
         span,
         layer: Layer::Expression,
         open,
-        close: "))".to_string(),
+        close: format!("){after})"),
     }
 }
 

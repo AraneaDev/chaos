@@ -280,3 +280,37 @@ fn mutants_of_another_file_are_all_left_out() {
     assert_eq!(refused.len(), other.mutants.len());
     assert_eq!(refused[0].reason, BREAKS_FILE);
 }
+
+/// As a compiler for another language writes it, on one line. The shifts in it were taken for
+/// JSX, and the file for one that is nested too deep with its switches. It was then read once
+/// for each change.
+#[test]
+fn every_change_of_compiled_code_has_a_switch() {
+    let source = |functions: usize| -> String {
+        let step = "if((d[(a<<2)+c>>2]|0)==(b|0)){c=b<<3;d[c<<1>>1]=a-1|0}else b=b+(c<<a)|0;";
+        (0..functions)
+            .map(|n| format!("function f{n}(a,b,c,d){{{}return b|0}}", step.repeat(10)))
+            .collect()
+    };
+    let time = |functions: usize| {
+        let source = source(functions);
+        let found = found(&source, "a.js");
+        let start = std::time::Instant::now();
+        let made = made_from(&source, "a.js", &found);
+        assert_eq!(made.left_out, []);
+        assert!(made.switched.len() > functions * 500);
+        start.elapsed()
+    };
+    let (small, large) = (time(4), time(32));
+    assert!(large < small * 24, "{small:?} {large:?}");
+}
+
+#[test]
+fn a_function_that_would_lose_its_name_has_no_switch() {
+    assert_eq!(reasons("class A { [b] = (c) => c; }"), [LOSES_NAME]);
+    assert_eq!(
+        reasons("class A { static [b()] = async () => c; }"),
+        [LOSES_NAME]
+    );
+    assert!(reasons("class A { b = (c) => c; ['d'] = (e) => e; [1] = (f) => f; }").is_empty());
+}

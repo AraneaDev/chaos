@@ -38,6 +38,17 @@ pub(super) enum Part {
     Fixed,
 }
 
+/// The name that a function or class without one gets from where it stands.
+#[derive(Debug, Clone)]
+pub(super) enum Name {
+    /// As it is written between the brackets of a key.
+    Known(String),
+    /// That of a property of an object, whose key is worked out.
+    Computed { key: Span, property: Span },
+    /// The same for a field of a class.
+    Unknown,
+}
+
 pub(super) struct Places<'a> {
     source: &'a str,
     comments: &'a [Comment],
@@ -50,6 +61,7 @@ pub(super) struct Places<'a> {
     /// Where the test of a `for` without one goes.
     pub for_tests: HashMap<Span, usize>,
     pub constructors: HashSet<Span>,
+    pub named: HashMap<Span, Name>,
     pub cases: HashMap<Span, Case>,
     /// Code that a build tool reads as it is written, with the reason to leave it alone.
     read: Vec<(Span, &'static str)>,
@@ -92,6 +104,7 @@ impl<'a> Places<'a> {
             statements: HashMap::new(),
             for_tests: HashMap::new(),
             constructors: HashSet::new(),
+            named: HashMap::new(),
             cases: HashMap::new(),
             read: Vec::new(),
             mocks: Mocks::default(),
@@ -137,6 +150,97 @@ impl<'a> Places<'a> {
         (self.read.iter())
             .find(|(read, _)| read.start <= span.start && span.end <= read.end)
             .map(|(_, reason)| *reason)
+    }
+
+    /// Notes the name that `value` gets, for all that a switch can go around.
+    fn name(&mut self, value: &Expression<'_>, name: Option<Name>) {
+        let Some(name) = name.filter(|_| takes_name(value)) else {
+            return;
+        };
+        let mut value = value;
+        loop {
+            self.named.insert(span_of(value.span()), name.clone());
+            value = match value {
+                Expression::ParenthesizedExpression(node) => &node.expression,
+                Expression::TSAsExpression(node) => &node.expression,
+                Expression::TSSatisfiesExpression(node) => &node.expression,
+                Expression::TSNonNullExpression(node) => &node.expression,
+                Expression::TSTypeAssertion(node) => &node.expression,
+                Expression::TSInstantiationExpression(node) => &node.expression,
+                _ => return,
+            };
+        }
+    }
+
+    fn names(&mut self, kind: AstKind<'_>) {
+        let pattern =
+            |pattern: &BindingPattern<'_>| pattern.get_identifier_name().map(|name| known(&name));
+        match kind {
+            AstKind::VariableDeclarator(node) => {
+                if let Some(value) = &node.init {
+                    self.name(value, pattern(&node.id));
+                }
+            }
+            AstKind::FormalParameter(node) => {
+                if let Some(value) = &node.initializer {
+                    self.name(value, pattern(&node.pattern));
+                }
+            }
+            AstKind::AssignmentPattern(node) => self.name(&node.right, pattern(&node.left)),
+            AstKind::AssignmentExpression(node) => {
+                // Not for `(a) = ..`, and not for an operator that works something out.
+                let bare = !self.source[node.span.start as usize..].starts_with('(');
+                let gives = node.operator.is_assign() || node.operator.is_logical();
+                if let AssignmentTarget::AssignmentTargetIdentifier(name) = &node.left
+                    && bare
+                    && gives
+                {
+                    self.name(&node.right, Some(known(&name.name)));
+                }
+            }
+            AstKind::AssignmentTargetWithDefault(node) => {
+                if let AssignmentTarget::AssignmentTargetIdentifier(name) = &node.binding {
+                    self.name(&node.init, Some(known(&name.name)));
+                }
+            }
+            AstKind::AssignmentTargetPropertyIdentifier(node) => {
+                if let Some(value) = &node.init {
+                    self.name(value, Some(known(&node.binding.name)));
+                }
+            }
+            AstKind::ObjectProperty(node) => {
+                let name = match key_name(&node.key) {
+                    // This sets the prototype, and names nothing.
+                    Some(Name::Known(name))
+                        if name == "\"__proto__\"" && node.key.as_expression().is_none() =>
+                    {
+                        None
+                    }
+                    None => Some(Name::Computed {
+                        key: span_of(node.key.span()),
+                        property: span_of(node.span),
+                    }),
+                    name => name,
+                };
+                self.name(&node.value, name);
+            }
+            AstKind::PropertyDefinition(node) => {
+                if let Some(value) = &node.value {
+                    self.name(value, key_name(&node.key).or(Some(Name::Unknown)));
+                }
+            }
+            AstKind::AccessorProperty(node) => {
+                if let Some(value) = &node.value {
+                    self.name(value, key_name(&node.key).or(Some(Name::Unknown)));
+                }
+            }
+            AstKind::ExportDefaultDeclaration(node) => {
+                if let Some(value) = node.declaration.as_expression() {
+                    self.name(value, Some(known("default")));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn parts(&self, statements: &[Statement<'_>]) -> Vec<Part> {
@@ -333,6 +437,7 @@ impl<'a> Visit<'a> for Places<'a> {
             self.place(span);
         }
         self.read.extend(read_by_tools(kind, &self.mocks));
+        self.names(kind);
         match kind {
             AstKind::Program(node) => {
                 self.comments = &node.comments;
@@ -389,6 +494,27 @@ fn instead_of_value(pattern: &BindingPattern<'_>) -> Option<&'static str> {
             .all(|element| element.as_binding_pattern().is_none_or(is_name))
             .then_some("[]"),
         _ => None,
+    }
+}
+
+fn known(name: &str) -> Name {
+    Name::Known(serde_json::to_string(name).expect("a text can be written as JSON"))
+}
+
+/// The name that a key gives, when that is known without running the code.
+fn key_name(key: &PropertyKey<'_>) -> Option<Name> {
+    let written = |raw: Option<&str>| raw.map(|raw| Name::Known(raw.to_string()));
+    match key {
+        PropertyKey::StaticIdentifier(name) => Some(known(&name.name)),
+        PropertyKey::PrivateIdentifier(name) => Some(known(&format!("#{}", name.name))),
+        PropertyKey::StaticStringLiteral(text) => text.value.as_str().map(known),
+        PropertyKey::StaticNumericLiteral(number) => written(number.raw.as_deref()),
+        PropertyKey::StaticBigIntLiteral(number) => written(number.raw.as_deref()),
+        key => match key.as_expression()?.without_parentheses() {
+            Expression::StringLiteral(text) => text.value.as_str().map(known),
+            Expression::NumericLiteral(number) => written(number.raw.as_deref()),
+            _ => None,
+        },
     }
 }
 

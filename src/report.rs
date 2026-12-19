@@ -1596,7 +1596,7 @@ Survived, worst first (10 of 10 places):
         assert!(hint("b.some((x) => x)", "b.every((x) => x)").contains("this call"));
         assert!(hint("!a", "a").contains("`!` is left out"));
         assert!(hint("true", "false").contains("true or false"));
-        assert!(hint("[]", "[\"chaos\"]").contains("something is in"));
+        assert!(hint("[]", "[\"Changed the item\"]").contains("something is in"));
         for mutant in &found.mutants {
             let hint = hint_in(mutant, Language::TypeScript);
             for word in ["True", "False", "`not`", "dict", "and, or"] {

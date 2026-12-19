@@ -11,6 +11,7 @@
 // compared as trees, without places, brackets, comments and types. Only the statement of the
 // file that has the change in it is compared, since the rest is the same.
 
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import readline from 'node:readline'
 import { pathToFileURL } from 'node:url'
@@ -25,8 +26,10 @@ const babel = await load('@babel/parser/lib/index.js')
 const printer = await load('@babel/generator/lib/index.js')
 const generate = printer.default?.default ?? printer.default ?? printer.generate
 
-const STRYKER_TEXT = /^Stryker was here!?$/
-const CHAOS_TEXT = 'chaos'
+// What each tool puts into an empty text and into an empty array. As in
+// src/typescript/find/literals.rs, which a test compares.
+const TEXT = { stryker: 'Stryker was here!', chaos: 'Changed the text!' }
+const ITEM = { stryker: 'Stryker was here', chaos: 'Changed the item' }
 // As in src/typescript/instrument.rs, which a test compares: a fault of Chaos, no exception.
 const BREAKS_FILE = 'the file cannot be read with it'
 
@@ -179,11 +182,12 @@ function checkRegex(node) {
   }
 }
 
-/** The program `text` as `canonical` gives it, or null when it does not compile. */
+/** A hash of the program `text` as `canonical` gives it, or null when it does not compile. One
+ * long function can have thousands of changes, and the texts themselves do not fit in memory. */
 function program(text, name) {
   try {
     // With something in front of it a text at the start is no directive.
-    return canonical(parse(`;${text}`, name))
+    return createHash('sha256').update(canonical(parse(`;${text}`, name))).digest('base64')
   } catch (error) {
     if (error instanceof NotValid || error.code === 'BABEL_PARSER_SYNTAX_ERROR') return null
     throw error
@@ -343,16 +347,17 @@ function offsets(source) {
 /** The same change with the text that Chaos puts into what was empty, or null. */
 function withOwnText(replacement) {
   const own = structuredClone(replacement)
-  const [first, ...others] = own.type === 'ArrayExpression' ? own.elements : [own]
-  if (others.length || !first) return null
-  if (first.type === 'StringLiteral' && STRYKER_TEXT.test(first.value)) {
-    first.value = CHAOS_TEXT
-    delete first.extra
+  if (own.type === 'ArrayExpression') {
+    const [item, ...others] = own.elements
+    if (others.length || item?.type !== 'StringLiteral' || item.value !== ITEM.stryker) return null
+    own.elements = [{ type: 'StringLiteral', value: ITEM.chaos }]
     return own
   }
-  const part = first.type === 'TemplateLiteral' && first.quasis[0]
-  if (part && STRYKER_TEXT.test(part.value.raw)) {
-    part.value = { raw: CHAOS_TEXT, cooked: CHAOS_TEXT }
+  if (own.type === 'StringLiteral' && own.value === TEXT.stryker) {
+    return { type: 'StringLiteral', value: TEXT.chaos }
+  }
+  if (own.type === 'TemplateLiteral' && own.quasis.length === 1 && own.quasis[0].value.raw === TEXT.stryker) {
+    own.quasis[0].value = { raw: TEXT.chaos, cooked: TEXT.chaos }
     return own
   }
   return null
@@ -361,7 +366,11 @@ function withOwnText(replacement) {
 function exception(file, part, mutant, node) {
   const own = withOwnText(mutant.replacement)
   if (own && part.made.has(file.replaced(part, node, own))) {
-    return 'another text in what was empty'
+    return 'another text of the same shape in what was empty'
+  }
+  const parent = file.places.get(keyOf(mutant.original))?.parent
+  if (parent?.type === 'ExportSpecifier' && node.type === 'StringLiteral') {
+    return 'the name of an export, with which Stryker stops on the whole file'
   }
   return null
 }

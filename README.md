@@ -169,18 +169,18 @@ Chaos tests changes in TypeScript and JavaScript with the vitest of the project.
 | `condition` | Every test, comparison and `&&`, `\|\|` or `??` into `true` and `false`. The test of a loop only becomes `false`, and `for (;;)` becomes `for (;false;)`. |
 | `boolean`, `number` | As for Python. |
 | `sign` | Each of `-a`, `+a` and `~a` into the other two and into `a`. |
-| `return` | A returned value into `undefined`, also in `() => a`. |
+| `return` | A returned value into `undefined`, also in `() => a`. Such a function with parameters or an `async` also becomes `() => undefined` as a whole. |
 | `call` | A statement that is only a call, or `throw new A()`, goes away. Any other call becomes `undefined`, except `super()` and `import()`. `trim`, `slice`, `sort`, `reverse`, `filter`, `charAt`, `substr` and `substring` are also replaced by what they are called on. |
 | `block` | Every block with code becomes `{}`, except a constructor that has to call `super` first. |
 | `branch` | A `case` loses its statements, and `break` and `continue` into each other in a loop. |
 | `collection` | `[a]` into `[]`, `{ a }` into `{}`, `[]` into an array with one text, and `Array(...)` with its arguments taken away or, without any, one put in. |
-| `chain` | `a?.b`, `a?.[b]` and `a?.()` without the `?.`. |
+| `chain` | `a?.b`, `a?.[b]` and `a?.()` without the `?.`. `(a?.b)?.c` becomes both `(a?.b).c` and `a?.b.c`. |
 | `regex` | In a literal and in the text given to `RegExp`: an anchor or a quantifier goes away (an anchor that is an alternative by itself also goes with its alternative), a class, `\d`, `\w`, `\s`, `\b`, `\v` or `\p{..}` is negated and back, and a look ahead or behind into its opposite. |
 | `string` | A text or template into an empty one, and an empty one into a filled one, also when it names a method of a class. Off by default, as for Python. |
 
 Some changes are left out of a test run, each with its reason, because a build tool reads that code before it runs: the arguments of `import.meta.glob`, of `new URL(.., import.meta.url)` and of a worker made with one, and `vi.mock`, `vi.hoisted` and `jest.mock` with what is in them.
 
-`bench/stryker_gaps.py` compares this with the changes that Stryker 10.2 makes to any file and prints what is missing. Where Chaos fills an empty text or array, it uses another text than Stryker, which does not count as missing.
+`bench/stryker_gaps.py` compares this with the changes that Stryker 10.2 makes to any file and prints what is missing. Where Chaos fills an empty text or array, it uses another text than Stryker of the same length and with the same spaces, which does not count as missing.
 
 An emptied block or `case` still declares its names. So where the code after it uses a `var` from that block, it finds `undefined` and not an error, and a name from an emptied `case` hides one with the same name outside the `switch`. Such a change can survive where the same edit by hand would fail.
 
