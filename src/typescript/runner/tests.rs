@@ -291,6 +291,15 @@ fn a_missing_runner_is_named() {
     assert!(text.starts_with("jest is not installed"), "{text}");
 }
 
+/// A move from jest to vitest can leave the config of jest behind.
+#[test]
+fn a_config_of_a_runner_that_is_gone_says_nothing() {
+    let f = Fixture::new();
+    f.install("repo", "vitest", VITEST);
+    f.write("repo/packages/a/jest.config.js", "");
+    assert_eq!(f.find().unwrap().kind, RunnerKind::Vitest);
+}
+
 #[test]
 fn plug_and_play_is_refused() {
     let f = Fixture::new();

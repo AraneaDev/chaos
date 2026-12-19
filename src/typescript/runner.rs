@@ -426,7 +426,8 @@ fn choose<'a>(
         };
         let mut named = wanted(package.named_by_script());
         if named.len() != 1 {
-            let configs = wanted(package.named_by_config());
+            let mut configs = wanted(package.named_by_config());
+            configs.retain(|kind| installed(project, package, *kind).is_some());
             if named.is_empty() || configs.len() == 1 {
                 named = configs;
             }
