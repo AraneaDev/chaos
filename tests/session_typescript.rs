@@ -103,6 +103,11 @@ impl World {
         Session::start(p, r, s, &self.instrumented, options, &stop).await
     }
 
+    /// As Chaos does before each job.
+    fn put_back(&self) {
+        self.sandbox.states().put_back_loaded().unwrap();
+    }
+
     async fn start(&self) -> (Session, FirstRun) {
         let mut session = self.open(Options::default()).await.unwrap();
         let stop = CancellationToken::new();
@@ -1109,10 +1114,12 @@ async fn decide(
     if !plan.from_start {
         let mut is_killed = false;
         for tests in [&plan.reaching, &plan.whole] {
+            world.put_back();
             let end = session.run(Some(id), tests, limit, &stop).await;
             match verdict(&end, false, what) {
                 Verdict::Killed => {
                     // These tests may fail on their own.
+                    world.put_back();
                     let off = session.run(None, tests, limit, &stop).await;
                     if verdict(&off, true, what) == Verdict::Survived {
                         is_killed = true;
@@ -1132,6 +1139,7 @@ async fn decide(
         }
     }
     // What an earlier mutant has changed in the global setup is not there in a new session.
+    world.put_back();
     let mut fresh = world.open(options).await.unwrap();
     fresh.know(first);
     let end = fresh.run(Some(id), &plan.whole, limit, &stop).await;
@@ -1144,6 +1152,7 @@ async fn shared_first_run(world: &World) -> Option<FirstRun> {
     let mut parts = Vec::new();
     let mut list = None;
     for number in 0..2 {
+        world.put_back();
         let mut session = world.open(Options::default()).await.unwrap();
         let stop = CancellationToken::new();
         if list.is_none() {
@@ -1176,7 +1185,10 @@ async fn compare_with_plain(major: u32) {
         let what = format!("vitest {major}, {}", case.name);
         let red = plain_fails(&world, &case, &files, None).await;
         let mut session = world.open(Options::default()).await.unwrap();
-        let first = match session.first_run(None, &CancellationToken::new()).await {
+        let stop = CancellationToken::new();
+        session.set_up(&stop).await.unwrap();
+        world.sandbox.states().note_loaded().unwrap();
+        let first = match session.first_run(None, &stop).await {
             Ok(first) => first,
             Err(error) => {
                 wrong.push(format!("{what}: {error}"));

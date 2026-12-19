@@ -251,6 +251,8 @@ export class Modules {
       // A mutant can have made files, and then an import leads somewhere else.
       if (self.active) return never();
       rmSync(found, { force: true });
+      // That would go on to speak for the one that comes in its place.
+      rmSync(foldersFile(found), { force: true });
       self.unsaved.set(found, module);
       return found;
     };

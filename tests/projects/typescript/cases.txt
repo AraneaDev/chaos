@@ -1242,3 +1242,77 @@ import { expect, test } from "vitest";
 import os from "node:os";
 import { build, net } from "../src/price";
 test("writes", async () => { net(1); build(4, 2); const { sum } = await import(os.tmpdir() + "/gen.ts"); expect(sum).toBe(6); });
+
+=== remove
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+import impl from "./impl";
+export const app = impl;
+--- src/impl.ts
+export default "a";
+--- src/impl/index.ts
+export default "b";
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  if (n > 5) fs.rmSync(at("./impl.ts"));
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(9); const { app } = await import("../src/app"); expect(app).toBe("b"); });
+
+=== remove_gs
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- gs.mjs
+export default () => {};
+--- src/app.ts
+import impl from "./impl";
+export const app = impl;
+--- src/impl.ts
+export default "a";
+--- src/impl/index.ts
+export default "b";
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  if (n > 5) fs.rmSync(at("./impl.ts"));
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(9); const { app } = await import("../src/app"); expect(app).toBe("b"); });
+--- vitest.config.mjs
+export default { test: { globalSetup: "./gs.mjs" } };
+
+=== link_fresh
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+import impl from "./current/impl";
+export const app = impl;
+--- src/price.ts
+import fs from "node:fs";
+const at = (name: string) => new URL(name, import.meta.url);
+export function act(n: number) {
+  fs.rmSync(at("./current"), { force: true });
+  fs.symlinkSync(n > 5 ? "v2" : "v1", at("./current"));
+}
+export function net(a: number) { return a - 1; }
+--- src/v1/impl.ts
+export default "a";
+--- src/v2/impl.ts
+export default "b";
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { act, net } from "../src/price";
+test("app", async () => { net(1); act(9); const { app } = await import("../src/app"); expect(app).toBe("b"); });

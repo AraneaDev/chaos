@@ -535,6 +535,9 @@ gen_two_projects KS
 gen_resolve SK
 gen_resolve_gs SK
 gen_temporary KS
+remove SK
+remove_gs SK
+link_fresh SK
 aborts KK
 close_fds_threads KK
 left_threads KKK
