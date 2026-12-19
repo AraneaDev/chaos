@@ -175,7 +175,7 @@ Chaos tests changes in TypeScript and JavaScript with the vitest of the project.
 | `branch` | A `case` loses its statements, and `break` and `continue` into each other in a loop. |
 | `collection` | `[a]` into `[]`, `{ a }` into `{}`, `[]` into an array with one text, and `Array(...)` with its arguments taken away or, without any, one put in. |
 | `chain` | `a?.b`, `a?.[b]` and `a?.()` without the `?.`. |
-| `regex` | In a literal and in the text given to `RegExp`: an anchor or a quantifier goes away, a class, `\d`, `\w`, `\s`, `\b` or `\p{..}` is negated and back, and a look ahead or behind into its opposite. |
+| `regex` | In a literal and in the text given to `RegExp`: an anchor or a quantifier goes away (an anchor that is an alternative by itself also goes with its alternative), a class, `\d`, `\w`, `\s`, `\b`, `\v` or `\p{..}` is negated and back, and a look ahead or behind into its opposite. |
 | `string` | A text or template into an empty one, and an empty one into a filled one, also when it names a method of a class. Off by default, as for Python. |
 
 Some changes are left out of a test run, each with its reason, because a build tool reads that code before it runs: the arguments of `import.meta.glob`, of `new URL(.., import.meta.url)` and of a worker made with one, and `vi.mock`, `vi.hoisted` and `jest.mock` with what is in them.

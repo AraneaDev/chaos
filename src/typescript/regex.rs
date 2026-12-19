@@ -3,8 +3,9 @@
 
 use oxc_allocator::Allocator;
 use oxc_regular_expression::ast::{
-    BoundaryAssertion, BoundaryAssertionKind, CharacterClass, CharacterClassEscape,
-    LookAroundAssertion, Pattern, Quantifier, UnicodePropertyEscape,
+    BoundaryAssertion, BoundaryAssertionKind, Character, CharacterClass, CharacterClassEscape,
+    CharacterKind, Disjunction, LookAroundAssertion, Pattern, Quantifier, Term,
+    UnicodePropertyEscape,
 };
 use oxc_regular_expression::visit::{Visit, walk};
 use oxc_regular_expression::{ConstructorParser, LiteralParser, Options};
@@ -37,6 +38,7 @@ pub fn changes(pattern: &str, flags: Option<&str>, written: Written) -> Vec<Stri
     finder.visit_pattern(&parsed);
     let mut edits = finder.edits;
     edits.sort_by_key(|(range, _)| range.start);
+    let mut seen = std::collections::HashSet::new();
     (edits.into_iter())
         .map(|(range, text)| {
             let (before, after) = (
@@ -53,6 +55,8 @@ pub fn changes(pattern: &str, flags: Option<&str>, written: Written) -> Vec<Stri
             }
         })
         .filter(|changed| parse(&Allocator::default(), changed, flags, written).is_some())
+        // Taking an alternative away can give what emptying another one gives.
+        .filter(|changed| seen.insert(changed.clone()))
         .collect()
 }
 
@@ -116,7 +120,40 @@ impl Finder<'_> {
     }
 }
 
+/// Whether the alternative is one `^` or `$` and nothing else.
+fn is_anchor_alone(alternative: &oxc_regular_expression::ast::Alternative) -> bool {
+    matches!(
+        alternative.body.as_slice(),
+        [Term::BoundaryAssertion(it)]
+            if matches!(it.kind, BoundaryAssertionKind::Start | BoundaryAssertionKind::End)
+    )
+}
+
 impl<'a> Visit<'a> for Finder<'_> {
+    fn visit_disjunction(&mut self, it: &Disjunction<'a>) {
+        walk::walk_disjunction(self, it);
+        // An anchor that is an alternative by itself goes with its alternative and one bar.
+        let alternatives = &it.body;
+        for (index, alternative) in alternatives.iter().enumerate() {
+            if alternatives.len() < 2 || !is_anchor_alone(alternative) {
+                continue;
+            }
+            let range = match alternatives.get(index + 1) {
+                Some(next) => Span::new(alternative.span.start, next.span.start),
+                None => Span::new(alternatives[index - 1].span.end, alternative.span.end),
+            };
+            self.edits.push((range, ""));
+        }
+    }
+
+    fn visit_character(&mut self, it: &Character) {
+        let text = self.text(it.span);
+        if it.kind == CharacterKind::SingleEscape && it.value == 0x0B && text.ends_with('v') {
+            self.edits
+                .push((Span::new(it.span.end - 1, it.span.end), "V"));
+        }
+    }
+
     fn visit_boundary_assertion(&mut self, it: &BoundaryAssertion) {
         match it.kind {
             BoundaryAssertionKind::Start | BoundaryAssertionKind::End => {
@@ -285,5 +322,34 @@ mod tests {
         let text = changes("'(a)\\\\1+2'", None, Written::Text);
         assert!(text.contains(&"'(a)\\\\1(?:)2'".to_string()), "{text:?}");
         assert!(changes("(a)\\1+b", None, Written::Literal).contains(&"(a)\\1b".to_string()));
+    }
+
+    #[test]
+    fn an_anchor_alone_in_its_alternative_goes_with_the_alternative() {
+        check("(?:^|,)x", "", &["(?:|,)x", "(?:,)x"]);
+        check("^|,x|$", "", &["|,x|$", ",x|$", "^|,x", "^|,x|"]);
+        check("a|^$|b", "", &["a|$|b", "a|^|b"]);
+        check("^", "", &["(?:)"]);
+        check("(^)", "", &["()"]);
+        check("(?<n>a|$)", "", &["(?<n>a)", "(?<n>a|)"]);
+        check("(?=a|$)", "", &["(?!a|$)", "(?=a)", "(?=a|)"]);
+        check("(?<=^|b)", "", &["(?<!^|b)", "(?<=|b)", "(?<=b)"]);
+        check("^|$", "", &["|$", "$", "^", "^|"]);
+        check("^|^", "", &["|^", "^", "^|"]);
+        let text = changes("'(?:^|,)x'", None, Written::Text);
+        assert_eq!(text, ["'(?:|,)x'", "'(?:,)x'"]);
+    }
+
+    #[test]
+    fn a_vertical_tab_becomes_its_negation() {
+        check("\\v", "", &["\\V"]);
+        check("a\\v", "", &["a\\V"]);
+        check("[\\v\\h]", "", &["[^\\v\\h]", "[\\V\\h]"]);
+        // Not valid with these flags.
+        check("\\v", "u", &[]);
+        check("\\v", "v", &[]);
+        let text = changes("'\\\\v'", None, Written::Text);
+        assert_eq!(text, ["'\\\\V'"]);
+        assert!(changes("'\\u000b'", None, Written::Text).is_empty());
     }
 }
