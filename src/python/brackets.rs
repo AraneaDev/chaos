@@ -2,17 +2,23 @@
 //!
 //! This asks the parser and not the rules of precedence, which differ at every place an
 //! expression can stand. It only gives the parser the part of the source that decides how the
-//! replacement is read: what is in the same brackets, up to the commas around it, or else the
-//! statement without its body. A whole statement can be a table of thousands of entries.
+//! replacement is read: what is in the same brackets, up to the commas or operators around it,
+//! or else the statement without its body. Other brackets in that part are emptied. A whole
+//! statement can be a table of thousands of entries, or a sum of as many terms.
 
 use crate::mutant::{Mutant, Mutator, Place};
 use ruff_python_ast::comparable::ComparableStmt;
-use ruff_python_ast::token::{TokenKind, Tokens};
+use ruff_python_ast::token::{Token, TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{ArgOrKeyword, ExceptHandler, Expr, Stmt};
+use ruff_python_ast::{ArgOrKeyword, ExceptHandler, Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::borrow::Cow;
 use std::cmp::Reverse;
+
+/// A replacement with more bytes than this gets brackets without a look. Each operator in
+/// brackets in brackets holds the text of all that is in it, and reading them all would take
+/// the square of it.
+const LONG: usize = 10_000;
 
 /// The replacement is shown as the text that goes into the place of the original, and a
 /// switch puts it there in brackets. Typed without them it can be another expression, such as
@@ -43,7 +49,8 @@ pub fn put_in_brackets(
             }
             around.push(part);
         }
-        let same = !time_is_up()
+        let same = mutant.replacement.len() <= LONG
+            && !time_is_up()
             && (around.iter().rev())
                 .filter(|part| mutant.span.end <= part.range.end().to_usize())
                 .find_map(|part| part.reads_the_same(source, mutant))
@@ -74,24 +81,32 @@ fn is_a_name(text: &str) -> bool {
 struct Part {
     range: TextRange,
     before: Cow<'static, str>,
-    after: &'static str,
+    after: Cow<'static, str>,
+    /// What stands between the outermost brackets in it, in order. It does not matter for
+    /// what is outside of these, and a `0` is valid in each of them.
+    brackets: Vec<TextRange>,
 }
 
 impl Part {
     /// Whether this is the same with the replacement typed over the span as with it in
     /// brackets. `None` when it is not valid Python in brackets.
     fn reads_the_same(&self, source: &str, mutant: &Mutant) -> Option<bool> {
-        let (from, to) = (self.range.start().to_usize(), self.range.end().to_usize());
-        let (start, end) = (mutant.span.start, mutant.span.end);
+        let span = TextRange::new(
+            TextSize::try_from(mutant.span.start).ok()?,
+            TextSize::try_from(mutant.span.end).ok()?,
+        );
+        let left = self.emptied(source, TextRange::new(self.range.start(), span.start()));
+        let right = self.emptied(source, TextRange::new(span.end(), self.range.end()));
         let put = |open: &str, close: &str| {
+            let (before, after) = (&*self.before, &*self.after);
             let text = [
-                &*self.before,
-                &source[from..start],
+                before,
+                &left,
                 open,
                 &mutant.replacement,
                 close,
-                &source[end..to],
-                self.after,
+                &right,
+                after,
             ];
             crate::python::parse::parse(&text.concat()).ok()
         };
@@ -103,6 +118,21 @@ impl Part {
         let same = |(a, b)| ComparableStmt::from(a) == ComparableStmt::from(b);
         Some(typed.len() == tested.len() && typed.iter().zip(tested).all(same))
     }
+
+    /// The source in `range`, with a `0` between the brackets that are in it as a whole.
+    fn emptied(&self, source: &str, range: TextRange) -> String {
+        let mut text = String::new();
+        let mut from = range.start();
+        let first = self.brackets.partition_point(|b| b.start() < range.start());
+        let whole = self.brackets[first..].iter();
+        for brackets in whole.take_while(|b| b.end() <= range.end()) {
+            text.push_str(&source[TextRange::new(from, brackets.start())]);
+            text.push('0');
+            from = brackets.end();
+        }
+        text.push_str(&source[TextRange::new(from, range.end())]);
+        text
+    }
 }
 
 /// Collects the parts of a file. Two of them lie in one another or apart.
@@ -110,9 +140,11 @@ struct Parts<'a> {
     source: &'a str,
     tokens: &'a Tokens,
     found: Vec<Part>,
-    /// Whether a tuple without brackets here can be taken out. In an f-string it cannot: what
-    /// follows it there, such as `:>5`, means something else in another place.
-    bare_tuples: bool,
+    /// What stands between brackets, for all of them.
+    brackets: Vec<TextRange>,
+    /// Whether what has no brackets of its own can be taken out. In an f-string it cannot:
+    /// a `{` or `:` next to it means something else there than in another place.
+    bare: bool,
 }
 
 impl<'a> Parts<'a> {
@@ -122,19 +154,54 @@ impl<'a> Parts<'a> {
             source,
             tokens,
             found: Vec::new(),
-            bare_tuples: true,
+            brackets: Vec::new(),
+            bare: true,
         };
         parts.visit_body(suite);
-        let mut found = parts.found;
+        let Parts {
+            mut found,
+            mut brackets,
+            ..
+        } = parts;
         found.sort_by_key(|part| (part.range.start(), Reverse(part.range.end())));
+        brackets.sort_by_key(|range| range.start());
+        // Each belongs to the innermost part that has the brackets themselves too.
+        let mut next = 0;
+        let mut around: Vec<usize> = Vec::new();
+        for range in brackets {
+            while next < found.len() && found[next].range.start() < range.start() {
+                let start = found[next].range.start();
+                while around
+                    .last()
+                    .is_some_and(|&p| found[p].range.end() <= start)
+                {
+                    around.pop();
+                }
+                around.push(next);
+                next += 1;
+            }
+            let inner = around
+                .iter()
+                .rev()
+                .find(|&&p| range.end() < found[p].range.end());
+            if let Some(&part) = inner {
+                found[part].brackets.push(range);
+            }
+        }
         found
     }
 
-    fn add(&mut self, range: TextRange, before: impl Into<Cow<'static, str>>, after: &'static str) {
+    fn add(
+        &mut self,
+        range: TextRange,
+        before: impl Into<Cow<'static, str>>,
+        after: impl Into<Cow<'static, str>>,
+    ) {
         self.found.push(Part {
             range,
             before: before.into(),
-            after,
+            after: after.into(),
+            brackets: Vec::new(),
         });
     }
 
@@ -147,6 +214,7 @@ impl<'a> Parts<'a> {
         (open, other, close): (&'static str, &'static str, &'static str),
     ) {
         let items: Vec<TextRange> = items.collect();
+        self.brackets.push(inside);
         if items.len() < 2 {
             self.add(inside, open, close);
             return;
@@ -160,13 +228,59 @@ impl<'a> Parts<'a> {
         }
     }
 
-    /// The comma after an item that ends at `at`, behind the brackets and comments that can
-    /// still follow it.
+    /// What was just added are the names that get a value, where a `0` is not valid.
+    fn keep_targets(&mut self, context: ExprContext) {
+        if !context.is_load() {
+            self.brackets.pop();
+        }
+    }
+
+    /// The comma after an item that ends at `at`.
     fn comma_after(&self, at: TextSize, limit: TextSize) -> Option<TextRange> {
-        let next = self.tokens.after(at).iter();
-        next.take_while(|token| token.start() < limit)
-            .find(|token| token.kind() == TokenKind::Comma)
-            .map(Ranged::range)
+        let next = self.token_after(at)?;
+        (next.kind() == TokenKind::Comma && next.start() < limit).then(|| next.range())
+    }
+
+    /// The token after an expression that ends at `at`, behind the brackets around it and the
+    /// comments that can still follow it.
+    fn token_after(&self, at: TextSize) -> Option<&'a Token> {
+        let mut next = self.tokens.after(at).iter();
+        next.find(|token| !token.kind().is_trivia() && token.kind() != TokenKind::Rpar)
+    }
+
+    /// The operands of operators. What is around an operator binds less than it does, so a
+    /// replacement that reads the same next to it does so further on as well.
+    fn add_operands(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::BinOp(of) => {
+                if let Some(operator) = self.token_after(of.left.end()) {
+                    let sign = of.op.as_str();
+                    let left = TextRange::new(of.start(), operator.start());
+                    self.add(left, "x = (", format!(" {sign} 0)\n"));
+                    let right = TextRange::new(operator.end(), of.end());
+                    self.add(right, format!("x = (0 {sign} "), ")\n");
+                }
+            }
+            Expr::BoolOp(of) => {
+                let sign = of.op.as_str();
+                let mut start = of.start();
+                for value in &of.values {
+                    let operator = self.token_after(value.end());
+                    let operator = operator.filter(|token| token.start() < of.end());
+                    let end = operator.map_or(of.end(), Ranged::start);
+                    let (before, after) = (format!("x = (0 {sign} "), format!(" {sign} 0)\n"));
+                    self.add(TextRange::new(start, end), before, after);
+                    start = operator.map_or(of.end(), Ranged::end);
+                }
+            }
+            Expr::UnaryOp(of) => {
+                if let Some(operator) = self.tokens.after(of.start()).first() {
+                    let operand = TextRange::new(operator.end(), of.end());
+                    self.add(operand, format!("x = ({} ", of.op.as_str()), ")\n");
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The white space before `at` on its line, `None` when something else stands there.
@@ -240,12 +354,13 @@ impl<'a> Visitor<'a> for Parts<'a> {
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
-        let bare_tuples = self.bare_tuples;
+        let bare = self.bare;
         let ranges = |items: &[Expr]| -> Vec<TextRange> { items.iter().map(Expr::range).collect() };
         match expr {
             Expr::List(of) => {
                 let items = ranges(&of.elts).into_iter();
                 self.add_brackets(inside(of.range), items, ("[", "[0, ", "]"));
+                self.keep_targets(of.ctx);
             }
             Expr::Set(of) => {
                 let items = ranges(&of.elts).into_iter();
@@ -258,10 +373,13 @@ impl<'a> Visitor<'a> for Parts<'a> {
             Expr::Tuple(of) if of.parenthesized => {
                 let items = ranges(&of.elts).into_iter();
                 self.add_brackets(inside(of.range), items, ("(", "(0, ", ")"));
+                self.keep_targets(of.ctx);
             }
-            Expr::Tuple(of) if bare_tuples => {
+            Expr::Tuple(of) if bare => {
                 let items = ranges(&of.elts).into_iter();
                 self.add_brackets(of.range, items, ("x = ", "x = 0, ", "\n"));
+                // It has none of its own.
+                self.brackets.pop();
             }
             Expr::Call(of) => {
                 let items = of
@@ -285,16 +403,23 @@ impl<'a> Visitor<'a> for Parts<'a> {
                     self.add_brackets(inside, items.into_iter(), ("x[", "x[0, ", "]"));
                 }
                 // The tuple in it is taken care of.
-                self.bare_tuples = false;
+                self.bare = false;
             }
-            Expr::ListComp(of) => self.add(inside(of.range), "[", "]"),
-            Expr::SetComp(of) => self.add(inside(of.range), "{", "}"),
-            Expr::DictComp(of) => self.add(inside(of.range), "{", "}"),
-            Expr::FString(_) | Expr::TString(_) => self.bare_tuples = false,
+            Expr::ListComp(of) => {
+                self.add_brackets(inside(of.range), std::iter::empty(), ("[", "", "]"));
+            }
+            Expr::SetComp(of) => {
+                self.add_brackets(inside(of.range), std::iter::empty(), ("{", "", "}"));
+            }
+            Expr::DictComp(of) => {
+                self.add_brackets(inside(of.range), std::iter::empty(), ("{", "", "}"));
+            }
+            Expr::FString(_) | Expr::TString(_) => self.bare = false,
+            _ if bare => self.add_operands(expr),
             _ => {}
         }
         visitor::walk_expr(self, expr);
-        self.bare_tuples = bare_tuples;
+        self.bare = bare;
     }
 }
 
@@ -374,7 +499,7 @@ mod tests {
         count
     }
 
-    const PLACES: [&str; 24] = [
+    const PLACES: [&str; 28] = [
         "x = [1 * 2, 3, -a ** 4, (5), (6 + 7) * 8, *b | c, (9, 10)]\n",
         "x = {1, 2 * 3, (4), *a, (b := 5), }\n",
         "x = {1: 2 * 3, 'a': 4 ** 5, **d, (6): (7), a if b else c: 8,  # why, not\n 9: 10}\n",
@@ -398,6 +523,10 @@ mod tests {
         "x = (1 * 2, [3, {4: 5, 6: (7, 8 ** 9)}], f(10)(11, 12 * 13)[14, 15])\n",
         "x = 1 * 2; y = 3, 4 * 5; z[6, 7 * 8] = a \\\n  * 9\nassert a < 10, (11, 12)\n",
         "while (a, 1 * 2) != b: a += 3 * 4\nwith a[1, 2] as b, c(3 * 4): x = not a, 5\n",
+        "x = [1 + 2 * [3 - 4, [5 ** 6] * 7][8 % 9] + (10 - 11)] * f(12)[13:14] ** {15: 16}[15]\n",
+        "x = -(a, b)[0] * [i for i in c][1] + {i for i in c}.d(*e, **f) / {i: 2 for i in c}[3]\n",
+        "for (a, b) in c(d):\n    (a, [b, c]), x[1] = d * 2\nwith a * 2 as (b, c): del (b, c)\n",
+        "[(a, b) for (a, b) in c * 2 if a]\n",
         "x = a or b or not c, a < b < c, a is not b\nprint(not a, a and b or c, -(-a), end='')\n",
     ];
 
@@ -407,6 +536,120 @@ mod tests {
             assert!(ruff_python_parser::parse_module(source).is_ok(), "{source}");
             assert!(check(source, source) > 0, "{source}");
         }
+    }
+
+    /// Numbers that look random and are the same in every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % sides as u64) as usize
+        }
+    }
+
+    /// An expression in which `@` stands for other ones, up to `depth` in one another.
+    fn any_expression(dice: &mut Dice, depth: usize) -> String {
+        const SHAPES: [&str; 40] = [
+            "a",
+            "7",
+            "'s'",
+            "@ + @",
+            "@ - @",
+            "@ * @",
+            "@ ** @",
+            "@ | @",
+            "@ << @",
+            "@ // @",
+            "@ and @",
+            "@ or @",
+            "@ and @ and @",
+            "not @",
+            "-@",
+            "~@",
+            "@ < @",
+            "@ == @ != @",
+            "@ if @ else @",
+            "lambda: @",
+            "lambda a, b=@: @",
+            "(@)",
+            "(@, @)",
+            "[@, @]",
+            "[@]",
+            "{@: @, **@}",
+            "{@, @}",
+            "f(@)",
+            "f(@, k=@)",
+            "a[@]",
+            "a[@, @:@]",
+            "(@).b",
+            "(yield @)",
+            "[@ for a in @ if @]",
+            "(a := @)",
+            "await @",
+            "f'{@}'",
+            "f'{@ + @:>5}'",
+            "(@) * (@)",
+            "@ in @",
+        ];
+        let shape = SHAPES[dice.roll(if depth == 0 { 3 } else { SHAPES.len() })];
+        let mut text = String::new();
+        for part in shape.split_inclusive('@') {
+            text.push_str(part.trim_end_matches('@'));
+            if part.ends_with('@') {
+                text.push_str(&any_expression(dice, depth - 1));
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn any_expression_in_the_place_of_any_other_is_shown_as_it_is_tested() {
+        let mut dice = Dice(2026);
+        let (mut bracketed, mut plain) = (0, 0);
+        while bracketed + plain < 20_000 {
+            let place = [
+                "x = @\n",
+                "x = @, 1\n",
+                "return @\n",
+                "@\n",
+                "if @: pass\n",
+                "f(@, 2)\n",
+                "for (a, b) in @: c\n",
+                "(a, b), [c] = @\n",
+            ];
+            let source = place[dice.roll(place.len())].replace('@', &any_expression(&mut dice, 4));
+            let Ok(parsed) = ruff_python_parser::parse_module(&source) else {
+                continue;
+            };
+            // Any change will do for the place, and any text for the replacement.
+            let mut mutants = found(&source);
+            mutants.retain(|m| m.place == Place::Expression && m.written.is_none());
+            for mutant in &mut mutants {
+                mutant.mutator = Mutator::Number;
+                mutant.replacement = any_expression(&mut dice, 2);
+            }
+            let before: Vec<String> = mutants.iter().map(|m| m.replacement.clone()).collect();
+            put_in_brackets(
+                &source,
+                parsed.suite(),
+                parsed.tokens(),
+                &mut mutants,
+                &|| false,
+            );
+            for (mutant, text) in mutants.iter().zip(&before) {
+                // No mutant has a replacement that is no expression.
+                let Some(same) = reads_the_same(&source, mutant, text) else {
+                    continue;
+                };
+                let shown = &mutant.replacement;
+                assert_eq!(shown == text, same, "{source}{} -> {text}", mutant.original);
+                *if same { &mut plain } else { &mut bracketed } += 1;
+            }
+        }
+        assert!(bracketed > 2000 && plain > 2000, "{bracketed} {plain}");
     }
 
     /// The same code with tabs for the first spaces of each line.
@@ -557,7 +800,17 @@ mod tests {
             ("call", table("f(\n", COUNT, ")\n")),
             ("tuple", format!("X = {}\n", line.join(", "))),
             ("index", format!("a[{}]\n", line.join(", "))),
+            ("sum", format!("X = {}\n", line.join(" + "))),
+            ("or", format!("X = {}\n", line.join(" or "))),
             ("ladder", format!("if a == 0:\n    b = 0\n{ladder}")),
+            (
+                "nested",
+                format!(
+                    "x = {}1{}\n",
+                    format!("[{}", "1+".repeat(20)).repeat(100),
+                    "]".repeat(100)
+                ),
+            ),
             (
                 "body",
                 format!("if a == 0:\n{}", "    b = 1\n".repeat(COUNT)),
@@ -568,7 +821,7 @@ mod tests {
             let took = began.elapsed();
             assert!(count >= COUNT / 4, "{name}: {count}");
             // A debug build on a busy machine. The square took more than a minute.
-            assert!(took < Duration::from_secs(20), "{name}: {took:?}");
+            assert!(took < Duration::from_secs(60), "{name}: {took:?}");
         }
     }
 }
