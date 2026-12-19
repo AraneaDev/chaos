@@ -77,6 +77,13 @@ pub fn tracks(top: &Path, files: &[PathBuf]) -> Result<bool, GitFailed> {
     Ok(!run_git(top, &args, None)?.is_empty())
 }
 
+/// The files below a `node_modules` that the repository at `top` tracks, relative to it.
+pub fn tracked_in_modules(top: &Path) -> Result<Vec<PathBuf>, GitFailed> {
+    const FILES: &str = ":(glob)**/node_modules/**";
+    let files = run_git(top, &["ls-files", "-z", "--cached", "--", FILES], None)?;
+    Ok(paths(&files))
+}
+
 /// The NUL separated paths git printed. A path that could leave the folder is dropped.
 fn paths(out: &[u8]) -> Vec<PathBuf> {
     out.split(|b| *b == 0)

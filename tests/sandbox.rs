@@ -1,6 +1,8 @@
 //! The sandbox copies a project the way a real audit would, and the original must come out
 //! of every test exactly as it went in.
 
+mod common;
+
 use chaos::project::Project;
 use chaos::sandbox::Sandbox;
 use std::collections::hash_map::DefaultHasher;
@@ -1198,6 +1200,38 @@ fn no_link_in_node_modules_leads_back_to_the_project() {
             "a link in the project",
             &[("repo/src/modules", "../node_modules/@ws")],
         ),
+        (
+            "another hidden store",
+            &[
+                ("repo/node_modules/foo", ".other/foo@1/node_modules/foo"),
+                (
+                    "repo/node_modules/.other/foo@1/node_modules/b",
+                    "../../../../packages/b",
+                ),
+            ],
+        ),
+        (
+            "generated code",
+            &[("repo/node_modules/.prisma/client", "../../src")],
+        ),
+        (
+            "links from the project into a store",
+            &[
+                (
+                    "repo/node_modules/.pnpm/foo@1/node_modules/b",
+                    "../../../../packages/b",
+                ),
+                (
+                    "repo/vendor/foo",
+                    "../node_modules/.pnpm/foo@1/node_modules/foo",
+                ),
+                (
+                    "repo/vendor/all",
+                    "../node_modules/.pnpm/foo@1/node_modules",
+                ),
+                ("repo/vendor/modules", "../node_modules"),
+            ],
+        ),
     ];
     for (name, links) in cases {
         let w = World::new();
@@ -1210,6 +1244,10 @@ fn no_link_in_node_modules_leads_back_to_the_project() {
         w.write("elsewhere/modules/left/index.js", "l");
         w.write(
             "repo/node_modules/.pnpm/foo@1/node_modules/foo/index.js",
+            "f",
+        );
+        w.write(
+            "repo/node_modules/.other/foo@1/node_modules/foo/index.js",
             "f",
         );
         for (place, text) in *links {
@@ -1225,9 +1263,6 @@ fn no_link_in_node_modules_leads_back_to_the_project() {
             let Ok(rel) = Path::new(place).strip_prefix("repo") else {
                 continue;
             };
-            if rel.starts_with("node_modules/.pnpm") || rel.starts_with("to-store") {
-                continue;
-            }
             let there = sandbox.path_of(&w.repo().join(rel));
             assert!(there.exists(), "{name}: {} is missing", rel.display());
         }
@@ -1247,16 +1282,106 @@ fn no_link_in_node_modules_leads_back_to_the_project() {
     }
 }
 
-/// Such as `cacheDir: "node_modules/cache"`. It cannot be imported, so it is no package.
+/// Own code can lie in a `node_modules` too, such as a fixture. It is copied as all code is.
+fn own_code(w: &World) -> Vec<&'static str> {
+    let own = vec![
+        "src/node_modules/utils/format.ts",
+        "src/node_modules/@lib/fmt/a.ts",
+        "test/fixtures/node_modules/plug/main.mjs",
+        "test/fixtures/node_modules/plug/node_modules/deep/style.css",
+        "test/fixtures/node_modules/single.js",
+    ];
+    for file in &own {
+        w.write(&format!("repo/{file}"), "own");
+    }
+    own
+}
+
+fn assert_own_code_is_copied(w: &World, sandbox: &Sandbox, own: &[&str]) {
+    let top = sandbox.path_of(&w.repo()).canonicalize().unwrap();
+    for file in own {
+        let there = real(top.join(file)).unwrap_or_else(|| panic!("{file} is missing"));
+        assert!(there.starts_with(&top), "{file} is {}", there.display());
+        fs::write(there, "changed by a test").unwrap();
+        assert_eq!(fs::read_to_string(w.repo().join(file)).unwrap(), "own");
+    }
+    sandbox.states().put_back_copied().unwrap();
+    for file in own {
+        assert_eq!(fs::read_to_string(top.join(file)).unwrap(), "own");
+    }
+}
+
 #[test]
-fn a_cache_without_a_dot_does_not_reach_the_copy() {
+fn outside_git_code_in_a_node_modules_without_a_package_json_is_copied() {
     let w = World::new();
     let project = npm_workspace(&w);
-    w.write("repo/node_modules/cache/vitest/results.json", "old");
+    let own = own_code(&w);
     let sandbox = w.create(&project, &[]);
-    let modules = sandbox.path_of(&w.repo().join("node_modules"));
-    assert!(fs::symlink_metadata(modules.join("cache")).is_err());
-    assert!(modules.join("ms").exists());
+    assert_own_code_is_copied(&w, &sandbox, &own);
+    // What is installed is next to a `package.json`.
+    let ms = sandbox.path_of(&w.repo().join("node_modules/ms"));
+    assert!(fs::symlink_metadata(ms).unwrap().is_symlink());
+}
+
+#[test]
+fn code_in_node_modules_that_git_tracks_is_copied() {
+    let w = World::new();
+    let project = npm_workspace(&w);
+    let mut own = own_code(&w);
+    own.extend(["node_modules/patched/lib/x.js", "node_modules/@own/p/x.js"]);
+    for file in &own {
+        w.write(&format!("repo/{file}"), "own");
+    }
+    common::git(&w.repo(), &["init", "-q"]);
+    let mut add = vec!["add", "-f", "package.json"];
+    add.extend(&own);
+    common::git(&w.repo(), &add);
+    w.write("repo/node_modules/patched/built.js", "not in git");
+    w.write("repo/src/node_modules/installed/index.js", "not in git");
+    // An installed package that leads to own code has to find the copy of it.
+    w.write("repo/node_modules/ext/index.js", "e");
+    fs::create_dir_all(w.repo().join("node_modules/ext/node_modules")).unwrap();
+    symlink(
+        "../../patched",
+        w.repo().join("node_modules/ext/node_modules/patched"),
+    )
+    .unwrap();
+    let sandbox = w.create(&project, &[]);
+    assert_own_code_is_copied(&w, &sandbox, &own);
+    let copy = sandbox.path_of(&w.repo());
+    assert!(copy.join("node_modules/patched/built.js").is_file());
+    for linked in ["node_modules/ms", "src/node_modules/installed"] {
+        let meta = fs::symlink_metadata(copy.join(linked)).unwrap();
+        assert!(meta.is_symlink(), "{linked}");
+    }
+    let through = real(copy.join("node_modules/ext/node_modules/patched"));
+    assert_eq!(through, real(copy.join("node_modules/patched")));
+}
+
+/// pnpm writes scripts that start `../.pnpm/...` from the folder they are in.
+#[test]
+fn the_programs_of_pnpm_start_in_the_copy() {
+    let w = World::new();
+    let project = npm_workspace(&w);
+    w.write(
+        "repo/node_modules/.pnpm/t@1/node_modules/t/t.sh",
+        "echo started\n",
+    );
+    w.write("repo/node_modules/.pnpm/lock.yaml", "lock");
+    let program = w.write(
+        "repo/node_modules/.bin/t",
+        "sh \"$(dirname \"$0\")/../.pnpm/t@1/node_modules/t/t.sh\"\n",
+    );
+    let sandbox = w.create(&project, &[]);
+    let program = sandbox.path_of(&program);
+    let mut shell = std::process::Command::new("sh");
+    let output = shell.arg(program).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "started\n");
+    let store = sandbox.path_of(&w.repo().join("node_modules/.pnpm"));
+    assert!(!fs::symlink_metadata(&store).unwrap().is_symlink());
+    fs::write(store.join("lock.yaml"), "new").unwrap();
+    let lock = w.repo().join("node_modules/.pnpm/lock.yaml");
+    assert_eq!(fs::read_to_string(lock).unwrap(), "lock");
 }
 
 #[test]
@@ -1332,7 +1457,7 @@ fn a_pnpm_workspace_uses_its_store_and_its_own_packages() {
 fn caches_in_node_modules_do_not_reach_the_copy() {
     let w = World::new();
     let project = npm_workspace(&w);
-    for cache in [".vite", ".vitest", ".cache", ".tmp"] {
+    for cache in [".vite", ".vite-temp", ".vitest", ".vitest-cache", ".cache"] {
         w.write(&format!("repo/node_modules/{cache}/x"), "old");
     }
     w.write("repo/node_modules/.prisma/client/index.js", "made");
@@ -1340,7 +1465,7 @@ fn caches_in_node_modules_do_not_reach_the_copy() {
     let before = fingerprint(&w.repo());
     let sandbox = w.create(&project, &[]);
     let copy = sandbox.path_of(&w.repo());
-    for cache in [".vite", ".vitest", ".cache", ".tmp"] {
+    for cache in [".vite", ".vite-temp", ".vitest", ".vitest-cache", ".cache"] {
         let cache = copy.join("node_modules").join(cache);
         assert!(fs::symlink_metadata(&cache).is_err(), "{}", cache.display());
         fs::create_dir(&cache).unwrap();

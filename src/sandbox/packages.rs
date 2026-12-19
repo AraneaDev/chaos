@@ -12,6 +12,7 @@
 //!
 //! | Real place | In the copy |
 //! |---|---|
+//! | own code in a `node_modules`, see `OwnCode` | a copy of it |
 //! | copied, such as a package of the workspace | a link to that place in the copy |
 //! | in a `node_modules` that the copy has too | the same |
 //! | leads to the copied part further down | a real folder, with its entries judged again |
@@ -20,11 +21,10 @@
 use super::remove::c_string;
 use super::restore::{Holds, Node, Stamp};
 use super::{Copier, copy_file, in_modules, relative_to, resolve_loose};
-use crate::project::SetupError;
+use crate::project::{SetupError, git};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -32,14 +32,16 @@ use std::sync::PoisonError;
 
 pub(super) const MODULES: &str = "node_modules";
 
-/// Where pnpm and others keep the packages that the entries of `node_modules` link to. The
-/// copy has no store: its links lead to the packages in the original one.
-const STORES: [&str; 4] = [".pnpm", ".store", ".bun", ".deno"];
-
-/// The one hidden folder in `node_modules` that holds code and is no store. Any other is
-/// taken for a cache and left out: tools make those again, and through a link they would
-/// write into the project.
-const GENERATED: &str = ".prisma";
+/// What Vite, vitest and tools with the usual `.cache` write into `node_modules`. The copy has
+/// none of them: they are made again, and through a link a run would write into the project.
+const CACHES: [&str; 6] = [
+    ".cache",
+    ".vite",
+    ".vite-temp",
+    ".vitest",
+    ".vitest-cache",
+    ".experimental-vitest-cache",
+];
 
 /// Whether `rel`, a place in a Node project, is the store of a package manager. It can hold
 /// far more than the project uses, and `node_modules` has what it does use.
@@ -54,7 +56,8 @@ enum Kind {
     Modules,
     /// `@scope` or `.bin` in a `node_modules`.
     Group,
-    /// One of `STORES`. Its entries hold a `node_modules`, as packages can.
+    /// Any other hidden folder in a `node_modules`. Such as `.pnpm`, where each entry holds a
+    /// `node_modules` as packages can, and which has one itself.
     Store,
     /// A package, or any other folder.
     Package,
@@ -65,7 +68,7 @@ impl Kind {
         let is_modules = name == MODULES;
         match self {
             Kind::Modules if name == ".bin" || name.as_bytes().starts_with(b"@") => Kind::Group,
-            Kind::Modules if STORES.iter().any(|store| name == *store) => Kind::Store,
+            Kind::Modules if name.as_bytes().starts_with(b".") => Kind::Store,
             Kind::Store | Kind::Package if is_modules => Kind::Modules,
             _ => Kind::Package,
         }
@@ -84,38 +87,51 @@ impl Kind {
     }
 }
 
-/// Whether `rel` is in a store in a `node_modules`, or is one.
-fn in_store(rel: &Path) -> bool {
-    rel.ancestors().any(|place| Kind::of(place) == Kind::Store)
+fn is_cache(name: &OsStr) -> bool {
+    CACHES.iter().any(|cache| name == *cache)
 }
 
-/// Whether Node could load the folder by its name. Without any of these files it is no
-/// package but something that a tool keeps there, such as a cache.
-fn can_be_loaded(folder: &Path) -> bool {
-    const FILES: [&str; 6] = [
-        "package.json",
-        "index.js",
-        "index.d.ts",
-        "index.cjs",
-        "index.json",
-        "index.node",
-    ];
-    let absent = |name: &str| {
-        let found = fs::metadata(folder.join(name));
-        found.is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-    };
-    !FILES.iter().all(|name| absent(name))
+/// Which folders in a `node_modules` are not installed but belong to the project, such as
+/// fixtures. They are copied like the rest of it.
+pub(super) enum OwnCode {
+    /// The files that git tracks in any `node_modules`, with all folders around them.
+    Tracked(HashSet<PathBuf>),
+    /// Without git: all that is in a `node_modules` without a `package.json` next to it,
+    /// since nothing can have been installed there.
+    WithoutPackageJson,
+}
+
+impl OwnCode {
+    /// For the project at `top`.
+    pub(super) fn of(top: &Path) -> OwnCode {
+        let in_git = fs::symlink_metadata(top.join(".git")).is_ok();
+        match in_git.then(|| git::tracked_in_modules(top)) {
+            Some(Ok(files)) => {
+                let around = files.iter().flat_map(|file| file.ancestors());
+                OwnCode::Tracked(around.map(Path::to_path_buf).collect())
+            }
+            _ => OwnCode::WithoutPackageJson,
+        }
+    }
+
+    /// Whether `rel`, a real place below `top`, is in such a folder or is one.
+    fn holds(&self, top: &Path, rel: &Path) -> bool {
+        match self {
+            OwnCode::Tracked(files) => rel.ancestors().any(|place| {
+                let parent = place.parent().map(Kind::of);
+                let is_entry = parent.is_some_and(|parent| parent != Kind::Package);
+                is_entry && Kind::of(place) == Kind::Package && files.contains(place)
+            }),
+            OwnCode::WithoutPackageJson => {
+                let around: PathBuf = rel.iter().take_while(|part| *part != MODULES).collect();
+                around != rel && !top.join(around).join("package.json").is_file()
+            }
+        }
+    }
 }
 
 impl Copier<'_> {
-    /// Whether the link at `src`, outside any `node_modules`, leads into a store, which the
-    /// copy does not have.
-    pub(super) fn leads_to_store(&self, src: &Path) -> bool {
-        let real = resolve_loose(src);
-        real.is_some_and(|real| relative_to(&real, self.copy_root).is_some_and(|r| in_store(&r)))
-    }
-
-    /// Makes the `node_modules` at `src` in the copy, or the link at `src` to a package.
+    /// Makes the `node_modules` at `src` in the copy.
     /// `None` when there is nothing to make.
     pub(super) fn copy_modules(&self, src: &Path, dst: &Path) -> Result<Option<Node>, SetupError> {
         self.entry(Kind::Package, src, dst)
@@ -125,10 +141,10 @@ impl Copier<'_> {
     fn entry(&self, parent: Kind, src: &Path, dst: &Path) -> Result<Option<Node>, SetupError> {
         let name = src.file_name().unwrap_or_default();
         let kind = parent.of_entry(name);
-        let is_group = matches!(kind, Kind::Modules | Kind::Group);
+        let is_group = kind != Kind::Package;
         let meta = fs::symlink_metadata(src).map_err(|e| self.failed(src, e))?;
         let hidden = parent == Kind::Modules && name.as_bytes().starts_with(b".");
-        if hidden && !meta.is_file() && !is_group && name != GENERATED {
+        if hidden && is_cache(name) {
             return Ok(None);
         }
         let real = if meta.is_symlink() {
@@ -141,9 +157,10 @@ impl Copier<'_> {
             src.to_path_buf()
         };
         // The folder that this very entry stands for, and not another one it leads to.
-        let own = !meta.is_symlink()
-            && relative_to(&real, self.copy_root).is_some_and(|r| self.dest_root.join(r) == dst);
-        if meta.is_file() && matches!(parent, Kind::Modules | Kind::Group) {
+        let rel = relative_to(&real, self.copy_root);
+        let rel = rel.filter(|rel| !meta.is_symlink() && self.dest_root.join(rel) == dst);
+        let own = rel.is_some();
+        if meta.is_file() && parent != Kind::Package {
             if own {
                 // Such as the notes of the package manager, and the scripts that pnpm makes
                 // in `.bin`, which look for their package from their real place.
@@ -166,8 +183,13 @@ impl Copier<'_> {
         if is_group {
             return self.folder(kind, &real, dst);
         }
-        if own && !hidden && parent != Kind::Package && !can_be_loaded(&real) {
-            return Ok(None);
+        if let Some(rel) = rel.filter(|_| parent != Kind::Package)
+            && self.own_code.holds(self.copy_root, &rel)
+        {
+            if self.rules.skips_entry(&rel, src, true) {
+                return Ok(None);
+            }
+            return self.copy_dir(src, dst, &rel, &meta).map(Some);
         }
         let kind = Kind::of(&real);
         if self.copy_root.starts_with(&real) || self.leads_back(kind, &real) {
@@ -234,8 +256,7 @@ impl Copier<'_> {
         if self.in_virtual_environment(&rel) || real.starts_with(self.sandboxes) {
             return None;
         }
-        let in_the_middle = || rel.parent().is_some_and(in_modules);
-        if in_store(&rel) || (group && in_the_middle()) {
+        if group && rel.parent().is_some_and(in_modules) {
             return None;
         }
         Some(if rel.as_os_str().is_empty() {
@@ -262,10 +283,14 @@ impl Copier<'_> {
                 entries.map(|entry| entry.path()).collect()
             };
             for path in found {
+                let name = path.file_name().unwrap_or_default();
                 let Ok(meta) = fs::symlink_metadata(&path) else {
                     continue;
                 };
-                let mut kind = kind.of_entry(path.file_name().unwrap_or_default());
+                if kind == Kind::Modules && is_cache(name) {
+                    continue;
+                }
+                let mut kind = kind.of_entry(name);
                 let mut real = path;
                 if meta.is_symlink() {
                     let Some(there) = resolve_loose(&real) else {
@@ -273,7 +298,9 @@ impl Copier<'_> {
                     };
                     real = there;
                     let rel = relative_to(&real, self.copy_root);
-                    let copied = rel.is_some_and(|rel| !self.is_environment(&rel));
+                    let copied = rel.is_some_and(|rel| {
+                        !self.is_environment(&rel) || self.own_code.holds(self.copy_root, &rel)
+                    });
                     if copied || self.copy_root.starts_with(&real) {
                         return true;
                     }

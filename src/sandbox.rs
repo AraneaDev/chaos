@@ -16,6 +16,7 @@ mod restore;
 
 use crate::config::{home_folder, passwd_home};
 use crate::project::{Language, Project, SetupError};
+use packages::OwnCode;
 pub use remove::JobFolders;
 use remove::{
     DIR_FLAGS, LOCK_FILE, c_string, fchmod, fstat, lock_exclusive, open_checked, open_plain_dir,
@@ -207,13 +208,19 @@ impl Sandbox {
                 .map_err(|e| problem(format!("cannot create {}: {e}", path.display())))
         };
         private(&sandbox.runtime)?;
+        let is_node = Language::of(&project.file) == Some(Language::TypeScript);
         let copier = Copier {
             copy_root: &copy_root,
             dest_root: &sandbox.copy,
             rules: &rules,
             sandboxes: &sandboxes,
-            node: Language::of(&project.file) == Some(Language::TypeScript),
+            node: is_node,
             made: Mutex::new(BTreeMap::new()),
+            own_code: if is_node {
+                OwnCode::of(&copy_root)
+            } else {
+                OwnCode::WithoutPackageJson
+            },
             written: AtomicU64::new(0),
             folders: Mutex::new(BTreeMap::new()),
         };
@@ -461,6 +468,15 @@ impl Rules {
         self.excludes_names(rel) || (is_dir && is_environment_folder(path))
     }
 
+    /// As `skips`, for an entry of a folder that is copied, so that only its own name is left
+    /// to judge. The folders around it can have a fixed name: own code in `node_modules`.
+    fn skips_entry(&self, rel: &Path, path: &Path, is_dir: bool) -> bool {
+        let is_fixed = |name: &OsStr| NOT_COPIED.iter().any(|n| name == *n);
+        rel.file_name().is_some_and(is_fixed)
+            || self.is_excluded(rel)
+            || (is_dir && is_environment_folder(path))
+    }
+
     /// True when a part of the path is one of the fixed names, or the parts of an `exclude`
     /// entry stand next to each other. Whole parts only, so `log` does not match `logic.py`.
     fn excludes_names(&self, rel: &Path) -> bool {
@@ -471,6 +487,11 @@ impl Rules {
         {
             return true;
         }
+        self.is_excluded(rel)
+    }
+
+    fn is_excluded(&self, rel: &Path) -> bool {
+        let parts: Vec<&OsStr> = rel.iter().collect();
         self.exclude.iter().any(|entry| {
             parts
                 .windows(entry.len())
@@ -525,6 +546,7 @@ struct Copier<'a> {
     node: bool,
     /// The real folders made for what `node_modules` leads to, by the place they stand for.
     made: Mutex<BTreeMap<PathBuf, PathBuf>>,
+    own_code: OwnCode,
     /// Bytes that were copied and not shared with the original.
     written: AtomicU64,
     /// The size of the files in each folder at the top of the copy, `.` for those in the
@@ -621,15 +643,12 @@ impl Copier<'_> {
             let rel = rel.join(entry.file_name());
             let target = dst.join(entry.file_name());
             let kind = entry.file_type().map_err(|e| self.failed(&path, e))?;
-            if self.node
-                && (entry.file_name() == packages::MODULES
-                    || (kind.is_symlink() && self.leads_to_store(&path)))
-            {
+            if self.node && entry.file_name() == packages::MODULES {
                 let node = self.copy_modules(&path, &target)?;
                 children.extend(node.map(|node| (c_string(&entry.file_name()), node)));
                 continue;
             }
-            if self.rules.skips(&rel, &path, kind.is_dir())
+            if self.rules.skips_entry(&rel, &path, kind.is_dir())
                 || path == self.sandboxes
                 || (self.node && packages::is_store(&rel))
             {
