@@ -10,6 +10,7 @@
 //!
 //! - `{"list": {"files": [..] or null}}` gives the test files there are, all or those in here,
 //!   with what their source tells about the audited file.
+//! - `{"lists": folder}` tells whether that package is in one of the projects of the config.
 //! - `{"first": {"files": [..], "skips"}}` runs every test of those of them that load it. The
 //!   answer has in `rest` the files that may load it, or may not.
 //! - `{"extra": {"project", "file"}}` runs one of those.
@@ -282,6 +283,16 @@ impl Session {
     /// `vitest run` fails by it.
     pub fn only_one(&mut self) {
         self.only_one = true;
+    }
+
+    /// Whether the config lists projects and `folder`, a package in the copy, is in one of them.
+    pub async fn lists(
+        &mut self,
+        folder: &Path,
+        stop: &CancellationToken,
+    ) -> Result<bool, SessionError> {
+        let request = Request::Lists(folder.to_path_buf());
+        Ok(self.ask_now(&request, stop).await?["lists"] == true)
     }
 
     /// Does the global setup of the project now, which the first run would begin with. Tells

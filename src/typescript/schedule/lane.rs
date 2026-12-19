@@ -585,7 +585,7 @@ async fn end(work: &Work<'_>, session: Session) {
 }
 
 /// A process that cannot be ended stops the audit.
-fn left_running(error: SessionError) -> Result<SessionError, Halt> {
+pub(super) fn left_running(error: SessionError) -> Result<SessionError, Halt> {
     match error {
         SessionError::StillRunning { processes } => {
             Err(Halt::Failed(Failure::StillRunning { processes }))

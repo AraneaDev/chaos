@@ -42,6 +42,8 @@ pub(super) enum Request<'a> {
         files: Option<Vec<PathBuf>>,
     },
     First(Asked),
+    /// Whether the config lists projects, and this folder is in one of them.
+    Lists(PathBuf),
     Extra(&'a Extra),
     /// The global setup, before a first run. The answer tells whether there is one.
     SetUp(bool),

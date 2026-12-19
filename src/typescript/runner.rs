@@ -112,6 +112,17 @@ pub struct Runner {
     pub node: PathBuf,
     /// What the person should know about these choices, one sentence or two each.
     pub notes: Vec<String>,
+    /// The vitest configs in folders above `package_root`, the nearest first. One that lists
+    /// the package as a project goes before `config`, but only vitest can tell. Empty when the
+    /// settings name the config.
+    pub above: Vec<Above>,
+}
+
+/// A config and the folder that the runner is started in for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Above {
+    pub folder: PathBuf,
+    pub config: PathBuf,
 }
 
 const OLDEST_NODE: u32 = 22;
@@ -147,7 +158,12 @@ fn find_runner_with(
     let version = installed_version(project, package, kind)?;
     let mut notes = vec![];
     let config = config_file(project, package, kind, settings, &mut notes)?;
+    let above = match (kind, &settings.runner_config) {
+        (RunnerKind::Vitest, None) => configs_above(project, package, settings),
+        _ => vec![],
+    };
     Ok(Runner {
+        above,
         kind,
         version,
         config,
@@ -236,6 +252,29 @@ fn config_file(
         settings_file.display()
     ));
     Ok(own)
+}
+
+/// For `Runner::above`. A folder whose script or vitest cannot be used is passed over, since
+/// the tests do not need it.
+fn configs_above(project: &Project, package: &Package, settings: &Settings) -> Vec<Above> {
+    let kind = RunnerKind::Vitest;
+    let folders = package.folder.ancestors().skip(1);
+    folders
+        .take_while(|folder| folder.starts_with(&project.copy_root))
+        .filter_map(|folder| {
+            let json = read_package_json(folder).ok()?;
+            let higher = Package {
+                folder: folder.to_path_buf(),
+                json: json.unwrap_or(Value::Null),
+            };
+            let config = config_file(project, &higher, kind, settings, &mut vec![]).ok()??;
+            installed_version(project, &higher, kind).ok()?;
+            Some(Above {
+                folder: higher.folder,
+                config,
+            })
+        })
+        .collect()
 }
 
 /// The file that the runner reads for the config `path`. jest also takes a folder: it uses

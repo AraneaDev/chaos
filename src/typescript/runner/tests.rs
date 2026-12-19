@@ -627,3 +627,32 @@ fn the_real_node_answers() {
     let node = find_node(&[], &source, Duration::from_secs(20)).unwrap();
     assert!(node.is_absolute() && node.is_file(), "{}", node.display());
 }
+
+/// Only vitest can tell what a config lists, so all that could are given, the nearest first.
+#[test]
+fn vitest_configs_above_the_package_are_given_unless_the_settings_name_one() {
+    let f = Fixture::new();
+    f.install("repo", "vitest", VITEST);
+    f.write("repo/packages/a/vitest.config.ts", "");
+    f.write("vitest.config.ts", "outside of what is copied");
+    assert_eq!(f.find().unwrap().above, []);
+
+    // Without a package of its own, and one that its script names.
+    let middle = f.write("repo/packages/vite.config.ts", "");
+    let scripts = r#"{"name": "top", "scripts": {"test": "vitest run --config all.ts"}}"#;
+    f.write("repo/package.json", scripts);
+    f.write("repo/vitest.config.ts", "");
+    let top = f.write("repo/all.ts", "");
+    let runner = f.find().unwrap();
+    assert_eq!(runner.package_root, f.base.join("repo/packages/a"));
+    let found: Vec<_> = runner.above.into_iter().map(|one| one.config).collect();
+    assert_eq!(found, [middle, top]);
+
+    let settings = Settings {
+        runner_config: Some(PathBuf::from("vitest.config.ts")),
+        ..Settings::default()
+    };
+    let node = f.path(&["bin"]);
+    let runner = find_runner_with(&f.project(), &settings, &node, Duration::from_secs(20)).unwrap();
+    assert_eq!(runner.above, []);
+}

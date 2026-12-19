@@ -9,6 +9,7 @@
 //! - At the end the tests that killed run once more without a mutant. What went wrong since is
 //!   the work of something outside of the project, and those mutants are tested again.
 
+mod above;
 mod first_run;
 mod lane;
 mod plan;
@@ -92,6 +93,10 @@ pub async fn test_mutants(
     progress: impl Fn(Progress),
     notes: &mut Vec<String>,
 ) -> Result<Results, Failure> {
+    let ctx = &Context {
+        runner: &above::choose(ctx, &stop, notes).await?,
+        ..*ctx
+    };
     let before = notes.len();
     let results = test_source(ctx, stop.clone(), &progress, notes).await;
     if !matches!(results, Err(Failure::BrokenBySwitches { .. }))

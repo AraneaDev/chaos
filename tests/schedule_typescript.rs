@@ -1690,3 +1690,119 @@ test("yes", () => {{
         }
     }
 }
+
+/// A package whose own tests notice nothing, and another one whose tests do. Which run depends on
+/// the config above them: what it is and what the settings say.
+#[tokio::test]
+async fn a_config_above_that_lists_the_package_brings_the_tests_of_its_other_projects() {
+    let config = |projects: &str| format!("export default {{ test: {{ {projects} }} }};\n");
+    let inline = r#"projects: [
+  { test: { name: "core", include: ["packages/core/**/*.test.ts"] } },
+  { test: { name: "app", include: ["packages/app/**/*.test.ts"] } }]"#;
+    let top = "vitest.config.ts";
+    let own = "Only the tests of the package packages/core ran, with the config \
+               packages/core/vitest.config.ts";
+    let above = "ran with the vitest config vitest.config.ts, because packages/core";
+    let settings = "runner_config = \"vitest.config.ts\"\n";
+    let folders = config("projects: [\"packages/*\"]");
+    let cases = [
+        ("folders", vec![(top, folders.clone())], true, above),
+        (
+            "config files",
+            vec![(top, config("projects: [\"packages/*/vitest.config.ts\"]"))],
+            true,
+            above,
+        ),
+        ("in the config", vec![(top, config(inline))], true, above),
+        (
+            "itself",
+            vec![(top, config("projects: [\".\", \"packages/app\"]"))],
+            true,
+            above,
+        ),
+        (
+            "others only",
+            vec![(top, config("projects: [\"packages/app\"]"))],
+            false,
+            own,
+        ),
+        (
+            "others only, in the config",
+            vec![(
+                top,
+                config(
+                    &inline
+                        .replace("core/**", "none/**")
+                        .replace("] } },\n", "], passWithNoTests: true } },\n"),
+                ),
+            )],
+            false,
+            own,
+        ),
+        ("no projects", vec![(top, config(""))], false, own),
+        (
+            "a file that vitest reads no more",
+            vec![(
+                "vitest.workspace.ts",
+                "export default [\"packages/*\"];\n".into(),
+            )],
+            false,
+            own,
+        ),
+        (
+            "broken",
+            vec![(top, "throw new Error(\"no such setting\");\n".into())],
+            false,
+            "vitest.config.ts is not used",
+        ),
+        (
+            "settings",
+            vec![
+                (top, folders),
+                ("packages/core/chaos.toml", settings.into()),
+            ],
+            false,
+            own,
+        ),
+    ];
+    let weak = "import { test } from 'vitest'; import { net } from '../src/price'; \
+                test('weak', () => { net(1); });";
+    let strong = "import { expect, test } from 'vitest'; import { net } from '../../core/src/price'; \
+                  test('strong', () => { expect(net(5)).toBe(4); });";
+    let source = "export const net = (a: number) => a - 1;\n";
+    for major in VERSIONS {
+        for (name, extra, finds, note) in &cases {
+            let mut files = vec![
+                (
+                    "package.json",
+                    r#"{"type": "module", "workspaces": ["packages/*"]}"#,
+                ),
+                (
+                    "packages/core/package.json",
+                    r#"{"name": "core", "type": "module"}"#,
+                ),
+                ("packages/core/vitest.config.ts", "export default {};\n"),
+                ("packages/core/src/price.ts", source),
+                ("packages/core/tests/price.test.ts", weak),
+                (
+                    "packages/app/package.json",
+                    r#"{"name": "app", "type": "module"}"#,
+                ),
+                ("packages/app/vitest.config.ts", "export default {};\n"),
+                ("packages/app/tests/app.test.ts", strong),
+            ];
+            files.extend(extra.iter().map(|(file, text)| (*file, text.as_str())));
+            let world = World::new(major, &files).await;
+            let (code, out, err) =
+                chaos(&world, &["audit", "packages/core/src/price.ts", "--json"]);
+            let what = format!("vitest {major}, {name}: {err} {out}");
+            assert_eq!(code, 0, "{what}");
+            let json: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(json["killed"].as_u64().unwrap() > 0, *finds, "{what}");
+            assert_eq!(json["not_reached"], 0, "{what}");
+            let notes = json["notes"].to_string();
+            assert!(notes.contains(note), "{what}");
+            assert_eq!(notes.contains("Only the tests"), !finds, "{what}");
+        }
+    }
+}

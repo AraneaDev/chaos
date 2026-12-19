@@ -675,6 +675,22 @@ async function list({ files: asked }) {
   return { files, notes, skips };
 }
 
+// Whether the config lists projects and this package is in one of them: as the folder of the
+// project, or with test files that are in a project of a folder above it.
+async function lists(folder) {
+  const listed = vitest.projects;
+  if (listed.every((project) => project.isRootProject())) return { lists: false };
+  const real = (file) => (existsSync(file) ? realpathSync(file) : file);
+  if (listed.some((project) => real(project.config.root) === folder)) return { lists: true };
+  const specs = await vitest.globTestSpecifications();
+  return {
+    lists: specs.some(({ project, moduleId }) => {
+      const isAbove = folder.startsWith(real(project.config.root) + path.sep);
+      return isAbove && moduleId.startsWith(folder + path.sep);
+    }),
+  };
+}
+
 // Runs those of `files` that load the audited file for sure, and gives the others in `rest`: first
 // those of which the source does not tell, then, unless `skips`, those that do not seem to. Chaos
 // asks for these one by one, so that one that hangs or breaks is left out alone.
@@ -773,11 +789,13 @@ async function answer(request) {
         ? lastErrors()
         : request.list
           ? list(request.list)
-          : first
-            ? firstRun(first)
-            : extra
-              ? runExtra(extra)
-              : runJob(request.run));
+          : request.lists
+            ? lists(request.lists)
+            : first
+              ? firstRun(first)
+              : extra
+                ? runExtra(extra)
+                : runJob(request.run));
     send({ result });
   } catch (error) {
     send({ failed: describe(error) });

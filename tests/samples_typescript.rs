@@ -232,10 +232,9 @@ async fn a_workspace_with_a_vitest_project_per_package() {
     check_workspace(&[], 2).await;
 }
 
-/// The same when the package has a config of its own, which is also how vitest describes it.
-/// Chaos then runs only that package, as its README says, and not what `npm test` runs.
+/// The same when the package has a config of its own, which is also how vitest describes it. The
+/// one at the top lists the package, so that is the one to use, as with `npm test`.
 #[tokio::test]
-#[ignore = "with a config in the package, the tests of the other vitest projects do not run"]
 async fn a_workspace_where_each_package_has_a_config() {
     let config = "export default { test: { name: \"core\" } };\n";
     check_workspace(&[("packages/core/vitest.config.ts", config)], 1).await;

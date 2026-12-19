@@ -376,12 +376,6 @@ async fn runner_for(
         return Err(AuditError::OnlyListed(project.file.clone()));
     }
     notes.extend(runner.notes.iter().cloned());
-    if typescript::workspace::is_part(&runner.package_root, &project.copy_root) {
-        let package = shown_name(&runner.package_root, &project.copy_root);
-        notes.push(format!(
-            "Only the tests of the package {package} ran. Those of other packages in the workspace did not, also when they use this file."
-        ));
-    }
     Ok(runner)
 }
 
