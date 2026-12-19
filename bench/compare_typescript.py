@@ -10,7 +10,10 @@ its own copy in a short temporary folder, with the packages of the project, and 
 removed afterwards, also on Ctrl-C and on errors. Stryker is installed once into a cache outside
 the repository and from there only into its own copy, in a folder where it finds the vitest of
 the project. A project with a link to a place outside of it is refused, because the tools could
-write there through it. Only a `node_modules` that is a link is copied instead.
+write there through it. Only a `node_modules` that is a link is copied instead. The tools do not
+get the environment variables that name the project. When a file of the project has changed all
+the same, for example because a setting of the project names its full path, the result does not
+count and says which one.
 
 One audit at a time, the tools take turns, and the middle run by total time counts. Both get the
 same number of workers and the same test files, and neither changes texts. With `--keep-every N`
@@ -30,11 +33,11 @@ import datetime
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -292,12 +295,13 @@ def vitest_version(folder):
         return json.load(opened)["version"]
 
 
-def remove_other_tests(vitest, dest, package, tests, config):
+def remove_other_tests(vitest, dest, package, tests, config, names):
     """Takes every test file away from the copy `dest` that vitest would run for this package and
     that is not one of `tests`. Returns how many."""
     command = ["node", os.path.join(vitest, "vitest.mjs"), "list", "--filesOnly", "--json"]
     command += ["--config", config] if config else []
-    done = subprocess.run(command, cwd=package, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    env, _ = shared.tool_env(names, package)
+    done = subprocess.run(command, cwd=package, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     try:
         # Something in the project can write a line of its own before it.
         listed = json.loads(done.stdout[done.stdout.index("["):])
@@ -320,13 +324,14 @@ def remove_other_tests(vitest, dest, package, tests, config):
 def thin(args, dest, write):
     """Leaves tests out of the files in `dest`, and says per file which stay and which go."""
     selection = {}
+    env, _ = shared.tool_env(args.names, os.getcwd())
     for test in args.tests:
         path = os.path.join(dest, test)
         with open(path, "rb") as opened:
             source = opened.read().decode()
         question = {"name": os.path.basename(test), "source": source, "keepEvery": args.keep_every}
         command = ["node", os.path.join(HERE, "thin_tests.mjs"), stryker_gaps.instrumenter()]
-        done = subprocess.run(command, input=json.dumps(question).encode(), capture_output=True)
+        done = subprocess.run(command, input=json.dumps(question).encode(), capture_output=True, env=env)
         if done.returncode != 0:
             raise SetupError(f"{test}: {done.stderr.decode().strip()[-300:]}")
         answer = json.loads(done.stdout)
@@ -350,13 +355,13 @@ def new_copy(args, work, name):
             shared.inside(dest, os.path.dirname(link))
             os.unlink(link)
     shared.refuse_links(dest)
-    for needed in [args.file, *args.tests]:
+    for needed in [args.file, *args.tests, *([args.config] if args.config else [])]:
         if not os.path.isfile(os.path.join(dest, needed)):
             raise SetupError(f"`{needed}` is no file in the copy of the project (is it tracked in git?)")
     if args.use_git:
         # Chaos copies the whole repository when git says that the project is part of it.
         for command in (["init", "-q"], ["add", "-A", "-f"]):
-            subprocess.run(["git", *command], cwd=dest, check=True, capture_output=True, env=shared.git_env())
+            subprocess.run(["git", *command], cwd=dest, check=True, capture_output=True, env={**shared.git_env(), "PWD": dest})
     copy_packages(args.project, dest)
     shared.refuse_links(dest)
     if args.keep_every > 1:
@@ -382,7 +387,7 @@ class Copies:
         if self.vitest.split(".")[0] not in VITEST:
             raise SetupError(f"vitest {self.vitest} is not one of {', '.join(VITEST)}")
         self.stryker = os.path.join(stryker, self.package).rstrip("/")
-        self.removed = remove_other_tests(vitest, stryker, self.stryker, self.tests, args.vitest_config)
+        self.removed = remove_other_tests(vitest, stryker, self.stryker, self.tests, args.vitest_config, args.names)
         self.prepare_chaos()
         self.prepare_stryker()
 
@@ -419,9 +424,9 @@ class Copies:
 # --- One run of each tool -------------------------------------------------------------------
 
 
-def chaos_env(work):
+def chaos_env(args, work):
     return {
-        **os.environ,
+        **shared.tool_env(args.names, work)[0],
         "XDG_CONFIG_HOME": os.path.join(work, "cfg"),
         "XDG_CACHE_HOME": os.path.join(work, "c"),
     }
@@ -430,7 +435,7 @@ def chaos_env(work):
 def ask_chaos(args, copies, *options):
     """`(code, answer or None, stderr, seconds)` of `chaos audit FILE --json`."""
     command = [args.chaos, "audit", copies.file, "--json", *options]
-    code, out, err, seconds = shared.run_process(command, copies.chaos, chaos_env(copies.work))
+    code, out, err, seconds = shared.run_process(command, copies.chaos, chaos_env(args, copies.work))
     try:
         answer = json.loads(out) if code == 0 else None
     except ValueError as error:
@@ -459,7 +464,7 @@ def run_stryker(args, copies):
     if os.path.exists(copies.report):
         os.remove(copies.report)
     command = ["node", copies.program, "run", copies.config]
-    code, out, err, seconds = shared.run_process(command, copies.stryker, dict(os.environ))
+    code, out, err, seconds = shared.run_process(command, copies.stryker, shared.tool_env(args.names, copies.stryker)[0])
     log = out + err
     run = {"seconds": seconds, "problems": []}
     if code != 0 or not os.path.exists(copies.report):
@@ -551,6 +556,7 @@ def render(header, result, chaos_runs, stryker_runs):
         for name, runs in (("Chaos", chaos_runs), ("Stryker", stryker_runs)):
             for number, run in enumerate(runs, 1):
                 problems += [f"  {name} run {number}: {p}" for p in run["problems"]]
+        problems += [f"  {p}" for p in result.get("setup_problems", [])]
         if result.get("incomplete"):
             problems.append(f"  incomplete: {result['incomplete']}")
         shared.banner(out, ["THIS RESULT DOES NOT COUNT. Problems:", *problems])
@@ -636,6 +642,7 @@ def parse_args(argv):
     for name in ("runs", "keep_every", "workers"):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be 1 or more")
+    args.names = [os.path.abspath(args.project), os.path.realpath(args.project)]
     args.project = os.path.realpath(args.project)
     args.chaos = os.path.abspath(args.chaos)
     args.out = os.path.abspath(args.out)
@@ -646,6 +653,17 @@ def parse_args(argv):
             parser.error(f"{each} is not relative to the project folder")
         if not os.path.isfile(os.path.join(args.project, each)):
             parser.error(f"{each} is no file in {args.project}")
+    args.config = None
+    if args.vitest_config:
+        # Relative to the folder of the package, as vitest itself reads it there.
+        package = package_folder(args.project, args.file)
+        config = os.path.normpath(os.path.join(package, args.vitest_config))
+        if os.path.isabs(args.vitest_config) or config.split("/")[0] == "..":
+            parser.error(f"{args.vitest_config} is not relative to the package and inside of the project")
+        if not os.path.isfile(os.path.join(args.project, config)):
+            parser.error(f"{config} is no file in {args.project}")
+        args.vitest_config = os.path.relpath(config, package or ".")
+        args.config = config
     if len(os.path.realpath(args.tmp_base)) > shared.MAX_TMP_BASE:
         parser.error(f"--tmp-base is longer than {shared.MAX_TMP_BASE} characters, Chaos's socket path would be too long")
     return args
@@ -657,12 +675,9 @@ def main(argv=None):
         raise SetupError(f"{args.chaos} is not a program")
     # SIGTERM ends the comparison the same way Ctrl-C does, so the copies are deleted.
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
-    args.use_git = shared.is_git_project(args.project)
-    work = tempfile.mkdtemp(prefix="cmp", dir=os.path.realpath(args.tmp_base))
-    try:
+    with shared.working_folder(args) as work:
+        args.use_git = shared.is_git_project(args.project)
         return run_all(args, work)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
 
 
 def run_all(args, work):
@@ -673,15 +688,15 @@ def run_all(args, work):
         "tests": " ".join(args.tests),
         "runs per tool": args.runs,
         "workers of each tool": args.workers,
-        "chaos": shared.tool_version(args.chaos),
+        "chaos": shared.tool_version(args, shlex.quote(args.chaos)),
         "stryker": STRYKER,
         "vitest": copies.vitest,
         "test files taken from the copy of Stryker": copies.removed,
+        "variables the tools do not get": " ".join(shared.tool_env(args.names, work)[1]) or "(none)",
         "copy": "git ls-files and the installed packages" if args.use_git else "whole folder without caches",
         "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         **shared.selection_header(args.keep_every, selection),
     }
-    os.makedirs(args.out, exist_ok=True)
     keep = f"-keep{args.keep_every}" if args.keep_every > 1 else ""
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     base = os.path.join(args.out, f"compare-{os.path.basename(args.file)}{keep}-{stamp}")
@@ -694,15 +709,18 @@ def run_all(args, work):
     except BaseException as error:
         result = compare(*runs.values())
         result.update(counts=False, incomplete=type(error).__name__)
+        shared.note_change(args, result)
         write_results(base, header, result, *runs.values())
         raise
     result = compare(*runs.values())
+    shared.note_change(args, result)
     # The result is on disk before the extra runs start, so a failing one cannot cost it.
     write_results(base, header, result, *runs.values())
     result["line_probes"] = {
         line: shared.guarded_probe(lambda line=line: probe(args, copies, line))
         for line in result.get("groups", {}).get("only_stryker", [])
     }
+    shared.note_change(args, result)
     sys.stdout.write(write_results(base, header, result, *runs.values()))
     print(f"written: {base}.txt and {base}.json", file=sys.stderr)
     return 0 if result["counts"] else 2

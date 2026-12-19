@@ -203,7 +203,7 @@ const files = readdirSync("src").filter((file) => file.includes(".test."));
 console.log(JSON.stringify(files.map((file) => ({ file: `${process.cwd()}/src/${file}` }))));
 """
     WRITES = """mkdir -p .stryker-tmp node_modules/.vite node_modules/.stryker
-for file in .stryker-tmp/x node_modules/.vite/x node_modules/.stryker/x node_modules/dep/index.js src/a.ts chaos.toml
+for file in .stryker-tmp/x node_modules/.vite/x node_modules/.stryker/x node_modules/dep/index.js src/a.ts chaos.toml $PWD/pwd $INIT_CWD/init $npm_package_json/npm
 do echo written >> $file; done
 """
 
@@ -247,6 +247,25 @@ do echo written >> $file; done
                     found[path] = None
         return found
 
+    def run_in(self, top, away, project, fakes, *more):
+        """Runs the whole comparison as if started in the project: `(what it refused, its output)`."""
+        installed = compare.stryker_gaps.installed
+        modules = os.path.join(fakes, "modules")
+        fake = mock.patch.object(
+            compare.stryker_gaps, "installed",
+            lambda name, *flags: modules if name == "stryker-vitest" else installed(name, *flags),
+        )  # fmt: skip
+        arguments = [project, "packages/a/src/a.ts", "--tests", "packages/a/src/a.test.ts", "--keep-every", "2"]
+        arguments += ["--runs", "1", "--chaos", os.path.join(fakes, "chaos"), "--out", os.path.join(away, "out")]
+        started = mock.patch.dict(os.environ, {"PWD": project, "INIT_CWD": project, "npm_package_json": project})
+        said, quiet = None, io.StringIO()
+        with fake, started, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            try:
+                compare.main([*arguments, "--tmp-base", away, *more])
+            except compare.SetupError as error:
+                said = str(error)
+        return said, quiet.getvalue()
+
     def check(self, linked, refused, relative=False, git=False):
         with tempfile.TemporaryDirectory() as top, tempfile.TemporaryDirectory(dir="/tmp") as away:
             top = os.path.realpath(top)
@@ -259,29 +278,16 @@ do echo written >> $file; done
                 for command in (["init", "-q"], ["add", "-A", "-f"]):
                     subprocess.run(["git", "-C", project, *command], check=True, capture_output=True)
             before = self.everything(top)
-            installed = compare.stryker_gaps.installed
-            modules = os.path.join(fakes, "modules")
-            fake = mock.patch.object(
-                compare.stryker_gaps, "installed",
-                lambda name, *flags: modules if name == "stryker-vitest" else installed(name, *flags),
-            )  # fmt: skip
-            out, tests = os.path.join(away, "out"), "packages/a/src/a.test.ts"
-            arguments = [project, "packages/a/src/a.ts", "--tests", tests, "--keep-every", "2", "--runs", "1"]
-            arguments += ["--chaos", os.path.join(fakes, "chaos"), "--out", out, "--tmp-base", away]
-            said, quiet = None, io.StringIO()
-            with fake, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
-                try:
-                    compare.main(arguments)
-                except compare.SetupError as error:
-                    said = str(error)
+            said, output = self.run_in(top, away, project, fakes)
             self.assertEqual(self.everything(top), before)
             if refused:
                 self.assertIn("leads out of the copy", said or "nothing")
                 self.assertIn(linked, said)
-                self.assertNotIn("run 1", quiet.getvalue())
+                self.assertNotIn("run 1", output)
             else:
                 self.assertIsNone(said)
-                self.assertIn("run 1 of 1: stryker", quiet.getvalue())
+                self.assertIn("run 1 of 1: stryker", output)
+                self.assertNotIn("project was changed", output)
 
     def check_all(self, linked, refused=True):
         for relative in (False, True):
@@ -315,6 +321,39 @@ do echo written >> $file; done
     def test_one_package_is_a_link(self):
         self.check_all("packages/a/node_modules/dep")
 
+    def test_a_change_of_the_project_is_told(self):
+        with tempfile.TemporaryDirectory() as top, tempfile.TemporaryDirectory(dir="/tmp") as away:
+            project, fakes = self.project(os.path.realpath(top))
+            with open(os.path.join(fakes, "chaos"), "w") as opened:
+                opened.write(f"#!/bin/sh\n[ $1 = audit ] && echo x > {project}/node_modules/new\nexit 1\n")
+            said, output = self.run_in(top, away, project, fakes)
+            self.assertIsNone(said)
+            self.assertIn("THIS RESULT DOES NOT COUNT", output)
+            self.assertIn("the project was changed: node_modules/new", output)
+            # Also when it goes wrong before the first run.
+            with open(os.path.join(project, "node_modules/vitest/vitest.mjs"), "w") as opened:
+                opened.write(f"import fs from 'node:fs'; fs.writeFileSync('{project}/other', '');")
+            said, _ = self.run_in(top, away, project, fakes)
+            self.assertIn("vitest does not list", said)
+            self.assertIn("the project was changed: other", said)
+
+    def test_the_config_of_vitest_stays_in_the_project(self):
+        with tempfile.TemporaryDirectory() as top, tempfile.TemporaryDirectory(dir="/tmp") as away:
+            project, fakes = self.project(os.path.realpath(top))
+            for path in ("p/packages/a/c.ts", "p/c.ts", "c.ts"):
+                open(os.path.join(top, path), "w").close()
+            for config in (f"{project}/packages/a/c.ts", "../../../c.ts", "src/../../../../c.ts", "none.ts"):
+                with self.assertRaises(SystemExit, msg=config):
+                    self.run_in(top, away, project, fakes, "--vitest-config", config)
+            for config in ("c.ts", "src/../c.ts", "../../c.ts"):
+                said, output = self.run_in(top, away, project, fakes, "--vitest-config", config)
+                self.assertIsNone(said)
+                self.assertIn("run 1 of 1: stryker", output)
+            os.remove(os.path.join(project, "c.ts"))
+            os.symlink(os.path.join(os.path.realpath(top), "c.ts"), os.path.join(project, "c.ts"))
+            said, _ = self.run_in(top, away, project, fakes, "--vitest-config", "../../c.ts")
+            self.assertIn("leads out of the copy", said)
+
     def test_links_inside_the_project_are_fine(self):
         with tempfile.TemporaryDirectory() as top:
             top = os.path.realpath(top)
@@ -341,7 +380,7 @@ class LeavingOutTests(unittest.TestCase):
             path = os.path.join(top, name)
             with open(path, "wb") as opened:
                 opened.write(source.encode())
-            args = types.SimpleNamespace(tests=[name], keep_every=keep_every)
+            args = types.SimpleNamespace(tests=[name], names=[top], keep_every=keep_every)
             chosen = compare.thin(args, top, write=True)[name]
             with open(path, "rb") as opened:
                 return opened.read().decode(), chosen["kept"], chosen["left_out"]

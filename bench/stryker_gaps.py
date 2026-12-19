@@ -58,7 +58,11 @@ def installed(packages, *flags):
         for file in ("package.json", "package-lock.json"):
             shutil.copy(os.path.join(HERE, packages, file), unfinished)
         command = ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund", *flags]
-        done = subprocess.run(command, cwd=unfinished, capture_output=True, text=True)
+        # Started by npm itself, its variables name the project it was started in.
+        places = ("INIT_CWD", "OLDPWD", "npm_config_local_prefix", "npm_package_json")
+        env = {name: value for name, value in os.environ.items() if name not in places}
+        env["PWD"] = unfinished
+        done = subprocess.run(command, cwd=unfinished, env=env, capture_output=True, text=True)
         if done.returncode != 0:
             shutil.rmtree(unfinished)
             sys.exit(f"cannot install {packages}: {done.stderr.strip()[-500:]}")
