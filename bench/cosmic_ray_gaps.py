@@ -52,9 +52,8 @@ TYPES = {
     "object",
 }
 
+# The same as a `not` in front, whatever a class says. `==` and `!=` are two methods.
 OPPOSITE = {
-    ast.Eq: ast.NotEq,
-    ast.NotEq: ast.Eq,
     ast.Is: ast.IsNot,
     ast.IsNot: ast.Is,
     ast.In: ast.NotIn,
@@ -83,8 +82,38 @@ def same(left, right):
 # --- What no program can notice --------------------------------------------------------
 
 
+def bound_names(tree):
+    """The names that a file binds itself, so they are not what they are elsewhere. None when
+    `from x import *` can bind any name."""
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            found.add(node.id)
+        elif isinstance(node, ast.arg):
+            found.add(node.arg)
+        elif isinstance(node, ast.ImportFrom) and node.module in ("typing", "typing_extensions"):
+            continue
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [each.asname or each.name.split(".")[0] for each in node.names]
+            if "*" in names:
+                return None
+            found.update(names)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            found.update(node.names)
+        elif isinstance(node, ast.MatchMapping):
+            found.add(node.rest)
+        elif not isinstance(node, ast.alias) and isinstance(getattr(node, "name", None), str):
+            # A function, a class, a handler, a pattern or a type parameter.
+            found.add(node.name)
+    return found
+
+
 class Simplifier(ast.NodeTransformer):
-    """Writes code that means the same in the same way."""
+    """Writes code that means the same in the same way, also for a class that gives operators,
+    `__bool__` and `__index__` a meaning of its own."""
+
+    def __init__(self, bound):
+        self.bound = bound
 
     def visit_Name(self, node):
         """How cosmic-ray writes one more than a float that is infinite."""
@@ -112,8 +141,7 @@ class Simplifier(ast.NodeTransformer):
             return node
         value = operand.value
         if isinstance(node.op, ast.Not):
-            # False counts as 0 and True as 1.
-            return ast.Constant(int(not value))
+            return ast.Constant(not value)
         if isinstance(node.op, ast.Invert) and type(value) is not int:
             return node
         work = {ast.USub: lambda: -value, ast.UAdd: lambda: +value, ast.Invert: lambda: ~value}
@@ -131,11 +159,10 @@ class Simplifier(ast.NodeTransformer):
 
     def visit_BoolOp(self, node):
         self.generic_visit(node)
-        values = []
-        for value in node.values:
-            inner = isinstance(value, ast.BoolOp) and type(value.op) is type(node.op)
-            values += value.values if inner else [value]
-        node.values = values
+        # Only the last one: `(a or b) or c` can ask `a` twice whether it is true.
+        last = node.values[-1]
+        if isinstance(last, ast.BoolOp) and type(last.op) is type(node.op):
+            node.values[-1:] = last.values
         return node
 
     def visit_If(self, node):
@@ -164,7 +191,7 @@ class Simplifier(ast.NodeTransformer):
         self.generic_visit(node)
         if isinstance(node.type, ast.Tuple):
             kept = [each for each in node.type.elts if not never_raised(each)]
-            names = [last_name(each) for each in kept]
+            names = [self.builtin(each) for each in kept]
             kept = [
                 each
                 for at, each in enumerate(kept)
@@ -178,6 +205,13 @@ class Simplifier(ast.NodeTransformer):
         elif node.type is not None and never_raised(node.type):
             node.type = ast.Name(COSMIC_NEVER_RAISED, ast.Load())
         return node
+
+    def builtin(self, node):
+        """The name of a built-in, or None when it can be something else."""
+        if isinstance(node, ast.Attribute):
+            return node.attr if last_name(node.value) == "builtins" else None
+        name = last_name(node)
+        return None if self.bound is None or name in self.bound else name
 
     def visit_FunctionDef(self, node):
         self.generic_visit(node)
@@ -233,7 +267,7 @@ def truth(test):
             if is_constant(value, nothing):
                 continue
             if is_constant(value, not nothing):
-                if all(isinstance(each, (ast.Name, ast.Constant)) for each in values):
+                if not values:
                     return value
                 values.append(value)
                 break
@@ -253,7 +287,7 @@ def simplified(source):
             tree = ast.parse(source)
         except (SyntaxError, ValueError):
             return None
-        return ast.dump(Simplifier().visit(tree))
+        return ast.dump(Simplifier(bound_names(tree)).visit(tree))
 
 
 # --- The exceptions that the README names ----------------------------------------------
@@ -269,7 +303,9 @@ class Places(ast.NodeVisitor):
         self.types = []
         self.signatures = []
         self.not_signature = []
-        self.visit(ast.parse(source))
+        tree = ast.parse(source)
+        self.bound = bound_names(tree)
+        self.visit(tree)
 
     def span(self, node):
         return (
@@ -311,20 +347,40 @@ class Places(ast.NodeVisitor):
         self.add_type(node)
 
     def visit_Subscript(self, node):
-        if last_name(node.value) == "Literal":
+        if isinstance(node.value, ast.Attribute):
+            literal = node.value.attr == "Literal"
+        else:
+            literal = last_name(node.value) == "Literal" and self.unbound("Literal")
+        if literal:
             self.add_type(node)
         self.generic_visit(node)
 
     def visit_If(self, node):
         if last_name(node.test) == "TYPE_CHECKING":
-            self.types.append((self.span(node)[0], self.span(node.body[-1])[1]))
+            self.types.append((self.span(node.body[0])[0], self.span(node.body[-1])[1]))
         self.generic_visit(node)
 
     def visit_BinOp(self, node):
-        if is_union(node):
+        if self.is_union(node):
             # Its operands are types by themselves, or code such as any other.
             self.types.append((self.span(node.left)[1], self.span(node.right)[0]))
         self.generic_visit(node)
+
+    def unbound(self, name):
+        return self.bound is not None and name not in self.bound
+
+    def is_union(self, node):
+        """As `is_union_of_types` in src/python/find.rs."""
+        if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.BitOr):
+            return False
+        return self.is_type(node.left) and self.is_type(node.right)
+
+    def is_type(self, node):
+        if isinstance(node, ast.Subscript):
+            return self.is_type(node.value)
+        if isinstance(node, ast.Name):
+            return node.id in TYPES and self.unbound(node.id)
+        return is_constant(node, None) or self.is_union(node)
 
     def reason(self, at):
         """Why Chaos does not make this change at byte `at`, when the README names it."""
@@ -337,22 +393,6 @@ class Places(ast.NodeVisitor):
         if inside(self.signatures) and not inside(self.not_signature):
             return "the signature of a function"
         return None
-
-
-def is_union(node):
-    """As `is_union_of_types` in src/python/find.rs."""
-    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.BitOr):
-        return False
-    sides = [node.left, node.right]
-    return any(is_constant(side, None) for side in sides) or all(map(is_type, sides))
-
-
-def is_type(node):
-    if isinstance(node, ast.Subscript):
-        return is_type(node.value)
-    if isinstance(node, ast.Name):
-        return node.id in TYPES
-    return is_constant(node, None) or is_union(node)
 
 
 # --- The changes -----------------------------------------------------------------------

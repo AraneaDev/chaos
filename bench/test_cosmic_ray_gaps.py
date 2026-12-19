@@ -46,7 +46,9 @@ class Simplifying(unittest.TestCase):
     def test_numbers_that_are_worked_out(self):
         self.assert_same("x = (5 + 1)", "x = 6")
         self.assert_same("x = -(5 + 1)", "x = ~5")
-        self.assert_same("x = not 1", "x = 1 - 1")
+        self.assert_same("x = not 1", "x = False")
+        # `is False` tells them apart, and so does the text of it.
+        self.assert_different("x = not 1", "x = 1 - 1")
         self.assert_same("x = -(1 - 0.5) ** b", "x = -0.5 ** b")
         self.assert_different("x = (0.5 - 1) ** b", "x = -0.5 ** b")
         self.assert_different("x = 5 * 1", "x = 5")
@@ -60,14 +62,22 @@ class Simplifying(unittest.TestCase):
 
     def test_only_the_truth_of_a_test_counts(self):
         self.assert_same("if 5: pass", "if 4: pass")
-        self.assert_same("while not a == b: pass", "while a != b: pass")
+        self.assert_same("while not a is b: pass", "while a is not b: pass")
+        self.assert_same("if not a in b: pass", "if a not in b: pass")
+        # Two methods, of which a class can have one.
+        self.assert_different("while not a == b: pass", "while a != b: pass")
         self.assert_same("x = b if not not a else c", "x = b if a else c")
         self.assert_same("assert a and 5", "assert a")
-        self.assert_same("assert a and 0", "assert False")
-        # Here it runs f first, and there the value is used.
+        self.assert_same("assert 1 and 0 and a", "assert False")
+        # Here it runs f or a `__bool__` first, and there the value is used.
         self.assert_different("assert f() and 0", "assert False")
+        self.assert_different("assert a and 0", "assert False")
         self.assert_different("x = a and 5", "x = a")
         self.assert_different("if not a < b: pass", "if a >= b: pass")
+
+    def test_a_chain_asks_each_once_whether_it_is_true(self):
+        self.assert_same("x = a or (b or c)", "x = a or b or c")
+        self.assert_different("x = (a or b) or c", "x = a or b or c")
 
     def test_a_type_that_is_no_longer_caught(self):
         def handler(types):
@@ -81,6 +91,13 @@ class Simplifying(unittest.TestCase):
         self.assert_same(handler("(A, BaseException)"), handler("BaseException"))
         self.assert_different(handler("(A, Exception)"), handler("Exception"))
         self.assert_different(handler("(KeyboardInterrupt, Exception)"), handler("Exception"))
+        self.assert_same(handler("(KeyError, builtins.Exception)"), handler("builtins.Exception"))
+        # These can be other classes than the built-in ones.
+        other = handler("(jobs.TimeoutError, Exception)")
+        self.assert_different(other, handler("Exception"))
+        for bound in ["class KeyError(BaseException): pass", "from jobs import *"]:
+            mine = f"{bound}\n{handler('(KeyError, Exception)')}"
+            self.assert_different(mine, f"{bound}\n{handler('Exception')}")
 
     def test_a_decorator_that_changes_nothing_is_none(self):
         self.assert_same("@(lambda f: f)\n@b\ndef f(): pass", "@b\ndef f(): pass")
@@ -151,6 +168,10 @@ class Comparing(unittest.TestCase):
             ("def f(a=1 + 2, *, b): pass\n", "+", "-"),
             ("x: int = a | b\n", "|", "+"),
             ("x = a | int\n", "|", "+"),
+            ("x = a | None\n", "|", "+"),
+            ("def f(type): type | None\n", "|", "+"),
+            ("class Literal: pass\nx = Literal[1]\n", "1", "2"),
+            ("if TYPE_CHECKING:\n    x = 1\n", "T", "not T"),
             ("x = b % a\n", "%", "-"),
             ("x = {**a}\n", "**", "-"),
             ("async def f(a):\n    async for b in a: pass\n", "in a", "in []"),
@@ -232,8 +253,7 @@ class Comparing(unittest.TestCase):
         self.assertEqual(gaps.read(b"a = 1\rb = 2\r"), "a = 1\nb = 2\n")
 
     def test_an_operand_of_a_union_of_types_is_no_type(self):
-        source = "x = int | f[1]\n"
-        source = source.replace("int", "None")
+        source = "x = None | int[f(1)]\n"
         change = changed(source, "NumberReplacer", "1", "2")
         self.assertEqual(len(gaps.compare(source, listing(), [change])[0]), 1)
         operator = changed(source, "ReplaceBinaryOperator_BitOr_Add", "|", "+")

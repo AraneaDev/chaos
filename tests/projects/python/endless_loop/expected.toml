@@ -16,6 +16,14 @@ mutator = "condition"
 replacement = "False"
 outcome = "killed"
 
+# test_countdown: assert 3 == 0
+[[mutant]]
+file = "countdown.py"
+line = 2
+mutator = "condition"
+replacement = "not n != 0"
+outcome = "killed"
+
 [[mutant]]
 file = "countdown.py"
 line = 2
