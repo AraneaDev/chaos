@@ -7,10 +7,10 @@ list their changes. Each changed file is read as a syntax tree, and two changes 
 when their trees are, after `simplified` has taken away differences that no program can
 notice. A change of cosmic-ray that Chaos does not make is printed, unless it changes
 nothing, does not compile, or is one of the exceptions that the README names: those are
-counted by their reason. So are changes that another change of Chaos stands for, because they
-raise the same TypeError or mean the same. A change of Chaos is read as it is written into the file, which can
-differ from how it is shown, and one that does not compile there is printed too. The exit code
-is 1 when anything is printed.
+counted by their reason. No change stands for another one: a class can give any operator a
+meaning of its own. A change of Chaos is read as it is written into the file, which can differ
+from how it is shown, and one that does not compile there is printed too. The exit code is 1
+when anything is printed.
 
 VariableReplacer and VariableInserter are left out. They only run when a configuration names
 a variable for them.
@@ -51,10 +51,6 @@ TYPES = {
     "type",
     "object",
 }
-
-ORDERS = ("Lt", "LtE", "Gt", "GtE")
-# After a text these all raise a TypeError, whatever follows.
-RAISE_AFTER_TEXT = ("Sub", "FloorDiv", "Pow", "RShift", "LShift", "BitOr", "BitAnd", "BitXor")
 
 OPPOSITE = {
     ast.Eq: ast.NotEq,
@@ -273,7 +269,6 @@ class Places(ast.NodeVisitor):
         self.types = []
         self.signatures = []
         self.not_signature = []
-        self.operators = []
         self.visit(ast.parse(source))
 
     def span(self, node):
@@ -329,18 +324,9 @@ class Places(ast.NodeVisitor):
         if is_union(node):
             # Its operands are types by themselves, or code such as any other.
             self.types.append((self.span(node.left)[1], self.span(node.right)[0]))
-        self.operators.append((self.span(node.left)[1], self.span(node.right)[0], node))
         self.generic_visit(node)
 
-    def visit_Compare(self, node):
-        left = node.left
-        for op, right in zip(node.ops, node.comparators):
-            pair = ast.Compare(left, [op], [right])
-            self.operators.append((self.span(left)[1], self.span(right)[0], pair))
-            left = right
-        self.generic_visit(node)
-
-    def reason(self, operator, at):
+    def reason(self, at):
         """Why Chaos does not make this change at byte `at`, when the README names it."""
 
         def inside(spans):
@@ -351,51 +337,6 @@ class Places(ast.NodeVisitor):
         if inside(self.signatures) and not inside(self.not_signature):
             return "the signature of a function"
         return None
-
-    def stand_in(self, operator, at):
-        """When another change stands for this one of cosmic-ray: why, and what that one types
-        over the operator at byte `at`, as (reason, place, any of these)."""
-        around = [(start, end, node) for start, end, node in self.operators if start <= at < end]
-        if not around:
-            return None
-        # The innermost operator whose place this is.
-        start, end, node = min(around, key=lambda each: each[1] - each[0])
-        becomes = operator.split("_")[-1]
-        if isinstance(node, ast.Compare) and (
-            is_constant(node.left, None) or is_constant(node.comparators[0], None)
-        ):
-            if becomes in ORDERS and type(node.ops[0]).__name__ in ORDERS:
-                reason = "another order next to None, which raises like the one that is there"
-                return reason, (start, end), ["<", "<=", ">", ">="]
-            if becomes in ORDERS:
-                return "an order next to None, made by the one to <", (start, end), ["<"]
-            same = {"Is": "Eq", "IsNot": "NotEq"}.get(becomes, becomes)
-            if typed := {"Eq": ["==", "is"], "NotEq": ["!=", "is not"]}.get(same):
-                reason = "identity next to None, which is the same as equality"
-                return reason, (start, end), typed
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) and is_text(node.left):
-            if becomes in RAISE_AFTER_TEXT:
-                return "an operator after a text, made by the one to -", (start, end), ["-"]
-        return None
-
-
-def typed_over(source, place, new):
-    """The source with `new` in the place of the operator between two operands."""
-    data = source.encode()
-    start, end = place
-    # Brackets, comments and line ends can stand around it.
-    around = r"(#[^\n]*|[\s()\\\\])*"
-    found = re.match(rf"({around})(is\s+not\b|is\b|[<>=!]=|[<>%])", data[start:end].decode())
-    if found is None:
-        return source
-    before, old = found.group(1), found.group(3)
-    after = data[start:].decode()[len(before) + len(old) :]
-    return f"{data[:start].decode()}{before} {new} {after}"
-
-
-def is_text(node):
-    text = isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
-    return text or isinstance(node, ast.JoinedStr)
 
 
 def is_union(node):
@@ -550,9 +491,7 @@ def compare(source, listing, changes):
         elif not names(changed) <= known:
             # cosmic-ray types `is not` over the operator of `a==b`, which gives `a is notb`.
             counts["two words that cosmic-ray ran together"] += 1
-        elif reason := made_by_another(source, places, operator, at, made | {unchanged}):
-            counts[reason] += 1
-        elif reason := places.reason(operator, at):
+        elif reason := places.reason(at):
             counts[f"exception: {reason}"] += 1
         elif reason := not_made(listing, operator, at):
             counts[f"reported as skipped: {reason}"] += 1
@@ -561,16 +500,6 @@ def compare(source, listing, changes):
             text = "".join(changed.splitlines()[line - 1 : line])
             gaps.append((line, operator, text.strip()))
     return gaps, counts
-
-
-def made_by_another(source, places, operator, at, made):
-    """The reason when the change that stands for this one is there, or is what the file says
-    already."""
-    if found := places.stand_in(operator, at):
-        reason, place, typed = found
-        if any(simplified(typed_over(source, place, new)) in made for new in typed):
-            return reason
-    return None
 
 
 def not_made(listing, operator, at):

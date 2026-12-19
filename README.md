@@ -149,9 +149,9 @@ Left out altogether:
 Every change that cosmic-ray 8.9 makes by default, Chaos makes too, except:
 
 - the places above that are left out;
-- next to `None`, the other three orders, which `<` stands for, and the swap of `is` and `==`, which mean the same there;
-- after a text, the operators for `%` that `-` stands for;
 - changes that no program can notice, such as 5 to 6 in `if 5`.
+
+Those hold for every class, also for one that gives operators a meaning of its own, as the columns of SQLAlchemy do. No change is left out because another one would mostly show the same.
 
 VariableReplacer and VariableInserter are no part of that: they only run for a name that you configure. `bench/cosmic_ray_gaps.py` checks all this for any file and prints what is missing.
 
