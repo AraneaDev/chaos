@@ -4,7 +4,7 @@
 //! The runner comes from the project's `node_modules`, as pytest comes from its virtual
 //! environment. Node never does: a project must not decide which program Chaos starts.
 
-use super::scripts::{Config, Start, starts};
+use super::scripts::{self, Reading};
 use crate::config::{Settings, load_user_node};
 use crate::project::{Project, SetupError, WideFolders, ask};
 use serde_json::{Map, Value};
@@ -110,6 +110,8 @@ pub struct Runner {
     pub package_root: PathBuf,
     /// Node itself, not a version manager that stands in front of it.
     pub node: PathBuf,
+    /// What the person should know about these choices, one sentence or two each.
+    pub notes: Vec<String>,
 }
 
 const OLDEST_NODE: u32 = 22;
@@ -140,26 +142,31 @@ fn find_runner_with(
     timeout: Duration,
 ) -> Result<Runner, SetupError> {
     let packages = packages_around(project)?;
-    let (package, kind) = choose(project, &packages, settings.runner)?;
+    let read_scripts = settings.runner_config.is_none();
+    let (package, kind) = choose(project, &packages, settings.runner, read_scripts)?;
     let version = installed_version(project, package, kind)?;
-    let config = config_file(project, package, kind, settings)?;
+    let mut notes = vec![];
+    let config = config_file(project, package, kind, settings, &mut notes)?;
     Ok(Runner {
         kind,
         version,
         config,
         package_root: package.folder.clone(),
         node: find_node(&project_folders(&project.copy_root), node, timeout)?,
+        notes,
     })
 }
 
 /// The config file that the tests run with: the one that is set, else the one that the
-/// `test` script names, else the one that the runner finds by itself. One that is named and
-/// cannot be used is an error, since with another one other tests would run.
+/// `test` script names, else the one that the runner finds by itself. When the script is not
+/// understood it is the last one, with a note. A file that is named but is not there is an
+/// error, since the script itself would fail too.
 fn config_file(
     project: &Project,
     package: &Package,
     kind: RunnerKind,
     settings: &Settings,
+    notes: &mut Vec<String>,
 ) -> Result<Option<PathBuf>, SetupError> {
     let settings_file = project.root.join("chaos.toml");
     if let Some(set) = &settings.runner_config {
@@ -177,54 +184,86 @@ fn config_file(
         }
         return Ok(Some(config));
     }
-    let mut found: Vec<Option<PathBuf>> = vec![];
-    for start in package.test_starts() {
-        if start.kind != kind {
+    let Some(script) = package.read_test() else {
+        return Ok(package.config(kind));
+    };
+    let mut named: Option<PathBuf> = None;
+    let mut without = false;
+    for start in script.starts.iter().filter(|start| start.kind == kind) {
+        let Some(path) = &start.config else {
+            without |= start.clear;
             continue;
-        }
+        };
         let problem = |problem: String| SetupError::RunnerConfig {
             script: start.script.clone(),
             file: package.folder.join("package.json"),
             problem,
             settings: settings_file.clone(),
         };
-        let config = match &start.config {
-            Config::Found => package.config(kind),
-            Config::File(named) => {
-                let config = without_dots(&package.folder.join(named));
-                let shown = config.display();
-                if !config.starts_with(&project.copy_root) {
-                    let top = project.copy_root.display();
-                    return Err(problem(format!(
-                        "names the config file {shown}, which is not inside {top}, the folder that Chaos copies."
-                    )));
-                }
-                if !config.is_file() {
-                    return Err(problem(format!(
-                        "names the config file {shown}, which does not exist."
-                    )));
-                }
-                Some(config)
-            }
-            Config::Inline => {
-                return Err(problem(format!(
-                    "gives {kind} its settings as JSON, which Chaos does not support. Put them in a file."
-                )));
-            }
-            Config::Unclear(why) => {
-                return Err(problem(format!(
-                    "does not tell Chaos which config file the tests use, because {why}."
-                )));
-            }
-        };
-        if found.first().is_some_and(|first| *first != config) {
+        let config = without_dots(&package.folder.join(path));
+        if !config.starts_with(&project.copy_root) {
             return Err(problem(format!(
-                "is one of several commands that start {kind} with different config files."
+                "names the config file {}, which is not inside {}, the folder that Chaos copies.",
+                config.display(),
+                project.copy_root.display()
             )));
         }
-        found.push(config);
+        let config = in_folder(project, &config, kind)?
+            .filter(|config| config.is_file())
+            .ok_or_else(|| {
+                let shown = config.display();
+                problem(format!(
+                    "names the config file {shown}, which does not exist."
+                ))
+            })?;
+        if let Some(other) = named.as_ref().filter(|named| **named != config) {
+            return Err(problem(format!(
+                "starts {kind} with the config file {}, and another command that the tests run starts it with {}.",
+                config.display(),
+                other.display()
+            )));
+        }
+        named = Some(config);
     }
-    Ok(found.pop().unwrap_or_else(|| package.config(kind)))
+    let own = package.config(kind);
+    let agree = !without || named.is_none() || named == own;
+    if script.is_complete(kind) && agree {
+        return Ok(named.or(own));
+    }
+    notes.push(format!(
+        "The `test` script in {} could not be read completely; the default {kind} config is used. Set `runner_config` in {} to choose another.",
+        package.folder.join("package.json").display(),
+        settings_file.display()
+    ));
+    Ok(own)
+}
+
+/// The file that the runner reads for the config `path`. jest also takes a folder: it uses
+/// the config in there, else in the nearest folder above it, and ends at a `package.json`.
+fn in_folder(
+    project: &Project,
+    path: &Path,
+    kind: RunnerKind,
+) -> Result<Option<PathBuf>, SetupError> {
+    if kind != RunnerKind::Jest || !path.is_dir() {
+        return Ok(Some(path.to_path_buf()));
+    }
+    for folder in path.ancestors() {
+        if !folder.starts_with(&project.copy_root) {
+            break;
+        }
+        let json = read_package_json(folder)?;
+        let has_json = json.is_some();
+        let package = Package {
+            folder: folder.to_path_buf(),
+            json: json.unwrap_or(Value::Null),
+        };
+        let config = package.config(kind);
+        if config.is_some() || has_json {
+            return Ok(Some(config.unwrap_or_else(|| folder.join("package.json"))));
+        }
+    }
+    Ok(None)
 }
 
 /// A folder with a `package.json`.
@@ -309,18 +348,21 @@ impl Package {
         self.json.get("scripts").and_then(Value::as_object)
     }
 
-    /// What the `test` script starts, also through other scripts.
-    fn test_starts(&self) -> Vec<Start> {
-        self.scripts().map_or(vec![], |all| starts(all, "test"))
+    /// What the `test` script starts, also through other scripts. `None` without one.
+    fn read_test(&self) -> Option<Reading> {
+        let scripts = self.scripts()?;
+        scripts.get("test").map(|_| scripts::read(scripts, "test"))
     }
 
     /// The runners that the `test` script starts, or the scripts named `test:...` when that
     /// one starts none.
     fn named_by_script(&self) -> Vec<RunnerKind> {
-        let mut found = self.test_starts();
+        let mut found = self.read_test().unwrap_or_default().starts;
         if let Some(scripts) = self.scripts().filter(|_| found.is_empty()) {
             let others = scripts.keys().filter(|name| name.starts_with("test:"));
-            found = others.flat_map(|name| starts(scripts, name)).collect();
+            found = others
+                .flat_map(|name| scripts::read(scripts, name).starts)
+                .collect();
         }
         let kinds = RunnerKind::ALL.into_iter();
         kinds
@@ -434,6 +476,7 @@ fn choose<'a>(
     project: &Project,
     packages: &'a [Package],
     setting: Option<RunnerKind>,
+    read_scripts: bool,
 ) -> Result<(&'a Package, RunnerKind), SetupError> {
     let both = |package: &Package| SetupError::TwoRunners {
         folder: package.folder.clone(),
@@ -445,7 +488,10 @@ fn choose<'a>(
         let wanted = |named: Vec<RunnerKind>| -> Vec<RunnerKind> {
             named.into_iter().filter(|k| kinds.contains(k)).collect()
         };
-        let mut named = wanted(package.named_by_script());
+        let mut named = vec![];
+        if read_scripts {
+            named = wanted(package.named_by_script());
+        }
         // A word can look like a runner, so with several names only the installed ones count.
         let is_here = |kind: &RunnerKind| installed(project, package, *kind).is_some();
         if named.len() > 1 && named.iter().any(is_here) {

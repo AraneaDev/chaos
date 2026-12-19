@@ -1,0 +1,212 @@
+use super::*;
+
+fn package(scripts: &[(&str, &str)]) -> Map<String, Value> {
+    let scripts = scripts.iter();
+    scripts
+        .map(|(name, text)| (name.to_string(), Value::from(*text)))
+        .collect()
+}
+
+/// What `test` starts, as `script kind config`. The config is `-` when none is named and
+/// `?` when the command is not understood. An `...` at the end says that more was not read.
+fn started(scripts: &[(&str, &str)]) -> String {
+    let reading = read(&package(scripts), "test");
+    let mut all: Vec<String> = (reading.starts.iter())
+        .map(|start| {
+            let config = if start.clear {
+                start.config.as_deref().unwrap_or("-")
+            } else {
+                "?"
+            };
+            format!("{} {} {config}", start.script, start.kind)
+        })
+        .collect();
+    all.sort();
+    if !reading.unread.is_empty() || reading.cut_short {
+        all.push("...".to_string());
+    }
+    all.join(", ")
+}
+
+#[test]
+fn a_command_names_its_runner_and_config() {
+    for (script, expected) in [
+        ("vitest", "test vitest -"),
+        ("vitest run test/jest", "test vitest -"),
+        ("eslint test/jest && vitest run", "test vitest -"),
+        ("CI=1 npx jest@30 -c a.js", "test jest a.js"),
+        (
+            "cross-env A=b vitest --config=a.ts --run",
+            "test vitest a.ts",
+        ),
+        ("tsc -c x&&jest --config a.js&&echo", "test jest a.js"),
+        ("jest -c a.js;echo", "test jest a.js"),
+        ("jest -c a.js|cat", "test jest a.js"),
+        ("jest 2>&1 -c a.js >log", "test jest a.js"),
+        ("jest -c 'a b.js'", "test jest a b.js"),
+        ("jest -c \"a b.js\"", "test jest a b.js"),
+        ("jest -c a\\ b.js", "test jest a b.js"),
+        ("jest -c '$a.js'", "test jest $a.js"),
+        (
+            "node --inspect node_modules/jest/bin/jest.js",
+            "test jest -",
+        ),
+        ("$(npm bin)/jest", "test jest -"),
+        ("node $(yarn bin jest) -c a.js", "test jest a.js"),
+        ("node `yarn bin jest`", "test jest -"),
+        ("echo $(date +%s) && vitest run", "test vitest -"),
+        ("eslint `git diff --name-only` && vitest", "test vitest -"),
+        (
+            "(cd fixtures && npm ci) && vitest -c a.ts",
+            "test vitest a.ts",
+        ),
+        ("vitest run # -c $(x y)", "test vitest -"),
+        ("echo \"run jest -c x\" && vitest", "test vitest -"),
+        ("vitest --root . -c a.ts", "test vitest a.ts"),
+        ("jest --rootDir=./", "test jest -"),
+        ("vitest -c a.ts --config b.ts", "test vitest b.ts"),
+        ("pnpm exec vitest", "test vitest -"),
+        ("yarn vitest -c a.ts", "test vitest a.ts"),
+        ("yarn run vitest -c a.ts", "test vitest a.ts"),
+        ("bun run vitest --config a.ts", "test vitest a.ts"),
+        ("npm install jest", ""),
+        ("pnpm add vitest", ""),
+        ("rm -rf .vitest", ""),
+        ("", ""),
+    ] {
+        assert_eq!(started(&[("test", script)]), expected, "{script}");
+    }
+}
+
+#[test]
+fn what_is_not_understood_is_said_to_be_so() {
+    for script in [
+        "vitest --config=$CFG",
+        "vitest -c \"${CFG:-a.ts}\"",
+        "vitest -c `which x`",
+        "vitest -c $(which x)",
+        "vitest -c '*.ts'",
+        "vitest -c",
+        "vitest --no-config",
+        "vitest -c '{}'",
+        "cd sub && vitest",
+        "cd sub&&vitest -c a.ts",
+        "pushd sub; popd; vitest",
+        "vitest --root sub",
+        "vitest -r=sub",
+        "vitest --root $ROOT",
+    ] {
+        assert_eq!(started(&[("test", script)]), "test vitest ?", "{script}");
+    }
+    for script in [
+        "(vitest -c a.ts)",
+        "sh -c 'vitest -c a.ts'",
+        "concurrently \"vitest run\"",
+    ] {
+        assert_eq!(started(&[("test", script)]), "...", "{script}");
+    }
+}
+
+#[test]
+fn a_script_is_followed_into_the_scripts_it_runs() {
+    for call in [
+        "npm run unit",
+        "npm run -s unit",
+        "npm -s run unit",
+        "npm run-script unit",
+        "npm run unit --if-present",
+        "pnpm unit",
+        "pnpm run unit",
+        "yarn unit",
+        "yarn run -s unit",
+        "bun run unit",
+        "node --run unit",
+        "run-s unit",
+        "npm-run-all --parallel lint unit",
+        "run-p \"unit -- --coverage\" lint",
+        "tsc && CI=1 npm run unit",
+        "nyc npm run unit",
+        "npm run middle",
+    ] {
+        let scripts = [
+            ("test", call),
+            ("unit", "vitest run -c unit.ts"),
+            ("lint", "eslint $(git ls-files '*.ts')"),
+            ("middle", "pnpm unit"),
+            ("e2e", "vitest run -c e2e.ts"),
+        ];
+        assert_eq!(started(&scripts), "unit vitest unit.ts", "{call}");
+    }
+    for (call, config) in [
+        ("npm run v -- -c a.ts", "a.ts"),
+        ("pnpm v -c a.ts", "a.ts"),
+        ("yarn v -- -c a.ts", "a.ts"),
+        ("npm run v -c a.ts", "-"),
+    ] {
+        let found = started(&[("test", call), ("v", "vitest run")]);
+        assert_eq!(found, format!("v vitest {config}"), "{call}");
+    }
+    for call in [
+        "pnpm -r unit",
+        "npm run -w b unit",
+        "npm run unit --workspace=b",
+        "npm run unit --workspaces --if-present",
+        "pnpm --filter=b unit",
+        "cd b && npm run unit",
+        "npm run gone",
+        "pnpm run \"/^un.*/\"",
+    ] {
+        let scripts = [("test", call), ("unit", "vitest -c a.ts")];
+        assert_eq!(started(&scripts), "", "{call}");
+        let reading = read(&package(&scripts), "test");
+        assert!(!reading.is_complete(RunnerKind::Vitest), "{call}");
+    }
+}
+
+#[test]
+fn scripts_that_run_each_other_end() {
+    let found = started(&[
+        ("test", "npm test; npm run a"),
+        ("a", "npm run b; vitest"),
+        ("b", "npm run a; npm run test"),
+    ]);
+    assert_eq!(found, "a vitest -");
+    // With more arguments each time, so it is never the same call.
+    let found = started(&[("test", "vitest; pnpm test x")]);
+    assert!(found.ends_with("..."), "{found}");
+}
+
+/// The text of a script can be anything, and the reader may neither crash nor hang on it.
+#[test]
+fn any_text_is_read_to_its_end() {
+    const PARTS: [&str; 40] = [
+        "$(", ")", "(", "`", "'", "\"", "\\", "$", "${", "}", " ", " ", " ", "&&", "||", "|", ";",
+        "&", "\n", "#", "=", "--", "-c", "--config", "--root", ".", "/", "@", "npm", "run", "yarn",
+        "a", "b", "test", "vitest", "jest", "cd", "run-s", "é", "{",
+    ];
+    // A fixed series, so that a failure can be repeated.
+    let mut state: u64 = 1;
+    let mut random = |below: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % below
+    };
+    for _ in 0..20_000 {
+        let mut texts = vec![];
+        for _ in 0..3 {
+            let length = random(25);
+            texts.push(
+                (0..length)
+                    .map(|_| PARTS[random(PARTS.len())])
+                    .collect::<String>(),
+            );
+        }
+        let scripts = package(&[("test", &texts[0]), ("a", &texts[1]), ("b", &texts[2])]);
+        read(&scripts, "test");
+    }
+    for part in PARTS {
+        let long = part.repeat(100_000);
+        read(&package(&[("test", &long)]), "test");
+    }
+}

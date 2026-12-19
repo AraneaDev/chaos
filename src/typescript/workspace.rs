@@ -79,7 +79,7 @@ fn fits(pattern: &[&str], path: &[&str]) -> bool {
 }
 
 /// One part of a path, in which `*` stands for any text.
-pub(super) fn fits_name(pattern: &str, name: &str) -> bool {
+fn fits_name(pattern: &str, name: &str) -> bool {
     let (pattern, name): (Vec<char>, Vec<char>) =
         (pattern.chars().collect(), name.chars().collect());
     fits_all(&pattern, &name, &'*', |a, b| a == b)

@@ -267,33 +267,30 @@ fn a_config_in_package_json_is_found() {
     assert_eq!(f.find().unwrap().config, Some(package));
 }
 
-/// With the default config in its place the audit would run other tests than the script.
+/// The script itself would fail with these, or run the tests twice in two ways.
 #[test]
-fn a_config_that_cannot_be_used_is_an_error() {
+fn a_config_that_is_named_and_cannot_be_used_is_an_error() {
     let f = Fixture::new();
     f.install("repo", "vitest", VITEST);
     f.write("repo/packages/a/vitest.config.ts", "");
-    f.write("repo/packages/a/sub/vitest.sub.config.ts", "");
+    f.write("repo/packages/a/one.ts", "");
+    f.write("repo/packages/a/two.ts", "");
+    f.write("repo/packages/a/folder/vitest.config.ts", "");
     f.write("outside.ts", "");
     for (script, expected) in [
         (
-            "vitest run --config=vitest.gone.config.ts",
-            "packages/a/vitest.gone.config.ts, which does not exist",
-        ),
-        ("vitest run --config=$CFG", "`$CFG` holds a variable"),
-        (
-            "cd sub && vitest run -c vitest.sub.config.ts",
-            "changes the folder",
+            "vitest run --config=gone.ts",
+            "packages/a/gone.ts, which does not exist",
         ),
         (
-            "vitest run --root sub",
-            "`--root` starts vitest in another folder",
-        ),
-        (
-            "vitest run && vitest run -c sub/vitest.sub.config.ts",
-            "different config files",
+            "vitest run -c folder",
+            "packages/a/folder, which does not exist",
         ),
         ("vitest run -c ../../../outside.ts", "not inside"),
+        (
+            "vitest run -c one.ts && vitest run -c two.ts",
+            "and another command",
+        ),
     ] {
         f.scripts(&[("test", "npm run unit"), ("unit", script)]);
         let text = f.error();
@@ -303,22 +300,70 @@ fn a_config_that_cannot_be_used_is_an_error() {
         assert!(text.contains("Set `runner_config` in"), "{script}: {text}");
         assert!(text.contains("packages/a/chaos.toml"), "{script}: {text}");
     }
+}
+
+/// Reading a script is a help, and never a reason to refuse an audit.
+#[test]
+fn a_script_that_is_not_understood_gives_a_note() {
+    let f = Fixture::new();
+    f.install("repo", "vitest", VITEST);
+    let own = f.write("repo/packages/a/vitest.config.ts", "");
+    f.write("repo/packages/a/one.ts", "");
+    for script in [
+        "vitest run --config=$CFG",
+        "vitest run -c '{\"a\": 1}'",
+        "cd sub && vitest run -c gone.ts",
+        "vitest run --root sub",
+        "vitest run && vitest run -c one.ts",
+        "sh -c 'vitest -c one.ts'",
+        "npm run unit --workspace=b",
+        "make test",
+    ] {
+        f.scripts(&[("test", script), ("unit", "vitest -c one.ts")]);
+        let runner = f.find().unwrap();
+        assert_eq!(runner.config.as_ref(), Some(&own), "{script}");
+        let [note] = &runner.notes[..] else {
+            panic!("{script}: {:?}", runner.notes);
+        };
+        assert!(
+            note.contains("could not be read completely; the default vitest config is used"),
+            "{note}"
+        );
+        assert!(note.contains("Set `runner_config` in"), "{note}");
+    }
+    for script in [
+        "vitest run",
+        "vitest --root .",
+        "vitest; vitest -c vitest.config.ts",
+    ] {
+        f.scripts(&[("test", script)]);
+        let runner = f.find().unwrap();
+        assert_eq!(runner.config.as_ref(), Some(&own), "{script}");
+        assert!(runner.notes.is_empty(), "{script}: {:?}", runner.notes);
+    }
+}
+
+#[test]
+fn jest_takes_the_config_of_a_folder() {
     let f = Fixture::new();
     f.install("repo", "jest", JEST);
-    f.scripts(&[("test", "jest --config '{\"bail\": 1}'")]);
-    let text = f.error();
-    assert!(
-        text.contains("as JSON, which Chaos does not support"),
-        "{text}"
-    );
-    assert!(text.contains("Put them in a file"), "{text}");
+    f.scripts(&[("test", "jest --config config/unit")]);
+    f.write("repo/packages/a/config/unit/x", "");
+    let config = || f.find().unwrap().config.unwrap();
+    // Up to the nearest package, whose settings count then, even if it has none.
+    assert_eq!(config(), f.base.join("repo/packages/a/package.json"));
+    let above = f.write("repo/packages/a/config/jest.config.ts", "");
+    assert_eq!(config(), above);
+    let inside = f.write("repo/packages/a/config/unit/jest.config.json", "{}");
+    assert_eq!(config(), inside);
 }
 
 #[test]
 fn the_config_can_be_set() {
     let f = Fixture::new();
     f.install("repo", "vitest", VITEST);
-    f.scripts(&[("test", "cd sub && vitest run -c $X")]);
+    // With a setting the script is not read: this one would be an error.
+    f.scripts(&[("test", "vitest run -c gone.ts")]);
     let own = f.write("repo/packages/a/config/v.ts", "");
     let top = f.write("repo/v.ts", "");
     assert_eq!(f.config_setting("config/v.ts").unwrap(), Some(own));

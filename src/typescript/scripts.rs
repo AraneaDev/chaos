@@ -1,304 +1,259 @@
-//! Reads the scripts of a `package.json`: which runner one starts, also through another
-//! script, and with which config file.
+//! Reads the scripts of a `package.json`: which runner the `test` script starts, also
+//! through other scripts, and the config file it names.
 //!
-//! This is a small part of what a shell does. What it cannot tell, it says, so that nobody
-//! gets results of other tests than the ones the script runs.
+//! This is a help and no more. A shell does far more than is read here, and what is not
+//! understood is said to be so, never refused. The text can be anything, so it is read in
+//! one pass from start to end, and nothing calls itself.
 
 use super::runner::RunnerKind;
-use super::workspace::fits_name;
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 
-/// One start of a runner.
+/// What was read from a script and the scripts it runs.
+#[derive(Debug, Default)]
+pub(super) struct Reading {
+    pub starts: Vec<Start>,
+    /// The runners that stand in a part that was not read, such as `(vitest run)`.
+    unread: Vec<RunnerKind>,
+    /// More scripts run each other than are read.
+    cut_short: bool,
+}
+
+/// One command that starts a runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Start {
     pub kind: RunnerKind,
     /// The script that holds the command.
     pub script: String,
-    pub config: Config,
+    /// The path after `--config`, relative to the package.
+    pub config: Option<String>,
+    /// Whether the command is understood as far as its config goes.
+    pub clear: bool,
 }
 
-/// What the command says about the config.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Config {
-    /// Nothing, so the runner looks for one itself.
-    Found,
-    /// This file, relative to the package.
-    File(String),
-    /// The settings themselves, as JSON.
-    Inline,
-    /// Something that only a shell can tell, with the reason.
-    Unclear(String),
+impl Reading {
+    /// Whether everything that says with which config `kind` starts was understood.
+    pub fn is_complete(&self, kind: RunnerKind) -> bool {
+        let mut starts = self.starts.iter().filter(|start| start.kind == kind);
+        let found = starts.clone().next().is_some();
+        found && starts.all(|s| s.clear) && !self.unread.contains(&kind) && !self.cut_short
+    }
 }
 
-/// The runners that the script `name` starts, itself or through the scripts it runs.
-pub(super) fn starts(scripts: &Map<String, Value>, name: &str) -> Vec<Start> {
-    let mut reader = Reader {
-        scripts,
-        running: vec![],
-        found: vec![],
-    };
-    reader.script(name, &[]);
-    reader.found
-}
+/// Far more scripts than run each other in any project. Two that run each other, with more
+/// arguments each time, would go on for ever.
+const MOST_SCRIPTS: usize = 100;
 
-struct Reader<'a> {
-    scripts: &'a Map<String, Value>,
-    /// The scripts that run each other up to here. One that is in it runs itself.
-    running: Vec<String>,
-    found: Vec<Start>,
-}
-
-/// What a command of a package manager does.
-enum Call {
-    /// Runs these scripts of the package, and gives them the words that follow.
-    Scripts(Vec<String>, Vec<Word>),
-    /// Starts a program, named further on.
-    Program,
-    /// Nothing that matters here, or something in another package.
-    Other,
-}
-
-impl Reader<'_> {
-    fn script(&mut self, name: &str, more: &[Word]) {
-        let Some(text) = self.scripts.get(name).and_then(Value::as_str) else {
-            return;
-        };
-        if self.running.iter().any(|running| running == name) {
-            return;
+/// Reads the script `name`.
+pub(super) fn read(scripts: &Map<String, Value>, name: &str) -> Reading {
+    let mut reading = Reading::default();
+    let mut seen: HashSet<(String, Vec<Word>)> = HashSet::new();
+    let mut pending = vec![(name.to_string(), vec![])];
+    while let Some(next) = pending.pop() {
+        if seen.len() == MOST_SCRIPTS {
+            reading.cut_short = true;
+            break;
         }
-        self.running.push(name.to_string());
-        let mut commands = commands(text);
+        if !seen.insert(next.clone()) {
+            continue;
+        }
+        let (name, arguments) = next;
+        let Some(text) = scripts.get(&name).and_then(Value::as_str) else {
+            continue;
+        };
+        let mut commands = split(text);
         // A package manager puts them at the end of the text.
         if let Some(last) = commands.last_mut() {
-            last.extend_from_slice(more);
+            last.extend(arguments);
         }
-        self.commands(&commands);
-        self.running.pop();
-    }
-
-    fn commands(&mut self, commands: &[Vec<Word>]) {
+        // Whether the folder is still that of the package.
         let mut moved = false;
-        for command in commands {
+        for command in &commands {
             let start = command.iter().position(|word| !word.is_assignment());
             let command = &command[start.unwrap_or(command.len())..];
-            let Some(first) = command.first() else {
-                continue;
-            };
-            if ["cd", "pushd"].contains(&first.text.as_str()) {
+            let first = command.first().map_or("", |word| word.text.as_str());
+            if ["cd", "pushd", "popd"].contains(&first) {
                 moved = true;
                 continue;
             }
-            match self.call(command) {
-                // In another folder these are the scripts of another package.
-                Call::Scripts(..) if moved => continue,
-                Call::Scripts(names, more) => {
-                    for name in names {
-                        self.script(&name, &more);
-                    }
-                    continue;
-                }
-                Call::Other => continue,
-                Call::Program => {}
-            }
-            let runner = command.iter().enumerate();
-            let runner = runner.filter_map(|(at, word)| Some((at, word.runner()?)));
-            if let Some((at, kind)) = runner.take(1).next() {
-                let config = if moved {
-                    Config::Unclear(format!("it changes the folder before it starts {kind}"))
-                } else {
-                    config_of(&command[at + 1..], kind)
+            if first != "echo" {
+                let unread = command.iter().filter(|word| word.holds_command());
+                let named = |word: &Word| {
+                    let kinds = RunnerKind::ALL.into_iter();
+                    let named = kinds.filter(|kind| word.text.contains(kind.name()));
+                    named.collect::<Vec<_>>()
                 };
-                let script = self.running.last().cloned().unwrap_or_default();
-                self.found.push(Start {
+                reading.unread.extend(unread.flat_map(named));
+            }
+            let called = called_scripts(command, scripts);
+            if let Some(called) = called {
+                if !moved {
+                    pending.extend(called);
+                }
+                continue;
+            }
+            let mut runners = command.iter().enumerate();
+            let found = runners.find_map(|(at, word)| Some((at, word.runner()?)));
+            if let Some((at, kind)) = found {
+                let (config, clear) = named_config(&command[at + 1..], kind);
+                let clear = clear && !moved;
+                reading.starts.push(Start {
                     kind,
-                    script,
-                    config,
+                    script: name.clone(),
+                    config: config.filter(|_| clear),
+                    clear,
                 });
-                continue;
-            }
-            // Such as `concurrently "vitest run" "tsc -w"`.
-            for word in command.iter().filter(|word| word.text.contains(' ')) {
-                self.commands(&self::commands(&word.text));
             }
         }
     }
+    reading
+}
 
-    fn call(&self, command: &[Word]) -> Call {
-        // `cross-env A=b npm run x` starts what follows it.
-        let at = command.iter().position(|word| {
-            let name = word.text.as_str();
-            let managers = [
-                "npm",
-                "pnpm",
-                "yarn",
-                "bun",
-                "npm-run-all",
-                "run-s",
-                "run-p",
-            ];
-            managers.contains(&name) || name == "concurrently"
-        });
-        let Some(at) = at else {
-            // Node runs scripts too.
-            let of_node = command.iter().position(|word| word.text == "--run");
-            return match of_node.map(|at| (command[0].text.as_str(), &command[at + 1..])) {
-                Some(("node", [name, more @ ..])) => {
-                    Call::Scripts(vec![name.text.clone()], after_dashes(more))
-                }
-                _ => Call::Program,
-            };
+/// The scripts of this package that a command runs, with the arguments they get. `None` when
+/// the command runs none but a program. Empty when it does something else, or something in
+/// another package.
+fn called_scripts(
+    command: &[Word],
+    scripts: &Map<String, Value>,
+) -> Option<Vec<(String, Vec<Word>)>> {
+    const MANAGERS: [&str; 4] = ["npm", "pnpm", "yarn", "bun"];
+    const SEVERAL: [&str; 3] = ["npm-run-all", "run-s", "run-p"];
+    // These choose another package, wherever they stand.
+    const ELSEWHERE: [&str; 12] = [
+        "-w",
+        "-ws",
+        "--workspace",
+        "--workspaces",
+        "-r",
+        "--recursive",
+        "--filter",
+        "-F",
+        "-C",
+        "--dir",
+        "--cwd",
+        "--prefix",
+    ];
+    // Node runs scripts too.
+    if let [node, run, name, rest @ ..] = command
+        && (node.text.as_str(), run.text.as_str()) == ("node", "--run")
+    {
+        return Some(vec![(name.text.clone(), after_dashes(rest))]);
+    }
+    // Not only in front: `cross-env A=b npm run x`.
+    let at = command.iter().position(|word| {
+        let text = word.text.as_str();
+        MANAGERS.contains(&text) || SEVERAL.contains(&text)
+    })?;
+    let manager = command[at].text.as_str();
+    let words = &command[at + 1..];
+    let own = words.iter().take_while(|word| word.text != "--");
+    if SEVERAL.contains(&manager) {
+        let names = own.filter(|word| !word.is_option());
+        let names = names.filter_map(|word| word.text.split_whitespace().next());
+        return Some(names.map(|name| (name.to_string(), vec![])).collect());
+    }
+    let is_npm = manager == "npm";
+    let mut named = words
+        .iter()
+        .enumerate()
+        .filter(|(_, word)| !word.is_option());
+    let (mut at, mut word) = named.next()?;
+    let run = ["run", "run-script"].contains(&word.text.as_str());
+    if run {
+        (at, word) = named.next()?;
+    }
+    let mut name = word.text.as_str();
+    if !run && ["exec", "x", "dlx", "node"].contains(&name) {
+        return None;
+    }
+    if !run && ["t", "tst"].contains(&name) {
+        name = "test";
+    }
+    if scripts.contains_key(name) && (run || !is_npm || name == "test") {
+        // After the name, only npm still takes options for itself.
+        let mut before = if is_npm { words } else { &words[..at] }
+            .iter()
+            .take_while(|word| word.text != "--");
+        if before.any(|word| ELSEWHERE.contains(&word.option())) {
+            return Some(vec![]);
+        }
+        let rest = &words[at + 1..];
+        let arguments = match rest {
+            _ if is_npm => after_dashes(rest),
+            [dashes, rest @ ..] if dashes.text == "--" => rest.to_vec(),
+            _ => rest.to_vec(),
         };
-        let manager = command[at].text.as_str();
-        let rest = &command[at + 1..];
-        match manager {
-            "concurrently" => {
-                let names = rest
-                    .iter()
-                    .filter_map(|word| word.text.strip_prefix("npm:"));
-                let names: Vec<String> = names.flat_map(|name| self.matching(name)).collect();
-                if names.is_empty() {
-                    return Call::Program;
-                }
-                Call::Scripts(names, vec![])
-            }
-            "npm-run-all" | "run-s" | "run-p" => {
-                let names = rest.iter().take_while(|word| word.text != "--");
-                let names = names.filter(|word| !word.text.starts_with('-'));
-                let first = |text: &str| text.split(' ').next().unwrap_or("").to_string();
-                let names = names.flat_map(|word| self.matching(&first(&word.text)));
-                Call::Scripts(names.collect(), vec![])
-            }
-            _ => self.managed(manager, rest),
-        }
+        return Some(vec![(name.to_string(), arguments)]);
     }
-
-    fn managed(&self, manager: &str, words: &[Word]) -> Call {
-        const ELSEWHERE: [&str; 13] = [
-            "-w",
-            "-ws",
-            "--workspace",
-            "--workspaces",
-            "-r",
-            "--recursive",
-            "--filter",
-            "-F",
-            "-C",
-            "--dir",
-            "--cwd",
-            "--prefix",
-            "--workspace-root",
-        ];
-        let mut words = words;
-        let mut run = false;
-        while let Some((word, rest)) = words.split_first() {
-            words = rest;
-            let text = word.text.as_str();
-            if text.starts_with('-') {
-                if ELSEWHERE.contains(&text.split('=').next().unwrap_or(text)) {
-                    return Call::Other;
-                }
-                continue;
-            }
-            if !run && ["run", "run-script"].contains(&text) {
-                run = true;
-                continue;
-            }
-            if !run && ["exec", "x"].contains(&text) {
-                return Call::Program;
-            }
-            let name = match text {
-                "t" | "tst" if !run => "test",
-                _ => text,
-            };
-            let npm = manager == "npm";
-            if !run && npm && name != "test" {
-                return Call::Other;
-            }
-            if !run && !npm && !self.scripts.contains_key(name) {
-                let installs = ["add", "install", "i", "remove", "workspace", "workspaces"];
-                return if installs.contains(&text) {
-                    Call::Other
-                } else {
-                    Call::Program
-                };
-            }
-            let more = if npm {
-                after_dashes(rest)
-            } else {
-                let dashes = rest.first().is_some_and(|word| word.text == "--");
-                rest[usize::from(dashes)..].to_vec()
-            };
-            return Call::Scripts(vec![name.to_string()], more);
-        }
-        Call::Other
-    }
-
-    /// The scripts that a name with `*` stands for.
-    fn matching(&self, pattern: &str) -> Vec<String> {
-        let names = self.scripts.keys();
-        names
-            .filter(|name| fits_name(pattern, name))
-            .cloned()
-            .collect()
+    let installs = ["add", "install", "i", "remove"].contains(&name);
+    // All but npm also start a program by its name, with `run` and without.
+    if is_npm || (installs && !run) {
+        Some(vec![])
+    } else {
+        None
     }
 }
 
 fn after_dashes(words: &[Word]) -> Vec<Word> {
-    let mut words = words.iter().skip_while(|word| word.text != "--");
-    words.next();
-    words.cloned().collect()
+    let words = words.iter().skip_while(|word| word.text != "--");
+    words.skip(1).cloned().collect()
 }
 
-/// The config that the options of a runner name, the last one as the runner does.
-fn config_of(options: &[Word], kind: RunnerKind) -> Config {
-    let mut config = Config::Found;
-    let mut options = options.iter().take_while(|word| word.text != "--");
-    while let Some(word) = options.next() {
-        let (name, value) = match word.text.split_once('=') {
-            Some((name, value)) => (name, Some(value.to_string())),
-            None => (word.text.as_str(), None),
-        };
-        let moves = match kind {
+/// The config that the options of a runner name, and whether they are understood. The last
+/// one counts, as it does for the runner.
+fn named_config(options: &[Word], kind: RunnerKind) -> (Option<String>, bool) {
+    let mut config = None;
+    let mut words = options.iter().take_while(|word| word.text != "--");
+    while let Some(word) = words.next() {
+        let name = word.option();
+        let is_root = match kind {
             RunnerKind::Vitest => ["--root", "-r"].contains(&name),
             RunnerKind::Jest => name == "--rootDir",
         };
-        if moves {
-            return Config::Unclear(format!("`{name}` starts {kind} in another folder"));
-        }
         if name == "--no-config" {
-            return Config::Unclear("it switches the config file off".to_string());
+            return (None, false);
         }
-        if !["--config", "-c"].contains(&name) {
+        if !is_root && !["--config", "-c"].contains(&name) {
             continue;
         }
-        let (value, fixed) = match value {
-            Some(value) => (value, word.fixed),
-            None => match options.next() {
-                Some(next) => (next.text.clone(), next.fixed),
-                None => return Config::Unclear(format!("`{name}` names no file")),
+        let (value, plain) = match word.text.split_once('=') {
+            Some((_, value)) => (value, word.plain),
+            None => match words.next() {
+                Some(next) => (next.text.as_str(), next.plain),
+                None => return (None, false),
             },
         };
-        config = if value.trim_start().starts_with('{') {
-            Config::Inline
-        } else if !fixed {
-            return Config::Unclear(format!("`{value}` holds a variable or a command"));
-        } else {
-            Config::File(value)
-        };
+        let is_path = plain && !value.is_empty() && !value.contains(['{', '*', '?', '%']);
+        if is_root && ["", "."].contains(&value.trim_end_matches('/')) && is_path {
+            continue;
+        }
+        if is_root || !is_path {
+            return (None, false);
+        }
+        config = Some(value.to_string());
     }
-    config
+    (config, true)
 }
 
 /// A word of a command, without its quotes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Word {
     text: String,
-    /// Whether the text is what the program gets, with no variable or command in it.
-    fixed: bool,
+    /// Whether the program gets this very text: there is no variable, command or group in it.
+    plain: bool,
 }
 
 impl Word {
-    /// `NAME=value`, before a command or after `cross-env`.
+    fn is_option(&self) -> bool {
+        self.text.starts_with('-')
+    }
+
+    /// The name of an option, without a value after `=`.
+    fn option(&self) -> &str {
+        self.text.split('=').next().unwrap_or("")
+    }
+
+    /// `NAME=value`.
     fn is_assignment(&self) -> bool {
         self.text.split_once('=').is_some_and(|(name, _)| {
             let letters = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -306,18 +261,29 @@ impl Word {
         })
     }
 
-    /// The runner that this word starts: `jest`, `jest@30`, `node_modules/.bin/jest` or
-    /// `node_modules/jest/bin/jest.js`, but no `test/jest`.
+    /// Whether this can be a whole command, as a group and as what `sh -c` gets.
+    fn holds_command(&self) -> bool {
+        let is_place = self.text.starts_with("$(") || self.text.starts_with('`');
+        !is_place && !self.is_option() && self.text.contains(char::is_whitespace)
+    }
+
+    /// The runner that this word starts: `jest`, `jest@30`, `node_modules/.bin/jest`,
+    /// `node_modules/jest/bin/jest.js` or `$(yarn bin jest)`, but no `test/jest`.
     fn runner(&self) -> Option<RunnerKind> {
-        let name = self.text.rsplit('/').next()?;
-        let is_path = name.len() != self.text.len();
-        if is_path
-            && !["node_modules/", "bin/", "bin)/"]
-                .iter()
-                .any(|p| self.text.contains(p))
-        {
-            return None;
-        }
+        let text = self.text.as_str();
+        let place = ["bin", "root", "node_modules"]
+            .iter()
+            .any(|p| text.contains(p));
+        let name = if self.plain {
+            match text.rsplit_once('/') {
+                Some((_, name)) if place => name,
+                Some(_) => return None,
+                None => text,
+            }
+        } else {
+            let end = text.trim_end_matches([')', '`']);
+            place.then(|| end.rsplit(['/', ' ']).next())??
+        };
         let name = name.split('@').next()?;
         let stem = [".mjs", ".js"].iter().find_map(|e| name.strip_suffix(e));
         let name = stem.unwrap_or(name);
@@ -325,218 +291,74 @@ impl Word {
     }
 }
 
-/// Splits a script into its commands, and those into words, as a shell does.
-fn commands(script: &str) -> Vec<Vec<Word>> {
-    let mut all = vec![vec![]];
+/// Splits a script into its commands, and those into words. What stands in quotes, in
+/// backticks, in `$(...)` or in a group is taken as it is, and belongs to one word.
+fn split(script: &str) -> Vec<Vec<Word>> {
+    let mut commands: Vec<Vec<Word>> = vec![];
+    let mut command = vec![];
     let mut word: Option<Word> = None;
     let mut chars = script.chars().peekable();
-    let fresh = || Word {
-        text: String::new(),
-        fixed: true,
-    };
     while let Some(c) = chars.next() {
-        // `2>&1` and `&>file` are no end of a command.
+        // `2>&1` and `&>file` do not end a command.
         let redirects = c == '&'
             && (chars.peek() == Some(&'>')
                 || word.as_ref().is_some_and(|word| word.text.ends_with('>')));
-        let ends = !redirects && "&|;()\n".contains(c);
+        let ends = "&|;\n".contains(c) && !redirects;
         if ends || c.is_whitespace() {
-            let last = all.len() - 1;
-            all[last].extend(word.take());
-            if ends && !all[last].is_empty() {
-                all.push(vec![]);
+            command.extend(word.take());
+            if ends && !command.is_empty() {
+                commands.push(std::mem::take(&mut command));
             }
             continue;
         }
-        let word = word.get_or_insert_with(fresh);
+        if c == '#' && word.is_none() {
+            while chars.next_if(|c| *c != '\n').is_some() {}
+            continue;
+        }
+        let word = word.get_or_insert_with(|| Word {
+            text: String::new(),
+            plain: true,
+        });
         match c {
+            '\\' => word.text.extend(chars.next()),
             '\'' => word.text.extend(chars.by_ref().take_while(|c| *c != '\'')),
             '"' => {
-                while let Some(c) = chars.next() {
-                    match c {
-                        '"' => break,
-                        '\\' if chars.peek().is_some_and(|c| "\"\\$`".contains(*c)) => {
-                            word.text.extend(chars.next());
-                        }
-                        c => {
-                            word.fixed &= !"$`".contains(c);
-                            word.text.push(c);
-                        }
-                    }
+                while let Some(c) = chars.next().filter(|c| *c != '"') {
+                    let escapes = c == '\\' && chars.peek().is_some_and(|c| "\"\\$`".contains(*c));
+                    word.plain &= !"$`".contains(c);
+                    word.text
+                        .extend(if escapes { chars.next() } else { Some(c) });
                 }
             }
-            '\\' => word.text.extend(chars.next()),
-            '$' | '`' => {
-                word.fixed = false;
+            '`' => {
+                word.plain = false;
                 word.text.push(c);
-                let close = match (c, chars.peek()) {
-                    ('`', _) => '`',
-                    (_, Some('(')) => ')',
-                    _ => continue,
-                };
-                for c in chars.by_ref() {
+                word.text.extend(chars.by_ref().take_while(|c| *c != '`'));
+                word.text.push(c);
+            }
+            '$' => {
+                word.plain = false;
+                word.text.push(c);
+            }
+            '(' => {
+                word.plain = false;
+                word.text.push(c);
+                let mut open = 1;
+                while open > 0
+                    && let Some(c) = chars.next()
+                {
+                    open += i32::from(c == '(') - i32::from(c == ')');
                     word.text.push(c);
-                    if c == close {
-                        break;
-                    }
                 }
             }
             c => word.text.push(c),
         }
     }
-    let last = all.len() - 1;
-    all[last].extend(word);
-    all.retain(|command| !command.is_empty());
-    all
+    command.extend(word);
+    commands.push(command);
+    commands.retain(|command| !command.is_empty());
+    commands
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// What `test` starts, as `script kind config`, with these scripts.
-    fn started(scripts: &[(&str, &str)]) -> Vec<String> {
-        let scripts = scripts
-            .iter()
-            .map(|(name, text)| (name.to_string(), Value::from(*text)))
-            .collect();
-        let starts = starts(&scripts, "test").into_iter();
-        starts
-            .map(|start| {
-                let config = match start.config {
-                    Config::Found => "-".to_string(),
-                    Config::File(file) => file,
-                    Config::Inline => "{}".to_string(),
-                    Config::Unclear(why) => format!("? {why}"),
-                };
-                format!("{} {} {config}", start.script, start.kind)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_command_names_its_runner_and_config() {
-        for (script, expected) in [
-            ("vitest", "test vitest -"),
-            ("vitest run test/jest", "test vitest -"),
-            ("eslint test/jest && vitest run", "test vitest -"),
-            ("CI=1 npx jest@30 -c a.js", "test jest a.js"),
-            (
-                "cross-env A=b vitest --config=a.ts --run",
-                "test vitest a.ts",
-            ),
-            ("tsc -c x&&jest --config a.js&&echo", "test jest a.js"),
-            ("jest -c a.js;echo", "test jest a.js"),
-            ("jest -c a.js|cat", "test jest a.js"),
-            ("jest -c a.js >log 2>&1", "test jest a.js"),
-            ("jest 2>&1 -c a.js", "test jest a.js"),
-            ("jest -c 'a b.js'", "test jest a b.js"),
-            ("jest -c \"a b.js\"", "test jest a b.js"),
-            ("jest -c a\\ b.js", "test jest a b.js"),
-            ("(jest -c a.js)", "test jest a.js"),
-            (
-                "node --inspect node_modules/jest/bin/jest.js",
-                "test jest -",
-            ),
-            ("$(npm bin)/jest", "test jest -"),
-            ("sh -c 'vitest -c a.ts'", "test vitest a.ts"),
-            ("jest --config '{\"a\": 1}'", "test jest {}"),
-            ("pnpm exec vitest", "test vitest -"),
-            ("yarn vitest -c a.ts", "test vitest a.ts"),
-        ] {
-            assert_eq!(started(&[("test", script)]), [expected], "{script}");
-        }
-        for script in [
-            "npm install jest",
-            "pnpm -r vitest",
-            "rm -rf .vitest",
-            "",
-            "\"",
-            "$(",
-        ] {
-            assert!(started(&[("test", script)]).is_empty(), "{script}");
-        }
-    }
-
-    #[test]
-    fn what_only_a_shell_can_tell_is_unclear() {
-        for (script, why) in [
-            ("vitest --config=$CFG", "`$CFG` holds a variable"),
-            ("vitest -c \"${CFG:-a.ts}\"", "holds a variable"),
-            ("vitest -c `which x`", "holds a variable"),
-            ("cd sub && vitest", "changes the folder"),
-            ("cd sub&&vitest -c a.ts", "changes the folder"),
-            ("vitest --root sub", "in another folder"),
-            ("vitest -r=sub", "in another folder"),
-            ("jest --rootDir=sub", "in another folder"),
-            ("vitest -c", "names no file"),
-        ] {
-            let found = started(&[("test", script)]);
-            assert!(
-                found.len() == 1 && found[0].contains(why),
-                "{script}: {found:?}"
-            );
-        }
-        // Single quotes keep a variable from being one.
-        assert_eq!(started(&[("test", "jest -c '$a.js'")]), ["test jest $a.js"]);
-    }
-
-    #[test]
-    fn a_script_is_followed_into_the_scripts_it_runs() {
-        let unit = ("unit", "vitest run -c unit.ts");
-        for call in [
-            "npm run unit",
-            "npm run -s unit",
-            "npm -s run unit",
-            "npm run-script unit",
-            "pnpm unit",
-            "pnpm run unit",
-            "yarn unit",
-            "yarn run -s unit",
-            "bun run unit",
-            "node --run unit",
-            "run-s unit",
-            "npm-run-all lint 'un*'",
-            "concurrently npm:unit npm:lint",
-            "tsc && CI=1 npm run unit",
-            "npm run middle",
-        ] {
-            let scripts = [
-                ("test", call),
-                unit,
-                ("lint", "eslint"),
-                ("middle", "pnpm unit"),
-                ("e2e", "vitest run -c e2e.ts"),
-            ];
-            assert_eq!(started(&scripts), ["unit vitest unit.ts"], "{call}");
-        }
-        for (call, config) in [
-            ("npm run v -- -c a.ts", "a.ts"),
-            ("pnpm v -c a.ts", "a.ts"),
-            ("yarn v -- -c a.ts", "a.ts"),
-            ("npm run v -c a.ts", "-"),
-        ] {
-            let found = started(&[("test", call), ("v", "vitest run")]);
-            assert_eq!(found, [format!("v vitest {config}")], "{call}");
-        }
-        for call in [
-            "pnpm -r unit",
-            "npm run -w b unit",
-            "pnpm --filter=b unit",
-            "cd b && npm run unit",
-            "npm run gone",
-        ] {
-            assert!(started(&[("test", call), unit]).is_empty(), "{call}");
-        }
-    }
-
-    #[test]
-    fn scripts_that_run_each_other_end() {
-        let found = started(&[
-            ("test", "npm test; npm run a"),
-            ("a", "npm run b; vitest"),
-            ("b", "npm run a; npm run test"),
-        ]);
-        assert_eq!(found, ["a vitest -"]);
-    }
-}
+mod tests;
