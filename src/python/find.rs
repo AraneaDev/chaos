@@ -985,7 +985,8 @@ impl<'a> Finder<'a> {
                 CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE => Mutator::Boundary,
                 _ => Mutator::Equality,
             };
-            for swap in comparisons_for(*op, right) {
+            let bare = !self.parenthesized(right.range());
+            for swap in comparisons_for(*op, right, bare) {
                 let mut edits = vec![(at, swap.to_string())];
                 let replacement = self.splice(expr.range(), &edits);
                 // Python warns about `is` next to a literal, unless it cannot see it.
@@ -1615,7 +1616,10 @@ fn is_type_alias(annotation: &Expr) -> bool {
 /// a limit and a side. Tests can use the limit itself and never go past it, so the second
 /// change gives up the side: `>=` to `==`. Tests of `==` can use other values on one side
 /// only, so each side is let in too.
-fn comparisons_for(op: CmpOp, right: &Expr) -> Vec<&'static str> {
+///
+/// Only a `bare` operand on the right, without brackets, leaves some out. cosmic-ray makes them
+/// all next to one in brackets.
+fn comparisons_for(op: CmpOp, right: &Expr, bare: bool) -> Vec<&'static str> {
     let all = match op {
         CmpOp::Lt => ["<=", "!=", "==", ">", ">=", "is", "is not"],
         CmpOp::LtE => ["<", "==", "!=", ">", ">=", "is", "is not"],
@@ -1628,7 +1632,7 @@ fn comparisons_for(op: CmpOp, right: &Expr) -> Vec<&'static str> {
         CmpOp::In => return vec!["not in"],
         CmpOp::NotIn => return vec!["in"],
     };
-    if right.is_none_literal_expr() {
+    if bare && right.is_none_literal_expr() {
         // `a == None` in the place of `a is None` only differs for a class with an `==` of its
         // own, so nearly no test can tell. Both opposites are made, and one order, which mostly
         // raises a TypeError that the code around can catch.
@@ -1642,7 +1646,8 @@ fn comparisons_for(op: CmpOp, right: &Expr) -> Vec<&'static str> {
     }
     // Whether two equal numbers are one object is up to Python, not to the program.
     // With an `is` that was there already, `is not` is as good.
-    let by_chance = right.is_number_literal_expr() && !matches!(op, CmpOp::Is | CmpOp::IsNot);
+    let by_chance =
+        bare && right.is_number_literal_expr() && !matches!(op, CmpOp::Is | CmpOp::IsNot);
     (all.into_iter())
         .filter(|swap| !(by_chance && swap.starts_with("is")))
         .collect()
@@ -2393,12 +2398,10 @@ mod tests {
             ("is", ["is not", "!=", "<"]),
             ("is not", ["is", "==", "<"]),
         ] {
-            for none in ["None", "(None)"] {
-                assert_eq!(
-                    replacements(&format!("x = a {op} {none}\n"), Equality),
-                    want.map(|to| format!("a {to} {none}"))
-                );
-            }
+            assert_eq!(
+                replacements(&format!("x = a {op} None\n"), Equality),
+                want.map(|to| format!("a {to} None"))
+            );
         }
         // An order that is there already raises itself, and these two do not.
         assert_eq!(
@@ -2414,22 +2417,35 @@ mod tests {
         );
     }
     #[test]
-    fn after_none_every_comparison_is_made() {
-        // A class decides itself what each of them gives, so none tells of another.
+    fn after_none_and_before_brackets_every_comparison_is_made() {
+        // A class decides itself what each of them gives, so none tells of another. Only a bare
+        // None or number on the right leaves some out, as in cosmic-ray.
         let all = ["<", "<=", ">", ">=", "==", "!=", "is", "is not"];
-        for op in all {
-            let mutator = if op.contains(['<', '>']) {
-                Boundary
-            } else {
-                Equality
-            };
-            let mut made = replacements(&format!("x = None {op} a\n"), mutator);
-            let mut want: Vec<_> = (all.iter().filter(|to| **to != op))
-                .map(|to| format!("None {to} a"))
-                .collect();
-            made.sort();
-            want.sort();
-            assert_eq!(made, want);
+        for (left, right) in [
+            ("None", "a"),
+            ("a", "(None)"),
+            ("a", "( # why\n  None)"),
+            ("a", "(5)"),
+            ("a", "((0.5))"),
+        ] {
+            for op in all {
+                let mutator = if op.contains(['<', '>']) {
+                    Boundary
+                } else {
+                    Equality
+                };
+                let made = replacements(&format!("x = {left} {op} {right}\n"), mutator);
+                let mut made: Vec<_> = (made.iter())
+                    .map(|made| made.replace(" \n ", ""))
+                    .collect();
+                let right = right.replace("# why\n  ", "");
+                let mut want: Vec<_> = (all.iter().filter(|to| **to != op))
+                    .map(|to| format!("{left} {to} {right}"))
+                    .collect();
+                made.sort();
+                want.sort();
+                assert_eq!(made, want);
+            }
         }
     }
     #[test]
