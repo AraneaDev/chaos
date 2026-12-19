@@ -410,6 +410,11 @@ impl Slot<'_> {
         self.with(|job| job.most)
     }
 
+    /// The same since this was last called.
+    pub fn take_most_used(&self) -> u64 {
+        self.with(|job| std::mem::take(&mut job.most))
+    }
+
     /// The processes of the job as last listed, a moment ago, and pytest itself.
     pub fn pids(&self) -> Vec<libc::pid_t> {
         self.with(|job| {

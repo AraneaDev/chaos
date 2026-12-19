@@ -308,6 +308,7 @@ mod tests {
             failed_files: Vec::new(),
             late_files: Vec::new(),
             teardown_fails: false,
+            peak: 0,
             signal: None,
         }
     }

@@ -181,8 +181,11 @@ impl<'a> Lane<'a> {
         };
         let limit = limit.saturating_sub(began.elapsed());
         let run = (self.work.bounds)
-            .limited(limit, waits, async |token, _| {
-                open.session.first_part(files, part, &token).await
+            .limited(limit, waits, async |token, slot| {
+                let peak = || slot.take_most_used();
+                open.session
+                    .first_part_with(files, part, &token, &peak)
+                    .await
             })
             .await?;
         if let Some(halt) = run.halt {
@@ -195,7 +198,8 @@ impl<'a> Lane<'a> {
                 // A program that the config has started can come with the first file.
                 open.waiting = look(&open.session).await;
                 self.memory = open.waiting.memory();
-                self.work.bounds.watch.note_peak(run.used);
+                // Without what only the files needed that will not run again.
+                self.work.bounds.watch.note_peak(first.peak);
                 Ok(Ok(first))
             }
             Err(error) => {

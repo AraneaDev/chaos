@@ -243,6 +243,7 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - With vitest, the tests of a change get three times what they usually take and 2 seconds more, or one and a half times and 5 seconds more when that is longer. After that the change counts as timed out.
 - When a process that runs the tests is stopped from outside, as the system does when memory runs out, the tests run again. If it keeps happening, the change is not measured, and the report names the signal.
 - A vitest snapshot that is not stored yet is written as vitest does it, so a test passes with it, also with a change in the code. In CI it fails. Nothing is written in your own project.
+- Chaos keeps what vitest has compiled for the length of one audit. It does not do that in a project with other plugins than those of Vite and vitest themselves, since their output can differ each time. Such an audit is slower.
 - A vitest project with a global setup gets a new session of vitest for every change, since a test can leave something behind in there. That takes longer.
 - Results can be wrong when tests keep state outside the project, such as a cache or a database.
 - A process in its own session with an emptied environment escapes if its test kills pytest itself.

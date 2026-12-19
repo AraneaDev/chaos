@@ -1452,3 +1452,100 @@ async fn a_test_that_vitest_refuses_fails_the_first_run() {
         session.close().await.unwrap();
     }
 }
+
+/// What vitest has compiled, as one text for each file that it keeps. Their names are hashes.
+fn kept_modules(world: &World) -> Vec<String> {
+    let folder = world.sandbox.runtime_dir().join("modules");
+    let files = fs::read_dir(folder).unwrap().map(|entry| entry.unwrap());
+    let files = files.filter(|entry| entry.file_name().len() == 40);
+    files
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .collect()
+}
+
+#[tokio::test]
+async fn compiled_modules_are_kept_unless_something_can_change_them() {
+    let test = "import { expect, test } from 'vitest'; import { total } from '../src/price';\n\
+                import { now } from '../src/now';\n\
+                test('a', () => { expect(total(1, 2)).toBe(3); expect(now).toBe('NOW'); });\n";
+    let plugin = "let n = 0; const now = { name: 'now', transform: (code, id) =>\n\
+                  id.endsWith('now.ts') ? code.replace('LATER', String(n++)) : undefined };\n";
+    for major in VERSIONS {
+        for (config, is_kept) in [
+            ("export default {};".to_string(), true),
+            (
+                format!("{plugin}export default {{ plugins: [now] }};"),
+                false,
+            ),
+            (
+                "export default { define: { LATER: String(Date.now()) } };".to_string(),
+                true,
+            ),
+        ] {
+            let files = [
+                ("vitest.config.mjs", config.as_str()),
+                ("src/now.ts", "export const now = 'NOW'; // LATER\n"),
+                ("tests/price.test.ts", test),
+            ];
+            let world = World::new(major, &files).await;
+            let (mut session, first) = world.start().await;
+            let before = kept_modules(&world);
+            assert_eq!(!before.is_empty(), is_kept, "vitest {major}: {config}");
+            let switched = |texts: &[String]| {
+                let is_price = |t: &&String| t.contains("__chaos") && t.contains("net(a");
+                texts.iter().filter(is_price).count()
+            };
+            assert_eq!(switched(&before), usize::from(is_kept));
+            let id = world.mutant("a + b", "a - b");
+            let result = done(&mut session, Some(id), &first.plan(id).whole).await;
+            assert!(result.failure().is_some());
+            session.close().await.unwrap();
+            // With a mutant nothing is added, and the next session does not need to either.
+            let options = Options::default();
+            let mut session = world.open(options).await.unwrap();
+            session.know(&first);
+            let result = done(&mut session, Some(id), &first.plan(id).whole).await;
+            assert!(result.failure().is_some());
+            let off = done(&mut session, None, &first.plan(id).whole).await;
+            assert_eq!(off.failure(), None);
+            session.close().await.unwrap();
+            if !config.contains("Date.now") {
+                assert_eq!(kept_modules(&world).len(), before.len());
+            }
+            assert!(!world.repo.join("node_modules/.vitest-cache").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn memory_of_files_that_do_not_run_again_does_not_count() {
+    let test = |body: &str| format!("import {{ test }} from 'vitest'; {body}");
+    let user = test("import { total } from '../src/price'; test('u', () => { total(1, 2); });");
+    let hidden =
+        test("import { load } from 'loads-all'; test('hidden', async () => { await load(); });");
+    let files = [
+        (
+            "node_modules/loads-all/package.json",
+            r#"{"type": "module", "exports": "./i.js"}"#,
+        ),
+        (
+            "node_modules/loads-all/i.js",
+            "export const load = () => import(process.cwd() + '/src/' + 'price.ts');",
+        ),
+        ("tests/a.test.ts", &user),
+        ("tests/b.test.ts", &test("test('plain', () => {});")),
+        ("tests/c.test.ts", &hidden),
+    ];
+    let world = World::new(5, &files).await;
+    let mut session = world.open(Options::default()).await.unwrap();
+    // After those that surely use the file, and then before and after each of the other two.
+    let answers = std::sync::Mutex::new(vec![30, 0, 900, 0, 10]);
+    let peak = || answers.lock().unwrap().pop().unwrap();
+    let stop = CancellationToken::new();
+    let first = session.first_part_with(None, (0, 1), &stop, &peak).await;
+    let first = first.unwrap();
+    assert_eq!(first.files.len(), 2);
+    assert_eq!(first.peak, 30);
+    assert!(answers.lock().unwrap().is_empty());
+    session.close().await.unwrap();
+}

@@ -168,6 +168,9 @@ pub struct FirstRun {
     /// The teardown of the global setup fails without a mutant, so it never says anything.
     #[serde(default)]
     pub teardown_fails: bool,
+    /// The most memory that the files in here needed, as `Session::first_part` measured it.
+    #[serde(skip)]
+    pub peak: u64,
     /// The signal that ended a process of the tests, when nothing in vitest sent it.
     #[serde(default)]
     pub signal: Option<i32>,
@@ -220,6 +223,7 @@ impl FirstRun {
             first.failed_files.extend(part.failed_files);
             first.late_files.extend(part.late_files);
             first.teardown_fails |= part.teardown_fails;
+            first.peak = first.peak.max(part.peak);
             first.signal = first.signal.or(part.signal);
         }
         first.note_unused();
@@ -481,6 +485,7 @@ mod tests {
             failed_files: Vec::new(),
             late_files: Vec::new(),
             teardown_fails: false,
+            peak: 0,
             signal: None,
         };
         let told = |id: u32| {

@@ -173,6 +173,8 @@ struct Launch {
 struct Start<'a> {
     socket: &'a Path,
     folder: &'a Path,
+    /// Where vitest keeps what it has compiled, for every session in this copy.
+    modules: &'a Path,
     root: &'a Path,
     config: Option<PathBuf>,
     audited: &'a Path,
@@ -212,9 +214,12 @@ impl Session {
         // As Node sees it, which resolves every link.
         let root = s.path_of(&runner.package_root).canonicalize()?;
         let socket = s.socket_path(&format!("{name}.sock"))?;
+        let modules = s.runtime_dir().join("modules");
+        private_folder(&modules)?;
         let start = Start {
             socket: &socket,
             folder: &folder,
+            modules: &modules,
             root: &root,
             config: runner.config.as_ref().map(|config| s.path_of(config)),
             audited: &s.path_of(&p.file).canonicalize()?,
@@ -326,13 +331,27 @@ impl Session {
         part: (usize, usize),
         stop: &CancellationToken,
     ) -> Result<FirstRun, SessionError> {
+        self.first_part_with(test_files, part, stop, &|| 0).await
+    }
+
+    /// As `first_part`. `peak` gives the most memory that the session has used since it was last
+    /// called. Files that turn out not to use the audited file do not run again, so theirs does
+    /// not count for `FirstRun::peak`.
+    pub async fn first_part_with(
+        &mut self,
+        test_files: Option<&[PathBuf]>,
+        part: (usize, usize),
+        stop: &CancellationToken,
+        peak: &(dyn Fn() -> u64 + Sync),
+    ) -> Result<FirstRun, SessionError> {
         let files = test_files.map(|files| files.iter().map(|f| self.launch.in_copy(f)).collect());
         let request = Request::First { files, part };
         let mut value = self.ask_now(&request, stop).await?;
         let rest = value["rest"].take();
         let mut first: FirstRun = serde_json::from_value(value).map_err(io::Error::from)?;
         let rest: Vec<Extra> = serde_json::from_value(rest).map_err(io::Error::from)?;
-        self.run_extra(&mut first, rest, stop).await?;
+        first.peak = peak();
+        self.run_extra(&mut first, rest, stop, peak).await?;
         if first.global_setup {
             let value = self.ask_now(&Request::TearDown(true), stop).await?;
             let last: LastErrors = serde_json::from_value(value).map_err(io::Error::from)?;
@@ -374,6 +393,7 @@ impl Session {
         first: &mut FirstRun,
         rest: Vec<Extra>,
         stop: &CancellationToken,
+        peak: &(dyn Fn() -> u64 + Sync),
     ) -> Result<(), SessionError> {
         let mut left = self.extra_time;
         let (mut unused, mut late) = (Vec::new(), Vec::new());
@@ -399,6 +419,7 @@ impl Session {
             let live = self.live.insert(live);
             let began = Instant::now();
             let request = Request::Extra(extra);
+            peak();
             let (answer, waited) = live.ask(&request, Some(limit), stop, &mut Vec::new()).await;
             if !extra.likely {
                 left = left.saturating_sub(began.elapsed().saturating_sub(waited));
@@ -443,8 +464,12 @@ impl Session {
             if let Some(signal) = earlier {
                 first.notes.push(stopped_note(signal));
             }
+            let used = peak();
+            let before = first.files.len();
             if !first.add(result) {
                 unused.push(name(extra));
+            } else if first.files.len() > before {
+                first.peak = first.peak.max(used);
             }
         }
         (first.failed_files, first.late_files) = (unused, late);
