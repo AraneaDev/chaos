@@ -184,7 +184,7 @@ An emptied block or `case` still declares its names. So where the code after it 
 
 Types, imports, `declare`, overloads and the names of decorators are never changed, and neither are enums. A text that is a key in an object or the name of a field, an attribute of a JSX element, a directive, or what `require` or `Symbol` is called with is left alone too.
 
-The first run takes the test files whose imports lead to the changed file. Those whose source does not show what they load run once too, for example because they start a program, and so does every test file when a global setup may load the changed file. A note says how many test files did not run. If one of them matters, name the test files in the `tests` setting: then exactly those run, all of them.
+The first run takes the test files whose imports lead to the changed file. The source does not always tell, for example when a test starts a program or asks a server. So test files that have something like that in their source run once too, and when at most 100 others are left, those do as well. Only test files that used the changed file are run again for the changes. With more than 100 others a note names the first ten that did not run. If one of them matters, name the test files in the `tests` setting: then exactly those run, all of them.
 
 A test can start a program or a worker thread that loads the changed file itself. It learns from the environment which change is switched on. In these cases Chaos does not notice what happens there, so a change can look as if no test notices or reaches it:
 

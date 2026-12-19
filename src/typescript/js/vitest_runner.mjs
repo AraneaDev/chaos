@@ -18,12 +18,13 @@ import { fileKey, keyOf, testsOf } from "./chaos_tests.mjs";
 const HELD = Symbol.for("chaos.held");
 if (!process[HELD]) {
   const { openSync, writeSync, closeSync, renameSync } = fs;
-  const value = { openSync, writeSync, closeSync, renameSync };
+  const value = { openSync, writeSync, closeSync, renameSync, pid: process.pid, began: Date.now() };
   Object.defineProperty(process, HELD, { value });
 }
 const held = process[HELD];
 const { apply } = Reflect;
 const { forEach } = Set.prototype;
+const { join } = Array.prototype;
 const { basename } = path;
 
 export function withChaos(Base) {
@@ -113,7 +114,9 @@ function turnOn(chaos) {
 function announce({ helper, job, file }) {
   if (!file) return;
   const open = held.openSync(`${job.now}.new`, "w");
-  held.writeSync(open, `${helper.id}\n${job.reached}/${file.id}`);
+  const [old, oldRecord] = job.outside;
+  const lines = [helper.id, `${job.reached}/${file.id}`, held.pid, held.began, old, oldRecord];
+  held.writeSync(open, apply(join, lines, ["\n"]));
   held.closeSync(open);
   // So that nothing can read half of it.
   held.renameSync(`${job.now}.new`, job.now);

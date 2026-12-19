@@ -32,8 +32,19 @@ pub(super) struct Live {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Request<'a> {
     First { files: Option<Vec<PathBuf>> },
+    Extra(&'a Extra),
     Run(Run<'a>),
     Close(bool),
+}
+
+/// A test file of which only running it tells whether it uses the audited file.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Extra {
+    pub(super) project: String,
+    pub(super) file: PathBuf,
+    /// Its source has something that could load the audited file.
+    #[serde(skip_serializing)]
+    pub(super) likely: bool,
 }
 
 #[derive(Serialize)]

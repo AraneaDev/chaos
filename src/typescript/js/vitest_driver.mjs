@@ -35,9 +35,9 @@ const folder = realpathSync(start.folder);
 const reachedPath = path.join(folder, "reached");
 // The same for what the global setup starts.
 const outsidePath = path.join(folder, "outside");
-// What `CHAOS_MUTANT` names, for what the tests start and for what the global setup starts.
+// What `CHAOS_MUTANT` names, in here and in all that is started. Tests compare the environment
+// with what they had earlier, or got from a global setup, so it never changes.
 const nowPath = path.join(folder, "now");
-const outsideNowPath = path.join(folder, "outside-now");
 // Only what is started looks at that, and not the processes of vitest.
 const helperText = readFileSync(path.join(here, "chaos_runtime.js"), "utf8");
 const runtime = helperText.replace(/\.join\(\)\s*$/, "");
@@ -50,8 +50,11 @@ const noteMet = () => {
   if (existsSync(reachedPath)) appendFileSync(path.join(reachedPath, "outside"), "met\n");
 };
 helper.tell = noteMet;
-writeFileSync(outsideNowPath, `${start.active}\n${outsidePath}`);
-process.env.CHAOS_MUTANT = outsideNowPath;
+const noTestRuns = () => {
+  writeFileSync(nowPath, `${start.active}\n${outsidePath}`);
+  process.env.CHAOS_MUTANT = nowPath;
+};
+noTestRuns();
 
 const socket = net.connect(start.socket);
 const send = (message) => socket.write(`${stringify(message)}\n`);
@@ -95,8 +98,6 @@ async function open() {
     const { config } = project;
     config.runner = writeRunner(installed, config.runner);
     config.snapshotOptions.updateSnapshot = "none";
-    // A config can hand the whole environment of this process to the tests.
-    delete config.env?.CHAOS_MUTANT;
     // Vite gives the files of a project with the environment of a browser only from here.
     project.vite.config.server.fs.allow.push(here);
     // Without a seed of the user it is the time, and every session would have another order.
@@ -154,7 +155,6 @@ function writeRunner(installed, own) {
     runtime,
     `import { withChaos } from ${stringify(path.join(here, "vitest_runner.mjs"))};`,
     `import { ${name} as Base } from ${stringify(base)};`,
-    `process.env.CHAOS_MUTANT = ${stringify(nowPath)};`,
     "export default withChaos(Base);",
   ];
   writeFileSync(file, text.join("\n"));
@@ -407,15 +407,28 @@ function readLines(file) {
 
 const both = (list, set) => [...new Set([...list, ...set])];
 
-// Runs these files. `files` says which tests of each, with the key of the file, and is not
-// there in a first run.
-async function run(specs, { active, loading, bail, files }) {
+// `vitest run` does the global setup of every project with a test file, and a test can use that of
+// another project. vitest itself does those of `specs`, and then an error ends the run.
+let projects;
+async function setUpOthers(specs) {
+  if (vitest.projects.length < 2) return;
+  projects ??= new Set((await vitest.globTestSpecifications()).map((spec) => spec.project));
+  for (const project of projects) {
+    if (specs.some((spec) => spec.project === project)) continue;
+    await project._initializeGlobalSetup?.().catch((error) => console.error(error));
+  }
+}
+
+// Runs these files. `files` says which tests of each, with the key of the file, and is not there
+// in a first run. With `doubtful`, a file that gives no record is lost, and that is no error.
+async function run(specs, { active, loading, bail, files, doubtful }) {
   const job = { active, loading, bail, files: files ?? {}, worker: start.worker };
   Object.assign(job, { reached: reachedPath, now: nowPath, audited: start.audited });
   rmSync(reachedPath, { recursive: true, force: true });
   mkdirSync(reachedPath);
-  const early = path.join(reachedPath, "start");
-  writeFileSync(nowPath, `${loading ? active : 0}\n${early}`);
+  Object.assign(job, { outside: [start.active, outsidePath] });
+  // The runner writes there what is on, once a worker is there.
+  noTestRuns();
   vitest.provide("__chaos", job);
   // Results of an earlier run would be counted again.
   vitest.state.filesMap.clear();
@@ -426,9 +439,10 @@ async function run(specs, { active, loading, bail, files }) {
   helper.active = active || start.active;
   current = { files, bail, order: [] };
   const { order } = current;
-  let outcome;
+  let outcome = { testModules: [], unhandledErrors: [] };
   try {
-    outcome = await vitest.runTestSpecifications(specs);
+    await setUpOthers(specs);
+    if (specs.length > 0) outcome = await vitest.runTestSpecifications(specs);
     // Until here the last worker can still be ending.
     await vitest.pool?.close?.();
   } finally {
@@ -442,7 +456,7 @@ async function run(specs, { active, loading, bail, files }) {
   const modules = [...outcome.testModules].sort((a, b) => place(a) - place(b));
   const result = { tests: [], errors: [], files: [], lost: [] };
   const away = outside();
-  let met = helper.met || away.met || readLines(early).met;
+  let met = helper.met || away.met;
   for (const module of modules) {
     const { project, moduleId, task } = module;
     const started = readLines(path.join(reachedPath, task.id));
@@ -454,7 +468,7 @@ async function run(specs, { active, loading, bail, files }) {
     const failed = module.state() === "failed";
     const isOver = record?.complete || task.mode !== "run" || failed;
     const isLost = !isOver && !stopped;
-    if (isLost && outcome.unhandledErrors.length === 0) {
+    if (isLost && !doubtful && outcome.unhandledErrors.length === 0) {
       throw new Error(`vitest gave no record of ${moduleId}`);
     }
     if (isLost) result.lost.push({ project: project.name, file: moduleId });
@@ -468,7 +482,7 @@ async function run(specs, { active, loading, bail, files }) {
       // After the first failure the others are left out.
       if (vitest.isCancelling && !ran) continue;
       const reached = test.task.meta?.__chaos?.reached;
-      if (one.state === "passed" && !reached && !isLost) {
+      if (one.state === "passed" && !reached && !isLost && !doubtful) {
         throw new Error(`vitest gave no record of "${test.names.join(" > ")}" in ${moduleId}`);
       }
       if (isLost && !files) one.state = "unfinished";
@@ -504,35 +518,51 @@ function outside() {
 
 const PARTS = ["tests", "errors", "unhandled", "files", "lost"];
 
+// How many files may run only because nobody knows better. Each takes a new worker, so about a
+// quarter of a second and the time of its tests: for this many half a minute, once in an audit.
+const EXTRA_FILES = 100;
+// How many files a note names.
+const NAMES = 10;
+
+// Runs the files that load the audited file for sure, and gives the others in `rest`: first those
+// of which the source does not tell, then, when there are few, those that do not seem to. Chaos
+// asks for these one by one, so that one that hangs or breaks is left out alone.
 async function firstRun({ files }) {
   const { all, chosen, unsure, notes } = await choose(files);
   const job = { active: 0, loading: false, bail: 0 };
-  const result = await run(chosen, job);
-  // What loads it in this process can be a server that any test talks to.
-  const rest = all.filter((spec) => !chosen.includes(spec));
-  if (rest.length > 0 && result.outside.tokens.length > 0) {
-    const more = await run(rest, job);
+  // Files that share a process can only run together.
+  const isDoubtful = (spec) => unsure.has(key(spec)) && !isShared(spec.project);
+  const likely = chosen.filter(isDoubtful);
+  const others = all.filter((spec) => !chosen.includes(spec));
+  const result = await run(chosen.filter((spec) => !isDoubtful(spec)), job);
+  const rest = [];
+  if (result.outside.tokens.length > 0) {
+    // What loads it in this process can be a server that any test talks to.
+    const more = await run([...likely, ...others], job);
     for (const part of PARTS) result[part].push(...more[part]);
     result.outside = more.outside;
-  }
-  const left = result.outside.tokens.length > 0 ? 0 : rest.length;
-  if (left > 0) {
-    notes.push(
-      `${left} of ${all.length} test files did not run: nothing in their source leads to ` +
-        `${start.audited}. If one does use it, name the test files in the "tests" setting, and ` +
-        "exactly those run.",
-    );
-  }
-  const others = both(result.files.flatMap((file) => file.others), []);
-  if (result.outside.tokens.length === 0) {
-    for (const file of dropOthers(result, unsure)) {
-      notes.push(`${file} fails before it has loaded ${start.audited}, so its tests are not used.`);
+  } else {
+    dropOthers(result, unsure);
+    const extra = others.length <= EXTRA_FILES ? others : [];
+    for (const spec of [...likely, ...extra]) {
+      const { project, moduleId } = spec;
+      rest.push({ project: project.name, file: moduleId, likely: likely.includes(spec) });
+    }
+    if (extra.length < others.length) {
+      const names = others.slice(0, NAMES).map((spec) => spec.moduleId);
+      const more = others.length > NAMES ? ` and ${others.length - NAMES} more` : "";
+      notes.push(
+        `${others.length} of ${all.length} test files did not run, because nothing in their ` +
+          `source leads to ${start.audited}: ${names.join(", ")}${more}. One that reaches it ` +
+          "through a package or a server can be among them. Then name the test files in the " +
+          '"tests" setting, and exactly those run.',
+      );
     }
   }
   for (const { file } of result.lost) {
     notes.push(`The tests of ${file} are not used: their process ended before they did.`);
   }
-  const projects = new Set([vitest.getRootProject?.(), ...chosen.map((spec) => spec.project)]);
+  const projects = new Set([vitest.getRootProject?.(), ...vitest.projects]);
   const globalSetup = [...projects].some((project) => project?.config.globalSetup?.length > 0);
   if (globalSetup) {
     notes.push(
@@ -540,12 +570,16 @@ async function firstRun({ files }) {
         "there stays for the next mutant.",
     );
   }
-  return { ...result, others, globalSetup, notes };
+  const copies = both(result.files.flatMap((file) => file.others), []);
+  return { ...result, others: copies, globalSetup, notes, rest };
 }
 
-// Leaves out the files that only ran to see whether they load the audited file. One that did
-// not stays when a file that shares its process did. Gives those that could not be loaded, which
-// may have been about to.
+async function runExtra({ project, file }) {
+  return run([specOf(project, file)], { active: 0, loading: false, bail: 0, doubtful: true });
+}
+
+// Leaves out the files that only ran because they share a process with others, when none of those
+// has loaded the audited file.
 function dropOthers(result, unsure) {
   const of = ({ project, file }) => fileKey(project, file);
   const used = new Set(result.files.filter((f) => f.tokens.length > 0).map(of));
@@ -556,20 +590,20 @@ function dropOthers(result, unsure) {
     const stays = used.has(of(file)) || (file.shared && shared.has(file.project));
     if (unsure.has(of(file)) && !stays) drop.add(of(file));
   }
-  const broken = result.errors.filter((error) => drop.has(of(error)));
   result.files = result.files.filter((file) => !drop.has(of(file)));
   result.tests = result.tests.filter((test) => !drop.has(of(test.id)));
   result.errors = result.errors.filter((error) => !drop.has(of(error)));
   result.lost = result.lost.filter((file) => !drop.has(of(file)));
-  return new Set(broken.map((error) => error.file));
+}
+
+function specOf(name, file) {
+  const project = vitest.projects.find((project) => project.name === name);
+  if (!project) throw new Error(`vitest has no project "${name}"`);
+  return project.createSpecification(file);
 }
 
 async function runJob(job) {
-  const specs = job.specs.map(({ project: name, file }) => {
-    const project = vitest.projects.find((project) => project.name === name);
-    if (!project) throw new Error(`vitest has no project "${name}"`);
-    return project.createSpecification(file);
-  });
+  const specs = job.specs.map(({ project, file }) => specOf(project, file));
   const files = Object.fromEntries(
     job.specs.map(({ project, file, only, skip }) => [fileKey(project, file), { only, skip }]),
   );
@@ -582,7 +616,8 @@ async function answer(request) {
     process.exit(0);
   }
   try {
-    const result = request.first ? await firstRun(request.first) : await runJob(request.run);
+    const { first, extra } = request;
+    const result = await (first ? firstRun(first) : extra ? runExtra(extra) : runJob(request.run));
     send({ result });
   } catch (error) {
     send({ failed: describe(error) });

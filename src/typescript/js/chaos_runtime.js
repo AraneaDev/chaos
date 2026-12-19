@@ -114,8 +114,10 @@ globalThis.__chaos ||
         this.forget();
         return this.reached;
       },
-      // Switches on what is on now, in what a test has started. `CHAOS_MUTANT` is a file with
-      // the id and, on the next line, the file to write down in what is reached.
+      // Switches on what is on now, in what a test has started. `CHAOS_MUTANT` is a file with,
+      // on a line each, the id and the file to write down in what is reached. The other lines are
+      // there while tests run: the process of vitest that runs them, when it began, and the first
+      // two for what was started before that, by a global setup or an earlier test.
       join() {
         const process = globalThis.process;
         const now = process?.env?.CHAOS_MUTANT;
@@ -124,9 +126,11 @@ globalThis.__chaos ||
         const write = fs.writeSync;
         let file;
         try {
-          const [id, record] = fs.readFileSync(now, "utf8").split("\n");
-          this.id = globalThis.Number(id);
-          file = fs.openSync(record, "a");
+          const lines = fs.readFileSync(now, "utf8").split("\n");
+          const isOld =
+            lines[3] && process.pid != lines[2] && globalThis.performance.timeOrigin < lines[3];
+          this.id = globalThis.Number(lines[isOld ? 4 : 0]);
+          file = fs.openSync(lines[isOld ? 5 : 1], "a");
         } catch {
           return this;
         }

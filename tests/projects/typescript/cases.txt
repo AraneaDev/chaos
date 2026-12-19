@@ -842,3 +842,247 @@ import { stripTypeScriptTypes } from "node:module";
 import vm from "node:vm";
 import { expect, test } from "vitest";
 test("script", () => { const text = stripTypeScriptTypes(readFileSync("src/price.ts", "utf8")).replace(/\bexport (?=const|function)/g, ""); expect(vm.runInNewContext(text + ";total(1, 2)", { process })).toBe(3); });
+
+=== config_plugin_server
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- vitest.config.mjs
+import http from "node:http";
+const server = http.createServer(async (req, res) => {
+  const m = await import(process.cwd() + "/src/price.ts");
+  res.end(String(m.total(1, 2)));
+});
+server.listen(0);
+server.unref();
+await new Promise((r) => server.on("listening", r));
+process.env.API_PORT = String(server.address().port);
+export default { test: { env: { API_PORT: process.env.API_PORT } } };
+--- tests/api.test.ts
+import { expect, test } from "vitest";
+test("api", async () => {
+  const r = await fetch("http://127.0.0.1:" + process.env.API_PORT + "/");
+  expect(await r.text()).toBe("3");
+});
+
+=== cli_runner_pkg
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- node_modules/@acme/cli-runner/package.json
+{"name":"@acme/cli-runner","type":"module","main":"index.js"}
+--- node_modules/@acme/cli-runner/index.js
+import { spawnSync } from "node:child_process";
+export const run = (...args) => spawnSync(process.execPath, args, { encoding: "utf8" }).stdout.trim();
+--- bin/cli.mjs
+import { total } from "../src/price.ts";
+console.log(total(1, 2));
+--- tests/cli.test.ts
+import { expect, test } from "vitest";
+import { run } from "@acme/cli-runner";
+test("cli", () => { expect(run("bin/cli.mjs")).toBe("3"); });
+
+=== global_setup_pkg
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- node_modules/gs-pkg/package.json
+{"name":"gs-pkg","type":"module","exports":{"./setup":"./setup.js"}}
+--- node_modules/gs-pkg/setup.js
+import http from "node:http";
+let s;
+export async function setup() {
+  s = http.createServer(async (q, r) => { const m = await import(process.cwd() + "/src/price.ts"); r.end(String(m.total(1, 2))); });
+  await new Promise((ok) => s.listen(0, ok));
+  process.env.GS_PORT = String(s.address().port);
+}
+export async function teardown() { s.close(); }
+--- vitest.config.mjs
+export default { test: { globalSetup: ["gs-pkg/setup"] } };
+--- tests/gs.test.ts
+import { expect, test } from "vitest";
+test("gs", async () => { const r = await fetch("http://127.0.0.1:" + process.env.GS_PORT); expect(await r.text()).toBe("3"); });
+
+=== two_projects
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- vitest.config.mjs
+export default { test: { projects: [
+  { test: { name: "unit", include: ["tests/unit.test.ts"], globalSetup: ["./gs.mjs"] } },
+  { test: { name: "e2e", include: ["tests/e2e.test.ts"] } },
+] } };
+--- gs.mjs
+import http from "node:http";
+let s;
+export async function setup() {
+  s = http.createServer(async (q, r) => { const m = await import("./src/price.ts"); r.end(String(m.total(1, 2))); });
+  await new Promise((ok) => s.listen(0, ok));
+  process.env.GS_PORT = String(s.address().port);
+}
+export async function teardown() { s.close(); }
+--- tests/e2e.test.ts
+import { expect, test } from "vitest";
+test("e2e", async () => { const r = await fetch("http://127.0.0.1:" + process.env.GS_PORT); expect(await r.text()).toBe("3"); });
+
+=== worker_pkg
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- node_modules/pool-lite/package.json
+{"name":"pool-lite","type":"module","main":"index.js"}
+--- node_modules/pool-lite/index.js
+import { Worker } from "node:worker_threads";
+export const runFile = (file) => new Promise((ok, no) => { const w = new Worker(file, { env: process.env }); w.on("message", ok); w.on("error", no); });
+--- w.mjs
+import { parentPort } from "node:worker_threads";
+import { total } from "./src/price.ts";
+parentPort.postMessage(total(1, 2));
+--- tests/w.test.ts
+import { expect, test } from "vitest";
+import { runFile } from "pool-lite";
+test("w", async () => { expect(await runFile("./w.mjs")).toBe(3); });
+
+=== loader_nomention
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- node_modules/auto-load/package.json
+{"name":"auto-load","type":"module","main":"index.js"}
+--- node_modules/auto-load/index.js
+import { readdirSync } from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+export async function loadAll(dir) {
+  const out = [];
+  for (const f of readdirSync(dir)) out.push(await import(pathToFileURL(path.resolve(dir, f)).href));
+  return out;
+}
+--- tests/modules.test.ts
+import { expect, test } from "vitest";
+import { loadAll } from "auto-load";
+test("all", async () => {
+  const mods: any[] = await loadAll("src");
+  expect(mods.find((m) => m.total).total(1, 2)).toBe(3);
+});
+
+=== createrequire_pkg
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- node_modules/plug-host/package.json
+{"name":"plug-host","type":"module","main":"index.js"}
+--- node_modules/plug-host/index.js
+import { createRequire } from "node:module";
+import { readdirSync } from "node:fs";
+export const first = (dir) => createRequire(process.cwd() + "/x.js")("./" + dir + "/" + readdirSync(dir).find((f) => f.startsWith("pr")));
+--- tests/h.test.ts
+import { expect, test } from "vitest";
+import { first } from "plug-host";
+test("h", () => { expect(first("src").total(1, 2)).toBe(3); });
+
+=== config_plugin_lazy_env
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- vitest.config.mjs
+import http from "node:http";
+const server = http.createServer(async (req, res) => {
+  const m = await import(process.cwd() + "/src/price.ts");
+  res.end(String(m.total(1, 2)));
+});
+server.listen(0);
+server.unref();
+await new Promise((r) => server.on("listening", r));
+export default { test: { env: { API_PORT: String(server.address().port) } } };
+--- tests/api.test.ts
+import { expect, test } from "vitest";
+test("api", async () => {
+  const r = await fetch("http://127.0.0.1:" + process.env.API_PORT + "/");
+  expect(await r.text()).toBe("3");
+});
+
+=== env_setup
+repeat: 3
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- env.mjs
+export default { name: "snap", transformMode: "ssr", viteEnvironment: "ssr", setup() { globalThis.__before = process.env.CHAOS_MUTANT; return { teardown() {} }; } };
+--- vitest.config.mjs
+export default { test: { environment: "./env.mjs" } };
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("a", () => { expect(process.env.CHAOS_MUTANT).toBe((globalThis as any).__before); expect(total(1, 2)).toBe(3); });
+
+=== global_setup_inject
+repeat: 3
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- gs.mjs
+export default function setup(project) { project.provide("before", process.env.CHAOS_MUTANT ?? null); }
+--- vitest.config.mjs
+export default { test: { globalSetup: ["./gs.mjs"] } };
+--- tests/a.test.ts
+import { expect, inject, test } from "vitest";
+import { total } from "../src/price";
+test("a", () => { expect(process.env.CHAOS_MUTANT ?? null).toBe((inject as any)("before")); expect(total(1, 2)).toBe(3); });
+
+=== preload_snap
+repeat: 3
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- pre.mjs
+globalThis.__before = process.env.CHAOS_MUTANT;
+--- vitest.config.mjs
+export default { test: { pool: "forks", execArgv: ["--import", "./pre.mjs"] } };
+--- tests/a.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("a", () => { expect(process.env.CHAOS_MUTANT).toBe((globalThis as any).__before); expect(total(1, 2)).toBe(3); });
+
+=== lingering_child
+repeat: 3
+mutant: a - 1 => a + 1
+--- tests/unit.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- bin/late.mjs
+import { writeFileSync } from "node:fs";
+await new Promise((r) => setTimeout(r, 2500));
+const { net } = await import("../src/price.ts");
+writeFileSync(process.argv[2], String(net(3)));
+--- tests/late.test.ts
+import { test } from "vitest";
+import { spawn } from "node:child_process";
+test("late", () => { spawn(process.execPath, ["bin/late.mjs", "late.out"], { detached: true, stdio: "ignore" }).unref(); });
+--- tests/check.test.ts
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("check", async () => { await new Promise((r) => setTimeout(r, 1000)); expect(total(1, 2)).toBe(3); });

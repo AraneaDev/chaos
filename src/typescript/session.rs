@@ -9,6 +9,8 @@
 //!
 //! - `{"first": {"files": [..] or null}}` runs every test of these files, or of the ones that
 //!   load the audited file.
+//!   The answer has in `rest` the files that may load it, or may not.
+//! - `{"extra": {"project", "file"}}` runs one of those.
 //! - `{"run": {"active", "loading", "bail", "specs": [{"project", "file", "only", "skip"}]}}`
 //!   runs tests with a mutant. `only` has ids of vitest and `skip` names.
 //! - `{"close": true}` lets vitest end.
@@ -37,11 +39,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
-use wire::{Answer, Live, Message, Named, Request, Run, Spec};
+use wire::{Answer, Extra, Live, Message, Named, Request, Run, Spec};
 
 const DRIVER: &str = "vitest_driver.mjs";
 const FILES: [(&str, &str); 4] = [
@@ -54,6 +56,8 @@ const FILES: [(&str, &str); 4] = [
 const CLEAN_UP_TIME: Duration = Duration::from_secs(5);
 /// How long the driver gets to end once its connection is closed, which takes no work.
 const END_TIME: Duration = Duration::from_millis(500);
+/// See `Session::limit_extra_files`.
+const EXTRA_TIME: Duration = Duration::from_secs(120);
 
 /// Several sessions can share one sandbox, and need different file names.
 static NEXT_SESSION: AtomicU32 = AtomicU32::new(1);
@@ -117,6 +121,7 @@ pub struct Session {
     first: Option<FirstRun>,
     /// The failures of the first run, as `Failure::key`.
     usual: HashSet<(Option<PathBuf>, String, String)>,
+    extra_time: Duration,
 }
 
 /// What it takes to start the process again.
@@ -192,6 +197,7 @@ impl Session {
             active_from_start: options.active_from_start,
             first: None,
             usual: HashSet::new(),
+            extra_time: EXTRA_TIME,
         })
     }
 
@@ -199,8 +205,10 @@ impl Session {
     /// without them every test file that loads the audited file. Nothing is switched on, and
     /// the notes say what was left out. The session remembers the outcome as `know` does.
     ///
-    /// When the source does not tell whether a file loads it, that file runs too, and is left
-    /// out of the answer when it did not.
+    /// When the source does not tell whether a file loads it, that file runs too, and so do all
+    /// others when there are not many. One that did not load it is left out of the answer. So is
+    /// one that fails, hangs or breaks vitest without having loaded it, and a note has their
+    /// number.
     ///
     /// This has no limit of its own, since nobody knows yet how long the tests take. Cancel
     /// `stop` when it has taken too long.
@@ -225,8 +233,14 @@ impl Session {
                 return Err(self.gone(stop).await);
             }
         };
-        live.helpers = live.orphans(&self.launch.folder).await;
+        let mut value = value;
+        let rest = value["rest"].take();
         let mut first: FirstRun = serde_json::from_value(value).map_err(io::Error::from)?;
+        let rest: Vec<Extra> = serde_json::from_value(rest).map_err(io::Error::from)?;
+        self.run_extra(&mut first, rest, stop).await?;
+        if let Some(live) = &mut self.live {
+            live.helpers = live.orphans(&self.launch.folder).await;
+        }
         let launch = &self.launch;
         launch.name_files(&mut first.tests, &mut first.files);
         launch.name_failures(&mut first.errors);
@@ -238,6 +252,79 @@ impl Session {
         }
         self.know(&first);
         Ok(first)
+    }
+
+    /// How much time test files get in the first run when only running them tells whether they
+    /// use the audited file: one gets all of this time when its source has something that could,
+    /// and else a quarter, with all of it for all of those together. Two minutes unless this
+    /// says something else. This limits what a file that hangs can cost.
+    pub fn limit_extra_files(&mut self, time: Duration) {
+        self.extra_time = time;
+    }
+
+    /// Runs these one by one, and adds those that use the audited file.
+    async fn run_extra(
+        &mut self,
+        first: &mut FirstRun,
+        rest: Vec<Extra>,
+        stop: &CancellationToken,
+    ) -> Result<(), SessionError> {
+        let mut left = self.extra_time;
+        let (mut unused, mut late) = (0, 0);
+        for extra in &rest {
+            // One that hangs must leave time for the ones after it.
+            let limit = if extra.likely {
+                self.extra_time
+            } else {
+                left.min(self.extra_time / 4)
+            };
+            if limit.is_zero() {
+                late += 1;
+                continue;
+            }
+            let live = match self.live.take() {
+                Some(live) => live,
+                None => self.launch.start(stop).await?,
+            };
+            let live = self.live.insert(live);
+            let began = Instant::now();
+            let request = Request::Extra(extra);
+            let (answer, waited) = live.ask(&request, Some(limit), stop, &mut Vec::new()).await;
+            if !extra.likely {
+                left = left.saturating_sub(began.elapsed().saturating_sub(waited));
+            }
+            let value = match answer {
+                Answer::Result(value) => value,
+                Answer::Failed(_) => {
+                    unused += 1;
+                    continue;
+                }
+                Answer::Stopped => return Err(self.gone(stop).await),
+                end @ (Answer::Ended | Answer::TimedOut) => {
+                    if let Some(mut live) = self.live.take() {
+                        live.node.end(Duration::ZERO).await?;
+                    }
+                    match end {
+                        Answer::TimedOut => late += 1,
+                        _ => unused += 1,
+                    }
+                    continue;
+                }
+            };
+            let result: JobResult = serde_json::from_value(value).map_err(io::Error::from)?;
+            if !first.add(result) {
+                unused += 1;
+            }
+        }
+        if unused + late > 0 {
+            first.notes.push(format!(
+                "{} test files ran only to see whether they use this file, and are not used: \
+                 {unused} fail without any change and did not load it, and {late} took too long. \
+                 If they matter, name the test files in the \"tests\" setting.",
+                unused + late
+            ));
+        }
+        Ok(())
     }
 
     /// Tells this session what the first run of another one gave: which tests there are, and
