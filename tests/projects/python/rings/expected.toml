@@ -93,7 +93,7 @@ outcome = "killed"
 file = "core.py"
 line = 2
 mutator = "number"
-replacement = "2 + 1"
+replacement = "(2 + 1)"
 outcome = "killed"
 
 # double(3) is 3, not 6
@@ -101,7 +101,7 @@ outcome = "killed"
 file = "core.py"
 line = 2
 mutator = "number"
-replacement = "2 - 1"
+replacement = "(2 - 1)"
 outcome = "killed"
 
 [[mutant]]
@@ -202,7 +202,7 @@ outcome = "killed"
 file = "extra.py"
 line = 2
 mutator = "number"
-replacement = "2 + 1"
+replacement = "(2 + 1)"
 outcome = "killed"
 
 # double(3) is 3, not 6
@@ -210,7 +210,7 @@ outcome = "killed"
 file = "extra.py"
 line = 2
 mutator = "number"
-replacement = "2 - 1"
+replacement = "(2 - 1)"
 outcome = "killed"
 
 [[mutant]]
@@ -318,7 +318,7 @@ outcome = "killed"
 file = "extra.py"
 line = 6
 mutator = "number"
-replacement = "3 + 1"
+replacement = "(3 + 1)"
 outcome = "killed"
 
 # run(3) is 12, not 15
@@ -326,5 +326,5 @@ outcome = "killed"
 file = "extra.py"
 line = 6
 mutator = "number"
-replacement = "3 - 1"
+replacement = "(3 - 1)"
 outcome = "killed"

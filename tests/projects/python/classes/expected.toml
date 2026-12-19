@@ -502,7 +502,7 @@ outcome = "killed"
 file = "cart.py"
 line = 25
 mutator = "number"
-replacement = "5 + 1"
+replacement = "(5 + 1)"
 outcome = "killed"
 
 # 49, not 50
@@ -510,7 +510,7 @@ outcome = "killed"
 file = "cart.py"
 line = 25
 mutator = "number"
-replacement = "5 - 1"
+replacement = "(5 - 1)"
 outcome = "killed"
 
 # no test reads `empty`

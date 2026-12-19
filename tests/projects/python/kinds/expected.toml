@@ -319,7 +319,7 @@ outcome = "killed"
 file = "orders.py"
 line = 44
 mutator = "number"
-replacement = "1 + 1"
+replacement = "(1 + 1)"
 outcome = "killed"
 
 # items[0] is 1, not 3
@@ -327,7 +327,7 @@ outcome = "killed"
 file = "orders.py"
 line = 44
 mutator = "number"
-replacement = "1 - 1"
+replacement = "(1 - 1)"
 outcome = "killed"
 
 # test_last: assert 2 == 3

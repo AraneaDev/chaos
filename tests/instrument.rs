@@ -518,7 +518,10 @@ fn a_switched_sign_is_changed_or_dropped() {
     let whole = id_of(src, "-x * 2 < 0", "not x * 2 < 0");
     assert_eq!(run(src, whole), "True -15\n");
     let own = mutants(src);
-    let own: Vec<_> = own.iter().filter(|m| m.replacement == "not x").collect();
+    let own: Vec<_> = own
+        .iter()
+        .filter(|m| m.replacement.trim_matches(['(', ')']) == "not x")
+        .collect();
     assert_eq!(own.len(), 2);
     assert_eq!(run(src, own[0].id), "False -15\n");
     assert_eq!(run(src, own[1].id), "True 0\n");
@@ -586,8 +589,8 @@ fn switches_are_written_exactly() {
 fn alternatives_keep_their_grouping() {
     let src = "x = 2 ** 3 ** 2\ny = 7 ^ 3 & 5\nprint(x, y)\n";
     let id = |original, replacement| id_of(src, original, replacement);
-    let power = id("3 ** 2", "3 * 2");
-    let and = id("3 & 5", "3 | 5");
+    let power = id("3 ** 2", "(3 * 2)");
+    let and = id("3 & 5", "(3 | 5)");
     assert_eq!(run(src, power), format!("{} {}\n", 2u64.pow(6), 7 ^ 1));
     assert_eq!(run(src, and), format!("512 {}\n", 7 ^ (3 | 5)));
     // Typed over the old operator, where Python gives the new one other operands.

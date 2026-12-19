@@ -248,7 +248,7 @@ outcome = "not_reached"
 file = "price.py"
 line = 10
 mutator = "number"
-replacement = "2 + 1"
+replacement = "(2 + 1)"
 outcome = "not_reached"
 
 # no test calls unused
@@ -256,7 +256,7 @@ outcome = "not_reached"
 file = "price.py"
 line = 10
 mutator = "number"
-replacement = "2 - 1"
+replacement = "(2 - 1)"
 outcome = "not_reached"
 
 [[mutant]]
