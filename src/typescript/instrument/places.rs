@@ -172,12 +172,31 @@ impl<'a> Places<'a> {
         }
     }
 
+    /// Whether the variable right here is one that a TypeScript namespace exports. That becomes
+    /// `N.a = ..`, which gives no name.
+    fn is_member_of_namespace(&self) -> bool {
+        let mut above = (self.above.iter().rev()).skip_while(|kind| {
+            matches!(
+                kind,
+                AstKind::AssignmentPattern(_)
+                    | AstKind::ArrayPattern(_)
+                    | AstKind::ObjectPattern(_)
+                    | AstKind::BindingProperty(_)
+            )
+        });
+        matches!(above.next(), Some(AstKind::VariableDeclarator(_)))
+            && matches!(above.next(), Some(AstKind::VariableDeclaration(_)))
+            && matches!(above.next(), Some(AstKind::ExportDeclaration(_)))
+            && matches!(above.next(), Some(AstKind::TSModuleBlock(_)))
+    }
+
     fn names(&mut self, kind: AstKind<'_>) {
         let pattern =
             |pattern: &BindingPattern<'_>| pattern.get_identifier_name().map(|name| known(&name));
         match kind {
             AstKind::VariableDeclarator(node) => {
-                if let Some(value) = &node.init {
+                if let Some(value) = (node.init.as_ref()).filter(|_| !self.is_member_of_namespace())
+                {
                     self.name(value, pattern(&node.id));
                 }
             }
@@ -186,7 +205,11 @@ impl<'a> Places<'a> {
                     self.name(value, pattern(&node.pattern));
                 }
             }
-            AstKind::AssignmentPattern(node) => self.name(&node.right, pattern(&node.left)),
+            AstKind::AssignmentPattern(node) => {
+                if !self.is_member_of_namespace() {
+                    self.name(&node.right, pattern(&node.left));
+                }
+            }
             AstKind::AssignmentExpression(node) => {
                 // Not for `(a) = ..`, and not for an operator that works something out.
                 let bare = !self.source[node.span.start as usize..].starts_with('(');
@@ -199,7 +222,10 @@ impl<'a> Places<'a> {
                 }
             }
             AstKind::AssignmentTargetWithDefault(node) => {
-                if let AssignmentTarget::AssignmentTargetIdentifier(name) = &node.binding {
+                // Not for `(a) = ..` either.
+                if let AssignmentTarget::AssignmentTargetIdentifier(name) = &node.binding
+                    && name.span.start == node.span.start
+                {
                     self.name(&node.init, Some(known(&name.name)));
                 }
             }

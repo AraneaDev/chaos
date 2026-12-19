@@ -253,6 +253,14 @@ fn a_switch_does_what_the_change_does() {
             "const a = (x) => x, b = ((x) => x), c = async () => 1; let d, e, h, i, j; d = (x) => x; (e) = (x) => x; h ||= (x) => x; i ??= async () => 2; j = [(x) => x][0]; log(a.name, b.name, c.name, d.name, e.name, h.name, i.name, j.name, ((x) => x).name);\nlet n = 0; const s = Symbol('s'), k = () => 'k' + ++n; const o = { a: (x) => x, 'b c': (x) => x, 0x10: (x) => x, [k()]: (x) => x, [s]: (x) => x, ['l' + 1]: (x) => x, ['q']: (x) => x, ...{ r: (x) => x }, __proto__: (x) => x }; for (const key of Reflect.ownKeys(o)) log(key, o[key].name, o[key].length); log(n, Object.getPrototypeOf(o).name); o.late = (x) => x; log(o.late.name);\nconst { p = (x) => x, w: v = (x) => x } = {}, [q = (x) => x] = []; let r, t; ({ r = (x) => x, z: t = (x) => x } = {}); log(p.name, v.name, q.name, r.name, t.name); function f(y = (x) => x, { z = (x) => x } = {}) { return [y.name, z.name]; } log(f());\nclass A { a = (x) => [x, this.b]; #c = (x) => x; static d = async () => 1; 'e f' = (x) => x; ['g'] = (x) => x; b = 2; names() { return [this.a.name, this.#c.name, A.d.name, this['e f'].name, this.g.name, this.a(1)]; } } log(new A().names()); const { __proto__ = (x) => x } = Object.create(null); log(__proto__.name);",
         ),
         js(
+            "names in brackets",
+            "let a, b, c, d, e, f, g, h; const o = {}; ({ p: (a) = (x) => x, q: ((b)) = () => 1, r: c = (x) => x, d = (x) => x } = {}); [(e) = (x) => x, f = (x) => x, o.g = (x) => x, /* ( */ g = (x) => x, ( /* a */ h) = (x) => x] = []; log([a, b, c, d, e, f, o.g, g, h].map((f) => [f.name, f(1)]));\nlet i, j, k; for ((i) = (x) => x; ;) break; (j) ||= (x) => x; (k) = (x) => x; log([i, j, k].map((f) => [f.name, f(1)]));",
+        ),
+        ts(
+            "names in a namespace",
+            "namespace N { export const f = (x: number) => x, { g = () => 1, h: [i = () => 2] } = { h: [] } as any; const j = () => 3; export let k = class {}; export function l() { const m = () => 4; return m; } export const o = { p: () => 5 }; log(f.name, g.name, i.name, j.name, k.name, l().name, o.p.name); export namespace O { export const q = () => 6; const r = () => 7; log(q.name, r.name); } if (k) { const s = () => 8; log(s.name); } }\nconst t = () => 9; log(t.name, (N as any).f(1));",
+        ),
+        js(
             "optional chains",
             "const o = { a: { b: [1, { c: () => ({ d: 3 }) }] } }, n = null;\nlog(o?.a.b[1]?.c().d, n?.a.b.c(), o.x?.a.b.c, o.a?.b?.[0], o.x?.(1), n?.[log('no')].a, (n?.a)?.b, o.a?.b.slice(0, 1).length);\nlog(o.a?.b.filter((x) => x > 0).map((x) => x)?.length); log((o.a.b || n)?.slice(1)?.length.toFixed(1)); try { log((n?.a).b); } catch (e) { log(error(e)); }",
         ),
