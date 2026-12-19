@@ -1,0 +1,6 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`receipt 1`] = `
+"tea 💶 2.50
+jam 💶 3.00"
+`;

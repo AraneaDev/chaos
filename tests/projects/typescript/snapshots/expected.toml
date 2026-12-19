@@ -1,0 +1,230 @@
+# Worked out by hand from the code, its tests and their snapshots. One snapshot is stored in a file
+# and the other in the test, and that one takes any number for `at`.
+
+# undefined is not the text
+[[mutant]]
+file = "src/receipt.ts"
+line = 1
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not the text
+[[mutant]]
+file = "src/receipt.ts"
+line = 2
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# gives 💶 undefined
+[[mutant]]
+file = "src/receipt.ts"
+line = 2
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# 100 does not become 1
+[[mutant]]
+file = "src/receipt.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "cents + 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/receipt.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "cents - 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/receipt.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "cents * 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/receipt.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "cents % 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/receipt.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "cents ** 100"
+outcome = "killed"
+
+# 250 becomes 2.48 or 2.53
+[[mutant]]
+file = "src/receipt.ts"
+line = 2
+mutator = "number"
+replacement = "100 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/receipt.ts"
+line = 2
+mutator = "number"
+replacement = "100 - 1"
+outcome = "killed"
+
+# has another number of digits
+[[mutant]]
+file = "src/receipt.ts"
+line = 2
+mutator = "number"
+replacement = "2 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/receipt.ts"
+line = 2
+mutator = "number"
+replacement = "2 - 1"
+outcome = "killed"
+
+# undefined is not in the snapshot
+[[mutant]]
+file = "src/receipt.ts"
+line = 5
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not in the snapshot
+[[mutant]]
+file = "src/receipt.ts"
+line = 6
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# has no join
+[[mutant]]
+file = "src/receipt.ts"
+line = 6
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# the lines are empty
+[[mutant]]
+file = "src/receipt.ts"
+line = 6
+mutator = "return"
+replacement = "() => undefined"
+outcome = "killed"
+
+# the lines are empty
+[[mutant]]
+file = "src/receipt.ts"
+line = 6
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# the lines have no price
+[[mutant]]
+file = "src/receipt.ts"
+line = 6
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# undefined is not in the snapshot
+[[mutant]]
+file = "src/receipt.ts"
+line = 9
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# still a number
+[[mutant]]
+file = "src/receipt.ts"
+line = 9
+mutator = "number"
+replacement = "0 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/receipt.ts"
+line = 9
+mutator = "number"
+replacement = "0 - 1"
+outcome = "survived"
+
+# undefined is not in the snapshot
+[[mutant]]
+file = "src/receipt.ts"
+line = 10
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# has no name
+[[mutant]]
+file = "src/receipt.ts"
+line = 10
+mutator = "collection"
+replacement = "{}"
+outcome = "killed"
+
+# still a number
+[[mutant]]
+file = "src/receipt.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "now - 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/receipt.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "now * 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/receipt.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "now / 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/receipt.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "now % 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/receipt.ts"
+line = 10
+mutator = "arithmetic"
+replacement = "now ** 1"
+outcome = "survived"
+
+# still a number
+[[mutant]]
+file = "src/receipt.ts"
+line = 10
+mutator = "number"
+replacement = "1 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/receipt.ts"
+line = 10
+mutator = "number"
+replacement = "1 - 1"
+outcome = "survived"

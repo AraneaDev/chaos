@@ -1,0 +1,207 @@
+# Worked out by hand from the code and its tests. The tests of core miss a lot of total and all of
+# discount, and those of the other package, which have a setup of their own, find it: 20 and 5 are
+# 25, of which 10 goes off.
+
+# undefined is not 0
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 1
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not 0
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 2
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# the invoice is not 15, and core finds only the last three
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "a - b"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "a * b"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "a / b"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "a % b"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 2
+mutator = "arithmetic"
+replacement = "a ** b"
+outcome = "killed"
+
+# the invoice is undefined
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 5
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# the invoice is undefined
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 6
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# the invoice is not 15
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 6
+mutator = "arithmetic"
+replacement = "amount + 10"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 6
+mutator = "arithmetic"
+replacement = "amount * 10"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 6
+mutator = "arithmetic"
+replacement = "amount / 10"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 6
+mutator = "arithmetic"
+replacement = "amount % 10"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 6
+mutator = "arithmetic"
+replacement = "amount ** 10"
+outcome = "killed"
+
+# the invoice is 14 or 16
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 6
+mutator = "number"
+replacement = "10 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 6
+mutator = "number"
+replacement = "10 - 1"
+outcome = "killed"
+
+# undefined is not true
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 9
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not true
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 10
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# the only test is free
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 10
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+# false is not true
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 10
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# also true for 0
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 10
+mutator = "boundary"
+replacement = "amount >= 0"
+outcome = "survived"
+
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 10
+mutator = "boundary"
+replacement = "amount === 0"
+outcome = "survived"
+
+# false for 0
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 10
+mutator = "boundary"
+replacement = "amount < 0"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 10
+mutator = "boundary"
+replacement = "amount > 0"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 10
+mutator = "boundary"
+replacement = "amount !== 0"
+outcome = "killed"
+
+# 0 is below 1 too
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 10
+mutator = "number"
+replacement = "0 + 1"
+outcome = "survived"
+
+# 0 is above -1
+[[mutant]]
+file = "packages/core/src/price.ts"
+line = 10
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"

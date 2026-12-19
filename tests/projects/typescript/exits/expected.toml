@@ -1,0 +1,103 @@
+# Worked out by hand from the code and its test, which never leaves the program. A mutant that does
+# is stopped by vitest, which makes process.exit an error.
+
+# undefined is not 0
+[[mutant]]
+file = "src/program.ts"
+line = 1
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# leaves with 0
+[[mutant]]
+file = "src/program.ts"
+line = 2
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+# 0 is no problem
+[[mutant]]
+file = "src/program.ts"
+line = 2
+mutator = "condition"
+replacement = "false"
+outcome = "survived"
+
+# leaves with 0
+[[mutant]]
+file = "src/program.ts"
+line = 2
+mutator = "boundary"
+replacement = "code >= 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/program.ts"
+line = 2
+mutator = "boundary"
+replacement = "code <= 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/program.ts"
+line = 2
+mutator = "boundary"
+replacement = "code === 0"
+outcome = "killed"
+
+# 0 is not below 0, nor another number
+[[mutant]]
+file = "src/program.ts"
+line = 2
+mutator = "boundary"
+replacement = "code < 0"
+outcome = "survived"
+
+[[mutant]]
+file = "src/program.ts"
+line = 2
+mutator = "boundary"
+replacement = "code !== 0"
+outcome = "survived"
+
+# 0 is not above 1
+[[mutant]]
+file = "src/program.ts"
+line = 2
+mutator = "number"
+replacement = "0 + 1"
+outcome = "survived"
+
+# 0 is above -1, so it leaves
+[[mutant]]
+file = "src/program.ts"
+line = 2
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+# the test has no problem
+[[mutant]]
+file = "src/program.ts"
+line = 2
+mutator = "block"
+replacement = "{}"
+outcome = "not_reached"
+
+# the test has no problem
+[[mutant]]
+file = "src/program.ts"
+line = 3
+mutator = "call"
+replacement = ";"
+outcome = "not_reached"
+
+# undefined is not 0
+[[mutant]]
+file = "src/program.ts"
+line = 5
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"

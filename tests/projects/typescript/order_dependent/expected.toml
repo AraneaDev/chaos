@@ -1,0 +1,127 @@
+# Worked out by hand from the code and its tests. The second test fails by itself, also without a
+# change: it needs the name that the first one added.
+
+# Ann is the second name
+[[mutant]]
+file = "src/names.ts"
+line = 1
+mutator = "collection"
+replacement = "[\"Changed the item\"]"
+outcome = "killed"
+
+# undefined is not 1
+[[mutant]]
+file = "src/names.ts"
+line = 3
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# there are 0 names
+[[mutant]]
+file = "src/names.ts"
+line = 4
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+# undefined is not 1
+[[mutant]]
+file = "src/names.ts"
+line = 5
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# undefined is not true
+[[mutant]]
+file = "src/names.ts"
+line = 8
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not true
+[[mutant]]
+file = "src/names.ts"
+line = 9
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# no test asks for a name that is not there
+[[mutant]]
+file = "src/names.ts"
+line = 9
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+# false is not true
+[[mutant]]
+file = "src/names.ts"
+line = 9
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# undefined >= 0 is false
+[[mutant]]
+file = "src/names.ts"
+line = 9
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# Ann is at 0
+[[mutant]]
+file = "src/names.ts"
+line = 9
+mutator = "boundary"
+replacement = "names.indexOf(name) <= 0"
+outcome = "survived"
+
+[[mutant]]
+file = "src/names.ts"
+line = 9
+mutator = "boundary"
+replacement = "names.indexOf(name) === 0"
+outcome = "survived"
+
+# Ann is at 0
+[[mutant]]
+file = "src/names.ts"
+line = 9
+mutator = "boundary"
+replacement = "names.indexOf(name) > 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/names.ts"
+line = 9
+mutator = "boundary"
+replacement = "names.indexOf(name) < 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/names.ts"
+line = 9
+mutator = "boundary"
+replacement = "names.indexOf(name) !== 0"
+outcome = "killed"
+
+# Ann is at 0
+[[mutant]]
+file = "src/names.ts"
+line = 9
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+# Ann is at 0
+[[mutant]]
+file = "src/names.ts"
+line = 9
+mutator = "number"
+replacement = "0 - 1"
+outcome = "survived"

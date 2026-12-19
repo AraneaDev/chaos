@@ -1,0 +1,109 @@
+# Worked out by hand from the code and its tests. The tests put a mock in the place of gateway.ts,
+# so its code is never loaded, although a file that the test imports does import it.
+
+# undefined is not the receipt
+[[mutant]]
+file = "src/checkout.ts"
+line = 3
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined has no ok
+[[mutant]]
+file = "src/checkout.ts"
+line = 4
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# the receipt is not for 200
+[[mutant]]
+file = "src/checkout.ts"
+line = 4
+mutator = "arithmetic"
+replacement = "amount + 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/checkout.ts"
+line = 4
+mutator = "arithmetic"
+replacement = "amount - 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/checkout.ts"
+line = 4
+mutator = "arithmetic"
+replacement = "amount / 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/checkout.ts"
+line = 4
+mutator = "arithmetic"
+replacement = "amount % 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/checkout.ts"
+line = 4
+mutator = "arithmetic"
+replacement = "amount ** 100"
+outcome = "killed"
+
+# the receipt is for 202 or 198
+[[mutant]]
+file = "src/checkout.ts"
+line = 4
+mutator = "number"
+replacement = "100 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/checkout.ts"
+line = 4
+mutator = "number"
+replacement = "100 - 1"
+outcome = "killed"
+
+# undefined is not the receipt
+[[mutant]]
+file = "src/checkout.ts"
+line = 5
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# the second is refused
+[[mutant]]
+file = "src/checkout.ts"
+line = 5
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+# the first is not refused
+[[mutant]]
+file = "src/checkout.ts"
+line = 5
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# never loaded
+[[mutant]]
+file = "src/gateway.ts"
+line = 1
+mutator = "block"
+replacement = "{}"
+outcome = "not_reached"
+
+# never loaded
+[[mutant]]
+file = "src/gateway.ts"
+line = 2
+mutator = "call"
+replacement = ";"
+outcome = "not_reached"

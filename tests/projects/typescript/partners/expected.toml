@@ -1,0 +1,259 @@
+# Worked out by hand from the code and its tests. Methods become their counterpart, or go away.
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/scan.ts"
+line = 1
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is neither true nor false
+[[mutant]]
+file = "src/scan.ts"
+line = 2
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# one of two is enough
+[[mutant]]
+file = "src/scan.ts"
+line = 2
+mutator = "logic"
+replacement = "flags.some((flag) => flag)"
+outcome = "killed"
+
+# a list with only true is not ready
+[[mutant]]
+file = "src/scan.ts"
+line = 2
+mutator = "return"
+replacement = "() => undefined"
+outcome = "killed"
+
+# a list with only true is not ready
+[[mutant]]
+file = "src/scan.ts"
+line = 2
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# undefined is not 2
+[[mutant]]
+file = "src/scan.ts"
+line = 5
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not 2
+[[mutant]]
+file = "src/scan.ts"
+line = 6
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# the only list has one number
+[[mutant]]
+file = "src/scan.ts"
+line = 6
+mutator = "logic"
+replacement = "Math.max(...values)"
+outcome = "survived"
+
+# undefined is not "ABC"
+[[mutant]]
+file = "src/scan.ts"
+line = 9
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not "ABC"
+[[mutant]]
+file = "src/scan.ts"
+line = 10
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# gives "abc"
+[[mutant]]
+file = "src/scan.ts"
+line = 10
+mutator = "logic"
+replacement = "text.trim().slice(0, 3).toLowerCase()"
+outcome = "killed"
+
+# has no toUpperCase
+[[mutant]]
+file = "src/scan.ts"
+line = 10
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# gives "ABCD"
+[[mutant]]
+file = "src/scan.ts"
+line = 10
+mutator = "call"
+replacement = "text.trim()"
+outcome = "killed"
+
+# has no slice
+[[mutant]]
+file = "src/scan.ts"
+line = 10
+mutator = "call"
+replacement = "undefined"
+outcome = "killed"
+
+# gives "  A"
+[[mutant]]
+file = "src/scan.ts"
+line = 10
+mutator = "call"
+replacement = "text"
+outcome = "killed"
+
+# gives "BC" and ""
+[[mutant]]
+file = "src/scan.ts"
+line = 10
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/scan.ts"
+line = 10
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+# gives "ABCD" and "AB"
+[[mutant]]
+file = "src/scan.ts"
+line = 10
+mutator = "number"
+replacement = "3 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/scan.ts"
+line = 10
+mutator = "number"
+replacement = "3 - 1"
+outcome = "killed"
+
+# undefined is not true
+[[mutant]]
+file = "src/scan.ts"
+line = 13
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is not true
+[[mutant]]
+file = "src/scan.ts"
+line = 14
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# it ends with the 1
+[[mutant]]
+file = "src/scan.ts"
+line = 14
+mutator = "logic"
+replacement = "name.endsWith(\"draft\")"
+outcome = "killed"
+
+# undefined is no list
+[[mutant]]
+file = "src/scan.ts"
+line = 17
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# undefined is no list
+[[mutant]]
+file = "src/scan.ts"
+line = 18
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# keeps the order of the test
+[[mutant]]
+file = "src/scan.ts"
+line = 18
+mutator = "call"
+replacement = "[...values]"
+outcome = "killed"
+
+# gives an empty list
+[[mutant]]
+file = "src/scan.ts"
+line = 18
+mutator = "collection"
+replacement = "[]"
+outcome = "killed"
+
+# all are the same, which keeps the order
+[[mutant]]
+file = "src/scan.ts"
+line = 18
+mutator = "return"
+replacement = "() => undefined"
+outcome = "killed"
+
+# all are the same, which keeps the order
+[[mutant]]
+file = "src/scan.ts"
+line = 18
+mutator = "return"
+replacement = "undefined"
+outcome = "killed"
+
+# never below zero, which keeps the order
+[[mutant]]
+file = "src/scan.ts"
+line = 18
+mutator = "arithmetic"
+replacement = "a + b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/scan.ts"
+line = 18
+mutator = "arithmetic"
+replacement = "a * b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/scan.ts"
+line = 18
+mutator = "arithmetic"
+replacement = "a / b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/scan.ts"
+line = 18
+mutator = "arithmetic"
+replacement = "a % b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/scan.ts"
+line = 18
+mutator = "arithmetic"
+replacement = "a ** b"
+outcome = "killed"
