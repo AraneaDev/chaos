@@ -13,6 +13,7 @@ use chaos::typescript::runner::{Runner, find_runner};
 use chaos::typescript::session::{
     FirstRun, JobEnd, JobResult, Options, Session, SessionError, State, TestId,
 };
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -976,7 +977,11 @@ impl Case {
     fn all(major: u32) -> Vec<Case> {
         let long = format!("// {}", "x".repeat(3000));
         let port = (45670 + major).to_string();
-        let text = include_str!("projects/typescript/cases.txt")
+        let text = std::env::var("CHAOS_CASES_FILE")
+            .map_or_else(
+                |_| include_str!("projects/typescript/cases.txt").to_string(),
+                |path| fs::read_to_string(path).unwrap(),
+            )
             .replace("\nLONG\n", &format!("\n{long}\n"))
             .replace("PORT", &port);
         let mut cases: Vec<Case> = Vec::new();
@@ -1051,17 +1056,27 @@ enum Verdict {
     Killed,
     Survived,
     NotDecided,
+    /// The session could not run it.
+    Error,
 }
 
-fn verdict(end: &JobEnd, what: &str) -> Verdict {
+/// `off` says that no mutant was on.
+fn verdict(end: &JobEnd, off: bool, what: &str) -> Verdict {
     match end {
         JobEnd::Done(result) | JobEnd::Undecided(result) if result.failure().is_some() => {
-            Verdict::Killed
+            if result.reached || off {
+                Verdict::Killed
+            } else {
+                Verdict::NotDecided
+            }
         }
         JobEnd::Died { .. } | JobEnd::TimedOut { .. } => Verdict::Killed,
         JobEnd::Done(_) => Verdict::Survived,
         JobEnd::Undecided(_) => Verdict::NotDecided,
-        JobEnd::Stopped { .. } | JobEnd::Failed { .. } => panic!("{what}: {end:?}"),
+        JobEnd::Stopped { .. } | JobEnd::Failed { .. } => {
+            eprintln!("{what}: {end:?}");
+            Verdict::Error
+        }
     }
 }
 
@@ -1083,22 +1098,28 @@ async fn decide(
         ..Options::default()
     };
     if !plan.from_start {
+        let mut is_killed = false;
         for tests in [&plan.reaching, &plan.whole] {
             let end = session.run(Some(id), tests, limit, &stop).await;
-            match verdict(&end, what) {
+            match verdict(&end, false, what) {
                 Verdict::Killed => {
                     // These tests may fail on their own.
                     let off = session.run(None, tests, limit, &stop).await;
-                    if verdict(&off, what) == Verdict::Survived {
+                    if verdict(&off, true, what) == Verdict::Survived {
+                        is_killed = true;
                         break;
                     }
                 }
-                Verdict::Survived => return Verdict::Survived,
+                found @ (Verdict::Survived | Verdict::Error) => return found,
                 Verdict::NotDecided => {}
             }
         }
         if !first.global_setup {
-            return Verdict::Killed;
+            return if is_killed {
+                Verdict::Killed
+            } else {
+                Verdict::NotDecided
+            };
         }
     }
     // What an earlier mutant has changed in the global setup is not there in a new session.
@@ -1106,10 +1127,24 @@ async fn decide(
     fresh.know(first);
     let end = fresh.run(Some(id), &plan.whole, limit, &stop).await;
     fresh.close().await.unwrap();
-    verdict(&end, what)
+    verdict(&end, false, what)
 }
 
-/// Runs all of `cases.txt`, or those named in `CHAOS_CASES`, and compares each outcome.
+/// The first run as two sessions do it together. `None` when one of them has to do it all.
+async fn shared_first_run(world: &World) -> Option<FirstRun> {
+    let mut parts = Vec::new();
+    for number in 0..2 {
+        let mut session = world.open(Options::default()).await.unwrap();
+        let stop = CancellationToken::new();
+        let part = session.first_part(None, (number, 2), &stop).await;
+        parts.push(part.unwrap());
+        session.close().await.unwrap();
+    }
+    FirstRun::joined(parts)
+}
+
+/// Runs all of `cases.txt` or of `CHAOS_CASES_FILE`, or those named in `CHAOS_CASES`, and
+/// compares each outcome.
 async fn compare_with_plain(major: u32) {
     let only = std::env::var("CHAOS_CASES").ok();
     let mut wrong = Vec::new();
@@ -1142,6 +1177,18 @@ async fn compare_with_plain(major: u32) {
         }
         if red {
             continue;
+        }
+        if let Some(shared) = shared_first_run(&world).await {
+            for mutant in &world.mutants {
+                let (one, two) = (first.plan(mutant.id), shared.plan(mutant.id));
+                let set = |ids: &[TestId]| ids.iter().cloned().collect::<HashSet<_>>();
+                let is_same = set(&one.reaching) == set(&two.reaching)
+                    && set(&one.whole) == set(&two.whole)
+                    && (one.loading, one.from_start) == (two.loading, two.from_start);
+                if !is_same {
+                    wrong.push(format!("{what}: shared {two:?}, alone {one:?}"));
+                }
+            }
         }
         let mut plain = std::collections::HashMap::new();
         for change in case
@@ -1213,5 +1260,182 @@ test("breaks", () => {
             }
             session.close().await.unwrap();
         }
+    }
+}
+
+#[tokio::test]
+async fn a_few_others_run_too_and_cannot_spoil_the_first_run() {
+    let test = |body: &str| format!("import {{ test }} from 'vitest'; {body}");
+    let user = test("import { total } from '../src/price'; test('user', () => { total(1, 2); });");
+    let context = test("import vm from 'node:vm'; test('a', () => { vm; '../src/price.ts'; });");
+    let starts = test("import { x } from 'tinyexec'; test('a', () => { x; '--permission'; });");
+    // As a package would do it.
+    let hidden =
+        test("import { load } from 'loads-all'; test('hidden', async () => { await load(); });");
+    let package = "export const load = () => import(process.cwd() + '/src/' + 'price.ts');";
+    let files = [
+        (
+            "node_modules/loads-all/package.json",
+            r#"{"type": "module", "exports": "./i.js"}"#,
+        ),
+        ("node_modules/loads-all/i.js", package),
+        ("tests/broken.test.ts", "throw new Error('broken');"),
+        ("tests/context.test.ts", &context),
+        (
+            "tests/ends.test.ts",
+            &test("test('a', () => { process.kill(process.pid, 'SIGKILL'); });"),
+        ),
+        (
+            "tests/fails.test.ts",
+            &test("test('a', () => { throw new Error('a'); });"),
+        ),
+        (
+            "tests/hangs.test.ts",
+            &test("test('a', () => { for (;;) {} });"),
+        ),
+        ("tests/hidden.test.ts", &hidden),
+        ("tests/plain.test.ts", &test("test('a', () => {});")),
+        (
+            "tests/rejects.test.ts",
+            &test("test('a', () => { Promise.reject(new Error('b')); });"),
+        ),
+        ("tests/starts.test.ts", &starts),
+        ("tests/user.test.ts", &user),
+    ];
+    for major in VERSIONS {
+        let world = World::new(major, &files).await;
+        let mut session = world.open(Options::default()).await.unwrap();
+        session.limit_extra_files(Duration::from_secs(24));
+        let stop = CancellationToken::new();
+        let first = session.first_run(None, &stop).await.unwrap();
+        let ran: Vec<_> = first.files.iter().map(|file| file.file.clone()).collect();
+        assert_eq!(
+            ran,
+            ["tests/user.test.ts", "tests/hidden.test.ts"].map(PathBuf::from)
+        );
+        assert_eq!((first.errors.len(), first.unhandled.len()), (0, 0));
+        assert!(first.tests.iter().all(|test| test.state == State::Passed));
+        assert_eq!(first.notes.len(), 3, "{:#?}", first.notes);
+        for text in [
+            "tests/context.test.ts runs code in a context of its own",
+            "tests/starts.test.ts starts Node with --permission",
+        ] {
+            assert!(
+                first.notes.iter().any(|note| note.starts_with(text)),
+                "{text}"
+            );
+        }
+        assert!(
+            first.notes[2].contains("ran only to see whether"),
+            "{:#?}",
+            first.notes
+        );
+        let id = world.mutant("a + b", "a - b");
+        let result = done(&mut session, Some(id), &first.plan(id).whole).await;
+        assert!(result.reached);
+
+        let chosen = ["tests/plain.test.ts", "tests/user.test.ts"].map(PathBuf::from);
+        let first = session.first_run(Some(&chosen), &stop).await.unwrap();
+        let mut ran: Vec<_> = first.files.iter().map(|file| file.file.clone()).collect();
+        ran.sort();
+        assert_eq!(ran, chosen);
+        assert_eq!(first.notes, Vec::<String>::new());
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn many_others_do_not_run_and_a_note_names_some() {
+    let plain = "import { test } from 'vitest'; test('plain', () => {});";
+    let user = "import { test } from 'vitest'; import { total } from '../src/price';
+                test('user', () => { total(1, 2); });";
+    let names: Vec<String> = (100..201).map(|n| format!("tests/t{n}.test.ts")).collect();
+    let mut files = vec![("tests/user.test.ts", user)];
+    files.extend(names.iter().map(|name| (name.as_str(), plain)));
+    for major in VERSIONS {
+        let world = World::new(major, &files).await;
+        let (session, first) = world.start().await;
+        assert_eq!(first.files.len(), 1);
+        let [note] = first.notes.as_slice() else {
+            panic!("{:#?}", first.notes);
+        };
+        assert!(
+            note.starts_with("101 of 102 test files did not run"),
+            "{note}"
+        );
+        assert_eq!(note.matches("tests/t").count(), 10, "{note}");
+        assert!(note.contains(" and 91 more."), "{note}");
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_program_of_an_earlier_mutant_does_not_join_the_next_one() {
+    // It waits until the next mutant is on, and then loads the file.
+    let late = "import fs from 'node:fs';
+                const wait = setInterval(async () => {
+                  if (!fs.existsSync('go')) return;
+                  clearInterval(wait);
+                  const { total } = await import('./price.ts');
+                  fs.writeFileSync('said', String(total(1, 2)));
+                }, 20);";
+    let test = "import fs from 'node:fs'; import { spawn } from 'node:child_process';
+                import { expect, test } from 'vitest'; import { net } from '../src/price';
+                test('starts', () => { net(1); });
+                test('goes', async () => {
+                  if (!fs.existsSync('started')) return;
+                  fs.writeFileSync('go', '');
+                  while (!fs.existsSync('said')) await new Promise((r) => setTimeout(r, 20));
+                  expect(fs.readFileSync('said', 'utf8')).toBe('3');
+                });";
+    let setup = "import { spawn } from 'node:child_process'; import fs from 'node:fs';
+                 export default () => {
+                   const child = spawn(process.execPath, ['src/late.mjs'], { stdio: 'ignore' });
+                   fs.writeFileSync('started', '');
+                   return () => child.kill();
+                 };";
+    let files = [
+        (
+            "vitest.config.mjs",
+            "export default { test: { globalSetup: ['./setup.mjs'] } };",
+        ),
+        ("setup.mjs", setup),
+        ("src/late.mjs", late),
+        ("tests/a.test.ts", test),
+    ];
+    for major in VERSIONS {
+        let world = World::new(major, &files).await;
+        let (session, first) = world.start().await;
+        let total = world.mutant("a + b", "a - b");
+        assert!(
+            first.tests.iter().all(|t| t.state == State::Passed),
+            "{first:#?}"
+        );
+        // It belongs to the global setup, and not to the test that ran then.
+        assert!(first.outside.ids.contains(&total));
+        assert!(!first.files[0].loading.contains(&total));
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_test_that_vitest_refuses_fails_the_first_run() {
+    let files = [
+        (
+            "vitest.config.mjs",
+            "export default { test: { allowOnly: false } };",
+        ),
+        (
+            "tests/a.test.ts",
+            "import { test } from 'vitest'; import { total } from '../src/price';
+             test.only('a', () => { total(1, 2); });",
+        ),
+    ];
+    for major in VERSIONS {
+        let world = World::new(major, &files).await;
+        let (session, first) = world.start().await;
+        assert_eq!(first.tests[0].state, State::Failed);
+        assert!(first.tests[0].message.contains(".only"), "{first:#?}");
+        session.close().await.unwrap();
     }
 }

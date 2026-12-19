@@ -36,8 +36,19 @@ pub(super) enum Request<'a> {
         /// Which part this is, counted from 0, and of how many.
         part: (usize, usize),
     },
+    Extra(&'a Extra),
     Run(Run<'a>),
     Close(bool),
+}
+
+/// A test file of which only running it tells whether it uses the audited file.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Extra {
+    pub(super) project: String,
+    pub(super) file: PathBuf,
+    /// Its source has something that could load the audited file.
+    #[serde(skip_serializing)]
+    pub(super) likely: bool,
 }
 
 #[derive(Serialize)]

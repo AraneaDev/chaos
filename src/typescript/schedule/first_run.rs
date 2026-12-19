@@ -41,6 +41,8 @@ pub async fn first_runs(
     let asked = asked.as_deref();
     let source = work.ctx.instrumented;
     let mut failed = None;
+    // There was no memory for all of them.
+    let mut is_short = false;
     if lanes.len() > 1 {
         let count = lanes.len();
         let part = async |lane: &mut Lane<'_>| {
@@ -60,7 +62,8 @@ pub async fn first_runs(
             match run {
                 Ok(Ok(first)) => parts.push(first),
                 // One lane needs less memory, and shows whether the error has to do with it.
-                Ok(Err(_)) | Err(Failure::NotEnoughMemory { .. }) => {}
+                Ok(Err(_)) => {}
+                Err(Failure::NotEnoughMemory { .. }) => is_short = true,
                 Err(failure) => return Err(failure),
             }
         }
@@ -85,13 +88,12 @@ pub async fn first_runs(
     let seen = judge(work, &mut lanes[0], (all, took), end, notes).await?;
     let mut clash = None;
     if lanes.len() > 1 {
-        let is_same = failed.is_some_and(|failed| {
-            let alone = Failed::of(&seen.first);
-            failed.without(&alone).is_empty()
-        });
-        if !is_same {
-            lanes.truncate(1);
+        let alone = Failed::of(&seen.first);
+        if failed.is_some_and(|failed| !failed.without(&alone).is_empty()) {
             clash = Some(TESTS_CLASH);
+        }
+        if clash.is_some() || is_short {
+            lanes.truncate(1);
         }
     }
     Ok((seen, clash))
@@ -138,12 +140,18 @@ async fn judge(
     let failed = Failed::of(&first);
     let mut unreliable = Vec::new();
     if !failed.is_empty() {
+        let passes = first.tests.iter().any(|test| test.state == State::Passed);
+        if !passes && ctx.instrumented.is_type_checked() {
+            // As above: perhaps a global setup could not build the file.
+            let names = failed.described(&failed.names());
+            return Err(Failure::BrokenBySwitches { names });
+        }
         let own = on_original(work, lane, &first, end).await?;
         let suspects = failed.without(&own);
         if !suspects.is_empty() {
             let began = Instant::now();
             let files = files_of(work, &first);
-            let again = run(work, lane, Some(&files), (0, 1), ctx.instrumented, end).await?;
+            let again = run(work, lane, files.as_deref(), (0, 1), ctx.instrumented, end).await?;
             let again = again.map_err(|error| Failure::Runner {
                 text: error.to_string(),
             })?;
@@ -156,8 +164,10 @@ async fn judge(
             unreliable.extend(still.names());
             // What has failed once is not used, whatever it did the other time.
             let notes = std::mem::take(&mut first.notes);
+            let late_files = first.late_files;
             first = merged(again, &failed);
             first.notes = notes;
+            first.late_files = late_files;
             took = began.elapsed();
         }
         if !first.tests.iter().any(|test| test.state == State::Passed) {
@@ -199,6 +209,7 @@ async fn judge(
         ));
     }
     let is_incomplete = !first.errors.is_empty()
+        || first.late_files > 0
         || !unreliable.is_empty()
         || (first.tests.iter()).any(|t| matches!(t.state, State::Failed | State::Unfinished));
     Ok(Seen {
@@ -238,7 +249,7 @@ async fn on_original(
 ) -> Result<Failed, Failure> {
     let unchanged = Instrumented::unchanged(work.ctx.source);
     let files = files_of(work, first);
-    match run(work, lane, Some(&files), (0, 1), &unchanged, end).await? {
+    match run(work, lane, files.as_deref(), (0, 1), &unchanged, end).await? {
         Ok(first) => Ok(Failed::of(&first)),
         Err(error) => Err(Failure::Runner {
             text: error.to_string(),
@@ -246,11 +257,14 @@ async fn on_original(
     }
 }
 
-/// The test files of a run, in the copy.
-fn files_of(work: &Work<'_>, first: &FirstRun) -> Vec<PathBuf> {
+/// The test files of a run, in the copy. When none has run, those that should have.
+fn files_of(work: &Work<'_>, first: &FirstRun) -> Option<Vec<PathBuf>> {
     let ctx = work.ctx;
+    if first.files.is_empty() {
+        return asked(work);
+    }
     let top = ctx.sandbox.path_of(&ctx.project.copy_root);
-    first.files.iter().map(|f| top.join(&f.file)).collect()
+    Some(first.files.iter().map(|f| top.join(&f.file)).collect())
 }
 
 /// The second run, without the results of what failed in the first.

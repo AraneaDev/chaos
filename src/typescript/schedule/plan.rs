@@ -300,6 +300,8 @@ mod tests {
             others: Vec::new(),
             global_setup: false,
             notes: Vec::new(),
+            failed_files: 0,
+            late_files: 0,
         }
     }
 

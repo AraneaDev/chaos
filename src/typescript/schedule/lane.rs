@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 const NO_LIMIT: Duration = Duration::from_secs(2 * 86_400);
 /// How long Node may take to load the config, next to what it took before.
 const START_TIME: Duration = Duration::from_secs(10);
+/// The most that one test file gets to show that it uses the audited file.
+const EXTRA_TIME: Duration = Duration::from_secs(120);
 
 pub struct Lane<'a> {
     /// 0 for the one that the audit begins with.
@@ -131,6 +133,9 @@ impl<'a> Lane<'a> {
         let Some(open) = &mut self.open else {
             return Ok(Err(None));
         };
+        // Files of which only running them tells whether they matter may not use up the audit.
+        open.session
+            .limit_extra_files((self.work.bounds.left() / 4).min(EXTRA_TIME));
         let waits = open.session.node().map(|id| (id, open.waiting.clone()));
         let limit = limit.saturating_sub(began.elapsed());
         let run = (self.work.bounds)

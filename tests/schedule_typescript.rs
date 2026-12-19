@@ -573,6 +573,18 @@ mocks_package K
 serializer_file K
 lazy_server K
 context_with_process K
+config_plugin_server K
+cli_runner_pkg K
+global_setup_pkg K
+two_projects K
+worker_pkg K
+loader_nomention K
+createrequire_pkg K
+config_plugin_lazy_env K
+env_setup K
+global_setup_inject K
+preload_snap K
+lingering_child S
 ";
 
 #[tokio::test]
@@ -582,6 +594,7 @@ async fn hard_cases_come_out_as_with_plain_vitest() {
         .filter_map(|line| line.split_once(' '))
         .collect();
     let only = std::env::var("CHAOS_CASES").ok();
+    let major = std::env::var("CHAOS_VITEST").map_or(5, |major| major.parse().unwrap());
     let mut wrong = Vec::new();
     for case in text.split("\n=== ").skip(1) {
         let (name, rest) = case.split_once('\n').unwrap();
@@ -600,7 +613,7 @@ async fn hard_cases_come_out_as_with_plain_vitest() {
         let changes: Vec<(&str, &str)> = (head.lines())
             .filter_map(|line| line.strip_prefix("mutant: ")?.split_once(" => "))
             .collect();
-        let mut world = World::new(5, &all).await.only(&changes);
+        let mut world = World::new(major, &all).await.only(&changes);
         let what = match world.audit().await {
             Ok(results) => (changes.iter())
                 .map(|(from, to)| match world.outcome(&results, from, to) {
@@ -956,4 +969,54 @@ test("once", () => {
     let of = |from, to| letter(world.outcome(&results, from, to));
     assert_eq!(of("amount > 100", "amount >= 100"), 'S');
     assert_eq!(of("amount - 10", "amount + 10"), 'K');
+}
+
+/// A file that may use the audited one and hangs costs a part of the time, not the audit. What
+/// it would have reached is not known then.
+#[tokio::test]
+async fn a_file_that_hangs_before_it_shows_what_it_uses_is_left_out() {
+    let hangs = r#"
+import { test } from "vitest";
+test("hangs", async () => {
+  await new Promise(() => {});
+  const name = "../src/price";
+  await import(/* @vite-ignore */ name);
+}, 600000);
+"#;
+    let files = [
+        ("tests/price.test.ts", TESTS),
+        ("tests/hangs.test.ts", hangs),
+    ];
+    let mut world = World::new(5, &files).await;
+    world.settings.time_limit = Duration::from_secs(80);
+    let results = world.audit().await.unwrap();
+    let of = |from, to| letter(world.outcome(&results, from, to));
+    assert_eq!(of("a + b", "a - b"), 'K');
+    assert_eq!(of("amount > 100", "amount >= 100"), 'S');
+    assert_eq!(of("-a", "+a"), '?');
+    let notes = world.notes.join("\n");
+    assert!(notes.contains("1 took too long"), "{notes}");
+}
+
+/// Not the fault of the project, so it may not say so. No test runs at all then.
+#[tokio::test]
+async fn a_build_that_refuses_the_switches_is_named() {
+    let setup = r#"
+import { readFileSync } from "node:fs";
+export default function () {
+  const source = readFileSync("src/price.ts", "utf8");
+  if (source.includes("__chaos")) throw new Error("the build fails");
+}
+"#;
+    let config = "export default { test: { globalSetup: ['./setup.mjs'] } };\n";
+    let files = [
+        ("tests/a.test.ts", TESTS),
+        ("setup.mjs", setup),
+        ("vitest.config.mjs", config),
+    ];
+    let mut world = World::new(5, &files).await;
+    let Err(Failure::BrokenBySwitches { names }) = world.audit().await else {
+        panic!("only the switches stop the build");
+    };
+    assert!(names[0].contains("the build fails"), "{names:?}");
 }

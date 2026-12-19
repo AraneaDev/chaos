@@ -156,6 +156,13 @@ pub struct FirstRun {
     pub global_setup: bool,
     /// What was left out and what to know about the project, one or two sentences each.
     pub notes: Vec<String>,
+    /// How many files ran only to see whether they use the audited file, and failed without
+    /// having loaded it.
+    #[serde(default)]
+    pub failed_files: usize,
+    /// The same for those that took too long, so nobody knows what they use.
+    #[serde(default)]
+    pub late_files: usize,
 }
 
 /// The tests for one mutant, in the order in which they run.
@@ -193,18 +200,57 @@ impl FirstRun {
             first.errors.extend(part.errors);
             first.unhandled.extend(part.unhandled);
             first.global_setup |= part.global_setup;
-            for path in part.others {
-                if !first.others.contains(&path) {
-                    first.others.push(path);
-                }
-            }
-            for note in part.notes {
-                if !first.notes.contains(&note) {
-                    first.notes.push(note);
-                }
-            }
+            add_new(&mut first.others, &part.others);
+            add_new(&mut first.notes, &part.notes);
+            first.failed_files += part.failed_files;
+            first.late_files += part.late_files;
         }
+        first.note_unused();
         Some(first)
+    }
+
+    /// One note for all parts, so this comes once the numbers are known.
+    pub(super) fn note_unused(&mut self) {
+        let (failed, late) = (self.failed_files, self.late_files);
+        if failed + late > 0 {
+            self.notes.push(format!(
+                "{} test files ran only to see whether they use this file, and are not used: \
+                 {failed} fail without any change and did not load it, and {late} took too long. \
+                 If they matter, name the test files in the \"tests\" setting.",
+                failed + late
+            ));
+        }
+    }
+
+    /// Adds a file that ran on its own. `false` when it fails and nothing says that it uses the
+    /// audited file.
+    pub(super) fn add(&mut self, result: JobResult) -> bool {
+        let uses = result.files.iter().any(|file| !file.tokens.is_empty());
+        let fails = result.failure().is_some() || !result.lost.is_empty();
+        // What the process of vitest has loaded can be a server, which any test can ask.
+        let can_use = uses || !result.outside.tokens.is_empty();
+        for file in &result.files {
+            add_new(&mut self.others, &file.others);
+        }
+        add_new(&mut self.outside.ids, &result.outside.ids);
+        add_new(&mut self.outside.tokens, &result.outside.tokens);
+        if fails && !uses {
+            return false;
+        }
+        if !can_use {
+            return true;
+        }
+        for lost in &result.lost {
+            self.notes.push(format!(
+                "The tests of {} are not used: their process ended before they did.",
+                lost.file.display()
+            ));
+        }
+        self.tests.extend(result.tests);
+        self.files.extend(result.files);
+        self.errors.extend(result.errors);
+        self.unhandled.extend(result.unhandled);
+        true
     }
 
     /// Which tests decide about mutant `id`.
@@ -295,6 +341,14 @@ impl JobResult {
     }
 }
 
+fn add_new<T: Clone + PartialEq>(to: &mut Vec<T>, from: &[T]) {
+    for one in from {
+        if !to.contains(one) {
+            to.push(one.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,6 +415,8 @@ mod tests {
             others: Vec::new(),
             global_setup: false,
             notes: Vec::new(),
+            failed_files: 0,
+            late_files: 0,
         };
         let told = |id: u32| {
             let plan = first.plan(id);
@@ -393,5 +449,30 @@ mod tests {
         assert_eq!(key("port 45671 is taken"), key("port 51002 is taken"));
         assert_ne!(key("got 3"), key("got 4"));
         assert_ne!(key("4"), key("got 4"));
+    }
+
+    #[test]
+    fn parts_become_one_with_one_note() {
+        let part = |failed, late, tokens: &str| {
+            let first = serde_json::json!({
+                "tests": [], "files": [], "errors": [], "unhandled": [], "others": ["a.js"],
+                "outside": {"ids": [], "tokens": tokens.split_terminator(' ').collect::<Vec<_>>()},
+                "globalSetup": false, "notes": ["same"],
+                "failed_files": failed, "late_files": late,
+            });
+            serde_json::from_value::<FirstRun>(first).unwrap()
+        };
+        let joined = FirstRun::joined(vec![part(2, 0, ""), part(1, 4, "")]).unwrap();
+        assert_eq!(joined.others, [PathBuf::from("a.js")]);
+        assert_eq!(joined.notes.len(), 2, "{:?}", joined.notes);
+        assert!(joined.notes[1].starts_with("7 test files"));
+        assert!(joined.notes[1].contains("3 fail") && joined.notes[1].contains("4 took"));
+        let joined = FirstRun::joined(vec![part(0, 0, ""), part(0, 0, "")]).unwrap();
+        assert_eq!(joined.notes, ["same"]);
+        // Only one of them knows that a server has loaded the file.
+        assert_eq!(
+            FirstRun::joined(vec![part(0, 0, ""), part(0, 0, "t")]),
+            None
+        );
     }
 }
