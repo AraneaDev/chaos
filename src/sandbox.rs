@@ -213,6 +213,7 @@ impl Sandbox {
             rules: &rules,
             sandboxes: &sandboxes,
             node: Language::of(&project.file) == Some(Language::TypeScript),
+            made: Mutex::new(BTreeMap::new()),
             written: AtomicU64::new(0),
             folders: Mutex::new(BTreeMap::new()),
         };
@@ -522,6 +523,8 @@ struct Copier<'a> {
     sandboxes: &'a Path,
     /// Whether the tests run in Node and need `node_modules`.
     node: bool,
+    /// The real folders made for what `node_modules` leads to, by the place they stand for.
+    made: Mutex<BTreeMap<PathBuf, PathBuf>>,
     /// Bytes that were copied and not shared with the original.
     written: AtomicU64,
     /// The size of the files in each folder at the top of the copy, `.` for those in the
@@ -618,7 +621,10 @@ impl Copier<'_> {
             let rel = rel.join(entry.file_name());
             let target = dst.join(entry.file_name());
             let kind = entry.file_type().map_err(|e| self.failed(&path, e))?;
-            if self.node && entry.file_name() == packages::MODULES {
+            if self.node
+                && (entry.file_name() == packages::MODULES
+                    || (kind.is_symlink() && self.leads_to_store(&path)))
+            {
                 let node = self.copy_modules(&path, &target)?;
                 children.extend(node.map(|node| (c_string(&entry.file_name()), node)));
                 continue;
@@ -668,9 +674,9 @@ impl Copier<'_> {
     /// What the copy of a link points to. A link to a place in the project points to the
     /// matching place in the copy, also when nothing is there, so a write through it cannot
     /// reach the original. Only a virtual environment and `node_modules` are used from where
-    /// they are, and the latter only when the copy has none of its own. A link to somewhere else keeps pointing to the same real place, which for a
-    /// relative link means an absolute path, since the relative one would not resolve after
-    /// the move.
+    /// they are, and the latter only when the copy has none of its own. A link to somewhere
+    /// else keeps pointing to the same real place, which for a relative link means an
+    /// absolute path, since the relative one would not resolve after the move.
     fn link_text(&self, src: &Path, text: &Path, parent_rel: &Path) -> PathBuf {
         // Loops and unreadable links cannot be resolved, and are copied as they are.
         let Some(real) = resolve_loose(src) else {

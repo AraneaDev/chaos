@@ -1060,6 +1060,205 @@ fn npm_workspace(w: &World) -> Project {
     }
 }
 
+/// Walks the whole copy, through its links too, and fails when a path in it reaches a file
+/// or folder of the project that is copied. Only the installed packages may be shared.
+fn assert_apart(w: &World, sandbox: &Sandbox) {
+    let top = sandbox.path_of(&w.repo()).canonicalize().unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![top];
+    while let Some(path) = pending.pop() {
+        let Some(there) = real(path.clone()) else {
+            continue;
+        };
+        if let Ok(rel) = there.strip_prefix(w.repo()) {
+            let installed = rel.iter().any(|part| part == "node_modules");
+            assert!(installed, "{} leads to {}", path.display(), there.display());
+        }
+        assert!(
+            !w.repo().starts_with(&there),
+            "{} leads to {}, above the project",
+            path.display(),
+            there.display()
+        );
+        if there.is_dir() && seen.insert(there) {
+            let entries = fs::read_dir(&path).unwrap();
+            pending.extend(entries.map(|entry| entry.unwrap().path()));
+        }
+    }
+}
+
+/// Whatever is a link in a `node_modules`, nothing in the copy leads to the source of the
+/// project: a test could change it there, and an import would load the unchanged file.
+#[test]
+fn no_link_in_node_modules_leads_back_to_the_project() {
+    // Each link as its place and what it says, both below the base folder of the test.
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        ("a scope", &[("repo/node_modules/@app", "../src")]),
+        (
+            "a scope of packages",
+            &[("repo/node_modules/@all", "../packages")],
+        ),
+        ("node_modules", &[("repo/lib/node_modules", "../plain")]),
+        (
+            "node_modules of the top",
+            &[("repo/lib/node_modules", "../node_modules")],
+        ),
+        ("an entry", &[("repo/node_modules/src", "../src")]),
+        ("a file", &[("repo/node_modules/util.ts", "../src/util.ts")]),
+        ("the project", &[("repo/node_modules/all", "..")]),
+        ("above the project", &[("repo/node_modules/up", "../..")]),
+        ("above, as a scope", &[("repo/node_modules/@up", "../..")]),
+        (
+            "above, twice",
+            &[
+                ("repo/node_modules/up", "../.."),
+                ("repo/node_modules/up2", "../.."),
+                ("self", "."),
+            ],
+        ),
+        (
+            "a chain",
+            &[
+                ("repo/node_modules/one", "two"),
+                ("repo/node_modules/two", "../../elsewhere/three"),
+                ("elsewhere/three", "../repo/src"),
+            ],
+        ),
+        (
+            "a chain of a scope",
+            &[
+                ("repo/node_modules/@one", "../../elsewhere/three"),
+                ("elsewhere/three", "../repo/packages"),
+            ],
+        ),
+        (
+            "a nested node_modules",
+            &[("repo/node_modules/ms/node_modules/b", "../../../packages/b")],
+        ),
+        (
+            "a nested scope",
+            &[("repo/node_modules/ms/node_modules/@ws", "../../../packages")],
+        ),
+        (
+            "a nested node_modules that is a link",
+            &[(
+                "repo/node_modules/@types/node/node_modules",
+                "../../../packages",
+            )],
+        ),
+        (
+            "twice nested",
+            &[(
+                "repo/node_modules/ms/node_modules/deep/node_modules",
+                "../../../../packages",
+            )],
+        ),
+        (
+            "a linked package that links back",
+            &[
+                ("repo/node_modules/ext", "../../elsewhere/ext"),
+                ("elsewhere/ext/node_modules/b", "../../../repo/packages/b"),
+                ("elsewhere/ext/node_modules/ext2", "../../ext2"),
+                ("elsewhere/ext2/node_modules/ext", "../../ext"),
+            ],
+        ),
+        (
+            "node_modules elsewhere that links back",
+            &[
+                ("repo/packages/a/node_modules", "../../../elsewhere/modules"),
+                ("elsewhere/modules/b", "../../repo/packages/b"),
+                ("elsewhere/modules/@ws", "../../repo/packages"),
+            ],
+        ),
+        (
+            "a store",
+            &[
+                ("repo/node_modules/foo", ".pnpm/foo@1/node_modules/foo"),
+                (
+                    "repo/node_modules/.pnpm/foo@1/node_modules/b",
+                    "../../../../packages/b",
+                ),
+                (
+                    "repo/node_modules/.pnpm/node_modules/b",
+                    "../../../packages/b",
+                ),
+                ("repo/node_modules/hoisted", ".pnpm/node_modules"),
+                ("repo/node_modules/id", ".pnpm/foo@1"),
+                ("repo/to-store", "node_modules/.pnpm"),
+            ],
+        ),
+        (
+            "the modules as an entry",
+            &[
+                ("repo/node_modules/again", "../node_modules"),
+                ("repo/node_modules/scope", "@ws"),
+            ],
+        ),
+        (
+            "a link in the project",
+            &[("repo/src/modules", "../node_modules/@ws")],
+        ),
+    ];
+    for (name, links) in cases {
+        let w = World::new();
+        let project = npm_workspace(&w);
+        w.write("repo/src/util.ts", "u");
+        w.write("repo/plain/q/index.js", "q");
+        w.write("repo/lib/x.ts", "x");
+        w.write("elsewhere/ext/index.js", "e");
+        w.write("elsewhere/ext2/index.js", "e");
+        w.write("elsewhere/modules/left/index.js", "l");
+        w.write(
+            "repo/node_modules/.pnpm/foo@1/node_modules/foo/index.js",
+            "f",
+        );
+        for (place, text) in *links {
+            let place = w.base.join(place);
+            fs::create_dir_all(place.parent().unwrap()).unwrap();
+            symlink(text, place).unwrap();
+        }
+        let before = fingerprint(&w.repo());
+        let sandbox = w.create(&project, &[]);
+        println!("{name}");
+        assert_apart(&w, &sandbox);
+        for (place, _) in *links {
+            let Ok(rel) = Path::new(place).strip_prefix("repo") else {
+                continue;
+            };
+            if rel.starts_with("node_modules/.pnpm") || rel.starts_with("to-store") {
+                continue;
+            }
+            let there = sandbox.path_of(&w.repo().join(rel));
+            assert!(there.exists(), "{name}: {} is missing", rel.display());
+        }
+        // Tools can make new files in every `node_modules`.
+        for modules in [
+            "node_modules",
+            "lib/node_modules",
+            "packages/a/node_modules",
+        ] {
+            let cache = sandbox.path_of(&w.repo()).join(modules).join(".vite");
+            fs::create_dir_all(cache).unwrap();
+        }
+        sandbox.states().put_back_copied().unwrap();
+        assert_apart(&w, &sandbox);
+        drop(sandbox);
+        assert_eq!(fingerprint(&w.repo()), before, "{name}");
+    }
+}
+
+/// Such as `cacheDir: "node_modules/cache"`. It cannot be imported, so it is no package.
+#[test]
+fn a_cache_without_a_dot_does_not_reach_the_copy() {
+    let w = World::new();
+    let project = npm_workspace(&w);
+    w.write("repo/node_modules/cache/vitest/results.json", "old");
+    let sandbox = w.create(&project, &[]);
+    let modules = sandbox.path_of(&w.repo().join("node_modules"));
+    assert!(fs::symlink_metadata(modules.join("cache")).is_err());
+    assert!(modules.join("ms").exists());
+}
+
 #[test]
 fn node_modules_is_a_folder_of_links() {
     let w = World::new();
@@ -1124,8 +1323,7 @@ fn a_pnpm_workspace_uses_its_store_and_its_own_packages() {
     // Some of these scripts look for their package beside their real place.
     let tool = fs::symlink_metadata(modules.join(".bin/tool")).unwrap();
     assert!(tool.is_file());
-    let in_store = sandbox.path_of(&w.base.join(stored)).join("index.js");
-    assert_eq!(fs::read_to_string(in_store).unwrap(), "stored");
+    assert_apart(&w, &sandbox);
 }
 
 /// Vite, vitest and others keep their caches in `node_modules`. A link to one that is there
