@@ -791,15 +791,9 @@ impl<'a> Finder<'a> {
         else {
             return;
         };
+        let after_text = node.op == Operator::Mod && is_string_like(&node.left);
         for new in BINARY {
-            // After a text all but these raise a TypeError whatever follows, and `-` stands for
-            // them. `+` and `*` fit some values, and `/` a path.
-            let after_text = node.op == Operator::Mod && is_string_like(&node.left);
-            let for_text = matches!(
-                new,
-                Operator::Add | Operator::Mult | Operator::Div | Operator::Sub
-            );
-            if new == node.op || after_text && !for_text {
+            if new == node.op {
                 continue;
             }
             let typed = (at, new.as_str().to_string());
@@ -814,7 +808,10 @@ impl<'a> Finder<'a> {
                 .collect();
             let range = torn.last().map_or(expr.range(), |slot| slot.range);
             let replacement = self.splice(range, std::slice::from_ref(&typed));
-            self.compared = (after_text && new == Operator::Sub).then_some(("%", RAISES));
+            // After a text `+` and `*` fit some values, and `/` a path. The others raise a
+            // TypeError, unless the class of what follows takes a text there.
+            let fits = matches!(new, Operator::Add | Operator::Mult | Operator::Div);
+            self.compared = (after_text && !fits).then_some(("%", RAISES));
             self.emit(Mutator::Arithmetic, range, replacement);
             self.compared = None;
 
@@ -2278,12 +2275,12 @@ mod tests {
         assert!(none("x = a @ b\nz = -a\n", Arithmetic));
     }
     #[test]
-    fn after_a_text_one_operator_stands_for_all_that_only_raise() {
-        // `-` raises a TypeError whatever follows. `/` gives a path in front of a path.
+    fn after_a_text_every_operator_is_made() {
+        // What follows can have an operator of its own that takes a text.
         for text in ["'%s'", "b'%d'", "f'%{b}'"] {
             assert_eq!(
                 replacements(&format!("x = {text} % a\n"), Arithmetic),
-                ["+", "-", "*", "/"].map(|op| format!("{text} {op} a"))
+                others(text, "%", "a")
             );
         }
         assert_eq!(

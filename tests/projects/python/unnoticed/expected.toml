@@ -362,6 +362,62 @@ mutator = "arithmetic"
 replacement = '"%s" * value'
 outcome = "killed"
 
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" // value"
+outcome = "survived"
+
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" ** value"
+outcome = "survived"
+
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" >> value"
+outcome = "survived"
+
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" << value"
+outcome = "survived"
+
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" | value"
+outcome = "survived"
+
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" & value"
+outcome = "survived"
+
+# a text does not have this operator, and after the TypeError str gives the same
+[[mutant]]
+file = "inbox.py"
+line = 66
+mutator = "arithmetic"
+replacement = "\"%s\" ^ value"
+outcome = "survived"
+
 # test_line: AssertionError: assert None == 'ann'
 [[mutant]]
 file = "inbox.py"
