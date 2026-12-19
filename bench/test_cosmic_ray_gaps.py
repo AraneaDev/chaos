@@ -59,8 +59,9 @@ class Simplifying(unittest.TestCase):
         self.assert_same("for i in (): pass", "for i in []: pass")
         self.assert_different("for i in (1,): pass", "for i in []: pass")
         self.assert_different("x = ()", "x = []")
+        # Both raise a TypeError in an `async for`, and its message names the type.
         loop = "async def f():\n    async for i in {}: pass"
-        self.assert_same(loop.format("()"), loop.format("[]"))
+        self.assert_different(loop.format("()"), loop.format("[]"))
 
     def test_only_the_truth_of_a_test_counts(self):
         self.assert_same("if 5: pass", "if 4: pass")
@@ -153,6 +154,17 @@ class Comparing(unittest.TestCase):
             self.assertEqual(found, [(1, "RemoveDecorator", "def f(a): pass")])
             chaos = listing(mutant(source, "decorator", name, "lambda f: f"))
             self.assertEqual(gaps.compare(source, chaos, [change])[0], [])
+
+    def test_an_async_loop_over_an_empty_tuple_is_a_change_of_its_own(self):
+        # Cosmic-ray types `[]` over any iterable. In a loop that is not async the tuple
+        # already does what `[]` does, so there is nothing to make. In an `async for` it fails
+        # in another way, with the name of the other type.
+        for keyword, count in [("for", 0), ("async for", 1)]:
+            source = f"async def f(a):\n    {keyword} i in (): pass\n"
+            change = changed(source, "ZeroIterationForLoop", "()", "[]")
+            self.assertEqual(len(gaps.compare(source, listing(), [change])[0]), count, keyword)
+            chaos = listing(mutant(source, "loop", "()", "[]"))
+            self.assertEqual(gaps.compare(source, chaos, [change])[0], [], keyword)
 
     def test_no_change_stands_for_another(self):
         for source, ours, old, operator, new in [
