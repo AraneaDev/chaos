@@ -31,6 +31,10 @@ static AT_ONCE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 /// may take half of it.
 const PLENTY: u64 = 1800;
 
+/// For a test whose subject may break by never ending: it would then use all of `PLENTY`.
+/// Five minutes is still far more than these need.
+const FIVE_MINUTES: u64 = 300;
+
 /// Only the outcome, for `expected.toml`.
 fn word(outcome: &Outcome) -> &'static str {
     match outcome {
@@ -288,8 +292,13 @@ impl Sample {
 
     /// With this many workers, and the memory that the machine has.
     async fn audit_by(&self, file: &str, workers: usize) -> Audit {
+        self.audit_by_within(file, workers, PLENTY).await
+    }
+
+    async fn audit_by_within(&self, file: &str, workers: usize, seconds: u64) -> Audit {
         let run = Run {
             workers: Some(workers),
+            seconds,
             ..Run::default()
         };
         self.audit_as(file, run).await
@@ -513,7 +522,8 @@ async fn killed_survived_and_not_reached() {
 
 #[tokio::test]
 async fn endless_loop_times_out() {
-    let audit = Sample::copy_of("endless_loop").audit("countdown.py").await;
+    let sample = Sample::copy_of("endless_loop");
+    let audit = sample.audit_within("countdown.py", FIVE_MINUTES).await;
     audit.assert_expected("endless_loop", "countdown.py");
 }
 
@@ -777,7 +787,7 @@ async fn job_that_is_slow_to_end_is_still_timed_out() {
          def slowly(*job):\n    left = end_group(*job)\n    time.sleep(1.8)\n    \
          return left\n\nchaos_plugin._end_group = slowly\n",
     );
-    let audit = sample.audit("price.py").await;
+    let audit = sample.audit_within("price.py", FIVE_MINUTES).await;
     assert!(audit.all_are("timed out"), "{:#?}", audit.words());
 }
 
@@ -1760,10 +1770,10 @@ async fn timeout_under_load_is_checked_alone() {
         sample
     };
     let sample = hangs_once("a");
-    let alone = sample.audit_by("price.py", 1).await;
+    let alone = sample.audit_by_within("price.py", 1, FIVE_MINUTES).await;
     assert!(alone.all_are("timed out"), "{:#?}", alone.words());
     let sample = hangs_once("b");
-    let audit = sample.audit_by("price.py", 3).await;
+    let audit = sample.audit_by_within("price.py", 3, FIVE_MINUTES).await;
     assert_eq!(audit.results().workers, 3);
     assert_eq!(audit.mutants.len(), 6);
     assert!(audit.all_are("killed"), "{:#?}", audit.words());
@@ -1872,10 +1882,10 @@ async fn processes_that_wait_for_each_other_are_the_mutant_hanging() {
          while True:\n            pass\n",
     );
     sample.off = vec![Mutator::Return];
-    let audit = sample.audit("price.py").await;
+    let audit = sample.audit_within("price.py", FIVE_MINUTES).await;
     assert_eq!(audit.words().len(), 1);
     assert!(audit.all_are("timed out"), "{:#?}", audit.words());
-    // Its limit is about 2 seconds, the audit had 60.
+    // Its limit is about 2 seconds, the audit had five minutes.
     assert!(audit.took < Duration::from_secs(30), "{:?}", audit.took);
 }
 
