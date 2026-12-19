@@ -73,26 +73,45 @@ fn names(patterns: &[String], rel: &Path) -> bool {
 }
 
 fn fits(pattern: &[&str], path: &[&str]) -> bool {
-    match (pattern, path) {
-        ([], []) => true,
-        (["**", rest @ ..], _) => {
-            fits(rest, path) || path.split_first().is_some_and(|(_, p)| fits(pattern, p))
-        }
-        ([first, pattern @ ..], [name, path @ ..]) => fits_name(first, name) && fits(pattern, path),
-        _ => false,
-    }
+    fits_all(pattern, path, &"**", |pattern, name| {
+        fits_name(pattern, name)
+    })
 }
 
 /// One part of a path, in which `*` stands for any text.
-fn fits_name(pattern: &str, name: &str) -> bool {
-    let Some((start, rest)) = pattern.split_once('*') else {
-        return pattern == name;
-    };
-    let Some(name) = name.strip_prefix(start) else {
-        return false;
-    };
-    let ends = name.char_indices().map(|(at, _)| at).chain([name.len()]);
-    ends.into_iter().any(|at| fits_name(rest, &name[at..]))
+pub(super) fn fits_name(pattern: &str, name: &str) -> bool {
+    let (pattern, name): (Vec<char>, Vec<char>) =
+        (pattern.chars().collect(), name.chars().collect());
+    fits_all(&pattern, &name, &'*', |a, b| a == b)
+}
+
+/// Whether the items fit the pattern, in which `any` stands for any number of them. Only the
+/// last `any` takes more when the rest does not fit, since an earlier one could gain
+/// nothing. So the time stays within the product of the two lengths.
+fn fits_all<T: PartialEq>(
+    pattern: &[T],
+    items: &[T],
+    any: &T,
+    fits_one: impl Fn(&T, &T) -> bool,
+) -> bool {
+    let (mut p, mut i) = (0, 0);
+    let mut last: Option<(usize, usize)> = None;
+    while i < items.len() {
+        if pattern.get(p) == Some(any) {
+            last = Some((p, i));
+            p += 1;
+        } else if pattern.get(p).is_some_and(|one| fits_one(one, &items[i])) {
+            p += 1;
+            i += 1;
+        } else if let Some((at, taken)) = last {
+            last = Some((at, taken + 1));
+            p = at + 1;
+            i = taken + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|rest| rest == any)
 }
 
 #[cfg(test)]
@@ -111,9 +130,21 @@ mod tests {
             ("./apps/web/", "apps/web", true),
             ("apps", "apps/web", false),
             ("**/lib", "a/b/lib", true),
+            ("**/b/**/d", "a/b/c/b/d", true),
+            ("**/b/**/d", "a/c/d", false),
+            ("*", "packages", true),
         ] {
             let found = names(&[pattern.to_string()], Path::new(folder));
             assert_eq!(found, expected, "{pattern} {folder}");
         }
+    }
+
+    /// Trying every way to fit took minutes for a name like this.
+    #[test]
+    fn a_pattern_with_many_stars_takes_no_time() {
+        let began = std::time::Instant::now();
+        let (pattern, name) = (format!("{}b", "*a".repeat(30)), "a".repeat(200));
+        assert!(!names(&[pattern], Path::new(&name)));
+        assert!(began.elapsed().as_secs() < 2);
     }
 }
