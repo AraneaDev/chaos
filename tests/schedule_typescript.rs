@@ -1895,6 +1895,26 @@ async fn a_config_above_that_lists_the_package_brings_the_tests_of_its_other_pro
     }
 }
 
+#[tokio::test]
+async fn a_test_that_uses_the_file_in_a_program_loads_it_for_every_line() {
+    let source = "export const total = (a, b) => a + b;\nexport const unused = (a) => a - 1;\n\
+                  if (process.argv[2] === 'run') console.log(total(1, 2));\n";
+    let tests = "import { expect, test } from 'vitest';\nimport { execFileSync } from 'node:child_process';\n\
+                 test('program', () => {\n  \
+                 const out = execFileSync(process.execPath, ['src/price.mjs', 'run'], { encoding: 'utf8' });\n  \
+                 expect(out).toBe('3\\n');\n});\n";
+    let files = [("src/price.mjs", source), ("tests/price.test.ts", tests)];
+    let world = World::new(4, &files).await;
+    for lines in [&[][..], &["--lines", "1"], &["--lines", "2"]] {
+        let args = [&["audit", "src/price.mjs", "--json"], lines].concat();
+        let (code, out, err) = chaos(&world, &args);
+        assert_eq!(code, 0, "{err}");
+        let json: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["no_test_loads_file"], false, "{lines:?}: {json}");
+        assert!(json["mutants"].as_u64().unwrap() > 0);
+    }
+}
+
 /// Under its own config the package also reaches line 2, which has nothing to do with line 1.
 #[tokio::test]
 async fn a_config_above_is_not_turned_down_for_a_mutant_that_is_not_tested() {

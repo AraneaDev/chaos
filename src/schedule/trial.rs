@@ -407,6 +407,7 @@ mod tests {
         Ended::Done(JobResult {
             tests,
             loading: Vec::new(),
+            reached_others: false,
             loaded: Vec::new(),
             peak_bytes: 0,
             lost_process: false,

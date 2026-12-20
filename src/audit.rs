@@ -4,7 +4,7 @@
 
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::find::{FindError, FindOptions, Found};
-use crate::identity::Selection;
+use crate::identity::Subset;
 use crate::mutant::{Mutant, Skipped};
 use crate::project::{Language, Project, SetupError, locate, open_project};
 use crate::python::compiler::Compiler;
@@ -39,8 +39,8 @@ pub struct AuditRequest {
 }
 
 impl AuditRequest {
-    fn selection(&self) -> Selection {
-        Selection {
+    fn subset(&self) -> Subset {
+        Subset {
             lines: self.lines.clone().map(|range| vec![range]),
             only: None,
         }
@@ -147,7 +147,7 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
         &location.file,
         language,
         &settings,
-        &request.selection(),
+        &request.subset(),
         &|| false,
     )?;
     let file = shown_name(&location.file, &location.root);
@@ -216,7 +216,7 @@ fn read_and_find(
     file: &Path,
     language: Language,
     settings: &Settings,
-    selection: &Selection,
+    subset: &Subset,
     time_is_up: &(dyn Fn() -> bool + Sync),
 ) -> Result<Read, AuditError> {
     let bytes = std::fs::read(file).map_err(|source| AuditError::Read {
@@ -246,8 +246,8 @@ fn read_and_find(
     })?;
     found
         .skipped
-        .retain(|skipped| selection.has_line(skipped.line));
-    let chosen = selection.choose(&source, language, &found.mutants)?;
+        .retain(|skipped| subset.has_line(skipped.line));
+    let chosen = subset.choose(&source, file, language, &found.mutants)?;
     Ok(Read {
         source,
         found,
@@ -303,10 +303,10 @@ async fn audit_located(
     // A large file takes a while, and the runtime may have to answer somebody meanwhile.
     let read = blocking({
         let (file, settings) = (project.file.clone(), settings.clone());
-        let (selection, stop) = (request.selection(), stop.clone());
+        let (subset, stop) = (request.subset(), stop.clone());
         move || {
             let time_is_up = || stop.is_cancelled() || Instant::now() >= deadline;
-            read_and_find(&file, language, &settings, &selection, &time_is_up)
+            read_and_find(&file, language, &settings, &subset, &time_is_up)
         }
     })
     .await??;
@@ -541,12 +541,12 @@ mod tests {
             std::fs::write(&file, text).unwrap();
             let language = Language::of(&file).unwrap();
             let written = |lines: Option<RangeInclusive<u32>>| {
-                let selection = Selection {
+                let subset = Subset {
                     lines: lines.map(|range| vec![range]),
                     only: None,
                 };
                 let settings = Settings::default();
-                let read = read_and_find(&file, language, &settings, &selection, &|| false);
+                let read = read_and_find(&file, language, &settings, &subset, &|| false);
                 let read = read.unwrap();
                 let source = match language {
                     Language::Python => {
@@ -575,12 +575,12 @@ mod tests {
         let file = tmp.path().join("a.py");
         std::fs::write(&file, "f'{a + b=}'\nf'{a + b=}'\n").unwrap();
         let line = 2..=2;
-        let selection = Selection {
+        let subset = Subset {
             lines: Some(vec![line]),
             only: None,
         };
         let settings = Settings::default();
-        let read = read_and_find(&file, Language::Python, &settings, &selection, &|| false);
+        let read = read_and_find(&file, Language::Python, &settings, &subset, &|| false);
         let skipped = read.unwrap().found.skipped;
         assert_eq!(skipped.len(), 11);
         assert!(skipped.iter().all(|s| s.line == 2));

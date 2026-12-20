@@ -177,6 +177,40 @@ def once(path):
     assert!(results.warm_sessions > 0, "{results:?}");
 }
 
+#[tokio::test]
+async fn a_test_that_uses_the_file_in_a_program_loads_it_for_every_line() {
+    let source = "\
+def total(a, b):
+    return a + b
+def unused(a):
+    return a - 1
+if __name__ == '__main__':
+    print(total(1, 2))
+";
+    let tests = "import subprocess, sys\n\ndef test_program():\n    \
+                 out = subprocess.run([sys.executable, 'price.py'], stdout=subprocess.PIPE, text=True)\n    \
+                 assert out.stdout == '3\\n'\n";
+    // That another copy is loaded too does not matter then.
+    let with_copy = format!(
+        "{tests}\ndef test_copy():\n    import importlib.util\n    \
+         spec = importlib.util.spec_from_file_location('price', 'other/price.py')\n    \
+         module = importlib.util.module_from_spec(spec)\n    sys.modules['price'] = module\n    \
+         spec.loader.exec_module(module)\n    assert module.total(1, 2) == 3\n"
+    );
+    for tests in [tests, &with_copy] {
+        let sample = Sample::with(source, tests);
+        sample.write("other/price.py", source);
+        for line in [None, Some(2), Some(4)] {
+            let run = Run {
+                line,
+                ..Run::default()
+            };
+            let audit = sample.audit_as("price.py", run).await;
+            assert!(!audit.results().no_test_loads_file, "{line:?}");
+        }
+    }
+}
+
 #[test]
 fn the_usual_changes_have_one_for_every_operator_that_had_one() {
     for (from, to) in [

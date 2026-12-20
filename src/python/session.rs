@@ -128,6 +128,10 @@ pub struct JobResult {
     /// Ids reached while the audited file was being loaded, and everything reached before
     /// the first job, such as by the top of a test file or a list of parameters.
     pub loading: Vec<u32>,
+    /// Whether anything was reached that is not in the lists above, because nobody asked for it.
+    /// It still shows that the file was loaded.
+    #[serde(skip)]
+    pub reached_others: bool,
     pub loaded: Vec<LoadedFile>,
     pub peak_bytes: u64,
     /// Something could not be measured: a process loaded the audited file without finding

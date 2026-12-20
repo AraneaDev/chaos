@@ -37,6 +37,10 @@ impl<'a> Deref for Env<'a> {
     }
 }
 
+fn reached_by(tests: &mut [TestResult]) -> impl Iterator<Item = &mut Vec<u32>> {
+    tests.iter_mut().map(|test| &mut test.reached)
+}
+
 impl<'a> Env<'a> {
     pub fn new(ctx: &'a Context<'a>, stop: CancellationToken) -> Env<'a> {
         Env {
@@ -52,11 +56,16 @@ impl<'a> Env<'a> {
         self.tested.contains(&mutant)
     }
 
-    /// Takes out what was reached of the other mutants, so that nothing depends on them.
-    fn only_tested(&self, tests: &mut [TestResult]) {
-        for test in tests {
-            test.reached.retain(|id| self.tests(*id));
+    /// Takes out what was reached of the other mutants, so that nothing depends on them, and
+    /// tells whether there was any.
+    fn only_tested<'t>(&self, reached: impl Iterator<Item = &'t mut Vec<u32>>) -> bool {
+        let mut others = false;
+        for ids in reached {
+            let all = ids.len();
+            ids.retain(|id| self.tests(*id));
+            others |= ids.len() < all;
         }
+        others
     }
 
     /// As `Bounds::limited`. `session` is the one it runs in, if there is one.
@@ -668,15 +677,15 @@ impl<'a> Lane<'a> {
         }
         Ok(match run.result {
             JobEnd::Done(mut result) => {
-                self.env.only_tested(&mut result.tests);
-                result.loading.retain(|id| self.env.tests(*id));
+                let reached = reached_by(&mut result.tests).chain([&mut result.loading]);
+                result.reached_others = self.env.only_tested(reached);
                 if active == 0 {
                     self.env.watch.note_peak(result.peak_bytes);
                 }
                 Ended::Done(result)
             }
             JobEnd::Died { mut at, .. } => {
-                self.env.only_tested(&mut at.finished);
+                self.env.only_tested(reached_by(&mut at.finished));
                 Ended::Died(at)
             }
             JobEnd::Failed { .. } => {
@@ -695,7 +704,7 @@ impl<'a> Lane<'a> {
                 Some(halt) => return Err(halt),
                 None => {
                     if let Some(at) = &mut at {
-                        self.env.only_tested(&mut at.finished);
+                        self.env.only_tested(reached_by(&mut at.finished));
                     }
                     Ended::TimedOut(at)
                 }

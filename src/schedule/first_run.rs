@@ -58,8 +58,9 @@ impl Seen {
     /// Takes what a result says about the file and not about a test.
     pub fn note(&mut self, result: &JobResult, token: &str) {
         self.lost |= result.lost_process;
-        self.loaded |=
-            !result.loading.is_empty() || result.tests.iter().any(|test| !test.reached.is_empty());
+        self.loaded |= result.reached_others
+            || !result.loading.is_empty()
+            || result.tests.iter().any(|test| !test.reached.is_empty());
         for file in &result.loaded {
             match &file.token {
                 Some(found) => self.loaded |= found == token,

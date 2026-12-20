@@ -21,7 +21,7 @@ fn found(source: &str, language: Language, path: &Path) -> Vec<Mutant> {
 
 fn keys_in(source: &str, language: Language, path: &Path) -> Vec<MutantKey> {
     let mutants = found(source, language, path);
-    let keys = keys(source, language, &mutants).unwrap();
+    let keys = keys(source, path, language, &mutants).unwrap();
     assert_eq!(keys.len(), mutants.len());
     keys
 }
@@ -174,7 +174,7 @@ fn changing_the_body_keeps_the_keys_of_the_header() {
         ("if (a > b) { BODY } else { BODY }", "if(a>b)"),
         ("if (c) d(); else if (a > b) { BODY }", "if(a>b)"),
         ("while (a > b) { BODY }", "while(a>b)"),
-        ("do { BODY } while (a > b);", "do while(a>b);"),
+        ("do { BODY } while (a > b);", "do while(a>b)"),
         (
             "for (let i = 0; i < n; i++) { BODY }",
             "for(let i=0;i<n;i++)",
@@ -186,14 +186,14 @@ fn changing_the_body_keeps_the_keys_of_the_header() {
         ("function f(a = 1) { BODY }", "function f(a=1)"),
         (
             "const f = useMemo((a = 1) => { BODY }, [b + c]);",
-            "const f=useMemo((a=1)=>,[b+c]);",
+            "const f=useMemo((a=1)=>,[b+c])",
         ),
         (
             "class A extends b(1) { m() { BODY } }",
             "class A extends b(1)",
         ),
         ("class A { static m(a = 1) { BODY } }", "static m(a=1)"),
-        ("class A { a = [1, () => { BODY }]; }", "a=[1,()=>];"),
+        ("class A { a = [1, () => { BODY }]; }", "a=[1,()=>]"),
         ("@d(1 + 2) class A { b() { BODY } }", "@d(1+2)class A"),
         ("class A { @d(1 + 2) b() { BODY } }", "@d(1+2)b()"),
     ] {
@@ -213,15 +213,15 @@ fn a_block_has_its_header_and_its_whole_body() {
     // A body of one statement takes the same place as that statement.
     assert_eq!(
         block(python("def f(a):\n    '''Doc.'''\n    for b in a: b()\n")),
-        [pair("def f(a):", "for b in a:b()")]
+        [pair("def f(a):", "for b in a:>b()")]
     );
     assert_eq!(
         block(python(
             "def f(a):\n    def g():\n        # why\n        b()\n        return  2\n"
         )),
         [
-            pair("def f(a):", "def g():b()return 2"),
-            pair("def g():", "b()return 2")
+            pair("def f(a):", "def g():>b();return 2"),
+            pair("def g():", "b();return 2")
         ]
     );
     assert_eq!(
@@ -243,7 +243,7 @@ fn a_block_has_its_header_and_its_whole_body() {
         block(typescript(
             "class A { static { a(); } b = () => { c(); }; }"
         )),
-        [pair("static", "{a();}"), pair("b=()=>;", "{c();}")]
+        [pair("static", "{a();}"), pair("b=()=>", "{c();}")]
     );
 }
 
@@ -259,7 +259,7 @@ fn the_innermost_statement_counts() {
     let keys = typescript("function f(a) { if (a) b = a + 1; else c = a => a - 1; return a * 2 }");
     assert_eq!(
         statements(&keys, Mutator::Arithmetic),
-        ["b=a+1;", "c=a=>a-1;", "return a*2"]
+        ["b=a+1", "c=a=>a-1", "return a*2"]
     );
 }
 
@@ -349,11 +349,11 @@ fn white_space_in_a_text_counts() {
 #[test]
 fn a_long_text_is_cut_and_ends_with_its_digest() {
     let long = "b".repeat(300);
-    for (keys, end) in [
-        (python(&format!("a = {long}1 + 1\n")), ""),
-        (typescript(&format!("a = {long}1 + 1;")), ";"),
+    for keys in [
+        python(&format!("a = {long}1 + 1\n")),
+        typescript(&format!("a = {long}1 + 1;")),
     ] {
-        let whole = format!("a={long}1+1{end}");
+        let whole = format!("a={long}1+1");
         let digest = sha2::Sha256::digest(whole.as_bytes());
         let digest: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
         let expected = format!("a={} ... sha256:{digest}", "b".repeat(118));
@@ -394,9 +394,10 @@ fn every_mutant_has_a_statement() {
 #[test]
 fn only_what_is_selected_is_chosen() {
     let source = "a = b + c\nd = (e\n    + f)\n";
-    let mutants = found(source, Python, Path::new("a.py"));
-    let chosen = |selection: &Selection| -> Vec<u32> {
-        let chosen = selection.choose(source, Python, &mutants).unwrap();
+    let path = Path::new("a.py");
+    let mutants = found(source, Python, path);
+    let chosen = |subset: &Subset| -> Vec<u32> {
+        let chosen = subset.choose(source, path, Python, &mutants).unwrap();
         chosen.iter().map(|m| m.id).collect()
     };
     let all: Vec<u32> = mutants.iter().map(|m| m.id).collect();
@@ -404,25 +405,25 @@ fn only_what_is_selected_is_chosen() {
         let on = mutants.iter().filter(|m| m.line == line);
         on.map(|m| m.id).collect()
     };
-    let lines = |ranges: &[(u32, u32)]| Selection {
+    let lines = |ranges: &[(u32, u32)]| Subset {
         lines: Some(ranges.iter().map(|&(from, to)| from..=to).collect()),
         only: None,
     };
-    assert_eq!(chosen(&Selection::default()), all);
+    assert_eq!(chosen(&Subset::default()), all);
     assert_eq!(chosen(&lines(&[(2, 2)])), on(2));
     assert_eq!(chosen(&lines(&[(1, 1), (2, 9)])), all);
     // One belongs to its first line.
     assert!(chosen(&lines(&[(3, 3)])).is_empty());
     assert!(chosen(&lines(&[])).is_empty());
 
-    let keys = keys(source, Python, &mutants).unwrap();
-    let mut selection = Selection {
+    let keys = keys(source, path, Python, &mutants).unwrap();
+    let mut subset = Subset {
         lines: None,
         only: Some(BTreeSet::from([keys[0].clone(), keys[12].clone()])),
     };
-    assert_eq!(chosen(&selection), [all[0], all[12]]);
-    selection.lines = lines(&[(1, 1)]).lines;
-    assert_eq!(chosen(&selection), [all[0]]);
+    assert_eq!(chosen(&subset), [all[0], all[12]]);
+    subset.lines = lines(&[(1, 1)]).lines;
+    assert_eq!(chosen(&subset), [all[0]]);
 }
 
 fn sample_files(folder: &Path, files: &mut Vec<PathBuf>) {
@@ -458,4 +459,267 @@ fn a_key_is_the_same_after_it_was_saved() {
     let text = serde_json::to_string(&keys).unwrap();
     let back: Vec<MutantKey> = serde_json::from_str(&text).unwrap();
     assert_eq!(back, keys);
+}
+
+/// The whole of a file without layout.
+fn text_of(source: &str, language: Language, path: &str) -> String {
+    let path = Path::new(path);
+    let mut code = match language {
+        Python => python::statements::read(source),
+        TypeScript => typescript::statements::read(source, path),
+    }
+    .unwrap_or_else(|| panic!("not valid: {source}"));
+    sort(&mut code.pieces);
+    let all = Span {
+        start: 0,
+        end: source.len(),
+    };
+    without_layout(source, all, &code.pieces, false)
+}
+
+fn check_pairs(language: Language, path: &str, equal: &[(&str, &str)], other: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for (pairs, is_equal) in [(equal, true), (other, false)] {
+        for (one, two) in pairs {
+            let texts = [one, two].map(|source| text_of(source, language, path));
+            if (texts[0] == texts[1]) != is_equal {
+                wrong.push(format!("{is_equal}: {one:?} {two:?} {texts:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn python_reads_the_same_when_only_the_layout_differs() {
+    let equal = [
+        ("a=b+c", "a = b  +  c  # why\n"),
+        ("f(a,b)", "f(\n    a,  # one\n    b,\n)\n"),
+        ("x=[a,b]", "x = [\n    a,\n    b,\n]"),
+        ("x={a:b}", "x = {\n  a: b,\n}"),
+        ("x = (a,)", "x = (\n    a,\n)"),
+        ("x = (a, b)", "x = (a, b,)"),
+        ("x = ((a), b)", "x = (\n (a),\n b,)"),
+        ("a[b, c]", "a[b, c,]"),
+        ("from a import (b)", "from a import (\n    b,\n)"),
+        ("def f(a): pass", "def f(\n    a,\n):\n    pass"),
+        ("with (a as b): c", "with (\n    a as b,\n):\n    c"),
+        ("a = b + \\\n    c", "a = b + c"),
+        ("a = b + \\\r\n    c\r\n", "a = b + c\n"),
+        (
+            "if a: b(); c()",
+            "if a:\n\n        b()\n        # why\n        c()\n",
+        ),
+        ("a(); b();", "a()\nb()"),
+        ("if a:\n  b()\nc()", "if a:\n\tb()\n\n\nc()"),
+        ("x = - -a", "x = --a"),
+        ("x = 1if a else b", "x = 1 if a else b"),
+        ("@d\ndef f(): pass", "@d  # why\n\n\ndef f():\n    pass"),
+        (
+            "match a:\n case (b): c",
+            "match a:\n  case (\n   b\n  ):\n    c",
+        ),
+        ("x = f'{a}' 'b'", "x = f'{a}'\\\n  'b'"),
+    ];
+    let other = [
+        ("x = (a + b,)", "x = (a + b)"),
+        ("x = ((a),)", "x = ((a))"),
+        ("x = a,", "x = a"),
+        ("a[b + 1,]", "a[b + 1]"),
+        ("a[b:c,]", "a[b:c]"),
+        ("for (a,) in b: c", "for (a) in b: c"),
+        ("f((a,))", "f((a))"),
+        ("f((a,),)", "f((a),)"),
+        ("x = f'{(a,)}'", "x = f'{(a)}'"),
+        ("match a:\n case (b,): c", "match a:\n case (b): c"),
+        ("if a:\n  b()\n  c()", "if a:\n  b()\nc()"),
+        (
+            "if a:\n  if b:\n    c()\n    d()",
+            "if a:\n  if b:\n    c()\n  d()",
+        ),
+        (
+            "if a:\n  if b:\n    c()\nd()",
+            "if a:\n  if b:\n    c()\n  d()",
+        ),
+        (
+            "for a in b:\n  if c: d\n  else: e",
+            "for a in b:\n  if c: d\nelse: e",
+        ),
+        ("a\n(b)", "a(b)"),
+        ("a\n[b]", "a[b]"),
+        ("a\n-b", "a - b"),
+        ("if a: {b}", "if a: b"),
+        ("if a:\n  b\nd", "if a: b < d"),
+        ("return_a = 1", "return_ = a = 1"),
+        ("not_a", "not a"),
+        ("x = a if b else c", "x = aif if b else c"),
+        ("x = 'a' 'b'", "x = 'ab'"),
+        ("x = '' 'b' ''", "x = '''b'''"),
+        ("x = f'{a }'", "x = f'{a}'"),
+        ("x = f'{a = }'", "x = f'{a=}'"),
+        ("x = 'a  b'", "x = 'a b'"),
+        ("x = 'a\\\n  b'", "x = 'a\\\nb'"),
+        ("x = rb'a'", "x = b'a'"),
+        ("x = a // b", "x = a / b"),
+        ("x = a ** b", "x = a * b"),
+        ("f(*a)", "f(**a)"),
+        ("x = a < -b", "x = a << b"),
+    ];
+    check_pairs(Python, "a.py", &equal, &other);
+}
+
+#[test]
+fn typescript_reads_the_same_when_only_the_layout_differs() {
+    let equal = [
+        ("a=b+c", "a = b  +  c; // why\n"),
+        ("f(a,b)", "f(\n  a, // one\n  b,\n);\n"),
+        ("x=[a,b]", "x = [\n  a,\n  b,\n];"),
+        ("a(b)", "a\n(b)"),
+        ("a()\nb()", "a(); b();"),
+        ("return_(a)\n;[b].c()", "return_(a);\n[b].c();\n"),
+        ("function f() { return }", "function f() {\n  return;\n}"),
+        (
+            "function f() { return a }",
+            "function f() {\n  return a;\n}",
+        ),
+        ("const a = () => { b() }", "const a = () => {\n  b();\n};"),
+        ("if (a) { b };", "if (a) {\n  b;\n}"),
+        ("if (a) b\nelse c", "if (a) b;\nelse c;"),
+        ("do a\nwhile (b)\nc", "do a; while (b); c;"),
+        ("do { a } while (b) c", "do {\n  a;\n} while (b);\nc;"),
+        ("for (;;) a", "for (; ; ) a;"),
+        ("for (;;);", "for (;;)\n  ;"),
+        ("a\n++b", "a; ++b"),
+        (
+            "class A { a = 1\nb = 2; c() {}; d }",
+            "class A {\n  a = 1;\n  b = 2;\n  c() {}\n  d;\n}",
+        ),
+        (
+            "class A { a(): void\na(b?: c) {} }",
+            "class A {\n  a(): void;\n  a(b?: c) {}\n}",
+        ),
+        (
+            "interface A { a: b, c: d }",
+            "interface A {\n  a: b; // why;\n  c: d;\n}",
+        ),
+        ("type A = { a: b }", "type A = {\n  a: b;\n};"),
+        ("import { a } from 'b'", "import {\n  a,\n} from 'b';"),
+        ("export { a }", "export { a, };"),
+        ("export default a", "export default a;"),
+        ("export const a = 1", "export const a = 1;"),
+        ("declare function f(): void", "declare function f(): void;"),
+        ("'use strict'\na", "'use strict';\na;"),
+        ("x = a ? .5 : 1", "x = a?.5:1"),
+        ("x = - -a", "x = - - a"),
+        ("let a: A<B<C>>", "let a: A<B<C> >;"),
+        ("let a:A<B>=c", "let a: A<B> = c;"),
+        ("x = a as const", "x = a  as\n const;"),
+        (
+            "switch (a) { case b: c\ndefault: d }",
+            "switch (a) {\n  case b:\n    c;\n  default:\n    d;\n}",
+        ),
+        ("x = `a${b+c}`", "x = `a${b+c}`;"),
+        ("x = <p>a {b}</p>", "x = <p>\n  a {b}\n</p>;"),
+        ("x = <p>a b</p>", "x = <p>\n  a\n\n  b\n</p>;"),
+        ("x = <p a={b}><q/></p>", "x = <p\n a={b}\n>\n  <q />\n</p>"),
+    ];
+    let other = [
+        ("f(a! == b, c + 1)", "f(a !== b, c + 1)"),
+        ("f(a! = b)", "f(a != b)"),
+        ("f(a++ + b, c + 1)", "f(a + ++b, c + 1)"),
+        ("x = a + +b", "x = a++\nb"),
+        ("x = a - -b", "x = a--\nb"),
+        ("x = - -a", "x = --a"),
+        ("x = a ? .5 : 1", "x = a?.b"),
+        ("x = a < b", "x = a << b"),
+        ("function f() { return\na }", "function f() { return a }"),
+        ("a\n++b", "a++\nb"),
+        ("a\nb", "a(b)"),
+        ("if (a) { b() } c()", "if (a) { b(); c() }"),
+        ("if (a); b()", "if (a) b()"),
+        ("while (a); { b() }", "while (a) { b() }"),
+        ("for (;;) a", "for (a;;) ;"),
+        ("for (a;;);", "for (;a;);"),
+        ("x = [,]", "x = []"),
+        ("x = [a,,]", "x = [a,]"),
+        ("x = [,a]", "x = [a]"),
+        ("x = () => { a }", "x = () => ({ a })"),
+        ("x = 'a  b'", "x = 'a b'"),
+        ("x = `a ${b}`", "x = `a${b}`"),
+        ("x = /a b/", "x = /ab/"),
+        ("x = /a/g", "x = /a/"),
+        ("x = a / b / c", "x = a / /b/ / c"),
+        ("typeof a", "typeofa"),
+        ("class A { static a }", "class A { static\n;a }"),
+        ("class A { get\n;a() {} }", "class A { get a() {} }"),
+        ("class A { 'a b' = 1 }", "class A { 'ab' = 1 }"),
+        ("x = <p>Hello {a + b}</p>", "x = <p>Hello{a + b}</p>"),
+        ("x = <p>{a + b} a - b</p>", "x = <p>{a + b} a-b</p>"),
+        ("x = <p>({a + b}, )</p>", "x = <p>({a + b})</p>"),
+        ("x = <p>a  b</p>", "x = <p>a b</p>"),
+        ("x = <p>a, b;</p>", "x = <p>a, b</p>"),
+        ("x = <p>a // b</p>", "x = <p>a</p>"),
+        ("x = <p> </p>", "x = <p></p>"),
+        ("x = <p>{a} {b}</p>", "x = <p>{a}\n{b}</p>"),
+        ("x = <p a='b  c' />", "x = <p a='b c' />"),
+    ];
+    check_pairs(TypeScript, "a.tsx", &equal, &other);
+    // Of these the kind of file decides what they are.
+    check_pairs(
+        TypeScript,
+        "a.ts",
+        &[
+            ("x = <A>b", "x = < A > b;"),
+            ("x = <A,>(a: A) => a", "x = <A>(a: A) => a"),
+        ],
+        &[("x = <A>b", "x = b")],
+    );
+    check_pairs(
+        TypeScript,
+        "a.js",
+        &[("x = a<b>(c)", "x = a < b > (c);")],
+        &[("x = <p>a</p>", "x = <p> a</p>")],
+    );
+}
+
+#[test]
+fn another_meaning_is_another_key() {
+    let block = |source: &str, language: Language| -> Vec<MutantKey> {
+        let mut keys = keys_of(source, language);
+        keys.retain(|key| key.mutator == Mutator::Block && key.function == "f");
+        assert!(!keys.is_empty(), "{source}");
+        keys
+    };
+    none_in_both(
+        &block("def f(a):\n  if a:\n    b()\n    c()\n", Python),
+        &block("def f(a):\n  if a:\n    b()\n  c()\n", Python),
+    );
+    none_in_both(&python("x = (a + b,)"), &python("x = (a + b)"));
+    none_in_both(&python("a[b + 1,]"), &python("a[b + 1]"));
+    for (one, other) in [
+        ("f(a! == b, c + 1)", "f(a !== b, c + 1)"),
+        ("f(a++ + b, c + 1)", "f(a + ++b, c + 1)"),
+        ("x = <p>Hello {a + b}</p>", "x = <p>Hello{a + b}</p>"),
+        ("x = <p>{a + b} a - b</p>", "x = <p>{a + b} a-b</p>"),
+    ] {
+        none_in_both(&typescript(one), &typescript(other));
+    }
+    assert_eq!(typescript("x = a + b"), typescript("x = a + b;"));
+    // Also in what takes the place of a part.
+    let replaced = |source: &str, language| -> Vec<String> {
+        let keys = keys_of(source, language).into_iter();
+        keys.map(|key| key.replacement).collect()
+    };
+    let has = |texts: &[String], text: &str| {
+        assert!(texts.iter().any(|t| t == text), "{text}: {texts:#?}");
+    };
+    has(&replaced("x = a + (b,)", Python), "a-(b,)");
+    has(
+        &replaced("x = a * <p>b, c </p>", TypeScript),
+        "a/<p>b, c </p>",
+    );
+    has(
+        &replaced("x = a * f(() => { b  })", TypeScript),
+        "a/f(()=>{b;})",
+    );
 }

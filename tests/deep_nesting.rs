@@ -3,6 +3,7 @@
 
 use chaos::project::Language;
 use chaos::python::find::{FindOptions, find_mutants};
+use std::path::Path;
 
 fn refuses(source: &str) {
     let error = find_mutants(source, &FindOptions::default()).unwrap_err();
@@ -80,7 +81,9 @@ fn the_deepest_shapes_that_are_let_through_do_not_overflow() {
         )
         .unwrap();
         assert!(!out.source.is_empty());
-        let keys = chaos::identity::keys(source, Language::Python, &found.mutants).unwrap();
+        let keys =
+            chaos::identity::keys(source, Path::new("a.py"), Language::Python, &found.mutants)
+                .unwrap();
         assert_eq!(keys.len(), found.mutants.len());
     }
 }

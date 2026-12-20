@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::RangeInclusive;
+use std::path::Path;
 
 /// Moving code or reformatting it keeps the key, changing the statement does not.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -32,9 +33,10 @@ pub struct MutantKey {
 }
 
 /// One for each mutant, in the same order. `mutants` are all that were found in `source`, because
-/// equal ones are counted.
+/// equal ones are counted, and `path` is its file, which says how it is read.
 pub fn keys(
     source: &str,
+    path: &Path,
     language: Language,
     mutants: &[Mutant],
 ) -> Result<Vec<MutantKey>, AuditError> {
@@ -45,13 +47,13 @@ pub fn keys(
                 source,
                 &mut code,
                 mutants,
-                &python::statements::fixed,
+                &python::statements::pieces_of,
             ))
         }),
         Language::TypeScript => on_stack(typescript::parse::STACK_BYTES, || {
-            let mut code = typescript::statements::read(source)?;
-            let fixed = &typescript::statements::fixed;
-            Some(keys_in(source, &mut code, mutants, fixed))
+            let mut code = typescript::statements::read(source, path)?;
+            let pieces_of = &|code: &str| typescript::statements::pieces_of(code, path);
+            Some(keys_in(source, &mut code, mutants, pieces_of))
         }),
     };
     keys?.ok_or_else(|| AuditError::Internal("the file cannot be read again".to_string()))
@@ -60,13 +62,13 @@ pub fn keys(
 /// Which mutants an audit tests. Every other one gets a switch and is not tested. `None` is no
 /// limit, and with both a mutant has to be in both.
 #[derive(Debug, Clone, Default)]
-pub struct Selection {
+pub struct Subset {
     /// A mutant belongs to the line that it starts on.
     pub lines: Option<Vec<RangeInclusive<u32>>>,
     pub only: Option<BTreeSet<MutantKey>>,
 }
 
-impl Selection {
+impl Subset {
     pub fn has_line(&self, line: u32) -> bool {
         (self.lines.as_ref()).is_none_or(|lines| lines.iter().any(|range| range.contains(&line)))
     }
@@ -75,12 +77,16 @@ impl Selection {
     pub fn choose(
         &self,
         source: &str,
+        path: &Path,
         language: Language,
         mutants: &[Mutant],
     ) -> Result<Vec<Mutant>, AuditError> {
         let mut is_chosen: Vec<bool> = mutants.iter().map(|m| self.has_line(m.line)).collect();
         if let Some(only) = &self.only {
-            for (chosen, key) in is_chosen.iter_mut().zip(keys(source, language, mutants)?) {
+            for (chosen, key) in is_chosen
+                .iter_mut()
+                .zip(keys(source, path, language, mutants)?)
+            {
                 *chosen &= only.contains(&key);
             }
         }
@@ -94,7 +100,7 @@ impl Selection {
 pub(crate) struct Code {
     /// One around another comes first.
     pub statements: Vec<Statement>,
-    /// Also the ones inside another.
+    /// Also the ones inside another. What is in none of them is layout.
     pub pieces: Vec<Piece>,
 }
 
@@ -106,33 +112,74 @@ pub(crate) struct Statement {
     pub text: Span,
 }
 
-/// A part of the source that is no usual code.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Piece {
     pub span: Span,
     pub kind: Kind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The first three mark a place and have no text of their own. They are in the order in which they
+/// count when they are at the same place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Kind {
-    Comment,
+    /// The end of a simple statement or of a member, whatever is written there.
+    End,
+    /// The end of a block that only its indent shows.
+    Dedent,
+    /// The start of one.
+    Indent,
+    /// One token of the code.
+    Token,
+    /// A comma before a closing bracket that has a meaning: it makes a tuple.
+    Comma,
+    /// The `>` after a list of types, which is a bracket and no operator.
+    CloseTypes,
     /// A text, a template or a regular expression, in which every character counts.
     Literal,
+    /// Text between the tags of JSX.
+    JsxText,
     /// Statements or members that are no part of the statement around them.
     Body,
 }
 
-/// Outer before inner, as `without_layout` needs them.
+/// By place, and outer before inner, as `without_layout` needs them.
 fn sort(pieces: &mut [Piece]) {
-    pieces.sort_by_key(|piece| (piece.span.start, Reverse(piece.span.end)));
+    pieces.sort_by_key(|Piece { span, kind }| {
+        let mark = (*kind <= Kind::Indent).then_some(*kind);
+        (span.start, mark.is_none(), mark, Reverse(span.end))
+    });
 }
 
-/// `fixed` gives the comments and the literals of a replacement, which can be no valid code.
+/// The operators of both languages that begin with another one.
+const OPERATORS: [&str; 48] = [
+    ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "//=", "=>",
+    "++", "--", "**", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "<<", ">>", "//", "+=", "-=",
+    "*=", "/=", "%=", "&=", "|=", "^=", "@=", ":=", "->", "<", ">", "=", "+", "-", "*", "/", "&",
+    "|", "!",
+];
+
+/// How many bytes the operator that `code` starts with has. Every other character is one of its
+/// own.
+pub(crate) fn operator(code: &str) -> usize {
+    let is_it = |operator: &&&str| {
+        // `a?.5:1` has a number.
+        let is_number = || code[2..].starts_with(|c: char| c.is_ascii_digit());
+        code.starts_with(**operator) && !(**operator == "?." && is_number())
+    };
+    let one = || code.chars().next().map_or(0, char::len_utf8);
+    OPERATORS.iter().find(is_it).map_or_else(one, |o| o.len())
+}
+
+pub(crate) fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$' | '\\')
+}
+
+/// `pieces_of` gives the pieces of a replacement, which can be no valid code.
 fn keys_in(
     source: &str,
     code: &mut Code,
     mutants: &[Mutant],
-    fixed: &dyn Fn(&str) -> Vec<Piece>,
+    pieces_of: &dyn Fn(&str) -> Vec<Piece>,
 ) -> Vec<MutantKey> {
     let Code { statements, pieces } = code;
     statements.sort_by_key(|s| (s.inside.start, Reverse(s.inside.end)));
@@ -156,7 +203,7 @@ fn keys_in(
             statement: statement.map_or_else(String::new, &mut text_of),
             mutator: mutant.mutator,
             original: shortened(without_layout(source, mutant.span, pieces, false)),
-            replacement: shortened(replacement_of(mutant, fixed)),
+            replacement: shortened(replacement_of(mutant, pieces_of)),
             occurrence: 0,
             of: 0,
         })
@@ -213,90 +260,216 @@ fn statements_around(
     around
 }
 
-fn replacement_of(mutant: &Mutant, fixed: &dyn Fn(&str) -> Vec<Piece>) -> String {
+fn replacement_of(mutant: &Mutant, pieces_of: &dyn Fn(&str) -> Vec<Piece>) -> String {
     let text = &mutant.replacement;
-    // Looking for them takes a while, and most have none.
-    let mut pieces = if text.contains(['"', '\'', '`', '/', '#']) {
-        fixed(text)
-    } else {
-        Vec::new()
-    };
+    let mut pieces = pieces_of(text);
     sort(&mut pieces);
     let all = Span {
         start: 0,
         end: text.len(),
     };
-    without_layout(text, all, &pieces, false)
+    let out = without_layout(text, all, &pieces, false);
+    // An empty statement has no text.
+    if out.is_empty() {
+        return text.trim().to_string();
+    }
+    out
 }
 
-/// The code in `span` without comments, without white space unless it stands between two word
-/// characters, and without a comma before a closing bracket. With `header`, also without the
-/// bodies in it.
+/// The tokens in `span`, so that code which is read as other tokens or has another structure has
+/// another text. There is a space only where two tokens would be read as another one without it.
+/// Every simple statement ends in one `;`, but not the last thing in `span`. A comma before a
+/// closing bracket is left out. Where only the indent shows a block, it is between `>` and `<`,
+/// which no statement starts with. With `header`, the bodies are left out.
 fn without_layout(source: &str, span: Span, pieces: &[Piece], header: bool) -> String {
     let mut out = Compact::default();
-    let mut at = span.start;
-    let mut next = pieces.partition_point(|piece| piece.span.start < at);
-    while let Some(Piece { span: piece, kind }) = pieces.get(next) {
+    let mut next = pieces.partition_point(|piece| piece.span.start < span.start);
+    while let Some(&Piece { span: piece, kind }) = pieces.get(next) {
         if piece.start >= span.end {
             break;
         }
         next += 1;
-        // One that is not all inside is the literal or the body that this is a part of.
-        if piece.end > span.end || *kind == Kind::Body && (!header || *piece == span) {
+        if kind == Kind::Body {
+            if header && piece != span && piece.end <= span.end {
+                out.operator = "";
+                // With the end of a statement that is the body.
+                next += pieces[next..].partition_point(|inner| {
+                    let is_end = inner.kind == Kind::End && inner.span.start == piece.end;
+                    inner.span.start < piece.end || is_end
+                });
+            }
             continue;
         }
-        out.code(&source[at..piece.start]);
+        let text = &source[piece.start..piece.end];
         match kind {
-            Kind::Literal => out.literal(&source[piece.start..piece.end]),
-            Kind::Comment | Kind::Body => out.gap = true,
+            Kind::End => out.end(),
+            Kind::Dedent => out.dedent(),
+            Kind::Indent => out.indent(),
+            Kind::Token if text == "," => out.comma(),
+            Kind::Token => out.token(text, &source[piece.start..]),
+            Kind::CloseTypes => {
+                out.drop_comma();
+                out.token(text, text);
+            }
+            Kind::Comma => out.keep(text),
+            Kind::Literal => out.literal(text),
+            Kind::JsxText => out.keep(&jsx_text(text)),
+            Kind::Body => {}
         }
-        at = piece.end;
-        next += pieces[next..].partition_point(|inner| inner.span.start < at);
+        if kind == Kind::Literal {
+            next += pieces[next..].partition_point(|inner| inner.span.start < piece.end);
+        }
     }
-    out.code(&source[at..span.end]);
-    out.text
+    out.finish()
+}
+
+/// As JSX reads it: without what stands around the line ends, and a space between two lines.
+fn jsx_text(text: &str) -> String {
+    let is_space = |c: char| matches!(c, ' ' | '\t' | '\r');
+    let last = text.split('\n').count() - 1;
+    let lines = text.split('\n').enumerate().map(|(number, line)| {
+        let line = if number > 0 {
+            line.trim_start_matches(is_space)
+        } else {
+            line
+        };
+        if number < last {
+            line.trim_end_matches(is_space)
+        } else {
+            line
+        }
+    });
+    let lines: Vec<&str> = lines.filter(|line| !line.is_empty()).collect();
+    lines.join(" ")
 }
 
 #[derive(Default)]
-struct Compact {
+struct Compact<'a> {
     text: String,
-    /// There was layout after `text`.
-    gap: bool,
-    /// `text` ends with a comma that is code.
-    comma: bool,
+    /// What `text` ends with when that is a token which is no word.
+    operator: &'a str,
+    /// What comes next when it turns out to have a meaning.
+    pending: Pending,
+    /// Blocks that have ended since the last token.
+    dedents: usize,
+    /// `text` ends with a literal.
+    literal: bool,
 }
 
-impl Compact {
-    fn code(&mut self, code: &str) {
-        let mut chars = code.chars().peekable();
-        while let Some(c) = chars.next() {
-            // A backslash at the end of a line only says that the code goes on.
-            let goes_on = c == '\\' && matches!(chars.peek(), Some('\n' | '\r'));
-            if c.is_whitespace() || c == '\u{feff}' || goes_on {
-                self.gap = true;
-                continue;
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    #[default]
+    Nothing,
+    Comma,
+    End,
+}
+
+impl<'a> Compact<'a> {
+    /// `after` is the code from this token on.
+    fn token(&mut self, text: &'a str, after: &str) {
+        if matches!(text, ")" | "]" | "}") {
+            self.drop_comma();
+        }
+        self.settle();
+        self.apart(text);
+        if !self.operator.is_empty() {
+            // Enough for the rest of the longest operator.
+            let after: String = after.chars().take(5).collect();
+            if operator(&format!("{}{after}", self.operator)) > self.operator.len() {
+                self.text.push(' ');
             }
-            if self.comma && matches!(c, ')' | ']' | '}') {
-                self.text.pop();
-            }
-            self.apart(c);
-            self.text.push(c);
-            self.comma = c == ',';
+        }
+        self.text.push_str(text);
+        self.operator = if text.contains(is_word) { "" } else { text };
+    }
+
+    /// A comma before a closing bracket says nothing.
+    fn drop_comma(&mut self) {
+        if self.pending == Pending::Comma {
+            self.pending = Pending::Nothing;
+        }
+    }
+
+    fn comma(&mut self) {
+        // In `[,]` and `[a,,]` each comma is an element that is not there.
+        let is_hole = self.pending == Pending::Comma || self.text.ends_with(['[', ',']);
+        self.settle();
+        if is_hole {
+            self.keep(",");
+        } else {
+            self.pending = Pending::Comma;
         }
     }
 
     fn literal(&mut self, text: &str) {
-        self.apart(text.chars().next().unwrap_or_default());
-        self.text.push_str(text);
-        self.comma = false;
-    }
-
-    /// Puts a space before `next` when there was layout between two words.
-    fn apart(&mut self, next: char) {
-        let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
-        if std::mem::take(&mut self.gap) && is_word(next) && self.text.ends_with(is_word) {
+        self.settle();
+        if self.literal {
             self.text.push(' ');
         }
+        self.apart(text);
+        self.text.push_str(text);
+        self.operator = "";
+        self.literal = true;
+    }
+
+    /// Something that stays as it is.
+    fn keep(&mut self, text: &str) {
+        self.settle();
+        self.text.push_str(text);
+        self.operator = "";
+        self.literal = false;
+    }
+
+    fn end(&mut self) {
+        // Also at the start of the span, where it is that of the statement before.
+        if !self.text.is_empty() {
+            self.settle();
+            self.pending = Pending::End;
+        }
+    }
+
+    fn indent(&mut self) {
+        if !self.text.is_empty() {
+            self.keep(">");
+        }
+    }
+
+    fn dedent(&mut self) {
+        if !self.text.is_empty() {
+            self.dedents += 1;
+        }
+    }
+
+    /// Writes what is pending, now that something comes after it.
+    fn settle(&mut self) {
+        let sign = match std::mem::take(&mut self.pending) {
+            Pending::Nothing => "",
+            Pending::Comma => ",",
+            Pending::End => ";",
+        };
+        let dedents = std::mem::take(&mut self.dedents);
+        if sign.is_empty() && dedents == 0 {
+            return;
+        }
+        self.text.push_str(sign);
+        self.text.extend(std::iter::repeat_n('<', dedents));
+        self.operator = "";
+        self.literal = false;
+    }
+
+    /// Puts a space between two words.
+    fn apart(&mut self, next: &str) {
+        if next.starts_with(is_word) && self.text.ends_with(is_word) {
+            self.text.push(' ');
+        }
+        self.literal = false;
+    }
+
+    fn finish(mut self) -> String {
+        if self.pending == Pending::Comma {
+            self.settle();
+        }
+        self.text
     }
 }
 

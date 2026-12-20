@@ -686,7 +686,7 @@ mod tests {
             let found = crate::typescript::find::find_mutants(&source, path, &options);
             let mutants = found.unwrap_or_else(|e| panic!("{shape:?}: {e}")).mutants;
             let language = crate::project::Language::TypeScript;
-            let keys = crate::identity::keys(&source, language, &mutants).unwrap();
+            let keys = crate::identity::keys(&source, path, language, &mutants).unwrap();
             assert_eq!(keys.len(), mutants.len());
         }
     }

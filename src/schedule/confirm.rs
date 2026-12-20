@@ -201,6 +201,7 @@ mod tests {
         Ended::Done(JobResult {
             tests,
             loading: vec![],
+            reached_others: false,
             loaded: vec![],
             peak_bytes: 0,
             lost_process: false,
