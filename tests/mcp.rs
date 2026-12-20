@@ -217,7 +217,14 @@ async fn lists_the_tools_with_their_schemas() {
     names.sort_unstable();
     assert_eq!(
         names,
-        ["file", "lines", "maxSurvivors", "strings", "timeLimit"]
+        [
+            "diffBase",
+            "file",
+            "lines",
+            "maxSurvivors",
+            "strings",
+            "timeLimit"
+        ]
     );
     assert!(tool["outputSchema"]["properties"]["survivors"].is_object());
     assert!(tool["outputSchema"]["properties"]["not_reached_mutants"].is_object());
@@ -509,10 +516,10 @@ async fn audit_returns_text_and_structured_data() {
 async fn unknown_input_is_refused() {
     let project = Project::priced();
     let server = Server::start(&project).await;
-    let result = call(&server, json!({"file": "price.py", "diffBase": "main"})).await;
+    let result = call(&server, json!({"file": "price.py", "since": "main"})).await;
     assert_eq!(result["isError"], json!(true), "{result}");
     let text = text_of(&result);
-    assert!(text.contains("diffBase"), "{text}");
+    assert!(text.contains("since"), "{text}");
     let result = call(
         &server,
         json!({"file": "price.py", "lines": {"start": 1, "end": 2, "step": 1}}),
@@ -1090,4 +1097,46 @@ async fn copy_notes_are_in_the_error_of_a_failed_audit() {
         text.contains("vendor/lib is a git repository that"),
         "{text}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diff_base_audits_only_the_changed_lines() {
+    let project = Project::priced();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-q", "-m", "start"],
+    ] {
+        common::git(&project.repo, args);
+    }
+    let server = Server::start(&project).await;
+    for base in ["-h", "--output=x"] {
+        let result = call(&server, json!({"file": "price.py", "diffBase": base})).await;
+        assert_eq!(result["isError"], json!(true), "{result}");
+        assert!(text_of(&result).contains("starts with `-`"), "{result}");
+    }
+    assert!(!project.repo.join("x").exists());
+    let result = call(&server, json!({"file": "price.py", "diffBase": "HEAD"})).await;
+    assert_eq!(result["isError"], json!(false), "{result}");
+    assert!(
+        text_of(&result).contains("Nothing to change on the changed lines."),
+        "{result}"
+    );
+    let data = &result["structuredContent"];
+    assert_eq!(data["diff_base"], "HEAD", "{data}");
+    assert_eq!(data["lines"], json!([]), "{data}");
+    assert_eq!(data["score"], Value::Null, "{data}");
+    assert_eq!(data["run"], Value::Null, "{data}");
+
+    project.write(
+        "price.py",
+        &common::project::PRICE.replace("amount - 10", "(amount - 10)"),
+    );
+    let input = json!({"file": "price.py", "diffBase": "HEAD", "lines": {"start": 1, "end": 9}});
+    let result = call(&server, input).await;
+    assert_eq!(result["isError"], json!(false), "{result}");
+    let data = &result["structuredContent"];
+    assert_eq!(data["lines"], json!([{"from": 7, "to": 7}]), "{data}");
+    assert!(data["mutants"].as_u64().unwrap() > 0, "{data}");
+    assert_eq!(project.sandboxes(), 0);
 }

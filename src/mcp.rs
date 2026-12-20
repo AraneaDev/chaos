@@ -64,6 +64,11 @@ struct AuditInput {
     file: String,
     /// Only change the code on these lines. Both numbers start at 1, and `end` is not before `start`.
     lines: Option<Lines>,
+    /// Only change the code on the lines that changed since this commit, such as "main" or a
+    /// hash, with changes that are not committed yet. Compared with where HEAD left the line of
+    /// that commit. A file that git does not track counts whole. With "lines", only those of its
+    /// lines.
+    diff_base: Option<String>,
     /// Also change string literals. Off unless chaos.toml turns it on, because many of those
     /// changes say little about the tests.
     strings: Option<bool>,
@@ -92,6 +97,7 @@ impl AuditInput {
         Ok(AuditRequest {
             file: self.file.into(),
             lines,
+            diff_base: self.diff_base,
             strings: self.strings,
             max_survivors: self.max_survivors,
             time_limit,

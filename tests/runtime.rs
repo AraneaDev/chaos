@@ -24,6 +24,7 @@ async fn finding_the_mutants_of_a_large_file_does_not_hold_up_the_runtime() {
     let request = AuditRequest {
         file: project.repo.join("price.py"),
         lines: None,
+        diff_base: None,
         strings: None,
         max_survivors: None,
         time_limit: None,

@@ -534,7 +534,8 @@ fn lines_limit_the_mutants() {
     };
     assert!(count(&part) > 0 && count(&part) < count(&all));
     let json: serde_json::Value = serde_json::from_str(&part).unwrap();
-    assert_eq!(json["lines"]["to"], 2);
+    assert_eq!(json["lines"], serde_json::json!([{"from": 1, "to": 2}]));
+    assert_eq!(json["diff_base"], serde_json::Value::Null);
 }
 
 /// The rows of a `--list` output, with the runs of spaces that align them as one.
@@ -2104,4 +2105,215 @@ fn a_run_whose_file_is_gone_says_how_to_remove_its_entries() {
     let path = ignored_file(&project).display().to_string();
     assert!(err.contains(&path) && err.contains("by hand"), "{err}");
     assert_eq!(fs::read_to_string(ignored_file(&project)).unwrap(), written);
+}
+
+/// `price.py` in a repository, with everything committed.
+fn committed() -> Project {
+    let project = Project::priced();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-q", "-m", "start"],
+    ] {
+        common::git(&project.repo, args);
+    }
+    project
+}
+
+fn commit_all(project: &Project, message: &str) {
+    common::git(&project.repo, &["add", "-A"]);
+    common::git(&project.repo, &["commit", "-q", "-m", message]);
+}
+
+/// The lines of every mutant that a report names.
+fn lines_named(report: &serde_json::Value) -> Vec<u64> {
+    let mut lines: Vec<u64> = (report["survivors"].as_array().unwrap().iter())
+        .chain(report["not_reached_mutants"].as_array().unwrap())
+        .map(|m| m["line"].as_u64().unwrap())
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines
+}
+
+fn listed_lines(project: &Project, args: &[&str]) -> Vec<u64> {
+    let (code, json, err) = run(
+        project,
+        &[&["audit", "price.py", "--list", "--json"], args].concat(),
+    );
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let mutants = json["mutants"].as_array().unwrap().iter();
+    mutants.map(|m| m["line"].as_u64().unwrap()).collect()
+}
+
+#[test]
+fn only_mutants_on_changed_lines_run() {
+    let project = committed();
+    project.write("price.py", &PRICE.replace("amount - 10", "(amount - 10)"));
+    let line_7 = listed_lines(&project, &["--lines", "7"]);
+    assert!(!line_7.is_empty());
+    assert_eq!(listed_lines(&project, &["--diff-base", "HEAD"]), line_7);
+    let report = audited(&project, &["price.py", "--diff-base", "HEAD"]);
+    assert_eq!(
+        report["mutants"].as_u64().unwrap(),
+        line_7.len() as u64,
+        "{report}"
+    );
+    assert_eq!(report["lines"], serde_json::json!([{"from": 7, "to": 7}]));
+    assert_eq!(report["diff_base"], "HEAD");
+    assert!(lines_named(&report).iter().all(|l| *l == 7), "{report}");
+    let id = report["run"].as_str().unwrap();
+    assert_eq!(saved_run(&project, id)["complete"], false);
+    let (code, text, err) = run(&project, &["audit", "price.py", "--diff-base", "HEAD"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        text.contains("\nOnly the lines changed since HEAD were audited: 7.\n"),
+        "{text}"
+    );
+    // A check of the run tests what it missed, and nothing else.
+    let checked = verified(&project, &report, &[]);
+    let missed = report["survived"].as_u64().unwrap() + report["not_reached"].as_u64().unwrap();
+    let still = checked["still_missed"].as_array().unwrap().len() as u64;
+    assert_eq!(still, missed, "{checked}");
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[test]
+fn uncommitted_changes_count() {
+    let project = committed();
+    project.write("price.py", &PRICE.replace("a + b", "b + a"));
+    commit_all(&project, "second");
+    project.write(
+        "price.py",
+        &PRICE
+            .replace("a + b", "b + a")
+            .replace("amount - 10", "(amount - 10)"),
+    );
+    assert_eq!(
+        listed_lines(&project, &["--diff-base", "HEAD"]),
+        listed_lines(&project, &["--lines", "7"])
+    );
+    let both = listed_lines(&project, &["--diff-base", "HEAD~1"]);
+    assert!(both.contains(&2) && both.contains(&7), "{both:?}");
+    assert!(both.iter().all(|l| *l == 2 || *l == 7), "{both:?}");
+    // Staged counts the same.
+    common::git(&project.repo, &["add", "price.py"]);
+    assert_eq!(listed_lines(&project, &["--diff-base", "HEAD~1"]), both);
+}
+
+#[test]
+fn an_untracked_file_counts_whole() {
+    let project = committed();
+    project.write("loose.py", "def twice(a):\n    return a * 2\n");
+    let whole = audited(&project, &["loose.py"]);
+    let report = audited(&project, &["loose.py", "--diff-base", "HEAD"]);
+    assert_eq!(report["mutants"], whole["mutants"], "{report}");
+    assert_eq!(report["lines"], serde_json::Value::Null);
+    assert_eq!(report["diff_base"], "HEAD");
+    let (_, text, _) = run(&project, &["audit", "loose.py", "--diff-base", "HEAD"]);
+    assert!(
+        text.contains("\nThe file is new since HEAD, so all of it was audited.\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn only_deleted_lines_give_no_score_and_run_nothing() {
+    let project = committed();
+    // A suite that fails would stop an audit, so a report means nothing ran.
+    project.write(
+        "tests/test_price.py",
+        "def test_fails():\n    assert False\n",
+    );
+    for (now, lines) in [
+        (PRICE.to_string(), "[]"),
+        (PRICE.replace("\n\n\ndef discount", "\ndef discount"), "[]"),
+        // A changed line without anything to change on it.
+        (format!("{PRICE}# A note.\n"), "[{\"from\":9,\"to\":9}]"),
+    ] {
+        project.write("price.py", &now);
+        let (code, text, err) = run(&project, &["audit", "price.py", "--diff-base", "HEAD"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            text.starts_with("price.py   no score   0 mutants   "),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nNothing to change on the changed lines.\n"),
+            "{text}"
+        );
+        assert!(!text.contains("No score"), "{text}");
+        let report = audited(&project, &["price.py", "--diff-base", "HEAD"]);
+        assert_eq!(report["score"], serde_json::Value::Null);
+        assert_eq!(report["run"], serde_json::Value::Null);
+        assert_eq!(report["lines"].to_string(), lines);
+    }
+    assert!(!project.base().join(".cache/chaos/runs").exists());
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[test]
+fn a_base_that_is_an_option_is_refused() {
+    let project = committed();
+    for base in ["--diff-base=-h", "--diff-base=--output=written"] {
+        for list in [&[][..], &["--list"]] {
+            let (code, out, err) = run(&project, &[&["audit", "price.py", base], list].concat());
+            assert_eq!((code, out.as_str()), (1, ""), "{err}");
+            assert!(err.contains("starts with `-`"), "{err}");
+        }
+    }
+    assert!(!project.repo.join("written").exists());
+}
+
+#[test]
+fn an_unknown_base_and_no_repository_are_clear_errors() {
+    let project = committed();
+    let (code, out, err) = run(&project, &["audit", "price.py", "--diff-base", "nope"]);
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(err.contains("`nope` is not a commit"), "{err}");
+    let plain = Project::priced();
+    let (code, out, err) = run(&plain, &["audit", "price.py", "--diff-base", "HEAD"]);
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(err.contains("not in a git repository"), "{err}");
+    assert_eq!(project.sandboxes() + plain.sandboxes(), 0);
+}
+
+#[test]
+fn lines_and_diff_base_together() {
+    let project = committed();
+    project.write(
+        "price.py",
+        &PRICE
+            .replace("a + b", "b + a")
+            .replace("amount - 10", "(amount - 10)"),
+    );
+    let two = listed_lines(&project, &["--lines", "2"]);
+    assert_eq!(
+        listed_lines(&project, &["--diff-base", "HEAD", "--lines", "1-5"]),
+        two
+    );
+    let report = audited(
+        &project,
+        &["price.py", "--diff-base", "HEAD", "--lines", "1-5"],
+    );
+    assert_eq!(report["lines"], serde_json::json!([{"from": 2, "to": 2}]));
+    assert_eq!(report["mutants"].as_u64().unwrap(), two.len() as u64);
+    let (_, text, _) = run(
+        &project,
+        &["audit", "price.py", "--diff-base", "HEAD", "--lines", "1-5"],
+    );
+    assert!(
+        text.contains("\nOnly the lines changed since HEAD were audited: 2.\n"),
+        "{text}"
+    );
+    let (code, text, err) = run(
+        &project,
+        &["audit", "price.py", "--diff-base", "HEAD", "--lines", "6"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        text.contains("\nNothing to change on the changed lines.\n"),
+        "{text}"
+    );
 }

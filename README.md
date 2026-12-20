@@ -19,14 +19,15 @@ Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScr
 ## Use
 
 ```text
-chaos audit <file> [--lines 10-40] [--strings | --no-strings] [--max-survivors N] [--time-limit SECONDS] [--json]
-chaos audit <file> --list [--lines 10-40] [--strings | --no-strings] [--json]
+chaos audit <file> [--lines 10-40] [--diff-base COMMIT] [--strings | --no-strings] [--max-survivors N] [--time-limit SECONDS] [--json]
+chaos audit <file> --list [--lines 10-40] [--diff-base COMMIT] [--strings | --no-strings] [--json]
 chaos verify <run> [--time-limit SECONDS] [--json]
 chaos ignore <run> <number>... --reason TEXT
 chaos ignore <run> <number>... --remove
 ```
 
 - `--lines 10-40` only changes code on those lines. `--lines 12` is one line.
+- `--diff-base main` only changes code on the lines that changed since that commit, so you can check your own change quickly. The file is compared as it is now, changes that are not committed included, with the commit where `HEAD` left the line of `main`, or with `main` itself when they have none in common. A renamed file counts by its own changes, and a file that git does not track counts whole. With `--lines` as well, only the changed lines among those are audited. When nothing on them can be changed, the report has no score and says `Nothing to change on the changed lines.`, and nothing is copied, run or saved. Such a run is never complete, so it does not tell which entries of `.chaos/ignored.json` match nothing any more. In the JSON, `diff_base` is the base as you gave it and `lines` the lines that were audited.
 - `--strings` also changes string literals. They are left alone by default, because most of those changes are noise. `--no-strings` leaves them alone also when `chaos.toml` says `strings = true`.
 - `--max-survivors N` shows at most N places with survivors. The rest are counted. Changes of one kind at one place that survived are one entry.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
@@ -132,6 +133,7 @@ There are three tools, `audit`, `verify` and `ignore`. The inputs of `audit` use
 |---|---|
 | `file` | The Python, TypeScript or JavaScript file to audit. Required. |
 | `lines` | `{"start": 10, "end": 40}`. Both start at 1, and `end` is not before `start`. |
+| `diffBase` | A commit, such as `"main"`: only the lines that changed since then, as `--diff-base`. |
 | `strings` | Also change string literals. |
 | `maxSurvivors` | Show at most this many places with survivors. |
 | `timeLimit` | Seconds for the whole audit, 1 to 86400. |
@@ -314,7 +316,7 @@ Node is the first one on your path that is not in the project, in the workspace 
 
 Chaos copies the project into `~/.cache/chaos` for the length of an audit, and the tests run there. Everything below the copy root is copied, files that git ignores included, so a local `.env` or a fixture the tests read is there too. Only virtual environments, `node_modules`, caches and the paths in `exclude` are left out. A large ignored folder, such as a data dump or a build, is copied for every worker and costs disk space, so list it in `exclude` when the tests do not need it.
 
-The copy root is the project folder, or the git repository around it when git tracks the project there. Chaos asks git with your own git configuration, and switches off the file system monitor, the one setting of a repository that could make git run a command. A repository above the project's own folder (the one with its project file) is used only when it tracks that project file or the audited file; a stray `git init` higher up tracks nothing, so then only the project folder is copied. A monorepo whose project file is not committed yet therefore gets the narrower copy. Outside git, or when git is missing or fails, Chaos copies only the project folder and says so. An untracked repository inside the copy, such as a cloned dependency, is copied too and named in the report. Virtual environments are never copied: Chaos uses them where they are.
+The copy root is the project folder, or the git repository around it when git tracks the project there. Chaos asks git with your own git configuration, and switches off the file system monitor, the one setting of a repository that could make git run a command. For `--diff-base` git also compares files, and then every filter, external diff and text conversion is switched off as well, and submodules are left alone. A repository above the project's own folder (the one with its project file) is used only when it tracks that project file or the audited file; a stray `git init` higher up tracks nothing, so then only the project folder is copied. A monorepo whose project file is not committed yet therefore gets the narrower copy. Outside git, or when git is missing or fails, Chaos copies only the project folder and says so. An untracked repository inside the copy, such as a cloned dependency, is copied too and named in the report. Virtual environments are never copied: Chaos uses them where they are.
 
 For TypeScript and JavaScript the copy gets its own `node_modules` folders. They hold a link to each installed package, so the packages are used where they are, and the packages of your own workspace are those of the copy. Own code in a `node_modules` folder, such as a fixture, is copied: what git tracks, or outside git what is in a `node_modules` without a `package.json` next to it. The caches `.cache`, `.vite`, `.vite-temp`, `.vitest`, `.vitest-cache` and `.experimental-vitest-cache` in it are left out, and so are the stores `.pnpm-store` and `.yarn/cache`. Outside git, a package of a workspace is copied with the whole workspace, as far as `allowed_folders` permits.
 

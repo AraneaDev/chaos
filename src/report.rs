@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 /// Worst first: the mutators whose survival says most about the tests come first.
@@ -246,8 +247,12 @@ pub struct Report {
     pub not_scored: NotScored,
     /// Whether string literals were mutated.
     pub strings: bool,
-    /// Set when only these lines were audited.
-    pub lines: Option<LineRange>,
+    /// Set when only these lines were audited: those of `lines`, those that changed since
+    /// `diff_base`, or the ones of `lines` that changed. Empty when none of them changed.
+    pub lines: Option<Vec<LineRange>>,
+    /// Set when only what changed since this commit was audited, as it was given. Without `lines`,
+    /// the file is new since then, so all of it was audited.
+    pub diff_base: Option<String>,
     /// Test files that were run for the mutants.
     pub test_files_used: usize,
     /// Test files that can load the file and were not used.
@@ -295,6 +300,24 @@ pub struct Report {
 pub struct LineRange {
     pub from: u32,
     pub to: u32,
+}
+
+impl LineRange {
+    pub fn of(range: &RangeInclusive<u32>) -> LineRange {
+        LineRange {
+            from: *range.start(),
+            to: *range.end(),
+        }
+    }
+
+    /// `12` for one line, `3-5` for more.
+    fn short(&self) -> String {
+        if self.from == self.to {
+            self.from.to_string()
+        } else {
+            format!("{}-{}", self.from, self.to)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -368,7 +391,8 @@ pub struct Facts<'a> {
     pub file: String,
     pub seconds: u64,
     pub strings: bool,
-    pub lines: Option<LineRange>,
+    pub lines: Option<Vec<LineRange>>,
+    pub diff_base: Option<String>,
     pub max_survivors: usize,
     pub mutants: &'a [Mutant],
     pub skipped: &'a [Skipped],
@@ -469,7 +493,8 @@ impl Report {
             not_reached,
             not_scored,
             strings: facts.strings,
-            lines: facts.lines,
+            lines: facts.lines.clone(),
+            diff_base: facts.diff_base.clone(),
             test_files_used: results.map_or(0, |r| r.files_used),
             test_files_left_out: results.map_or(0, |r| r.files_left_out),
             test_files_not_tried: results.map_or(0, |r| r.other_files_not_tried),
@@ -592,8 +617,30 @@ impl Report {
         if let Some(path) = &self.sandbox_left_behind {
             let _ = writeln!(out, "{}", copy_is_left(path));
         }
-        if let Some(lines) = self.lines {
-            let _ = writeln!(out, "Only lines {}-{} were audited.", lines.from, lines.to);
+        match (&self.diff_base, &self.lines) {
+            // When none changed, the sentence about the score says so.
+            (Some(_), Some(lines)) if lines.is_empty() => {}
+            (Some(base), Some(lines)) => {
+                let lines: Vec<String> = lines.iter().map(LineRange::short).collect();
+                let lines = lines.join(", ");
+                let _ = writeln!(
+                    out,
+                    "Only the lines changed since {base} were audited: {lines}."
+                );
+            }
+            (Some(base), None) => {
+                let _ = writeln!(
+                    out,
+                    "The file is new since {base}, so all of it was audited."
+                );
+            }
+            (None, Some(lines)) => {
+                let lines: Vec<String> = (lines.iter())
+                    .map(|l| format!("{}-{}", l.from, l.to))
+                    .collect();
+                let _ = writeln!(out, "Only lines {} were audited.", lines.join(", "));
+            }
+            (None, None) => {}
         }
         if self.partial {
             let why = if self.stopped_at_time_limit {
@@ -658,7 +705,9 @@ impl Report {
             );
         }
         if self.score.is_none() {
-            if self.mutants == 0 {
+            if self.mutants == 0 && self.diff_base.is_some() {
+                out.push_str("Nothing to change on the changed lines.\n");
+            } else if self.mutants == 0 {
                 out.push_str("No score: there was nothing to test.\n");
             } else {
                 let _ = writeln!(
@@ -1098,6 +1147,7 @@ mod tests {
             seconds: 1,
             strings: true,
             lines: None,
+            diff_base: None,
             max_survivors: 2,
             mutants: &mutants,
             skipped: &[],
@@ -1234,6 +1284,7 @@ mod tests {
             },
             strings: false,
             lines: None,
+            diff_base: None,
             test_files_used: 3,
             test_files_left_out: 12,
             test_files_not_tried: 0,
@@ -1571,6 +1622,7 @@ Survived, worst first (10 of 10 places):
             seconds: 1,
             strings: true,
             lines: None,
+            diff_base: None,
             max_survivors: 2,
             mutants: &mutants,
             skipped: &skipped,
@@ -1599,6 +1651,7 @@ Survived, worst first (10 of 10 places):
             seconds: 1,
             strings: true,
             lines: None,
+            diff_base: None,
             max_survivors,
             mutants: &found.mutants,
             skipped: &found.skipped,
@@ -1737,6 +1790,7 @@ Survived, worst first (10 of 10 places):
             seconds: 1,
             strings: true,
             lines: None,
+            diff_base: None,
             max_survivors: 5,
             mutants: &mutants,
             skipped: &[],
@@ -1801,6 +1855,7 @@ Survived, worst first (10 of 10 places):
             seconds: 1,
             strings: false,
             lines: None,
+            diff_base: None,
             max_survivors: 20,
             mutants: &found.mutants,
             skipped: &[],

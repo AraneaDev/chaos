@@ -48,6 +48,10 @@ struct AuditArgs {
     /// Only mutate these lines, as 10-40 or 12
     #[arg(long, value_parser = parse_lines)]
     lines: Option<RangeInclusive<u32>>,
+    /// Only mutate the lines that changed since this commit, saved changes included. With
+    /// --lines, only those of its lines
+    #[arg(long, value_name = "COMMIT")]
+    diff_base: Option<String>,
     /// Also mutate string literals
     #[arg(long)]
     strings: bool,
@@ -278,6 +282,7 @@ fn request_of(args: AuditArgs) -> AuditRequest {
     AuditRequest {
         file: args.file,
         lines: args.lines,
+        diff_base: args.diff_base,
         strings: match (args.strings, args.no_strings) {
             (true, _) => Some(true),
             (_, true) => Some(false),

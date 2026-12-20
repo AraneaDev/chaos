@@ -6,7 +6,8 @@
 //! is switched off on the command line, which wins over every configuration file.
 
 use crate::limits::stop_tree;
-use std::ffi::OsStr;
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -84,6 +85,105 @@ pub fn tracked_in_modules(top: &Path) -> Result<Vec<PathBuf>, GitFailed> {
     Ok(paths(&files))
 }
 
+/// The commit that `base` names in the repository at `top`, as its hash. `None` when it names
+/// none. `base` must not start with `-`, which the caller checks.
+pub fn commit_of(top: &Path, base: &str) -> Result<Option<String>, GitFailed> {
+    let commit = format!("{base}^{{commit}}");
+    let args = [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        &commit,
+    ];
+    let (code, out) = run_git_with(top, &args, None, &[0, 1])?;
+    Ok((code == 0).then(|| String::from_utf8_lossy(&out).trim().to_string()))
+}
+
+/// Where `HEAD` left the line of `commit`, a hash. `None` when they have nothing in common.
+pub fn merge_base(top: &Path, commit: &str) -> Result<Option<String>, GitFailed> {
+    let args = ["merge-base", "--end-of-options", commit, "HEAD"];
+    let (code, out) = run_git_with(top, &args, None, &[0, 1])?;
+    Ok((code == 0).then(|| String::from_utf8_lossy(&out).trim().to_string()))
+}
+
+/// The options of every `git diff` Chaos runs: bytes compared as text, never an external
+/// program, paths from the top, and nothing of the submodules, which have a config of their own.
+const DIFF: [&str; 9] = [
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--text",
+    "--no-relative",
+    "--ignore-submodules=all",
+    "--ignore-cr-at-eol",
+    "-M",
+];
+
+/// `git diff` of the files as they are now against `commit`, with `args` after the options
+/// and before the paths. Git runs a filter of the config on a file to compare it, so each
+/// filter is switched off on the command line first.
+pub fn diff(
+    top: &Path,
+    commit: &str,
+    args: &[&str],
+    paths: &[&Path],
+) -> Result<Vec<u8>, GitFailed> {
+    let mut all: Vec<OsString> = no_filters(top)?;
+    all.extend(DIFF.iter().chain(args).map(OsString::from));
+    all.extend([OsString::from(commit), OsString::from("--")]);
+    for path in paths {
+        let mut literal = OsString::from(":(literal)");
+        literal.push(path.as_os_str());
+        all.push(literal);
+    }
+    run_git(top, &all, None)
+}
+
+/// `-c` options that leave every filter of the config without a command. A name that cannot
+/// be written in a `-c` option is an error rather than a filter that runs.
+fn no_filters(top: &Path) -> Result<Vec<OsString>, GitFailed> {
+    let args = ["config", "-z", "--name-only", "--get-regexp", r"^filter\."];
+    let (_, out) = run_git_with(top, &args, None, &[0, 1])?;
+    let mut names = BTreeSet::new();
+    for key in out.split(|b| *b == 0).filter(|k| !k.is_empty()) {
+        let key = String::from_utf8_lossy(key);
+        let name = (key.strip_prefix("filter.")).and_then(|rest| rest.rsplit_once('.'));
+        if let Some((name, _)) = name {
+            names.insert(name.to_string());
+        }
+    }
+    let mut options = Vec::new();
+    for name in names {
+        if name.contains(['=', '\n']) {
+            return Err(GitFailed(format!(
+                "the git filter {name:?} cannot be switched off, so Chaos does not run git diff"
+            )));
+        }
+        for setting in ["clean=", "smudge=", "process=", "required=false"] {
+            options.push(OsString::from("-c"));
+            options.push(OsString::from(format!("filter.{name}.{setting}")));
+        }
+    }
+    Ok(options)
+}
+
+/// The files below `top` that git does not track and does not ignore, relative to it.
+pub fn untracked(top: &Path) -> Result<Vec<PathBuf>, GitFailed> {
+    let others = run_git(
+        top,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+        None,
+    )?;
+    // A folder that git names is a repository of its own.
+    let files: Vec<&[u8]> = others
+        .split(|b| *b == 0)
+        .filter(|part| !part.ends_with(b"/"))
+        .collect();
+    Ok(paths(&files.join(&0u8)))
+}
+
 /// The NUL separated paths git printed. A path that could leave the folder is dropped.
 fn paths(out: &[u8]) -> Vec<PathBuf> {
     out.split(|b| *b == 0)
@@ -127,7 +227,21 @@ fn find_git(path: &OsStr, here: Option<&Path>) -> Option<PathBuf> {
 
 /// Runs git in `dir` and gives what it printed. With `ceiling`, git looks for a repository
 /// no higher than it, as well as no higher than the user's own `GIT_CEILING_DIRECTORIES`.
-fn run_git(dir: &Path, args: &[&str], ceiling: Option<&Path>) -> Result<Vec<u8>, GitFailed> {
+fn run_git<S: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[S],
+    ceiling: Option<&Path>,
+) -> Result<Vec<u8>, GitFailed> {
+    Ok(run_git_with(dir, args, ceiling, &[0])?.1)
+}
+
+/// As `run_git`, with the exit codes that are an answer rather than a failure, and the code.
+fn run_git_with<S: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[S],
+    ceiling: Option<&Path>,
+    answers: &[i32],
+) -> Result<(i32, Vec<u8>), GitFailed> {
     let git = git_program()?;
     // Found once for the whole process, so it can still lie in this folder.
     if git.starts_with(dir) {
@@ -150,6 +264,8 @@ fn run_git(dir: &Path, args: &[&str], ceiling: Option<&Path>) -> Result<Vec<u8>,
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_OBJECT_DIRECTORY")
+        // It would set the context of a diff, which has to be none.
+        .env_remove("GIT_DIFF_OPTS")
         // Chaos writes nothing in the project, also not a refreshed index.
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null())
@@ -200,14 +316,15 @@ fn run_git(dir: &Path, args: &[&str], ceiling: Option<&Path>) -> Result<Vec<u8>,
     let (Ok(stdout), Ok(stderr)) = (out.recv_timeout(left), err.recv_timeout(left)) else {
         return Err(GitFailed("git left its output open".to_string()));
     };
-    if !status.success() {
+    let code = status.code().unwrap_or(-1);
+    if !answers.contains(&code) {
         let text = String::from_utf8_lossy(&stderr.0);
         return Err(GitFailed(format!("git failed: {}", text.trim())));
     }
     if stdout.1 {
         return Err(GitFailed("git listed too many files".to_string()));
     }
-    Ok(stdout.0)
+    Ok((code, stdout.0))
 }
 
 fn strip_trailing_slash(path: &Path) -> PathBuf {

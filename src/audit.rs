@@ -2,6 +2,7 @@
 //! instrument, select, test, report. It prints nothing, so a command and a tool can both
 //! use it.
 
+use crate::changed::{ChangedError, ChangedLines, changed_lines, checked_base};
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::find::{FindError, FindOptions, Found};
 use crate::identity::{MutantKey, Split, Subset, keys};
@@ -34,6 +35,8 @@ const NUMBER_DEFAULTS: bool = true;
 pub struct AuditRequest {
     pub file: PathBuf,
     pub lines: Option<RangeInclusive<u32>>,
+    /// Only the lines that changed since this commit, with `lines` as well when both are given.
+    pub diff_base: Option<String>,
     pub strings: Option<bool>,
     pub max_survivors: Option<usize>,
     /// For the whole audit, from its start.
@@ -41,12 +44,45 @@ pub struct AuditRequest {
 }
 
 impl AuditRequest {
-    fn subset(&self) -> Subset {
-        Subset {
-            lines: self.lines.clone().map(|range| vec![range]),
-            only: None,
-            ..Default::default()
-        }
+    /// Before anything else, so that a base git could read as an option never gets near it.
+    fn check_base(&self) -> Result<(), AuditError> {
+        (self.diff_base.as_deref()).map_or(Ok(()), checked_base)?;
+        Ok(())
+    }
+
+    /// The lines to audit, `None` for all of them: those of `lines`, those that changed since
+    /// `diff_base`, or those of `lines` that changed. For a file that is new since the base, all
+    /// that `lines` has.
+    fn chosen_lines(&self, file: &Path) -> Result<Option<Vec<RangeInclusive<u32>>>, AuditError> {
+        let asked = self.lines.clone();
+        let changed = match &self.diff_base {
+            None => return Ok(asked.map(|range| vec![range])),
+            Some(base) => changed_lines(file, base)?,
+        };
+        let ChangedLines::Lines(changed) = changed else {
+            return Ok(asked.map(|range| vec![range]));
+        };
+        let Some(asked) = asked else {
+            return Ok(Some(changed));
+        };
+        let both = changed.into_iter().filter_map(|range| {
+            let from = *range.start().max(asked.start());
+            let to = *range.end().min(asked.end());
+            (from <= to).then_some(from..=to)
+        });
+        Ok(Some(both.collect()))
+    }
+
+    /// Whether every line of the file is audited.
+    fn is_whole(&self) -> bool {
+        self.lines.is_none() && self.diff_base.is_none()
+    }
+}
+
+fn subset_of(lines: Option<Vec<RangeInclusive<u32>>>) -> Subset {
+    Subset {
+        lines,
+        ..Default::default()
     }
 }
 
@@ -98,6 +134,8 @@ pub enum AuditError {
     Run(#[from] RunError),
     #[error("{0}")]
     Ignored(#[from] IgnoredError),
+    #[error("{0}")]
+    Changed(#[from] ChangedError),
     #[error("a step of the audit stopped unexpectedly: {0}")]
     Internal(String),
     #[error("{error}. The copy of your project could not be deleted and is still at {}. Delete it by hand.", .folder.display())]
@@ -142,6 +180,7 @@ pub struct Listing {
 /// What `chaos audit --list` shows. Settings come from `chaos.toml` like for an audit, but
 /// no interpreter is looked for, because nothing runs.
 pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, AuditError> {
+    request.check_base()?;
     let location = locate(&request.file, user)?;
     let mut settings = load_settings(&location.root)?;
     if let Some(strings) = request.strings {
@@ -152,7 +191,7 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     // As for an audit: a file that cannot be read stops the list.
     let ignored = load_ignored(&location.root)?;
     let of_file = ignored.of_file(&file);
-    let mut subset = request.subset();
+    let mut subset = subset_of(request.chosen_lines(&location.file)?);
     subset.ignored = of_file.keys().cloned().collect();
     let Read {
         source,
@@ -306,6 +345,7 @@ pub async fn audit(
 ) -> Result<Report, AuditError> {
     // The limit covers everything, so the clock starts here.
     let began = Instant::now();
+    request.check_base()?;
     let location = locate(&request.file, user)?;
     let mut notes = location.notes.clone();
     audit_located(request, user, stop, progress, began, location, &mut notes)
@@ -334,6 +374,29 @@ async fn audit_located(
     if let Some(limit) = request.time_limit {
         settings.time_limit = limit;
     }
+    let lines = blocking({
+        let (request, file) = (request.clone(), location.file.clone());
+        move || request.chosen_lines(&file)
+    })
+    .await??;
+    if lines.as_ref().is_some_and(Vec::is_empty) {
+        // Nothing changed on the lines asked for, so there is nothing to find, copy or run.
+        let mut report = Report::build(&Facts {
+            file: shown_name(&location.file, &location.root),
+            seconds: began.elapsed().as_secs(),
+            strings: settings.strings,
+            lines: Some(Vec::new()),
+            diff_base: request.diff_base.clone(),
+            max_survivors: settings.max_survivors,
+            mutants: &[],
+            skipped: &[],
+            left_out: &[],
+            ignored: Vec::new(),
+            results: None,
+        });
+        report.notes = notes.clone();
+        return Ok(report);
+    }
     // A file that cannot be read stops the audit: one that ignores nothing would score more.
     let ignored = blocking({
         let root = location.root.clone();
@@ -341,7 +404,7 @@ async fn audit_located(
     })
     .await??;
     let of_file = ignored.of_file(&shown_name(&location.file, &location.root));
-    let mut subset = request.subset();
+    let mut subset = subset_of(lines.clone());
     subset.ignored = of_file.keys().cloned().collect();
     let job = Job {
         user,
@@ -374,10 +437,8 @@ async fn audit_located(
         file: shown_name(&project.file, &project.root),
         seconds: began.elapsed().as_secs(),
         strings: settings.strings,
-        lines: request.lines.as_ref().map(|r| LineRange {
-            from: *r.start(),
-            to: *r.end(),
-        }),
+        lines: (lines.as_ref()).map(|lines| lines.iter().map(LineRange::of).collect()),
+        diff_base: request.diff_base.clone(),
         max_survivors: settings.max_survivors,
         mutants: &read.chosen,
         skipped: &read.found.skipped,
@@ -387,9 +448,9 @@ async fn audit_located(
     });
     report.sandbox_left_behind = left_behind.map(|folder| folder.display().to_string());
     report.notes = notes.clone();
-    let subset = request.subset();
-    let is_whole = subset.lines.is_none() && subset.only.is_none();
-    // Only what the whole file has tells that an entry matches nothing.
+    // Only what the whole file has tells that an entry matches nothing. A run of the changed
+    // lines is never complete, also when the file is new.
+    let is_whole = request.is_whole();
     if is_whole && all_looked_at && !report.partial && !of_file.is_empty() {
         let (source, file) = (read.source.clone(), project.file.clone());
         let mutants = read.found.mutants.clone();
