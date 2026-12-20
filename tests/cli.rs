@@ -2161,7 +2161,11 @@ fn only_mutants_on_changed_lines_run() {
         changed.len() as u64,
         "{report}"
     );
-    assert_eq!(report["lines"], serde_json::json!([{"from": 7, "to": 7}]));
+    assert_eq!(report["lines"], serde_json::Value::Null);
+    assert_eq!(
+        report["changed_lines"],
+        serde_json::json!([{"from": 7, "to": 7}])
+    );
     assert_eq!(report["diff_base"], "HEAD");
     assert!(
         lines_named(&report).iter().all(|l| *l == 6 || *l == 7),
@@ -2215,6 +2219,7 @@ fn an_untracked_file_counts_whole() {
     let report = audited(&project, &["loose.py", "--diff-base", "HEAD"]);
     assert_eq!(report["mutants"], whole["mutants"], "{report}");
     assert_eq!(report["lines"], serde_json::Value::Null);
+    assert_eq!(report["changed_lines"], serde_json::Value::Null);
     assert_eq!(report["diff_base"], "HEAD");
     let (_, text, _) = run(&project, &["audit", "loose.py", "--diff-base", "HEAD"]);
     assert!(
@@ -2253,10 +2258,18 @@ fn only_deleted_lines_give_no_score_and_run_nothing() {
             "{text}"
         );
         assert!(!text.contains("No score"), "{text}");
+        // The limit is always said, also when no line changed.
+        let limit = if lines == "[]" {
+            "\nNo line changed since HEAD.\n"
+        } else {
+            "\nOnly the lines changed since HEAD were audited: "
+        };
+        assert!(text.contains(limit), "{text}");
         let report = audited(&project, &["price.py", "--diff-base", "HEAD"]);
         assert_eq!(report["score"], serde_json::Value::Null);
         assert_eq!(report["run"], serde_json::Value::Null);
-        assert_eq!(report["lines"].to_string(), lines);
+        assert_eq!(report["changed_lines"].to_string(), lines);
+        assert_eq!(report["lines"], serde_json::Value::Null);
     }
     assert!(!project.base().join(".cache/chaos/runs").exists());
     assert_eq!(project.sandboxes(), 0);
@@ -2306,16 +2319,15 @@ fn lines_and_diff_base_together() {
         &project,
         &["price.py", "--diff-base", "HEAD", "--lines", "1-5"],
     );
-    assert_eq!(report["lines"], serde_json::json!([{"from": 2, "to": 2}]));
+    assert_eq!(report["lines"], serde_json::json!([{"from": 1, "to": 5}]));
+    let changed = serde_json::json!([{"from": 2, "to": 2}, {"from": 7, "to": 7}]);
+    assert_eq!(report["changed_lines"], changed);
     assert_eq!(report["mutants"].as_u64().unwrap(), two.len() as u64);
     let (_, text, _) = run(
         &project,
         &["audit", "price.py", "--diff-base", "HEAD", "--lines", "1-5"],
     );
-    assert!(
-        text.contains("\nOnly the lines changed since HEAD were audited: 2.\n"),
-        "{text}"
-    );
+    assert!(text.contains(&format!("\n{BOTH}1-5.\n")), "{text}");
     let (code, text, err) = run(
         &project,
         &["audit", "price.py", "--diff-base", "HEAD", "--lines", "3-5"],
@@ -2323,6 +2335,38 @@ fn lines_and_diff_base_together() {
     assert_eq!(code, 0, "{err}");
     assert!(
         text.contains("\nNothing to change on the changed lines.\n"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("\n{BOTH}3-5.\n")), "{text}");
+}
+
+/// The limit line of `price.py` changed on lines 2 and 7, with `--lines`.
+const BOTH: &str = "Only the lines changed since HEAD were audited: 2, 7, and of those changes only the ones that start on lines ";
+
+/// `--lines` on the first line of a statement that a change further down reaches: the changes
+/// tested are named with both limits, never as a whole file.
+#[test]
+fn lines_on_a_statement_that_reaches_a_changed_line() {
+    let project = committed();
+    let text = "def f(a, b):\n    if a:\n        return 1\n    return b\n";
+    project.write("g.py", text);
+    commit_all(&project, "g");
+    project.write("g.py", &text.replace("return 1", "return 2"));
+    let report = audited(&project, &["g.py", "--diff-base", "HEAD", "--lines", "2"]);
+    assert!(report["mutants"].as_u64().unwrap() > 0, "{report}");
+    assert_eq!(report["lines"], serde_json::json!([{"from": 2, "to": 2}]));
+    assert_eq!(
+        report["changed_lines"],
+        serde_json::json!([{"from": 3, "to": 3}])
+    );
+    assert_eq!(report["diff_base"], "HEAD");
+    let (code, text, err) = run(
+        &project,
+        &["audit", "g.py", "--diff-base", "HEAD", "--lines", "2"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        text.contains("\nOnly the lines changed since HEAD were audited: 3, and of those changes only the ones that start on lines 2-2.\n"),
         "{text}"
     );
 }

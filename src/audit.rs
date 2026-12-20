@@ -94,21 +94,12 @@ impl Chosen {
         self.changed.as_ref().is_some_and(Vec::is_empty)
     }
 
-    /// The lines for the report: the changed ones, those of `lines` among them, or `lines`.
-    fn shown(&self) -> Option<Vec<LineRange>> {
-        let Some(changed) = &self.changed else {
-            return (self.lines.as_ref()).map(|lines| lines.iter().map(LineRange::of).collect());
+    /// For the report: the lines asked for, and the lines that changed, each on its own.
+    fn shown(&self) -> (Option<Vec<LineRange>>, Option<Vec<LineRange>>) {
+        let shown = |lines: &Option<Vec<RangeInclusive<u32>>>| {
+            (lines.as_ref()).map(|lines| lines.iter().map(LineRange::of).collect())
         };
-        let asked = self.lines.as_ref().and_then(|lines| lines.first());
-        let both = changed.iter().filter_map(|range| {
-            let Some(asked) = asked else {
-                return Some(LineRange::of(range));
-            };
-            let from = *range.start().max(asked.start());
-            let to = *range.end().min(asked.end());
-            (from <= to).then_some(LineRange { from, to })
-        });
-        Some(both.collect())
+        (shown(&self.lines), shown(&self.changed))
     }
 }
 
@@ -411,7 +402,8 @@ async fn audit_located(
             file: shown_name(&location.file, &location.root),
             seconds: began.elapsed().as_secs(),
             strings: settings.strings,
-            lines: Some(Vec::new()),
+            lines: chosen.shown().0,
+            changed_lines: Some(Vec::new()),
             diff_base: request.diff_base.clone(),
             max_survivors: settings.max_survivors,
             mutants: &[],
@@ -459,11 +451,13 @@ async fn audit_located(
             reason: of_file[key].reason.clone(),
         })
         .collect();
+    let (shown_lines, changed_lines) = chosen.shown();
     let mut report = Report::build(&Facts {
         file: shown_name(&project.file, &project.root),
         seconds: began.elapsed().as_secs(),
         strings: settings.strings,
-        lines: chosen.shown(),
+        lines: shown_lines,
+        changed_lines,
         diff_base: request.diff_base.clone(),
         max_survivors: settings.max_survivors,
         mutants: &read.chosen,

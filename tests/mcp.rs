@@ -229,6 +229,12 @@ async fn lists_the_tools_with_their_schemas() {
     assert!(tool["outputSchema"]["properties"]["survivors"].is_object());
     assert!(tool["outputSchema"]["properties"]["not_reached_mutants"].is_object());
     assert!(tool["outputSchema"]["properties"]["run"].is_object());
+    for name in ["lines", "changed_lines", "diff_base"] {
+        assert!(
+            tool["outputSchema"]["properties"][name].is_object(),
+            "{name}"
+        );
+    }
 
     let tool = serde_json::to_value(&tools[1]).unwrap();
     assert_eq!(tool["name"], "verify");
@@ -1124,7 +1130,8 @@ async fn diff_base_audits_only_the_changed_lines() {
     );
     let data = &result["structuredContent"];
     assert_eq!(data["diff_base"], "HEAD", "{data}");
-    assert_eq!(data["lines"], json!([]), "{data}");
+    assert_eq!(data["lines"], Value::Null, "{data}");
+    assert_eq!(data["changed_lines"], json!([]), "{data}");
     assert_eq!(data["score"], Value::Null, "{data}");
     assert_eq!(data["run"], Value::Null, "{data}");
 
@@ -1136,7 +1143,12 @@ async fn diff_base_audits_only_the_changed_lines() {
     let result = call(&server, input).await;
     assert_eq!(result["isError"], json!(false), "{result}");
     let data = &result["structuredContent"];
-    assert_eq!(data["lines"], json!([{"from": 7, "to": 7}]), "{data}");
+    assert_eq!(data["lines"], json!([{"from": 1, "to": 9}]), "{data}");
+    assert_eq!(
+        data["changed_lines"],
+        json!([{"from": 7, "to": 7}]),
+        "{data}"
+    );
     assert!(data["mutants"].as_u64().unwrap() > 0, "{data}");
     assert_eq!(project.sandboxes(), 0);
 }

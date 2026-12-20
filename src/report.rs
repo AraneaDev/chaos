@@ -247,12 +247,14 @@ pub struct Report {
     pub not_scored: NotScored,
     /// Whether string literals were mutated.
     pub strings: bool,
-    /// Set when only these lines were audited: those of `lines`, those that changed since
-    /// `diff_base`, or the ones of `lines` that changed. Empty when none of them changed.
+    /// Set when only the changes that start on these lines were audited, as they were asked for.
     pub lines: Option<Vec<LineRange>>,
-    /// Set when only what changed since this commit was audited, as it was given. Without `lines`,
-    /// the file is new since then, so all of it was audited.
+    /// Set when only what changed since this commit was audited, as it was given.
     pub diff_base: Option<String>,
+    /// With `diff_base`, the lines that changed since then: a change was audited when any of its
+    /// lines is one of them. Empty when none changed. Absent when the file is new since then, so
+    /// all of it changed. With `lines` as well, a change had to meet both.
+    pub changed_lines: Option<Vec<LineRange>>,
     /// Test files that were run for the mutants.
     pub test_files_used: usize,
     /// Test files that can load the file and were not used.
@@ -392,6 +394,7 @@ pub struct Facts<'a> {
     pub seconds: u64,
     pub strings: bool,
     pub lines: Option<Vec<LineRange>>,
+    pub changed_lines: Option<Vec<LineRange>>,
     pub diff_base: Option<String>,
     pub max_survivors: usize,
     pub mutants: &'a [Mutant],
@@ -495,6 +498,7 @@ impl Report {
             strings: facts.strings,
             lines: facts.lines.clone(),
             diff_base: facts.diff_base.clone(),
+            changed_lines: facts.changed_lines.clone(),
             test_files_used: results.map_or(0, |r| r.files_used),
             test_files_left_out: results.map_or(0, |r| r.files_left_out),
             test_files_not_tried: results.map_or(0, |r| r.other_files_not_tried),
@@ -573,6 +577,44 @@ impl Report {
         out
     }
 
+    /// The one line that says which part of the file was audited, whenever it was a part.
+    fn limit(&self) -> Option<String> {
+        let ranges = |lines: &[LineRange], short: bool| {
+            let text: Vec<String> = (lines.iter())
+                .map(|l| {
+                    if short {
+                        l.short()
+                    } else {
+                        format!("{}-{}", l.from, l.to)
+                    }
+                })
+                .collect();
+            text.join(", ")
+        };
+        let asked = self.lines.as_deref().map(|lines| ranges(lines, false));
+        let Some(base) = &self.diff_base else {
+            return asked.map(|asked| format!("Only lines {asked} were audited."));
+        };
+        Some(match (self.changed_lines.as_deref(), asked) {
+            (None, None) => format!("The file is new since {base}, so all of it was audited."),
+            (None, Some(asked)) => format!(
+                "The file is new since {base}, and only the changes that start on lines {asked} were audited."
+            ),
+            (Some([]), None) => format!("No line changed since {base}."),
+            (Some([]), Some(asked)) => {
+                format!("No line changed since {base}, so nothing on lines {asked} was audited.")
+            }
+            (Some(changed), None) => format!(
+                "Only the lines changed since {base} were audited: {}.",
+                ranges(changed, true)
+            ),
+            (Some(changed), Some(asked)) => format!(
+                "Only the lines changed since {base} were audited: {}, and of those changes only the ones that start on lines {asked}.",
+                ranges(changed, true)
+            ),
+        })
+    }
+
     fn not_scored_lines(&self, out: &mut String) {
         let n = &self.not_scored;
         let off = if self.strings {
@@ -617,30 +659,8 @@ impl Report {
         if let Some(path) = &self.sandbox_left_behind {
             let _ = writeln!(out, "{}", copy_is_left(path));
         }
-        match (&self.diff_base, &self.lines) {
-            // When none changed, the sentence about the score says so.
-            (Some(_), Some(lines)) if lines.is_empty() => {}
-            (Some(base), Some(lines)) => {
-                let lines: Vec<String> = lines.iter().map(LineRange::short).collect();
-                let lines = lines.join(", ");
-                let _ = writeln!(
-                    out,
-                    "Only the lines changed since {base} were audited: {lines}."
-                );
-            }
-            (Some(base), None) => {
-                let _ = writeln!(
-                    out,
-                    "The file is new since {base}, so all of it was audited."
-                );
-            }
-            (None, Some(lines)) => {
-                let lines: Vec<String> = (lines.iter())
-                    .map(|l| format!("{}-{}", l.from, l.to))
-                    .collect();
-                let _ = writeln!(out, "Only lines {} were audited.", lines.join(", "));
-            }
-            (None, None) => {}
+        if let Some(limit) = self.limit() {
+            let _ = writeln!(out, "{limit}");
         }
         if self.partial {
             let why = if self.stopped_at_time_limit {
@@ -1148,6 +1168,7 @@ mod tests {
             strings: true,
             lines: None,
             diff_base: None,
+            changed_lines: None,
             max_survivors: 2,
             mutants: &mutants,
             skipped: &[],
@@ -1285,6 +1306,7 @@ mod tests {
             strings: false,
             lines: None,
             diff_base: None,
+            changed_lines: None,
             test_files_used: 3,
             test_files_left_out: 12,
             test_files_not_tried: 0,
@@ -1623,6 +1645,7 @@ Survived, worst first (10 of 10 places):
             strings: true,
             lines: None,
             diff_base: None,
+            changed_lines: None,
             max_survivors: 2,
             mutants: &mutants,
             skipped: &skipped,
@@ -1652,6 +1675,7 @@ Survived, worst first (10 of 10 places):
             strings: true,
             lines: None,
             diff_base: None,
+            changed_lines: None,
             max_survivors,
             mutants: &found.mutants,
             skipped: &found.skipped,
@@ -1791,6 +1815,7 @@ Survived, worst first (10 of 10 places):
             strings: true,
             lines: None,
             diff_base: None,
+            changed_lines: None,
             max_survivors: 5,
             mutants: &mutants,
             skipped: &[],
@@ -1856,6 +1881,7 @@ Survived, worst first (10 of 10 places):
             strings: false,
             lines: None,
             diff_base: None,
+            changed_lines: None,
             max_survivors: 20,
             mutants: &found.mutants,
             skipped: &[],
