@@ -9,22 +9,29 @@ use crate::audit::{AuditError, shown_name};
 use crate::config::UserSettings;
 use crate::identity::MutantKey;
 use crate::mutant::Mutator;
-use crate::project::check_allowed;
+use crate::project::locate;
 use crate::report::{Shown, name};
 use crate::runs::{self, RunId, SavedResult, SavedRun};
+use crate::sandbox::{cache_folder, own_folder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const FOLDER: &str = ".chaos";
 const NAME: &CStr = c"ignored.json";
+/// What is written before it takes the place of `NAME`.
+const TEMPORARY: &CStr = c".ignored.json.new";
+/// In the cache folder of Chaos.
+const LOCKS_DIR: &str = "locks";
 /// The path in the project, as the report names it.
 pub const FILE: &str = ".chaos/ignored.json";
 /// Of the files that this Chaos writes. Another one can mean something else with the same words.
@@ -150,8 +157,17 @@ pub enum IgnoredError {
     NoResult { run: RunId, number: u32 },
     #[error("change #{number} of run {run} is not ignored, so nothing is written")]
     NotIgnored { run: RunId, number: u32 },
-    #[error("the project of run {run} was at {}, and that is not a folder of its own any more", .root.display())]
-    Moved { run: RunId, root: PathBuf },
+    #[error(
+        "the project of run {run} was {}, and an audit of its file uses {} now, so nothing is written. Audit the file again and give the numbers of that run.",
+        .was.display(), .now.display()
+    )]
+    OtherRoot {
+        run: RunId,
+        was: PathBuf,
+        now: PathBuf,
+    },
+    #[error("cannot lock the ignore file of the project: {0}")]
+    Lock(String),
 }
 
 /// The reason, trimmed, or why it cannot be one.
@@ -272,49 +288,63 @@ impl Folder {
 
     /// `None` when there is no file.
     fn read(&self) -> Result<Option<Vec<u8>>, IgnoredError> {
+        let Some((mut file, _)) = self.existing()? else {
+            return Ok(None);
+        };
+        let mut text = Vec::new();
+        file.read_to_end(&mut text)
+            .map_err(|source| IgnoredError::Read {
+                path: self.file(),
+                source,
+            })?;
+        Ok(Some(text))
+    }
+
+    /// The file, open, with its mode, or `None` when there is none.
+    fn existing(&self) -> Result<Option<(File, u32)>, IgnoredError> {
         let path = self.file();
         // Without waiting for whoever is at the other end of a pipe.
         let flags = libc::O_RDONLY | libc::O_NONBLOCK;
-        let mut file = match open_in(&self.dir, NAME, flags) {
+        let file = match open_in(&self.dir, NAME, flags) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(refused(path, error, "file")),
         };
-        let read = |source| IgnoredError::Read {
+        let meta = file.metadata().map_err(|source| IgnoredError::Read {
             path: path.clone(),
             source,
-        };
-        if !file.metadata().map_err(read)?.is_file() {
+        })?;
+        if !meta.is_file() {
             return Err(IgnoredError::NotA { path, what: "file" });
         }
-        let mut text = Vec::new();
-        file.read_to_end(&mut text).map_err(read)?;
-        Ok(Some(text))
+        Ok(Some((file, meta.permissions().mode() & 0o7777)))
     }
 
     /// Into a new file next to it, which then takes its place.
     fn write(&self, text: &[u8]) -> Result<(), IgnoredError> {
         let path = self.file();
         // What is there must be a file, not a link or a folder that the rename would replace.
-        self.read()?;
+        let mode = self.existing()?.map(|(_, mode)| mode);
         let write = |source| IgnoredError::Write {
             path: path.clone(),
             source,
         };
-        let name = format!(
-            ".ignored.json.new-{}-{:08x}",
-            std::process::id(),
-            crate::sandbox::random_u32()
-        );
-        let temporary = CString::new(name).map_err(|e| write(io::Error::other(e)))?;
+        // One name, under the lock: what a killed `ignore` left goes here, also a link.
+        let temporary = TEMPORARY;
+        remove_in(&self.dir, temporary);
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
-        let mut file = open_in(&self.dir, &temporary, flags).map_err(write)?;
-        let written = (file.write_all(text))
+        let mut file = open_in(&self.dir, temporary, flags).map_err(write)?;
+        // A new file has the mode of the umask, one that is there keeps its own.
+        let kept = mode.map_or(Ok(()), |mode| {
+            file.set_permissions(fs::Permissions::from_mode(mode))
+        });
+        let written = kept
+            .and_then(|()| file.write_all(text))
             // Some file systems only tell here that the disk is full.
             .and_then(|()| file.sync_all())
-            .and_then(|()| rename_in(&self.dir, &temporary, NAME));
+            .and_then(|()| rename_in(&self.dir, temporary, NAME));
         if let Err(source) = written {
-            remove_in(&self.dir, &temporary);
+            remove_in(&self.dir, temporary);
             return Err(write(source));
         }
         Ok(())
@@ -451,11 +481,39 @@ fn change(
     if numbers.is_empty() {
         return Err(IgnoredError::NoNumber.into());
     }
-    // The run has the keys, so its file may have moved since.
     let run = runs::load(id)?;
-    let root = root_of(&run, user)?;
-    let file = shown_name(&run.file, &run.root);
-    let mut ignored = load_ignored(&root)?;
+    // Where an audit of the file reads now. Another root would get a file that no audit reads.
+    let location = locate(&run.file, user)?;
+    if location.root != run.root {
+        return Err(IgnoredError::OtherRoot {
+            run: id.clone(),
+            was: run.root,
+            now: location.root,
+        }
+        .into());
+    }
+    let file = shown_name(&location.file, &location.root);
+    let cache = cache_folder().map_err(IgnoredError::Lock)?;
+    let (path, changes) = update_in(&cache, &location.root, |ignored| {
+        apply(id, &run, &file, numbers, reason, ignored)
+    })?;
+    Ok(IgnoreReport {
+        file: path.display().to_string(),
+        run: id.to_string(),
+        removed: reason.is_none(),
+        changes,
+    })
+}
+
+/// Makes the change in `ignored`, and says what it did.
+fn apply(
+    id: &RunId,
+    run: &SavedRun,
+    file: &str,
+    numbers: &[u32],
+    reason: Option<&str>,
+    ignored: &mut Ignored,
+) -> Result<Vec<IgnoredChange>, AuditError> {
     let mut changes = Vec::new();
     let numbers: BTreeSet<u32> = numbers.iter().copied().collect();
     for number in numbers {
@@ -483,11 +541,11 @@ fn change(
                         return Err(IgnoredError::NoResult { run, number }.into());
                     }
                 }
-                ignored.set(Entry::new(&file, key, reason));
+                ignored.set(Entry::new(file, key, reason));
                 reason.to_string()
             }
             None => {
-                let entry = ignored.remove(&file, key);
+                let entry = ignored.remove(file, key);
                 let run = run_id();
                 entry
                     .ok_or(IgnoredError::NotIgnored { run, number })?
@@ -504,27 +562,47 @@ fn change(
             reason,
         });
     }
-    let path = save(&root, &ignored)?;
-    Ok(IgnoreReport {
-        file: path.display().to_string(),
-        run: id.to_string(),
-        removed: reason.is_none(),
-        changes,
-    })
+    Ok(changes)
 }
 
-/// The project folder of the run, if Chaos may still use it and it is still a folder of its own.
-fn root_of(run: &SavedRun, user: &UserSettings) -> Result<PathBuf, AuditError> {
-    let moved = || IgnoredError::Moved {
-        run: run.id.clone(),
-        root: run.root.clone(),
-    };
-    let real = run.root.canonicalize().map_err(|_| moved())?;
-    if real != run.root || !real.is_dir() {
-        return Err(moved().into());
+/// Reads the file of the project in `root`, changes it and writes it, while no other `ignore`
+/// does the same to it. The lock is in the cache folder, never in the project.
+fn update_in<T>(
+    cache: &Path,
+    root: &Path,
+    change: impl FnOnce(&mut Ignored) -> Result<T, AuditError>,
+) -> Result<(PathBuf, T), AuditError> {
+    let _held = lock(cache, root)?;
+    let mut ignored = load_ignored(root)?;
+    let done = change(&mut ignored)?;
+    Ok((save(root, &ignored)?, done))
+}
+
+/// Held until it is dropped. One file for each project, named after its folder.
+fn lock(cache: &Path, root: &Path) -> Result<File, IgnoredError> {
+    let folder = own_folder(cache, LOCKS_DIR).map_err(IgnoredError::Lock)?;
+    let digest = Sha256::digest(root.as_os_str().as_bytes());
+    let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let path = folder.join(format!("{name}.lock"));
+    let failed = |error: io::Error| IgnoredError::Lock(format!("{}: {error}", path.display()));
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(failed)?;
+    loop {
+        // SAFETY: the descriptor is open. The lock goes when the file is closed.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(failed(error));
+        }
     }
-    check_allowed(&real, user)?;
-    Ok(real)
 }
 
 #[cfg(test)]

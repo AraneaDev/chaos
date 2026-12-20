@@ -374,15 +374,18 @@ async fn audit_located(
         let made = blocking(move || keys(&source, &file, language, &mutants)).await??;
         report.outdated_ignored = outdated(&of_file, &made.into_iter().collect(), &settings);
     }
-    let Some(results) = results else {
+    if results.is_none() && report.ignored_mutants.is_empty() {
         // Nothing was tested, so there is nothing to save.
         return Ok(report);
-    };
+    }
     if !all_looked_at {
         report.notes.push(not_saved(&STILL_LOOKING));
         return Ok(report);
     }
-    let mut saved = runs::results_of(&read.chosen, &results, &left_out);
+    // Also when all are ignored, so that `ignore --remove` can name them by their numbers.
+    let mut saved = (results.as_ref())
+        .map(|results| runs::results_of(&read.chosen, results, &left_out))
+        .unwrap_or_default();
     for change in &report.ignored_mutants {
         let reason = change.reason.clone();
         saved.insert(change.number, SavedResult::Ignored { reason });

@@ -209,3 +209,40 @@ fn a_reason_is_one_line_of_1_to_500_characters() {
         );
     }
 }
+
+#[test]
+fn two_that_change_the_file_at_once_lose_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cache, root) = (tmp.path().join("cache"), tmp.path().join("p"));
+    fs::create_dir_all(&root).unwrap();
+    let threads = 8;
+    let rounds = 5;
+    for round in 0..rounds {
+        let barrier = std::sync::Barrier::new(threads);
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                let (barrier, cache, root) = (&barrier, &cache, &root);
+                scope.spawn(move || {
+                    let replacement = format!("total>={round}{thread}");
+                    let entry = entry("a.py", "f", &replacement, "why");
+                    barrier.wait();
+                    update_in(cache, root, |ignored| {
+                        ignored.set(entry);
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+    }
+    assert_eq!(
+        load_ignored(&root).unwrap().entries().len(),
+        threads * rounds
+    );
+    let locks = names(&cache.join("chaos/locks"));
+    assert_eq!(locks.len(), 1, "one for the project: {locks:?}");
+    assert!(
+        names(&root).iter().all(|n| n == ".chaos"),
+        "no lock in the project"
+    );
+}

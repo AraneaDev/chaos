@@ -1931,3 +1931,109 @@ fn a_broken_file_stops_the_audit() {
     assert_eq!(code, 1);
     assert!(err.contains("is not a file"), "{err}");
 }
+
+/// `ignore` writes where an audit of the file reads now, or nothing.
+#[test]
+fn ignore_refuses_a_run_whose_project_folder_is_another_one_now() {
+    let project = Project::new();
+    let settings = fs::read_to_string(project.repo.join("pyproject.toml")).unwrap();
+    project.write(
+        "pyproject.toml",
+        &settings.replace("[\".\"]", "[\".\", \"app\"]"),
+    );
+    project.write("app/price.py", PRICE);
+    project.write("tests/test_price.py", PRICE_TESTS);
+    let report = audited(&project, &["app/price.py"]);
+    let number = survivor(&report, "amount >= 100").to_string();
+    project.write("app/pyproject.toml", "");
+    let (code, out, err) = ignore(&project, &report, &[&number, "--reason", REASON]);
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(err.contains("audit") && err.contains("again"), "{err}");
+    assert!(err.contains("nothing is written"), "{err}");
+    assert!(!project.repo.join(".chaos").exists());
+    assert!(!project.repo.join("app/.chaos").exists());
+}
+
+#[test]
+fn ignore_refuses_a_run_whose_root_was_edited() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let number = survivor(&report, "amount >= 100").to_string();
+    let id = report["run"].as_str().unwrap();
+    let path = project.base().join(format!(".cache/chaos/runs/{id}.json"));
+    let saved = fs::read_to_string(&path).unwrap();
+    let repo = format!("\"root\":{:?}", project.repo.display().to_string());
+    let wide = format!("\"root\":{:?}", project.base().display().to_string());
+    assert!(saved.contains(&repo), "{saved}");
+    fs::write(&path, saved.replace(&repo, &wide)).unwrap();
+    let (code, _, err) = ignore(&project, &report, &[&number, "--reason", REASON]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("nothing is written"), "{err}");
+    assert!(!project.base().join(".chaos").exists());
+    assert!(!project.repo.join(".chaos").exists());
+}
+
+/// So that `--remove` can name them by the numbers of the newest run.
+#[test]
+fn a_run_where_every_change_is_ignored_is_saved() {
+    let project = Project::priced();
+    project.write("lonely.py", "def twice(a):\n    return a * 2\n");
+    let report = audited(&project, &["lonely.py"]);
+    let unreached = report["not_reached_mutants"].as_array().unwrap();
+    let numbers: Vec<String> = unreached.iter().map(|m| m["number"].to_string()).collect();
+    assert_eq!(
+        numbers.len() as u64,
+        report["mutants"].as_u64().unwrap(),
+        "{report}"
+    );
+    let mut args: Vec<&str> = numbers.iter().map(String::as_str).collect();
+    args.extend(["--reason", REASON]);
+    let (code, _, err) = ignore(&project, &report, &args);
+    assert_eq!(code, 0, "{err}");
+    let again = audited(&project, &["lonely.py"]);
+    assert_eq!(again["not_scored"]["ignored"], again["mutants"], "{again}");
+    assert!(again["run"].is_string(), "{again}");
+    let first: u64 = numbers[0].parse().unwrap();
+    assert_eq!(
+        result_in(&project, &again, first)["ignored"]["reason"],
+        REASON
+    );
+    let (code, _, err) = ignore(&project, &again, &[&numbers[0], "--remove"]);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn the_ignore_file_keeps_its_mode_and_leaves_no_other_file() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let number = survivor(&report, "amount >= 100").to_string();
+    let (code, _, err) = ignore(&project, &report, &[&number, "--reason", REASON]);
+    assert_eq!(code, 0, "{err}");
+    let mode = || {
+        fs::metadata(ignored_file(&project))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    // SAFETY: reads the mask and puts it back at once. `mode_t` is smaller than u32 on macOS.
+    #[allow(clippy::useless_conversion)]
+    let umask = unsafe {
+        let mask = libc::umask(0o022);
+        libc::umask(mask);
+        u32::from(mask)
+    };
+    assert_eq!(mode(), 0o666 & !umask, "a new file");
+    fs::set_permissions(ignored_file(&project), fs::Permissions::from_mode(0o600)).unwrap();
+    // What a killed `ignore` leaves is replaced, never followed.
+    let elsewhere = project.base().join("elsewhere");
+    fs::write(&elsewhere, "x").unwrap();
+    symlink(&elsewhere, project.repo.join(".chaos/.ignored.json.new")).unwrap();
+    let (code, _, err) = ignore(&project, &report, &[&number, "--reason", "Another reason."]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(mode(), 0o600);
+    assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "x");
+    let names = fs::read_dir(project.repo.join(".chaos")).unwrap().count();
+    assert_eq!(names, 1, "only the file");
+}
