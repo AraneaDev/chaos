@@ -29,6 +29,20 @@ pub(super) struct Start {
     pub config: Option<String>,
     /// Whether the command is understood as far as its config goes.
     pub clear: bool,
+    pub how: ScriptStart,
+}
+
+/// What a command gives to the runner and to its Node.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptStart {
+    /// The variables that it sets, also through `cross-env`.
+    pub environment: Vec<(String, String)>,
+    /// What stands between `node` and the runner.
+    pub node_flags: Vec<String>,
+    /// What stands after the runner.
+    pub arguments: Vec<String>,
+    /// Some of it has a value that only a shell knows, and is not in here.
+    pub is_partial: bool,
 }
 
 impl Reading {
@@ -68,9 +82,9 @@ pub(super) fn read(scripts: &Map<String, Value>, name: &str) -> Reading {
         }
         // Whether the folder is still that of the package.
         let mut moved = false;
-        for command in &commands {
-            let start = command.iter().position(|word| !word.is_assignment());
-            let command = &command[start.unwrap_or(command.len())..];
+        for whole in &commands {
+            let start = whole.iter().position(|word| !word.is_assignment());
+            let command = &whole[start.unwrap_or(whole.len())..];
             let first = command.first().map_or("", |word| word.text.as_str());
             if ["cd", "pushd", "popd"].contains(&first) {
                 moved = true;
@@ -97,16 +111,55 @@ pub(super) fn read(scripts: &Map<String, Value>, name: &str) -> Reading {
             if let Some((at, kind)) = found {
                 let (config, clear) = named_config(&command[at + 1..], kind);
                 let clear = clear && !moved;
+                let before = whole.len() - command.len() + at;
+                let how = ScriptStart::read(&whole[..before], &command[at + 1..]);
                 reading.starts.push(Start {
                     kind,
                     script: name.clone(),
                     config: config.filter(|_| clear),
                     clear,
+                    how,
                 });
             }
         }
     }
     reading
+}
+
+impl ScriptStart {
+    /// From the words before the runner and those after it.
+    fn read(before: &[Word], after: &[Word]) -> ScriptStart {
+        let mut how = ScriptStart::default();
+        let node = (before.iter()).position(|word| word.text == "node" && word.plain);
+        let (setting, flags) = before.split_at(node.unwrap_or(before.len()));
+        for word in setting.iter().filter(|word| word.is_assignment()) {
+            match word.assignment() {
+                Some(pair) => how.environment.push(pair),
+                None => how.is_partial = true,
+            }
+        }
+        // A word like `>log` goes, and after a lone `>` the next one too.
+        let mut words = Vec::new();
+        let mut rest = after.iter();
+        while let Some(word) = rest.next() {
+            if !word.redirects() {
+                words.push((word, false));
+            } else if word.text.ends_with(['>', '<']) {
+                rest.next();
+            }
+        }
+        let ours = flags.iter().skip(1).map(|word| (word, true));
+        for (word, is_flag) in ours.chain(words) {
+            if !word.plain {
+                how.is_partial = true;
+            } else if is_flag {
+                how.node_flags.push(word.text.clone());
+            } else {
+                how.arguments.push(word.text.clone());
+            }
+        }
+        how
+    }
 }
 
 /// The scripts of this package that a command runs, with the arguments they get. `None` when
@@ -259,6 +312,32 @@ impl Word {
             let letters = |c: char| c.is_ascii_alphanumeric() || c == '_';
             !name.is_empty() && name.chars().all(letters)
         })
+    }
+
+    /// The name and the value of one. `NAME="$NAME more"` is known too: a runner is started with
+    /// what is there already. `None` when the value has another variable or a command in it.
+    fn assignment(&self) -> Option<(String, String)> {
+        let (name, value) = self.text.split_once('=')?;
+        if self.plain {
+            return Some((name.to_string(), value.to_string()));
+        }
+        let now = std::env::var(name).unwrap_or_default();
+        let value = value.replace(&format!("${{{name}}}"), &now);
+        let value = match value.split_once(&format!("${name}")) {
+            Some((_, rest)) if rest.starts_with(|c: char| c == '_' || c.is_alphanumeric()) => value,
+            Some((start, rest)) => format!("{start}{now}{rest}"),
+            None => value,
+        };
+        let is_known = !value.contains(['$', '`']);
+        is_known.then(|| (name.to_string(), value.trim().to_string()))
+    }
+
+    /// `>file`, `2>&1` and `<file`.
+    fn redirects(&self) -> bool {
+        let rest = self
+            .text
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        rest.starts_with(['>', '<'])
     }
 
     /// Whether this can be a whole command, as a group and as what `sh -c` gets.

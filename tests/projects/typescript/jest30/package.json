@@ -1,0 +1,15 @@
+{
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@babel/core": "7.29.21",
+    "@babel/plugin-transform-modules-commonjs": "7.29.17",
+    "@babel/preset-typescript": "7.29.17",
+    "@swc/core": "1.16.31",
+    "@swc/jest": "0.2.39",
+    "jest": "30.5.2",
+    "jest-environment-jsdom": "30.5.2",
+    "ts-jest": "29.4.15",
+    "typescript": "6.0.3"
+  }
+}

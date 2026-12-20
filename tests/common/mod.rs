@@ -48,18 +48,31 @@ pub fn git(dir: &std::path::Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
-/// A `node_modules` with this major version of vitest, installed once from the lock file in
-/// `tests/projects/typescript` into a cache outside the repository. `CHAOS_TEST_NODE_MODULES`
-/// names another folder for the cache.
+/// A `node_modules` with this major version of vitest.
 #[allow(dead_code)]
 pub fn vitest_modules(major: u32) -> PathBuf {
+    installed(&format!("vitest{major}"))
+}
+
+/// A `node_modules` with this major version of jest, and with ts-jest, babel and swc.
+#[allow(dead_code)]
+pub fn jest_modules(major: u32) -> PathBuf {
+    installed(&format!("jest{major}"))
+}
+
+/// The packages of the folder `from` in `tests/projects/typescript`, installed once from the lock
+/// file in there into a cache outside the repository. `CHAOS_TEST_NODE_MODULES` names another
+/// folder for the cache.
+fn installed(from: &str) -> PathBuf {
     use std::hash::{Hash, Hasher};
     use std::process::{Command, Stdio};
     static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
 
+    let name = from;
     let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("tests/projects/typescript/vitest{major}"));
+        .join("tests/projects/typescript")
+        .join(name);
     let lock = std::fs::read(from.join("package-lock.json")).unwrap();
     let mut hasher = std::hash::DefaultHasher::new();
     lock.hash(&mut hasher);
@@ -67,7 +80,7 @@ pub fn vitest_modules(major: u32) -> PathBuf {
         || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/chaos-dev/node"),
         PathBuf::from,
     );
-    let name = format!("vitest{major}-{:016x}", hasher.finish());
+    let name = format!("{name}-{:016x}", hasher.finish());
     let folder = cache.join(&name);
     if !folder.exists() {
         // Renamed into place, so that another test program never sees half of it.
@@ -81,7 +94,7 @@ pub fn vitest_modules(major: u32) -> PathBuf {
             .current_dir(&unfinished)
             .stdin(Stdio::null())
             .output()
-            .expect("npm is needed for the tests with real vitest");
+            .expect("npm is needed for the tests with a real test runner");
         assert!(
             installed.status.success(),
             "npm ci: {}",
@@ -98,8 +111,18 @@ pub fn vitest_modules(major: u32) -> PathBuf {
 /// vitest that somebody ran with that folder, and would be shared by every project.
 #[allow(dead_code)]
 pub fn link_vitest(major: u32, node_modules: &std::path::Path) {
+    link_all(&vitest_modules(major), node_modules);
+}
+
+/// The same for jest.
+#[allow(dead_code)]
+pub fn link_jest(major: u32, node_modules: &std::path::Path) {
+    link_all(&jest_modules(major), node_modules);
+}
+
+fn link_all(from: &std::path::Path, node_modules: &std::path::Path) {
     std::fs::create_dir_all(node_modules).unwrap();
-    for entry in std::fs::read_dir(vitest_modules(major)).unwrap() {
+    for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         if entry.file_name().to_string_lossy().starts_with(".vite") {
             continue;

@@ -1,0 +1,947 @@
+Projects for `compare_with_plain` in tests/session_jest.rs.
+After `===` comes a name, then the ways to compile it (see `FORMS`, babel when there is none), then
+the mutants of src/price.ts to try in turn, then the files. PORT is a port of its own. A second test
+file makes jest use worker processes, as it does in most projects. `gen_content` is not there for
+ts-jest, which keeps the text that a file had at first: plain jest fails there without a mutant when
+its cache is empty, and passes when it runs again.
+
+=== spy_write
+forms: babel ts-jest swc
+mutant: a + b => a - b
+mutant: 10 + 2 => 10 - 2
+--- tests/a.test.ts
+import fs from "node:fs";
+import { net, rate, total } from "../src/price";
+test("saves", () => { const w = jest.spyOn(fs, "writeFileSync").mockImplementation(() => {}); fs.writeFileSync("x", "1"); expect(w).toHaveBeenCalled(); expect(total(1, 2)).toBe(3); });
+test("rate", () => { expect(rate).toBe(12); });
+
+=== json_spy
+forms: babel ts-jest
+mutant: a + b => a - b
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("json", () => { jest.spyOn(JSON, "stringify").mockReturnValue("x"); expect(total(1, 2)).toBe(3); });
+
+=== spy_fs_all
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import fs from "node:fs";
+import { net, rate, total } from "../src/price";
+for (const name of ["openSync", "writeSync", "closeSync", "renameSync", "readSync", "existsSync"]) jest.spyOn(fs, name as any).mockImplementation(() => { throw new Error("spy"); });
+test("a", () => { expect(total(1, 2)).toBe(3); });
+test("b", () => { expect(net(1)).toBe(0); });
+
+=== dynamic_other
+forms: babel ts-jest swc
+mutant: a + b => a - b
+--- src/table.ts
+import { total } from "./price";
+export const table = [total(1, 2)];
+export const name = "t";
+--- tests/a.test.ts
+test("a", async () => { const { name } = await import("../src/table"); expect(name).toBe("t"); });
+test("b", async () => { const { table } = await import("../src/table"); expect(table[0]).toBe(3); });
+
+=== dynamic_self
+forms: babel ts-jest
+mutant: 10 + 2 => 10 - 2
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+test("a", async () => { const { net } = await import("../src/price"); expect(net(3)).toBe(2); });
+test("b", async () => { const { rate } = await import("../src/price"); expect(rate).toBe(12); });
+
+=== memo
+forms: babel ts-jest
+mutant: a + b => a - b
+--- src/memo.ts
+import { total } from "./price";
+let m: number | undefined;
+export const get = () => (m ??= total(1, 2));
+--- tests/a.test.ts
+import { get } from "../src/memo";
+test("a", () => { expect(typeof get()).toBe("number"); });
+test("b", () => { expect(get()).toBe(3); });
+
+=== module_state
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- src/state.ts
+import { net, total } from "./price";
+export const seen: number[] = [];
+export const add = () => { seen.push(total(1, 2)); return net(1); };
+--- tests/a.test.ts
+import { add, seen } from "../src/state";
+test("a", () => { add(); expect(seen.length).toBe(1); });
+test("b", () => { expect(seen).toEqual([3]); });
+--- tests/b.test.ts
+import { add, seen } from "../src/state";
+test("c", () => { expect(seen.length).toBe(0); expect(add()).toBe(0); });
+
+=== before_all_depends
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+let made = 0;
+test("makes", () => { made = 1; });
+describe("uses", () => { beforeAll(() => { if (!made) throw new Error("not made"); }); test("net", () => { expect(typeof net(3)).toBe("number"); }); });
+
+=== names
+forms: babel ts-jest
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+mutant: 10 + 2 => 10 - 2
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+describe.each([[1, 2, 3], [2, 2, 4]])("sum %i %i", (a, b, c) => { test("adds", () => { expect(total(a, b)).toBe(c); }); test("adds two", () => { expect(net(2)).toBe(1); }); });
+test("same", () => { expect(total(1, 0)).toBe(1); }); test("same", () => { expect(total(1, 1)).toBe(2); });
+test("line\nbreak", () => { expect(rate).toBe(12); });
+test.concurrent("c1", async () => { await new Promise((r) => setTimeout(r, 30)); expect(total(1, 2)).toBe(3); });
+test.concurrent("c2", async () => { await new Promise((r) => setTimeout(r, 10)); expect(net(3)).toBe(2); });
+
+=== global_setup_state
+mutant: a + b => a - b
+--- jest.config.js
+module.exports = { globalSetup: './setup.js' };
+--- setup.js
+const http = require("node:http");
+module.exports = async () => { const seen = new Set(); const s = http.createServer((q, r) => { r.statusCode = seen.has(q.url) ? 409 : 201; seen.add(q.url); r.end(); }); await new Promise((ok) => s.listen(0, "127.0.0.1", ok)); s.unref(); process.env.PORT_OF = String(s.address().port); };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("creates", async () => { total(1, 2); const r = await fetch(`http://127.0.0.1:${process.env.PORT_OF}/alice`); expect(r.status).toBe(201); });
+
+=== child_process
+mutant: a + b => a - b
+--- tests/a.test.ts
+import { execFileSync } from "node:child_process";
+import { net, rate, total } from "../src/price";
+test("in here", () => { expect(typeof total(1, 2)).toBe("number"); });
+test("cli", () => { const out = execFileSync(process.execPath, ["--input-type=module", "-e", `import { total } from ${JSON.stringify(require.resolve("../src/price.ts"))}; console.log(total(1, 2));`], { encoding: "utf8" }); expect(out.trim()).toBe("3"); });
+
+=== worker_thread
+mutant: a + b => a - b
+--- src/w.mjs
+import { parentPort } from "node:worker_threads"; import { total } from "./price.ts"; parentPort.postMessage(total(1, 2));
+--- tests/a.test.ts
+import path from "node:path";
+import { Worker } from "node:worker_threads";
+import { net, rate, total } from "../src/price";
+test("in here", () => { expect(typeof total(1, 2)).toBe("number"); });
+test("worker", async () => { const w = new Worker(path.join(__dirname, "../src/w.mjs")); const v = await new Promise((r, j) => { w.on("message", r); w.on("error", j); }); expect(v).toBe(3); });
+
+=== only_child
+mutant: a + b => a - b
+--- tests/a.test.ts
+import { execFileSync } from "node:child_process";
+test("cli", () => { const out = execFileSync(process.execPath, ["src/cli.mjs"], { encoding: "utf8" }); expect(out.trim()).toBe("3"); });
+--- src/cli.mjs
+import { total } from "./price.ts"; console.log(total(1, 2));
+
+=== exit
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("exits", () => { if (total(1, 2) !== 3) process.exit(0); });
+test("after", () => { expect(net(2)).toBe(1); });
+--- tests/other.test.ts
+test('other', () => {});
+
+=== exit_alone
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("exits", () => { if (total(1, 2) !== 3) process.exit(1); });
+test("after", () => { expect(net(2)).toBe(1); });
+
+=== exit_zero_alone
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("exits", () => { if (total(1, 2) !== 3) process.exit(0); });
+test("after", () => { expect(net(2)).toBe(1); });
+
+=== close_fds
+limit: 10
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import fs from "node:fs";
+import { net, rate, total } from "../src/price";
+test("closes", () => { if (total(1, 2) !== 3) { for (let i = 3; i < 60; i++) try { fs.closeSync(i); } catch {} throw new Error("x"); } });
+test("after", () => { expect(net(2)).toBe(1); });
+--- tests/other.test.ts
+test('other', () => {});
+
+=== left
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+mutant: 10 + 2 => 10 - 2
+--- tests/a.test.ts
+import net_ from "node:net";
+import { spawn } from "node:child_process";
+import { net, rate, total } from "../src/price";
+test("server", async () => { const s = net_.createServer(); await new Promise<void>((r) => s.listen(PORT, "127.0.0.1", r)); s.ref(); expect(total(1, 2)).toBe(3); });
+test("child", () => { spawn("sleep", ["300"], { stdio: "ignore" }); expect(net(2)).toBe(1); });
+test("out", () => { const l = "x".repeat(1 << 20) + "\n"; for (let i = 0; i < 10; i++) { process.stdout.write(l); } console.log("x"); expect(rate).toBe(12); });
+--- tests/other.test.ts
+test('other', () => {});
+
+=== aborts
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("aborts", () => { if (total(1, 2) !== 3) process.abort(); });
+test("after", () => { expect(net(2)).toBe(1); });
+--- tests/other.test.ts
+test('other', () => {});
+
+=== snap
+forms: babel ts-jest
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("inline", () => { expect(total(1, 2)).toMatchInlineSnapshot(`3`); });
+test("file", () => { expect({ n: net(3) }).toMatchSnapshot(); });
+--- tests/__snapshots__/a.test.ts.snap
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`file 1`] = `
+{
+  "n": 2,
+}
+`;
+
+=== snap_obsolete
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("file", () => { if (total(1, 2) === 3) expect({ n: net(3) }).toMatchSnapshot(); });
+--- tests/__snapshots__/a.test.ts.snap
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`file 1`] = `
+{
+  "n": 2,
+}
+`;
+
+=== snap_new
+mutant: a + b => a - b
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("new", () => { if (total(1, 2) !== 3) expect(1).toMatchSnapshot(); });
+
+=== projects
+mutant: a + b => a - b
+--- jest.config.js
+module.exports = { projects: [1, 2].map((w) => ({ displayName: "p" + w, testMatch: ["**/tests/*.test.ts"], globals: { W: w } })) };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+declare const W: number;
+test("w", () => { if (W === 2) expect(total(1, 2)).toBe(3); else total(1, 2); });
+
+=== projects_unnamed
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- jest.config.js
+module.exports = { projects: [1, 2].map((w) => ({ rootDir: __dirname, id: "i" + w, testMatch: ["**/tests/*.test.ts"], globals: { W: w } })) };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+declare const W: number;
+test("w", () => { if (W === 2) expect(total(1, 2)).toBe(3); else expect(net(1)).toBe(0); });
+
+=== late
+mutant: a + b => a - b
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("starts", () => { setTimeout(() => { if (total(1, 2) !== 3) throw new Error("late"); }, 30); });
+test("waits", async () => { await new Promise((r) => setTimeout(r, 100)); });
+
+=== late_after_the_end
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("starts", () => { if (total(1, 2) !== 3) setTimeout(() => { throw new Error("late"); }, 300); net(1); });
+
+=== late_log_after_the_end
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("starts", () => { if (total(1, 2) !== 3) setTimeout(() => { console.log("late"); }, 300); net(1); });
+
+=== open_handle
+limit: 8
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("opens", () => { if (total(1, 2) !== 3) setInterval(() => {}, 1000); net(1); });
+
+=== open_handle_usual
+limit: 8
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("opens", () => { setInterval(() => {}, 1000); expect(total(1, 2)).toBe(3); net(1); });
+--- tests/other.test.ts
+test('other', () => {});
+
+=== after_all
+mutant: a + b => a - b
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+let bad = false;
+test("sets", () => { bad = total(1, 2) !== 3; });
+afterAll(() => { if (bad) throw new Error("bad"); });
+
+=== fake_timers
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- jest.config.js
+module.exports = { fakeTimers: { enableGlobally: true } };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("a", () => { jest.setSystemTime(0); process.env.X = "1"; expect(total(1, 2)).toBe(3); });
+test("b", () => { expect(net(3)).toBe(2); });
+--- tests/b.test.ts
+import { net, rate, total } from "../src/price";
+test("c", async () => { jest.useRealTimers(); await new Promise((r) => setTimeout(r, 5)); expect(process.env.X).toBeUndefined(); expect(total(2, 2)).toBe(4); });
+
+=== write_file_mock
+mutant: a + b => a - b
+--- jest.config.js
+module.exports = { setupFiles: ['./s.ts'] };
+--- s.ts
+import fs from "node:fs"; jest.spyOn(fs, "writeFileSync").mockImplementation(() => {});
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(total(1, 2)).toBe(3); });
+
+=== setup_uses_it
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+mutant: 10 + 2 => 10 - 2
+--- jest.config.js
+module.exports = { setupFilesAfterEnv: ['./s.ts'] };
+--- s.ts
+import { rate, total } from "./src/price";
+const sum = total(1, 2);
+beforeEach(() => { if (sum !== 3 || rate !== 12) throw new Error("setup"); });
+--- tests/a.test.ts
+test("a", () => {});
+
+=== stack
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("stack", () => { Error.prepareStackTrace = () => { throw new Error("no"); }; expect(total(1, 2)).toBe(3); });
+test("b", () => { expect(net(3)).toBe(2); });
+
+=== mock_fs
+forms: babel ts-jest
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+jest.mock("node:fs"); jest.mock("node:path");
+import fs from "node:fs";
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(jest.isMockFunction(fs.readFileSync)).toBe(true); expect(net(2)).toBe(1); });
+
+=== spy_restored
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import fs from "node:fs";
+import { net, rate, total } from "../src/price";
+afterEach(() => { jest.restoreAllMocks(); });
+test("a", () => { jest.spyOn(fs, "writeFileSync").mockImplementation(() => {}); expect(net(2)).toBe(1); });
+
+=== ways
+mutant: a + b => a - b
+--- tests/plain.test.ts
+import { net, rate, total } from "../src/price";
+test("runs", () => { total(1, 2); net(1); });
+--- tests/actual.test.ts
+test("actual", () => { const m: any = jest.requireActual("../src/price"); expect(m.total(1, 2)).toBe(3); });
+--- tests/var.test.ts
+test.each(["price"])("var %s", (n) => { const m = require(`../src/${n}.ts`); expect(m.total(1, 2)).toBe(3); });
+
+=== isolated_modules
+mutant: a + b => a - b
+mutant: 10 + 2 => 10 - 2
+--- tests/a.test.ts
+test("a", () => { let m: any; jest.isolateModules(() => { m = require("../src/price"); }); expect(m.total(1, 2)).toBe(3); });
+test("b", () => { jest.resetModules(); expect(require("../src/price").rate).toBe(12); });
+
+=== automock
+forms: babel ts-jest
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+mutant: 10 + 2 => 10 - 2
+--- tests/a.test.ts
+jest.mock("../src/price");
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(total(1, 2)).toBeUndefined(); expect(rate).toBe(12); });
+--- tests/b.test.ts
+import { net, rate, total } from "../src/price";
+test("b", () => { expect(net(1)).toBe(0); });
+
+=== mocked_away
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+jest.mock("../src/price", () => ({ total: () => 3, net: () => 0 }));
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(total(1, 2)).toBe(3); });
+--- tests/b.test.ts
+import { net, rate, total } from "../src/price";
+test("b", () => { expect(net(1)).toBe(0); });
+
+=== mocks_folder
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { net, rate, total } from "../src/price";
+test("unit", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- src/rates.ts
+export const sum = () => 1;
+--- src/__mocks__/rates.ts
+import { total } from "../price";
+export const sum = () => total(1, 2);
+--- tests/m.test.ts
+import { sum } from "../src/rates";
+jest.mock("../src/rates");
+test("m", () => { expect(sum()).toBe(3); });
+
+=== mocks_package
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { net, rate, total } from "../src/price";
+test("unit", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- __mocks__/picocolors.ts
+import { total } from "../src/price";
+export const red = () => total(1, 2);
+--- tests/m.test.ts
+import { red } from "picocolors";
+test("m", () => { expect(red("a")).toBe(3); });
+
+=== mapped
+mutant: a + b => a - b
+--- jest.config.js
+module.exports = { moduleNameMapper: { '^@/(.*)$': '<rootDir>/src/$1' } };
+--- tests/a.test.ts
+import { total } from "@/price";
+test("a", () => { expect(total(1, 2)).toBe(3); });
+--- tests/b.test.ts
+import { total } from "@/price";
+jest.mock("@/price");
+test("b", () => { expect(total(1, 2)).toBeUndefined(); });
+
+=== serializer_file
+mutant: a + b => a - b
+--- jest.config.js
+module.exports = { snapshotSerializers: ['./ser.ts'] };
+--- tests/unit.test.ts
+import { net, rate, total } from "../src/price";
+test("unit", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- ser.ts
+import { total } from "./src/price";
+export const test = (v: any) => v?.money;
+export const serialize = () => `money ${total(1, 2)}`;
+--- tests/s.test.ts
+test("s", () => { expect({ money: true }).toMatchInlineSnapshot(`money 3`); });
+
+=== after_off
+mutant: a + b => a - b
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+let f: (() => number) | undefined;
+test("sets", () => { if (total(1, 2) !== 3) f = () => total(5, 5); });
+afterAll(() => { if (f && f() !== 10) throw new Error("bad"); });
+
+=== fork
+mutant: a + b => a - b
+mutant: 10 + 2 => 10 - 2
+--- src/child.mjs
+import { rate, total } from "./price.ts"; process.send([total(1, 2), rate]);
+--- tests/a.test.ts
+import { fork } from "node:child_process";
+import { once } from "node:events";
+test("fork", async () => { const [seen] = await once(fork("src/child.mjs"), "message"); expect(seen).toEqual([3, 12]); });
+
+=== spawn
+mutant: a + b => a - b
+mutant: 10 + 2 => 10 - 2
+--- src/child.mjs
+import { rate, total } from "./price.ts"; process.exit(total(1, 2) === 3 && rate === 12 ? 0 : 4);
+--- tests/a.test.ts
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+test("spawn", async () => { const [code] = await once(spawn(process.execPath, ["src/child.mjs"]), "exit"); expect(code).toBe(0); });
+
+=== server_in_global_setup
+forms: babel ts-jest
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- jest.config.js
+module.exports = { globalSetup: './setup.ts', globalTeardown: './down.ts' };
+--- setup.ts
+import http from "node:http";
+import { net, total } from "./src/price";
+export default async () => {
+  net(1);
+  const server = http.createServer((_, answer) => { answer.end(String(total(1, 2))); });
+  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+  process.env.PORT_OF = String((server.address() as any).port);
+  (globalThis as any).server = server;
+};
+--- down.ts
+export default () => { (globalThis as any).server.closeAllConnections(); (globalThis as any).server.close(); };
+--- tests/a.test.ts
+test("asks", async () => { const answer = await fetch(`http://127.0.0.1:${process.env.PORT_OF}/`); expect(await answer.text()).toBe("3"); });
+
+=== teardown_fails
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- jest.config.js
+module.exports = { globalTeardown: './down.js' };
+--- down.js
+const fs = require("node:fs");
+module.exports = () => { if (fs.existsSync("sum") && fs.readFileSync("sum", "utf8") !== "3") throw new Error("sum"); };
+--- tests/a.test.ts
+import fs from "node:fs";
+import { net, rate, total } from "../src/price";
+test("a", () => { fs.writeFileSync("sum", String(total(1, 2))); net(1); });
+
+=== randomized
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- jest.config.js
+module.exports = { randomize: true };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("one", () => { expect(total(1, 2)).toBe(3); });
+test("two", () => { expect(net(1)).toBe(0); });
+describe("g", () => { test("three", () => {}); test("four", () => { total(1, 1); }); });
+
+=== env_compare_top
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+const BEFORE = { ...process.env };
+afterEach(() => { expect(process.env).toEqual(BEFORE); });
+test("t", () => { expect(typeof total(1, 2)).toBe("number"); });
+test("n", () => { expect(net(3)).toBe(2); });
+
+=== env_child_only_when_on
+mutant: a + b => a - b
+--- tests/a.test.ts
+import { execFileSync } from "node:child_process";
+const cli = (env?: any) => execFileSync(process.execPath, ["bin/cli.mjs"], { encoding: "utf8", env: env ?? process.env }).trim();
+import { net, rate, total } from "../src/price";
+const ENV = { ...process.env };
+test("falls back", () => { const n = total(1, 2); if (n !== 3) expect(cli(ENV)).toBe("3"); });
+--- bin/cli.mjs
+import { total } from "../src/price.ts";
+console.log(total(1, 2));
+
+=== env_setup
+repeat: 2
+mutant: a + b => a - b
+--- env.js
+const { TestEnvironment } = require("jest-environment-node");
+module.exports = class extends TestEnvironment { async setup() { await super.setup(); this.global.before = process.env.CHAOS_MUTANT; } async handleTestEvent(event) { if (event.name === "test_start") this.global.events = (this.global.events ?? 0) + 1; } };
+--- jest.config.js
+module.exports = { testEnvironment: './env.js' };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(process.env.CHAOS_MUTANT).toBe((globalThis as any).before); expect((globalThis as any).events).toBe(1); expect(total(1, 2)).toBe(3); });
+
+=== environment_uses_it
+mutant: a + b => a - b
+mutant: 10 + 2 => 10 - 2
+mutant: a - 1 => a + 1
+--- env.ts
+import { TestEnvironment } from "jest-environment-node";
+import { rate, total } from "./src/price";
+export default class extends TestEnvironment { async setup() { await super.setup(); this.global.sum = total(1, 2); this.global.rate = rate; } }
+--- jest.config.js
+module.exports = { testEnvironment: './env.ts' };
+--- tests/a.test.ts
+test("a", () => { expect([(globalThis as any).sum, (globalThis as any).rate]).toEqual([3, 12]); });
+
+=== preloaded
+mutant: a + b => a - b
+--- package.json
+{"name": "p", "scripts": {"test": "NODE_OPTIONS='--require ./pre.cjs' jest --env=node"}}
+--- pre.cjs
+process.env.PRE = `${process.env.PRE ?? ""}`;
+globalThis.pre = 1;
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(process.env.PRE).toBe(""); expect(total(1, 2)).toBe(3); });
+
+=== script_flags
+mutant: a + b => a - b
+--- package.json
+{"name": "p", "scripts": {"test": "TZ=Asia/Tokyo node --expose-gc node_modules/jest/bin/jest.js --testTimeout=300 --selectProjects b"}}
+--- jest.config.js
+module.exports = { projects: ["a", "b"].map((name) => ({ displayName: name, testMatch: [`**/${name}/*.test.ts`] })) };
+--- a/a.test.ts
+import { net, rate, total } from "../src/price";
+test("a", () => { total(1, 2); throw new Error("not asked for"); });
+--- b/b.test.ts
+import { net, rate, total } from "../src/price";
+test("b", async () => { expect(new Date(0).getHours()).toBe(9); if (total(1, 2) !== 3) await new Promise((r) => setTimeout(r, 1000)); });
+
+=== only_appears
+mutant: 10 + 2 => 10 - 2
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+(rate === 12 ? test : test.only)("a", () => {}); test("b", () => { if (rate !== 12) throw new Error("b"); });
+
+=== no_tests_left
+mutant: 10 + 2 => 10 - 2
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+if (rate === 12) test("a", () => {});
+--- tests/b.test.ts
+import { net, rate, total } from "../src/price";
+(rate === 12 ? test : test.skip)("b", () => { expect(rate).toBe(12); });
+
+=== failing_and_retries
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+jest.retryTimes(2);
+let tries = 0;
+test.failing("is expected to fail", () => { expect(total(1, 2)).toBe(-1); });
+test("passes the third time", () => { tries++; net(1); expect(tries).toBe(3); });
+test("fails each time", () => { expect(net(1)).toBe(0); });
+
+=== context_with_process
+mutant: a + b => a - b
+--- tests/a.test.ts
+import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import vm from "node:vm";
+test("script", () => { const text = stripTypeScriptTypes(readFileSync("src/price.ts", "utf8")).replace(/\bexport (?=const|function)/g, ""); expect(vm.runInNewContext(text + ";total(1, 2)", { process })).toBe(3); });
+
+=== loader_package
+mutant: a + b => a - b
+--- tests/unit.test.ts
+import { net, rate, total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- node_modules/auto-load/package.json
+{"name": "auto-load", "main": "index.js"}
+--- node_modules/auto-load/index.js
+const { readdirSync } = require("node:fs");
+const path = require("node:path");
+exports.loadAll = (dir) => readdirSync(dir).map((f) => require(path.resolve(dir, f)));
+--- tests/modules.test.ts
+import { loadAll } from "auto-load";
+test("all", () => { const mods: any[] = loadAll("src"); expect(mods.find((m) => m.total).total(1, 2)).toBe(3); });
+
+=== lingering_child
+repeat: 2
+mutant: a - 1 => a + 1
+--- tests/unit.test.ts
+import { net, rate, total } from "../src/price";
+test("type", () => { expect(typeof total(1, 2)).toBe("number"); });
+--- bin/late.mjs
+import { writeFileSync } from "node:fs";
+await new Promise((r) => setTimeout(r, 2500));
+const { net } = await import("../src/price.ts");
+writeFileSync(process.argv[2], String(net(3)));
+--- tests/late.test.ts
+import { spawn } from "node:child_process";
+test("late", () => { spawn(process.execPath, ["bin/late.mjs", "late.out"], { detached: true, stdio: "ignore" }).unref(); });
+
+=== gen_fresh
+forms: babel ts-jest
+repeat: 2
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- src/price.ts
+import fs from "node:fs";
+import path from "node:path";
+export function build(a: number, b: number) {
+  fs.writeFileSync(path.join(__dirname, "gen.ts"), `export const sum: number = ${a + b};`);
+}
+export function net(a: number) { return a - 1; }
+--- src/use.ts
+export { sum } from "./gen";
+--- tests/a.test.ts
+import { build, net } from "../src/price";
+test("writes", () => { net(1); build(4, 2); expect(require("../src/use").sum).toBe(6); });
+
+=== gen_content
+forms: babel swc
+repeat: 2
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- src/gen.ts
+export const sum: number = 0;
+--- src/price.ts
+import fs from "node:fs";
+import path from "node:path";
+export function build(a: number, b: number) {
+  fs.writeFileSync(path.join(__dirname, "gen.ts"), `export const sum: number = ${a + b};`);
+}
+export function net(a: number) { return a - 1; }
+--- src/use.ts
+export { sum } from "./gen";
+--- tests/a.test.ts
+import { build, net } from "../src/price";
+test("writes", () => { net(1); build(4, 2); expect(require("../src/use").sum).toBe(6); });
+
+=== gen_resolve
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/impl.ts
+export const app: string = "ts";
+--- src/app.ts
+export { app } from "./impl";
+--- src/price.ts
+import fs from "node:fs";
+import path from "node:path";
+const at = (name: string) => path.join(__dirname, name);
+export function act(n: number) {
+  for (const name of ["impl.js", "other.js"]) fs.rmSync(at(name), { force: true });
+  fs.writeFileSync(at(n > 5 ? "impl.js" : "other.js"), "exports.app = 'js';");
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { act, net } from "../src/price";
+test("app", () => { net(1); act(3); expect(require("../src/app").app).toBe("ts"); });
+
+=== gen_temporary
+repeat: 2
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- src/price.ts
+import fs from "node:fs";
+import os from "node:os";
+export function build(a: number, b: number) {
+  fs.writeFileSync(os.tmpdir() + "/gen.js", `exports.sum = ${a + b};`);
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import os from "node:os";
+import { build, net } from "../src/price";
+test("writes", () => { net(1); build(4, 2); expect(require(os.tmpdir() + "/gen.js").sum).toBe(6); });
+
+=== remove
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+export { app } from "./impl";
+--- src/impl.ts
+export const app = "a";
+--- src/impl/index.ts
+export const app = "b";
+--- src/price.ts
+import fs from "node:fs";
+import path from "node:path";
+const at = (name: string) => path.join(__dirname, name);
+export function act(n: number) {
+  if (n > 5) fs.rmSync(at("./impl.ts"));
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { act, net } from "../src/price";
+test("app", () => { net(1); act(9); expect(require("../src/app").app).toBe("b"); });
+
+=== link_fresh
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+export { app } from "./current/impl";
+--- src/price.ts
+import fs from "node:fs";
+import path from "node:path";
+const at = (name: string) => path.join(__dirname, name);
+export function act(n: number) {
+  fs.rmSync(at("./current"), { force: true });
+  fs.symlinkSync(n > 5 ? "v2" : "v1", at("./current"));
+}
+export function net(a: number) { return a - 1; }
+--- src/v1/impl.ts
+export const app = "a";
+--- src/v2/impl.ts
+export const app = "b";
+--- tests/a.test.ts
+import { act, net } from "../src/price";
+test("app", () => { net(1); act(9); expect(require("../src/app").app).toBe("b"); });
+
+=== cond_pkg_main
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+export { app } from "./lib";
+--- src/lib/a.ts
+export const app = "a";
+--- src/lib/b.ts
+export const app = "b";
+--- src/lib/package.json
+{"main":"./a.ts"}
+--- src/price.ts
+import fs from "node:fs";
+import path from "node:path";
+const at = (name: string) => path.join(__dirname, name);
+export function act(n: number) {
+  if (n > 5) fs.writeFileSync(at("./lib/package.json"), '{"main":"./b.ts"}');
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { act, net } from "../src/price";
+test("app", () => { net(1); act(3); expect(require("../src/app").app).toBe("a"); });
+
+=== cond_transformer
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+export const app = TABLE;
+--- src/price.ts
+import fs from "node:fs";
+import path from "node:path";
+const at = (name: string) => path.join(__dirname, name);
+export function act(n: number) {
+  if (n > 5) fs.writeFileSync(at("./table.txt"), "b");
+}
+export function net(a: number) { return a - 1; }
+--- src/table.txt
+a
+--- table.js
+const fs = require("node:fs");
+const path = require("node:path");
+exports.process = () => ({ code: `exports.app = ${JSON.stringify(fs.readFileSync(path.join(__dirname, "src/table.txt"), "utf8").trim())};` });
+--- jest.config.js
+module.exports = { transform: { "app\\.ts$": "./table.js", "\\.ts$": "babel-jest" } };
+--- tests/a.test.ts
+import { act, net } from "../src/price";
+test("app", () => { net(1); act(3); expect(require("../src/app").app).toBe("a"); });
+
+=== cond_babel_config
+repeat: 3
+mutant: a - 1 => a + 1
+mutant: n > 5 => n <= 5
+--- src/app.ts
+export const app = "a";
+--- src/price.ts
+import fs from "node:fs";
+import path from "node:path";
+const at = (name: string) => path.join(__dirname, name);
+export function act(n: number) {
+  if (n > 5) fs.writeFileSync(at("./.babelrc.js"), "module.exports = { plugins: [() => ({ visitor: { StringLiteral(p) { if (p.node.value === 'a') p.node.value = 'b'; } } })] };");
+}
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { act, net } from "../src/price";
+test("app", () => { net(1); act(3); expect(require("../src/app").app).toBe("a"); });
+
+=== const_enum
+forms: ts-jest
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- src/price.ts
+export const enum Size { One = 1, Two = 2 }
+export function total(a: number, b: number) { return a + b; }
+export function net(a: number) { return a - 1; }
+--- tests/a.test.ts
+import { Size, net, total } from "../src/price";
+test("a", () => { expect(total(Size.One, Size.Two)).toBe(3); net(1); });
+
+=== jsdom
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- jest.config.js
+module.exports = { testEnvironment: 'jsdom' };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("a", () => { document.body.innerHTML = `<p>${total(1, 2)}</p>`; expect(document.querySelector("p")!.textContent).toBe("3"); window.localStorage.setItem("a", String(net(1))); });
+test("b", () => { expect(window.localStorage.getItem("a")).toBe("0"); });
+
+=== jsdom_docblock
+mutant: a + b => a - b
+--- tests/a.test.ts
+/**
+ * @jest-environment jsdom
+ */
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(window.document).toBeDefined(); expect(total(1, 2)).toBe(3); });
+
+=== describe_retries
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+let tries = 0;
+describe("group", () => { test("a", () => { tries++; net(1); if (tries < 2 && total(1, 2) !== 3) throw new Error("first"); }); test("b", () => { expect(net(1)).toBe(0); }); });
+
+=== esm_plain
+forms: esm
+repeat: 2
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+mutant: 10 + 2 => 10 - 2
+--- tests/a.test.ts
+import { jest } from "@jest/globals";
+import fs from "node:fs";
+import { net, rate, total } from "../src/price";
+const { sum } = await import("../src/sum");
+test("a", () => { expect(total(1, 2)).toBe(3); expect(fs.existsSync(new URL("../src/price.ts", import.meta.url))).toBe(true); });
+test("b", () => { expect(net(1)).toBe(0); });
+test("c", () => { expect(sum).toBe(3); jest.useFakeTimers(); expect(rate).toBe(12); });
+--- src/sum.ts
+import { total } from "./price";
+export const sum = total(2, 1);
+
+=== esm_mocked
+forms: esm
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { jest } from "@jest/globals";
+jest.unstable_mockModule("../src/other", () => ({ other: () => 5 }));
+const { both } = await import("../src/both");
+test("a", () => { expect(both()).toBe(8); });
+--- src/other.ts
+export const other = () => 1;
+--- src/both.ts
+import { net, total } from "./price";
+import { other } from "./other";
+export const both = () => { net(1); return total(1, 2) + other(); };
+
+=== esm_gen
+forms: esm
+repeat: 2
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- src/price.ts
+import fs from "node:fs";
+export function build(a: number, b: number) {
+  fs.writeFileSync(new URL("./gen.ts", import.meta.url), `export const sum: number = ${a + b};`);
+}
+export function net(a: number) { return a - 1; }
+--- src/gen.ts
+export const sum: number = 0;
+--- src/use.ts
+export { sum } from "./gen";
+--- tests/a.test.ts
+import { build, net } from "../src/price";
+test("writes", async () => { net(1); build(4, 2); const { sum } = await import("../src/use"); expect(sum).toBe(6); });

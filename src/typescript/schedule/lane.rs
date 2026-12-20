@@ -338,7 +338,7 @@ impl<'a> Lane<'a> {
             }
             // With a mutant that the config loads this is what the mutant does.
             Start::Broken(
-                SessionError::Load(_) | SessionError::Ended { .. } | SessionError::Run(_),
+                SessionError::Load(..) | SessionError::Ended { .. } | SessionError::Run(..),
             ) if active != 0 => {
                 let status = "the config does not load".to_string();
                 let (finished, met) = (Vec::new(), true);

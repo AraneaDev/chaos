@@ -1279,7 +1279,7 @@ test("breaks", () => {
             let mut session = world.open(Options::default()).await.unwrap();
             let first = session.first_run(None, &CancellationToken::new()).await;
             match first {
-                Err(SessionError::Run(text)) => assert!(text.contains("no record"), "{text}"),
+                Err(SessionError::Run(_, text)) => assert!(text.contains("no record"), "{text}"),
                 Ok(first) => assert!(
                     !first.errors.is_empty() || !first.unhandled.is_empty(),
                     "{first:#?}"
