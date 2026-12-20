@@ -143,10 +143,12 @@ impl Finder<'_> {
         let name = match method {
             MemberExpression::StaticMemberExpression(method) => method.property.name.as_str(),
             // A variable between brackets is taken for the name of the method, as Stryker does.
-            MemberExpression::ComputedMemberExpression(method) => match &method.expression {
-                Expression::Identifier(name) => name.name.as_str(),
-                _ => return,
-            },
+            MemberExpression::ComputedMemberExpression(method) => {
+                match method.expression.without_parentheses() {
+                    Expression::Identifier(name) => name.name.as_str(),
+                    _ => return,
+                }
+            }
             MemberExpression::PrivateFieldExpression(_) => return,
         };
         if LEFT_OUT.contains(&name) && !object.is_super() {
@@ -450,6 +452,12 @@ mod tests {
     #[test]
     fn a_variable_between_brackets_counts_as_the_name_of_a_method() {
         has("x = a[trim]();", Call, &["1:5 a[trim]() -> a"]);
+        has("x = a[(trim)]();", Call, &["1:5 a[(trim)]() -> a"]);
+        has(
+            "x = a[((some))]();",
+            Logic,
+            &["1:5 a[((some))]() -> a.every()"],
+        );
         has("x = a[min](b);", Logic, &["1:5 a[min](b) -> a.max(b)"]);
         has("x = a?.[min](b);", Logic, &["1:5 a?.[min](b) -> a?.max(b)"]);
         has("x = 1[min](b);", Logic, &["1:5 1[min](b) -> 1 .max(b)"]);
