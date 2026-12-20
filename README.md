@@ -12,7 +12,7 @@ You need the Rust version in `rust-toolchain.toml`.
 cargo build --release
 ```
 
-The binary is `target/release/chaos`. The examples below type `chaos`, so put it on your path, for example with `cargo install --path .`. An MCP client starts it by that name too, unless you give it the full path.
+The binary is `target/release/chaos`. The examples below type `chaos`, so put it on your path, for example with `cargo install --locked --path .`. An MCP client starts it by that name too, unless you give it the full path.
 
 Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScript and JavaScript with vitest 4 or 5 or jest 30 on Node 22 or newer. Other versions are refused with a message. I have never run it on a real Mac yet.
 
