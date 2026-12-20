@@ -185,6 +185,27 @@ pub struct FirstRun {
     /// The signal that ended a process of the tests, when nothing in vitest sent it.
     #[serde(default)]
     pub signal: Option<i32>,
+    /// Only vitest has this.
+    #[serde(default)]
+    pub checks: Checks,
+}
+
+/// What can fail a test besides the test itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Checks {
+    pub setups: Vec<SetupFile>,
+    /// An error that nothing catches fails no test and no run.
+    pub ignores_unhandled: bool,
+}
+
+/// A file that runs before each test file of a vitest project.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SetupFile {
+    pub project: String,
+    /// As in `TestId`.
+    pub file: PathBuf,
+    /// Of its text.
+    pub digest: String,
 }
 
 /// What the teardown of a global setup gives after a first run.

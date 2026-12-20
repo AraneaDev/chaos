@@ -2416,3 +2416,121 @@ test("adds", () => { expect(total(1, 2)).toBe(3); });
         assert!(json["killed"].as_u64() > Some(0), "{json}");
     }
 }
+
+/// A workspace with `packages/core`, whose `src/price.ts` is audited, and `packages/app`. The
+/// file at the top of it lists both, and `files` comes on top of these or in the place of one.
+fn workspace(files: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+    let package = |name: &str| format!(r#"{{"name": "{name}", "type": "module"}}"#);
+    let top = r#"{"name": "top", "type": "module", "workspaces": ["packages/*"], "scripts": {"test": "vitest run"}}"#;
+    let price = "export const net = (a: number) => a - 1;\n";
+    let app = "import { expect, test } from 'vitest'; import { net } from '../../core/src/price';\ntest('app', () => { expect(net(5)).toBe(4); });\n";
+    let mut all = vec![
+        ("package.json", top.to_string()),
+        ("packages/core/package.json", package("core")),
+        ("packages/app/package.json", package("app")),
+        ("packages/core/src/price.ts", price.to_string()),
+        ("packages/app/tests/app.test.ts", app.to_string()),
+    ];
+    all.extend(
+        files
+            .iter()
+            .map(|(file, text)| (*file, (*text).to_string())),
+    );
+    all
+}
+
+async fn audit_core(major: u32, files: &[(&'static str, &str)], more: &[&str]) -> (Value, String) {
+    let files = workspace(files);
+    let files: Vec<_> = files.iter().map(|(f, text)| (*f, text.as_str())).collect();
+    let world = World::new(major, &files).await;
+    let arguments = [&["audit", "packages/core/src/price.ts", "--json"], more].concat();
+    let (code, out, err) = chaos(&world, &arguments);
+    assert_eq!(code, 0, "vitest {major}: {err}");
+    let json: Value = serde_json::from_str(&out).unwrap();
+    let notes = json["notes"].to_string();
+    (json, notes)
+}
+
+const ABOVE: &str = "The tests ran with the vitest config vitest.config.ts, because";
+
+/// The same tests can pass with a config above and check less there.
+#[tokio::test]
+async fn a_config_above_with_which_the_tests_check_less_is_not_used() {
+    let test = "import { expect, test } from 'vitest'; import { net } from '../src/price';\ntest('core', async () => { expect(net(5)).toBe(4); await new Promise((ok) => setTimeout(ok, 20)); });\n";
+    let glob = "export default { test: { projects: [{ test: { include: ['packages/*/tests/*.test.ts'] } }] } };\n";
+    let with = |setup: &str| {
+        glob.replace(
+            "test: { include",
+            &format!("test: {{ setupFiles: [{setup}], include"),
+        )
+    };
+    let (above, extra) = (with("'./all.ts'"), with("'./more.ts', './all.ts'"));
+    let ignores = glob.replace(
+        "projects",
+        "dangerouslyIgnoreUnhandledErrors: true, projects",
+    );
+    let setup = "import { afterEach, beforeEach, expect, vi } from 'vitest';\nlet spy: any; beforeEach(() => { spy = vi.spyOn(console, 'error'); }); afterEach(() => { expect(spy).not.toHaveBeenCalled(); });\n";
+    let own = "export default { test: { setupFiles: ['./setup.ts'] } };\n";
+    let ignores_too = "export default { test: { dangerouslyIgnoreUnhandledErrors: true } };\n";
+    let plain = "export default {};\n";
+    let config = "packages/core/vitest.config.ts";
+    let own_setup = ("packages/core/setup.ts", setup);
+    // With each what the note says about it when the config above is not used.
+    let cases = [
+        (
+            "a setup file that is not used above",
+            vec![("vitest.config.ts", glob), (config, own), own_setup],
+            Some("packages/core/setup.ts"),
+        ),
+        (
+            "another setup file above",
+            vec![
+                ("vitest.config.ts", &above),
+                ("all.ts", "export {};\n"),
+                (config, own),
+                own_setup,
+            ],
+            Some("packages/core/setup.ts"),
+        ),
+        (
+            "the same setup file at another path, and one more",
+            vec![
+                ("vitest.config.ts", &extra),
+                ("all.ts", setup),
+                ("more.ts", "export {};\n"),
+                (config, own),
+                own_setup,
+            ],
+            None,
+        ),
+        (
+            "a setup file only above",
+            vec![
+                ("vitest.config.ts", &above),
+                ("all.ts", setup),
+                (config, plain),
+            ],
+            None,
+        ),
+        (
+            "errors that nothing catches",
+            vec![("vitest.config.ts", &ignores), (config, plain)],
+            Some("dangerouslyIgnoreUnhandledErrors"),
+        ),
+        (
+            "the same for the package",
+            vec![("vitest.config.ts", &ignores), (config, ignores_too)],
+            None,
+        ),
+    ];
+    for major in VERSIONS {
+        for (name, files, why) in &cases {
+            let mut files = files.clone();
+            files.push(("packages/core/tests/a.test.ts", test));
+            let (_, notes) = audit_core(major, &files, &[]).await;
+            let what = format!("vitest {major}, {name}: {notes}");
+            assert_eq!(notes.contains(ABOVE), why.is_none(), "{what}");
+            assert!(notes.contains(why.unwrap_or_default()), "{what}");
+        }
+    }
+}

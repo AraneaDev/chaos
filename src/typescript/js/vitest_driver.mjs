@@ -423,6 +423,18 @@ async function setUpOthers(specs) {
   }
 }
 
+// What fails a test besides the test itself, for the choice between two configs.
+function checks() {
+  const digest = (file) =>
+    existsSync(file) ? createHash("sha256").update(readFileSync(file)).digest("hex") : "";
+  const setups = vitest.projects.flatMap(({ name, config }) =>
+    config.setupFiles
+      .map((file) => path.resolve(config.root, file))
+      .map((file) => ({ project: name, file, digest: digest(file) })),
+  );
+  return { setups, ignores_unhandled: vitest.config.dangerouslyIgnoreUnhandledErrors === true };
+}
+
 // Runs these files. `files` says which tests of each, with the key of the file, and is not there
 // in a first run. With `doubtful`, a file that gives no record is lost, and that is no error.
 async function run(specs, { active, loading, bail, files, doubtful, last }) {
@@ -611,7 +623,10 @@ serve(open, {
   tear_down: () => lastErrors(tearDown),
   list,
   lists,
-  first: (first) => firstRun(first, { name: "vitest", run: runFiles, hasSetup }),
+  first: async (first) => {
+    const result = await firstRun(first, { name: "vitest", run: runFiles, hasSetup });
+    return { ...result, checks: checks() };
+  },
   extra: (one) => runFiles([one], { active: 0, loading: false, bail: 0, doubtful: true }),
   run: runJob,
   close: () => vitest?.close(),

@@ -8,7 +8,9 @@ use super::{Context, Work};
 use crate::schedule::Failure;
 use crate::schedule::bounds::Halt;
 use crate::typescript::runner::Runner;
-use crate::typescript::session::{FirstRun, SessionError, State, TestFile, TestId, TestResult};
+use crate::typescript::session::{
+    FileId, FirstRun, SessionError, SetupFile, State, TestFile, TestId, TestResult,
+};
 use crate::typescript::workspace::is_part;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -329,6 +331,10 @@ fn difference(own: &FirstRun, there: &[FirstRun]) -> Option<String> {
         ));
     }
 
+    if let Some(why) = checks_less(own, there, &files, &open) {
+        return Some(why);
+    }
+
     // Files that share a process reach things for each other.
     let shares = |file: &Path| {
         let all = there.iter().flat_map(|run| &run.files).chain(&own.files);
@@ -357,6 +363,58 @@ fn difference(own: &FirstRun, there: &[FirstRun]) -> Option<String> {
     let outside: HashSet<u32> = own.outside.ids.iter().copied().collect();
     (!outside.is_subset(&all_there)).then(|| {
         "the config of the package or its global setup reaches code that is not reached there"
+            .to_string()
+    })
+}
+
+/// Why tests that pass in both can notice less in `there`: these test files have no setup file
+/// there that `own` gives them, or errors that nothing catches do not count. A setup file is known
+/// by its text, since the config above can have a copy of it somewhere else.
+fn checks_less(
+    own: &FirstRun,
+    there: &[FirstRun],
+    files: &BTreeSet<&Path>,
+    open: &[&Path],
+) -> Option<String> {
+    let counts = |id: &&FileId| {
+        let file = id.file.as_path();
+        files.contains(file) || open.contains(&file)
+    };
+    let setups = |run: &'_ FirstRun, project: &str| -> Vec<SetupFile> {
+        let all = run.checks.setups.iter();
+        all.filter(|setup| setup.project == project)
+            .cloned()
+            .collect()
+    };
+    let mut gone = BTreeSet::new();
+    for id in own.ran.iter().filter(counts) {
+        let mut least: Option<Vec<SetupFile>> = None;
+        for run in there {
+            for same in run.ran.iter().filter(|one| one.file == id.file) {
+                let has = setups(run, &same.project);
+                let mut lost = setups(own, &id.project);
+                lost.retain(|setup| !has.iter().any(|one| one.digest == setup.digest));
+                if least.as_ref().is_none_or(|least| lost.len() < least.len()) {
+                    least = Some(lost);
+                }
+            }
+        }
+        let names = least.into_iter().flatten().map(|setup| setup.file);
+        gone.extend(names.map(|file| file.display().to_string()));
+    }
+    if !gone.is_empty() {
+        let gone: Vec<String> = gone.into_iter().collect();
+        return Some(format!(
+            "the tests of the package do not get this setup file there, which can make them \
+             fail: {}",
+            listed(&gone)
+        ));
+    }
+    let ignores = there.iter().any(|run| run.checks.ignores_unhandled);
+    let has_tests = own.ran.iter().any(|id| counts(&id));
+    (ignores && !own.checks.ignores_unhandled && has_tests).then(|| {
+        "errors that nothing catches do not count there, because it sets \
+         `dangerouslyIgnoreUnhandledErrors`"
             .to_string()
     })
 }

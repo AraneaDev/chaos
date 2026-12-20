@@ -29,7 +29,8 @@ mod wire;
 
 pub use files::{Share, TestFiles};
 pub use results::{
-    Failure, FileId, FirstRun, JobResult, Outside, Plan, State, TestFile, TestId, TestResult,
+    Failure, FileId, FirstRun, JobResult, Outside, Plan, SetupFile, State, TestFile, TestId,
+    TestResult,
 };
 
 use crate::limits::Process;
@@ -471,6 +472,7 @@ impl Session {
         for path in (first.others.iter_mut())
             .chain(first.failed_files.iter_mut().map(|(file, _)| file))
             .chain(&mut first.late_files)
+            .chain(first.checks.setups.iter_mut().map(|setup| &mut setup.file))
         {
             launch.name_file(path);
         }
