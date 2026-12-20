@@ -28,28 +28,32 @@ chaos audit <file> --list [--lines 10-40] [--strings | --no-strings] [--json]
 - `--max-survivors N` shows at most N places with survivors. The rest are counted. Changes of one kind at one place that survived are one entry.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
 - `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit. Nothing is copied and no test runs. It also reads TypeScript and JavaScript files, see below. With `--json` each mutant has the bytes of the file it replaces and what is written there. For TypeScript and JavaScript that text has no brackets around the whole, and an expression can need them once it stands in the file: `b && c` in `a || b && c` becomes `b ?? c`, which is only valid as `(b ?? c)`. Also, the places that were skipped or left out have their reason.
-- `--json` prints the same numbers as structured output, with the changes of an entry in `replacements`. It also lists the mutants that no test reaches (`not_reached_mutants`, with line, function, mutator and the change), which the text only counts.
+- `--json` prints the same numbers as structured output, with the changes of an entry in `replacements` and the number of each in `numbers`. It also lists the mutants that no test reaches (`not_reached_mutants`, with number, line, function, mutator and the change), which the text only counts.
 
 Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends. The processes of vitest and jest end within a few seconds. The copy stays until the next audit.
+
+Every audit is saved as a run. The first line of the report ends with its id, and `#17` behind a change is the number of that change in the run. The JSON has the id in `run`.
 
 Example, on a small project:
 
 ```text
 $ chaos audit price.py
-price.py   score 86   38 mutants   2s
+price.py   score 86   38 mutants   2s   run 7f3a2c
 33 caught, 0 timed out, 5 survived, 0 not reached by any test
 String mutations are off.
 Used 1 test file.
 
 Survived, worst first (3 of 3 places):
- line 6  discount   boundary     amount > 100  ->  amount >= 100
+ line 6  discount   boundary     amount > 100  ->  amount >= 100   #17
           No test notices what happens exactly on this limit.
- line 2  total      arithmetic   a + b  ->  a | b
-                                        ->  a ^ b
+ line 2  total      arithmetic   a + b  ->  a | b   #10
+                                        ->  a ^ b   #12
           No test tells the result of this calculation from the changed one.
- line 6  discount   number       100  ->  100 + 1
-                                      ->  100 - 1
+ line 6  discount   number       100  ->  100 + 1   #22
+                                      ->  100 - 1   #23
           No test tells this number from the changed one.
+
+After adding tests: verify 7f3a2c
 ```
 
 This is what each outcome means:
@@ -296,6 +300,7 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - A TypeScript or JavaScript project with a global setup, or with a test that always fails, can take several times longer to audit, because many changes then get a new session of the runner.
 - In a vitest workspace, tests are compared by name to choose the config. A test whose name is another one each time, with a random part or a full path, counts as lost there, and then the config of the package is used. Of two cases of `test.each` whose names only differ in digits, one can stand in for another that is lost. The same test on random data can make the choice differ between two audits. When the system stops the process that loads the config above, that config is not used, and the report says so. Set `runner_config` in such a project.
 - The copies live in `$XDG_CACHE_HOME/chaos/sandboxes`, else `~/.cache/chaos/sandboxes`, and are deleted at the end. Every worker has its own copy, so a 1 GB project with four workers needs about 4 GB there, less on a file system that shares blocks between copies. Chaos makes no extra copies once less than 512 MB would be left.
+- Runs are saved in `chaos/runs` in the same cache folder, readable only by you. They hold pieces of the audited code and the names of tests. The newest 200 are kept. When a run cannot be saved, or when the time is up before Chaos has looked at the whole file, the report has no id and says why. A file without anything to change has no run either.
 - A Unix socket path is limited to about 100 bytes, and the sockets live in that cache folder. When its path is too long, Chaos says so: set `XDG_CACHE_HOME` to a shorter folder.
 - A mutant that takes far longer than usual counts as timed out. On Linux, time in which other programs kept it from running does not count, up to 60 seconds. On macOS it does count, so leave the machine some room there.
 - On macOS, some processes that tests start can escape being stopped.

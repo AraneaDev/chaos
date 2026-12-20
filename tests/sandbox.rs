@@ -600,8 +600,11 @@ fn does_not_copy_itself_when_the_cache_lies_inside_the_project() {
     let project = w.default_project();
     let inside = w.repo().join("home/.cache");
     let first = Sandbox::create_in(&project, &[], &inside).unwrap();
+    // Another audit can write its run there while this copies.
+    w.write("repo/home/.cache/chaos/runs/7f3a2c.json", "{}");
     let second = Sandbox::create_in(&project, &[], &inside).unwrap();
     assert!(!second.root().join("home/.cache/chaos/sandboxes").exists());
+    assert!(!second.root().join("home/.cache/chaos/runs").exists());
     assert!(second.root().join("pkg/mod.py").exists());
     drop(first);
 }

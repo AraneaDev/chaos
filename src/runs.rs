@@ -1,0 +1,573 @@
+//! The results of earlier audits, one file for each, so that a later command can use them.
+//!
+//! ```text
+//! <cache>/chaos/runs/<id>.json     mode 0600, in a folder of 0700
+//! ```
+
+use crate::audit::AuditError;
+use crate::identity::MutantKey;
+use crate::mutant::{Mutant, Outcome};
+use crate::python::instrument::LeftOut;
+use crate::sandbox::{RUNS_DIR, cache_folder, own_folder, random_u32};
+use crate::schedule::Results;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Of the files that this Chaos writes. Another one can mean something else with the same words.
+pub const VERSION: u32 = 1;
+const KEPT: usize = 200;
+/// What an audit that was killed while it saved has left can go after this long.
+const ABANDONED: Duration = Duration::from_secs(60 * 60);
+const UNFINISHED: &str = ".new-";
+
+/// 6 to 12 hex digits. It is part of a path, so nothing else can be one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct RunId(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is not the id of a run, which has 6 to 12 of the digits 0-9 and a-f")]
+pub struct NotARunId(String);
+
+impl FromStr for RunId {
+    type Err = NotARunId;
+
+    fn from_str(text: &str) -> Result<RunId, NotARunId> {
+        if !(6..=12).contains(&text.len()) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(NotARunId(text.to_string()));
+        }
+        Ok(RunId(text.to_ascii_lowercase()))
+    }
+}
+
+impl TryFrom<String> for RunId {
+    type Error = NotARunId;
+
+    fn try_from(text: String) -> Result<RunId, NotARunId> {
+        text.parse()
+    }
+}
+
+impl fmt::Display for RunId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedRun {
+    pub version: u32,
+    pub id: RunId,
+    /// In seconds since 1970.
+    pub saved_at: u64,
+    /// The project.
+    pub root: PathBuf,
+    /// The audited file, absolute.
+    pub file: PathBuf,
+    pub strings: bool,
+    /// The audit stopped before every result was in.
+    pub partial: bool,
+    /// The whole file was audited, with every result in.
+    pub complete: bool,
+    /// What the project was like, for using the results again.
+    pub fingerprint: Option<String>,
+    /// Those that the audit was to test, also when it could not.
+    pub mutants: Vec<SavedMutant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMutant {
+    /// As the report gives it.
+    pub number: u32,
+    pub key: MutantKey,
+    pub line: u32,
+    pub result: SavedResult,
+}
+
+/// An `Outcome` as it is in the report, where a mutant without a switch has one of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedResult {
+    Killed { test: String },
+    TimedOut,
+    Survived { tests_run: usize },
+    NotReached,
+    NotMeasured { reason: String },
+    NotRun { reason: String },
+    CouldNotBeSwitched { reason: String },
+}
+
+impl From<&Outcome> for SavedResult {
+    fn from(outcome: &Outcome) -> SavedResult {
+        match outcome {
+            Outcome::Killed { test } => SavedResult::Killed { test: test.clone() },
+            Outcome::TimedOut => SavedResult::TimedOut,
+            Outcome::Survived { tests_run } => SavedResult::Survived {
+                tests_run: *tests_run,
+            },
+            Outcome::NotReached => SavedResult::NotReached,
+            Outcome::NotMeasured { reason } => SavedResult::NotMeasured {
+                reason: (*reason).to_string(),
+            },
+            Outcome::NotRun { reason } => SavedResult::NotRun {
+                reason: (*reason).to_string(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    /// The cache folder cannot be used, with the reason.
+    #[error("{0}")]
+    Folder(String),
+    #[error("cannot write {}: {source}", .path.display())]
+    Write { path: PathBuf, source: io::Error },
+    #[error("there is no run {0}. Runs are kept for the last {KEPT} audits.")]
+    Unknown(RunId),
+    #[error("cannot read {}: {source}", .path.display())]
+    Read { path: PathBuf, source: io::Error },
+    #[error("the saved run {} is broken: {reason}", .path.display())]
+    Broken { path: PathBuf, reason: String },
+    #[error("{} was saved by another version of Chaos, in a format ({version}) that this one does not know", .path.display())]
+    Version { path: PathBuf, version: u32 },
+    #[error("{0}")]
+    Keys(#[from] Box<AuditError>),
+}
+
+/// What the report says about each of `mutants`, by their number.
+pub(crate) fn results_of(
+    mutants: &[Mutant],
+    results: &Results,
+    left_out: &[LeftOut],
+) -> HashMap<u32, SavedResult> {
+    let switchless: HashMap<u32, &str> = left_out.iter().map(|l| (l.id, l.reason)).collect();
+    let of = |mutant: &Mutant| {
+        let result = match switchless.get(&mutant.id) {
+            Some(reason) => SavedResult::CouldNotBeSwitched {
+                reason: (*reason).to_string(),
+            },
+            None => results.outcomes.get(&mutant.id)?.into(),
+        };
+        Some((mutant.id, result))
+    };
+    mutants.iter().filter_map(of).collect()
+}
+
+/// Since 1970.
+pub(crate) fn now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| since.as_secs())
+}
+
+/// An id that no saved run has.
+pub fn free_id() -> Result<RunId, RunError> {
+    free_id_in(&cache()?)
+}
+
+/// Writes the run, and removes the oldest ones.
+pub fn save(run: &SavedRun) -> Result<(), RunError> {
+    save_in(&cache()?, run)
+}
+
+pub fn load(id: &RunId) -> Result<SavedRun, RunError> {
+    load_in(&cache()?, id)
+}
+
+fn cache() -> Result<PathBuf, RunError> {
+    cache_folder().map_err(RunError::Folder)
+}
+
+fn folder_in(cache: &Path) -> Result<PathBuf, RunError> {
+    own_folder(cache, RUNS_DIR).map_err(RunError::Folder)
+}
+
+fn path_in(folder: &Path, id: &RunId) -> PathBuf {
+    folder.join(format!("{id}.json"))
+}
+
+fn free_id_in(cache: &Path) -> Result<RunId, RunError> {
+    let folder = folder_in(cache)?;
+    let is_free = |id: &RunId| fs::symlink_metadata(path_in(&folder, id)).is_err();
+    let mut short = (0..20).map(|_| RunId(format!("{:06x}", random_u32() >> 8)));
+    let long = || RunId(format!("{:08x}{:04x}", random_u32(), random_u32() >> 16));
+    Ok(short.find(is_free).unwrap_or_else(long))
+}
+
+fn save_in(cache: &Path, run: &SavedRun) -> Result<(), RunError> {
+    let folder = folder_in(cache)?;
+    let path = path_in(&folder, &run.id);
+    let failed = |source: io::Error| RunError::Write {
+        path: path.clone(),
+        source,
+    };
+    let text = serde_json::to_vec(run).map_err(|e| failed(e.into()))?;
+    // Whoever reads the run sees all of it or none, also when two audits save at once.
+    let name = format!("{UNFINISHED}{}-{:08x}", std::process::id(), random_u32());
+    let unfinished = folder.join(name);
+    let written = write_new(&unfinished, &text).and_then(|()| fs::rename(&unfinished, &path));
+    if let Err(error) = written {
+        let _ = fs::remove_file(&unfinished);
+        return Err(failed(error));
+    }
+    clear(&folder, &path);
+    Ok(())
+}
+
+fn write_new(path: &Path, text: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    file.write_all(text)?;
+    // Some file systems only tell here that the disk is full.
+    file.sync_all()
+}
+
+/// Removes all but the newest runs, and never `saved`. Another process can do the same at this
+/// moment, and what cannot be removed now goes another time, so nothing here is an error.
+fn clear(folder: &Path, saved: &Path) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    let mut runs: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(changed) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        let path = entry.path();
+        if name.starts_with(UNFINISHED) {
+            if changed.elapsed().is_ok_and(|age| age > ABANDONED) {
+                let _ = fs::remove_file(path);
+            }
+        } else if path != saved
+            && (name.strip_suffix(".json")).is_some_and(|id| id.parse::<RunId>().is_ok())
+        {
+            runs.push((changed, path));
+        }
+    }
+    runs.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, path) in runs.iter().skip(KEPT - 1) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn load_in(cache: &Path, id: &RunId) -> Result<SavedRun, RunError> {
+    // Reading makes no folder.
+    if !cache.join("chaos").join(RUNS_DIR).exists() {
+        return Err(RunError::Unknown(id.clone()));
+    }
+    let path = path_in(&folder_in(cache)?, id);
+    let text = match read(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(RunError::Unknown(id.clone()));
+        }
+        Err(source) => return Err(RunError::Read { path, source }),
+    };
+    let broken = |reason: String| RunError::Broken {
+        path: path.clone(),
+        reason,
+    };
+    // Before the rest, which can look different in another version.
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    let Version { version } = serde_json::from_slice(&text).map_err(|e| broken(e.to_string()))?;
+    if version != VERSION {
+        return Err(RunError::Version { path, version });
+    }
+    let run: SavedRun = serde_json::from_slice(&text).map_err(|e| broken(e.to_string()))?;
+    if run.id != *id {
+        return Err(broken(format!("it is run {}", run.id)));
+    }
+    Ok(run)
+}
+
+fn read(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        // Not through a link, and without waiting for whoever is at the other end of a pipe.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("it is not a regular file"));
+    }
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)?;
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mutant::Mutator;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    fn id(text: &str) -> RunId {
+        text.parse().unwrap()
+    }
+
+    fn run(name: &str) -> SavedRun {
+        let results = [
+            SavedResult::Killed {
+                test: "tests/a.py::test_é".into(),
+            },
+            SavedResult::TimedOut,
+            SavedResult::Survived { tests_run: 3 },
+            SavedResult::NotReached,
+            SavedResult::NotMeasured { reason: "a".into() },
+            SavedResult::NotRun { reason: "b".into() },
+            SavedResult::CouldNotBeSwitched { reason: "c".into() },
+        ];
+        let mutants = results.into_iter().zip(1..).map(|(result, number)| {
+            let key = MutantKey {
+                function: "Cart.total".into(),
+                statement: "x=\"a b\"+c".into(),
+                mutator: Mutator::Arithmetic,
+                original: "\"a b\"+c".into(),
+                replacement: "\"a b\"-c".into(),
+                occurrence: number,
+                of: 7,
+            };
+            SavedMutant {
+                number,
+                key,
+                line: 12,
+                result,
+            }
+        });
+        SavedRun {
+            version: VERSION,
+            id: id(name),
+            saved_at: 1_766_240_000,
+            root: "/p".into(),
+            file: "/p/src/a.py".into(),
+            strings: true,
+            partial: false,
+            complete: true,
+            fingerprint: None,
+            mutants: mutants.collect(),
+        }
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let entries = fs::read_dir(folder).unwrap();
+        let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<String> = names.collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_run_comes_back_as_it_was_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("new/cache");
+        let saved = run("7f3a2c");
+        save_in(&cache, &saved).unwrap();
+        assert_eq!(load_in(&cache, &saved.id).unwrap(), saved);
+        let folder = cache.join("chaos/runs");
+        assert_eq!(names(&folder), ["7f3a2c.json"], "nothing else stays");
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+        assert_eq!(mode(&folder), 0o700);
+        assert_eq!(mode(&folder.join("7f3a2c.json")), 0o600);
+        // Saved again, it takes the place of the first.
+        let again = SavedRun {
+            partial: true,
+            ..saved
+        };
+        save_in(&cache, &again).unwrap();
+        assert_eq!(load_in(&cache, &again.id).unwrap(), again);
+    }
+
+    #[test]
+    fn an_id_that_is_no_hex_is_refused() {
+        let long = "1".repeat(13);
+        for text in [
+            "../x",
+            "",
+            &long,
+            "12345",
+            "7f3a2g",
+            "/7f3a2",
+            "7f3a2c/",
+            " 7f3a2c",
+            "７f3a2c",
+            "7f3a2c\0",
+            "../../7f3a2c",
+        ] {
+            let error = text.parse::<RunId>().unwrap_err().to_string();
+            assert!(error.contains("is not the id of a run"), "{error}");
+            let json = serde_json::to_string(text).unwrap();
+            assert!(serde_json::from_str::<RunId>(&json).is_err(), "{text}");
+        }
+        assert_eq!(id("7F3A2C").to_string(), "7f3a2c");
+        assert_eq!(id("0123456789ab").to_string(), "0123456789ab");
+    }
+
+    #[test]
+    fn a_new_id_is_one_that_is_free() {
+        let tmp = tempfile::tempdir().unwrap();
+        let new = free_id_in(tmp.path()).unwrap();
+        assert_eq!(new.to_string().parse(), Ok(new.clone()));
+        assert_eq!(new.to_string().len(), 6);
+        assert_ne!(free_id_in(tmp.path()).unwrap(), new);
+    }
+
+    #[test]
+    fn the_oldest_runs_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("chaos/runs");
+        let name = |n: usize| format!("{n:06x}");
+        let age = |file: &str, seconds: u64| {
+            let file = fs::File::options().write(true).open(folder.join(file));
+            let at = SystemTime::now() - Duration::from_secs(seconds);
+            file.unwrap().set_modified(at).unwrap();
+        };
+        for n in 1..=KEPT {
+            save_in(tmp.path(), &run(&name(n))).unwrap();
+        }
+        // Not in the order of their names.
+        for n in 1..=KEPT {
+            age(&format!("{}.json", name(n)), 1000 - n as u64);
+        }
+        age(&format!("{}.json", name(90)), 5000);
+        fs::write(folder.join("notes.json"), "").unwrap();
+        age("notes.json", 9000);
+        fs::write(folder.join(".new-1-2"), "").unwrap();
+        fs::write(folder.join(".new-3-4"), "").unwrap();
+        age(".new-3-4", 7200);
+
+        save_in(tmp.path(), &run(&name(201))).unwrap();
+        let left = names(&folder);
+        let runs = left.iter().filter(|name| name.len() == 11).count();
+        assert_eq!(runs, 200);
+        let gone = load_in(tmp.path(), &id(&name(90))).unwrap_err();
+        assert!(matches!(gone, RunError::Unknown(_)), "{gone}");
+        assert!(load_in(tmp.path(), &id(&name(1))).is_ok());
+        assert!(load_in(tmp.path(), &id(&name(201))).is_ok());
+        // Only what is certainly a run goes, and what no process can still be writing.
+        assert!(left.contains(&"notes.json".to_string()));
+        assert!(left.contains(&".new-1-2".to_string()));
+        assert!(!left.contains(&".new-3-4".to_string()));
+    }
+
+    #[test]
+    fn two_that_save_at_the_same_time_do_not_damage_each_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                scope.spawn(move || {
+                    for n in 0..80 {
+                        save_in(cache, &run(&format!("{thread}{n:05x}"))).unwrap();
+                        save_in(cache, &run("ffffff")).unwrap();
+                        // The same one is written by all, and always whole.
+                        assert_eq!(load_in(cache, &id("ffffff")).unwrap(), run("ffffff"));
+                    }
+                });
+            }
+        });
+        save_in(cache, &run("eeeeee")).unwrap();
+        let left = names(&cache.join("chaos/runs"));
+        assert_eq!(left.len(), KEPT);
+        assert!(left.iter().all(|name| name.ends_with(".json")), "{left:?}");
+    }
+
+    #[test]
+    fn a_broken_run_file_is_an_error_that_names_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        save_in(tmp.path(), &run("7f3a2c")).unwrap();
+        let path = tmp.path().join("chaos/runs/7f3a2c.json");
+        let whole = fs::read_to_string(&path).unwrap();
+        let error = || load_in(tmp.path(), &id("7f3a2c")).unwrap_err().to_string();
+        for text in [
+            "",
+            "{}",
+            "[1]",
+            &whole[..whole.len() / 2],
+            &whole.replace("7f3a2c", "../../x"),
+            &whole.replace("7f3a2c", "aaaaaa"),
+            &whole.replace("timed_out", "eaten"),
+        ] {
+            fs::write(&path, text).unwrap();
+            let error = error();
+            assert!(error.contains("7f3a2c.json is broken"), "{error}");
+        }
+        // Of a later version nothing else has to be as it is now.
+        fs::write(&path, r#"{"version": 2, "id": 7}"#).unwrap();
+        let text = error();
+        assert!(text.contains("7f3a2c.json"), "{text}");
+        assert!(text.contains("another version of Chaos"), "{text}");
+        // A link is not followed.
+        fs::write(tmp.path().join("elsewhere"), &whole).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(tmp.path().join("elsewhere"), &path).unwrap();
+        assert!(error().contains("cannot read"), "{}", error());
+        // And saving does not write through it.
+        save_in(tmp.path(), &run("7f3a2c")).unwrap();
+        assert!(fs::symlink_metadata(&path).unwrap().is_file());
+        let untouched = fs::read_to_string(tmp.path().join("elsewhere")).unwrap();
+        assert_eq!(untouched, whole);
+    }
+
+    #[test]
+    fn an_unknown_run_says_that_runs_are_kept_for_the_last_200_audits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let expected = "there is no run abcdef. Runs are kept for the last 200 audits.";
+        let error = || load_in(tmp.path(), &id("abcdef")).unwrap_err().to_string();
+        assert_eq!(error(), expected);
+        assert!(names(tmp.path()).is_empty(), "looking makes no folder");
+        save_in(tmp.path(), &run("7f3a2c")).unwrap();
+        assert_eq!(error(), expected);
+    }
+
+    #[test]
+    fn a_folder_of_runs_that_is_not_safe_is_not_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chaos = tmp.path().join("chaos");
+        let other = tmp.path().join("other");
+        fs::create_dir(&chaos).unwrap();
+        fs::create_dir(&other).unwrap();
+        symlink(&other, chaos.join("runs")).unwrap();
+        let error = save_in(tmp.path(), &run("7f3a2c")).unwrap_err();
+        assert!(error.to_string().contains("runs is a link"), "{error}");
+        assert!(load_in(tmp.path(), &id("7f3a2c")).is_err());
+        assert!(names(&other).is_empty());
+
+        let runs = chaos.join("runs");
+        fs::remove_file(&runs).unwrap();
+        fs::create_dir(&runs).unwrap();
+        fs::set_permissions(&runs, fs::Permissions::from_mode(0o777)).unwrap();
+        let error = save_in(tmp.path(), &run("7f3a2c")).unwrap_err();
+        assert!(
+            error.to_string().contains("written to by others"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_leaves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("chaos/runs");
+        save_in(tmp.path(), &run("7f3a2c")).unwrap();
+        // The last step cannot take the place of a folder.
+        fs::create_dir(folder.join("abcdef.json")).unwrap();
+        let error = save_in(tmp.path(), &run("abcdef")).unwrap_err().to_string();
+        assert!(error.contains("cannot write"), "{error}");
+        assert!(error.contains("abcdef.json"), "{error}");
+        assert_eq!(names(&folder), ["7f3a2c.json", "abcdef.json"]);
+    }
+}

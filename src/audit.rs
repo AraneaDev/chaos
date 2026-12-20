@@ -4,7 +4,7 @@
 
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::find::{FindError, FindOptions, Found};
-use crate::identity::Subset;
+use crate::identity::{Subset, keys};
 use crate::mutant::{Mutant, Skipped};
 use crate::project::{Language, Project, SetupError, locate, open_project};
 use crate::python::compiler::Compiler;
@@ -12,6 +12,7 @@ use crate::python::instrument::{DecodeError, LeftOut, decode_source, instrument,
 use crate::python::parse::NoStack;
 use crate::python::select::select_tests;
 use crate::report::{Facts, LineRange, Report};
+use crate::runs::{self, RunError, RunId, SavedMutant, SavedResult, SavedRun};
 use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, Results, test_mutants};
 use crate::typescript::runner::{Runner, find_runner};
@@ -311,6 +312,8 @@ async fn audit_located(
     })
     .await??;
     check(&stop)?;
+    // Then the replacements were not all looked at for brackets, so a key can be wrong.
+    let all_looked_at = Instant::now() < deadline;
 
     let shown = shown_name(&project.file, &project.root);
     let lines = request.lines.as_ref().map(|r| LineRange {
@@ -375,15 +378,39 @@ async fn audit_located(
             &left_out,
             began.elapsed().as_secs()
         ));
-        Ok::<Report, AuditError>(report)
+        let saved = runs::results_of(&read.chosen, &results, &left_out);
+        Ok::<_, AuditError>((report, saved))
     }
     .await;
     // Deleting a large copy takes a while, and must not hold up the runtime's thread.
     let left = blocking(move || sandbox.delete()).await?;
     match (outcome, left) {
-        (Ok(mut report), left) => {
+        (Ok((mut report, results)), left) => {
             report.sandbox_left_behind = left.map(|folder| folder.display().to_string());
             report.notes = notes.clone();
+            if all_looked_at {
+                let subset = request.subset();
+                let is_whole = subset.lines.is_none() && subset.only.is_none();
+                let run = NewRun {
+                    strings: settings.strings,
+                    partial: report.partial,
+                    complete: is_whole && !report.partial,
+                    read,
+                    results,
+                    language,
+                    root: project.root,
+                    file: project.file,
+                };
+                // The results are there, so whatever goes wrong here is no reason to lose them.
+                match blocking(move || run.save()).await {
+                    Ok(Ok(id)) => report.run = Some(id.to_string()),
+                    Ok(Err(error)) => report.notes.push(not_saved(&error)),
+                    Err(error) => report.notes.push(not_saved(&error)),
+                }
+            } else {
+                let why = "the time was up while Chaos still looked for changes";
+                report.notes.push(not_saved(&why));
+            }
             Ok(report)
         }
         (Err(error), Some(folder)) => Err(AuditError::CopyLeft {
@@ -391,6 +418,52 @@ async fn audit_located(
             folder,
         }),
         (Err(error), None) => Err(error),
+    }
+}
+
+fn not_saved(why: &dyn std::fmt::Display) -> String {
+    format!("This audit is not saved as a run: {why}")
+}
+
+/// What an audit has to save, before its mutants have keys.
+struct NewRun {
+    strings: bool,
+    partial: bool,
+    complete: bool,
+    read: Read,
+    results: HashMap<u32, SavedResult>,
+    language: Language,
+    root: PathBuf,
+    file: PathBuf,
+}
+
+impl NewRun {
+    fn save(mut self) -> Result<RunId, RunError> {
+        let Read { source, found, .. } = &self.read;
+        // Of all mutants, also when only some were tested: equal ones are counted.
+        let keys = keys(source, &self.file, self.language, &found.mutants).map_err(Box::new)?;
+        let mutants = (found.mutants.iter().zip(keys)).filter_map(|(mutant, key)| {
+            Some(SavedMutant {
+                number: mutant.id,
+                key,
+                line: mutant.line,
+                result: self.results.remove(&mutant.id)?,
+            })
+        });
+        let run = SavedRun {
+            version: runs::VERSION,
+            id: runs::free_id()?,
+            saved_at: runs::now(),
+            mutants: mutants.collect(),
+            root: self.root,
+            file: self.file,
+            strings: self.strings,
+            partial: self.partial,
+            complete: self.complete,
+            fingerprint: None,
+        };
+        runs::save(&run)?;
+        Ok(run.id)
     }
 }
 

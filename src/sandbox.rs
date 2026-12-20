@@ -130,17 +130,7 @@ impl Sandbox {
     /// Copies the project below `$XDG_CACHE_HOME`, else `~/.cache`. Blocking: the caller
     /// decides which thread it runs on.
     pub fn create(project: &Project, exclude: &[String]) -> Result<Sandbox, SetupError> {
-        let cache = cache_base_from(
-            std::env::var_os("XDG_CACHE_HOME"),
-            home_folder(),
-            passwd_home,
-        )
-        .ok_or_else(|| {
-            SetupError::SandboxProblem(
-                "there is no cache folder: neither XDG_CACHE_HOME nor a home folder is known"
-                    .to_string(),
-            )
-        })?;
+        let cache = cache_folder().map_err(SetupError::SandboxProblem)?;
         Sandbox::create_in(project, exclude, &cache)
     }
 
@@ -226,6 +216,7 @@ impl Sandbox {
             dest_root: &sandbox.copy,
             rules: &rules,
             sandboxes: &sandboxes,
+            runs: sandboxes.with_file_name(RUNS_DIR),
             node: is_node,
             made: Mutex::new(BTreeMap::new()),
             own_code: if is_node {
@@ -545,6 +536,17 @@ fn is_environment_folder(folder: &Path) -> bool {
     has("pyvenv.cfg") || (folder.file_name() == Some(OsStr::new("target")) && has("CACHEDIR.TAG"))
 }
 
+/// The folder in the cache that has a file for each saved run, see `runs.rs`.
+pub(crate) const RUNS_DIR: &str = "runs";
+
+/// Where Chaos keeps its own folder, `chaos`.
+pub(crate) fn cache_folder() -> Result<PathBuf, String> {
+    let xdg = std::env::var_os("XDG_CACHE_HOME");
+    cache_base_from(xdg, home_folder(), passwd_home).ok_or_else(|| {
+        "there is no cache folder: neither XDG_CACHE_HOME nor a home folder is known".to_string()
+    })
+}
+
 /// Where the cache lives: `XDG_CACHE_HOME`, else `.cache` in the home folder. A relative
 /// path from either is ignored, since it would depend on where Chaos was started.
 fn cache_base_from(
@@ -567,6 +569,8 @@ struct Copier<'a> {
     /// Where all sandboxes live. When it lies inside the project it is not copied, or a
     /// sandbox would hold a copy of itself.
     sandboxes: &'a Path,
+    /// The saved runs next to them, which other audits write to meanwhile.
+    runs: PathBuf,
     /// Whether the tests run in Node and need `node_modules`.
     node: bool,
     /// The real folders made for what `node_modules` leads to, by the place they stand for.
@@ -676,7 +680,8 @@ impl Copier<'_> {
                 continue;
             }
             let is_skipped = self.rules.skips_entry(&rel, &path, kind.is_dir());
-            if is_skipped || path == self.sandboxes || (self.node && packages::is_store(&rel)) {
+            let is_own = path == self.sandboxes || path == self.runs;
+            if is_skipped || is_own || (self.node && packages::is_store(&rel)) {
                 let is_history = [".git", ".hg"]
                     .iter()
                     .any(|name| entry.file_name() == *name);
@@ -928,26 +933,30 @@ fn clone_range(_input: &fs::File, _output: &fs::File) -> bool {
     false
 }
 
-/// `<cache>/chaos/sandboxes`, made owner-only and resolved to its real path. The two
-/// folders Chaos owns must be real folders of this user that nobody else can write to,
-/// since everything below them is deleted later. Links higher up are the user's own choice.
+/// `<cache>/chaos/sandboxes`.
 fn prepare_sandboxes_dir(cache: &Path) -> Result<PathBuf, SetupError> {
-    let problem = |text: String| SetupError::SandboxProblem(text);
+    own_folder(cache, "sandboxes").map_err(SetupError::SandboxProblem)
+}
+
+/// `<cache>/chaos/<name>`, made owner-only and resolved to its real path. The two folders
+/// Chaos owns must be real folders of this user that nobody else can write to, since
+/// what is below them is deleted later. Links higher up are the user's own choice.
+pub(crate) fn own_folder(cache: &Path, name: &str) -> Result<PathBuf, String> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(cache)
-        .map_err(|e| problem(format!("cannot create {}: {e}", cache.display())))?;
+        .map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
     let mut dir = cache.to_path_buf();
-    for name in ["chaos", "sandboxes"] {
-        dir.push(name);
+    for part in ["chaos", name] {
+        dir.push(part);
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(problem(format!("cannot create {}: {e}", dir.display()))),
+            Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
         }
-        let meta = fs::symlink_metadata(&dir)
-            .map_err(|e| problem(format!("cannot use {}: {e}", dir.display())))?;
+        let meta =
+            fs::symlink_metadata(&dir).map_err(|e| format!("cannot use {}: {e}", dir.display()))?;
         // SAFETY: no arguments, no failure.
         let me = unsafe { libc::getuid() };
         let reason = if meta.file_type().is_symlink() {
@@ -962,14 +971,14 @@ fn prepare_sandboxes_dir(cache: &Path) -> Result<PathBuf, SetupError> {
             None
         };
         if let Some(reason) = reason {
-            return Err(problem(format!(
-                "{} {reason}, so Chaos does not keep sandboxes in it. Fix it, or set XDG_CACHE_HOME to another folder.",
+            return Err(format!(
+                "{} {reason}, so Chaos does not keep {name} in it. Fix it, or set XDG_CACHE_HOME to another folder.",
                 dir.display()
-            )));
+            ));
         }
     }
     dir.canonicalize()
-        .map_err(|e| problem(format!("cannot use {}: {e}", dir.display())))
+        .map_err(|e| format!("cannot use {}: {e}", dir.display()))
 }
 
 /// A new sandbox folder with its lock file, locked. The lock is taken before anyone else
@@ -1026,7 +1035,7 @@ fn make_unique_folder(sandboxes: &Path) -> Result<(PathBuf, fs::File), SetupErro
     )))
 }
 
-fn random_u32() -> u32 {
+pub(crate) fn random_u32() -> u32 {
     use std::io::Read;
     let mut bytes = [0u8; 4];
     if fs::File::open("/dev/urandom")

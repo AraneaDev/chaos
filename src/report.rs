@@ -222,6 +222,9 @@ pub fn score(outcomes: &[Outcome]) -> Option<u8> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Report {
+    /// The id under which this audit is saved, for checking it again. Absent when there was nothing
+    /// to change or when it could not be saved, and then a note says why.
+    pub run: Option<String>,
     /// Relative to the project folder.
     pub file: String,
     /// Absent when nothing could be scored.
@@ -317,12 +320,16 @@ pub struct Survivor {
     pub original: String,
     /// One for each mutant that survived here.
     pub replacements: Vec<String>,
+    /// For each of `replacements` its number in `run`.
+    pub numbers: Vec<u32>,
     /// What the tests do not notice. Fewer than `replacements` when changes share a hint.
     pub hints: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Unreached {
+    /// Its number in `run`.
+    pub number: u32,
     pub line: u32,
     pub function: String,
     pub mutator: Mutator,
@@ -411,6 +418,7 @@ impl Report {
         let not_reached_mutants = unreached
             .iter()
             .map(|m| Unreached {
+                number: m.id,
                 line: m.line,
                 function: m.function.clone(),
                 mutator: m.mutator,
@@ -424,6 +432,7 @@ impl Report {
             .any(|o| matches!(o, Outcome::NotRun { reason } if *reason == reason::TIME_UP))
             || results.is_some_and(|r| r.partial && not_scored.not_run == 0);
         Report {
+            run: None,
             file: facts.file.clone(),
             score: score(&all),
             mutants: outcomes.len() + facts.skipped.len(),
@@ -461,9 +470,10 @@ impl Report {
         let score = self
             .score
             .map_or_else(|| "no score".to_string(), |s| format!("score {s}"));
+        let run = (self.run.as_ref()).map_or_else(String::new, |id| format!("   run {id}"));
         let _ = writeln!(
             out,
-            "{}   {score}   {} mutants   {}s",
+            "{}   {score}   {} mutants   {}s{run}",
             self.file, self.mutants, self.seconds
         );
         // The tests of other packages and those in a browser never run for TypeScript.
@@ -489,6 +499,11 @@ impl Report {
         }
         self.extra_lines(&mut out);
         self.survivor_lines(&mut out);
+        if let Some(id) = &self.run
+            && self.survived + self.not_reached > 0
+        {
+            let _ = writeln!(out, "\nAfter adding tests: verify {id}");
+        }
         out
     }
 
@@ -659,9 +674,15 @@ impl Report {
             );
             // The first change stands behind the original, the others below it.
             let below = " ".repeat(start.chars().count());
-            for (index, replacement) in s.replacements.iter().enumerate() {
+            for (index, (replacement, number)) in s.replacements.iter().zip(&s.numbers).enumerate()
+            {
                 let before = if index == 0 { &start } else { &below };
-                let _ = writeln!(out, "{before}  ->  {replacement}");
+                let _ = write!(out, "{before}  ->  {replacement}");
+                // Without a run there is nothing to use the number for.
+                if self.run.is_some() {
+                    let _ = write!(out, "   #{number}");
+                }
+                out.push('\n');
             }
             for hint in &s.hints {
                 let _ = writeln!(out, "          {hint}");
@@ -689,6 +710,7 @@ fn entries(mut missed: Vec<&Mutant>, language: Language) -> Vec<Survivor> {
                 mutator: here[0].mutator,
                 original: here[0].original.clone(),
                 replacements: here.iter().map(|m| m.replacement.clone()).collect(),
+                numbers: here.iter().map(|m| m.id).collect(),
                 hints,
             }
         })
@@ -847,6 +869,7 @@ mod tests {
             mutator,
             original: original.into(),
             replacements: vec![replacement.into()],
+            numbers: vec![line],
             hints: vec![hint(mutator).into()],
         }
     }
@@ -1108,6 +1131,7 @@ mod tests {
 
     fn full() -> Report {
         Report {
+            run: Some("7f3a2c".into()),
             file: "src/pricing.py".into(),
             score: Some(78),
             mutants: 62,
@@ -1223,22 +1247,23 @@ mod tests {
         report.survivors_hidden = 0;
         let mut expected = String::from(
             "\
-src/pricing.py   score 78   62 mutants   21s
+src/pricing.py   score 78   62 mutants   21s   run 7f3a2c
 41 caught, 2 timed out, 10 survived, 2 not reached by any test
 7 not scored: 7 could not be switched. String mutations are off.
 Used 3 test files. 12 more can load this file and were not used.
 
 Survived, worst first (10 of 10 places):
- line 42  apply_discount   boundary   total > 100  ->  total >= 100
+ line 42  apply_discount   boundary   total > 100  ->  total >= 100   #42
           No test notices what happens exactly on this limit.
 ",
         );
         for line in 50..59 {
             expected.push_str(&format!(
-                " line {line}  apply_discount   number     1  ->  2\n          {}\n",
+                " line {line}  apply_discount   number     1  ->  2   #{line}\n          {}\n",
                 hint(Mutator::Number)
             ));
         }
+        expected.push_str("\nAfter adding tests: verify 7f3a2c\n");
         assert_eq!(report.text(), expected);
     }
 

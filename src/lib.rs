@@ -9,6 +9,7 @@ pub mod mutant;
 pub mod project;
 pub mod python;
 pub mod report;
+pub mod runs;
 pub mod sandbox;
 pub mod schedule;
 pub mod stack;

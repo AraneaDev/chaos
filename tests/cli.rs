@@ -47,6 +47,144 @@ fn failing_tests_exit_1_and_name_them() {
     assert_eq!(project.sandboxes(), 0);
 }
 
+/// The id of the run that the first line ends in.
+fn run_of(text: &str) -> &str {
+    let first = text.lines().next().unwrap();
+    first.rsplit_once("   run ").expect(first).1
+}
+
+fn saved_run(project: &Project, id: &str) -> serde_json::Value {
+    let file = project.base().join(format!(".cache/chaos/runs/{id}.json"));
+    serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
+}
+
+#[test]
+fn the_text_names_the_run_and_the_number_of_each_change() {
+    let project = Project::priced();
+    let (code, out, err) = run(&project, &["audit", "price.py"]);
+    assert_eq!(code, 0, "{err}");
+    let id = run_of(&out);
+    assert_eq!(id.len(), 6, "{out}");
+    assert!(
+        out.ends_with(&format!("\n\nAfter adding tests: verify {id}\n")),
+        "{out}"
+    );
+    // The number in the text is that of the same change in the run.
+    let saved = saved_run(&project, id);
+    let mut seen = 0;
+    for line in out.lines().filter(|line| line.contains("  ->  ")) {
+        let (change, number) = line.rsplit_once("   #").expect(line);
+        let number: u64 = number.parse().unwrap();
+        let mutants = saved["mutants"].as_array().unwrap();
+        let mutant = (mutants.iter().find(|m| m["number"] == number)).unwrap();
+        assert!(mutant["result"]["survived"].is_object(), "{mutant}");
+        let replacement = mutant["key"]["replacement"].as_str().unwrap();
+        let (change, replacement) = (change.replace(' ', ""), replacement.replace(' ', ""));
+        assert!(
+            change.ends_with(&format!("->{replacement}")),
+            "{line}: {mutant}"
+        );
+        seen += 1;
+    }
+    assert!(seen > 1, "{out}");
+}
+
+#[test]
+fn the_saved_run_says_what_the_report_says() {
+    let project = Project::priced();
+    project.write("lonely.py", "def twice(a):\n    return a * 2\n");
+    for (args, complete) in [
+        (&["audit", "price.py", "--json"][..], true),
+        (&["audit", "price.py", "--json", "--lines", "6"], false),
+        (&["audit", "lonely.py", "--json"], true),
+    ] {
+        let (code, json, err) = run(&project, args);
+        assert_eq!(code, 0, "{err}");
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let saved = saved_run(&project, json["run"].as_str().unwrap());
+        assert_eq!(saved["id"], json["run"]);
+        assert_eq!(saved["root"], project.repo.display().to_string());
+        let file = project.repo.join(args[1]).display().to_string();
+        assert_eq!(saved["file"], file);
+        assert_eq!(saved["complete"], complete, "{args:?}");
+        assert_eq!(saved["partial"], json["partial"]);
+        assert_eq!(saved["strings"], json["strings"]);
+        let mutants = saved["mutants"].as_array().unwrap();
+        let numbers_of = |kind: &str| -> Vec<u64> {
+            let of_kind = mutants
+                .iter()
+                .filter(|m| m["result"] == kind || m["result"].get(kind).is_some());
+            of_kind.map(|m| m["number"].as_u64().unwrap()).collect()
+        };
+        for (kind, count) in [
+            ("killed", "killed"),
+            ("timed_out", "timed_out"),
+            ("survived", "survived"),
+            ("not_reached", "not_reached"),
+        ] {
+            let listed = numbers_of(kind).len();
+            assert_eq!(json[count], listed, "{kind} of {args:?}");
+        }
+        assert_eq!(json["mutants"], mutants.len(), "nothing is skipped here");
+        // The same numbers for the same changes.
+        let survivors = json["survivors"].as_array().unwrap();
+        let mut shown: Vec<u64> = Vec::new();
+        for survivor in survivors {
+            let numbers = survivor["numbers"].as_array().unwrap();
+            assert_eq!(
+                numbers.len(),
+                survivor["replacements"].as_array().unwrap().len()
+            );
+            shown.extend(numbers.iter().map(|n| n.as_u64().unwrap()));
+        }
+        shown.sort_unstable();
+        assert_eq!(shown, numbers_of("survived"));
+        let unreached = json["not_reached_mutants"].as_array().unwrap();
+        let mut unreached: Vec<u64> = (unreached.iter())
+            .map(|m| m["number"].as_u64().unwrap())
+            .collect();
+        unreached.sort_unstable();
+        assert_eq!(unreached, numbers_of("not_reached"));
+    }
+}
+
+#[test]
+fn a_list_and_a_failed_audit_save_no_run() {
+    let project = Project::priced();
+    let (code, _, err) = run(&project, &["audit", "price.py", "--list"]);
+    assert_eq!(code, 0, "{err}");
+    project.write("empty.py", "");
+    let (code, out, err) = run(&project, &["audit", "empty.py"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("   run "), "{out}");
+    project.write("tests/test_price.py", "def test_x():\n    assert False\n");
+    let (code, _, _) = run(&project, &["audit", "price.py"]);
+    assert_eq!(code, 1);
+    assert!(!project.base().join(".cache/chaos/runs").exists());
+}
+
+#[test]
+fn a_cache_folder_that_cannot_be_written_leaves_a_note() {
+    let project = Project::priced();
+    // Only the runs: without a place for its copy an audit cannot run at all.
+    let chaos = project.base().join(".cache/chaos");
+    fs::create_dir(&chaos).unwrap();
+    fs::write(chaos.join("runs"), "").unwrap();
+    let (code, json, err) = run(&project, &["audit", "price.py", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(json["run"].is_null(), "{json}");
+    assert!(json["survived"].as_u64().unwrap() > 0);
+    let note = json["notes"][0].as_str().unwrap();
+    assert!(note.contains("not saved as a run"), "{note}");
+    assert!(note.contains("chaos/runs is not a folder"), "{note}");
+
+    let (_, out, _) = run(&project, &["audit", "price.py"]);
+    assert!(out.contains(note), "{out}");
+    assert!(!out.contains("   run ") && !out.contains("verify"), "{out}");
+    assert!(!out.contains("   #"), "a number is one of a run: {out}");
+}
+
 /// `41 caught, 2 timed out, 10 survived, 2 not reached by any test`
 fn counts_of(text: &str) -> Vec<u64> {
     let line = text.lines().nth(1).unwrap();

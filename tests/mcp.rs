@@ -135,6 +135,11 @@ fn the_time_limit_covers_the_setup() {
     assert_eq!(json["stopped_at_time_limit"], true, "{json}");
     assert_eq!(json["killed"], 0, "{json}");
     assert_eq!(json["survived"], 0, "{json}");
+    // The changes were not all looked at, so their keys could be wrong.
+    assert!(json["run"].is_null(), "{json}");
+    let note = json["notes"][0].as_str().unwrap();
+    assert!(note.contains("not saved as a run"), "{note}");
+    assert!(!project.base().join(".cache/chaos/runs").exists());
 }
 
 fn wait_for_probe(project: &Project) {
@@ -212,6 +217,7 @@ async fn lists_one_tool_with_its_schema() {
     );
     assert!(tool["outputSchema"]["properties"]["survivors"].is_object());
     assert!(tool["outputSchema"]["properties"]["not_reached_mutants"].is_object());
+    assert!(tool["outputSchema"]["properties"]["run"].is_object());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -238,6 +244,22 @@ async fn audit_returns_text_and_structured_data() {
     // The first entry holds every change of that comparison that survived.
     assert_eq!(data["survivors"][0]["replacements"][0], "amount >= 100");
     assert!(number("survivors_hidden") > 0);
+    // The run and its numbers are in both.
+    let run = data["run"].as_str().unwrap();
+    let first = text.lines().next().unwrap();
+    assert!(first.ends_with(&format!("   run {run}")), "{text}");
+    assert!(
+        text.ends_with(&format!("\nAfter adding tests: verify {run}\n")),
+        "{text}"
+    );
+    let survivor = &data["survivors"][0];
+    let changes = survivor["replacements"].as_array().unwrap().iter();
+    for (change, number) in changes.zip(survivor["numbers"].as_array().unwrap()) {
+        let shown = format!("  ->  {}   #{number}\n", change.as_str().unwrap());
+        assert!(text.contains(&shown), "{shown}: {text}");
+    }
+    let file = format!(".cache/chaos/runs/{run}.json");
+    assert!(project.base().join(file).is_file());
     assert_eq!(project.sandboxes(), 0);
 }
 
