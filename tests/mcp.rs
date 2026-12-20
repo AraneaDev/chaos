@@ -445,6 +445,33 @@ async fn a_typescript_file_is_audited() {
     assert!(!text_of(&result).contains("pytest"), "{result}");
 }
 
+/// The test file that uses the audited one fails before it loads it, in the process that it shares
+/// with another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_typescript_file_that_no_test_got_to_is_not_called_unreached() {
+    let project = typescript_project(false);
+    let config = "export default { test: { isolate: false } };\n";
+    project.write("vitest.config.ts", config);
+    project.write(
+        "price.test.ts",
+        "import { readFileSync } from 'node:fs';\nimport { expect, test } from 'vitest';\n\
+         readFileSync('/outside');\nconst name = ['.', 'price.ts'].join('/');\n\
+         const { total } = await import(name);\n\
+         test('total', () => { expect(total(1, 2)).toBe(3); });\n",
+    );
+    project.write(
+        "other.test.ts",
+        "import { test } from 'vitest';\ntest('other', () => {});\n",
+    );
+    let server = Server::start(&project).await;
+    let result = call(&server, json!({"file": "price.ts"})).await;
+    assert_eq!(result["isError"], json!(false), "{result}");
+    common::nothing_is_known(&result["structuredContent"], "price.test.ts", "/outside");
+    let text = text_of(&result);
+    assert!(text.contains("price.test.ts"), "{text}");
+    assert!(!text.contains("None of the tests"), "{text}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_stops_the_tests_of_a_typescript_file() {
     let project = typescript_project(true);

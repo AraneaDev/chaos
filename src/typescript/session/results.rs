@@ -160,8 +160,8 @@ pub struct FirstRun {
     pub global_setup: bool,
     /// What was left out and what to know about the project, one or two sentences each.
     pub notes: Vec<String>,
-    /// Files that ran only to see whether they use the audited file, and failed without having
-    /// loaded it. With each what was wrong.
+    /// Files that ran only to see whether they use the audited file, or because they share a
+    /// process with others, and failed without having loaded it. With each what was wrong.
     #[serde(default)]
     pub failed_files: Vec<(PathBuf, String)>,
     /// The same for those that took too long, so nobody knows what they use.

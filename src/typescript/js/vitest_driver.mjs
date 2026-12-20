@@ -536,7 +536,9 @@ async function run(specs, { active, loading, bail, files, doubtful, last }) {
     if (!isLost || result.lost.includes(one)) result.ran.push(one);
   }
   const ignored = vitest.config.dangerouslyIgnoreUnhandledErrors;
-  const unhandled = ignored ? [] : outcome.unhandledErrors.map(said);
+  // vitest notes which test file was running.
+  const uncaught = (error) => ({ ...said(error), test_file: error?.VITEST_TEST_PATH });
+  const unhandled = ignored ? [] : outcome.unhandledErrors.map(uncaught);
   unhandled.push(...teardown);
   const failed = [result.errors, unhandled, result.tests.filter((test) => test.state === "failed")];
   // vitest tells nothing of tests that all fail at the same moment when that ends the run.

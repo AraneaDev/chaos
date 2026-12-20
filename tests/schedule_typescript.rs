@@ -2391,29 +2391,106 @@ const name = ["..", "src", "price.ts"].join("/");
 const { total } = await import(name);
 test("adds", () => { expect(total(1, 2)).toBe(3); });
 "#;
+    // This one loads, and its test fails before it gets to the file.
+    let inside = r#"
+import { readFileSync } from "node:fs";
+import { expect, test } from "vitest";
+test("adds", async () => {
+  if (/\/\.cache\//.test(import.meta.url)) readFileSync("/outside");
+  const name = ["..", "src", "price.ts"].join("/");
+  expect((await import(name)).total(1, 2)).toBe(3);
+});
+"#;
     let other = "import { test } from 'vitest'; test('b', () => {});";
     let config = r#"export default {
   plugins: [{ name: "own", enforce: "pre", load(id) { if (/\/\.cache\/.*tests\/a/.test(id)) throw new Error("outside"); } }],
 };"#;
-    for (major, test) in [(4, uses), (4, hidden), (5, uses), (5, hidden)] {
-        let mut files = vec![
-            ("tests/a.test.ts", test),
-            ("tests/b.test.ts", other),
-            ("vitest.config.mjs", config),
-        ];
-        let world = World::new(major, &files).await;
-        let (code, out, error) = chaos(&world, &["audit", "src/price.ts", "--json"]);
-        assert_eq!(code, 0, "{major} {test}: {error}");
-        let json: Value = serde_json::from_str(&out).unwrap();
-        common::nothing_is_known(&json, "tests/a.test.ts", "outside");
-        drop(world);
+    // Here all test files share a process and run together.
+    let shared = config.replace("plugins", "test: { isolate: false },\n  plugins");
+    let plain = "export default { test: { isolate: false } };";
+    for major in VERSIONS {
+        for (test, config) in [
+            (uses, config),
+            (hidden, config),
+            (uses, &shared),
+            (hidden, &shared),
+            (inside, plain),
+        ] {
+            let what = format!("vitest {major}, {config}, {test}");
+            let mut files = vec![
+                ("tests/a.test.ts", test),
+                ("tests/b.test.ts", other),
+                ("vitest.config.mjs", config),
+            ];
+            let world = World::new(major, &files).await;
+            let (code, out, error) = chaos(&world, &["audit", "src/price.ts", "--json"]);
+            assert_eq!(code, 0, "{what}: {error}");
+            let json: Value = serde_json::from_str(&out).unwrap();
+            println!("{what}");
+            common::nothing_is_known(&json, "tests/a.test.ts", "outside");
+            drop(world);
 
-        files.push(("tests/c.test.ts", uses));
+            files.push(("tests/c.test.ts", uses));
+            let world = World::new(major, &files).await;
+            let (code, out, error) = chaos(&world, &["audit", "src/price.ts", "--json"]);
+            assert_eq!(code, 0, "{what}: {error}");
+            let json: Value = serde_json::from_str(&out).unwrap();
+            assert!(json["killed"].as_u64() > Some(0), "{what}: {json}");
+        }
+    }
+}
+
+/// A test file can also fail by an error that no test gets to see.
+#[tokio::test]
+async fn an_error_that_nothing_catches_leaves_the_mutants_open_when_no_test_loads_the_file() {
+    let test = r#"
+import { test } from "vitest";
+const name = ["..", "src", "none.ts"].join("/");
+import(name);
+test("a", () => new Promise((ok) => setTimeout(ok, 200)));
+"#;
+    let other = "import { test } from 'vitest'; test('b', () => {});";
+    for major in VERSIONS {
+        for isolate in [true, false] {
+            let config = format!("export default {{ test: {{ isolate: {isolate} }} }};");
+            let files = [
+                ("tests/a.test.ts", test),
+                ("tests/b.test.ts", other),
+                ("vitest.config.mjs", config.as_str()),
+            ];
+            let world = World::new(major, &files).await;
+            let (code, out, error) = chaos(&world, &["audit", "src/price.ts", "--json"]);
+            let what = format!("vitest {major}, {config}");
+            assert_eq!(code, 0, "{what}: {error}");
+            let json: Value = serde_json::from_str(&out).unwrap();
+            println!("{what}");
+            common::nothing_is_known(&json, "tests/a.test.ts", "none.ts");
+        }
+    }
+}
+
+/// The file runs in two projects and loads the audited one in one of them. Its error is there with
+/// and without a change, so it must not count as one that a change has made.
+#[tokio::test]
+async fn an_error_that_is_always_there_catches_nothing_when_the_file_is_in_two_projects() {
+    let test = r#"
+import { test } from "vitest";
+const name = ["..", "src", "price.ts"].join("/");
+const { total } = process.env.LOADS ? await import(name) : { total: () => 0 };
+Promise.reject(new Error("always"));
+test("a", async () => { total(1, 2); await new Promise((ok) => setTimeout(ok, 50)); });
+"#;
+    let config = "export default { test: { projects: [\n\
+                  { test: { name: 'one', isolate: false, env: { LOADS: '1' } } },\n\
+                  { test: { name: 'two', isolate: false } },\n] } };";
+    for major in VERSIONS {
+        let files = [("tests/a.test.ts", test), ("vitest.config.mjs", config)];
         let world = World::new(major, &files).await;
         let (code, out, error) = chaos(&world, &["audit", "src/price.ts", "--json"]);
-        assert_eq!(code, 0, "{major} {test}: {error}");
+        assert_eq!(code, 0, "vitest {major}: {error}");
         let json: Value = serde_json::from_str(&out).unwrap();
-        assert!(json["killed"].as_u64() > Some(0), "{json}");
+        assert_eq!(json["killed"], 0, "vitest {major}: {json}");
+        assert!(json["survived"].as_u64() > Some(0), "{json}");
     }
 }
 
@@ -2594,5 +2671,36 @@ async fn a_package_that_does_not_work_on_its_own_gets_the_config_above() {
             assert_eq!(json["test_files_used"], 2, "{what}");
             assert!(json["killed"].as_u64().unwrap() > 0, "{what}");
         }
+    }
+}
+
+/// The comparison of the two configs sees a test file that fails before it loads the file too
+/// when the files share a process.
+#[tokio::test]
+async fn with_a_config_above_a_test_file_that_fails_first_leaves_the_mutants_open() {
+    let list = "export default { test: { isolate: false, projects: ['packages/*'] } };\n";
+    let own = "export default { test: { isolate: false } };\n";
+    let works = "import { test } from 'vitest';\ntest('b', () => {});\n";
+    let fails = r#"
+import { readFileSync } from "node:fs";
+import { expect, test } from "vitest";
+readFileSync("/outside");
+const name = ["..", "src", "price.ts"].join("/");
+const { net } = await import(name);
+test("a", () => { expect(net(5)).toBe(4); });
+"#;
+    let app = "import { test } from 'vitest';\ntest('app', () => {});\n";
+    for major in VERSIONS {
+        let files = [
+            ("vitest.config.ts", list),
+            ("packages/core/vitest.config.ts", own),
+            ("packages/core/tests/a.test.ts", fails),
+            ("packages/core/tests/b.test.ts", works),
+            ("packages/app/tests/app.test.ts", app),
+        ];
+        let (json, notes) = audit_core(major, &files, &[]).await;
+        println!("vitest {major}");
+        common::nothing_is_known(&json, "packages/core/tests/a.test.ts", "/outside");
+        assert!(notes.contains(ABOVE), "vitest {major}: {notes}");
     }
 }

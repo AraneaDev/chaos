@@ -199,6 +199,7 @@ export async function firstRun({ files, skips }, { name, run, hasSetup }) {
   const result = await run(sure, job);
   let rest = [];
   let skipped = false;
+  let failed = [];
   if (result.outside.tokens.length > 0) {
     // What loads it in this process can be a server that any test talks to.
     const more = await run([...likely, ...others], job);
@@ -206,7 +207,7 @@ export async function firstRun({ files, skips }, { name, run, hasSetup }) {
     for (const part of PARTS) result[part].push(...more[part]);
     result.outside = more.outside;
   } else {
-    dropOthers(result, new Set(unsure.map(({ project, file }) => fileKey(project, file))));
+    failed = dropOthers(result, new Set(unsure.map(({ project, file }) => fileKey(project, file))));
     skipped = skips;
     const extra = [...likely, ...(skips ? [] : others)];
     rest = extra.map(({ project, file, found }) => ({ project, file, likely: found === "unsure" }));
@@ -222,7 +223,7 @@ export async function firstRun({ files, skips }, { name, run, hasSetup }) {
     );
   }
   const copies = both(result.files.flatMap((file) => file.others), []);
-  return { ...result, others: copies, globalSetup, notes, rest, skipped };
+  return { ...result, others: copies, globalSetup, notes, rest, skipped, failed_files: failed };
 }
 
 // The teardown after a first run: what fails without a mutant, and what only that comes by.
@@ -233,7 +234,8 @@ export async function lastErrors(tearDown) {
 }
 
 // Leaves out the files that only ran because they share a process with others, when none of those
-// has loaded the audited file.
+// has loaded the audited file. Gives those that failed, with what was wrong: each may have failed
+// before it could load it.
 function dropOthers(result, unsure) {
   const of = ({ project, file }) => fileKey(project, file);
   const used = new Set(result.files.filter((f) => f.tokens.length > 0).map(of));
@@ -244,10 +246,28 @@ function dropOthers(result, unsure) {
     const stays = used.has(of(file)) || (file.shared && shared.has(file.project));
     if (unsure.has(of(file)) && !stays) drop.add(of(file));
   }
+  const dropped = result.files.filter((file) => drop.has(of(file)));
+  const failed = dropped.map((one) => [one.file, whyFailed(result, one)]).filter(([, why]) => why);
   result.files = result.files.filter((file) => !drop.has(of(file)));
   result.tests = result.tests.filter((test) => !drop.has(of(test.id)));
   result.errors = result.errors.filter((error) => !drop.has(of(error)));
   result.lost = result.lost.filter((file) => !drop.has(of(file)));
+  // vitest does not say of which project such an error is, so it stays as long as the file does.
+  const gone = new Set(dropped.map((one) => one.file));
+  for (const { file } of result.files) gone.delete(file);
+  result.unhandled = result.unhandled.filter((error) => !gone.has(error.test_file));
+  return failed;
+}
+
+// What was wrong with a test file in a first run, and nothing when it passes.
+function whyFailed(result, { project, file }) {
+  const isIt = (one) => one.project === project && one.file === file;
+  const test = result.tests.find((test) => test.state === "failed" && isIt(test.id));
+  if (test) return test.message || "a test fails";
+  const error =
+    result.errors.find(isIt) ?? result.unhandled.find((error) => error.test_file === file);
+  if (error) return `${error.name}: ${error.message}`;
+  return result.lost.some(isIt) ? "its process ended" : undefined;
 }
 
 // Calls that name a file which Vite does not see as an import.

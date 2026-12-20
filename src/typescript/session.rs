@@ -586,7 +586,12 @@ impl Session {
                 first.peak = first.peak.max(used);
             }
         }
-        (first.failed_files, first.late_files) = (unused, late);
+        // Those that share a process have failed already.
+        for (_, why) in &mut first.failed_files {
+            *why = short(why);
+        }
+        first.failed_files.extend(unused);
+        first.late_files = late;
         Ok(())
     }
 

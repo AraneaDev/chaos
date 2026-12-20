@@ -571,6 +571,13 @@ fn a_test_file_that_fails_before_it_loads_the_file_leaves_the_mutants_open() {
     let why = "Cannot find module '../src/price' from 'tests/a.test.ts'";
     common::nothing_is_known(&json, "tests/a.test.ts", why);
 
+    // Also when jest runs all files in one process.
+    let script = r#"{"scripts": {"test": "jest --runInBand"}}"#;
+    let mut in_band = files.clone();
+    in_band.push(("package.json", script));
+    let json = World::new(&in_band).audit();
+    common::nothing_is_known(&json, "tests/a.test.ts", why);
+
     // With another file that does load it, everything is as it was.
     files.push((
         "tests/more/c.test.ts",
