@@ -91,17 +91,23 @@ fn the_text_names_the_run_and_the_number_of_each_change() {
 
 #[test]
 fn the_saved_run_says_what_the_report_says() {
-    let project = Project::priced();
-    project.write("lonely.py", "def twice(a):\n    return a * 2\n");
-    for (args, complete) in [
-        (&["audit", "price.py", "--json"][..], true),
-        (&["audit", "price.py", "--json", "--lines", "6"], false),
-        (&["audit", "lonely.py", "--json"], true),
+    let python = Project::priced();
+    python.write("lonely.py", "def twice(a):\n    return a * 2\n");
+    let typescript = Project::priced_typescript();
+    for (project, args, complete) in [
+        (&python, &["audit", "price.py", "--json"][..], true),
+        (
+            &python,
+            &["audit", "price.py", "--json", "--lines", "6"],
+            false,
+        ),
+        (&python, &["audit", "lonely.py", "--json"], true),
+        (&typescript, &["audit", "price.ts", "--json"], true),
     ] {
-        let (code, json, err) = run(&project, args);
+        let (code, json, err) = run(project, args);
         assert_eq!(code, 0, "{err}");
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let saved = saved_run(&project, json["run"].as_str().unwrap());
+        let saved = saved_run(project, json["run"].as_str().unwrap());
         assert_eq!(saved["id"], json["run"]);
         assert_eq!(saved["root"], project.repo.display().to_string());
         let file = project.repo.join(args[1]).display().to_string();
@@ -145,6 +151,9 @@ fn the_saved_run_says_what_the_report_says() {
             .collect();
         unreached.sort_unstable();
         assert_eq!(unreached, numbers_of("not_reached"));
+        if args[1] == "price.ts" {
+            assert!(!shown.is_empty() && !unreached.is_empty(), "{json}");
+        }
     }
 }
 

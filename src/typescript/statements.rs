@@ -140,26 +140,33 @@ impl Walk<'_> {
     }
 
     /// The brackets around the whole value of a statement say nothing, but without them `x = (a, b)`
-    /// and `() => ({})` would be read as something else.
-    fn drop_brackets(&mut self, value: &Expression<'_>, kept: &dyn Fn(&Expression<'_>) -> bool) {
-        let mut value = value;
+    /// and `() => ({})` would be read as something else. Gives what is left without them.
+    fn drop_brackets<'e, 'a>(
+        &mut self,
+        mut value: &'e Expression<'a>,
+        kept: &dyn Fn(&Expression<'_>) -> bool,
+    ) -> &'e Expression<'a> {
         while let Expression::ParenthesizedExpression(node) = value {
             if kept(&node.expression) {
-                return;
+                break;
             }
             let Range { start, end, .. } = node.span;
             self.closed.push(span_of(Range::new(start, start + 1)));
             self.closed.push(span_of(Range::new(end - 1, end)));
             value = &node.expression;
         }
+        value
     }
 
-    /// Of `a = b = (c)` too.
+    /// Of `a = b = (c)` and `a = (b = (c))` too.
     fn assigned(&mut self, mut value: &Expression<'_>) {
-        while let Expression::AssignmentExpression(node) = value {
+        loop {
+            value = self.drop_brackets(value, &is_sequence);
+            let Expression::AssignmentExpression(node) = value else {
+                return;
+            };
             value = &node.right;
         }
-        self.drop_brackets(value, &is_sequence);
     }
 
     fn add(&mut self, inside: Range, text: Range) {
@@ -198,7 +205,9 @@ impl<'a> Visit<'a> for Walk<'_> {
                     self.drop_brackets(value, &|_| false);
                 }
             }
-            Statement::ThrowStatement(node) => self.drop_brackets(&node.argument, &|_| false),
+            Statement::ThrowStatement(node) => {
+                self.drop_brackets(&node.argument, &|_| false);
+            }
             _ => {}
         }
         match it {
@@ -264,6 +273,13 @@ impl<'a> Visit<'a> for Walk<'_> {
             self.assigned(value);
         }
         walk::walk_property_definition(self, it);
+    }
+
+    fn visit_accessor_property(&mut self, it: &AccessorProperty<'a>) {
+        if let Some(value) = &it.value {
+            self.assigned(value);
+        }
+        walk::walk_accessor_property(self, it);
     }
 
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {

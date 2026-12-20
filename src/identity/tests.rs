@@ -807,7 +807,14 @@ fn brackets_around_the_value_of_a_typescript_statement_are_layout() {
         ("x = y = (a)", "x = y = a"),
         ("x += (a)", "x += a"),
         ("const x = (a), y = (b)", "const x = a, y = b"),
+        ("x = (y = (a + b));", "x = y = a + b;"),
+        ("x = ((y = ((z += (a)))))", "x = y = z += a"),
+        ("const x = (y = (a))", "const x = y = a"),
         ("class A { a = (b) }", "class A { a = b }"),
+        (
+            "class A { accessor a = (b + 1) }",
+            "class A { accessor a = b + 1 }",
+        ),
         ("x = (<p>a</p>)", "x = <p>a</p>"),
         ("function f() { return (a) }", "function f() { return a }"),
         ("function f() { throw (a) }", "function f() { throw a }"),
@@ -841,6 +848,7 @@ fn brackets_around_the_value_of_a_typescript_statement_are_layout() {
         ("f((a))", "f(a)"),
         ("x = [(a)]", "x = [a]"),
         ("f(a = (b))", "f(a = b)"),
+        ("x = (y = (a, b))", "x = (y = a, b)"),
         (
             "function f() { return (\na) }",
             "function f() { return\na }",

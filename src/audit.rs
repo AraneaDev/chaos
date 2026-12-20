@@ -462,8 +462,7 @@ impl NewRun {
             complete: self.complete,
             fingerprint: None,
         };
-        runs::save(&run)?;
-        Ok(run.id)
+        runs::save(run)
     }
 }
 

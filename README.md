@@ -32,7 +32,7 @@ chaos audit <file> --list [--lines 10-40] [--strings | --no-strings] [--json]
 
 Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends. The processes of vitest and jest end within a few seconds. The copy stays until the next audit.
 
-Every audit is saved as a run. The first line of the report ends with its id, and `#17` behind a change is the number of that change in the run. The JSON has the id in `run`.
+Every audit is saved as a run. The first line of the report ends with its id, and `#17` behind a change is the number of that change in the run. The JSON has the id in `run`. The runs are in your cache folder, in `chaos/runs`: those of the last 200 audits, or fewer when they take more than 500 MB together.
 
 Example, on a small project:
 

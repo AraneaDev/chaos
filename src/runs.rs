@@ -23,6 +23,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Of the files that this Chaos writes. Another one can mean something else with the same words.
 pub const VERSION: u32 = 1;
 const KEPT: usize = 200;
+/// All of them together. That of a large file can take some megabytes.
+const MOST_MEGABYTES: u64 = 500;
+const MOST_BYTES: u64 = MOST_MEGABYTES * 1_000_000;
 /// What an audit that was killed while it saved has left can go after this long.
 const ABANDONED: Duration = Duration::from_secs(60 * 60);
 const UNFINISHED: &str = ".new-";
@@ -74,7 +77,8 @@ pub struct SavedRun {
     pub strings: bool,
     /// The audit stopped before every result was in.
     pub partial: bool,
-    /// The whole file was audited, with every result in.
+    /// The whole file was audited and the audit did not stop early. A mutant can still have no
+    /// result, with the reason, as when the tests could not say anything about it.
     pub complete: bool,
     /// What the project was like, for using the results again.
     pub fingerprint: Option<String>,
@@ -130,7 +134,9 @@ pub enum RunError {
     Folder(String),
     #[error("cannot write {}: {source}", .path.display())]
     Write { path: PathBuf, source: io::Error },
-    #[error("there is no run {0}. Runs are kept for the last {KEPT} audits.")]
+    #[error(
+        "there is no run {0}. Runs are kept for the last {KEPT} audits, or for fewer when those take more than {MOST_MEGABYTES} MB."
+    )]
     Unknown(RunId),
     #[error("cannot read {}: {source}", .path.display())]
     Read { path: PathBuf, source: io::Error },
@@ -172,8 +178,9 @@ pub fn free_id() -> Result<RunId, RunError> {
     free_id_in(&cache()?)
 }
 
-/// Writes the run, and removes the oldest ones.
-pub fn save(run: &SavedRun) -> Result<(), RunError> {
+/// Writes the run, and removes the oldest ones. Gives the id it has got: another one than in `run`
+/// when that is taken by now.
+pub fn save(run: SavedRun) -> Result<RunId, RunError> {
     save_in(&cache()?, run)
 }
 
@@ -201,24 +208,35 @@ fn free_id_in(cache: &Path) -> Result<RunId, RunError> {
     Ok(short.find(is_free).unwrap_or_else(long))
 }
 
-fn save_in(cache: &Path, run: &SavedRun) -> Result<(), RunError> {
+fn save_in(cache: &Path, mut run: SavedRun) -> Result<RunId, RunError> {
     let folder = folder_in(cache)?;
-    let path = path_in(&folder, &run.id);
-    let failed = |source: io::Error| RunError::Write {
-        path: path.clone(),
-        source,
-    };
-    let text = serde_json::to_vec(run).map_err(|e| failed(e.into()))?;
-    // Whoever reads the run sees all of it or none, also when two audits save at once.
+    let mut tries_left = 20;
+    loop {
+        let path = path_in(&folder, &run.id);
+        match write_whole(&folder, &path, &run) {
+            Ok(()) => {
+                clear(&folder, &path);
+                return Ok(run.id);
+            }
+            // Another audit has saved its run under this id since it was free.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && tries_left > 0 => {
+                tries_left -= 1;
+                run.id = free_id_in(cache)?;
+            }
+            Err(source) => return Err(RunError::Write { path, source }),
+        }
+    }
+}
+
+/// Whoever reads the run sees all of it or none, and one that is there stays as it is.
+fn write_whole(folder: &Path, path: &Path, run: &SavedRun) -> io::Result<()> {
+    let text = serde_json::to_vec(run)?;
     let name = format!("{UNFINISHED}{}-{:08x}", std::process::id(), random_u32());
     let unfinished = folder.join(name);
-    let written = write_new(&unfinished, &text).and_then(|()| fs::rename(&unfinished, &path));
-    if let Err(error) = written {
-        let _ = fs::remove_file(&unfinished);
-        return Err(failed(error));
-    }
-    clear(&folder, &path);
-    Ok(())
+    // Unlike a rename, a link never takes the place of another file.
+    let written = write_new(&unfinished, &text).and_then(|()| fs::hard_link(&unfinished, path));
+    let _ = fs::remove_file(&unfinished);
+    written
 }
 
 fn write_new(path: &Path, text: &[u8]) -> io::Result<()> {
@@ -233,17 +251,19 @@ fn write_new(path: &Path, text: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Removes all but the newest runs, and never `saved`. Another process can do the same at this
+/// Removes all but the newest runs, as many as may stay, and never `saved`. Another process can do the same at this
 /// moment, and what cannot be removed now goes another time, so nothing here is an error.
 fn clear(folder: &Path, saved: &Path) {
     let Ok(entries) = fs::read_dir(folder) else {
         return;
     };
-    let mut runs: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut runs: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+    let mut bytes = fs::symlink_metadata(saved).map_or(0, |meta| meta.len());
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Ok(changed) = entry.metadata().and_then(|meta| meta.modified()) else {
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(changed) = meta.modified() else {
             continue;
         };
         let path = entry.path();
@@ -254,12 +274,15 @@ fn clear(folder: &Path, saved: &Path) {
         } else if path != saved
             && (name.strip_suffix(".json")).is_some_and(|id| id.parse::<RunId>().is_ok())
         {
-            runs.push((changed, path));
+            runs.push((changed, path, meta.len()));
         }
     }
     runs.sort_unstable_by(|a, b| b.cmp(a));
-    for (_, path) in runs.iter().skip(KEPT - 1) {
-        let _ = fs::remove_file(path);
+    for (index, (_, path, length)) in runs.iter().enumerate() {
+        bytes += length;
+        if index + 1 >= KEPT || bytes > MOST_BYTES {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -376,20 +399,33 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path().join("new/cache");
         let saved = run("7f3a2c");
-        save_in(&cache, &saved).unwrap();
+        save_in(&cache, saved.clone()).unwrap();
         assert_eq!(load_in(&cache, &saved.id).unwrap(), saved);
         let folder = cache.join("chaos/runs");
         assert_eq!(names(&folder), ["7f3a2c.json"], "nothing else stays");
         let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
         assert_eq!(mode(&folder), 0o700);
         assert_eq!(mode(&folder.join("7f3a2c.json")), 0o600);
-        // Saved again, it takes the place of the first.
-        let again = SavedRun {
+    }
+
+    #[test]
+    fn an_id_that_is_taken_is_not_taken_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = run("7f3a2c");
+        assert_eq!(save_in(tmp.path(), first.clone()).unwrap(), first.id);
+        let second = SavedRun {
             partial: true,
-            ..saved
+            ..first.clone()
         };
-        save_in(&cache, &again).unwrap();
-        assert_eq!(load_in(&cache, &again.id).unwrap(), again);
+        let id = save_in(tmp.path(), second.clone()).unwrap();
+        assert_ne!(id, first.id);
+        assert_eq!(load_in(tmp.path(), &first.id).unwrap(), first);
+        let second = SavedRun {
+            id: id.clone(),
+            ..second
+        };
+        assert_eq!(load_in(tmp.path(), &id).unwrap(), second);
+        assert_eq!(names(&tmp.path().join("chaos/runs")).len(), 2);
     }
 
     #[test]
@@ -437,7 +473,7 @@ mod tests {
             file.unwrap().set_modified(at).unwrap();
         };
         for n in 1..=KEPT {
-            save_in(tmp.path(), &run(&name(n))).unwrap();
+            save_in(tmp.path(), run(&name(n))).unwrap();
         }
         // Not in the order of their names.
         for n in 1..=KEPT {
@@ -450,7 +486,7 @@ mod tests {
         fs::write(folder.join(".new-3-4"), "").unwrap();
         age(".new-3-4", 7200);
 
-        save_in(tmp.path(), &run(&name(201))).unwrap();
+        save_in(tmp.path(), run(&name(201))).unwrap();
         let left = names(&folder);
         let runs = left.iter().filter(|name| name.len() == 11).count();
         assert_eq!(runs, 200);
@@ -465,22 +501,58 @@ mod tests {
     }
 
     #[test]
+    fn the_oldest_runs_go_when_all_are_too_large_together() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("chaos/runs");
+        // A file with a hole takes no room here and has its length all the same.
+        let grow = |name: &str, bytes: u64, seconds: u64| {
+            let path = folder.join(format!("{name}.json"));
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_len(bytes).unwrap();
+            let at = SystemTime::now() - Duration::from_secs(seconds);
+            file.set_modified(at).unwrap();
+        };
+        for name in ["aaaaaa", "bbbbbb", "cccccc", "dddddd"] {
+            save_in(tmp.path(), run(name)).unwrap();
+        }
+        grow("aaaaaa", 10, 400);
+        grow("bbbbbb", 200_000_000, 300);
+        grow("cccccc", 299_000_000, 200);
+        grow("dddddd", 200_000_000, 100);
+        save_in(tmp.path(), run("eeeeee")).unwrap();
+        // With the one before it there are more than 500 MB, and what is older goes too.
+        assert_eq!(
+            names(&folder),
+            ["cccccc.json", "dddddd.json", "eeeeee.json"]
+        );
+        // The newest stays, however large it is.
+        grow("eeeeee", 600_000_000, 50);
+        clear(&folder, &folder.join("eeeeee.json"));
+        assert_eq!(names(&folder), ["eeeeee.json"]);
+    }
+
+    #[test]
     fn two_that_save_at_the_same_time_do_not_damage_each_other() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tmp.path();
         std::thread::scope(|scope| {
             for thread in 0..4 {
                 scope.spawn(move || {
-                    for n in 0..80 {
-                        save_in(cache, &run(&format!("{thread}{n:05x}"))).unwrap();
-                        save_in(cache, &run("ffffff")).unwrap();
-                        // The same one is written by all, and always whole.
-                        assert_eq!(load_in(cache, &id("ffffff")).unwrap(), run("ffffff"));
+                    for n in 0..40 {
+                        save_in(cache, run(&format!("{thread}{n:05x}"))).unwrap();
+                        // All want the same one, and each gets its own.
+                        let wanted = SavedRun {
+                            saved_at: thread * 1000 + n,
+                            ..run(&format!("f{n:05x}"))
+                        };
+                        let got = save_in(cache, wanted.clone()).unwrap();
+                        let saved = load_in(cache, &got).unwrap();
+                        assert_eq!(saved, SavedRun { id: got, ..wanted });
                     }
                 });
             }
         });
-        save_in(cache, &run("eeeeee")).unwrap();
+        save_in(cache, run("eeeeee")).unwrap();
         let left = names(&cache.join("chaos/runs"));
         assert_eq!(left.len(), KEPT);
         assert!(left.iter().all(|name| name.ends_with(".json")), "{left:?}");
@@ -489,7 +561,7 @@ mod tests {
     #[test]
     fn a_broken_run_file_is_an_error_that_names_it() {
         let tmp = tempfile::tempdir().unwrap();
-        save_in(tmp.path(), &run("7f3a2c")).unwrap();
+        save_in(tmp.path(), run("7f3a2c")).unwrap();
         let path = tmp.path().join("chaos/runs/7f3a2c.json");
         let whole = fs::read_to_string(&path).unwrap();
         let error = || load_in(tmp.path(), &id("7f3a2c")).unwrap_err().to_string();
@@ -517,8 +589,8 @@ mod tests {
         symlink(tmp.path().join("elsewhere"), &path).unwrap();
         assert!(error().contains("cannot read"), "{}", error());
         // And saving does not write through it.
-        save_in(tmp.path(), &run("7f3a2c")).unwrap();
-        assert!(fs::symlink_metadata(&path).unwrap().is_file());
+        let other = save_in(tmp.path(), run("7f3a2c")).unwrap();
+        assert_ne!(other, id("7f3a2c"));
         let untouched = fs::read_to_string(tmp.path().join("elsewhere")).unwrap();
         assert_eq!(untouched, whole);
     }
@@ -526,11 +598,12 @@ mod tests {
     #[test]
     fn an_unknown_run_says_that_runs_are_kept_for_the_last_200_audits() {
         let tmp = tempfile::tempdir().unwrap();
-        let expected = "there is no run abcdef. Runs are kept for the last 200 audits.";
+        let expected = "there is no run abcdef. Runs are kept for the last 200 audits, \
+                        or for fewer when those take more than 500 MB.";
         let error = || load_in(tmp.path(), &id("abcdef")).unwrap_err().to_string();
         assert_eq!(error(), expected);
         assert!(names(tmp.path()).is_empty(), "looking makes no folder");
-        save_in(tmp.path(), &run("7f3a2c")).unwrap();
+        save_in(tmp.path(), run("7f3a2c")).unwrap();
         assert_eq!(error(), expected);
     }
 
@@ -542,7 +615,7 @@ mod tests {
         fs::create_dir(&chaos).unwrap();
         fs::create_dir(&other).unwrap();
         symlink(&other, chaos.join("runs")).unwrap();
-        let error = save_in(tmp.path(), &run("7f3a2c")).unwrap_err();
+        let error = save_in(tmp.path(), run("7f3a2c")).unwrap_err();
         assert!(error.to_string().contains("runs is a link"), "{error}");
         assert!(load_in(tmp.path(), &id("7f3a2c")).is_err());
         assert!(names(&other).is_empty());
@@ -551,7 +624,7 @@ mod tests {
         fs::remove_file(&runs).unwrap();
         fs::create_dir(&runs).unwrap();
         fs::set_permissions(&runs, fs::Permissions::from_mode(0o777)).unwrap();
-        let error = save_in(tmp.path(), &run("7f3a2c")).unwrap_err();
+        let error = save_in(tmp.path(), run("7f3a2c")).unwrap_err();
         assert!(
             error.to_string().contains("written to by others"),
             "{error}"
@@ -562,12 +635,12 @@ mod tests {
     fn a_failed_write_leaves_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let folder = tmp.path().join("chaos/runs");
-        save_in(tmp.path(), &run("7f3a2c")).unwrap();
-        // The last step cannot take the place of a folder.
-        fs::create_dir(folder.join("abcdef.json")).unwrap();
-        let error = save_in(tmp.path(), &run("abcdef")).unwrap_err().to_string();
+        save_in(tmp.path(), run("7f3a2c")).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+        let error = save_in(tmp.path(), run("abcdef")).unwrap_err().to_string();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(error.contains("cannot write"), "{error}");
         assert!(error.contains("abcdef.json"), "{error}");
-        assert_eq!(names(&folder), ["7f3a2c.json", "abcdef.json"]);
+        assert_eq!(names(&folder), ["7f3a2c.json"]);
     }
 }

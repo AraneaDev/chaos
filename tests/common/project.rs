@@ -34,6 +34,29 @@ def test_discount():
     assert discount(50) == 50
 ";
 
+pub const PRICE_TS: &str = "\
+export function discount(amount: number) {
+  if (amount > 100) {
+    return amount - 10;
+  }
+  return amount;
+}
+
+export function twice(a: number) {
+  return a * 2;
+}
+";
+
+pub const PRICE_TS_TESTS: &str = "\
+import { expect, test } from 'vitest';
+import { discount } from './price';
+
+test('discount', () => {
+  expect(discount(200)).toBe(190);
+  expect(discount(50)).toBe(50);
+});
+";
+
 pub struct Project {
     // Short on purpose: a socket path is limited to about 100 bytes on macOS.
     pub tmp: TempDir,
@@ -80,6 +103,18 @@ impl Project {
         let project = Project::new();
         project.write("price.py", PRICE);
         project.write("tests/test_price.py", PRICE_TESTS);
+        project
+    }
+
+    /// `price.ts` with the same gap in its tests, and a function that no test calls. Runs with
+    /// vitest 5.
+    pub fn priced_typescript() -> Project {
+        let project = Project::new();
+        project.write("package.json", r#"{"type": "module"}"#);
+        project.write("chaos.toml", "workers = 1\ntime_limit = 300\n");
+        project.write("price.ts", PRICE_TS);
+        project.write("price.test.ts", PRICE_TS_TESTS);
+        super::link_vitest(5, &project.repo.join("node_modules"));
         project
     }
 

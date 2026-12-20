@@ -223,7 +223,7 @@ pub fn score(outcomes: &[Outcome]) -> Option<u8> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Report {
     /// The id under which this audit is saved, for checking it again. Absent when there was nothing
-    /// to change or when it could not be saved, and then a note says why.
+    /// to test. Also absent when it could not be saved, and only then a note says why.
     pub run: Option<String>,
     /// Relative to the project folder.
     pub file: String,
