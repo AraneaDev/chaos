@@ -193,9 +193,7 @@ class Code:
         if k == 22:
             return "x1" + self.one_of("++", "--")
         if k == 23:
-            return self.in_brackets(
-                f"{self.one_of('a', 'b.c', 'a[0]')} {self.random.choice(ASSIGNMENTS)} {self.expression()}"
-            )
+            return self.in_brackets(f"{self.target()} {self.random.choice(ASSIGNMENTS)} {self.expression()}")
         if k == 24:
             return self.in_brackets(f"{self.operand()} ? {self.expression()} : {self.expression()}")
         if k == 25:
@@ -262,6 +260,19 @@ class Code:
                 else ""
             )
         return self.name()
+
+    def target(self):
+        "something that can get a value, also in brackets, which the tree of Chaos does not have"
+        target = self.one_of("a", "b.c", "a[0]")
+        while self.chance(0.45):
+            if self.typed and self.chance(0.5):
+                forms = [f"{target} as any", f"{target} satisfies any", f"{target}!"]
+                # In a .tsx file this would be an element.
+                forms += [] if self.has_jsx else [f"<any>{target}"]
+                target = self.random.choice(forms)
+            between = self.one_of("", "", " ", "\n", " /* ) */ ")
+            target = self.in_brackets(target + between) + self.one_of("", "", between)
+        return target
 
     def element(self):
         self.depth += 1

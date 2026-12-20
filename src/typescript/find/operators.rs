@@ -311,7 +311,12 @@ impl Finder<'_> {
         if op == "+=" && is_text(&node.right) {
             return;
         }
-        let Some(at) = self.word_after(node.left.span().end, op) else {
+        // The tree has no node for the brackets around what gets the value, as in `(a as T) += b`.
+        let mut end = node.left.span().end;
+        while let Some(bracket) = self.word_after(end, ")") {
+            end = bracket.end;
+        }
+        let Some(at) = self.word_after(end, op) else {
             return;
         };
         for new in group.iter().filter(|new| **new != op) {
@@ -618,6 +623,35 @@ mod tests {
         }
         assert!(made("a = b; a += 'c'; a += `c`;", Assignment).is_empty());
         assert_eq!(made("a ||= 'c'", Assignment).len(), 2);
+    }
+
+    /// The tree does not say that there are brackets around what gets the value.
+    #[test]
+    fn a_compound_assignment_to_something_in_brackets_changes_too() {
+        for target in [
+            "(a)",
+            "((a.b))",
+            "( ( a[0] ) )",
+            "(a as number)",
+            "((a.b as any) as number)",
+            "(a satisfies number)",
+            "(a!)",
+            "(a)!",
+            "(<number>a.b)",
+            "(a\n)",
+        ] {
+            for (op, others) in [("+=", 5), (">>>=", 5), ("||=", 2)] {
+                let changed = made(&format!("{target} {op} c;"), Assignment);
+                assert_eq!(changed.len(), others, "{target} {op}");
+            }
+        }
+        assert_eq!(
+            made("((a /* ) */) // )\n) /* += */ &&= c;", Assignment),
+            [
+                "1:1 ((a /* ) */) // ) ) /* += */ &&= c -> ((a ) \n)  ||= c",
+                "1:1 ((a /* ) */) // ) ) /* += */ &&= c -> ((a ) \n)  ??= c",
+            ]
+        );
     }
 
     #[test]
