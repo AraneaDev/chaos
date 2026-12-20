@@ -132,14 +132,19 @@ async fn audit(copy: &Copy, file: &str) -> (Audited, Vec<String>) {
 /// Audits `file` and compares with `expected`. Afterwards the project has to be as it was, with
 /// no sandbox left.
 async fn audit_as(copy: &Copy, major: u32, file: &str, expected: &Expected) {
+    audit_on(copy, &format!("vitest {major}"), file, expected).await;
+}
+
+async fn audit_on(copy: &Copy, runner: &str, file: &str, expected: &Expected) -> Audited {
     let before = copy.snapshot();
     let (audited, notes) = audit(copy, file).await;
     if let Err(difference) = expected.rows.compare(&audited.rows) {
-        panic!("{file} on vitest {major}: {difference}");
+        panic!("{file} on {runner}: {difference}");
     }
-    assert_eq!(notes, expected.notes, "{file} on vitest {major}: the notes");
+    assert_eq!(notes, expected.notes, "{file} on {runner}: the notes");
     assert!(copy.snapshot() == before, "{file}: the project changed");
     assert_eq!(copy.sandboxes(), 0, "{file}: a sandbox is left");
+    audited
 }
 
 /// Audits `file` of the sample on each version and compares with its `expected.toml`.
@@ -406,4 +411,234 @@ async fn every_test_file_runs_when_two_workers_share_them() {
             }
         }
     }
+}
+
+// --- The same samples with jest ------------------------------------------------------------
+
+/// The samples that are not about a feature of vitest. `compile_time` is about
+/// `import.meta.glob` and `shared_modules` about `isolate: false`.
+const ON_JEST: [(&str, &str); 19] = [
+    ("outcomes", "src/price.ts"),
+    ("outcomes", "src/spare.ts"),
+    ("classes", "src/cart.ts"),
+    ("limits", "src/limits.ts"),
+    ("kinds", "src/orders.ts"),
+    ("partners", "src/scan.ts"),
+    ("patterns", "src/codes.ts"),
+    ("texts", "src/page.ts"),
+    ("async_code", "src/stream.ts"),
+    ("timers", "src/wait.ts"),
+    ("component", "src/counter.ts"),
+    ("mocked", "src/checkout.ts"),
+    ("mocked", "src/gateway.ts"),
+    ("snapshots", "src/receipt.ts"),
+    ("workspace", WORKSPACE_FILE),
+    ("endless_loop", "src/countdown.ts"),
+    ("order_dependent", "src/names.ts"),
+    ("constant", "src/rates.ts"),
+    ("exits", "src/program.ts"),
+];
+
+/// A native module cannot hoist a mock above its imports, so there the test says it in full.
+const MOCKED_IN_ESM: &str = r#"
+import { expect, jest, test } from "@jest/globals";
+jest.unstable_mockModule("../src/gateway", () => ({
+  charge: jest.fn((cents: number) => ({ ok: cents < 5000, id: `receipt ${cents}` })),
+}));
+const { pay } = await import("../src/checkout");
+test("pays", () => { expect(pay(2)).toBe("receipt 200"); });
+test("is refused", () => { expect(pay(60)).toBe("refused"); });
+"#;
+
+/// The sample as a project with jest 30, with its TypeScript compiled in this way.
+fn jest_copy_of(name: &str, form: &str) -> Copy {
+    let copy = Copy::empty_named("repo");
+    copy_folder(&sample(name), &copy.repo);
+    let mut texts = Vec::new();
+    for (path, text) in copy.snapshot() {
+        texts.push((path, String::from_utf8(text).unwrap()));
+    }
+    for (path, text) in texts {
+        let file = copy.repo.join(&path);
+        let is_test = file.components().any(|part| part.as_os_str() == "tests");
+        if file.ends_with("vitest.config.ts") {
+            fs::remove_file(&file).unwrap();
+        } else if is_test {
+            let mut text = text
+                .replace("\"vitest\"", "\"@jest/globals\"")
+                .replace(", vi }", ", jest }")
+                .replace("vi.", "jest.")
+                .replace("describe.concurrent(", "describe(")
+                .replace("\", async ({ expect }) =>", "\", async () =>")
+                .replace("expect(NOTE).toBeTypeOf(", "expect(typeof NOTE).toBe(")
+                .replace(
+                    "// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html",
+                    "// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing",
+                );
+            if name == "async_code" {
+                // There is no group of them in jest.
+                text = text.replace("  test(", "  test.concurrent(");
+            }
+            fs::write(&file, text).unwrap();
+        }
+    }
+    let script = match form {
+        "esm" => "NODE_OPTIONS=--experimental-vm-modules jest",
+        _ => "jest",
+    };
+    copy.write(
+        "package.json",
+        &format!(r#"{{ "private": true, "type": "module", "scripts": {{ "test": "{script}" }} }}"#),
+    );
+    let how = match form {
+        "babel" => {
+            copy.write(
+                "babel.config.cjs",
+                "module.exports = { presets: ['@babel/preset-typescript'], plugins: [() => ({ pre() { this.file.set('@babel/plugin-proposal-dynamic-import', '8.0.0'); } }), '@babel/plugin-transform-modules-commonjs'] };",
+            );
+            "transform: { '\\.ts$': ['babel-jest', { configFile: __dirname + '/babel.config.cjs' }] }"
+        }
+        "ts-jest" => {
+            "transform: { '\\.ts$': ['ts-jest', { tsconfig: { target: 'es2022', module: 'commonjs', esModuleInterop: true, ignoreDeprecations: '6.0' } }] }"
+        }
+        "esm" => {
+            if name == "mocked" {
+                copy.write("tests/checkout.test.ts", MOCKED_IN_ESM);
+            }
+            "extensionsToTreatAsEsm: ['.ts'], transform: { '\\.ts$': ['@swc/jest', { jsc: { target: 'es2022', parser: { syntax: 'typescript' } }, module: { type: 'es6' } }] }"
+        }
+        other => panic!("{other}"),
+    };
+    let how = how.replace("'\\.", "'\\\\.");
+    let more = match name {
+        "component" => "testEnvironment: 'jsdom'",
+        "workspace" => {
+            "projects: [
+               { ...how, displayName: 'core', rootDir: 'packages/core' },
+               { ...how, displayName: 'app', rootDir: 'packages/app', setupFiles: ['./tests/setup.ts'],
+                 moduleNameMapper: { '^@shop/core$': '<rootDir>/../core/src/price.ts' } },
+             ]"
+        }
+        _ => "",
+    };
+    copy.write(
+        "jest.config.cjs",
+        &format!("const how = {{ {how} }};\nmodule.exports = {{ ...how, {more} }};\n"),
+    );
+    common::link_jest(30, &copy.repo.join("node_modules"));
+    if name == "workspace" {
+        commit_all(&copy);
+    }
+    copy
+}
+
+async fn check_on_jest(form: &str) {
+    for (name, file) in ON_JEST {
+        let began = Instant::now();
+        let copy = jest_copy_of(name, form);
+        let mut expected = Expected::of(name);
+        expected.rows = expected.rows.of_file(file);
+        audit_on(&copy, &format!("jest with {form}"), file, &expected).await;
+        println!("{name}/{file} on jest with {form}: {:?}", began.elapsed());
+    }
+}
+
+#[tokio::test]
+async fn the_outcomes_are_the_same_on_jest_with_babel() {
+    check_on_jest("babel").await;
+}
+
+#[tokio::test]
+async fn the_outcomes_are_the_same_on_jest_with_ts_jest() {
+    check_on_jest("ts-jest").await;
+}
+
+#[tokio::test]
+async fn the_outcomes_are_the_same_on_jest_with_native_modules() {
+    check_on_jest("esm").await;
+}
+
+/// How plain jest ends with this text as the file, in a process and a cache of its own.
+/// The second part is whether it has printed the number of its tests.
+fn plain_jest(copy: &Copy, file: &str, text: &str) -> (bool, bool) {
+    let path = copy.repo.join(file);
+    let before = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text).unwrap();
+    let json = fs::read_to_string(copy.repo.join("package.json")).unwrap();
+    let is_esm = json.contains("experimental-vm-modules");
+    let cache = tempfile::tempdir().unwrap();
+    let mut command = std::process::Command::new("timeout");
+    command.args(["-s", "KILL", "20", "node"]);
+    if is_esm {
+        command.arg("--experimental-vm-modules");
+    }
+    let output = command
+        .args(["node_modules/jest/bin/jest.js", "--ci", "--maxWorkers=2"])
+        .arg("--no-watchman")
+        .arg(format!("--cacheDirectory={}", cache.path().display()))
+        .current_dir(&copy.repo)
+        .output()
+        .unwrap();
+    fs::write(&path, before).unwrap();
+    let said = String::from_utf8_lossy(&output.stderr).contains("Tests: ");
+    (output.status.success(), said)
+}
+
+/// Types changes of the samples into the file and runs plain jest on it. Each way to compile takes
+/// every third mutant and starts at another one, so all of them run. This takes long, so it runs
+/// only when asked for: `--ignored`.
+#[tokio::test]
+#[ignore = "runs plain jest for each mutant"]
+async fn plain_jest_agrees_with_each_outcome() {
+    let (mut wrong, mut no_result, mut compared) = (Vec::new(), Vec::new(), 0);
+    for (turn, form) in ["ts-jest", "babel", "esm"].into_iter().enumerate() {
+        for (name, file) in ON_JEST {
+            let copy = jest_copy_of(name, form);
+            let mut expected = Expected::of(name);
+            expected.rows = expected.rows.of_file(file);
+            let audited = audit_on(&copy, &format!("jest with {form}"), file, &expected).await;
+            let source = fs::read_to_string(copy.repo.join(file)).unwrap();
+            if form == "ts-jest" {
+                // Chaos checks no types, so a change that only they notice is no kill.
+                let config = fs::read_to_string(copy.repo.join("jest.config.cjs")).unwrap();
+                let config = config.replace("{ tsconfig:", "{ diagnostics: false, tsconfig:");
+                assert!(config.contains("diagnostics"));
+                copy.write("jest.config.cjs", &config);
+            }
+            let start = plain_jest(&copy, file, &source);
+            assert_eq!(start, (true, true), "{name} with {form}");
+            let settings = chaos::config::load_settings(&copy.repo).unwrap();
+            let options = FindOptions {
+                strings: settings.strings,
+                off: settings.mutations_off.clone(),
+                ..FindOptions::default()
+            };
+            let found = find_mutants(&source, &copy.repo.join(file), &options).unwrap();
+            for mutant in found.mutants.iter().skip(turn).step_by(3) {
+                let (word, _) =
+                    common::expected::outcome_words(&audited.results.outcomes[&mutant.id]);
+                let mut text = source.clone();
+                text.replace_range(mutant.span.start..mutant.span.end, mutant.code());
+                let (passes, said) = plain_jest(&copy, file, &text);
+                compared += 1;
+                let what = format!(
+                    "{form} {file} {} => {}: {word}, plain jest passes: {passes}, says so: {said}",
+                    mutant.original, mutant.replacement
+                );
+                println!("{what}");
+                let found = matches!(word, "killed" | "timed_out");
+                // jest ends so when a test calls `process.exit(0)` in the only test file. No test
+                // has passed then, so that counts as caught.
+                if passes && !said {
+                    no_result.push(what.clone());
+                }
+                if found == (passes && said) {
+                    wrong.push(what);
+                }
+            }
+        }
+    }
+    println!("{compared} rows compared, {} differ", wrong.len());
+    println!("jest ended with 0 and no result:\n{}", no_result.join("\n"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

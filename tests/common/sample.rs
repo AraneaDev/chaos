@@ -77,7 +77,7 @@ impl Copy {
 
     /// Every audit of this copy keeps its sandboxes here.
     pub fn cache(&self) -> PathBuf {
-        self.tmp.path().canonicalize().unwrap().join("k")
+        self.tmp.path().canonicalize().unwrap().join(".cache")
     }
 
     /// The sandboxes that are left in the cache of this copy.

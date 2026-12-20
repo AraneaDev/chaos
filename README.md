@@ -14,7 +14,7 @@ cargo build --release
 
 The binary is `target/release/chaos`.
 
-Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScript and JavaScript with vitest 4 or 5. Other versions are refused with a message. Projects that test with jest can only be listed so far. I have never run it on a real Mac yet.
+Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScript and JavaScript with vitest 4 or 5 or jest 30. Other versions are refused with a message. I have never run it on a real Mac yet.
 
 ## Use
 
@@ -158,7 +158,7 @@ VariableReplacer and VariableInserter are no part of that: they only run for a n
 
 ### TypeScript and JavaScript
 
-Chaos tests changes in TypeScript and JavaScript with the vitest of the project. With jest it only prints them, with `chaos audit file.ts --list`. It reads `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` and `.cjs`, and no `.d.ts` files, which hold only types. The project folder is the nearest one with a `package.json`, else as for Python. The kinds of change have the same names as for Python:
+Chaos tests changes in TypeScript and JavaScript with the vitest or jest of the project. It reads `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` and `.cjs`, and no `.d.ts` files, which hold only types. The project folder is the nearest one with a `package.json`, else as for Python. The kinds of change have the same names as for Python:
 
 | Kind | Change |
 |---|---|
@@ -198,13 +198,31 @@ A test can start a program or a worker thread that loads the changed file itself
 
 Chaos uses a `.venv` or `venv` in the project if there is one, else the active `VIRTUAL_ENV`, else `python3` from your path. The `python` key only works when `allow_project_commands = true` is set in your own settings file.
 
+### jest
+
+Chaos follows the config of jest, with its `projects`, transforms, environments and setup files, and what the `test` script gives to jest: variables, flags for Node and arguments. Native modules work when the script has `--experimental-vm-modules`, as jest itself asks for. Each test file runs in a Node process of its own, so nothing that one change leaves behind reaches the next. A few things are different from running jest yourself:
+
+- `ts-jest` does not check types, because the switches that Chaos puts in the file are not typed as your code is.
+- A change that ends the process before the tests are done is caught, also when the exit code is 0. With one test file jest itself then ends without an error and without a result.
+- What a change leaves open, such as a timer or a server, counts as it does in jest. With one test file or `--runInBand` jest waits for it and never ends, so the change is caught as a timeout. With more test files jest stops its worker processes, and nobody notices.
+- Test files never share a process, also with `--runInBand`, and `workerThreads` becomes processes.
+- A project with a `testRunner` other than `jest-circus`, or a `runner` that is not built on the one of jest, is left out, with a note.
+- The option `--filter` and the setting `testSequencer` are not followed, and the report says so.
+- A function in the config, such as a plugin written inside the options of `babel-jest`, cannot be given to another process. Chaos stops and names the place. In a file of its own, such as `babel.config.js`, it works.
+
+Patterns such as `testPathIgnorePatterns` and `transformIgnorePatterns` see each path as it is in your project, not where the copy is. Code of your own that looks at whole paths, in a transformer or a resolver, gets those of the copy.
+
 ### The runner
 
 For TypeScript and JavaScript, Chaos runs the tests with the vitest or jest in your `node_modules`. They run from the nearest package above the file that names one of the two in its `test` script or in a config file. When no package does, they run from the nearest one that depends on a runner, else from the nearest package. With a runner in every package, only the tests of the package of the file run, not those of other packages that use it.
 
 There is one exception, for a vitest workspace. When a vitest config in a folder above that package lists `projects`, and the package is one of them, the tests run from there. Then the tests of its other projects count too, as they do when you run vitest there yourself. This holds only when no test of the package itself is lost: every test file that its own config runs for this file has to run there too, its tests have to pass without a change, and they have to reach the same code. A test that fails with its own config too does not count for this. Otherwise the tests run with the config of the package, and those of other packages do not count. To find out, Chaos lets vitest load each config above the package, the nearest first, in the copy. When one lists the package, Chaos runs the tests of the package once there and once with its own config, which takes extra time. A config that does not load, or that lists only other packages, changes nothing. The report says which config was used and why. With `runner_config` Chaos does not look above, so name the config of the package itself to run only its own tests. vitest 4 and 5 do not read `vitest.workspace` files any more, so Chaos does not either.
 
-The config file is the one that the `test` script gives the runner, also when it starts the runner through another script, as with `npm run unit`. A config that only another script names is not used. When the script names none, it is the one that the runner finds by itself. Chaos reads only simple commands. When a script holds more, such as a variable in the name of the config, a `cd` or another `--root`, the runner's default config is used and the report says so. A config file that is named but does not exist is an error, and so are two commands that name different ones. With `runner_config` the scripts are not read at all. The other options of the script, such as `--project` and `--dir`, are not used.
+The config file is the one that the `test` script gives the runner, also when it starts the runner through another script, as with `npm run unit`. A config that only another script names is not used. When the script names none, it is the one that the runner finds by itself. Chaos reads only simple commands. When a script holds more, such as a variable in the name of the config, a `cd` or another `--root`, the runner's default config is used and the report says so. A config file that is named but does not exist is an error, and so are two commands that name different ones. With `runner_config` the scripts do not choose the config or the runner. For vitest the other options of the script, such as `--project` and `--dir`, are not used.
+
+The tests get the variables that the script sets, in front of the runner, through `cross-env` or with `export`, and the flags for Node. Chaos does not follow a program that sets more, such as `dotenv` or `env-cmd`, or a file that the script reads with `source`. The report names it, and what it sets has to be there when you start Chaos.
+
+When the runner has no test file to run, or finds test files in a folder that Chaos does not copy, such as a build folder, there is no report but a message that names them. Put such a folder in `exclude` to do without its tests.
 
 Node is the first one on your path that is not in the project, in the workspace or repository around it, or in any `node_modules`. The `node` key in your own settings file names another.
 

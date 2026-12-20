@@ -4,6 +4,7 @@
 //! The runner comes from the project's `node_modules`, as pytest comes from its virtual
 //! environment. Node never does: a project must not decide which program Chaos starts.
 
+pub use super::scripts::ScriptStart;
 use super::scripts::{self, Reading};
 use crate::config::{Settings, load_user_node};
 use crate::project::{Project, SetupError, WideFolders, ask};
@@ -116,6 +117,8 @@ pub struct Runner {
     /// the package as a project goes before `config`, but only vitest can tell. Empty when the
     /// settings name the config.
     pub above: Vec<Above>,
+    /// What the `test` script gives to jest and its Node. Empty for vitest.
+    pub script: ScriptStart,
 }
 
 /// A config and the folder that the runner is started in for it.
@@ -162,8 +165,10 @@ fn find_runner_with(
         (RunnerKind::Vitest, None) => configs_above(project, package, settings),
         _ => vec![],
     };
+    let script = script_start(package, kind, &mut notes);
     Ok(Runner {
         above,
+        script,
         kind,
         version,
         config,
@@ -252,6 +257,50 @@ fn config_file(
         settings_file.display()
     ));
     Ok(own)
+}
+
+/// How the `test` script starts the runner. Several that differ cannot all be followed.
+fn script_start(package: &Package, kind: RunnerKind, notes: &mut Vec<String>) -> ScriptStart {
+    let starts = package.read_test().unwrap_or_default().starts;
+    let mut starts = (starts.into_iter().filter(|start| start.kind == kind)).map(|start| start.how);
+    let Some(mut first) = starts.next() else {
+        return ScriptStart::default();
+    };
+    let shown = package.folder.join("package.json");
+    let others: Vec<_> = starts.filter(|other| *other != first).collect();
+    if !others.is_empty() {
+        notes.push(format!(
+            "The `test` script in {} starts {kind} more than once, in different ways. Chaos uses what they have in common.",
+            shown.display()
+        ));
+    }
+    for other in others {
+        (first.environment).retain(|pair| other.environment.contains(pair));
+        if first.node_flags != other.node_flags {
+            first.node_flags.clear();
+        }
+        if first.arguments != other.arguments {
+            first.arguments.clear();
+        }
+        let more = other.not_followed.into_iter();
+        let is_new = |name: &String| !first.not_followed.contains(name);
+        let more: Vec<_> = more.filter(is_new).collect();
+        first.not_followed.extend(more);
+    }
+    if !first.not_followed.is_empty() {
+        notes.push(format!(
+            "The `test` script in {} uses `{}`, which Chaos does not follow. The variables that it sets for the tests have to be there when Chaos starts.",
+            shown.display(),
+            first.not_followed.join("`, `")
+        ));
+    }
+    if first.is_partial {
+        notes.push(format!(
+            "The `test` script in {} gives {kind} something that only a shell can work out. Chaos runs the tests without that.",
+            shown.display()
+        ));
+    }
+    first
 }
 
 /// For `Runner::above`. A folder whose script or vitest cannot be used is passed over, since

@@ -128,7 +128,7 @@ impl World {
     async fn audit_until(&mut self, stop: &CancellationToken) -> Result<Results, Failure> {
         let project = self.open();
         let runner = find_runner(&project, &self.settings).unwrap();
-        let sandbox = Sandbox::create_in(&project, &[], &self.base().join("cache")).unwrap();
+        let sandbox = Sandbox::create_in(&project, &[], &self.base().join(".cache")).unwrap();
         let source = fs::read_to_string(&project.file).unwrap();
         let mut found = find_mutants(&source, &project.file, &FindOptions::default()).unwrap();
         if !self.only.is_empty() {
@@ -154,7 +154,7 @@ impl World {
         };
         let results = test_mutants(&context, stop.clone(), |_| {}, &mut self.notes).await;
         drop(sandbox);
-        let left = fs::read_dir(self.base().join("cache/chaos/sandboxes")).unwrap();
+        let left = fs::read_dir(self.base().join(".cache/chaos/sandboxes")).unwrap();
         let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();
         assert!(!left.iter().any(|path| path.is_dir()), "{left:?}");
         let running = processes_in(&self.base());
@@ -225,7 +225,7 @@ fn chaos_with(
         .args(args)
         .current_dir(&world.repo)
         .env("XDG_CONFIG_HOME", base.join("cfg"))
-        .env("XDG_CACHE_HOME", base.join("cache"));
+        .env("XDG_CACHE_HOME", base.join(".cache"));
     change(&mut command);
     let output = command.output().unwrap();
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
@@ -732,14 +732,14 @@ async fn one_package_of_a_workspace_says_that_the_others_did_not_run() {
 }
 
 #[tokio::test]
-async fn jest_is_refused_for_now() {
+async fn another_version_of_jest_is_refused() {
     let world = World::new(5, &[("jest.config.js", "export default {};\n")]).await;
     let packages = world.repo.join("node_modules");
     fs::remove_dir_all(&packages).unwrap();
     for (file, text) in [
         (
             "jest/package.json",
-            r#"{"name": "jest", "version": "30.0.0"}"#,
+            r#"{"name": "jest", "version": "29.7.0"}"#,
         ),
         ("jest/bin/jest.js", ""),
     ] {
@@ -749,10 +749,8 @@ async fn jest_is_refused_for_now() {
     }
     let (code, out, err) = chaos(&world, &["audit", "src/price.ts"]);
     assert_eq!((code, out.as_str()), (1, ""));
-    assert!(err.contains("run with jest"), "{err}");
-    let (code, out, err) = chaos(&world, &["audit", "src/price.ts", "--list"]);
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("a - b"), "{out}");
+    assert!(err.contains("29.7.0"), "{err}");
+    assert!(err.contains("vitest 4 and 5, and jest 30"), "{err}");
 }
 
 #[tokio::test]
@@ -2116,5 +2114,85 @@ async fn a_test_that_fails_under_both_configs_does_not_keep_the_config_above_awa
             assert!(notes.contains("These fail without any change"), "{what}");
             assert_eq!(json["killed"].as_u64().unwrap() > 0, *is_above, "{what}");
         }
+    }
+}
+
+#[tokio::test]
+async fn without_the_test_files_of_the_project_there_is_no_report() {
+    let tests = r#"
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("adds", () => { expect(total(1, 2)).toBe(3); });
+"#;
+    for major in VERSIONS {
+        let config = "export default { test: { include: ['**/*.spec.ts'], exclude: ['old/**'] } };";
+        let files = [("tests/a.test.ts", tests), ("vitest.config.mjs", config)];
+        let world = World::new(major, &files).await;
+        let (code, out, error) = chaos(&world, &["audit", "src/price.ts", "--json"]);
+        assert!(code != 0 && out.is_empty(), "{out}");
+        for part in [
+            "vitest finds no test file",
+            "include **/*.spec.ts",
+            "exclude old/**",
+        ] {
+            assert!(error.contains(part), "{error}");
+        }
+        drop(world);
+
+        let built = tests.replace("../src", "../../src");
+        let files = [
+            ("tests/a.test.ts", tests),
+            ("target/CACHEDIR.TAG", ""),
+            ("target/tests/b.test.ts", &built),
+            ("target/tests/notes.txt", ""),
+        ];
+        let world = World::new(major, &files).await;
+        let (code, out, error) = chaos(&world, &["audit", "src/price.ts", "--json"]);
+        assert!(code != 0 && out.is_empty(), "{out}");
+        assert!(
+            error.contains("not copy: target/tests/b.test.ts. "),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn patterns_for_vitest_see_the_paths_of_the_project() {
+    let tests = r#"
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("adds", () => { expect(total(1, 2)).toBe(3); });
+"#;
+    let config = r#"export default {
+  plugins: [{ name: "own", transform: { filter: { id: /\/p\// }, handler() { throw new Error("not for this file"); } } }],
+  test: { server: { deps: { external: [/\/\.cache\//, /\/sandboxes\//] } } },
+};"#;
+    for major in VERSIONS {
+        let files = [("tests/a.test.ts", tests), ("vitest.config.mjs", config)];
+        let world = World::new(major, &files).await;
+        let (code, out, error) = chaos(&world, &["audit", "src/price.ts", "--json"]);
+        assert_eq!(code, 0, "{error}");
+        let json: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["test_files_used"], 1, "{json}");
+    }
+}
+
+#[tokio::test]
+async fn vitest_gets_the_variables_and_flags_of_the_script() {
+    let tests = r#"
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("adds", () => { expect(total(1, 2)).toBe(Number(process.env.LIMIT)); });
+test("more", () => { expect(process.env.MORE).toBe("yes"); });
+"#;
+    let script = r#"{"name": "p", "type": "module",
+"scripts": {"test": "export MORE=yes && LIMIT=3 vitest run --coverage"}}"#;
+    for major in VERSIONS {
+        let files = [("tests/a.test.ts", tests), ("package.json", script)];
+        let world = World::new(major, &files).await;
+        let (code, out, error) = chaos(&world, &["audit", "src/price.ts", "--json"]);
+        assert_eq!(code, 0, "{error}");
+        let json: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["notes"], serde_json::json!([]));
     }
 }

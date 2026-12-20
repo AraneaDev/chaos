@@ -1,10 +1,10 @@
-//! One Node process that keeps vitest loaded and runs chosen tests with a chosen mutant.
+//! One Node process that keeps vitest or jest loaded and runs chosen tests with a chosen mutant.
 //!
-//! `js/vitest_driver.mjs` is the other side. Both send one JSON value per line over a socket,
+//! `js/vitest_driver.mjs` or `js/jest_driver.mjs` is the other side. Both send one JSON value per line over a socket,
 //! since the project writes to the usual output. The driver says first
 //!
-//! - `{"ready": {"setup", "own"}}`, or `{"error": text}` when vitest cannot load the project.
-//!   `own` has the temporary folders of vitest, and `setup` tells of a global setup.
+//! - `{"ready": {"setup", "own"}}`, or `{"error": text}` when the runner cannot load the project.
+//!   `own` has the temporary folders of the runner, and `setup` tells of a global setup.
 //!
 //! Then it gets one request at a time:
 //!
@@ -15,8 +15,8 @@
 //!   answer has in `rest` the files that may load it, or may not.
 //! - `{"extra": {"project", "file"}}` runs one of those.
 //! - `{"run": {"active", "loading", "bail", "specs": [{"project", "file", "only", "skip"}]}}`
-//!   runs tests with a mutant. `only` has ids of vitest and `skip` names.
-//! - `{"close": true}` lets vitest end.
+//!   runs tests with a mutant. `only` has ids of the runner and `skip` names.
+//! - `{"close": true}` lets the runner end.
 //!
 //! The answer is `{"result": ..}`, or `{"failed": text}` when nothing could be run. Before that
 //! comes `{"test": ..}` for each test that has ended.
@@ -38,7 +38,7 @@ use crate::sandbox::{Runtime, Sandbox};
 use crate::schedule::signals::sent_by_machines;
 use crate::schedule::{stopped_by, stopped_note};
 use crate::typescript::instrument::Instrumented;
-use crate::typescript::runner::Runner;
+use crate::typescript::runner::{Runner, RunnerKind, ScriptStart};
 use node::Node;
 use results::LastErrors;
 use serde::Serialize;
@@ -53,17 +53,30 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use wire::{Answer, Extra, Live, Message, Named, Request, Run, Spec};
 
-const DRIVER: &str = "vitest_driver.mjs";
 /// The folder in that of the session where everything writes down what it reaches in a job.
 const REACHED: &str = "reached";
-const FILES: [(&str, &str); 6] = [
+const FILES: [(&str, &str); 11] = [
     ("chaos_runtime.js", include_str!("js/chaos_runtime.js")),
     ("chaos_copy.mjs", include_str!("js/chaos_copy.mjs")),
     ("chaos_modules.mjs", include_str!("js/chaos_modules.mjs")),
     ("chaos_tests.mjs", include_str!("js/chaos_tests.mjs")),
+    ("chaos_driver.mjs", include_str!("js/chaos_driver.mjs")),
     ("vitest_runner.mjs", include_str!("js/vitest_runner.mjs")),
-    (DRIVER, include_str!("js/vitest_driver.mjs")),
+    ("vitest_driver.mjs", include_str!("js/vitest_driver.mjs")),
+    ("chaos_patterns.cjs", include_str!("js/chaos_patterns.cjs")),
+    ("jest_transform.cjs", include_str!("js/jest_transform.cjs")),
+    ("jest_worker.cjs", include_str!("js/jest_worker.cjs")),
+    ("jest_driver.mjs", include_str!("js/jest_driver.mjs")),
 ];
+
+/// The one of `FILES` that Node starts with.
+fn driver(kind: RunnerKind) -> &'static str {
+    match kind {
+        RunnerKind::Vitest => "vitest_driver.mjs",
+        RunnerKind::Jest => "jest_driver.mjs",
+    }
+}
+
 /// How long the project gets to clean up at the end of a session.
 const CLEAN_UP_TIME: Duration = Duration::from_secs(5);
 /// How long the driver gets to end once its connection is closed. That takes no work, but a busy
@@ -81,21 +94,21 @@ static PREPARING: Mutex<()> = Mutex::new(());
 pub enum SessionError {
     #[error(transparent)]
     Setup(#[from] SetupError),
-    #[error("Cannot prepare the vitest session: {0}")]
+    #[error("Cannot prepare the session of the tests: {0}")]
     Prepare(#[from] io::Error),
     #[error("Cannot start Node {}: {source}", .node.display())]
     Start { node: PathBuf, source: io::Error },
-    #[error("vitest could not load the project:\n{0}")]
-    Load(String),
-    #[error("vitest could not run the tests:\n{0}")]
-    Run(String),
-    #[error("vitest did not run the test files that it should, so nothing is known: {0}.")]
+    #[error("{0} could not load the project:\n{1}")]
+    Load(RunnerKind, String),
+    #[error("{0} could not run the tests:\n{1}")]
+    Run(RunnerKind, String),
+    #[error("The test runner did not run the test files that it should, so nothing is known: {0}.")]
     Files(String),
-    #[error("Node ended before vitest had answered ({status}):\n{output}")]
+    #[error("Node ended before the test runner had answered ({status}):\n{output}")]
     Ended { status: String, output: String },
     #[error("{}", still_running(.processes))]
     StillRunning { processes: Vec<Process> },
-    #[error("Stopped while vitest was busy. Its output so far:\n{output}")]
+    #[error("Stopped while the test runner was busy. Its output so far:\n{output}")]
     Stopped { output: String },
 }
 
@@ -112,7 +125,7 @@ pub enum JobEnd {
         finished: Vec<TestResult>,
         met: bool,
     },
-    /// The first failure has ended the run before vitest told which one it was. Without
+    /// The first failure has ended the run before the runner told which one it was. Without
     /// stopping at the first one it does.
     Cut,
     /// It took longer than its limit, with the time that others took added. `met` is as above.
@@ -145,7 +158,7 @@ pub fn signal_of(status: &str) -> Option<Signal> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
     /// From 0, different for sessions that run at the same time. Tests see it in
-    /// `VITEST_POOL_ID`.
+    /// `VITEST_POOL_ID` or `JEST_WORKER_ID`.
     pub worker: usize,
     /// The mutant that is on from before the config of the project loads, 0 for none.
     pub active_from_start: u32,
@@ -171,7 +184,10 @@ pub struct Session {
 
 /// What it takes to start the process again.
 struct Launch {
+    kind: RunnerKind,
     node: PathBuf,
+    /// How the project starts Node for its tests.
+    script: ScriptStart,
     /// Where the tests run, in the copy.
     root: PathBuf,
     runtime: Runtime,
@@ -187,17 +203,23 @@ struct Launch {
     start: String,
 }
 
-/// What `vitest_driver.mjs` reads when it starts.
+/// What the driver reads when it starts.
 #[derive(Serialize)]
 struct Start<'a> {
     socket: &'a Path,
     folder: &'a Path,
-    /// Where vitest keeps what it has compiled, for every session in this copy.
+    /// Where the runner keeps what it has compiled, for every session in this copy.
     modules: &'a Path,
     /// The copy of everything that can change during an audit.
     copy: &'a Path,
+    /// What that is the copy of. A runner can match a pattern against a whole path.
+    original: &'a Path,
+    /// Folders in `original` that are not in the copy and can have test files.
+    left_out: &'a [PathBuf],
     root: &'a Path,
     config: Option<PathBuf>,
+    /// What the `test` script of the project gives to the runner.
+    arguments: &'a [String],
     audited: &'a Path,
     worker: usize,
     active: u32,
@@ -206,7 +228,7 @@ struct Start<'a> {
 }
 
 impl Session {
-    /// Puts the instrumented file in the sandbox, starts Node and waits until vitest has read
+    /// Puts the instrumented file in the sandbox, starts Node and waits until the runner has read
     /// the config of the project. That can hang, so `stop` ends the wait. Must run in a tokio
     /// runtime with IO and time enabled.
     pub async fn start(
@@ -246,15 +268,20 @@ impl Session {
             folder: &folder,
             modules: &modules,
             copy: &copy,
+            original: &copy_root,
+            left_out: s.left_out(),
             root: &root,
             config: runner.config.as_ref().map(|config| s.path_of(config)),
+            arguments: &runner.script.arguments,
             audited: &s.path_of(&p.file).canonicalize()?,
             worker: options.worker,
             active: options.active_from_start,
             state: options.state,
         };
         let launch = Launch {
+            kind: runner.kind,
             node: runner.node.clone(),
+            script: runner.script.clone(),
             start: serde_json::to_string(&start).map_err(io::Error::from)?,
             root,
             runtime: s.runtime().clone(),
@@ -287,7 +314,7 @@ impl Session {
 
     /// From now on nothing runs in this session after its first run of chosen tests. The global
     /// setup of the project ends with that run, and when that fails, the run does, as far as
-    /// `vitest run` fails by it.
+    /// `vitest run` or `jest` fails by it.
     pub fn only_one(&mut self) {
         self.only_one = true;
     }
@@ -332,7 +359,7 @@ impl Session {
         let live = self.clean_live(stop).await?;
         match live.ask(request, None, stop, &mut Vec::new()).await.0 {
             Answer::Result(value) => Ok(value),
-            Answer::Failed(text) => Err(SessionError::Run(text)),
+            Answer::Failed(text) => Err(SessionError::Run(self.launch.kind, text)),
             Answer::Signal(signal) => Err(self.stopped_by(signal).await),
             Answer::Ended | Answer::TimedOut | Answer::Stopped => Err(self.gone(stop).await),
         }
@@ -358,7 +385,7 @@ impl Session {
     ///
     /// When the source does not tell whether a file loads it, that file runs too, and so do all
     /// others when there are not many. One that did not load it is left out of the answer. So is
-    /// one that fails, hangs or breaks vitest without having loaded it, and a note has their
+    /// one that fails, hangs or breaks the runner without having loaded it, and a note has their
     /// number.
     ///
     /// This has no limit of its own, since nobody knows yet how long the tests take. Cancel
@@ -699,7 +726,7 @@ impl Session {
         let left = (unfinished.map(|test| test.id.to_string()))
             .or_else(|| Some(result.lost.first()?.file.display().to_string()));
         if let Some(left) = left {
-            let status = format!("vitest did not end {left}");
+            let status = format!("{} did not end {left}", self.launch.kind);
             let finished = result.tests.into_iter();
             return JobEnd::Died {
                 status,
@@ -720,7 +747,7 @@ impl Session {
         if let Some(id) = result.missing.first()
             && !loading
         {
-            return failed(format!("vitest has not run {id}"));
+            return failed(format!("{} has not run {id}", self.launch.kind));
         }
         let asked: HashSet<&TestId> = tests.iter().collect();
         if plan.whole.iter().all(|id| asked.contains(id)) {
@@ -794,7 +821,7 @@ impl Session {
     async fn gone(&mut self, stop: &CancellationToken) -> SessionError {
         match self.live.take() {
             Some(live) => live.gone(stop).await,
-            None => SessionError::Run("there is no process".to_string()),
+            None => SessionError::Run(self.launch.kind, "there is no process".to_string()),
         }
     }
 }
@@ -812,9 +839,11 @@ impl Launch {
         let listener = UnixListener::bind(&self.socket)?;
         let mut command = Command::new(&self.node);
         command
-            .arg(self.runtime_path.join(DRIVER))
+            .args(&self.script.node_flags)
+            .arg(self.runtime_path.join(driver(self.kind)))
             .arg(&start)
             .current_dir(&self.root)
+            .envs(self.script.environment.iter().cloned())
             .env("PWD", &self.root)
             .env("TMPDIR", folder.temporary())
             .env("CHAOS_SESSION", &self.folder);
@@ -857,7 +886,7 @@ impl Launch {
             }
             Some(Message::Error(text)) => {
                 live.node.end(Duration::ZERO).await?;
-                Err(SessionError::Load(text))
+                Err(SessionError::Load(self.kind, text))
             }
             _ => Err(live.gone(stop).await),
         }

@@ -7,58 +7,47 @@
 // until the old ones are gone. The order of the files is that of the first run.
 import { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  writeFileSync,
-} from "node:fs";
-import net from "node:net";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { stripVTControlCharacters } from "node:util";
+import {
+  FileGraph,
+  both,
+  checkFound,
+  filesLeftOut,
+  firstRun,
+  folder,
+  helper,
+  here,
+  lastErrors,
+  noTestRuns,
+  notesOn,
+  noteMet,
+  nowPath,
+  outside,
+  outsidePath,
+  reachedPath,
+  readLines,
+  runtime,
+  said,
+  send,
+  serve,
+  short,
+  skipsOf,
+  start,
+  strongest,
+} from "./chaos_driver.mjs";
 import { Modules } from "./chaos_modules.mjs";
 import { fileKey, keyOf, testsOf } from "./chaos_tests.mjs";
 
 // A config or a global setup runs in here and can change these.
-const { Array, Date, Error, Map, Math, Object, Promise, Set, String } = globalThis;
+const { Date, Error, Map, Math, Object, Promise, Set } = globalThis;
 const { parse, stringify } = JSON;
 
-const MESSAGE_LIMIT = 2000;
 // The ones that start processes, threads or contexts of Node itself on this machine.
 const POOLS = ["forks", "threads", "vmForks", "vmThreads"];
-
-const start = parse(readFileSync(process.argv[2], "utf8"));
-const here = import.meta.dirname;
-const folder = realpathSync(start.folder);
-// A file for each test file, with what is reached in what its tests start.
-const reachedPath = path.join(folder, "reached");
-// The same for what the global setup starts.
-const outsidePath = path.join(folder, "outside");
-// What `CHAOS_MUTANT` names, in here and in all that is started. Tests compare the environment
-// with what they had earlier, or got from a global setup, so it never changes.
-const nowPath = path.join(folder, "now");
-// Only what is started looks at that, and not the processes of vitest.
-const helperText = readFileSync(path.join(here, "chaos_runtime.js"), "utf8");
-const runtime = helperText.replace(/\.join\(\)\s*$/, "");
-
-// A config, a plugin or a global setup can load the audited file in here.
-(0, eval)(runtime);
-const helper = globalThis.__chaos;
-helper.active = start.active;
-const noteMet = () => {
-  if (existsSync(reachedPath)) appendFileSync(path.join(reachedPath, "outside"), "met\n");
-};
-helper.tell = noteMet;
-const noTestRuns = () => {
-  writeFileSync(nowPath, `${start.active}\n${outsidePath}`);
-  process.env.CHAOS_MUTANT = nowPath;
-};
-noTestRuns();
 
 // vitest turns a signal that stops this process into an exit code. Chaos has to know the signal.
 process.once("SIGTERM", () => {
@@ -86,16 +75,6 @@ ChildProcess.prototype.spawn = function (options) {
   }
   return spawn.call(this, options);
 };
-
-const socket = net.connect(start.socket);
-const send = (message) => socket.write(`${stringify(message)}\n`);
-// Chaos is gone or wants everything to end. vitest starts its workers in this group.
-socket.on("close", () => process.kill(0, "SIGKILL"));
-socket.on("error", () => process.kill(0, "SIGKILL"));
-
-const short = (text) => stripVTControlCharacters(String(text ?? "")).slice(0, MESSAGE_LIMIT);
-const describe = (error) => short(error?.stack || error?.message || error);
-const said = (error) => ({ name: short(error?.name), message: short(error?.message ?? error) });
 
 let vitest;
 // The state of the copy can come of a global setup, and another config can have another one.
@@ -154,6 +133,14 @@ async function open() {
     // Without a seed of the user it is the time, and every session would have another order.
     const { seed } = config.sequence;
     if (seed >= began && seed <= Date.now()) config.sequence.seed = 1;
+  }
+  // Which modules Node loads itself, and for which a hook of a plugin is there.
+  const { seeAll } = createRequire(import.meta.url)("./chaos_patterns.cjs").placesOf(start);
+  for (const { config, vite } of everyProject()) {
+    seeAll(config.server?.deps);
+    for (const plugin of vite.config.plugins) {
+      for (const hook of ["resolveId", "load", "transform"]) seeAll(plugin[hook]?.filter);
+    }
   }
   compiled.watch(vitest, everyProject());
   keepOrder();
@@ -289,6 +276,8 @@ async function choose(files) {
     const known = all.some((spec) => isIn(spec.moduleId, file)) || left.size > 0;
     if (!known) notes.push(`vitest has no test file ${file}.`);
   }
+  const missing = files ? [] : testsLeftOut();
+  checkFound("vitest", { count: all.length, missing, notes, looked: howItLooks() });
   if (files) return { all, chosen: all, unsure: new Set(), notes };
   const { config } = vitest;
   config.related = [start.audited];
@@ -313,19 +302,7 @@ async function choose(files) {
     if (found !== "loads") unsure.add(key(spec));
   }
   for (const spec of chosen) {
-    const { context, denies } = await graphs.get(spec.project).module(spec.moduleId);
-    if (context) {
-      notes.push(
-        `${spec.moduleId} runs code in a context of its own (node:vm). Where that is the code ` +
-          `of ${start.audited}, no change is switched on in there and nothing is noticed.`,
-      );
-    }
-    if (denies) {
-      notes.push(
-        `${spec.moduleId} starts Node with --permission. Where that may not read and write in ` +
-          "the cache folder of Chaos, what it does with a change is not noticed.",
-      );
-    }
+    notes.push(...notesOn(spec.moduleId, await graphs.get(spec.project).module(spec.moduleId)));
   }
   // Nothing in the source says who uses it, so ask all of them.
   if (chosen.length === unsure.size) {
@@ -337,49 +314,16 @@ async function choose(files) {
 // Files that share a process see what the others have done to it.
 const isShared = (project) => project.config.isolate === false;
 
-// Calls that name a file which Vite does not see as an import.
-const NAMED =
-  /(?:\b(?:importActual|importMock|require|requireActual|resolve)\s*(?:<[^()]*>)?|\bnew\s+URL|\bimport)\s*\(\s*(["'`])((?:(?!\1)[^\\$\n])+)\1\s*[,)]/g;
-// Code that can load a file without its path being there to read. What has the path of its own
-// file can make the path of any other.
-const BLIND = anyOf(
-  /\bcreateRequire\b|\bimport(?:Actual|Mock)\b|\brequire(?:Actual)?\s*\(|\bimport\s*\(/,
-  /\bnew\s+(?:Shared)?Worker\b|\b__(?:dir|file)name\b|\bprocess\s*\.\s*cwd\b/,
-  /\bimport\.meta\.(?:url|dirname|filename|resolve)\b/,
-  // Packages that start programs or workers, or that build or load other files.
-  /["'`](?:node:)?(?:child_process|worker_threads|cluster|vm|module)["'`]/,
-  /["'`](?:zx|clet|bun|piscina|tinypool|workerpool|comlink|jiti|tsx|ts-node|proxyquire)(?:\/[^"'`\n]*)?["'`]/,
-  /["'`](?:vite|rollup|rolldown|webpack|esbuild|tsup|tsdown|unbuild|parcel|bundle-require)(?:\/[^"'`\n]*)?["'`]/,
-  /["'`][@\w./-]*(?:exec|spawn|shell|subprocess|run-script|cli-test|jest-worker|import-fresh)[\w./-]*["'`]/,
-  // A command as a text, also as a tagged one.
-  /[([,`=]\s*["'`](?:node|npx|npm|pnpm|yarn|bunx?|deno|tsx|ts-node|sh|bash|zsh|python3?)["'` ]/,
-  /(?:\$|\b(?:sh|exec|execa|run|cmd))\s*(?:\([^()\n]*\)\s*)?`/,
-  // Source files that are read, to run them or to put them elsewhere.
-  /\b(?:readFile|createReadStream|copyFile|cp)(?:Sync)?\b[^;]*?(?:\.[cm]?[jt]sx?\b|\bsrc\b)/,
-  // A mock without a factory comes from a `__mocks__` folder or is made from the module.
-  /\.\s*(?:mock|doMock)\s*\(\s*(?:import\s*\(\s*)?["'`][^"'`\n]+["'`]\s*\)?\s*,?\s*[){]/,
-);
 // A module that a plugin makes up, and which is in no file. vite has some of its own.
 const MADE_UP = /^\/@id\/(?!(?:__x00__)?(?:vite|rolldown|commonjs|node:|bun:))/;
-// Code that runs another text in a scope of its own, where the helper cannot get to.
-const CONTEXT = /["'`](?:node:)?vm["'`]|\brunIn(?:New)?Context\b/;
-const DENIES = /--(?:experimental-)?permission\b/;
-
-function anyOf(...patterns) {
-  return new RegExp(patterns.map((pattern) => pattern.source).join("|"));
-}
 
 // What the modules of a project load, as far as their source tells. This finds what `related`
 // does not: a setup file, `vi.importActual` in vitest 4, `createRequire` and other programs.
-class Graph {
+class Graph extends FileGraph {
   constructor(project) {
+    super();
     this.project = project;
     this.server = project.vite.environments.ssr;
-    this.modules = new Map();
-    this.setup = "nothing";
-    const { name } = path.parse(start.audited);
-    const literal = name.replace(/[^\w]/g, "\\$&");
-    this.mention = new RegExp(`["'\`/]${literal}(?:\\.[cm]?[jt]sx?)?["'\`]`);
   }
 
   // What every test file of the project has with it.
@@ -399,28 +343,6 @@ class Graph {
     }
   }
 
-  // "loads", "unsure" or "nothing".
-  async look(file) {
-    let found = this.setup;
-    const seen = new Set();
-    const visit = [file];
-    while (visit.length > 0) {
-      const at = visit.pop();
-      if (at === start.audited) return "loads";
-      if (seen.has(at) || at.includes("/node_modules/")) continue;
-      seen.add(at);
-      const { loads, blind } = await this.module(at);
-      if (blind) found = strongest(found, "unsure");
-      visit.push(...loads);
-    }
-    return found;
-  }
-
-  module(file) {
-    if (!this.modules.has(file)) this.modules.set(file, this.read(file));
-    return this.modules.get(file);
-  }
-
   async read(file) {
     if (!existsSync(file)) return { loads: [], blind: false };
     const code = await this.server.transformRequest(file).catch(() => null);
@@ -430,42 +352,16 @@ class Graph {
       const inside = path.join(this.project.config.root, dep);
       loads.push((dep.startsWith("/@fs/") ? dep.slice(4) : inside).replace(/\?.*$/, ""));
     }
-    const named = [];
-    const text = readFileSync(file, "utf8");
-    const rest = text.replace(NAMED, (_, quote, name) => {
-      named.push(name);
-      return "";
-    });
-    const quoted = rest.replace(/^\s*(?:import|export)\b.*$/gm, "");
-    const isMadeUp = deps.some((dep) => MADE_UP.test(dep));
-    let blind = !code || isMadeUp || BLIND.test(rest) || this.mention.test(quoted);
+    const { named, ...told } = this.scan(readFileSync(file, "utf8"));
+    let blind = !code || told.blind || deps.some((dep) => MADE_UP.test(dep));
     for (const name of named) {
       if (/^(?!file:)[a-z][\w+.-]+:/i.test(name)) continue;
       const found = await this.server.pluginContainer.resolveId(name, file).catch(() => null);
       if (found?.id) loads.push(found.id.replace(/\?.*$/, ""));
       else blind = true;
     }
-    const context = CONTEXT.test(text) && this.mention.test(text);
-    return { loads, blind, context, denies: DENIES.test(text) };
+    return { ...told, loads, blind };
   }
-}
-
-const strongest = (a, b) => ["loads", "unsure", "nothing"].find((one) => one === a || one === b);
-
-const linesOf = (file) => (existsSync(file) ? readFileSync(file, "utf8").split("\n") : []);
-
-// What another process or thread has written down: see `join` in `chaos_runtime.js`.
-function readLines(file) {
-  const ids = new Set();
-  const tokens = new Set();
-  let met = false;
-  for (const line of linesOf(file)) {
-    const range = /^(\d+) (\d+)$/.exec(line);
-    if (range) for (let id = +range[1]; id <= +range[2]; id++) ids.add(id);
-    else if (line.startsWith("token ")) tokens.add(line.slice("token ".length));
-    else if (line === "met") met = true;
-  }
-  return { ids, tokens, met };
 }
 
 const everyProject = () =>
@@ -514,8 +410,6 @@ async function tearDown() {
   clearTimeout(timer);
   return errors;
 }
-
-const both = (list, set) => [...new Set([...list, ...set])];
 
 // `vitest run` does the global setup of every project with a test file, and a test can use that of
 // another project. vitest itself does those of `specs`, and then an error ends the run.
@@ -636,22 +530,30 @@ async function run(specs, { active, loading, bail, files, doubtful, last }) {
   return { ...result, signal: stoppedBy, unhandled, met, cut, outside: { ids, tokens } };
 }
 
-function outside() {
-  const started = readLines(outsidePath);
-  return {
-    ids: both(helper.loading, started.ids),
-    tokens: both(helper.tokens, started.tokens),
-    met: started.met,
-  };
+// The test files of the project in folders that the copy does not have.
+function testsLeftOut() {
+  const left = filesLeftOut().map((file) => path.relative(start.original, file));
+  const isTest = (file) =>
+    vitest.projects.some((project) =>
+      project.matchesTestGlob(path.join(start.copy, file), () =>
+        readFileSync(path.join(start.original, file), "utf8"),
+      ),
+    );
+  return left.filter(isTest);
 }
 
-const PARTS = ["tests", "errors", "unhandled", "files", "lost", "ran"];
-
-// How many files may run only because nobody knows better. Each takes a new worker, so about a
-// quarter of a second and the time of its tests: for this many half a minute, once in an audit.
-const EXTRA_FILES = 100;
-// How many files a note names.
-const NAMES = 10;
+// The settings that say which files are tests, for a message.
+function howItLooks() {
+  const settings = vitest.projects.map(({ name, config }) => {
+    const { dir, root, include, exclude, includeSource } = config;
+    const used = { include, exclude, includeSource };
+    const all = Object.entries(used).filter(([, value]) => value?.length > 0);
+    const of = name ? `the project "${name}" has ` : "";
+    const at = path.relative(start.copy, dir || root) || ".";
+    return `${of}folder ${at}; ${all.map(([key, value]) => `${key} ${value.join(", ")}`).join("; ")}`;
+  });
+  return `vitest looks for them with these settings: ${settings.join(". ")}.`;
+}
 
 // The test files of the project, and what their source tells about the audited file. vitest reads
 // folders and projects side by side, so its own order is another one each time. Only one session
@@ -668,16 +570,7 @@ async function list({ files: asked }) {
     found: chosen.includes(spec) ? found(spec) : "nothing",
   }));
   const others = all.filter((spec) => !chosen.includes(spec));
-  let skips = null;
-  if (others.length > EXTRA_FILES) {
-    const names = others.slice(0, NAMES).map((spec) => spec.moduleId);
-    const more = ` and ${others.length - NAMES} more`;
-    skips =
-      `${others.length} of ${all.length} test files did not run, because nothing in their ` +
-      `source leads to ${start.audited}: ${names.join(", ")}${more}. One that reaches it ` +
-      "through a package or a server can be among them. Then name the test files in the " +
-      '"tests" setting, and exactly those run.';
-  }
+  const skips = skipsOf(others.map((spec) => spec.moduleId), all);
   return { files, notes, skips };
 }
 
@@ -697,77 +590,6 @@ async function lists(folder) {
   };
 }
 
-// Runs those of `files` that load the audited file for sure, and gives the others in `rest`: first
-// those of which the source does not tell, then, unless `skips`, those that do not seem to. Chaos
-// asks for these one by one, so that one that hangs or breaks is left out alone.
-async function firstRun({ files, skips }) {
-  const notes = [];
-  const job = { active: 0, loading: false, bail: 0 };
-  // Files that share a process can only run together.
-  const isDoubtful = (one) => one.found === "unsure" && !one.shared;
-  const likely = files.filter(isDoubtful);
-  const others = files.filter((one) => one.found === "nothing");
-  const sure = files.filter((one) => !likely.includes(one) && !others.includes(one));
-  const unsure = files.filter((one) => one.found === "unsure");
-  const specs = (some) => some.map(({ project, file }) => specOf(project, file));
-  const result = await run(specs(sure), job);
-  let rest = [];
-  let skipped = false;
-  if (result.outside.tokens.length > 0) {
-    // What loads it in this process can be a server that any test talks to.
-    const more = await run(specs([...likely, ...others]), job);
-    result.signal ??= more.signal;
-    for (const part of PARTS) result[part].push(...more[part]);
-    result.outside = more.outside;
-  } else {
-    dropOthers(result, new Set(unsure.map(({ project, file }) => fileKey(project, file))));
-    skipped = skips;
-    const extra = [...likely, ...(skips ? [] : others)];
-    rest = extra.map(({ project, file, found }) => ({ project, file, likely: found === "unsure" }));
-  }
-  for (const { file } of result.lost) {
-    notes.push(`The tests of ${file} are not used: their process ended before they did.`);
-  }
-  const globalSetup = hasSetup();
-  if (globalSetup) {
-    notes.push(
-      "The project has a global setup. What a test changes in there could still be there for " +
-        "the next mutant, so each gets a new session of vitest, which takes longer.",
-    );
-  }
-  const copies = both(result.files.flatMap((file) => file.others), []);
-  return { ...result, others: copies, globalSetup, notes, rest, skipped };
-}
-
-// The teardown after a first run: what fails without a mutant, and what only that comes by.
-async function lastErrors() {
-  const errors = await tearDown();
-  const { ids, tokens } = outside();
-  return { errors, outside: { ids, tokens } };
-}
-
-async function runExtra({ project, file }) {
-  return run([specOf(project, file)], { active: 0, loading: false, bail: 0, doubtful: true });
-}
-
-// Leaves out the files that only ran because they share a process with others, when none of those
-// has loaded the audited file.
-function dropOthers(result, unsure) {
-  const of = ({ project, file }) => fileKey(project, file);
-  const used = new Set(result.files.filter((f) => f.tokens.length > 0).map(of));
-  const sharing = result.files.filter((file) => file.shared && used.has(of(file)));
-  const shared = new Set(sharing.map((file) => file.project));
-  const drop = new Set();
-  for (const file of result.files) {
-    const stays = used.has(of(file)) || (file.shared && shared.has(file.project));
-    if (unsure.has(of(file)) && !stays) drop.add(of(file));
-  }
-  result.files = result.files.filter((file) => !drop.has(of(file)));
-  result.tests = result.tests.filter((test) => !drop.has(of(test.id)));
-  result.errors = result.errors.filter((error) => !drop.has(of(error)));
-  result.lost = result.lost.filter((file) => !drop.has(of(file)));
-}
-
 function specOf(name, file) {
   const project = vitest.projects.find((project) => project.name === name);
   if (!project) throw new Error(`vitest has no project "${name}"`);
@@ -775,51 +597,22 @@ function specOf(name, file) {
 }
 
 async function runJob(job) {
-  const specs = job.specs.map(({ project, file }) => specOf(project, file));
   const files = Object.fromEntries(
     job.specs.map(({ project, file, only, skip }) => [fileKey(project, file), { only, skip }]),
   );
-  return run(specs, { ...job, files });
+  return run(specsOf(job.specs), { ...job, files });
 }
 
-async function answer(request) {
-  if (request.close) {
-    await vitest?.close();
-    process.exit(0);
-  }
-  try {
-    const { first, extra } = request;
-    const result = await (request.set_up
-      ? setUp()
-      : request.tear_down
-        ? lastErrors()
-        : request.list
-          ? list(request.list)
-          : request.lists
-            ? lists(request.lists)
-            : first
-              ? firstRun(first)
-              : extra
-                ? runExtra(extra)
-                : runJob(request.run));
-    send({ result });
-  } catch (error) {
-    send({ failed: describe(error) });
-  }
-}
+const specsOf = (files) => files.map(({ project, file }) => specOf(project, file));
+const runFiles = (files, job) => run(specsOf(files), job);
 
-// What the global setup of the project leaves behind must not end this process.
-process.on("unhandledRejection", (error) => console.error(error));
-process.on("uncaughtException", (error) => console.error(error));
-
-let text = "";
-let last = open().then(
-  (ready) => send({ ready }),
-  (error) => send({ error: describe(error) }),
-);
-socket.setEncoding("utf8");
-socket.on("data", (data) => {
-  const lines = (text + data).split("\n");
-  text = lines.pop();
-  for (const line of lines) last = last.then(() => answer(parse(line)));
+serve(open, {
+  set_up: setUp,
+  tear_down: () => lastErrors(tearDown),
+  list,
+  lists,
+  first: (first) => firstRun(first, { name: "vitest", run: runFiles, hasSetup }),
+  extra: (one) => runFiles([one], { active: 0, loading: false, bail: 0, doubtful: true }),
+  run: runJob,
+  close: () => vitest?.close(),
 });

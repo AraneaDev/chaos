@@ -8,6 +8,7 @@ use super::{Context, Work};
 use crate::schedule::Failure;
 use crate::schedule::bounds::Halt;
 use crate::typescript::runner::Runner;
+use crate::typescript::scripts::ScriptStart;
 use crate::typescript::session::{FirstRun, SessionError, State, TestFile, TestId, TestResult};
 use crate::typescript::workspace::is_part;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -51,6 +52,8 @@ pub(super) async fn choose(
         let higher = Runner {
             package_root: above.folder,
             config: Some(above.config),
+            // That is how the package itself starts vitest, with its own config.
+            script: ScriptStart::default(),
             ..runner.clone()
         };
         let there = match run_above(ctx, &higher, stop).await? {
@@ -171,7 +174,7 @@ async fn run(
         Ok(Ok(first)) if first.signal.is_some() => Ok(Err("were stopped".to_string())),
         Ok(Ok(first)) => Ok(Ok(first)),
         // It runs nothing at all, so there is nothing to lose.
-        Ok(Err(SessionError::Load(_))) => Ok(Ok(FirstRun::default())),
+        Ok(Err(SessionError::Load(..))) => Ok(Ok(FirstRun::default())),
         Ok(Err(error)) => Ok(Err(format!("do not run ({error})"))),
         Err(Failure::TooSlowFor { .. }) => Ok(Err("take too long".to_string())),
         Err(Failure::NotEnoughMemory { .. }) => Ok(Err("need too much memory".to_string())),

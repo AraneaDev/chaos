@@ -656,3 +656,50 @@ fn vitest_configs_above_the_package_are_given_unless_the_settings_name_one() {
     let runner = find_runner_with(&f.project(), &settings, &node, Duration::from_secs(20)).unwrap();
     assert_eq!(runner.above, []);
 }
+
+#[test]
+fn the_script_tells_how_jest_is_started() {
+    let f = Fixture::new();
+    f.install("repo", "jest", JEST);
+    f.scripts(&[("test", "TZ=UTC jest --ci")]);
+    let found = f.find().unwrap();
+    assert_eq!(found.script.environment, [("TZ".into(), "UTC".into())]);
+    assert_eq!(found.script.arguments, ["--ci"]);
+    assert_eq!(found.notes, [] as [&str; 0]);
+
+    f.scripts(&[(
+        "test",
+        "A=1 B=1 jest --ci a && A=1 B=2 jest --ci b && jest c",
+    )]);
+    let found = f.find().unwrap();
+    assert_eq!(found.script, ScriptStart::default());
+    assert_eq!(found.notes.len(), 1, "{:?}", found.notes);
+    assert!(
+        found.notes[0].contains("more than once"),
+        "{:?}",
+        found.notes
+    );
+
+    f.scripts(&[("test", "A=$HERE jest --ci")]);
+    let found = f.find().unwrap();
+    assert_eq!(found.script.arguments, ["--ci"]);
+    assert!(found.notes[0].contains("only a shell"), "{:?}", found.notes);
+
+    let script = "dotenv -e .env.test -- jest a && . ./.env && jest b";
+    f.scripts(&[("test", script)]);
+    let found = f.find().unwrap();
+    let note = found.notes.last().unwrap();
+    assert!(note.contains("uses `dotenv`, `. ./.env`"), "{note}");
+}
+
+#[test]
+fn a_program_before_vitest_that_is_not_followed_is_named() {
+    let f = Fixture::new();
+    f.install("repo", "vitest", VITEST);
+    f.scripts(&[("test", "env-cmd -f .env.test vitest run")]);
+    let found = f.find().unwrap();
+    let [note] = &found.notes[..] else {
+        panic!("{:?}", found.notes);
+    };
+    assert!(note.contains("uses `env-cmd`, which"), "{note}");
+}

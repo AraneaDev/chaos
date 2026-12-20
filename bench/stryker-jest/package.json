@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "dependencies": {
+    "@stryker-mutator/core": "10.2.0",
+    "@stryker-mutator/jest-runner": "10.2.0"
+  }
+}
