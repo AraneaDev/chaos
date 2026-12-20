@@ -112,8 +112,16 @@ impl Copy {
 }
 
 /// Runs the `chaos` binary in the copy, which may use only the copy, with a cache of its own.
-/// Gives the exit code, stdout and stderr.
+/// An audit tests everything again. Gives the exit code, stdout and stderr.
 pub fn chaos(copy: &Copy, args: &[&str]) -> (i32, String, String) {
+    let fresh: Vec<&str>;
+    let args = match args {
+        ["audit", rest @ ..] if !rest.contains(&"--list") => {
+            fresh = [&["audit", "--fresh"], rest].concat();
+            &fresh[..]
+        }
+        _ => args,
+    };
     let base = copy.tmp.path().canonicalize().unwrap();
     let config = base.join("cfg/chaos");
     fs::create_dir_all(&config).unwrap();

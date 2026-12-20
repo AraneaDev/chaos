@@ -5,15 +5,16 @@
 use crate::changed::{ChangedError, ChangedLines, changed_lines, checked_base};
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::find::{FindError, FindOptions, Found};
+use crate::fingerprint::{Earlier, fingerprint, reason, reusable};
 use crate::identity::{MutantKey, Split, Subset, keys};
 use crate::ignored::{Entry, IgnoredChange, IgnoredError, load_ignored};
-use crate::mutant::{Mutant, Mutator, Skipped};
+use crate::mutant::{Mutant, Mutator, Outcome, Skipped};
 use crate::project::{Language, Location, Project, SetupError, locate, open_project};
 use crate::python::compiler::Compiler;
 use crate::python::instrument::{DecodeError, LeftOut, decode_source, instrument, instrument_for};
 use crate::python::parse::NoStack;
 use crate::python::select::select_tests;
-use crate::report::{Facts, LineRange, Report};
+use crate::report::{Facts, LineRange, Report, Reused};
 use crate::runs::{self, Limit, RunError, RunId, SavedMutant, SavedResult, SavedRun};
 use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, Results, test_mutants};
@@ -41,6 +42,8 @@ pub struct AuditRequest {
     pub max_survivors: Option<usize>,
     /// For the whole audit, from its start.
     pub time_limit: Option<Duration>,
+    /// Test everything again, also what an earlier audit of the same code and tests measured.
+    pub fresh: bool,
 }
 
 impl AuditRequest {
@@ -429,6 +432,11 @@ async fn audit_located(
         subset,
         settings: settings.clone(),
         began,
+        reuse: if request.fresh {
+            Reuse::Fresh
+        } else {
+            Reuse::Yes
+        },
     };
     let language = location.language;
     let Tested {
@@ -438,6 +446,8 @@ async fn audit_located(
         results,
         left_out,
         left_behind,
+        fingerprint,
+        reused,
     } = job.run(location, stop, progress, notes).await?;
 
     let ignored_mutants: Vec<IgnoredChange> = (read.ignored.iter())
@@ -468,6 +478,13 @@ async fn audit_located(
     });
     report.sandbox_left_behind = left_behind.map(|folder| folder.display().to_string());
     report.notes = notes.clone();
+    report.reused = reused.len();
+    report.reused_from = (reused.iter())
+        .map(|(number, run)| Reused {
+            number: *number,
+            run: run.to_string(),
+        })
+        .collect();
     // Only what the whole file has tells that an entry matches nothing. A run of the changed
     // lines is never complete, also when the file is new.
     let is_whole = request.is_whole();
@@ -497,12 +514,18 @@ async fn audit_located(
         strings: settings.strings,
         mutations_off: settings.mutations_off,
         partial: report.partial,
+        left_tests_out: report.test_files_left_out > 0
+            || report.test_files_not_tried > 0
+            || report.still_running.is_some()
+            || !report.unreliable_tests.is_empty(),
         complete: is_whole && !report.partial,
         limit: Limit {
             lines: report.lines.clone(),
             diff_base: report.diff_base.clone(),
             changed_lines: report.changed_lines.clone(),
         },
+        fingerprint,
+        measured_in: reused.into_iter().collect(),
         results: saved,
         read,
         language,
@@ -545,6 +568,17 @@ pub(crate) struct Job<'a> {
     pub subset: Subset,
     /// The time limit counts from here.
     pub began: Instant,
+    pub reuse: Reuse,
+}
+
+/// What a job does with the results of earlier audits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reuse {
+    /// Neither uses them nor takes a fingerprint, as for `verify`, which is there to test again.
+    Never,
+    /// Tests everything, and takes a fingerprint for later audits.
+    Fresh,
+    Yes,
 }
 
 /// What came out, with the copy of the project deleted.
@@ -560,6 +594,10 @@ pub(crate) struct Tested {
     pub left_out: Vec<LeftOut>,
     /// Where the copy still is, when it could not be deleted.
     pub left_behind: Option<PathBuf>,
+    /// Of the project, when it was the same before the copy and after the tests.
+    pub fingerprint: Option<String>,
+    /// The results that were used again, by number, with the run that measured each.
+    pub reused: Vec<(u32, RunId)>,
 }
 
 impl Job<'_> {
@@ -576,6 +614,7 @@ impl Job<'_> {
             settings,
             subset,
             began,
+            reuse,
         } = self;
         let language = location.language;
         let deadline = began + settings.time_limit;
@@ -608,6 +647,8 @@ impl Job<'_> {
                 results: None,
                 left_out: Vec::new(),
                 left_behind: None,
+                fingerprint: None,
+                reused: Vec::new(),
             });
         }
 
@@ -615,6 +656,55 @@ impl Job<'_> {
             Language::Python => None,
             Language::TypeScript => Some(runner_for(&project, &settings, notes).await?),
         };
+        // Before the copy, so that a change after this shows in the one after the tests.
+        let print = match reuse {
+            Reuse::Never => None,
+            Reuse::Fresh | Reuse::Yes => {
+                let (project, settings, runner) =
+                    (project.clone(), settings.clone(), runner.clone());
+                let source = read.source.clone();
+                blocking(move || fingerprint_of(&project, &settings, runner.as_ref(), &source))
+                    .await?
+            }
+        };
+        let earlier = match &print {
+            // A key can be wrong when the time was up while finding.
+            Some(print) if reuse == Reuse::Yes && all_looked_at => {
+                let (root, file, print) =
+                    (project.root.clone(), project.file.clone(), print.clone());
+                let (source, mutants) = (read.source.clone(), read.found.mutants.clone());
+                blocking(move || earlier_results(&root, &file, &print, &source, &mutants)).await?
+            }
+            _ => HashMap::new(),
+        };
+        let mut carried = Carried::default();
+        let to_test: Vec<Mutant> = (read.chosen.iter())
+            .filter(|mutant| {
+                !earlier
+                    .get(&mutant.id)
+                    .is_some_and(|e| carried.add(mutant.id, e))
+            })
+            .cloned()
+            .collect();
+        check(&stop)?;
+        if to_test.is_empty() {
+            // All is known, so there is nothing to copy or run.
+            progress(Progress { done: 0, total: 0 });
+            let results = Results {
+                outcomes: carried.outcomes,
+                ..Results::default()
+            };
+            return Ok(Tested {
+                project,
+                read,
+                all_looked_at,
+                results: Some(results),
+                left_out: carried.left_out,
+                left_behind: None,
+                fingerprint: print,
+                reused: carried.reused,
+            });
+        }
         let sandbox = blocking({
             let project = project.clone();
             let exclude = settings.exclude.clone();
@@ -631,6 +721,7 @@ impl Job<'_> {
                 settings: &settings,
                 sandbox: &sandbox,
                 read: &read,
+                to_test: &to_test,
                 token: &random_token(),
                 deadline,
             };
@@ -643,9 +734,23 @@ impl Job<'_> {
         // Deleting a large copy takes a while, and must not hold up the runtime's thread.
         let left_behind = blocking(move || sandbox.delete()).await?;
         match (outcome, left_behind) {
-            (Ok((results, mut left_out)), left_behind) => {
-                let ids: HashSet<u32> = read.chosen.iter().map(|m| m.id).collect();
+            (Ok((mut results, mut left_out)), left_behind) => {
+                let ids: HashSet<u32> = to_test.iter().map(|m| m.id).collect();
                 left_out.retain(|l| ids.contains(&l.id));
+                left_out.extend(carried.left_out);
+                results.outcomes.extend(carried.outcomes);
+                // Saved with the results only when nothing changed while the tests ran.
+                let print = match print {
+                    Some(before) => {
+                        let source = read.source.clone();
+                        let (project, settings) = (project.clone(), settings.clone());
+                        let after = blocking(move || {
+                            fingerprint_of(&project, &settings, runner.as_ref(), &source)
+                        });
+                        after.await?.filter(|after| *after == before)
+                    }
+                    None => None,
+                };
                 Ok(Tested {
                     project,
                     read,
@@ -653,6 +758,8 @@ impl Job<'_> {
                     results: Some(results),
                     left_out,
                     left_behind,
+                    fingerprint: print,
+                    reused: carried.reused,
                 })
             }
             (Err(error), Some(folder)) => Err(AuditError::CopyLeft {
@@ -661,6 +768,81 @@ impl Job<'_> {
             }),
             (Err(error), None) => Err(error),
         }
+    }
+}
+
+/// The fingerprint of the project, when the file is still the one that was read: else the
+/// mutants are of another file than the one in the fingerprint.
+fn fingerprint_of(
+    project: &Project,
+    settings: &Settings,
+    runner: Option<&Runner>,
+    source: &str,
+) -> Option<String> {
+    let print = fingerprint(project, settings, runner)?;
+    let bytes = std::fs::read(&project.file).ok()?;
+    let now = match Language::of(&project.file)? {
+        Language::Python => decode_source(&bytes).ok()?,
+        Language::TypeScript => String::from_utf8(bytes).ok()?,
+    };
+    (now == source).then_some(print)
+}
+
+/// What earlier runs with this fingerprint measured, by the number each mutant has now.
+fn earlier_results(
+    root: &Path,
+    file: &Path,
+    print: &str,
+    source: &str,
+    mutants: &[Mutant],
+) -> HashMap<u32, Earlier> {
+    let runs = runs::earlier(root, file, print);
+    if runs.is_empty() {
+        return HashMap::new();
+    }
+    let found = reusable(&runs);
+    let Some(language) = Language::of(file) else {
+        return HashMap::new();
+    };
+    // Without keys nothing can be matched, which only costs the tests.
+    let Ok(made) = keys(source, file, language, mutants) else {
+        return HashMap::new();
+    };
+    let matched = mutants.iter().zip(made);
+    matched
+        .filter_map(|(mutant, key)| Some((mutant.id, found.get(&key)?.clone())))
+        .collect()
+}
+
+/// The results that are used again, as the tests would have given them.
+#[derive(Default)]
+struct Carried {
+    outcomes: BTreeMap<u32, Outcome>,
+    left_out: Vec<LeftOut>,
+    reused: Vec<(u32, RunId)>,
+}
+
+impl Carried {
+    /// False when the result has to be tested again after all.
+    fn add(&mut self, id: u32, earlier: &Earlier) -> bool {
+        let outcome = match &earlier.result {
+            SavedResult::Killed { test } => Outcome::Killed { test: test.clone() },
+            SavedResult::Survived { tests_run } => Outcome::Survived {
+                tests_run: *tests_run,
+            },
+            SavedResult::NotReached => Outcome::NotReached,
+            // No test result, so not counted as one.
+            SavedResult::CouldNotBeSwitched { reason: text } => {
+                let reason = reason(text);
+                self.left_out.push(LeftOut { id, reason });
+                self.outcomes.insert(id, Outcome::NotMeasured { reason });
+                return true;
+            }
+            _ => return false,
+        };
+        self.outcomes.insert(id, outcome);
+        self.reused.push((id, earlier.run.clone()));
+        true
     }
 }
 
@@ -673,8 +855,12 @@ struct NewRun {
     strings: bool,
     mutations_off: Vec<Mutator>,
     partial: bool,
+    left_tests_out: bool,
     complete: bool,
     limit: Limit,
+    fingerprint: Option<String>,
+    /// The run that measured each result that was used again.
+    measured_in: HashMap<u32, RunId>,
     read: Read,
     results: HashMap<u32, SavedResult>,
     language: Language,
@@ -693,6 +879,7 @@ impl NewRun {
                 key,
                 line: mutant.line,
                 result: self.results.remove(&mutant.id)?,
+                measured_in: self.measured_in.remove(&mutant.id),
             })
         });
         let run = SavedRun {
@@ -705,9 +892,10 @@ impl NewRun {
             strings: self.strings,
             mutations_off: self.mutations_off,
             partial: self.partial,
+            left_tests_out: self.left_tests_out,
             complete: self.complete,
             limit: self.limit,
-            fingerprint: None,
+            fingerprint: self.fingerprint,
         };
         runs::save(run)
     }
@@ -731,6 +919,8 @@ struct Steps<'a> {
     settings: &'a Settings,
     sandbox: &'a Sandbox,
     read: &'a Read,
+    /// Of the chosen mutants, those whose results are not known yet.
+    to_test: &'a [Mutant],
     token: &'a str,
     deadline: Instant,
 }
@@ -767,7 +957,7 @@ impl Steps<'_> {
             instrumented: &instrumented,
             token: self.token,
             switched: &self.read.found.mutants,
-            mutants: &self.read.chosen,
+            mutants: self.to_test,
             selection: &selection,
             settings: self.settings,
             deadline,
@@ -799,7 +989,7 @@ impl Steps<'_> {
             source: &self.read.source,
             instrumented: &instrumented,
             token: self.token,
-            mutants: &self.read.chosen,
+            mutants: self.to_test,
             settings: self.settings,
             deadline: self.deadline,
             machine: &crate::limits::Machine::now,

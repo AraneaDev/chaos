@@ -1,0 +1,289 @@
+use super::*;
+use crate::mutant::Mutator;
+use crate::runs::{Limit, SavedMutant, VERSION};
+use std::os::unix::fs::symlink;
+
+fn key(number: u32) -> MutantKey {
+    MutantKey {
+        function: "f".into(),
+        statement: "return a+b".into(),
+        mutator: Mutator::Arithmetic,
+        original: "a+b".into(),
+        replacement: "a-b".into(),
+        occurrence: number,
+        of: 9,
+    }
+}
+
+fn every_result() -> Vec<SavedResult> {
+    vec![
+        SavedResult::Killed { test: "t".into() },
+        SavedResult::Survived { tests_run: 2 },
+        SavedResult::NotReached,
+        SavedResult::TimedOut,
+        SavedResult::NotMeasured { reason: "a".into() },
+        SavedResult::NotRun { reason: "b".into() },
+        SavedResult::CouldNotBeSwitched { reason: "c".into() },
+        SavedResult::Ignored { reason: "d".into() },
+    ]
+}
+
+fn run(id: &str, results: Vec<SavedResult>) -> SavedRun {
+    let mutants = results
+        .into_iter()
+        .zip(1..)
+        .map(|(result, number)| SavedMutant {
+            number,
+            key: key(number),
+            line: 1,
+            result,
+            measured_in: None,
+        });
+    SavedRun {
+        version: VERSION,
+        id: id.parse().unwrap(),
+        saved_at: 0,
+        root: "/p".into(),
+        file: "/p/a.py".into(),
+        strings: false,
+        mutations_off: Vec::new(),
+        partial: false,
+        left_tests_out: false,
+        complete: true,
+        limit: Limit::default(),
+        fingerprint: Some("f".into()),
+        mutants: mutants.collect(),
+    }
+}
+
+/// The numbers of the changes that `runs` give a result for.
+fn numbers(runs: &[SavedRun]) -> Vec<u32> {
+    let mut numbers: Vec<u32> = reusable(runs).keys().map(|k| k.occurrence).collect();
+    numbers.sort_unstable();
+    numbers
+}
+
+#[test]
+fn a_partial_run_gives_only_its_kills() {
+    let mut partial = run("aaaaaa", every_result());
+    partial.partial = true;
+    // Killed, and could not be switched, which is no test result.
+    assert_eq!(numbers(&[partial]), [1, 7]);
+    let mut left_out = run("aaaaaa", every_result());
+    left_out.left_tests_out = true;
+    assert_eq!(numbers(&[left_out]), [1, 7]);
+    // A whole run gives what it missed too, and never a time-out or what said nothing.
+    assert_eq!(numbers(&[run("aaaaaa", every_result())]), [1, 2, 3, 7]);
+}
+
+#[test]
+fn a_catch_wins_and_names_the_run_that_measured_it() {
+    let missed = run("bbbbbb", vec![SavedResult::Survived { tests_run: 1 }]);
+    let mut caught = run("aaaaaa", vec![SavedResult::Killed { test: "t".into() }]);
+    caught.mutants[0].measured_in = Some("cccccc".parse().unwrap());
+    let found = reusable(&[missed, caught]);
+    let earlier = &found[&key(1)];
+    assert_eq!(earlier.result, SavedResult::Killed { test: "t".into() });
+    assert_eq!(earlier.run.to_string(), "cccccc");
+}
+
+#[test]
+fn a_reason_is_kept_once() {
+    let first = reason("cannot be written here");
+    let again = reason(&String::from("cannot be written here"));
+    assert!(std::ptr::eq(first, again));
+}
+
+fn of_environment(vars: &[(&str, &str)]) -> String {
+    let mut print = Print::new();
+    let vars = vars
+        .iter()
+        .map(|(n, v)| (OsString::from(n), OsString::from(v)));
+    print.environment(vars);
+    print.finish()
+}
+
+#[test]
+fn only_variables_of_the_terminal_do_not_count() {
+    let base = of_environment(&[("PATH", "/bin"), ("HOME", "/h")]);
+    assert_eq!(base, of_environment(&[("HOME", "/h"), ("PATH", "/bin")]));
+    let terminal = [
+        ("PATH", "/bin"),
+        ("HOME", "/h"),
+        ("TERM_PROGRAM", "x"),
+        ("COLUMNS", "80"),
+        ("SSH_TTY", "/dev/pts/1"),
+        ("CLAUDECODE", "1"),
+        ("PWD", "/somewhere"),
+        ("INVOCATION_ID", "4043233c95494d748093e10ddc4fd92a"),
+    ];
+    assert_eq!(base, of_environment(&terminal));
+    for other in [("PATH", "/usr/bin"), ("PYTHONHASHSEED", "0"), ("TZ", "UTC")] {
+        let vars = [("PATH", "/bin"), ("HOME", "/h"), other];
+        assert_ne!(base, of_environment(&vars), "{other:?}");
+    }
+}
+
+struct Folder {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Folder {
+    fn new() -> Folder {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("p");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("a.py"), "x = 1\n").unwrap();
+        fs::write(root.join("tests/test_a.py"), "def test(): pass\n").unwrap();
+        Folder { _tmp: tmp, root }
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    /// The part of the files, or `None`.
+    fn files(&self, node: bool) -> Option<String> {
+        let project = Project {
+            copy_root: self.root.clone(),
+            root: self.root.clone(),
+            file: self.root.join("a.py"),
+            python: PathBuf::new(),
+            python_version: (0, 0),
+            pytest_version: (0, 0),
+            plugins: Vec::new(),
+            notes: Vec::new(),
+        };
+        let mut print = Print::new();
+        print.files(&project, &self.root, &Settings::default(), node)?;
+        Some(print.finish())
+    }
+}
+
+#[test]
+fn every_file_of_the_copy_counts_and_nothing_else() {
+    let folder = Folder::new();
+    let before = folder.files(false).unwrap();
+    for (rel, text) in [
+        (".chaos/ignored.json", "{}"),
+        ("__pycache__/a.pyc", "x"),
+        (".git/HEAD", "ref: refs/heads/main\n"),
+        ("node_modules/x/index.js", "x"),
+    ] {
+        folder.write(rel, text);
+        assert_eq!(folder.files(false).unwrap(), before, "{rel}");
+    }
+    folder.write("tests/conftest.py", "X = 1\n");
+    let with_helper = folder.files(false).unwrap();
+    assert_ne!(with_helper, before);
+    folder.write("tests/conftest.py", "X = 2\n");
+    assert_ne!(folder.files(false).unwrap(), with_helper);
+}
+
+#[test]
+fn what_cannot_be_read_gives_no_fingerprint() {
+    let folder = Folder::new();
+    let outside = folder.root.with_file_name("elsewhere");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("data.txt"), "1").unwrap();
+    // A file outside counts by its content.
+    symlink(outside.join("data.txt"), folder.root.join("data.txt")).unwrap();
+    let before = folder.files(false).unwrap();
+    fs::write(outside.join("data.txt"), "2").unwrap();
+    assert_ne!(folder.files(false).unwrap(), before);
+    // A folder outside would be too much to read.
+    symlink(&outside, folder.root.join("data")).unwrap();
+    assert_eq!(folder.files(false), None);
+    fs::remove_file(folder.root.join("data")).unwrap();
+    // A file that cannot be opened.
+    use std::os::unix::fs::PermissionsExt;
+    let secret = folder.root.join("secret.txt");
+    fs::write(&secret, "s").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&secret).is_err() {
+        assert_eq!(folder.files(false), None);
+    }
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(folder.files(false).is_some());
+}
+
+#[test]
+fn above_the_limit_there_is_no_fingerprint() {
+    let folder = Folder::new();
+    let mut print = Print::new();
+    let mut total = MOST_BYTES;
+    assert_eq!(print.content(&folder.root.join("a.py"), &mut total), None);
+    let mut total = 0;
+    assert_eq!(
+        print.content(&folder.root.join("a.py"), &mut total),
+        Some(())
+    );
+    assert_eq!(total, 6);
+}
+
+#[test]
+fn a_node_package_counts_by_its_version() {
+    let folder = Folder::new();
+    folder.write("package.json", "{}");
+    let package = |version: &str| {
+        let text = format!(r#"{{"name": "fake", "version": "{version}"}}"#);
+        folder.write("node_modules/fake/package.json", &text);
+        folder.write("node_modules/@scope/other/package.json", "{}");
+        folder.files(true).unwrap()
+    };
+    let before = package("1.0.0");
+    assert_eq!(package("1.0.0"), before);
+    assert_ne!(package("1.0.1"), before);
+    // A cache in there is no package.
+    folder.write("node_modules/.vite/deps/x.js", "x");
+    assert_eq!(package("1.0.1"), package("1.0.1"));
+    folder.write("node_modules/.package-lock.json", "{\"a\": 1}");
+    assert_ne!(package("1.0.1"), before);
+}
+
+#[test]
+fn python_loads_code_only_from_where_it_is_seen() {
+    let folder = Folder::new();
+    let base = folder.root.parent().unwrap();
+    let prefix = base.join("prefix");
+    for rel in ["prefix/lib/python3.14", "env/lib/site-packages", "src"] {
+        fs::create_dir_all(base.join(rel)).unwrap();
+    }
+    let prefixes = [prefix.clone(), prefix.clone()];
+    let places = Places {
+        copy_root: &folder.root,
+        prefixes: &prefixes,
+    };
+    assert_eq!(places.of(&prefix.join("lib/python3.14")), Place::Seen);
+    assert_eq!(
+        places.of(&base.join("env/lib/site-packages")),
+        Place::Packages
+    );
+    assert_eq!(places.of(&folder.root), Place::Seen);
+    assert_eq!(places.of(&base.join("nothing")), Place::Seen);
+    assert_eq!(places.of(&base.join("src")), Place::Unseen);
+}
+
+#[test]
+fn an_editable_install_outside_the_copy_is_not_seen() {
+    let folder = Folder::new();
+    let site = folder.root.with_file_name("site-packages");
+    let info = site.join("own-1.0.dist-info");
+    fs::create_dir_all(&info).unwrap();
+    let mut print = Print::new();
+    assert_eq!(print.packages(&site, &folder.root), Some(()));
+    let url = |place: &Path| {
+        let text = format!(
+            r#"{{"url": "file://{}", "dir_info": {{"editable": true}}}}"#,
+            place.display()
+        );
+        fs::write(info.join("direct_url.json"), text).unwrap();
+    };
+    url(&folder.root);
+    assert_eq!(print.packages(&site, &folder.root), Some(()));
+    url(&folder.root.with_file_name("other"));
+    assert_eq!(print.packages(&site, &folder.root), None);
+}

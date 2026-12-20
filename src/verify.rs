@@ -1,7 +1,7 @@
 //! Tests again what an earlier audit had missed, after somebody has added tests. The steps are
 //! those of an audit, with fewer mutants.
 
-use crate::audit::{AuditError, Job, STILL_LOOKING, Tested, blocking, shown_name};
+use crate::audit::{AuditError, Job, Reuse, STILL_LOOKING, Tested, blocking, shown_name};
 use crate::config::{UserSettings, load_settings};
 use crate::identity::{MutantKey, Subset, keys};
 use crate::ignored::load_ignored;
@@ -146,6 +146,7 @@ pub async fn verify(
             },
             settings,
             began,
+            reuse: Reuse::Never,
         };
         let language = location.language;
         let tested = job
@@ -501,6 +502,7 @@ mod tests {
             },
             line: 3,
             result: SavedResult::NotReached,
+            measured_in: None,
         }
     }
 
@@ -518,6 +520,7 @@ mod tests {
             strings: false,
             mutations_off: vec![],
             partial: false,
+            left_tests_out: false,
             complete: true,
             limit: runs::Limit::default(),
             fingerprint: None,

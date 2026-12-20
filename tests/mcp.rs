@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const TOOL_DESCRIPTION: &str = "Mutation testing for one Python, TypeScript or JavaScript file. Makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Changes set aside with the ignore tool are not tested and are counted as ignored. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off).";
+const TOOL_DESCRIPTION: &str = "Mutation testing for one Python, TypeScript or JavaScript file. Makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Changes set aside with the ignore tool are not tested and are counted as ignored. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off). Results of an earlier audit of the same code and tests are used again, and the result says how many; \"fresh\" tests everything again.";
 
 #[derive(Clone, Default)]
 struct Notices(Arc<Mutex<Vec<ProgressNotificationParam>>>);
@@ -63,8 +63,12 @@ fn arguments(value: Value) -> serde_json::Map<String, Value> {
     value.as_object().unwrap().clone()
 }
 
+/// Tests everything again unless the call says otherwise, so that no test reuses a result unless
+/// that is what it tests.
 fn audit_call(arguments_value: Value) -> CallToolRequestParams {
-    CallToolRequestParams::new("audit").with_arguments(arguments(arguments_value))
+    let mut arguments = arguments(arguments_value);
+    arguments.entry("fresh").or_insert(json!(true));
+    CallToolRequestParams::new("audit").with_arguments(arguments)
 }
 
 fn verify_call(arguments_value: Value) -> CallToolRequestParams {
@@ -220,6 +224,7 @@ async fn lists_the_tools_with_their_schemas() {
         [
             "diffBase",
             "file",
+            "fresh",
             "lines",
             "maxSurvivors",
             "strings",
@@ -229,7 +234,13 @@ async fn lists_the_tools_with_their_schemas() {
     assert!(tool["outputSchema"]["properties"]["survivors"].is_object());
     assert!(tool["outputSchema"]["properties"]["not_reached_mutants"].is_object());
     assert!(tool["outputSchema"]["properties"]["run"].is_object());
-    for name in ["lines", "changed_lines", "diff_base"] {
+    for name in [
+        "lines",
+        "changed_lines",
+        "diff_base",
+        "reused",
+        "reused_from",
+    ] {
         assert!(
             tool["outputSchema"]["properties"][name].is_object(),
             "{name}"
@@ -1151,4 +1162,25 @@ async fn diff_base_audits_only_the_changed_lines() {
     );
     assert!(data["mutants"].as_u64().unwrap() > 0, "{data}");
     assert_eq!(project.sandboxes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_audit_reuses_and_fresh_tests_again() {
+    let project = Project::priced();
+    let server = Server::start(&project).await;
+    let audit = |fresh: bool| call(&server, json!({"file": "price.py", "fresh": fresh}));
+    let first = audit(false).await;
+    assert_eq!(first["isError"], json!(false), "{first}");
+    assert_eq!(first["structuredContent"]["reused"], 0, "{first}");
+    let second = audit(false).await;
+    let data = &second["structuredContent"];
+    let n = data["reused"].as_u64().unwrap();
+    assert!(n > 0, "{second}");
+    let run = first["structuredContent"]["run"].as_str().unwrap();
+    let line = format!(
+        "{n} of {n} results come from an earlier audit of the same code and tests. From run {run}."
+    );
+    assert!(text_of(&second).contains(&line), "{second}");
+    let fresh = audit(true).await;
+    assert_eq!(fresh["structuredContent"]["reused"], 0, "{fresh}");
 }

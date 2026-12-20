@@ -845,7 +845,7 @@ def run_chaos(args, work, use_git):
     dest, env = prepare_chaos(args, work, use_git)
     try:
         expected = expected_test_files(dest, args.tests)
-        code, out, err, seconds = run_process([args.chaos, "audit", args.file, "--json"], dest, env)
+        code, out, err, seconds = run_process([args.chaos, "audit", args.file, "--json", "--fresh"], dest, env)
         run = {"seconds": seconds, "problems": [], "stderr": err.strip()[-2000:]}
         if code != 0:
             run["problems"].append(f"chaos exited with {code}: {err.strip()[-500:]}")
@@ -898,7 +898,7 @@ def probe_failures(probes):
 
 def one_probe(args, dest, env, line):
     code, out, err, _ = run_process(
-        [args.chaos, "audit", args.file, "--lines", f"{line}-{line}", "--json"], dest, env
+        [args.chaos, "audit", args.file, "--lines", f"{line}-{line}", "--json", "--fresh"], dest, env
     )
     if code != 0:
         raise RuntimeError(f"chaos exited with {code}: {err.strip()[-300:]}")

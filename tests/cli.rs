@@ -7,7 +7,18 @@ use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Runs chaos. An audit tests everything again, so that no test reuses a result unless that is
+/// what it tests: those use `run_reusing`.
 fn run(project: &Project, args: &[&str]) -> (i32, String, String) {
+    match args {
+        ["audit", rest @ ..] if !rest.contains(&"--list") => {
+            run_reusing(project, &[&["audit", "--fresh"], rest].concat())
+        }
+        _ => run_reusing(project, args),
+    }
+}
+
+fn run_reusing(project: &Project, args: &[&str]) -> (i32, String, String) {
     let output = project.chaos(args).output().unwrap();
     (
         output.status.code().unwrap_or(-1),
@@ -2452,4 +2463,274 @@ fn deleted_lines_test_the_code_around_them() {
     let around = listed_lines(&project, &["--diff-base", "HEAD"]);
     assert_eq!(around, listed_lines(&project, &["--lines", "2-3"]));
     assert!(!around.is_empty());
+}
+
+// Reusing earlier results.
+
+/// The file outside the project that the tests of `counted` write a line to each time they run.
+fn counter(project: &Project) -> std::path::PathBuf {
+    project.base().join("count")
+}
+
+/// How often the tests of `counted` have run.
+fn tests_ran(project: &Project) -> usize {
+    fs::read_to_string(counter(project)).map_or(0, |text| text.lines().count())
+}
+
+/// `price.py` with a test that counts its runs, and others that leave the boundary at 100 open.
+fn counted() -> Project {
+    let project = Project::priced();
+    let tests = format!(
+        "{PRICE_TESTS}\n\ndef test_counted():\n    with open({:?}, 'a') as f:\n        f.write('x\\n')\n",
+        counter(&project).display().to_string()
+    );
+    project.write("tests/test_price.py", &tests);
+    project
+}
+
+/// The same for `price.ts`.
+fn counted_typescript() -> Project {
+    let project = Project::priced_typescript();
+    let tests = format!(
+        "import {{ appendFileSync }} from 'node:fs';\n{PRICE_TS_TESTS}\ntest('counted', () => {{\n  appendFileSync({:?}, 'x\\n');\n}});\n",
+        counter(&project).display().to_string()
+    );
+    project.write("price.test.ts", &tests);
+    project
+}
+
+/// An audit as JSON that may reuse what earlier ones found, with these variables set.
+fn reusing(project: &Project, args: &[&str], env: &[(&str, &str)]) -> serde_json::Value {
+    let mut command = project.chaos(&[&["audit", "--json"], args].concat());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.output().unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn reused(report: &serde_json::Value) -> u64 {
+    report["reused"].as_u64().unwrap()
+}
+
+#[test]
+fn the_second_audit_starts_no_test() {
+    for (project, file) in [(counted(), "price.py"), (counted_typescript(), "price.ts")] {
+        let first = reusing(&project, &[file], &[]);
+        let ran = tests_ran(&project);
+        assert!(ran > 0, "{first}");
+        assert_eq!(reused(&first), 0, "{first}");
+        let second = reusing(&project, &[file], &[]);
+        assert_eq!(tests_ran(&project), ran, "{second}");
+        assert_eq!(project.sandboxes(), 0);
+        let n = reused(&second);
+        assert!(n > 0, "{second}");
+        for field in [
+            "score",
+            "mutants",
+            "killed",
+            "timed_out",
+            "survived",
+            "not_reached",
+        ] {
+            assert_eq!(second[field], first[field], "{field}: {second}");
+        }
+        assert_eq!(second["survivors"], first["survivors"], "{second}");
+        // Each result says which run measured it, and the audit is a run of its own.
+        let from = second["reused_from"].as_array().unwrap();
+        assert_eq!(from.len() as u64, n, "{second}");
+        assert!(from.iter().all(|r| r["run"] == first["run"]), "{second}");
+        assert_ne!(second["run"], first["run"]);
+        // A result reused again still names the run that measured it.
+        let (code, text, err) = run_reusing(&project, &["audit", file]);
+        assert_eq!(code, 0, "{err}");
+        let line = format!(
+            "\n{n} of {n} results come from an earlier audit of the same code and tests. From run {}.\n",
+            first["run"].as_str().unwrap()
+        );
+        assert!(text.contains(&line), "{text}");
+        assert_eq!(tests_ran(&project), ran);
+    }
+}
+
+/// Audits twice, with `change` in between, and checks that every result was measured again.
+fn runs_everything_again(
+    project: &Project,
+    env: &[(&str, &str)],
+    change: impl FnOnce(),
+    env_after: &[(&str, &str)],
+) {
+    let file = if project.repo.join("price.ts").exists() {
+        "price.ts"
+    } else {
+        "price.py"
+    };
+    let first = reusing(project, &[file], env);
+    let ran = tests_ran(project);
+    change();
+    let again = reusing(project, &[file], env_after);
+    assert!(tests_ran(project) > ran, "{again}");
+    assert_eq!(reused(&again), 0, "{again}");
+    assert_eq!(again["killed"], first["killed"], "{again}");
+}
+
+#[test]
+fn a_changed_test_runs_everything_again() {
+    let project = counted();
+    let tests = fs::read_to_string(project.repo.join("tests/test_price.py")).unwrap();
+    let change = || project.write("tests/test_price.py", &format!("{tests}# A note.\n"));
+    runs_everything_again(&project, &[], change, &[]);
+}
+
+#[test]
+fn a_changed_helper_runs_everything_again() {
+    let project = counted();
+    project.write("tests/conftest.py", "LIMIT = 100\n");
+    let change = || project.write("tests/conftest.py", "LIMIT = 101\n");
+    runs_everything_again(&project, &[], change, &[]);
+}
+
+#[test]
+fn a_changed_chaos_toml_runs_everything_again() {
+    let project = counted();
+    let settings = fs::read_to_string(project.repo.join("chaos.toml")).unwrap();
+    let change = || project.write("chaos.toml", &format!("{settings}# A note.\n"));
+    runs_everything_again(&project, &[], change, &[]);
+}
+
+#[test]
+fn a_changed_lock_file_runs_everything_again() {
+    let project = counted();
+    project.write("uv.lock", "version = 1\n");
+    let change = || project.write("uv.lock", "version = 2\n");
+    runs_everything_again(&project, &[], change, &[]);
+}
+
+#[test]
+fn another_version_of_an_installed_package_runs_everything_again() {
+    let project = counted();
+    let site = project.base().join("lib/site-packages");
+    fs::create_dir_all(site.join("fake-1.0.dist-info")).unwrap();
+    let path = site.display().to_string();
+    let env = [("PYTHONPATH", path.as_str())];
+    let change = || {
+        fs::rename(
+            site.join("fake-1.0.dist-info"),
+            site.join("fake-1.1.dist-info"),
+        )
+        .unwrap();
+    };
+    runs_everything_again(&project, &env, change, &env);
+
+    let project = counted_typescript();
+    let package = |version: &str| {
+        let text = format!(r#"{{"name": "fake", "version": "{version}"}}"#);
+        project.write("node_modules/fake/package.json", &text);
+    };
+    package("1.0.0");
+    runs_everything_again(&project, &[], || package("1.0.1"), &[]);
+}
+
+#[test]
+fn an_environment_variable_runs_everything_again() {
+    let project = counted();
+    let env = [("CHAOS_TEST_SETTING", "1")];
+    runs_everything_again(&project, &[], || {}, &env);
+    // Those that differ from one terminal to the next do not count.
+    let before = tests_ran(&project);
+    let terminal = [
+        ("CHAOS_TEST_SETTING", "1"),
+        ("TERM", "dumb"),
+        ("COLUMNS", "7"),
+    ];
+    let again = reusing(&project, &["price.py"], &terminal);
+    assert_eq!(tests_ran(&project), before, "{again}");
+    assert!(reused(&again) > 0, "{again}");
+}
+
+#[test]
+fn a_file_changed_during_the_audit_is_not_reused() {
+    let project = counted();
+    let notes = project.repo.join("notes.txt");
+    let tests = fs::read_to_string(project.repo.join("tests/test_price.py")).unwrap();
+    let writes = format!(
+        "{tests}\n\ndef test_writes_into_the_project():\n    with open({:?}, 'a') as f:\n        f.write('x\\n')\n",
+        notes.display().to_string()
+    );
+    project.write("tests/test_price.py", &writes);
+    // With more workers the copies after the first run would show the change, and stop the audit.
+    let settings = fs::read_to_string(project.repo.join("chaos.toml")).unwrap();
+    project.write("chaos.toml", &format!("{settings}workers = 1\n"));
+    let first = reusing(&project, &["price.py"], &[]);
+    let saved = saved_run(&project, first["run"].as_str().unwrap());
+    assert_eq!(saved["fingerprint"], serde_json::Value::Null, "{saved}");
+    let ran = tests_ran(&project);
+    let again = reusing(&project, &["price.py"], &[]);
+    assert!(tests_ran(&project) > ran, "{again}");
+    assert_eq!(reused(&again), 0, "{again}");
+}
+
+#[test]
+fn a_narrow_audit_helps_a_later_full_one() {
+    let project = counted();
+    let narrow = reusing(&project, &["price.py", "--lines", "2"], &[]);
+    let measured = ["killed", "survived", "not_reached"].map(|f| narrow[f].as_u64().unwrap());
+    let measured: u64 = measured.iter().sum();
+    assert!(measured > 0, "{narrow}");
+    let ran = tests_ran(&project);
+    let full = reusing(&project, &["price.py"], &[]);
+    assert_eq!(reused(&full), measured, "{full}");
+    // The rest of the file had to be tested.
+    assert!(tests_ran(&project) > ran, "{full}");
+    let fresh = reusing(&project, &["price.py", "--fresh"], &[]);
+    for field in ["killed", "survived", "not_reached"] {
+        assert_eq!(full[field], fresh[field], "{field}: {full}");
+    }
+}
+
+#[test]
+fn an_ignored_change_does_not_cost_the_rest() {
+    let project = counted();
+    let first = reusing(&project, &["price.py"], &[]);
+    let all = reused(&reusing(&project, &["price.py"], &[]));
+    let number = first["survivors"][0]["numbers"][0]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let (code, _, err) = ignore(&project, &first, &[&number, "--reason", REASON]);
+    assert_eq!(code, 0, "{err}");
+    let ran = tests_ran(&project);
+    let without = reusing(&project, &["price.py"], &[]);
+    assert_eq!(tests_ran(&project), ran, "{without}");
+    assert_eq!(reused(&without), all - 1, "{without}");
+    assert_eq!(without["not_scored"]["ignored"], 1, "{without}");
+    // Brought back, it has the result of the run before it was ignored, which saw the same code.
+    let (code, _, err) = ignore(&project, &first, &[&number, "--remove"]);
+    assert_eq!(code, 0, "{err}");
+    let back = reusing(&project, &["price.py"], &[]);
+    assert_eq!(tests_ran(&project), ran, "{back}");
+    assert_eq!(reused(&back), all, "{back}");
+    assert_eq!(back["survived"], first["survived"], "{back}");
+}
+
+#[test]
+fn fresh_runs_everything() {
+    let project = counted();
+    let first = reusing(&project, &["price.py"], &[]);
+    let ran = tests_ran(&project);
+    let fresh = reusing(&project, &["price.py", "--fresh"], &[]);
+    assert!(tests_ran(&project) > ran, "{fresh}");
+    assert_eq!(reused(&fresh), 0, "{fresh}");
+    assert_eq!(fresh["killed"], first["killed"], "{fresh}");
+    // What it measured can be used later.
+    let ran = tests_ran(&project);
+    let later = reusing(&project, &["price.py"], &[]);
+    assert_eq!(tests_ran(&project), ran, "{later}");
+    let from = later["reused_from"].as_array().unwrap();
+    assert!(from.iter().all(|r| r["run"] == fresh["run"]), "{later}");
+    // `--list` runs nothing, so there is nothing to test again.
+    let (code, _, err) = run_reusing(&project, &["audit", "price.py", "--list", "--fresh"]);
+    assert_eq!(code, 1, "{err}");
 }

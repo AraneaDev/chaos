@@ -629,7 +629,68 @@ impl CopySize {
     }
 }
 
+/// What the copy does with an entry of a folder that it copies. The fingerprint asks the same, so
+/// that it reads what the copy holds and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Copied {
+    Yes,
+    /// The `node_modules` of a Node project, which the copy makes of links, see `packages`.
+    Modules,
+    /// Left out. `tests_there` when it is a folder a runner could find test files in.
+    No {
+        tests_there: bool,
+    },
+}
+
+/// What decides which entries are copied.
+pub(crate) struct Choice<'a> {
+    pub rules: &'a Rules,
+    /// Whether the tests run in Node.
+    pub node: bool,
+    /// Where all sandboxes live, and the saved runs next to them. Never copied: other audits
+    /// write there.
+    pub sandboxes: &'a Path,
+    pub runs: &'a Path,
+}
+
+impl Choice<'_> {
+    /// For the entry at `path`, which is `rel` below the folder that is copied.
+    pub(crate) fn of(&self, path: &Path, rel: &Path, kind: fs::FileType) -> Copied {
+        let name = rel.file_name().unwrap_or_default();
+        if self.node && name == packages::MODULES {
+            return Copied::Modules;
+        }
+        let is_skipped = self.rules.skips_entry(rel, path, kind.is_dir());
+        let is_own = path == self.sandboxes || path == self.runs;
+        if !is_skipped && !is_own && !(self.node && packages::is_store(rel)) {
+            return Copied::Yes;
+        }
+        let is_history = [".git", ".hg"].iter().any(|history| name == *history);
+        let tests_there =
+            is_skipped && self.node && kind.is_dir() && !is_history && !self.rules.is_excluded(rel);
+        Copied::No { tests_there }
+    }
+}
+
+/// `<cache>/chaos/sandboxes` and `<cache>/chaos/runs` as a copy compares them, made or not.
+pub(crate) fn own_places(cache: &Path) -> (PathBuf, PathBuf) {
+    let place = |name: &str| {
+        let path = cache.join("chaos").join(name);
+        path.canonicalize().unwrap_or(path)
+    };
+    (place("sandboxes"), place(RUNS_DIR))
+}
+
 impl Copier<'_> {
+    fn choice(&self) -> Choice<'_> {
+        Choice {
+            rules: self.rules,
+            node: self.node,
+            sandboxes: self.sandboxes,
+            runs: &self.runs,
+        }
+    }
+
     fn copy_tree(&self) -> Result<Node, SetupError> {
         let meta = fs::metadata(self.copy_root).map_err(|e| self.failed(self.copy_root, e))?;
         self.copy_dir(self.copy_root, self.dest_root, Path::new(""), &meta)
@@ -674,27 +735,21 @@ impl Copier<'_> {
             let rel = rel.join(entry.file_name());
             let target = dst.join(entry.file_name());
             let kind = entry.file_type().map_err(|e| self.failed(&path, e))?;
-            if self.node && entry.file_name() == packages::MODULES {
-                let node = self.copy_modules(&path, &target)?;
-                children.extend(node.map(|node| (c_string(&entry.file_name()), node)));
-                continue;
-            }
-            let is_skipped = self.rules.skips_entry(&rel, &path, kind.is_dir());
-            let is_own = path == self.sandboxes || path == self.runs;
-            if is_skipped || is_own || (self.node && packages::is_store(&rel)) {
-                let is_history = [".git", ".hg"]
-                    .iter()
-                    .any(|name| entry.file_name() == *name);
-                if is_skipped
-                    && self.node
-                    && kind.is_dir()
-                    && !is_history
-                    && !self.rules.is_excluded(&rel)
-                {
-                    let mut left_out = self.left_out.lock().unwrap_or_else(PoisonError::into_inner);
-                    left_out.push(path);
+            match self.choice().of(&path, &rel, kind) {
+                Copied::Yes => {}
+                Copied::Modules => {
+                    let node = self.copy_modules(&path, &target)?;
+                    children.extend(node.map(|node| (c_string(&entry.file_name()), node)));
+                    continue;
                 }
-                continue;
+                Copied::No { tests_there } => {
+                    if tests_there {
+                        let mut left_out =
+                            self.left_out.lock().unwrap_or_else(PoisonError::into_inner);
+                        left_out.push(path);
+                    }
+                    continue;
+                }
             }
             let node = if kind.is_symlink() {
                 Some(self.copy_link(&path, &target, &rel)?)

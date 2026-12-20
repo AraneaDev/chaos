@@ -68,8 +68,11 @@ struct AuditArgs {
     #[arg(long)]
     json: bool,
     /// Only print the mutants the audit would make; no test runs
-    #[arg(long, conflicts_with_all = ["max_survivors", "time_limit"])]
+    #[arg(long, conflicts_with_all = ["max_survivors", "time_limit", "fresh"])]
     list: bool,
+    /// Test everything again, also what an earlier audit of the same code and tests measured
+    #[arg(long)]
+    fresh: bool,
 }
 
 #[derive(clap::Args)]
@@ -290,6 +293,7 @@ fn request_of(args: AuditArgs) -> AuditRequest {
         },
         max_survivors: args.max_survivors,
         time_limit: args.time_limit,
+        fresh: args.fresh,
     }
 }
 

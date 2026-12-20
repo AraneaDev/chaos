@@ -28,6 +28,7 @@ async fn finding_the_mutants_of_a_large_file_does_not_hold_up_the_runtime() {
         strings: None,
         max_survivors: None,
         time_limit: None,
+        fresh: true,
     };
     let user = UserSettings {
         allowed_folders: vec![project.base()],

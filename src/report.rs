@@ -291,11 +291,24 @@ pub struct Report {
     /// known after an audit of the whole file that did not stop early. They stay in the file
     /// until you remove them.
     pub outdated_ignored: Vec<Entry>,
+    /// Results that an earlier audit of the same code and tests measured, so they were not tested
+    /// again. Each is in `reused_from`.
+    pub reused: usize,
+    /// For each of `reused`, the number of the change and the run that measured it.
+    pub reused_from: Vec<Reused>,
     /// Set when the copy of the project could not be deleted: where it is still.
     pub sandbox_left_behind: Option<String>,
     /// What you should know about the project and its tests, such as a folder that is not copied,
     /// tests that fail without any change, or which config of a workspace was used.
     pub notes: Vec<String>,
+}
+
+/// A result that was not tested again, and the run that measured it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Reused {
+    /// Its number in `run`.
+    pub number: u32,
+    pub run: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -516,6 +529,8 @@ impl Report {
             not_reached_mutants,
             ignored_mutants: facts.ignored.clone(),
             outdated_ignored: Vec::new(),
+            reused: 0,
+            reused_from: Vec::new(),
             sandbox_left_behind: None,
             notes: vec![],
         }
@@ -653,6 +668,25 @@ impl Report {
         }
         if let Some(limit) = self.limit() {
             let _ = writeln!(out, "{limit}");
+        }
+        if self.reused > 0 {
+            let n = &self.not_scored;
+            let results = self.killed
+                + self.timed_out
+                + self.survived
+                + self.not_reached
+                + n.not_measured
+                + n.not_run;
+            let mut runs: Vec<&str> = self.reused_from.iter().map(|r| r.run.as_str()).collect();
+            runs.sort_unstable();
+            runs.dedup();
+            let word = if runs.len() == 1 { "run" } else { "runs" };
+            let _ = writeln!(
+                out,
+                "{} of {results} results come from an earlier audit of the same code and tests. From {word} {}.",
+                self.reused,
+                runs.join(", ")
+            );
         }
         if self.partial {
             let why = if self.stopped_at_time_limit {
@@ -1351,6 +1385,8 @@ mod tests {
             not_reached_mutants: Vec::new(),
             ignored_mutants: Vec::new(),
             outdated_ignored: Vec::new(),
+            reused: 0,
+            reused_from: Vec::new(),
             sandbox_left_behind: None,
             notes: vec![],
         }
@@ -1458,6 +1494,33 @@ mod tests {
         assert_eq!(
             json["notes"][0],
             "Only /a/b is copied, not /a, because it is /."
+        );
+    }
+
+    #[test]
+    fn reused_results_are_counted_with_their_runs() {
+        let mut report = full();
+        assert!(!report.text().contains("earlier audit"));
+        report.reused = 53;
+        let run = |number: u32| Reused {
+            number,
+            run: if number < 50 { "1b2c3d" } else { "0a0a0a" }.into(),
+        };
+        report.reused_from = (1..=53).map(run).collect();
+        let text = report.text();
+        assert!(
+            text.contains("\n53 of 55 results come from an earlier audit of the same code and tests. From runs 0a0a0a, 1b2c3d.\n"),
+            "{text}"
+        );
+        report.reused_from.truncate(3);
+        report.reused = 3;
+        let text = report.text();
+        assert!(text.contains(" tests. From run 1b2c3d.\n"), "{text}");
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["reused"], 3);
+        assert_eq!(
+            json["reused_from"][0],
+            serde_json::json!({"number": 1, "run": "1b2c3d"})
         );
     }
 

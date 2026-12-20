@@ -82,6 +82,9 @@ pub struct SavedRun {
     pub mutations_off: Vec<Mutator>,
     /// The audit stopped before every result was in.
     pub partial: bool,
+    /// A test file that could load the file was not run to its end, or a test was left out as
+    /// unreliable. A change that survived then may still be caught by it.
+    pub left_tests_out: bool,
     /// The whole file was audited and the audit did not stop early. A mutant can still have no
     /// result, with the reason, as when the tests could not say anything about it.
     pub complete: bool,
@@ -109,6 +112,9 @@ pub struct SavedMutant {
     pub key: MutantKey,
     pub line: u32,
     pub result: SavedResult,
+    /// The run that measured the result, when it was not this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_in: Option<RunId>,
 }
 
 /// An `Outcome` as it is in the report, where a mutant without a switch has one of its own.
@@ -216,6 +222,58 @@ pub fn save(run: SavedRun) -> Result<RunId, RunError> {
 
 pub fn load(id: &RunId) -> Result<SavedRun, RunError> {
     load_in(&cache()?, id)
+}
+
+/// The saved runs of `file` in the project at `root` that saw it as `fingerprint` says, the
+/// newest first. One that cannot be read is left out: that costs a test, not a result.
+pub fn earlier(root: &Path, file: &Path, fingerprint: &str) -> Vec<SavedRun> {
+    cache().map_or_else(
+        |_| Vec::new(),
+        |cache| earlier_in(&cache, root, file, fingerprint),
+    )
+}
+
+fn earlier_in(cache: &Path, root: &Path, file: &Path, fingerprint: &str) -> Vec<SavedRun> {
+    // Reading makes no folder.
+    if fingerprint.is_empty() || !cache.join("chaos").join(RUNS_DIR).exists() {
+        return Vec::new();
+    }
+    let Ok(folder) = folder_in(cache) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&folder) else {
+        return Vec::new();
+    };
+    let ids = entries.flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        name.to_str()?.strip_suffix(".json")?.parse::<RunId>().ok()
+    });
+    // Most runs are of other files or saw another project. The fingerprint stands before the
+    // mutants, so the start of the file tells without reading or parsing all of it.
+    let mentions = |id: &RunId| {
+        let Ok(file) = fs::File::open(path_in(&folder, id)) else {
+            return false;
+        };
+        let mut start = Vec::new();
+        if file.take(256 * 1024).read_to_end(&mut start).is_err() {
+            return false;
+        }
+        let has = |what: &[u8]| start.windows(what.len()).any(|part| part == what);
+        has(fingerprint.as_bytes()) || !has(br#""mutants":"#)
+    };
+    let mut runs: Vec<SavedRun> = ids
+        .filter(mentions)
+        .filter_map(|id| load_in(cache, &id).ok())
+        .filter(|run| {
+            run.root == root && run.file == file && run.fingerprint.as_deref() == Some(fingerprint)
+        })
+        .collect();
+    runs.sort_by(|a, b| {
+        b.saved_at
+            .cmp(&a.saved_at)
+            .then_with(|| b.id.0.cmp(&a.id.0))
+    });
+    runs
 }
 
 fn cache() -> Result<PathBuf, RunError> {
@@ -400,6 +458,7 @@ mod tests {
                 key,
                 line: 12,
                 result,
+                measured_in: (number == 1).then(|| id("abcdef")),
             }
         });
         SavedRun {
@@ -411,6 +470,7 @@ mod tests {
             strings: true,
             mutations_off: vec![Mutator::Equality],
             partial: false,
+            left_tests_out: false,
             complete: true,
             limit: Limit {
                 lines: Some(vec![LineRange { from: 3, to: 9 }]),
@@ -592,6 +652,41 @@ mod tests {
         let left = names(&cache.join("chaos/runs"));
         assert_eq!(left.len(), KEPT);
         assert!(left.iter().all(|name| name.ends_with(".json")), "{left:?}");
+    }
+
+    #[test]
+    fn earlier_runs_are_those_of_the_file_with_the_fingerprint_newest_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let with = |name: &str, saved_at: u64, file: &str, print: Option<&str>| SavedRun {
+            saved_at,
+            file: file.into(),
+            fingerprint: print.map(str::to_string),
+            ..run(name)
+        };
+        for saved in [
+            with("aaaaaa", 1, "/p/src/a.py", Some("f1")),
+            with("bbbbbb", 3, "/p/src/a.py", Some("f1")),
+            with("cccccc", 5, "/p/src/a.py", Some("f2")),
+            with("dddddd", 7, "/p/src/b.py", Some("f1")),
+            with("eeeeee", 9, "/p/src/a.py", None),
+        ] {
+            save_in(tmp.path(), saved).unwrap();
+        }
+        let ids = |print: &str| -> Vec<String> {
+            let found = earlier_in(tmp.path(), Path::new("/p"), Path::new("/p/src/a.py"), print);
+            found.iter().map(|run| run.id.to_string()).collect()
+        };
+        assert_eq!(ids("f1"), ["bbbbbb", "aaaaaa"]);
+        assert_eq!(ids("f2"), ["cccccc"]);
+        assert!(ids("").is_empty());
+        let none = earlier_in(
+            &tmp.path().join("new"),
+            Path::new("/p"),
+            Path::new("/p/a.py"),
+            "f1",
+        );
+        assert!(none.is_empty());
+        assert!(!tmp.path().join("new").exists(), "looking makes no folder");
     }
 
     #[test]

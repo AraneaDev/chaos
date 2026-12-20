@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 const AUDIT: &str = "audit";
 const VERIFY: &str = "verify";
 const IGNORE: &str = "ignore";
-const AUDIT_DESCRIPTION: &str = "Mutation testing for one Python, TypeScript or JavaScript file. Makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Changes set aside with the ignore tool are not tested and are counted as ignored. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off).";
+const AUDIT_DESCRIPTION: &str = "Mutation testing for one Python, TypeScript or JavaScript file. Makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Changes set aside with the ignore tool are not tested and are counted as ignored. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off). Results of an earlier audit of the same code and tests are used again, and the result says how many; \"fresh\" tests everything again.";
 
 const VERIFY_DESCRIPTION: &str = "Checks a run of `audit` again, after you have added or changed tests. Give it the \"runId\" from the first line of that audit. It runs the project's tests only for the changes which survived or were not reached in that run, also those that the report did not show, so it is faster than another audit. Each change is then in one list. Now caught means the tests notice it now. Still missed means it was tested again and no test notices it. Gone means its code has changed, so it was not tested and that says nothing about the tests. Unknown means it has no result, with the reason. Each change keeps its number of that run. The run stays as it is, so you can do this again after more tests.";
 
@@ -78,6 +78,9 @@ struct AuditInput {
     /// audit starts, not while the call waits for an audit that is already running. Without
     /// it, what chaos.toml says, else 900.
     time_limit: Option<u64>,
+    /// Test every change again. Without it, a result that an earlier audit of the same code,
+    /// tests, settings and installed packages measured is used again, and the result says so.
+    fresh: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -101,6 +104,7 @@ impl AuditInput {
             strings: self.strings,
             max_survivors: self.max_survivors,
             time_limit,
+            fresh: self.fresh.unwrap_or(false),
         })
     }
 }

@@ -3,6 +3,7 @@ pub mod changed;
 pub mod cli;
 pub mod config;
 pub mod find;
+pub mod fingerprint;
 pub mod identity;
 pub mod ignored;
 pub mod limits;

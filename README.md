@@ -19,7 +19,7 @@ Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScr
 ## Use
 
 ```text
-chaos audit <file> [--lines 10-40] [--diff-base COMMIT] [--strings | --no-strings] [--max-survivors N] [--time-limit SECONDS] [--json]
+chaos audit <file> [--lines 10-40] [--diff-base COMMIT] [--strings | --no-strings] [--max-survivors N] [--time-limit SECONDS] [--fresh] [--json]
 chaos audit <file> --list [--lines 10-40] [--diff-base COMMIT] [--strings | --no-strings] [--json]
 chaos verify <run> [--time-limit SECONDS] [--json]
 chaos ignore <run> <number>... --reason TEXT
@@ -31,12 +31,17 @@ chaos ignore <run> <number>... --remove
 - `--strings` also changes string literals. They are left alone by default, because most of those changes are noise. `--no-strings` leaves them alone also when `chaos.toml` says `strings = true`.
 - `--max-survivors N` shows at most N places with survivors. The rest are counted. Changes of one kind at one place that survived are one entry.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
+- `--fresh` tests every change again, also those that an earlier audit of the same code and tests measured. See below.
 - `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit, and those that `.chaos/ignored.json` sets aside are listed apart with their reason. Nothing is copied and no test runs. It also reads TypeScript and JavaScript files, see below. With `--json` each mutant has the bytes of the file it replaces and what is written there. For TypeScript and JavaScript that text has no brackets around the whole, and an expression can need them once it stands in the file: `b && c` in `a || b && c` becomes `b ?? c`, which is only valid as `(b ?? c)`. Also, the places that were skipped or left out have their reason.
 - `--json` prints the same numbers as structured output, with the changes of an entry in `replacements` and the number of each in `numbers`. It also lists the mutants that no test reaches (`not_reached_mutants`, with number, line, function, mutator and the change), which the text only counts.
 
 Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends. The processes of vitest and jest end within a few seconds. The copy stays until the next audit.
 
 Every audit is saved as a run. The first line of the report ends with its id, and `#17` behind a change is the number of that change in the run. The JSON has the id in `run`. A run keeps `lines`, `diff_base` and `changed_lines` of its audit, so a later command can tell which part of the file it was. The runs are in your cache folder, in `chaos/runs`: those of the last 200 audits, or fewer when they take more than 500 MB together.
+
+An audit uses the results of earlier ones where nothing that could change them has changed: the file, every other file that goes into the copy except `.chaos/ignored.json`, the settings, the interpreter or Node and their versions, the runner and its version, the installed packages, Chaos itself, and the environment variables, apart from those that differ from one terminal to the next (`TERM`, `COLUMNS` and the like). A change that was caught is used from any such run. One that survived or that no test reached is used only from a run that did not stop early and ran every test file that could load the file. A time-out, and whatever said nothing about the tests, is tested again. A run of `--lines` or `--diff-base` helps a later audit of the whole file this way, and ignoring a change costs the others nothing. When everything is known, nothing is copied and no test runs. The report says `53 of 62 results come from an earlier audit of the same code and tests.` with the run that measured them, and the JSON has the number of each in `reused_from`. `verify` never uses earlier results. A run is used again only when the project was the same before the copy and after the tests: a file that changes during the audit makes it a run that nothing reuses.
+
+There is no reuse when the copy is over 2 GB, a file in it cannot be read, a link in it leads to a folder outside the project, or the tests can load code from outside the project that is not an installed package with a version, such as an editable install of another folder. What Chaos cannot see at all is what the tests reach outside the files: a database, a service, or the clock. When your tests depend on one of those, use `--fresh`.
 
 Example, on a small project:
 
@@ -137,6 +142,7 @@ There are three tools, `audit`, `verify` and `ignore`. The inputs of `audit` use
 | `strings` | Also change string literals. |
 | `maxSurvivors` | Show at most this many places with survivors. |
 | `timeLimit` | Seconds for the whole audit, 1 to 86400. |
+| `fresh` | Test every change again, as `--fresh`. |
 
 `verify` takes `runId`, the id from the first line of the audit, and optionally `timeLimit`.
 

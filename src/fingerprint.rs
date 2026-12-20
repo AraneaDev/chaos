@@ -1,0 +1,586 @@
+//! When two audits saw the same project, so that the results of one can stand for the other.
+//!
+//! A fingerprint holds whatever can change a result: every file of the copy, the settings, the
+//! interpreter or Node with the runner, the installed packages, Chaos itself and the environment.
+//! When in doubt something is in it: a needless test costs time, a wrong result costs trust.
+
+use crate::config::Settings;
+use crate::identity::MutantKey;
+use crate::ignored;
+use crate::project::{Language, Project, ask};
+use crate::runs::{RunId, SavedResult, SavedRun};
+use crate::sandbox::{Choice, Copied, Rules, cache_folder, own_places};
+use crate::typescript::runner::Runner;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+/// Above this much in the copy no fingerprint is taken: reading it all twice costs more than the
+/// tests that it could save.
+const MOST_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Variables that differ from one terminal or session to the next, and that tests do not read.
+/// The last three systemd sets anew for every program it starts.
+const PER_TERMINAL: [&str; 10] = [
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "_",
+    "COLUMNS",
+    "LINES",
+    "WINDOWID",
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
+    "SYSTEMD_EXEC_PID",
+];
+const PER_TERMINAL_STARTS: [&str; 7] = [
+    "TERM",
+    "SSH_",
+    "TMUX",
+    "XDG_SESSION",
+    "DBUS_",
+    "CLAUDE",
+    "VSCODE_",
+];
+
+/// What a `node_modules` says about the versions it holds, for each package manager.
+const INSTALLED: [&str; 4] = [
+    ".package-lock.json",
+    ".modules.yaml",
+    ".yarn-state.yml",
+    ".yarn-integrity",
+];
+
+/// Where the interpreter finds its packages. `-I` leaves out the variables and the user's own
+/// folder, which are added from the environment.
+const PATHS: &str = "\
+import site, sys
+print(sys.version.replace('\\n', ' '))
+print(sys.executable)
+print(sys.prefix)
+print(sys.base_prefix)
+print(site.getusersitepackages())
+for path in sys.path:
+    print(path)
+";
+
+/// Of the project as an audit sees it now. `None` when it cannot be taken, and then nothing is
+/// reused: the copy is over 2 GB, a file cannot be read, or the tests can load code that is not in
+/// the copy and not installed with a version.
+pub fn fingerprint(
+    project: &Project,
+    settings: &Settings,
+    runner: Option<&Runner>,
+) -> Option<String> {
+    let mut print = Print::new();
+    print.part("chaos");
+    print.field(own_program()?);
+    print.part("settings");
+    let mut settings = settings.clone();
+    // Only how many survivors are shown.
+    settings.max_survivors = 0;
+    print.field(format!("{settings:?}").as_bytes());
+    let copy_root = project.copy_root.canonicalize().ok()?;
+    let node = Language::of(&project.file) == Some(Language::TypeScript);
+    print.files(project, &copy_root, &settings, node)?;
+    match runner {
+        Some(runner) => print.node(runner, &copy_root)?,
+        None => print.python(project, &copy_root)?,
+    }
+    print.part("environment");
+    print.environment(std::env::vars_os());
+    Some(print.finish())
+}
+
+/// A result that an earlier run measured, with that run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Earlier {
+    pub result: SavedResult,
+    pub run: RunId,
+}
+
+/// What may stand for a test of each change, from `runs` of the same fingerprint. A change that
+/// was caught was caught in any run. One that was missed only counts from a run that did not
+/// stop early and ran every test that could catch it. A time-out, and whatever said nothing
+/// about the tests, is tested again. That a change cannot be switched is no test result, and
+/// stays as it was.
+pub(crate) fn reusable(runs: &[SavedRun]) -> HashMap<MutantKey, Earlier> {
+    let weight = |result: &SavedResult, run: &SavedRun| match result {
+        SavedResult::Killed { .. } | SavedResult::CouldNotBeSwitched { .. } => Some(2),
+        SavedResult::Survived { .. } | SavedResult::NotReached
+            if !run.partial && !run.left_tests_out =>
+        {
+            Some(1)
+        }
+        _ => None,
+    };
+    let mut found: HashMap<MutantKey, (u8, Earlier)> = HashMap::new();
+    for run in runs {
+        for mutant in &run.mutants {
+            let Some(weight) = weight(&mutant.result, run) else {
+                continue;
+            };
+            let earlier = Earlier {
+                result: mutant.result.clone(),
+                // The run that measured it, also when this one had it from another.
+                run: mutant.measured_in.clone().unwrap_or_else(|| run.id.clone()),
+            };
+            // A catch wins over a miss: the change was seen to be caught.
+            let better = found.get(&mutant.key).is_none_or(|(had, _)| weight > *had);
+            if better {
+                found.insert(mutant.key.clone(), (weight, earlier));
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(key, (_, earlier))| (key, earlier))
+        .collect()
+}
+
+/// The reason of a saved result as the report has reasons: one string for the whole process for
+/// each text, so that only as many are kept as there are reasons.
+pub(crate) fn reason(text: &str) -> &'static str {
+    static REASONS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    let mut reasons = REASONS.lock().unwrap_or_else(PoisonError::into_inner);
+    let reasons = reasons.get_or_insert_with(HashSet::new);
+    if let Some(known) = reasons.get(text) {
+        return known;
+    }
+    let kept: &'static str = Box::leak(text.to_string().into_boxed_str());
+    reasons.insert(kept);
+    kept
+}
+
+/// The content of the running Chaos, once for the process.
+fn own_program() -> Option<&'static [u8]> {
+    static OWN: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let own = OWN.get_or_init(|| {
+        // The program that runs, also when another one has taken its place on disk since.
+        let running = Path::new("/proc/self/exe");
+        let path = if running.exists() {
+            running.to_path_buf()
+        } else {
+            std::env::current_exe().ok()?
+        };
+        let mut print = Print::new();
+        print.content(&path, &mut 0)?;
+        Some(print.finish().into_bytes())
+    });
+    own.as_deref()
+}
+
+struct Print {
+    hash: Sha256,
+}
+
+impl Print {
+    fn new() -> Print {
+        Print {
+            hash: Sha256::new(),
+        }
+    }
+
+    /// With its length, so that no two lists of fields give the same bytes.
+    fn field(&mut self, bytes: &[u8]) {
+        self.hash.update((bytes.len() as u64).to_le_bytes());
+        self.hash.update(bytes);
+    }
+
+    fn part(&mut self, name: &str) {
+        self.field(b"part");
+        self.field(name.as_bytes());
+    }
+
+    fn finish(self) -> String {
+        let bytes = self.hash.finalize();
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The bytes of a regular file, counted into `total`. `None` when it cannot be read or the
+    /// total is over the limit.
+    fn content(&mut self, path: &Path, total: &mut u64) -> Option<()> {
+        let mut file = fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        *total += meta.len();
+        if *total > MOST_BYTES {
+            return None;
+        }
+        self.field(b"content");
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut length = 0u64;
+        loop {
+            let n = file.read(&mut buffer).ok()?;
+            if n == 0 {
+                break;
+            }
+            length += n as u64;
+            self.hash.update(&buffer[..n]);
+        }
+        self.hash.update(length.to_le_bytes());
+        Some(())
+    }
+
+    /// Which program this is, without reading all of it: its real place and what the file system
+    /// knows of it. Another version is another file.
+    fn program(&mut self, path: &Path) -> Option<()> {
+        let real = path.canonicalize().ok()?;
+        let meta = fs::metadata(&real).ok()?;
+        self.field(real.as_os_str().as_bytes());
+        for number in [
+            meta.len(),
+            meta.dev(),
+            meta.ino(),
+            meta.mtime() as u64,
+            meta.mtime_nsec() as u64,
+            meta.ctime() as u64,
+            meta.ctime_nsec() as u64,
+        ] {
+            self.field(&number.to_le_bytes());
+        }
+        Some(())
+    }
+
+    /// Every entry that the copy of the project holds, as the copy decides, except the list of
+    /// ignored changes: an ignored change is never tested, and setting one aside changes no
+    /// other result.
+    fn files(
+        &mut self,
+        project: &Project,
+        copy_root: &Path,
+        settings: &Settings,
+        node: bool,
+    ) -> Option<()> {
+        let cache = cache_folder().ok()?;
+        let (sandboxes, runs) = own_places(&cache);
+        let rules = Rules::new(&settings.exclude);
+        let choice = Choice {
+            rules: &rules,
+            node,
+            sandboxes: &sandboxes,
+            runs: &runs,
+        };
+        let root = project.root.canonicalize().ok()?;
+        let walk = Walk {
+            choice: &choice,
+            copy_root,
+            ignored: root.join(ignored::FILE),
+        };
+        self.part("files");
+        let mut total = 0;
+        walk.folder(self, copy_root, Path::new(""), &mut total)
+    }
+
+    /// Of a Node project: Node, the runner, and the packages in every `node_modules` that Node
+    /// can reach from above the copy. Those in the copy are in `files` already.
+    fn node(&mut self, runner: &Runner, copy_root: &Path) -> Option<()> {
+        self.part("node");
+        self.program(&runner.node)?;
+        self.field(format!("{runner:?}").as_bytes());
+        for above in copy_root.ancestors().skip(1) {
+            let modules = above.join("node_modules");
+            if modules.is_dir() {
+                self.field(modules.as_os_str().as_bytes());
+                self.modules(&modules, &mut 0)?;
+            }
+        }
+        Some(())
+    }
+
+    /// The versions in a `node_modules`: what the package manager wrote down, and the
+    /// `package.json` of every package. A folder there without one is not installed, so all of it
+    /// is read.
+    fn modules(&mut self, folder: &Path, total: &mut u64) -> Option<()> {
+        for (name, path) in sorted(folder)? {
+            let text = name.as_bytes();
+            if INSTALLED
+                .iter()
+                .any(|installed| text == installed.as_bytes())
+            {
+                self.field(text);
+                self.content(&path, total)?;
+            } else if text == b".pnpm" {
+                self.field(text);
+                self.names(&path)?;
+                let lock = path.join("lock.yaml");
+                if lock.is_file() {
+                    self.content(&lock, total)?;
+                }
+            } else if text.starts_with(b"@") {
+                for (_, package) in sorted(&path)? {
+                    self.package(&package, total)?;
+                }
+            } else if !text.starts_with(b".") {
+                self.package(&path, total)?;
+            }
+        }
+        Some(())
+    }
+
+    fn package(&mut self, path: &Path, total: &mut u64) -> Option<()> {
+        self.field(path.as_os_str().as_bytes());
+        if let Ok(text) = fs::read_link(path) {
+            self.field(text.as_os_str().as_bytes());
+        }
+        let manifest = path.join("package.json");
+        if manifest.is_file() {
+            return self.content(&manifest, total);
+        }
+        if path.is_file() {
+            return self.content(path, total);
+        }
+        self.everything(path, total)
+    }
+
+    /// All below `folder`, links as their text.
+    fn everything(&mut self, folder: &Path, total: &mut u64) -> Option<()> {
+        for (name, path) in sorted(folder)? {
+            self.field(name.as_bytes());
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() {
+                self.field(fs::read_link(&path).ok()?.as_os_str().as_bytes());
+            } else if meta.is_dir() {
+                self.everything(&path, total)?;
+            } else if meta.is_file() {
+                self.content(&path, total)?;
+            }
+        }
+        Some(())
+    }
+
+    fn names(&mut self, folder: &Path) -> Option<()> {
+        for (name, _) in sorted(folder)? {
+            self.field(name.as_bytes());
+        }
+        Some(())
+    }
+
+    /// Of a Python project: the interpreter, and the packages in every folder it loads them from.
+    fn python(&mut self, project: &Project, copy_root: &Path) -> Option<()> {
+        self.part("python");
+        // As chosen. Which program that is comes from the interpreter below.
+        self.field(project.python.as_os_str().as_bytes());
+        let (major, minor) = project.python_version;
+        let (pytest_major, pytest_minor) = project.pytest_version;
+        let versions = format!(
+            "{major}.{minor} {pytest_major}.{pytest_minor} {:?}",
+            project.plugins
+        );
+        self.field(versions.as_bytes());
+        let mut command = Command::new(&project.python);
+        command.args(["-I", "-B", "-c", PATHS]);
+        let answer = ask(&mut command, &project.python, Duration::from_secs(60)).ok()?;
+        if !answer.status.success() {
+            return None;
+        }
+        self.field(answer.stdout.as_bytes());
+        let mut lines = answer.stdout.lines();
+        let _version = lines.next()?;
+        self.program(Path::new(lines.next()?))?;
+        let prefixes = [PathBuf::from(lines.next()?), PathBuf::from(lines.next()?)];
+        // Not on the path with `-I`, and pytest can still load from it.
+        let mut folders = vec![PathBuf::from(lines.next()?)];
+        folders.extend(lines.map(PathBuf::from));
+        let from_environment = std::env::var_os("PYTHONPATH").unwrap_or_default();
+        folders.extend(std::env::split_paths(&from_environment));
+        let places = Places {
+            copy_root,
+            prefixes: &prefixes,
+        };
+        for folder in folders {
+            match places.of(&folder) {
+                Place::Packages => {
+                    self.field(folder.as_os_str().as_bytes());
+                    self.packages(&folder, copy_root)?;
+                }
+                Place::Seen => {}
+                Place::Unseen => return None,
+            }
+        }
+        Some(())
+    }
+
+    /// The names of what is installed in a folder of packages, which have their versions in
+    /// them, and the `.pth` files that add folders. An editable install of code outside the copy
+    /// is code that the fingerprint does not see.
+    fn packages(&mut self, folder: &Path, copy_root: &Path) -> Option<()> {
+        for (name, path) in sorted(folder)? {
+            self.field(name.as_bytes());
+            let text = name.as_bytes();
+            if text.ends_with(b".pth") || text.ends_with(b".egg-link") {
+                self.content(&path, &mut 0)?;
+            }
+            if text.ends_with(b".dist-info") && !editable_inside(&path, copy_root) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn environment(&mut self, vars: impl Iterator<Item = (OsString, OsString)>) {
+        let mut vars: Vec<(OsString, OsString)> = vars
+            .filter(|(name, _)| {
+                let name = name.as_bytes();
+                !PER_TERMINAL.iter().any(|n| name == n.as_bytes())
+                    && !PER_TERMINAL_STARTS
+                        .iter()
+                        .any(|s| name.starts_with(s.as_bytes()))
+            })
+            .collect();
+        vars.sort();
+        for (name, value) in vars {
+            self.field(name.as_bytes());
+            self.field(value.as_bytes());
+        }
+    }
+}
+
+/// The entries of a folder by name, so that the order of the file system does not count.
+fn sorted(folder: &Path) -> Option<Vec<(OsString, PathBuf)>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(folder).ok()? {
+        let entry = entry.ok()?;
+        entries.push((entry.file_name(), entry.path()));
+    }
+    entries.sort();
+    Some(entries)
+}
+
+/// False for an editable install of a folder outside the copy, whose code can change without
+/// another version.
+fn editable_inside(dist_info: &Path, copy_root: &Path) -> bool {
+    let Ok(text) = fs::read(dist_info.join("direct_url.json")) else {
+        return true;
+    };
+    let Ok(url) = serde_json::from_slice::<serde_json::Value>(&text) else {
+        return false;
+    };
+    if url["dir_info"]["editable"] != serde_json::Value::Bool(true) {
+        return true;
+    }
+    let place = url["url"]
+        .as_str()
+        .and_then(|url| url.strip_prefix("file://"));
+    place.is_some_and(|place| Path::new(place).starts_with(copy_root))
+}
+
+/// Where a folder that Python loads from stands.
+#[derive(Debug, PartialEq, Eq)]
+enum Place {
+    /// Installed packages, by name and version.
+    Packages,
+    /// In the copy, which has it already, or part of the interpreter, which has its version. Or
+    /// not there.
+    Seen,
+    /// Code somewhere else.
+    Unseen,
+}
+
+struct Places<'a> {
+    copy_root: &'a Path,
+    prefixes: &'a [PathBuf],
+}
+
+impl Places<'_> {
+    fn of(&self, folder: &Path) -> Place {
+        let Ok(real) = folder.canonicalize() else {
+            return Place::Seen;
+        };
+        if !real.is_dir() || real.starts_with(self.copy_root) {
+            return Place::Seen;
+        }
+        let name = real.file_name().unwrap_or_default();
+        if name == "site-packages" || name == "dist-packages" {
+            return Place::Packages;
+        }
+        let real_prefix = |prefix: &PathBuf| prefix.canonicalize().unwrap_or(prefix.clone());
+        if self
+            .prefixes
+            .iter()
+            .any(|p| real.starts_with(real_prefix(p)))
+        {
+            return Place::Seen;
+        }
+        Place::Unseen
+    }
+}
+
+/// The walk over what the copy holds.
+struct Walk<'a> {
+    choice: &'a Choice<'a>,
+    copy_root: &'a Path,
+    /// `.chaos/ignored.json` of the project, which is left out.
+    ignored: PathBuf,
+}
+
+impl Walk<'_> {
+    fn folder(&self, print: &mut Print, folder: &Path, rel: &Path, total: &mut u64) -> Option<()> {
+        for (name, path) in sorted(folder)? {
+            let rel = rel.join(&name);
+            let meta = fs::symlink_metadata(&path).ok()?;
+            let kind = meta.file_type();
+            match self.choice.of(&path, &rel, kind) {
+                Copied::No { .. } => continue,
+                Copied::Modules => {
+                    print.field(b"modules");
+                    print.field(rel.as_os_str().as_bytes());
+                    print.modules(&path, total)?;
+                    continue;
+                }
+                Copied::Yes => {}
+            }
+            if path == self.ignored {
+                continue;
+            }
+            // `ignore` makes the folder of that file, and it holds nothing else of its own.
+            if Some(path.as_path()) == self.ignored.parent() {
+                self.folder(print, &path, &rel, total)?;
+                continue;
+            }
+            print.field(rel.as_os_str().as_bytes());
+            print.field(&(meta.mode() & 0o777).to_le_bytes());
+            if kind.is_symlink() {
+                print.field(b"link");
+                print.field(fs::read_link(&path).ok()?.as_os_str().as_bytes());
+                self.outside(print, &path, total)?;
+            } else if kind.is_dir() {
+                print.field(b"folder");
+                self.folder(print, &path, &rel, total)?;
+            } else if kind.is_file() {
+                print.content(&path, total)?;
+            }
+            // The copy has no sockets, pipes or devices.
+        }
+        Some(())
+    }
+
+    /// What a link leads to when that is outside the copy: the copy keeps such a link, so its
+    /// tests read what is there. A folder there is too much to read, so then there is no
+    /// fingerprint. A link that leads nowhere is its text alone.
+    fn outside(&self, print: &mut Print, link: &Path, total: &mut u64) -> Option<()> {
+        let Ok(real) = link.canonicalize() else {
+            return Some(());
+        };
+        if real.starts_with(self.copy_root) {
+            return Some(());
+        }
+        if real.is_dir() {
+            return None;
+        }
+        if real.is_file() {
+            return print.content(&real, total);
+        }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
