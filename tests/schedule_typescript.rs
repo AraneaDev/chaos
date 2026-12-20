@@ -61,6 +61,8 @@ struct World {
     repo: PathBuf,
     /// Only these changes of `src/price.ts` are tested, as original and replacement.
     only: Vec<(String, String)>,
+    /// Of those that are in the file, only the ones on this line are tested.
+    line: Option<u32>,
     settings: Settings,
     notes: Vec<String>,
     mutants: Vec<Mutant>,
@@ -92,6 +94,7 @@ impl World {
             tmp,
             repo,
             only: Vec::new(),
+            line: None,
             settings: Settings {
                 workers: Some(2),
                 ..Settings::default()
@@ -139,6 +142,7 @@ impl World {
             assert!(self.only.iter().all(has), "{found:#?}");
         }
         self.mutants = found.mutants.clone();
+        (self.mutants).retain(|m| self.line.is_none_or(|line| m.line == line));
         let instrumented = instrument(&source, &project.file, &found, TOKEN).unwrap();
         let context = Context {
             project: &project,
@@ -147,7 +151,7 @@ impl World {
             source: &source,
             instrumented: &instrumented,
             token: TOKEN,
-            mutants: &found.mutants,
+            mutants: &self.mutants,
             settings: &self.settings,
             deadline: Instant::now() + self.settings.time_limit,
             machine: &Machine::now,
@@ -253,6 +257,58 @@ async fn an_audit_gives_a_full_report() {
         let found = number("killed") + number("survived") + number("not_reached");
         assert_eq!(found, number("mutants"), "{json}");
     }
+}
+
+#[tokio::test]
+async fn a_part_of_the_mutants_comes_out_as_in_a_full_audit() {
+    // `late` reaches only line 8, so for line 2 nothing seems to happen in it. The switch of
+    // line 8 is also reached by the config, which needs a session for each mutant of its own.
+    let files = [
+        ("tests/price.test.ts", TESTS),
+        (
+            "tests/late.test.ts",
+            "import { expect, test } from \"vitest\";\nimport { unused } from \"../src/price\";\n\
+             test(\"unused\", () => { expect(unused(1)).toBe(-1); });\n",
+        ),
+        (
+            "vitest.config.ts",
+            "import { unused } from \"./src/price\";\nunused(1);\nexport default {};\n",
+        ),
+    ];
+    let mut world = World::new(4, &files).await;
+    let all = world.audit().await.unwrap();
+    for line in [2, 5, 8] {
+        world.line = Some(line);
+        world.notes.clear();
+        let part = world.audit().await.unwrap();
+        let ids: Vec<u32> = world.mutants.iter().map(|m| m.id).collect();
+        assert!(part.outcomes.keys().eq(&ids), "{:?}", part.outcomes);
+        for (id, outcome) in &part.outcomes {
+            assert_eq!(
+                letter(outcome),
+                letter(&all.outcomes[id]),
+                "{id}: {outcome:?}"
+            );
+        }
+        assert_eq!(world.notes, Vec::<String>::new());
+        assert!(!part.partial);
+    }
+}
+
+#[tokio::test]
+async fn lines_do_not_turn_two_comparisons_into_a_generic_call() {
+    // With a switch on the second line alone this read as `i<n, i>(...)`.
+    let source = "export function sides(i: number, n: number) {\n  return [i < n, i >\n-1];\n}\n";
+    let tests = "import { expect, test } from \"vitest\";\nimport { sides } from \"../src/price\";\n\
+                 test(\"sides\", () => { expect(sides(0, 1)).toEqual([true, true]); });\n";
+    let files = [("src/price.ts", source), ("tests/price.test.ts", tests)];
+    let world = World::new(4, &files).await;
+    let args = ["audit", "src/price.ts", "--lines", "3", "--json"];
+    let (code, out, err) = chaos(&world, &args);
+    assert_eq!(code, 0, "{err}");
+    let json: Value = serde_json::from_str(&out).unwrap();
+    assert!(json["mutants"].as_u64().unwrap() > 0, "{json}");
+    assert_eq!(json["not_scored"]["total"], 0, "{json}");
 }
 
 #[tokio::test]
@@ -1836,6 +1892,61 @@ async fn a_config_above_that_lists_the_package_brings_the_tests_of_its_other_pro
             assert!(notes.contains(note), "{what}");
             assert_eq!(notes.contains("Only the tests"), !finds, "{what}");
         }
+    }
+}
+
+/// Under its own config the package also reaches line 2, which has nothing to do with line 1.
+#[tokio::test]
+async fn a_config_above_is_not_turned_down_for_a_mutant_that_is_not_tested() {
+    let weak = "import { test } from 'vitest'; import { net, other } from '../src/price'; \
+                test('weak', () => { net(1); if (process.env.FULL) other(1); });";
+    let strong = "import { expect, test } from 'vitest'; import { net } from '../../core/src/price'; \
+                  test('strong', () => { expect(net(5)).toBe(4); });";
+    let files = [
+        (
+            "package.json",
+            r#"{"type": "module", "workspaces": ["packages/*"]}"#,
+        ),
+        (
+            "vitest.config.ts",
+            "export default { test: { projects: [{ test: { name: 'all', \
+             include: ['packages/*/tests/*.test.ts'] } }] } };\n",
+        ),
+        (
+            "packages/core/package.json",
+            r#"{"name": "core", "type": "module"}"#,
+        ),
+        (
+            "packages/core/vitest.config.ts",
+            "export default { test: { env: { FULL: '1' } } };\n",
+        ),
+        (
+            "packages/core/src/price.ts",
+            "export const net = (a: number) => a - 1;\nexport const other = (a: number) => a - 1;\n",
+        ),
+        ("packages/core/tests/price.test.ts", weak),
+        (
+            "packages/app/package.json",
+            r#"{"name": "app", "type": "module"}"#,
+        ),
+        ("packages/app/tests/app.test.ts", strong),
+    ];
+    let world = World::new(4, &files).await;
+    let file = "packages/core/src/price.ts";
+    let why = "not reach all of the same code there";
+    for (args, is_turned_down) in [
+        (vec!["audit", file, "--json"], true),
+        (vec!["audit", file, "--lines", "1", "--json"], false),
+    ] {
+        let (code, out, err) = chaos(&world, &args);
+        assert_eq!(code, 0, "{err}");
+        let json: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            json["notes"].to_string().contains(why),
+            is_turned_down,
+            "{json}"
+        );
+        assert_eq!(json["killed"] == 0, is_turned_down, "{json}");
     }
 }
 

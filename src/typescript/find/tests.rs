@@ -40,19 +40,14 @@ fn places_count_lines_and_characters() {
 }
 
 #[test]
-fn lines_and_kinds_can_be_left_out() {
+fn kinds_can_be_left_out() {
     let options = FindOptions {
-        lines: Some(2..=2),
         off: vec![Mutator::Sign],
         ..FindOptions::default()
     };
     let found = all_with("a = b - c;\na = -b - c;\n", "a.ts", &options);
     assert!(!found.is_empty());
-    assert!(
-        found
-            .iter()
-            .all(|m| m.line == 2 && m.mutator != Mutator::Sign)
-    );
+    assert!(found.iter().all(|m| m.mutator != Mutator::Sign));
     assert_eq!(found[0].id, 1);
 }
 

@@ -684,7 +684,10 @@ mod tests {
             };
             let path = Path::new("a.tsx");
             let found = crate::typescript::find::find_mutants(&source, path, &options);
-            assert!(found.is_ok(), "{shape:?}: {:?}", found.err());
+            let mutants = found.unwrap_or_else(|e| panic!("{shape:?}: {e}")).mutants;
+            let language = crate::project::Language::TypeScript;
+            let keys = crate::identity::keys(&source, language, &mutants).unwrap();
+            assert_eq!(keys.len(), mutants.len());
         }
     }
 

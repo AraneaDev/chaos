@@ -141,7 +141,6 @@ pub async fn audit_with(
     let options = FindOptions {
         strings: settings.strings,
         off: settings.mutations_off.clone(),
-        lines: None,
         ..FindOptions::default()
     };
     let found = find_mutants(&source, &options).map_err(|e| format!("{e:?}"))?;
@@ -157,6 +156,7 @@ pub async fn audit_with(
         source: &source,
         instrumented: &instrumented,
         token: TOKEN,
+        switched: &found.mutants,
         mutants: &found.mutants,
         selection: &selection,
         settings: &settings,

@@ -20,6 +20,7 @@ oxc_semantic = "=0.163.0"
 oxc_span = "=0.163.0"
 oxc_syntax = "=0.163.0"
 serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.3"
 toml = "1.2.3"
 thiserror = "2.0.21"
 libc = "0.2.191"

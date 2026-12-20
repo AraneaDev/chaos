@@ -300,6 +300,15 @@ impl FirstRun {
         }
     }
 
+    /// Forgets that anything has reached a mutant that is not one of these.
+    pub fn keep_reached(&mut self, mutants: &HashSet<u32>) {
+        let in_tests = self.tests.iter_mut().map(|test| &mut test.reached);
+        let in_files = self.files.iter_mut().map(|file| &mut file.loading);
+        for ids in (in_tests.chain(in_files)).chain([&mut self.outside.ids]) {
+            ids.retain(|id| mutants.contains(id));
+        }
+    }
+
     /// Whether anything has loaded the audited file.
     pub fn is_loaded(&self) -> bool {
         !self.outside.tokens.is_empty() || self.files.iter().any(|file| !file.tokens.is_empty())
@@ -526,6 +535,24 @@ mod tests {
 
     fn names(ids: &[TestId]) -> Vec<&str> {
         ids.iter().map(|id| id.names[0].as_str()).collect()
+    }
+
+    #[test]
+    fn what_is_not_tested_is_not_reached() {
+        use State::Passed;
+        let run = |in_test: &[u32], in_file: &[u32], outside: &[u32]| FirstRun {
+            tests: vec![test("", "a", "a1", Passed, in_test)],
+            files: vec![file("", "a", false, in_file)],
+            outside: Outside {
+                ids: outside.to_vec(),
+                tokens: vec!["t".into()],
+            },
+            ..FirstRun::default()
+        };
+        let mut first = run(&[1, 2, 3], &[2, 4], &[4, 5]);
+        first.keep_reached(&HashSet::from([2, 5]));
+        assert_eq!(first, run(&[2], &[2], &[5]));
+        assert!(first.is_loaded());
     }
 
     #[test]

@@ -319,18 +319,20 @@ async fn a_nested_node_modules_is_in_the_copy() {
 /// or last line does not.
 #[test]
 fn a_mutant_that_spans_lines_belongs_to_the_range_of_its_first_line() {
+    use chaos::identity::Selection;
     use chaos::mutant::Mutator;
+    use chaos::project::Language;
     use chaos::python::find::{FindOptions, find_mutants};
     let source = "def f(a):\n    if a:\n        b = a + 1\n        return b\n    return 0\n";
+    let found = find_mutants(source, &FindOptions::default()).unwrap();
     let blocks = |from: u32, to: u32| {
-        let options = FindOptions {
-            lines: Some(from..=to),
-            ..FindOptions::default()
+        let lines = from..=to;
+        let selection = Selection {
+            lines: Some(vec![lines]),
+            only: None,
         };
-        let found = find_mutants(source, &options).unwrap();
-        found
-            .mutants
-            .iter()
+        let chosen = selection.choose(source, Language::Python, &found.mutants);
+        (chosen.unwrap().iter())
             .filter(|m| m.mutator == Mutator::Block)
             .count()
     };

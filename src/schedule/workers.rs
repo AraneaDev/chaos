@@ -129,7 +129,7 @@ async fn copy(env: &Env<'_>, count: usize) -> Result<Vec<(Sandbox, Instrumented)
         let ctx = env.ctx;
         let runtime = sandbox.runtime_dir();
         let left_out = &ctx.instrumented.left_out;
-        if let Ok(source) = instrument_again(ctx.source, ctx.mutants, left_out, ctx.token, runtime)
+        if let Ok(source) = instrument_again(ctx.source, ctx.switched, left_out, ctx.token, runtime)
         {
             made.push((sandbox, source));
         }

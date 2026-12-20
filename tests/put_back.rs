@@ -682,6 +682,7 @@ mod mounts_of_tests {
             source: &source,
             instrumented: &instrumented,
             token: "tok",
+            switched: mutants,
             mutants,
             selection: &select_tests(project, &settings).unwrap(),
             settings: &settings,

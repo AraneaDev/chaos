@@ -42,6 +42,9 @@ pub struct Context<'a> {
     pub instrumented: &'a Instrumented,
     /// The token that was given to `instrument`.
     pub token: &'a str,
+    /// Every mutant that was given to `instrument`.
+    pub switched: &'a [Mutant],
+    /// Those of them to test. Nothing is said about the others.
     pub mutants: &'a [Mutant],
     pub selection: &'a Selection,
     pub settings: &'a Settings,
@@ -253,7 +256,8 @@ async fn audit<'a, P: Fn(Progress)>(
     copies: &'a Copies,
     board: &Board<P>,
 ) -> Result<Results, Failure> {
-    for left_out in &env.ctx.instrumented.left_out {
+    let left_out = env.ctx.instrumented.left_out.iter();
+    for left_out in left_out.filter(|l| env.tests(l.id)) {
         let reason = left_out.reason;
         board.set(left_out.id, Outcome::NotMeasured { reason });
     }

@@ -296,7 +296,9 @@ impl<'a> Lane<'a> {
             return Err(halt);
         }
         match run.result {
-            Ok(first) => {
+            Ok(mut first) => {
+                // So that nothing depends on the switches of mutants that are not tested.
+                first.keep_reached(&self.work.tested);
                 open.compiled = first.files.iter().map(|f| f.file.clone()).collect();
                 // A program that the config has started can come with the first file.
                 open.waiting = look(&open.session).await;

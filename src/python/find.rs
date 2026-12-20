@@ -19,8 +19,6 @@ use ruff_python_ast::{
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-#[cfg(test)]
-use std::ops::RangeInclusive;
 
 pub fn find_mutants(source: &str, options: &FindOptions) -> Result<Found, FindError> {
     find_mutants_until(source, options, &|| false)
@@ -356,14 +354,8 @@ impl<'a> Finder<'a> {
         &self.source[range.start().to_usize()..range.end().to_usize()]
     }
 
-    fn wanted(&self, mutator: Mutator, line: u32) -> bool {
-        !self.options.off.contains(&mutator)
-            && !self.quiet.contains(&mutator)
-            && self
-                .options
-                .lines
-                .as_ref()
-                .is_none_or(|lines| lines.contains(&line))
+    fn wanted(&self, mutator: Mutator) -> bool {
+        !self.options.off.contains(&mutator) && !self.quiet.contains(&mutator)
     }
 
     /// The text of `range` with `edits` applied and comments removed. A comment would
@@ -457,7 +449,7 @@ impl<'a> Finder<'a> {
     ) {
         let start = range.start().to_usize();
         let line = self.lines.line_of(start);
-        if !self.wanted(mutator, line) {
+        if !self.wanted(mutator) {
             return;
         }
         if let Some(reason) = self.skip {
@@ -495,8 +487,8 @@ impl<'a> Finder<'a> {
     }
 
     fn skip_here(&mut self, mutator: Mutator, range: TextRange, reason: &'static str) {
-        let line = self.lines.line_of(range.start().to_usize());
-        if self.wanted(mutator, line) {
+        if self.wanted(mutator) {
+            let line = self.lines.line_of(range.start().to_usize());
             self.skipped.push(Skipped {
                 line,
                 span: span_of(range),
@@ -1976,13 +1968,6 @@ mod tests {
         };
         find_mutants(src, &options).unwrap().mutants
     }
-    fn in_lines(src: &str, lines: RangeInclusive<u32>) -> Vec<Mutant> {
-        let options = FindOptions {
-            lines: Some(lines),
-            ..FindOptions::default()
-        };
-        find_mutants(src, &options).unwrap().mutants
-    }
     fn of(src: &str, mutator: Mutator) -> Vec<Mutant> {
         all(src)
             .into_iter()
@@ -2107,12 +2092,6 @@ mod tests {
     #[test]
     fn one_line_body_is_skipped() {
         assert_eq!(skipped("def f(x): g(x); h(x)\n"), [(1, Block)]);
-    }
-    #[test]
-    fn lines_filter() {
-        let got = in_lines("a = b + c\nd = e + f\n", 2..=2);
-        assert_eq!(got.len(), 11);
-        assert!(got.iter().all(|m| m.line == 2));
     }
     #[test]
     fn nested_function_names() {
@@ -3518,16 +3497,6 @@ mod tests {
         assert!(got.skipped.is_empty());
     }
     #[test]
-    fn skipped_lines_follow_the_line_filter() {
-        let options = FindOptions {
-            lines: Some(2..=2),
-            ..FindOptions::default()
-        };
-        let got = find_mutants("f'{a + b=}'\nf'{a + b=}'\n", &options).unwrap();
-        assert_eq!(got.skipped.len(), 11);
-        assert!(got.skipped.iter().all(|s| s.line == 2));
-    }
-    #[test]
     fn ids_start_at_one_and_follow_source_order() {
         let got = all("def f(a, b):\n    if a < b:\n        return a + b\n    return a - b\n");
         let ids: Vec<u32> = got.iter().map(|m| m.id).collect();
@@ -4152,7 +4121,7 @@ mod tests {
         assert!(got.iter().all(|m| !m.default_value));
     }
     #[test]
-    fn number_defaults_follow_the_off_list_and_the_line_filter() {
+    fn number_defaults_follow_the_off_list() {
         let src = "def f(a=1):\n    pass\ndef g(b=2):\n    pass\n";
         let options = FindOptions {
             number_defaults: true,
@@ -4160,14 +4129,6 @@ mod tests {
             ..FindOptions::default()
         };
         assert!(find_mutants(src, &options).unwrap().mutants.is_empty());
-        let options = FindOptions {
-            number_defaults: true,
-            lines: Some(3..=3),
-            ..FindOptions::default()
-        };
-        let found = find_mutants(src, &options).unwrap().mutants;
-        assert_eq!(found.len(), 2);
-        assert!(found.iter().all(|m| m.original == "2"));
     }
     #[test]
     fn a_default_in_a_call_argument_lambda_is_changed_as_a_whole() {

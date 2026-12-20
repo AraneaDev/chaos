@@ -1,6 +1,7 @@
 //! Source nested far deeper than Python allows must give an error and never overflow the
 //! stack, which cannot be caught.
 
+use chaos::project::Language;
 use chaos::python::find::{FindOptions, find_mutants};
 
 fn refuses(source: &str) {
@@ -79,6 +80,8 @@ fn the_deepest_shapes_that_are_let_through_do_not_overflow() {
         )
         .unwrap();
         assert!(!out.source.is_empty());
+        let keys = chaos::identity::keys(source, Language::Python, &found.mutants).unwrap();
+        assert_eq!(keys.len(), found.mutants.len());
     }
 }
 

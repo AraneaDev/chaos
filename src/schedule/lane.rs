@@ -9,9 +9,11 @@ use super::{Context, Failure};
 use crate::limits::Slot;
 use crate::python::instrument::Instrumented;
 use crate::python::session::{
-    Job, JobEnd, LEFT_FILES, Pending, Session, SessionError, Signal, Warm, WarmStart, unusable,
+    Job, JobEnd, LEFT_FILES, Pending, Session, SessionError, Signal, TestResult, Warm, WarmStart,
+    unusable,
 };
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
+use std::collections::HashSet;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -21,6 +23,8 @@ use tokio_util::sync::CancellationToken;
 pub struct Env<'a> {
     pub ctx: &'a Context<'a>,
     bounds: Bounds<'a>,
+    /// The ids of `ctx.mutants`.
+    tested: HashSet<u32>,
     /// Whether sessions for mutants that work while loading are forked.
     pub warm: Plan,
 }
@@ -38,7 +42,20 @@ impl<'a> Env<'a> {
         Env {
             ctx,
             bounds: Bounds::new(ctx.deadline, ctx.machine, stop),
+            tested: ctx.mutants.iter().map(|m| m.id).collect(),
             warm: Plan::default(),
+        }
+    }
+
+    /// Whether this mutant is one to test. The others have a switch too.
+    pub fn tests(&self, mutant: u32) -> bool {
+        self.tested.contains(&mutant)
+    }
+
+    /// Takes out what was reached of the other mutants, so that nothing depends on them.
+    fn only_tested(&self, tests: &mut [TestResult]) {
+        for test in tests {
+            test.reached.retain(|id| self.tests(*id));
         }
     }
 
@@ -650,13 +667,18 @@ impl<'a> Lane<'a> {
             return Err(Halt::Memory);
         }
         Ok(match run.result {
-            JobEnd::Done(result) => {
+            JobEnd::Done(mut result) => {
+                self.env.only_tested(&mut result.tests);
+                result.loading.retain(|id| self.env.tests(*id));
                 if active == 0 {
                     self.env.watch.note_peak(result.peak_bytes);
                 }
                 Ended::Done(result)
             }
-            JobEnd::Died { at, .. } => Ended::Died(at),
+            JobEnd::Died { mut at, .. } => {
+                self.env.only_tested(&mut at.finished);
+                Ended::Died(at)
+            }
             JobEnd::Failed { .. } => {
                 let signal = match &mut self.session {
                     Some(opened) if opened.session.ended() => opened.session.stopped_by().await,
@@ -669,9 +691,14 @@ impl<'a> Lane<'a> {
                 }
                 Ended::Failed { signal }
             }
-            JobEnd::Stopped { at } => match run.halt {
+            JobEnd::Stopped { mut at } => match run.halt {
                 Some(halt) => return Err(halt),
-                None => Ended::TimedOut(at),
+                None => {
+                    if let Some(at) = &mut at {
+                        self.env.only_tested(&mut at.finished);
+                    }
+                    Ended::TimedOut(at)
+                }
             },
         })
     }

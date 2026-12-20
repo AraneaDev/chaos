@@ -4,6 +4,7 @@
 
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::find::{FindError, FindOptions, Found};
+use crate::identity::Selection;
 use crate::mutant::{Mutant, Skipped};
 use crate::project::{Language, Project, SetupError, locate, open_project};
 use crate::python::compiler::Compiler;
@@ -15,7 +16,7 @@ use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, Results, test_mutants};
 use crate::typescript::runner::{Runner, find_runner};
 use crate::{python, typescript};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -35,6 +36,15 @@ pub struct AuditRequest {
     pub max_survivors: Option<usize>,
     /// For the whole audit, from its start.
     pub time_limit: Option<Duration>,
+}
+
+impl AuditRequest {
+    fn selection(&self) -> Selection {
+        Selection {
+            lines: self.lines.clone().map(|range| vec![range]),
+            only: None,
+        }
+    }
 }
 
 /// The longest time limit, in seconds: a day.
@@ -129,11 +139,15 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
         settings.strings = strings;
     }
     let language = location.language;
-    let (source, found) = read_and_find(
+    let Read {
+        source,
+        found,
+        chosen,
+    } = read_and_find(
         &location.file,
         language,
         &settings,
-        request.lines.clone(),
+        &request.selection(),
         &|| false,
     )?;
     let file = shown_name(&location.file, &location.root);
@@ -145,7 +159,7 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     };
     let reasons: HashMap<u32, &'static str> = left_out.iter().map(|l| (l.id, l.reason)).collect();
     let (mut mutants, mut left_out) = (Vec::new(), Vec::new());
-    for mutant in found.mutants {
+    for mutant in chosen {
         match reasons.get(&mutant.id) {
             Some(reason) => left_out.push((mutant, *reason)),
             None => mutants.push(mutant),
@@ -186,15 +200,25 @@ fn shown_name(file: &Path, root: &Path) -> String {
         .to_string()
 }
 
+/// The file to audit and what can be changed in it.
+struct Read {
+    source: String,
+    /// Every mutant, as each gets a switch: so a part of them never makes another file than all
+    /// of them do. Skipped is only what the selection has.
+    found: Found,
+    /// The mutants to test.
+    chosen: Vec<Mutant>,
+}
+
 /// Reads the file and finds its mutants, the one way both an audit and a list do it. For
 /// `time_is_up` see `find_mutants_until`.
 fn read_and_find(
     file: &Path,
     language: Language,
     settings: &Settings,
-    lines: Option<RangeInclusive<u32>>,
+    selection: &Selection,
     time_is_up: &(dyn Fn() -> bool + Sync),
-) -> Result<(String, Found), AuditError> {
+) -> Result<Read, AuditError> {
     let bytes = std::fs::read(file).map_err(|source| AuditError::Read {
         file: file.to_path_buf(),
         source,
@@ -210,10 +234,9 @@ fn read_and_find(
     let options = FindOptions {
         strings: settings.strings,
         off: settings.mutations_off.clone(),
-        lines,
         number_defaults: NUMBER_DEFAULTS,
     };
-    let found = match language {
+    let mut found = match language {
         Language::Python => python::find::find_mutants_until(&source, &options, time_is_up),
         Language::TypeScript => typescript::find::find_mutants(&source, file, &options),
     }
@@ -221,7 +244,15 @@ fn read_and_find(
         let file = file.to_path_buf();
         AuditError::Find { file, error }
     })?;
-    Ok((source, found))
+    found
+        .skipped
+        .retain(|skipped| selection.has_line(skipped.line));
+    let chosen = selection.choose(&source, language, &found.mutants)?;
+    Ok(Read {
+        source,
+        found,
+        chosen,
+    })
 }
 
 pub async fn audit(
@@ -270,12 +301,12 @@ async fn audit_located(
     .await??;
     notes.clone_from(&project.notes);
     // A large file takes a while, and the runtime may have to answer somebody meanwhile.
-    let (source, found) = blocking({
+    let read = blocking({
         let (file, settings) = (project.file.clone(), settings.clone());
-        let (lines, stop) = (request.lines.clone(), stop.clone());
+        let (selection, stop) = (request.selection(), stop.clone());
         move || {
             let time_is_up = || stop.is_cancelled() || Instant::now() >= deadline;
-            read_and_find(&file, language, &settings, lines, &time_is_up)
+            read_and_find(&file, language, &settings, &selection, &time_is_up)
         }
     })
     .await??;
@@ -295,15 +326,15 @@ async fn audit_located(
                 strings: settings.strings,
                 lines,
                 max_survivors: settings.max_survivors,
-                mutants: &found.mutants,
-                skipped: &found.skipped,
+                mutants: &read.chosen,
+                skipped: &read.found.skipped,
                 left_out: $left_out,
                 results: $results,
             }
         };
     }
-    if found.mutants.is_empty() {
-        // Nothing to switch, so there is nothing to copy or run.
+    if read.chosen.is_empty() {
+        // Nothing to test, so there is nothing to copy or run.
         progress(Progress { done: 0, total: 0 });
         let mut report = Report::build(&facts!(None, &[], began.elapsed().as_secs()));
         report.notes = notes.clone();
@@ -329,15 +360,16 @@ async fn audit_located(
             project: &project,
             settings: &settings,
             sandbox: &sandbox,
-            source: &source,
-            found: &found,
+            read: &read,
             token: &random_token(),
             deadline,
         };
-        let (results, left_out) = match &runner {
+        let (results, mut left_out) = match &runner {
             None => steps.python(stop, progress).await?,
             Some(runner) => steps.typescript(runner, stop, progress, notes).await?,
         };
+        let ids: HashSet<u32> = read.chosen.iter().map(|m| m.id).collect();
+        left_out.retain(|l| ids.contains(&l.id));
         let report = Report::build(&facts!(
             Some(&results),
             &left_out,
@@ -379,8 +411,7 @@ struct Steps<'a> {
     project: &'a Project,
     settings: &'a Settings,
     sandbox: &'a Sandbox,
-    source: &'a str,
-    found: &'a Found,
+    read: &'a Read,
     token: &'a str,
     deadline: Instant,
 }
@@ -393,8 +424,8 @@ impl Steps<'_> {
     ) -> Result<(Results, Vec<LeftOut>), AuditError> {
         let deadline = self.deadline;
         let instrumented = blocking({
-            let (python, source) = (self.project.python.clone(), self.source.to_string());
-            let (mutants, token) = (self.found.mutants.clone(), self.token.to_string());
+            let (python, source) = (self.project.python.clone(), self.read.source.clone());
+            let (mutants, token) = (self.read.found.mutants.clone(), self.token.to_string());
             let runtime = self.sandbox.runtime_dir().to_path_buf();
             move || {
                 let compiler = Compiler::start(&python, deadline);
@@ -413,10 +444,11 @@ impl Steps<'_> {
         let context = Context {
             project: self.project,
             sandbox: self.sandbox,
-            source: self.source,
+            source: &self.read.source,
             instrumented: &instrumented,
             token: self.token,
-            mutants: &self.found.mutants,
+            switched: &self.read.found.mutants,
+            mutants: &self.read.chosen,
             selection: &selection,
             settings: self.settings,
             deadline,
@@ -434,8 +466,8 @@ impl Steps<'_> {
         notes: &mut Vec<String>,
     ) -> Result<(Results, Vec<LeftOut>), AuditError> {
         let instrumented = blocking({
-            let (source, file) = (self.source.to_string(), self.project.file.clone());
-            let (found, token) = (self.found.clone(), self.token.to_string());
+            let (source, file) = (self.read.source.clone(), self.project.file.clone());
+            let (found, token) = (self.read.found.clone(), self.token.to_string());
             move || switch_in(&source, &file, &found, &token)
         })
         .await?;
@@ -445,10 +477,10 @@ impl Steps<'_> {
             project: self.project,
             runner,
             sandbox: self.sandbox,
-            source: self.source,
+            source: &self.read.source,
             instrumented: &instrumented,
             token: self.token,
-            mutants: &self.found.mutants,
+            mutants: &self.read.chosen,
             settings: self.settings,
             deadline: self.deadline,
             machine: &crate::limits::Machine::now,
@@ -494,6 +526,65 @@ fn random_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_make_the_same_file_as_a_full_audit() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            ("a.py", "def f(a, b):\n    c = a + b\n    return c * 2\n"),
+            (
+                "a.ts",
+                "function f(a, b) {\n  const c = a + b;\n  return c * 2;\n}\n",
+            ),
+        ] {
+            let file = tmp.path().join(name);
+            std::fs::write(&file, text).unwrap();
+            let language = Language::of(&file).unwrap();
+            let written = |lines: Option<RangeInclusive<u32>>| {
+                let selection = Selection {
+                    lines: lines.map(|range| vec![range]),
+                    only: None,
+                };
+                let settings = Settings::default();
+                let read = read_and_find(&file, language, &settings, &selection, &|| false);
+                let read = read.unwrap();
+                let source = match language {
+                    Language::Python => {
+                        let mutants = &read.found.mutants;
+                        let folder = Path::new("/");
+                        instrument(&read.source, mutants, "t", folder)
+                            .unwrap()
+                            .source
+                    }
+                    Language::TypeScript => switch_in(&read.source, &file, &read.found, "t").source,
+                };
+                (source, read.chosen)
+            };
+            let (whole, all) = written(None);
+            let (part, chosen) = written(Some(3..=3));
+            assert_eq!(whole, part, "{name}");
+            assert!(!chosen.is_empty() && chosen.len() < all.len());
+            let of_line: Vec<Mutant> = all.into_iter().filter(|m| m.line == 3).collect();
+            assert_eq!(chosen, of_line, "also with the same ids");
+        }
+    }
+
+    #[test]
+    fn skipped_places_follow_the_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.py");
+        std::fs::write(&file, "f'{a + b=}'\nf'{a + b=}'\n").unwrap();
+        let line = 2..=2;
+        let selection = Selection {
+            lines: Some(vec![line]),
+            only: None,
+        };
+        let settings = Settings::default();
+        let read = read_and_find(&file, Language::Python, &settings, &selection, &|| false);
+        let skipped = read.unwrap().found.skipped;
+        assert_eq!(skipped.len(), 11);
+        assert!(skipped.iter().all(|s| s.line == 2));
+    }
 
     #[test]
     fn an_error_names_the_copy_that_stays() {

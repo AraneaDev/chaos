@@ -55,6 +55,7 @@ pub struct Context<'a> {
     pub instrumented: &'a Instrumented,
     /// The token that was given to `instrument`.
     pub token: &'a str,
+    /// The mutants to test. `instrumented` can have more, about which nothing is said.
     pub mutants: &'a [Mutant],
     pub settings: &'a Settings,
     /// When the whole audit must be over.
@@ -67,6 +68,8 @@ pub struct Context<'a> {
 struct Work<'a> {
     ctx: &'a Context<'a>,
     bounds: Bounds<'a>,
+    /// The ids of `ctx.mutants`.
+    tested: HashSet<u32>,
     seen: OnceLock<Seen>,
     /// The signals that have stopped a step which then ran again, and how often each did. Not
     /// those that a mutant has sent to its own process.
@@ -78,6 +81,7 @@ impl<'a> Work<'a> {
         Work {
             ctx,
             bounds: Bounds::new(ctx.deadline, ctx.machine, stop),
+            tested: ctx.mutants.iter().map(|m| m.id).collect(),
             seen: OnceLock::new(),
             stops: Mutex::default(),
         }
@@ -184,7 +188,8 @@ async fn audit<'a, P: Fn(Progress)>(
 ) -> Result<Results, Failure> {
     let ctx = work.ctx;
     let set = |id, outcome| tally.lock().unwrap().set(id, outcome);
-    for left_out in &ctx.instrumented.left_out {
+    let left_out = ctx.instrumented.left_out.iter();
+    for left_out in left_out.filter(|l| work.tested.contains(&l.id)) {
         let reason = left_out.reason;
         set(left_out.id, Outcome::NotMeasured { reason });
     }

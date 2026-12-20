@@ -190,8 +190,8 @@ impl<'s> Finder<'s> {
     /// Whether a chain is too long for mutants at this place, which is then noted.
     fn too_long(&mut self, mutator: Mutator, range: Range) -> bool {
         let long = self.operators > MAX_OPERATORS;
-        let line = self.lines.line_of(range.start as usize);
-        if long && self.wanted(mutator, line) {
+        if long && self.wanted(mutator) {
+            let line = self.lines.line_of(range.start as usize);
             self.skipped.push(Skipped {
                 line,
                 span: span_of(range),
@@ -202,9 +202,8 @@ impl<'s> Finder<'s> {
         long
     }
 
-    fn wanted(&self, mutator: Mutator, line: u32) -> bool {
-        let in_lines = (self.options.lines.as_ref()).is_none_or(|lines| lines.contains(&line));
-        in_lines && !self.options.off.contains(&mutator)
+    fn wanted(&self, mutator: Mutator) -> bool {
+        !self.options.off.contains(&mutator)
     }
 
     /// The column of an offset on this line, from 1.
@@ -241,7 +240,7 @@ impl<'s> Finder<'s> {
     ) {
         let start = range.start as usize;
         let line = self.lines.line_of(start);
-        if !self.wanted(mutator, line) || replacement == self.text(range) {
+        if !self.wanted(mutator) || replacement == self.text(range) {
             return;
         }
         let column = self.column_of(start, line);

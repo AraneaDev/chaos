@@ -6,4 +6,5 @@ pub mod runner;
 pub mod schedule;
 mod scripts;
 pub mod session;
+pub(crate) mod statements;
 pub(crate) mod workspace;

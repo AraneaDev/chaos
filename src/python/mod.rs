@@ -5,3 +5,4 @@ pub mod instrument;
 pub mod parse;
 pub mod select;
 pub mod session;
+pub(crate) mod statements;

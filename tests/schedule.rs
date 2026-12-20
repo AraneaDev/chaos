@@ -112,6 +112,71 @@ fn is_usual(m: &Mutant) -> bool {
     })
 }
 
+#[tokio::test]
+async fn a_part_of_the_mutants_comes_out_as_in_a_full_audit() {
+    let source = "\
+RATE = 1 + 1
+def total(a, b):
+    return a + b
+def net(a):
+    return a - RATE
+def deep(a):
+    return [ROW]
+"
+    .replace("ROW", &format!("{}a", "a - ".repeat(150)));
+    let tests = "\
+import price
+def test_total(): assert price.total(1, 2) == 3
+def test_net(): price.net(1)
+";
+    let mut sample = Sample::with(&source, tests);
+    sample.every_change = true;
+    let all = sample.audit("price.py").await.without_sandbox();
+    let all = &all.results().outcomes;
+    // Line 7 has some that cannot be switched, and nothing may be said about those here.
+    for (line, workers) in [(1, 1), (3, 3), (5, 1)] {
+        let run = Run {
+            workers: Some(workers),
+            line: Some(line),
+            ..Run::default()
+        };
+        // It also looks at whether there is an outcome and progress for just these.
+        let part = sample.audit_as("price.py", run).await.without_sandbox();
+        assert!(!part.mutants.is_empty());
+        for (id, outcome) in &part.results().outcomes {
+            assert_eq!(outcome, &all[id], "line {line}, {id}");
+        }
+        assert!(!part.results().partial);
+    }
+}
+
+#[tokio::test]
+async fn a_mutant_that_is_not_tested_changes_nothing_about_the_others() {
+    // Line 6 is reached once and never again, which would say that a forked session does not do
+    // what the first run did.
+    let source = "\
+import os
+RATE = 1 + 1
+def once(path):
+    if not os.path.exists(path):
+        open(path, 'w').close()
+        return 1 + 2
+    return 3
+";
+    let sample = Sample::empty();
+    let marker = sample.repo.with_file_name("marker");
+    let tests = format!("import price\ndef test_once(): assert price.once({marker:?}) == 3\n");
+    let sample = Sample::with(source, &tests);
+    let run = Run {
+        line: Some(2),
+        ..Run::default()
+    };
+    let audit = sample.audit_as("price.py", run).await;
+    let results = audit.results();
+    assert_eq!(results.warm_off, None);
+    assert!(results.warm_sessions > 0, "{results:?}");
+}
+
 #[test]
 fn the_usual_changes_have_one_for_every_operator_that_had_one() {
     for (from, to) in [
@@ -142,6 +207,8 @@ struct Run<'a> {
     machine: &'a (dyn Fn() -> Machine + Sync),
     /// When sessions for mutants that work while loading are forked.
     warm: WarmStart,
+    /// Of the mutants that are in the file, only the ones on this line are tested.
+    line: Option<u32>,
 }
 
 impl Default for Run<'_> {
@@ -153,6 +220,7 @@ impl Default for Run<'_> {
             machine: &roomy,
             // Then the tests do not depend on how fast this machine imports.
             warm: WarmStart::Always,
+            line: None,
         }
     }
 }
@@ -337,6 +405,8 @@ impl Sample {
         let sandbox = Sandbox::create_in(&project, &[], &self.repo.with_file_name("k")).unwrap();
         let mut instrumented = instrument(&source, &mutants, TOKEN, sandbox.runtime_dir()).unwrap();
         prepare(&mut instrumented.left_out);
+        let switched = mutants.clone();
+        mutants.retain(|m| run.line.is_none_or(|line| m.line == line));
         let mut selection = select_tests(&project, &settings).unwrap();
         change(&mut selection);
 
@@ -352,6 +422,7 @@ impl Sample {
             source: &source,
             instrumented: &instrumented,
             token: TOKEN,
+            switched: &switched,
             mutants: &mutants,
             selection: &selection,
             settings: &settings,

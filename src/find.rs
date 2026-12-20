@@ -4,7 +4,6 @@ use crate::mutant::{Mutant, Mutator, Skipped};
 use crate::stack::NoStack;
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::ops::RangeInclusive;
 
 #[derive(Debug, Clone)]
 pub struct FindOptions {
@@ -12,8 +11,6 @@ pub struct FindOptions {
     pub strings: bool,
     /// Mutators that are switched off.
     pub off: Vec<Mutator>,
-    /// Keep only mutants that start on these lines.
-    pub lines: Option<RangeInclusive<u32>>,
     /// Marks a number that is the default value of a parameter as such, so the report
     /// can say so. Every number is mutated either way.
     pub number_defaults: bool,
@@ -25,7 +22,6 @@ impl Default for FindOptions {
         FindOptions {
             strings: false,
             off: Vec::new(),
-            lines: None,
             number_defaults: true,
         }
     }
