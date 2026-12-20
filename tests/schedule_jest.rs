@@ -501,3 +501,46 @@ fn the_own_order_and_filter_of_a_project_are_named() {
     let json = World::new(&files[..1]).audit();
     assert_eq!(json["notes"], serde_json::json!([]));
 }
+
+#[test]
+fn a_mock_of_a_package_and_an_environment_lead_to_the_file() {
+    let mut files = vec![
+        ("tests/a.test.ts".to_string(), ADDS.to_string()),
+        (
+            "__mocks__/some-package.ts".to_string(),
+            "import { total } from '../src/price'; export const sum = total;".to_string(),
+        ),
+        (
+            "tests/b.test.ts".to_string(),
+            "import { sum } from 'some-package'; test('b', () => { expect(sum(1, 2)).toBe(3); });"
+                .to_string(),
+        ),
+        (
+            "own-environment.js".to_string(),
+            "require('./src/price.ts');
+             const { TestEnvironment } = require('jest-environment-node');
+             module.exports = TestEnvironment;"
+                .to_string(),
+        ),
+        (
+            "tests/c.test.ts".to_string(),
+            "/** @jest-environment ./own-environment.js */\ntest('c', () => {});".to_string(),
+        ),
+    ];
+    for n in 0..101 {
+        files.push((
+            format!("other/{n}.test.ts"),
+            "test('x', () => {});".to_string(),
+        ));
+    }
+    let files: Vec<_> = (files.iter())
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let json = World::new(&files).audit();
+    assert!(
+        json["notes"]
+            .to_string()
+            .contains("101 of 104 test files did not run"),
+        "{json}"
+    );
+}

@@ -554,18 +554,41 @@ class Graph extends FileGraph {
     }
   }
 
+  // What a comment at the top of a test file names, as jest looks for it.
+  environment(testEnvironment) {
+    return allOf("jest-resolve").resolveTestEnvironment({
+      rootDir: this.config.rootDir,
+      testEnvironment,
+      requireResolveFunction: (name) => createRequire(installed.core).resolve(name),
+    });
+  }
+
   async read(file) {
     if (!existsSync(file)) return { loads: [], blind: false };
     const { resolver: places, hasteFS } = this.context;
-    const { named, ...told } = this.scan(readFileSync(file, "utf8"));
+    const text = readFileSync(file, "utf8");
+    const { named, ...told } = this.scan(text);
     const names = hasteFS.getDependencies(file);
     const loads = this.resolver.resolve(file);
+    // A file in `__mocks__` with the name of a package stands in for it without a call.
+    for (const name of new Set([...named, ...(names ?? [])])) {
+      const mock = this.context.moduleMap.getMockModule(name);
+      if (mock) loads.push(mock);
+    }
     // jest does not know the files that are outside of its folders.
     let blind = told.blind || !names;
     for (const name of new Set([...named, ...(names ?? []).filter((one) => /^[./]/.test(one))])) {
       if (/^(?!file:)[a-z][\w+.-]+:/i.test(name)) continue;
       try {
         loads.push(places.resolveModule(file, name, { conditions: undefined }));
+      } catch {
+        blind = true;
+      }
+    }
+    const [, environment] = /@jest-environment\s+(\S+)/.exec(text) ?? [];
+    if (environment) {
+      try {
+        loads.push(this.environment(environment));
       } catch {
         blind = true;
       }
