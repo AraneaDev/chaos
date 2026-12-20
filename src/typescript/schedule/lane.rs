@@ -13,7 +13,7 @@ use crate::typescript::session::{
     FirstRun, JobEnd, Options, Session, SessionError, TestFiles, TestId, signal_of,
 };
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
@@ -44,6 +44,8 @@ pub struct Lane<'a> {
     memory: u64,
     /// Others were busy at the same time.
     pub others_ran: bool,
+    /// `lists` has opened the session, and the first run can go on in it.
+    begun: bool,
 }
 
 struct Opened {
@@ -123,6 +125,7 @@ impl<'a> Lane<'a> {
             start_time: Duration::ZERO,
             memory: 0,
             others_ran: false,
+            begun: false,
         }
     }
 
@@ -132,6 +135,67 @@ impl<'a> Lane<'a> {
 
     pub fn memory(&self) -> u64 {
         self.memory
+    }
+
+    /// Opens a session for a first run, in the copy as the project was copied. The inner error is
+    /// as in `first_run`.
+    async fn begin(
+        &mut self,
+        source: &Instrumented,
+        limit: Duration,
+    ) -> Result<Result<(), Option<SessionError>>, Halt> {
+        self.close().await;
+        self.copy_states(CopyStates::put_back_copied).await?;
+        self.setup = 0;
+        match self.start(0, source, limit).await? {
+            Start::Ready => {}
+            Start::Broken(error) => return Ok(Err(Some(error))),
+            Start::TimedOut => return Ok(Err(None)),
+        }
+        self.copy_states(CopyStates::note_loaded).await?;
+        Ok(Ok(()))
+    }
+
+    /// Whether the config lists projects and `package`, a folder in the copy, is in one of them.
+    /// When it is, the next first run goes on in the same session, so that has to be with the
+    /// same `source`. The inner error is as in `first_run`.
+    pub async fn lists(
+        &mut self,
+        package: &Path,
+        source: &Instrumented,
+        limit: Duration,
+    ) -> Result<Result<bool, Option<SessionError>>, Halt> {
+        let began = Instant::now();
+        if let Err(why) = self.begin(source, limit).await? {
+            return Ok(Err(why));
+        }
+        let Some(open) = &mut self.open else {
+            return Ok(Err(None));
+        };
+        let waits = open.session.node().map(|id| (id, open.waiting.clone()));
+        let left = limit.saturating_sub(began.elapsed());
+        let run = (self.work.bounds)
+            .limited(left, waits, async |token, _| {
+                open.session.lists(package, &token).await
+            })
+            .await?;
+        if let Some(halt) = run.halt {
+            self.close().await;
+            return Err(halt);
+        }
+        match run.result {
+            Ok(lists) => {
+                self.begun = lists;
+                Ok(Ok(lists))
+            }
+            Err(error) => {
+                self.close().await;
+                Ok(Err(match left_running(error)? {
+                    SessionError::Stopped { .. } => None,
+                    error => Some(error),
+                }))
+            }
+        }
     }
 
     /// Runs the test files without a mutant, for at most `limit`. `None` for those that load
@@ -148,15 +212,11 @@ impl<'a> Lane<'a> {
         limit: Duration,
     ) -> Result<Result<FirstRun, Option<SessionError>>, Halt> {
         let began = Instant::now();
-        self.close().await;
-        self.copy_states(CopyStates::put_back_copied).await?;
-        self.setup = 0;
-        match self.start(0, source, limit).await? {
-            Start::Ready => {}
-            Start::Broken(error) => return Ok(Err(Some(error))),
-            Start::TimedOut => return Ok(Err(None)),
+        if !std::mem::take(&mut self.begun)
+            && let Err(why) = self.begin(source, limit).await?
+        {
+            return Ok(Err(why));
         }
-        self.copy_states(CopyStates::note_loaded).await?;
         let Some(open) = &mut self.open else {
             return Ok(Err(None));
         };
@@ -517,6 +577,7 @@ impl<'a> Lane<'a> {
     }
 
     async fn close_open(&mut self) {
+        self.begun = false;
         if let Some(open) = self.open.take() {
             end(self.work, open.session).await;
         }
@@ -593,7 +654,7 @@ async fn end(work: &Work<'_>, session: Session) {
 }
 
 /// A process that cannot be ended stops the audit.
-pub(super) fn left_running(error: SessionError) -> Result<SessionError, Halt> {
+fn left_running(error: SessionError) -> Result<SessionError, Halt> {
     match error {
         SessionError::StillRunning { processes } => {
             Err(Halt::Failed(Failure::StillRunning { processes }))

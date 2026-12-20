@@ -98,7 +98,9 @@ const describe = (error) => short(error?.stack || error?.message || error);
 const said = (error) => ({ name: short(error?.name), message: short(error?.message ?? error) });
 
 let vitest;
-const compiled = new Modules({ ...start, folder, here });
+// The state of the copy can come of a global setup, and another config can have another one.
+const state = [start.state, start.root, start.config].join(" ");
+const compiled = new Modules({ ...start, state, folder, here });
 let current;
 // Whether `vitest run` fails when the teardown of a global setup does. vitest 4 only prints it.
 let teardownCounts;

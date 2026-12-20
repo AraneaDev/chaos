@@ -110,7 +110,7 @@ pub async fn first_runs(
 type Ran = Result<Result<FirstRun, SessionError>, Failure>;
 
 /// The test files of the setting `tests`, as files or folders.
-fn asked(work: &Work<'_>) -> Option<Vec<PathBuf>> {
+pub(super) fn asked(work: &Work<'_>) -> Option<Vec<PathBuf>> {
     let tests = work.ctx.settings.tests.as_ref()?;
     let in_project = |test: &String| work.ctx.project.root.join(test);
     Some(tests.iter().map(in_project).collect())
@@ -243,7 +243,7 @@ async fn judge(
 type Files<'a> = (Option<&'a [PathBuf]>, &'a OnceCell<TestFiles>);
 
 /// Runs all of these in one lane.
-async fn run_all(
+pub(super) async fn run_all(
     work: &Work<'_>,
     lane: &mut Lane<'_>,
     files: Option<&[PathBuf]>,

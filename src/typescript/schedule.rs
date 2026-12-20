@@ -73,7 +73,16 @@ struct Work<'a> {
     stops: Mutex<Vec<(Signal, usize)>>,
 }
 
-impl Work<'_> {
+impl<'a> Work<'a> {
+    fn new(ctx: &'a Context<'a>, stop: CancellationToken) -> Work<'a> {
+        Work {
+            ctx,
+            bounds: Bounds::new(ctx.deadline, ctx.machine, stop),
+            seen: OnceLock::new(),
+            stops: Mutex::default(),
+        }
+    }
+
     /// What the first run gave. Nothing else runs before that is known.
     fn first(&self) -> &FirstRun {
         &self.seen.get().expect("the first run comes first").first
@@ -123,12 +132,7 @@ async fn test_source(
     notes: &mut Vec<String>,
 ) -> Result<Results, Failure> {
     // In this order, because what is made last is dropped first.
-    let work = Work {
-        ctx,
-        bounds: Bounds::new(ctx.deadline, ctx.machine, stop),
-        seen: OnceLock::new(),
-        stops: Mutex::default(),
-    };
+    let work = Work::new(ctx, stop);
     let more: OnceLock<Vec<Sandbox>> = OnceLock::new();
     let tally = Mutex::new(Tally::new(ctx.mutants.len(), progress));
     let results = {

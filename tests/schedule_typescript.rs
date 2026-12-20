@@ -1820,3 +1820,219 @@ async fn a_config_above_that_lists_the_package_brings_the_tests_of_its_other_pro
         }
     }
 }
+
+/// The config above runs other tests of the package, or runs them another way, so what its own
+/// config finds there would be lost. Where the package counts, only its own test notices the
+/// change. Each case has the files, the config that has to be used, and what the report tells.
+#[tokio::test]
+async fn a_config_above_is_left_alone_when_tests_of_the_package_would_be_lost() {
+    let config = |text: &str| format!("export default {{ {text} }};\n");
+    let test = |head: &str, body: &str| {
+        format!(
+            "import {{ expect, test }} from 'vitest'; import fs from 'node:fs'; \
+             import {{ net }} from '../src/price';\n{head}\n{body}\n"
+        )
+    };
+    let usual = test("", "test('strong', () => { expect(net(5)).toBe(4); });");
+    let glob = |where_: &str| {
+        config(&format!(
+            "test: {{ projects: [{{ test: {{ name: 'all', include: ['{where_}'] }} }}] }}"
+        ))
+    };
+    let (top, middle, own) = (
+        "vitest.config.ts",
+        "packages/vitest.config.ts",
+        "packages/core/vitest.config.ts",
+    );
+    let file = "packages/core/tests/price.test.ts";
+    let full = || (own, config("test: { env: { FULL: '1' } }"));
+    let folders = || (top, config("test: { projects: ['packages/*'] }"));
+    let every = || (top, glob("packages/*/{tests,e2e}/*.test.ts"));
+    let no_run = "price.test.ts does not run there";
+    let fails = "price.test.ts > strong";
+    let e2e = "packages/*/e2e/*.test.ts";
+    let cases = [
+        ("other tests", vec![(top, glob(e2e))], own, no_run),
+        (
+            "the current folder",
+            vec![
+                folders(),
+                ("packages/core/data.txt", "4".into()),
+                (
+                    file,
+                    test("", "test('strong', () => { expect(net(5)).toBe(+fs.readFileSync('data.txt', 'utf8')); });"),
+                ),
+            ],
+            own,
+            fails,
+        ),
+        (
+            "a setup file",
+            vec![
+                every(),
+                (own, config("test: { setupFiles: ['./setup.ts'] }")),
+                ("packages/core/setup.ts", "globalThis.READY = 4;\n".into()),
+                (
+                    file,
+                    test("", "test('strong', () => { expect(net(5)).toBe((globalThis as any).READY); });"),
+                ),
+            ],
+            own,
+            fails,
+        ),
+        (
+            "a test that is skipped",
+            vec![
+                every(),
+                full(),
+                (
+                    file,
+                    test("", "test.runIf(process.env.FULL)('strong', () => { expect(net(5)).toBe(4); });\ntest('weak', () => { net(1); });"),
+                ),
+            ],
+            own,
+            fails,
+        ),
+        (
+            "a test that is not there",
+            vec![
+                every(),
+                full(),
+                (
+                    file,
+                    test("", "if (process.env.FULL) test('strong', () => { expect(net(5)).toBe(4); });\ntest('weak', () => { net(1); });"),
+                ),
+            ],
+            own,
+            fails,
+        ),
+        (
+            "other code",
+            vec![
+                every(),
+                full(),
+                (
+                    "packages/core/src/old.ts",
+                    "export const net = (a: number) => a - 1;\n".into(),
+                ),
+                (
+                    file,
+                    "import { expect, test } from 'vitest';\n\
+                     test('strong', async () => {\n\
+                       const { net } = process.env.FULL ? await import('../src/price') : await import('../src/old');\n\
+                       expect(net(5)).toBe(4);\n\
+                     });\n"
+                        .into(),
+                ),
+            ],
+            own,
+            "price.test.ts does not reach all of the same code there",
+        ),
+        (
+            "a file that hangs",
+            vec![
+                folders(),
+                ("packages/core/data.txt", "4".into()),
+                ("packages/core/chaos.toml", "workers = 2\ntime_limit = 60\n".into()),
+                (
+                    file,
+                    test("while (!fs.existsSync('data.txt'));", "test('strong', () => { expect(net(5)).toBe(4); });"),
+                ),
+            ],
+            own,
+            "take too long there",
+        ),
+        (
+            "two lists, and the nearest has other tests",
+            vec![(middle, glob("*/e2e/*.test.ts")), folders()],
+            top,
+            no_run,
+        ),
+        (
+            "two lists that both have other tests",
+            vec![(middle, glob("*/e2e/*.test.ts")), (top, glob(e2e))],
+            own,
+            no_run,
+        ),
+        (
+            "two lists that both have all",
+            vec![(middle, glob("*/{tests,e2e}/*.test.ts")), folders()],
+            middle,
+            "because packages/core is in one of the projects",
+        ),
+        (
+            "a package that does not load by itself",
+            vec![
+                every(),
+                (own, "throw new Error('only from the top');\n".into()),
+            ],
+            top,
+            "because packages/core is in one of the projects",
+        ),
+        (
+            "settings",
+            vec![
+                (top, glob(e2e)),
+                ("packages/core/chaos.toml", "runner_config = \"vitest.config.ts\"\n".into()),
+            ],
+            own,
+            "Only the tests",
+        ),
+    ];
+    let other = test("", "test('other', () => { net(1); });").replace("../src", "../../core/src");
+    let package = |name: &str| format!(r#"{{"name": "{name}", "type": "module"}}"#);
+    for major in VERSIONS {
+        for (name, extra, used, note) in &cases {
+            let mut files = vec![
+                (
+                    "package.json",
+                    r#"{"type": "module", "workspaces": ["packages/*"]}"#.to_string(),
+                ),
+                ("packages/core/package.json", package("core")),
+                (own, config("")),
+                (
+                    "packages/core/src/price.ts",
+                    "export const net = (a: number) => a - 1;\n".into(),
+                ),
+                (file, usual.clone()),
+                (
+                    "packages/core/e2e/whole.test.ts",
+                    "import { test } from 'vitest'; import '../src/price';\ntest('e2e', () => {});\n"
+                        .into(),
+                ),
+                ("packages/app/package.json", package("app")),
+                ("packages/app/vitest.config.ts", config("")),
+                ("packages/app/tests/app.test.ts", other.clone()),
+            ];
+            files.extend(extra.iter().cloned());
+            let files: Vec<_> = (files.iter())
+                .map(|(f, text)| (*f, text.as_str()))
+                .collect();
+            let world = World::new(major, &files).await;
+            let (code, out, err) =
+                chaos(&world, &["audit", "packages/core/src/price.ts", "--json"]);
+            let what = format!("vitest {major}, {name}: {err} {out}");
+            assert_eq!(code, 0, "{what}");
+            let json: Value = serde_json::from_str(&out).unwrap();
+            let notes = json["notes"].to_string();
+            assert!(notes.contains(note), "{what}");
+            let by_settings = *name == "settings";
+            if by_settings {
+                // That is what was asked for, so nothing looks at the other tests.
+                assert!(!notes.contains("is not used"), "{what}");
+                continue;
+            }
+            assert!(json["killed"].as_u64().unwrap() > 0, "{what}");
+            assert_eq!(json["survived"], 0, "{what}");
+            assert_eq!(json["not_reached"], 0, "{what}");
+            let says = if *used == own {
+                format!(
+                    "Only the tests of the package packages/core ran, with the config {own}. Those of other packages in the workspace did not"
+                )
+            } else {
+                format!("The tests ran with the vitest config {used}, because")
+            };
+            assert!(notes.contains(&says), "{what}");
+        }
+    }
+}

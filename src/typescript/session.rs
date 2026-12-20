@@ -298,7 +298,7 @@ impl Session {
         folder: &Path,
         stop: &CancellationToken,
     ) -> Result<bool, SessionError> {
-        let request = Request::Lists(folder.to_path_buf());
+        let request = Request::Lists(folder.canonicalize()?);
         Ok(self.ask_now(&request, stop).await?["lists"] == true)
     }
 
