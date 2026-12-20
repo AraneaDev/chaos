@@ -662,10 +662,13 @@ fn edits_of(
 /// reader could take for the type of an arrow function.
 ///
 /// A function that stands right behind `a =` is called `a`, and one in a switch is not. So it
-/// gets its `name` as the value of a property instead.
+/// gets its `name` as the value of a property instead. Its key has no square brackets, which a
+/// build for ES5 makes into `b[name] = ..`, and that gives no name.
 fn switch(span: Span, codes: &[(u32, &str)], names: &Names, name: Option<&str>) -> Edit {
     let (before, after) = match name {
-        Some(name) => (format!("({{[{name}]:("), format!(")}})[{name}]")),
+        // Without them this one sets the prototype.
+        Some(r#""__proto__""#) => (r#"({["__proto__"]:("#.into(), r#")})["__proto__"]"#.into()),
+        Some(name) => (format!("({{{name}:("), format!(")}})[{name}]")),
         None => (String::new(), String::new()),
     };
     let ids: Vec<u32> = codes.iter().map(|(id, _)| *id).collect();

@@ -163,6 +163,20 @@ fn a_file_without_code_still_tells_that_it_is_loaded() {
     }
 }
 
+/// Only in a plain key does an old target keep the name. `__proto__` is no plain key.
+#[test]
+fn a_function_gets_its_name_from_a_plain_key() {
+    for (source, switched) in [
+        ("const f = (b) => a;", r#"({"f":(((b) => "#),
+        ("x = { 'b c': (b) => a };", r#"({"b c":(((b) => "#),
+        ("x = { 0x1F: (b) => a };", "({0x1F:(((b) => "),
+        ("const __proto__ = (b) => a;", r#"({["__proto__"]:(((b) => "#),
+    ] {
+        let body = body(source);
+        assert!(body.contains(switched), "{body}");
+    }
+}
+
 #[test]
 fn what_cannot_hold_a_switch_says_why() {
     assert_eq!(

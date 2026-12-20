@@ -588,3 +588,33 @@ fn a_test_file_that_fails_before_it_loads_the_file_leaves_the_mutants_open() {
     assert!(json["killed"].as_u64() > Some(0), "{json}");
     assert!(json["not_reached"].as_u64() > Some(0), "{json}");
 }
+
+/// TypeScript writes a key between square brackets as an assignment for an old target, and that
+/// gives a function no name.
+#[test]
+fn a_build_for_es5_keeps_the_names_of_functions() {
+    let json = World::new(&[
+        (
+            "package.json",
+            r#"{"scripts": {"test": "jest"}, "jest": {"transform": {"\\.ts$": ["ts-jest", {"diagnostics": false}]}}}"#,
+        ),
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions": {"target": "es5", "module": "commonjs", "ignoreDeprecations": "6.0", "lib": ["es2020"]}}"#,
+        ),
+        (
+            "src/price.ts",
+            "export const total = (a: number, b: number) => a + b;\n\
+             export const prices = { net: (a: number) => a - 1 };\n",
+        ),
+        (
+            "tests/a.test.ts",
+            "import { prices, total } from '../src/price';\n\
+             test('adds', () => { expect(total(1, 2)).toBe(3); expect(prices.net(1)).toBe(0); });\n\
+             test('names', () => { expect([total.name, prices.net.name]).toEqual(['total', 'net']); });\n",
+        ),
+    ])
+    .audit();
+    assert_eq!(json["not_scored"]["total"], 0, "{json}");
+    assert!(json["killed"].as_u64() > Some(0), "{json}");
+}
