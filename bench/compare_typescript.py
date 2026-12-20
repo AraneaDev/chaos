@@ -49,7 +49,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STRYKER = "10.2.0"
 # The major versions that Chaos knows, with the program of each.
 RUNNERS = {"vitest": (("4", "5"), "vitest.mjs"), "jest": (("30",), "bin/jest.js")}
-ESM = "--experimental-vm-modules"
 CAUGHT = ("Killed", "Timeout")
 DECIDED = (*CAUGHT, "Survived", "NoCoverage")
 # Caches that a tool writes beside the packages.
@@ -62,6 +61,9 @@ FAILED = "fail without any change to the code"
 # The same for a process that was stopped from outside, after which Chaos ran that part again.
 STOPPED_CHAOS = re.compile(r"stopped by signal (?:\d+ \()?(\w+)")
 UNKNOWN_END = "it is not known how"
+# What Chaos says when its run is another one than that of Stryker: with the config of a folder
+# above, or without something of the project that Stryker follows.
+OTHER_RUN = ("The tests ran with the vitest config", "is not used. Chaos runs each test file", "Chaos does not follow")
 
 
 # --- Reading results. Tested in bench/test_compare_typescript.py. ---------------------------
@@ -175,6 +177,8 @@ def chaos_problems(report, test_files, workers):
         why = ", ".join(f"{r['reason']} ({r['count']})" for r in why)
         found.append(f"Chaos has no result for {count} mutants: {why}")
     found += [f"Chaos did not use every test: {note}" for note in report["notes"] if FAILED in note]
+    other = [note for note in report["notes"] if any(text in note for text in OTHER_RUN)]
+    found += [f"Chaos and Stryker did not get the same run: {note}" for note in other]
     if report["unreliable_tests"]:
         found.append(f"Chaos calls tests unreliable: {report['unreliable_tests']}")
     return found
@@ -320,20 +324,155 @@ def package_version(folder):
         return json.load(opened)["version"]
 
 
-def node_flags(package):
-    """What Node needs for the native modules of jest, when the `test` script asks for them."""
-    with open(os.path.join(package, "package.json")) as opened:
-        script = json.load(opened).get("scripts", {}).get("test", "")
-    return [ESM] if ESM in script else []
+class Script:
+    """What the `test` script of a package gives to the runner. Both tools get exactly this: Chaos in
+    a script that has only this in it, and Stryker in its config and its environment."""
+
+    def __init__(self, env=None, node_flags=(), config=None, dropped=()):
+        self.env = dict(env or {})
+        self.node_flags = list(node_flags)
+        self.config = config
+        self.dropped = list(dropped)
+
+    def text(self, runner):
+        """The script for Chaos, which gets the config in its settings."""
+        command = [f"{name}={shlex.quote(value)}" for name, value in self.env.items()]
+        if self.node_flags:
+            flags = map(shlex.quote, self.node_flags)
+            return " ".join([*command, "node", *flags, f"node_modules/{runner}/{RUNNERS[runner][1]}"])
+        return " ".join([*command, runner])
 
 
-def remove_other_tests(runner, folder, dest, package, tests, config, names):
+# These start a program and give it nothing.
+STARTERS = ("cross-env", "cross-env-shell", "npx", "bunx", "npm", "pnpm", "yarn", "bun", "run", "exec", "x", "dlx")
+# Options that do not change which tests run or what they check, so neither tool gets them. Those
+# in the second list have a value. The name of an option that is not here stops the comparison.
+HARMLESS = {
+    "vitest": ("run", "watch", "--run", "--watch", "-w", "--silent", "--passWithNoTests", "--color", "--no-color"),
+    "jest": (
+        *("--ci", "--silent", "--verbose", "--runInBand", "-i", "--passWithNoTests", "--no-cache", "--cache"),
+        *("--color", "--colors", "--no-color", "--forceExit", "--detectOpenHandles", "--watch", "--watchAll"),
+        *("--no-watchman", "--collectCoverage", "--bail", "-b", "--logHeapUsage"),
+    ),
+}
+HARMLESS_VALUE = {"vitest": ("--reporter", "--outputFile", "--maxWorkers"), "jest": ("--maxWorkers", "-w", "--reporters")}
+
+
+def shell_commands(script):
+    """The commands of a script, each as its words."""
+    words = shlex.shlex(script, posix=True, punctuation_chars=";&|<>()")
+    words.whitespace_split = True
+    commands = [[]]
+    for word in words:
+        if word in ("&&", ";"):
+            commands.append([])
+        elif word and set(word) <= set(";&|<>()"):
+            raise SetupError(f"the `test` script has `{word}` in it: {script}")
+        else:
+            commands[-1].append(word)
+    return [command for command in commands if command]
+
+
+def read_script(scripts, runner, name="test", depth=0):
+    """What the script `name` gives to the runner. Whatever is not understood is an error, because
+    the two tools could then get different runs."""
+    script = scripts.get(name, "")
+    refuse = f"the comparison cannot give both tools the same run as the script `{script}`:"
+    if "$" in script or "`" in script:
+        raise SetupError(f"{refuse} it has a value that only a shell knows")
+    if depth > 9:
+        raise SetupError(f"{refuse} it runs itself")
+    try:
+        commands = shell_commands(script)
+    except ValueError as error:
+        raise SetupError(f"{refuse} {error}")
+    is_runner = lambda word: word == runner or re.search(rf"node_modules/(\.bin/{runner}|{runner}/.*\.m?js)$", word)
+    exported, found = {}, []
+    for command in commands:
+        env = dict(exported)
+        words = list(command)
+        sets = words[0] == "export"
+        if words[0] in (".", "source", "cd"):
+            raise SetupError(f"{refuse} it has `{' '.join(words)}`")
+        before = []
+        while words and not is_runner(words[0]):
+            word = words.pop(0)
+            if re.match(r"[A-Za-z_]\w*=", word):
+                key, value = word.split("=", 1)
+                env[key] = value
+            else:
+                before.append(word)
+        if sets:
+            exported = env
+            continue
+        if not words:
+            called = [word for word in before if word in scripts and word != name]
+            starts = before and before[0] in (*STARTERS, "node")
+            if starts and called:
+                rest = before[before.index(called[0]) + 1 :]
+                if rest and rest != ["--"]:
+                    raise SetupError(f"{refuse} it gives `{called[0]}` more arguments")
+                inner = read_script(scripts, runner, called[0], depth + 1)
+                if inner is not None:
+                    inner.env = {**env, **inner.env}
+                    found.append(inner)
+            continue
+        flags = []
+        if "node" in before:
+            at = before.index("node")
+            before, flags = before[:at], before[at + 1 :]
+        for word in before:
+            if word not in STARTERS and not word.startswith("-"):
+                raise SetupError(f"{refuse} `{word}` is not followed")
+        found.append(Script(env, flags, *read_options(words[1:], runner, refuse)))
+    if len(found) > 1:
+        raise SetupError(f"{refuse} it starts {runner} more than once")
+    return found[0] if found else (Script() if depth == 0 else None)
+
+
+def read_options(words, runner, refuse):
+    """`(config, options that neither tool gets)`."""
+    config, dropped = None, []
+    while words:
+        word = words.pop(0)
+        name, has_value, value = word.partition("=")
+        if name in ("--config", "-c"):
+            config = value if has_value else (words.pop(0) if words else "")
+            if not config or config.startswith("{"):
+                raise SetupError(f"{refuse} its config is no file")
+        elif name in HARMLESS[runner] or name.startswith("--coverage"):
+            dropped.append(word)
+        elif name in HARMLESS_VALUE[runner]:
+            dropped.append(word if has_value or not words else f"{word} {words.pop(0)}")
+        else:
+            raise SetupError(f"{refuse} Stryker cannot be given `{word}`")
+    return config, dropped
+
+
+def same_script(dest, package, runner, wanted=None):
+    """Puts a `test` script in the package that gives Chaos what Stryker gets too. `wanted` is the
+    config that the user has chosen."""
+    path = os.path.join(package, "package.json")
+    with open(path) as opened:
+        manifest = json.load(opened)
+    scripts = manifest.get("scripts", {})
+    script = read_script(scripts, runner)
+    script.config = wanted or script.config
+    if script.config and not os.path.isfile(os.path.join(package, script.config)):
+        raise SetupError(f"the config `{script.config}` of the `test` script is not there")
+    if "test" in scripts:
+        scripts["test"] = script.text(runner)
+        shared.write_file(dest, path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+    return script
+
+
+def remove_other_tests(runner, folder, dest, package, tests, script, names):
     """Takes every test file away from the copy `dest` that the runner would run for this package and
     that is not one of `tests`. Returns how many."""
-    command = ["node", os.path.join(folder, RUNNERS[runner][1])]
+    command = ["node", *script.node_flags, os.path.join(folder, RUNNERS[runner][1])]
     command += ["list", "--filesOnly", "--json"] if runner == "vitest" else ["--listTests", "--json"]
-    command += ["--config", config] if config else []
-    env, _ = shared.tool_env(names, package)
+    command += ["--config", script.config] if script.config else []
+    env = {**shared.tool_env(names, package)[0], **script.env}
     done = subprocess.run(command, cwd=package, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     try:
         # Something in the project can write a line of its own before it.
@@ -417,8 +556,10 @@ class Copies:
         stryker = new_copy(args, work, "r")
         self.runner, folder, self.version = find_runner(stryker, self.package, args.runner)
         self.stryker = os.path.join(stryker, self.package).rstrip("/")
+        for dest, package in ((os.path.join(work, "k"), self.chaos), (stryker, self.stryker)):
+            self.script = same_script(dest, package, self.runner, args.runner_config)
         self.removed = remove_other_tests(
-            self.runner, folder, stryker, self.stryker, self.tests, args.runner_config, args.names
+            self.runner, folder, stryker, self.stryker, self.tests, self.script, args.names
         )
         self.prepare_chaos()
         self.prepare_stryker()
@@ -434,8 +575,8 @@ class Copies:
             f"workers = {self.args.workers}\nstrings = false\ntime_limit = 86400\n"
             f'max_survivors = {shared.SURVIVOR_LIMIT}\nrunner = "{self.runner}"\n'
         )
-        if self.args.runner_config:
-            settings += f"runner_config = {shared.toml_string(self.args.runner_config)}\n"
+        if self.script.config:
+            settings += f"runner_config = {shared.toml_string(self.script.config)}\n"
         shared.write_file(self.work, os.path.join(self.chaos, "chaos.toml"), settings)
 
     def prepare_stryker(self):
@@ -448,9 +589,8 @@ class Copies:
         self.program = os.path.join(scope, "core", "bin", "stryker.js")
         self.report = os.path.join(self.work, "stryker.json")
         plugin = os.path.join(scope, f"{self.runner}-runner", "dist", "src", "index.js")
-        flags = node_flags(self.stryker) if self.runner == "jest" else []
         config = stryker_config(
-            self.file, self.args.workers, plugin, self.report, self.args.runner_config, self.runner, flags
+            self.file, self.args.workers, plugin, self.report, self.script.config, self.runner, self.script.node_flags
         )
         self.config = os.path.join(self.stryker, "stryker.compare.json")
         shared.write_file(self.work, self.config, json.dumps(config))
@@ -499,7 +639,8 @@ def run_stryker(args, copies):
     if os.path.exists(copies.report):
         os.remove(copies.report)
     command = ["node", copies.program, "run", copies.config]
-    code, out, err, seconds = shared.run_process(command, copies.stryker, shared.tool_env(args.names, copies.stryker)[0])
+    env = {**shared.tool_env(args.names, copies.stryker)[0], **copies.script.env}
+    code, out, err, seconds = shared.run_process(command, copies.stryker, env)
     log = out + err
     run = {"seconds": seconds, "problems": []}
     if code != 0 or not os.path.exists(copies.report):
@@ -727,6 +868,9 @@ def run_all(args, work):
         "chaos": shared.tool_version(args, shlex.quote(args.chaos)),
         "stryker": STRYKER,
         copies.runner: copies.version,
+        "both tools get": copies.script.text(copies.runner)
+        + (f" with the config {copies.script.config}" if copies.script.config else ""),
+        "not given to either": " ".join(copies.script.dropped) or "(nothing)",
         "test files taken from the copy of Stryker": copies.removed,
         "variables the tools do not get": " ".join(shared.tool_env(args.names, work)[1]) or "(none)",
         "copy": "git ls-files and the installed packages" if args.use_git else "whole folder without caches",
