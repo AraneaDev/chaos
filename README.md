@@ -12,7 +12,7 @@ You need the Rust version in `rust-toolchain.toml`.
 cargo build --release
 ```
 
-The binary is `target/release/chaos`.
+The binary is `target/release/chaos`. The examples below type `chaos`, so put it on your path, for example with `cargo install --path .`. An MCP client starts it by that name too, unless you give it the full path.
 
 Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScript and JavaScript with vitest 4 or 5 or jest 30 on Node 22 or newer. Other versions are refused with a message. I have never run it on a real Mac yet.
 
@@ -30,7 +30,7 @@ chaos audit <file> --list [--lines 10-40] [--strings | --no-strings] [--json]
 - `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit. Nothing is copied and no test runs. It also reads TypeScript and JavaScript files, see below. With `--json` each mutant has the bytes of the file it replaces and what is written there. For TypeScript and JavaScript that text has no brackets around the whole, and an expression can need them once it stands in the file: `b && c` in `a || b && c` becomes `b ?? c`, which is only valid as `(b ?? c)`. Also, the places that were skipped or left out have their reason.
 - `--json` prints the same numbers as structured output, with the changes of an entry in `replacements`. It also lists the mutants that no test reaches (`not_reached_mutants`, with line, function, mutator and the change), which the text only counts.
 
-Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends, and the copy stays until the next audit.
+Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends. The processes of vitest and jest end within a few seconds. The copy stays until the next audit.
 
 Example, on a small project:
 
@@ -108,7 +108,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | Key | Meaning | Default |
 |---|---|---|
 | `exclude` | Paths that are not copied and not used as tests | none |
-| `tests` | Test paths to run, instead of choosing the test files that import the audited file | chosen from imports |
+| `tests` | Test files and folders to run, instead of choosing the test files that import the audited file. Patterns such as `tests/test_*.py` work for Python only | chosen from imports |
 | `strings` | Change string literals | `false` |
 | `mutations_off` | Kinds of change to skip, such as `"number"` or `"call"` | none |
 | `time_limit` | Seconds for the whole audit, 1 to 86400 | 900 |
@@ -256,6 +256,8 @@ The config file is the one that the `test` script gives the runner, also when it
 
 The tests get the variables that the script sets, in front of the runner, through `cross-env` or with `export`, and the flags for Node. Chaos does not follow a program that sets more, such as `dotenv` or `env-cmd`, or a file that the script reads with `source`. The report names it, and what it sets has to be there when you start Chaos. With a vitest config above the package, this is the script next to that config, as when you run `npm test` there. What only the script of the package sets is then not there.
 
+`npm test` first runs a `pretest` script when there is one. Chaos does not. When that script makes files that the tests need, run it yourself before the audit: the files are copied with the rest of the project.
+
 When the runner has no test file to run, or finds test files in a folder that Chaos does not copy, such as a build folder, there is no report but a message that names them. Put such a folder in `exclude` to do without its tests.
 
 When no test file loads the audited file and one fails before it could, the changes are not measured, rather than not reached, and they do not count for the score. The report names that test file and its error.
@@ -304,7 +306,7 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - For TypeScript and JavaScript only the tests of the nearest package run, unless a vitest config above it lists the package as a project and runs all of its tests too. Otherwise the tests of other packages in a workspace do not run, and the report says so. Tests that run in a browser or only check types are left out too.
 - Tests that fail without any change are left out for TypeScript and JavaScript, and the report names them. A change that only they would notice survives or is not measured. For Python such a test stops the audit.
 - The copy of the project has no `.git`. A vitest test that asks git for the history or the status of the project fails there without any change, so it is not used, and the report names the file.
-- With vitest, the tests of a change get three times what they usually take and 2 seconds more, or one and a half times and 5 seconds more when that is longer. After that the change counts as timed out.
+- With vitest and jest, the tests of a change get three times what they usually take and 2 seconds more, or one and a half times and 5 seconds more when that is longer. After that the change counts as timed out.
 - When a process that runs the tests is stopped from outside, as the system does when memory runs out, the tests run again, and the report says how often that happened. If it keeps happening, the change is not measured, and the report names the signal.
 - A process of the tests that crashes leaves no core dump, because a change can crash one many times.
 - A vitest snapshot that is not stored yet is written as vitest does it, so a test passes with it, also with a change in the code. In CI it fails. Nothing is written in your own project.
