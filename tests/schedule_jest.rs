@@ -53,7 +53,7 @@ impl World {
             ),
             (
                 "babel.config.js",
-                "module.exports = { presets: ['@babel/preset-typescript'], plugins: ['@babel/plugin-transform-modules-commonjs'] };",
+                "module.exports = { presets: ['@babel/preset-typescript'], plugins: [() => ({ pre() { this.file.set('@babel/plugin-proposal-dynamic-import', '8.0.0'); } }), '@babel/plugin-transform-modules-commonjs'] };",
             ),
             ("chaos.toml", "workers = 2\n"),
             ("src/price.ts", PRICE),
@@ -322,4 +322,57 @@ fn a_file_that_every_test_mocks_is_not_reached() {
     let json = World::new(&[("tests/price.test.ts", tests)]).audit();
     assert!(json["mutants"].as_u64().unwrap() > 0, "{json}");
     assert_eq!(json["not_reached"], json["mutants"], "{json}");
+}
+
+/// Processes of the tests that are stopped as soon as they are there, before they run anything.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_that_is_killed_while_it_starts_decides_nothing() {
+    let world = World::new(&[("tests/price.test.ts", TESTS)]);
+    let expected = world.audit();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (base, over) = (world.base.clone(), done.clone());
+    let killer = std::thread::spawn(move || {
+        let mut seen = std::collections::HashSet::new();
+        let mut killed = 0;
+        while !over.load(std::sync::atomic::Ordering::Relaxed) {
+            for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+                let command = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+                let command = String::from_utf8_lossy(&command);
+                let is_ours = command.contains(base.to_str().unwrap());
+                if !is_ours || !command.contains("jest_worker.cjs") {
+                    continue;
+                }
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                    continue;
+                };
+                if seen.insert(pid) && seen.len() % 9 == 0 {
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    killed += 1;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        killed
+    });
+    let found = world.audit();
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let killed = killer.join().unwrap();
+    assert!(killed > 0);
+    for key in ["killed", "timed_out", "survived", "not_reached"] {
+        assert_eq!(found[key], expected[key], "{key}, {killed} killed: {found}");
+    }
+    assert_eq!(found["not_scored"]["total"], 0, "{found}");
+}
+
+/// The same error in the config is there for every test, so no test has noticed it.
+#[test]
+fn a_mutant_that_breaks_the_config_never_survives() {
+    let config = "const { total } = require('./src/price.ts');
+                  if (total(1, 2) !== 3) throw new Error('no sum');
+                  module.exports = {};";
+    let files = [("jest.config.js", config), ("tests/price.test.ts", TESTS)];
+    let json = World::new(&files).audit();
+    assert!(!survivors(&json).iter().any(|s| s == "a - b"), "{json}");
+    assert_eq!(json["timed_out"], 0, "{json}");
 }

@@ -99,6 +99,14 @@ test("line\nbreak", () => { expect(rate).toBe(12); });
 test.concurrent("c1", async () => { await new Promise((r) => setTimeout(r, 30)); expect(total(1, 2)).toBe(3); });
 test.concurrent("c2", async () => { await new Promise((r) => setTimeout(r, 10)); expect(net(3)).toBe(2); });
 
+=== all_concurrent
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test.concurrent.each([1, 2, 3, 4])("at once %i", async (n) => { expect(total(n, 2)).toBe(n + 2); });
+test.concurrent("other", async () => { expect(typeof net(1)).toBe("number"); });
+
 === global_setup_state
 mutant: a + b => a - b
 --- jest.config.js
@@ -487,11 +495,31 @@ import { once } from "node:events";
 test("spawn", async () => { const [code] = await once(spawn(process.execPath, ["src/child.mjs"]), "exit"); expect(code).toBe(0); });
 
 === server_in_global_setup
-forms: babel ts-jest
 mutant: a + b => a - b
 mutant: a - 1 => a + 1
 --- jest.config.js
 module.exports = { globalSetup: './setup.ts', globalTeardown: './down.ts' };
+--- setup.ts
+import http from "node:http";
+import { net, total } from "./src/price";
+export default async () => {
+  net(1);
+  const server = http.createServer((_, answer) => { answer.end(String(total(1, 2))); });
+  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+  process.env.PORT_OF = String((server.address() as any).port);
+  (globalThis as any).server = server;
+};
+--- down.ts
+export default () => { (globalThis as any).server.closeAllConnections(); (globalThis as any).server.close(); };
+--- tests/a.test.ts
+test("asks", async () => { const answer = await fetch(`http://127.0.0.1:${process.env.PORT_OF}/`); expect(await answer.text()).toBe("3"); });
+
+=== server_in_global_setup_ts_jest
+forms: ts-jest
+mutant: a + b => a - b
+mutant: a - 1 => a + 1
+--- jest.config.js
+module.exports = { transform: { '\\.ts$': ['ts-jest', { diagnostics: false }] }, globalSetup: './setup.ts', globalTeardown: './down.ts' };
 --- setup.ts
 import http from "node:http";
 import { net, total } from "./src/price";

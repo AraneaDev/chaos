@@ -38,6 +38,7 @@ export function net(a: number) {
 ";
 
 /// The ways in which a project can have its TypeScript compiled for jest, each with its files.
+/// With babel, the first plugin says that `import()` becomes a `require`, as `preset-env` does it.
 const FORMS: [(&str, &[(&str, &str)]); 4] = [
     (
         "ts-jest",
@@ -65,7 +66,7 @@ const FORMS: [(&str, &[(&str, &str)]); 4] = [
             ),
             (
                 "babel.config.js",
-                "module.exports = { presets: ['@babel/preset-typescript'], plugins: ['@babel/plugin-transform-modules-commonjs'] };",
+                "module.exports = { presets: ['@babel/preset-typescript'], plugins: [() => ({ pre() { this.file.set('@babel/plugin-proposal-dynamic-import', '8.0.0'); } }), '@babel/plugin-transform-modules-commonjs'] };",
             ),
         ],
     ),
@@ -836,6 +837,36 @@ async fn links_in_the_temporary_folder_lead_to_nothing_that_is_deleted() {
     assert!(own.exists());
 }
 
+/// The config makes a link to a folder of the user, and something new appears there later.
+#[tokio::test]
+async fn what_appears_behind_a_link_of_the_config_stays() {
+    let outside = TempDir::new().unwrap();
+    let config = format!(
+        "const at = require('node:os').tmpdir() + '/link';
+         const fs = require('node:fs');
+         if (!fs.existsSync(at)) fs.symlinkSync({:?}, at);
+         module.exports = {{}};",
+        outside.path()
+    );
+    let test = "import { total } from '../src/price';
+                test('a', () => { expect(total(1, 2)).toBe(3); });";
+    let files = [("jest.config.js", &*config), ("tests/price.test.ts", test)];
+    let world = World::new("babel", &files).await;
+    let (mut session, first) = world.start().await;
+    let own = outside.path().join("sub/mine.txt");
+    fs::create_dir(own.parent().unwrap()).unwrap();
+    fs::write(&own, "mine").unwrap();
+    let id = world.mutant("a + b", "a - b");
+    for id in [Some(id), None] {
+        let result = done(&mut session, id, &all(&first)).await;
+        assert_eq!(result.failure().is_some(), id.is_some(), "{result:#?}");
+        assert!(own.exists());
+    }
+    session.close().await.unwrap();
+    drop(world);
+    assert!(own.exists());
+}
+
 #[tokio::test]
 async fn a_file_that_loads_the_audited_one_for_every_test_is_found() {
     // A custom environment runs around the scope of the tests, and a setup file inside of it.
@@ -1098,6 +1129,8 @@ async fn a_run_is_as_plain_jest_with_the_change_typed_in() {
                 ));
             }
             if is_red {
+                // Nothing can be compared then, so the case is no good.
+                differs(format!("{what}: fails without a mutant, {first:#?}"));
                 continue;
             }
             let mut plain = std::collections::HashMap::new();
