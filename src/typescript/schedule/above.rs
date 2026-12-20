@@ -19,6 +19,9 @@ use tokio_util::sync::CancellationToken;
 
 /// How long one config gets to load, at most.
 const LOOK_TIME: Duration = Duration::from_secs(60);
+/// The same for the config of the package itself and its global setup together. A setup can have to
+/// start a database.
+const SETUP_TIME: Duration = Duration::from_secs(120);
 /// The part of the time that is left which one run of the package's tests gets.
 const PART: u32 = 4;
 /// How many names a note has at most.
@@ -76,7 +79,7 @@ pub(super) async fn choose(
                     Some(own) => own,
                     None => own.insert(run_own(ctx, stop).await?),
                 };
-                match own {
+                match &own.tests {
                     Ok(own) => lost(ctx, own, there, &higher, stop).await?,
                     Err(why) => Some(format!(
                         "nobody knows whether the tests of the package do the same there, because \
@@ -87,10 +90,14 @@ pub(super) async fn choose(
             Err(why) => Some(format!("the tests of the package {why} there")),
         };
         let Some(why) = why_not else {
+            let nothing = own.as_ref().and_then(|own| own.nothing.as_ref());
+            let nothing =
+                nothing.map(|why| format!(" On its own {why}, so nothing of it is lost."));
             notes.push(format!(
                 "The tests ran with the vitest config {config}, because {package} is in one of \
-                 the projects that it lists. The tests of its other projects count too. Set \
-                 `runner_config` to use another config."
+                 the projects that it lists. The tests of its other projects count too.{} Set \
+                 `runner_config` to use another config.",
+                nothing.unwrap_or_default()
             ));
             // What is known of the package's own config and script does not count any more.
             notes.retain(|note| !runner.notes.contains(note));
@@ -145,7 +152,8 @@ async fn run_above(
                     Some(_) => None,
                     None => Some(vec![ctx.runner.package_root.clone()]),
                 };
-                return (run(work, lane, files).await).map(|tests| Above::Lists(Box::new(tests)));
+                let tests = run_there(work, lane, files).await?;
+                return Ok(Above::Lists(Box::new(tests)));
             }
             Ok(Ok(false)) => return Ok(Above::Other),
             Ok(Err(None)) => format!("It took longer than {} s to load.", limit.as_secs()),
@@ -159,12 +167,90 @@ async fn run_above(
     .await
 }
 
+/// What the package does without a config above.
+struct Own {
+    tests: Tests,
+    /// Why no test of it can be lost, as the end of a sentence that begins with "On its own".
+    nothing: Option<String>,
+}
+
+/// Why there are no results of tests.
+enum Wrong {
+    /// The config has no test file.
+    NoTests,
+    /// The config does not load, or its global setup fails, with this text.
+    Config(String),
+    /// The end of a sentence about the tests.
+    Tests(String),
+}
+
 /// Runs the tests of the package with its own config.
-async fn run_own(ctx: &Context<'_>, stop: &CancellationToken) -> Result<Tests, Failure> {
+async fn run_own(ctx: &Context<'_>, stop: &CancellationToken) -> Result<Own, Failure> {
+    let none = |why: String| Own {
+        tests: Ok(FirstRun::default()),
+        nothing: Some(why),
+    };
     in_lane(ctx, ctx.runner, stop, async |work, lane| {
-        run(work, lane, None).await
+        let limit = SETUP_TIME.min(work.bounds.left() / PART);
+        match lane.set_up(ctx.instrumented, limit).await {
+            Ok(Err(None)) => {
+                let limit = limit.as_secs();
+                return Ok(none(format!(
+                    "the package was not ready after {limit} s, with its global setup"
+                )));
+            }
+            Err(Halt::Failed(failure)) => return Err(failure),
+            // With any other error the run does this again, and tells what is wrong.
+            _ => {}
+        }
+        Ok(match run(work, lane, None).await? {
+            Ok(tests) => {
+                let passes = passed(&tests).next().is_some();
+                let fails = !tests.tests.is_empty()
+                    || !tests.errors.is_empty()
+                    || !tests.unhandled.is_empty()
+                    || !tests.failed_files.is_empty();
+                let why = (tests.errors.iter().chain(&tests.unhandled)).next();
+                let why = why.map(|error| format!(" ({})", first_line(&error.message)));
+                let nothing = (!passes && fails)
+                    .then(|| format!("no test of the package passes{}", why.unwrap_or_default()));
+                Own {
+                    tests: Ok(tests),
+                    nothing,
+                }
+            }
+            Err(Wrong::NoTests) => none("the package has no test file that can run".to_string()),
+            Err(Wrong::Config(text)) => {
+                let why = first_line(&text);
+                none(format!("the package does not work ({why})"))
+            }
+            Err(Wrong::Tests(why)) => Own {
+                tests: Err(why),
+                nothing: None,
+            },
+        })
     })
     .await
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or_default()
+}
+
+/// Runs the tests of the package with a config above it.
+async fn run_there(
+    work: &Work<'_>,
+    lane: &mut Lane<'_>,
+    files: Option<Vec<PathBuf>>,
+) -> Result<Tests, Failure> {
+    Ok(match run(work, lane, files).await? {
+        Ok(tests) => Ok(tests),
+        // Whether that loses something depends on the tests with the own config. Test files that
+        // are only not in the copy are another error.
+        Err(Wrong::NoTests) => Ok(FirstRun::default()),
+        Err(Wrong::Config(text)) => Err(format!("do not run ({text})")),
+        Err(Wrong::Tests(why)) => Err(why),
+    })
 }
 
 /// Runs these test files, or those that the settings name, or else all.
@@ -172,18 +258,20 @@ async fn run(
     work: &Work<'_>,
     lane: &mut Lane<'_>,
     files: Option<Vec<PathBuf>>,
-) -> Result<Tests, Failure> {
+) -> Result<Result<FirstRun, Wrong>, Failure> {
     let files = files.or_else(|| asked(work));
     let end = Instant::now() + work.bounds.left() / PART;
+    let tests = |why: &str| Ok(Err(Wrong::Tests(why.to_string())));
     match run_all(work, lane, files.as_deref(), work.ctx.instrumented, end).await {
-        Ok(Ok(first)) if first.signal.is_some() => Ok(Err("were stopped".to_string())),
+        Ok(Ok(first)) if first.signal.is_some() => tests("were stopped"),
         Ok(Ok(first)) => Ok(Ok(first)),
-        // It runs nothing at all, so there is nothing to lose. Test files that are only not in the
-        // copy are another error.
-        Ok(Err(SessionError::Load(..) | SessionError::NoTests(..))) => Ok(Ok(FirstRun::default())),
-        Ok(Err(error)) => Ok(Err(format!("do not run ({error})"))),
-        Err(Failure::TooSlowFor { .. }) => Ok(Err("take too long".to_string())),
-        Err(Failure::NotEnoughMemory { .. }) => Ok(Err("need too much memory".to_string())),
+        Ok(Err(SessionError::NoTests(..))) => Ok(Err(Wrong::NoTests)),
+        Ok(Err(SessionError::Load(_, text) | SessionError::NoSetup(_, text))) => {
+            Ok(Err(Wrong::Config(text)))
+        }
+        Ok(Err(error)) => tests(&format!("do not run ({error})")),
+        Err(Failure::TooSlowFor { .. }) => tests("take too long"),
+        Err(Failure::NotEnoughMemory { .. }) => tests("need too much memory"),
         Err(failure) => Err(failure),
     }
 }
@@ -235,7 +323,7 @@ async fn lost(
         let top = &ctx.project.copy_root;
         let files = far.iter().map(|file| top.join(file)).collect();
         let more = in_lane(ctx, higher, stop, async |work, lane| {
-            run(work, lane, Some(files)).await
+            run_there(work, lane, Some(files)).await
         });
         match more.await? {
             Ok(more) => runs.push(more),

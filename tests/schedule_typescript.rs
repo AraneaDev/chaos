@@ -2534,3 +2534,65 @@ async fn a_config_above_with_which_the_tests_check_less_is_not_used() {
         }
     }
 }
+
+/// When the package does not work on its own there is nothing to lose, and the note says so. The
+/// setup that never ends gets a part of the time, so that the config above still has enough.
+#[tokio::test]
+async fn a_package_that_does_not_work_on_its_own_gets_the_config_above() {
+    let list = "export default { test: { projects: [{ test: { name: 'core', root: './packages/core' } }, 'packages/app'] } };\n";
+    let test = "import { expect, test } from 'vitest'; import { net } from '../src/price';\ntest('core', () => { expect(net(1)).toBe(0); });\n";
+    let red = "import { expect, test } from 'vitest'; import { net } from '../src/price';\ntest('core', () => { expect(net(1)).toBe(document.title); });\n";
+    let with_setup = "export default { test: { globalSetup: './gs.ts' } };\n";
+    let (test_file, setup) = ("packages/core/tests/a.test.ts", "packages/core/gs.ts");
+    let hangs = "export default () => new Promise(() => { setInterval(() => {}, 1000); });\n";
+    let throws = "export default () => { throw new Error('no database'); };\n";
+    let cases = [
+        ("hangs", with_setup, test, hangs, "was not ready after"),
+        ("throws", with_setup, test, throws, "no database"),
+        (
+            "does not load",
+            "throw new Error('only there');\n",
+            test,
+            "",
+            "only there",
+        ),
+        (
+            "has no tests",
+            "export default { test: { include: ['none'] } };\n",
+            test,
+            "",
+            "has no test file that can run",
+        ),
+        (
+            "fails",
+            "export default {};\n",
+            red,
+            "",
+            "no test of the package passes",
+        ),
+    ];
+    for major in VERSIONS {
+        for (name, config, test, text, note) in cases {
+            // With this one its test works.
+            let list = list.replace("name: 'core'", "name: 'core', environment: './title.ts'");
+            let files = [
+                ("vitest.config.ts", list.as_str()),
+                (
+                    "packages/core/title.ts",
+                    "export default { name: 'title', viteEnvironment: 'ssr', transformMode: 'ssr', setup(global) { global.document = { title: 0 }; return { teardown() {} }; } };\n",
+                ),
+                ("packages/core/vitest.config.ts", config),
+                ("packages/core/chaos.toml", "time_limit = 100\n"),
+                (test_file, test),
+                (setup, text),
+            ];
+            let (json, notes) = audit_core(major, &files, &[]).await;
+            let what = format!("vitest {major}, {name}: {json}");
+            assert!(notes.contains(ABOVE), "{what}");
+            assert!(notes.contains("On its own "), "{what}");
+            assert!(notes.contains(note), "{what}");
+            assert_eq!(json["test_files_used"], 2, "{what}");
+            assert!(json["killed"].as_u64().unwrap() > 0, "{what}");
+        }
+    }
+}

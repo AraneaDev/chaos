@@ -45,7 +45,7 @@ pub struct Lane<'a> {
     /// Others were busy at the same time.
     pub others_ran: bool,
     /// `lists` has opened the session, and the first run can go on in it.
-    begun: bool,
+    begun: Begun,
 }
 
 struct Opened {
@@ -104,6 +104,16 @@ impl Ran {
     }
 }
 
+/// How far the open session is with a first run that has not started.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Begun {
+    No,
+    /// It has the copy as the project was copied.
+    Loaded,
+    /// The global setup has run too.
+    SetUp,
+}
+
 /// What came of starting a session.
 enum Start {
     Ready,
@@ -125,7 +135,7 @@ impl<'a> Lane<'a> {
             start_time: Duration::ZERO,
             memory: 0,
             others_ran: false,
-            begun: false,
+            begun: Begun::No,
         }
     }
 
@@ -185,7 +195,9 @@ impl<'a> Lane<'a> {
         }
         match run.result {
             Ok(lists) => {
-                self.begun = lists;
+                if lists {
+                    self.begun = Begun::Loaded;
+                }
                 Ok(Ok(lists))
             }
             Err(error) => {
@@ -198,21 +210,16 @@ impl<'a> Lane<'a> {
         }
     }
 
-    /// Runs the test files without a mutant, for at most `limit`. `None` for those that load
-    /// the audited file, and `source` is what that file is. `part` is the number of this lane,
-    /// from 0, and how many share the files. The first one to get there puts them in `list`.
-    /// The inner error is what the runner says is wrong, and `None` in there means that it
-    /// took too long.
-    pub async fn first_run(
+    /// Opens a session for the next first run, with the same `source`, and does the global setup
+    /// in it. The inner error is as in `first_run`. A setup that throws is none yet, since the run
+    /// tells about that.
+    pub async fn set_up(
         &mut self,
-        files: Option<&[PathBuf]>,
-        list: &OnceCell<TestFiles>,
-        (number, count): (usize, usize),
         source: &Instrumented,
         limit: Duration,
-    ) -> Result<Result<FirstRun, Option<SessionError>>, Halt> {
+    ) -> Result<Result<(), Option<SessionError>>, Halt> {
         let began = Instant::now();
-        if !std::mem::take(&mut self.begun)
+        if std::mem::replace(&mut self.begun, Begun::No) == Begun::No
             && let Err(why) = self.begin(source, limit).await?
         {
             return Ok(Err(why));
@@ -220,13 +227,10 @@ impl<'a> Lane<'a> {
         let Some(open) = &mut self.open else {
             return Ok(Err(None));
         };
-        // Files of which only running them tells whether they matter may not use up the audit.
-        open.session
-            .limit_extra_files((self.work.bounds.left() / 4).min(EXTRA_TIME));
         let waits = open.session.node().map(|id| (id, open.waiting.clone()));
         let left = limit.saturating_sub(began.elapsed());
         let has_setup = (self.work.bounds)
-            .limited(left, waits.clone(), async |token, _| {
+            .limited(left, waits, async |token, _| {
                 open.session.set_up(&token).await
             })
             .await?;
@@ -247,9 +251,37 @@ impl<'a> Lane<'a> {
                 }));
             }
         }
+        self.begun = Begun::SetUp;
+        Ok(Ok(()))
+    }
+
+    /// Runs the test files without a mutant, for at most `limit`. `None` for those that load
+    /// the audited file, and `source` is what that file is. `part` is the number of this lane,
+    /// from 0, and how many share the files. The first one to get there puts them in `list`.
+    /// The inner error is what the runner says is wrong, and `None` in there means that it
+    /// took too long.
+    pub async fn first_run(
+        &mut self,
+        files: Option<&[PathBuf]>,
+        list: &OnceCell<TestFiles>,
+        (number, count): (usize, usize),
+        source: &Instrumented,
+        limit: Duration,
+    ) -> Result<Result<FirstRun, Option<SessionError>>, Halt> {
+        let began = Instant::now();
+        if self.begun != Begun::SetUp
+            && let Err(why) = self.set_up(source, limit).await?
+        {
+            return Ok(Err(why));
+        }
+        self.begun = Begun::No;
         let Some(open) = &mut self.open else {
             return Ok(Err(None));
         };
+        // Files of which only running them tells whether they matter may not use up the audit.
+        open.session
+            .limit_extra_files((self.work.bounds.left() / 4).min(EXTRA_TIME));
+        let waits = open.session.node().map(|id| (id, open.waiting.clone()));
         let limit = limit.saturating_sub(began.elapsed());
         let run = (self.work.bounds)
             .limited(limit, waits, async |token, slot| {
@@ -577,7 +609,7 @@ impl<'a> Lane<'a> {
     }
 
     async fn close_open(&mut self) {
-        self.begun = false;
+        self.begun = Begun::No;
         if let Some(open) = self.open.take() {
             end(self.work, open.session).await;
         }

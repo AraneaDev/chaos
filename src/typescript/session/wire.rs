@@ -108,6 +108,7 @@ pub(super) enum Message {
     Result(serde_json::Value),
     Failed(String),
     NoTests(String),
+    NoSetup(String),
 }
 
 /// How a request ended.
@@ -116,6 +117,8 @@ pub(super) enum Answer {
     Failed(String),
     /// The runner has no test file among those that were asked for, or none at all.
     NoTests(String),
+    /// The global setup of the project fails.
+    NoSetup(String),
     Ended,
     /// A worker was stopped by a signal, and vitest does not go on.
     Signal(i32),
@@ -218,6 +221,7 @@ impl Live {
                 Some(Message::Result(value)) => Answer::Result(value),
                 Some(Message::Failed(text) | Message::Error(text)) => Answer::Failed(text),
                 Some(Message::NoTests(text)) => Answer::NoTests(text),
+                Some(Message::NoSetup(text)) => Answer::NoSetup(text),
                 Some(Message::Ready(_)) => continue,
                 None => {
                     return (

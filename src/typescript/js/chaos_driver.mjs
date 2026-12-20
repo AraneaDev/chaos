@@ -71,7 +71,8 @@ export function serve(open, answers) {
     try {
       send({ result: await answers[name](request[name]) });
     } catch (error) {
-      send({ [error instanceof NoTests ? "no_tests" : "failed"]: describe(error) });
+      const kind = { NoTests: "no_tests", NoSetup: "no_setup" }[error?.chaos] ?? "failed";
+      send({ [kind]: describe(error) });
     }
   };
   // What the global setup of the project leaves behind must not end this process.
@@ -142,9 +143,6 @@ export function skipsOf(others, all) {
 // An error that is told as it is, without where it comes from.
 export const refusal = (text) => globalThis.Object.assign(new Error(text), { stack: text });
 
-// There is no test file to run, which Chaos has to tell from what goes wrong.
-class NoTests extends Error {}
-
 // A report says which mutants no test reaches, so it needs the test files that the project has.
 // `count` is how many there are to run, `missing` are those that the copy does not have, and
 // `looked` says how they were looked for.
@@ -161,7 +159,8 @@ export function checkFound(name, { count, missing, notes, looked }) {
   if (count > 0) return;
   const why = notes.length > 0 ? ` ${notes.join(" ")}` : "";
   const text = `${name} finds no test file that can run.${why} ${looked}`;
-  throw globalThis.Object.assign(new NoTests(text), { stack: text });
+  // Chaos has to tell this from what goes wrong.
+  throw globalThis.Object.assign(refusal(text), { chaos: "NoTests" });
 }
 
 // The files in the project that are not in the copy and that no setting leaves out.

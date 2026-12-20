@@ -107,6 +107,10 @@ pub enum SessionError {
     /// No test file can run. Where nobody needs one, that is no error.
     #[error("{0} could not run the tests:\n{1}")]
     NoTests(RunnerKind, String),
+    /// The global setup fails in the first run. vitest 5 does not call this an error but gives a
+    /// run without tests.
+    #[error("{0} could not run the tests:\n{1}")]
+    NoSetup(RunnerKind, String),
     #[error("The test runner did not run the test files that it should, so nothing is known: {0}.")]
     Files(String),
     #[error("Node ended before the test runner had answered ({status}):\n{output}")]
@@ -366,6 +370,7 @@ impl Session {
             Answer::Result(value) => Ok(value),
             Answer::Failed(text) => Err(SessionError::Run(self.launch.kind, text)),
             Answer::NoTests(text) => Err(SessionError::NoTests(self.launch.kind, text)),
+            Answer::NoSetup(text) => Err(SessionError::NoSetup(self.launch.kind, text)),
             Answer::Signal(signal) => Err(self.stopped_by(signal).await),
             Answer::Ended | Answer::TimedOut | Answer::Stopped => Err(self.gone(stop).await),
         }
@@ -534,7 +539,7 @@ impl Session {
             }
             let value = match answer {
                 Answer::Result(value) => value,
-                Answer::Failed(why) | Answer::NoTests(why) => {
+                Answer::Failed(why) | Answer::NoTests(why) | Answer::NoSetup(why) => {
                     unused.push((name(extra), short(&why)));
                     continue;
                 }
@@ -651,7 +656,7 @@ impl Session {
         self.launch.name_files(&mut finished, &mut []);
         let value = match answer {
             Answer::Result(value) => value,
-            Answer::Failed(reason) | Answer::NoTests(reason) => {
+            Answer::Failed(reason) | Answer::NoTests(reason) | Answer::NoSetup(reason) => {
                 self.live = Some(live);
                 return failed(reason);
             }

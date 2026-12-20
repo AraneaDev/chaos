@@ -16,6 +16,7 @@ import {
   FileGraph,
   both,
   checkFound,
+  describe,
   filesLeftOut,
   firstRun,
   folder,
@@ -376,6 +377,7 @@ async function projectsWithTests() {
 
 // The global setup before the first run, so that Chaos can tell what that makes from what the
 // tests make. One that fails does so again in the run, which is where vitest says it.
+let noSetup = false;
 async function setUp() {
   if (!hasSetup()) return { setup: false };
   for (const project of await projectsWithTests()) {
@@ -383,6 +385,7 @@ async function setUp() {
       await project._initializeGlobalSetup?.();
     } catch {
       project._globalSetups = undefined;
+      noSetup = true;
     }
   }
   return { setup: true };
@@ -624,7 +627,11 @@ serve(open, {
   list,
   lists,
   first: async (first) => {
-    const result = await firstRun(first, { name: "vitest", run: runFiles, hasSetup });
+    const result = await firstRun(first, { name: "vitest", run: runFiles, hasSetup }).catch((error) => {
+      // vitest 4 throws here what the global setup has thrown, and 5 gives it as a result.
+      const text = describe(error);
+      throw noSetup ? Object.assign(new Error(text), { stack: text, chaos: "NoSetup" }) : error;
+    });
     return { ...result, checks: checks() };
   },
   extra: (one) => runFiles([one], { active: 0, loading: false, bail: 0, doubtful: true }),
