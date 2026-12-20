@@ -1,0 +1,325 @@
+//! An audit of a TypeScript file whose tests run with jest, against real jest 30. What has nothing
+//! to do with the runner is tested in `schedule_typescript.rs`.
+
+mod common;
+
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+const PRICE: &str = "\
+export function total(a: number, b: number) {
+  return a + b;
+}
+export function discount(amount: number) {
+  return amount > 100 ? amount - 10 : amount;
+}
+export function unused(a: number) {
+  return -a;
+}
+";
+const TESTS: &str = r#"
+import { discount, total } from "../src/price";
+test("total", () => { expect(total(1, 2)).toBe(3); });
+test("discount", () => { expect(discount(200)).toBe(190); expect(discount(50)).toBe(50); });
+"#;
+
+/// Only one audit at a time, since the machine is shared with the person who works on it.
+static AUDITS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct World {
+    repo: PathBuf,
+    base: PathBuf,
+    _tmp: TempDir,
+    _permit: std::sync::MutexGuard<'static, ()>,
+}
+
+impl World {
+    /// A project with babel. `OUTSIDE` in a file stands for a folder that no audit puts back.
+    fn new(files: &[(&str, &str)]) -> World {
+        let permit = AUDITS.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::Builder::new()
+            .prefix("c")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let repo = base.join("repo");
+        let usual = [
+            (
+                "package.json",
+                r#"{"name": "p", "scripts": {"test": "jest"}}"#,
+            ),
+            (
+                "babel.config.js",
+                "module.exports = { presets: ['@babel/preset-typescript'], plugins: ['@babel/plugin-transform-modules-commonjs'] };",
+            ),
+            ("chaos.toml", "workers = 2\n"),
+            ("src/price.ts", PRICE),
+        ];
+        for (name, text) in usual.iter().chain(files) {
+            let path = repo.join(name);
+            let text = text.replace("OUTSIDE", base.to_str().unwrap());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        common::link_jest(30, &repo.join("node_modules"));
+        let config = base.join("cfg/chaos");
+        fs::create_dir_all(&config).unwrap();
+        let allowed = format!("allowed_folders = [{:?}]\n", base.display().to_string());
+        fs::write(config.join("config.toml"), allowed).unwrap();
+        World {
+            repo,
+            base,
+            _tmp: tmp,
+            _permit: permit,
+        }
+    }
+
+    fn command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_chaos"));
+        command
+            .args(["audit", "src/price.ts", "--json"])
+            .current_dir(&self.repo)
+            .env("XDG_CONFIG_HOME", self.base.join("cfg"))
+            .env("XDG_CACHE_HOME", self.base.join("cache"));
+        command
+    }
+
+    /// Runs the program as a person would. Nothing may be left of it.
+    fn audit(&self) -> Value {
+        let output = self.command().output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        let json = serde_json::from_slice(&output.stdout);
+        let json = json.unwrap_or_else(|_| panic!("{error}"));
+        assert_eq!(
+            processes_in(&self.base),
+            Vec::<String>::new(),
+            "{json} {error}"
+        );
+        json
+    }
+}
+
+/// Processes that have this folder in their command.
+fn processes_in(base: &Path) -> Vec<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-eo", "pid=,args="])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let of_base = |line: &&str| line.contains(base.to_str().unwrap()) && !line.contains(" ps ");
+    text.lines().filter(of_base).map(str::to_string).collect()
+}
+
+fn survivors(json: &Value) -> Vec<String> {
+    (json["survivors"].as_array().unwrap().iter())
+        .flat_map(|s| s["replacements"].as_array().unwrap())
+        .map(|text| text.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn an_audit_gives_a_full_report() {
+    let world = World::new(&[
+        ("tests/price.test.ts", TESTS),
+        ("tests/other.test.ts", "test('other', () => {});"),
+    ]);
+    let json = world.audit();
+    let number = |key: &str| json[key].as_u64().unwrap();
+    assert_eq!(number("not_reached"), 5, "{json}");
+    assert_eq!(json["not_scored"]["total"], 0, "{json}");
+    assert_eq!(json["test_files_used"], 1);
+    let survivors = survivors(&json);
+    assert!(survivors.iter().any(|s| s == "amount >= 100"), "{json}");
+    assert!(!survivors.iter().any(|s| s == "a - b"), "{json}");
+    let found = number("killed") + number("survived") + number("not_reached");
+    assert_eq!(found, number("mutants"), "{json}");
+    assert!(!json["notes"].to_string().contains("vitest"), "{json}");
+    for name in ["node_modules/.cache", "tests/__snapshots__"] {
+        assert!(!world.repo.join(name).exists());
+    }
+}
+
+#[test]
+fn an_endless_loop_times_out_and_the_next_mutants_are_right() {
+    let source = "\
+export function count(n: number) {
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += 2;
+  return sum;
+}
+export function twice(a: number) {
+  return a * 2;
+}
+";
+    let tests = r#"
+import { count, twice } from "../src/price";
+test("count", () => { expect(count(3)).toBe(6); });
+test("twice", () => { expect(typeof twice(2)).toBe("number"); });
+"#;
+    let files = [
+        ("src/price.ts", source),
+        ("tests/price.test.ts", tests),
+        ("chaos.toml", "workers = 1\n"),
+    ];
+    let json = World::new(&files).audit();
+    assert!(json["timed_out"].as_u64().unwrap() >= 1, "{json}");
+    let survivors = survivors(&json);
+    assert!(survivors.iter().any(|s| s == "a / 2"), "{json}");
+    assert!(!survivors.iter().any(|s| s == "i <= n"), "{json}");
+    assert_eq!(json["not_scored"]["total"], 0, "{json}");
+}
+
+/// Each function has one test file that notices its changes, in one of two projects with the same
+/// files. One lost file leaves a survivor. A signal from outside must not lose one either.
+#[test]
+fn every_file_of_every_project_runs_for_all_workers_together() {
+    const FOLDERS: usize = 8;
+    let mut source = String::new();
+    let mut files = vec![(
+        "jest.config.js".to_string(),
+        "module.exports = { projects: ['a', 'b'].map((WHERE) => ({ rootDir: __dirname, id: WHERE, globals: { WHERE } })) };"
+            .to_string(),
+    )];
+    for n in 0..FOLDERS {
+        source += &format!("export const yes{n} = () => true;\n");
+        let test = format!(
+            r#"
+import fs from "node:fs";
+import {{ yes{n} }} from "../../../src/price";
+declare const WHERE: string;
+test("yes", () => {{
+  if ({n} === 5 && WHERE === "b" && !fs.existsSync("OUTSIDE/killed")) {{
+    fs.writeFileSync("OUTSIDE/killed", "");
+    process.kill(process.pid, "SIGKILL");
+  }}
+  expect(WHERE === "a" || yes{n}()).toBe(true);
+}});
+"#
+        );
+        files.push((format!("tests/{n}/unit/yes.test.ts"), test));
+    }
+    files.push(("src/price.ts".to_string(), source));
+    let files: Vec<_> = (files.iter())
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let world = World::new(&files);
+    for what in ["with a signal", "without"] {
+        let is_first = !world.base.join("killed").exists();
+        assert_eq!(is_first, what == "with a signal");
+        let json = world.audit();
+        assert_eq!(json["test_files_used"], 2 * FOLDERS, "{what}: {json}");
+        assert_eq!(json["killed"], json["mutants"], "{what}: {json}");
+        assert_eq!(json["mutants"], 2 * FOLDERS, "{what}: {json}");
+    }
+}
+
+#[test]
+fn a_jest_timeout_and_a_kill_name_the_test() {
+    let tests = r#"
+import { discount, total } from "../src/price";
+jest.setTimeout(300);
+test("waits", async () => { if (total(1, 2) !== 3) await new Promise(() => {}); });
+test("discount", () => { expect(discount(200)).toBe(190); });
+"#;
+    let json = World::new(&[("tests/price.test.ts", tests)]).audit();
+    let survivors = survivors(&json);
+    assert!(!survivors.iter().any(|s| s == "a - b"), "{json}");
+    assert!(survivors.iter().any(|s| s == "amount >= 100"), "{json}");
+    assert_eq!(json["not_scored"]["total"], 0, "{json}");
+}
+
+#[test]
+fn with_a_global_setup_each_mutant_is_judged_alone() {
+    // The server counts, so a second run in the same session would fail.
+    let files = [
+        (
+            "jest.config.js",
+            "module.exports = { globalSetup: './up.js', globalTeardown: './down.js' };",
+        ),
+        (
+            "up.js",
+            "const http = require('node:http');
+             module.exports = async () => {
+               let seen = 0;
+               global.server = http.createServer((q, r) => r.end(String(seen++)));
+               await new Promise((ok) => global.server.listen(0, '127.0.0.1', ok));
+               process.env.PORT_OF = String(global.server.address().port);
+             };",
+        ),
+        (
+            "down.js",
+            "module.exports = () => { global.server.closeAllConnections(); global.server.close(); };",
+        ),
+        (
+            "tests/price.test.ts",
+            "import { discount, total } from '../src/price';
+             test('first', async () => {
+               expect(total(1, 2)).toBe(3); discount(1);
+               const answer = await fetch(`http://127.0.0.1:${process.env.PORT_OF}`);
+               expect(await answer.text()).toBe('0');
+             });",
+        ),
+    ];
+    let json = World::new(&files).audit();
+    let survivors = survivors(&json);
+    assert!(survivors.iter().any(|s| s == "amount >= 100"), "{json}");
+    assert!(!survivors.iter().any(|s| s == "a - b"), "{json}");
+    assert!(
+        json["notes"].to_string().contains("new session of jest"),
+        "{json}"
+    );
+}
+
+#[test]
+fn a_worker_that_is_stopped_from_outside_is_no_kill() {
+    // Without a mutant this takes a moment, in which the process is stopped once.
+    let tests = r#"
+import fs from "node:fs";
+import { discount, total } from "../src/price";
+test("total", async () => {
+  if (total(1, 2) !== 3 && !fs.existsSync("OUTSIDE/stopped")) {
+    fs.writeFileSync("OUTSIDE/stop", String(process.pid));
+    await new Promise((done) => setTimeout(done, 20000));
+  }
+});
+test("discount", () => { discount(1); });
+"#;
+    let world = World::new(&[
+        ("tests/price.test.ts", tests),
+        (
+            "src/price.ts",
+            "export function total(a: number, b: number) {\n  return a + b;\n}\n\
+             export function discount(a: number) {\n  return a;\n}\n",
+        ),
+    ]);
+    let (stop, stopped) = (world.base.join("stop"), world.base.join("stopped"));
+    let killer = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < until {
+            let pid = fs::read_to_string(&stop).unwrap_or_default();
+            if let Ok(pid) = pid.parse() {
+                fs::write(&stopped, "").unwrap();
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("no test has asked for it");
+    });
+    let json = world.audit();
+    killer.join().unwrap();
+    assert!(survivors(&json).iter().any(|s| s == "a - b"), "{json}");
+}
+
+#[test]
+fn a_file_that_every_test_mocks_is_not_reached() {
+    let tests = "jest.mock('../src/price', () => ({ total: () => 7 }));
+                 import { total } from '../src/price';
+                 test('made', () => { expect(total(1, 2)).toBe(7); });";
+    let json = World::new(&[("tests/price.test.ts", tests)]).audit();
+    assert!(json["mutants"].as_u64().unwrap() > 0, "{json}");
+    assert_eq!(json["not_reached"], json["mutants"], "{json}");
+}

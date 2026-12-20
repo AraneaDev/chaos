@@ -732,14 +732,14 @@ async fn one_package_of_a_workspace_says_that_the_others_did_not_run() {
 }
 
 #[tokio::test]
-async fn jest_is_refused_for_now() {
+async fn another_version_of_jest_is_refused() {
     let world = World::new(5, &[("jest.config.js", "export default {};\n")]).await;
     let packages = world.repo.join("node_modules");
     fs::remove_dir_all(&packages).unwrap();
     for (file, text) in [
         (
             "jest/package.json",
-            r#"{"name": "jest", "version": "30.0.0"}"#,
+            r#"{"name": "jest", "version": "29.7.0"}"#,
         ),
         ("jest/bin/jest.js", ""),
     ] {
@@ -749,10 +749,8 @@ async fn jest_is_refused_for_now() {
     }
     let (code, out, err) = chaos(&world, &["audit", "src/price.ts"]);
     assert_eq!((code, out.as_str()), (1, ""));
-    assert!(err.contains("run with jest"), "{err}");
-    let (code, out, err) = chaos(&world, &["audit", "src/price.ts", "--list"]);
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("a - b"), "{out}");
+    assert!(err.contains("29.7.0"), "{err}");
+    assert!(err.contains("vitest 4 and 5, and jest 30"), "{err}");
 }
 
 #[tokio::test]

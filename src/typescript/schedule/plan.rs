@@ -248,7 +248,11 @@ impl Said {
 fn noticed(result: &JobResult) -> Option<By> {
     result.failure()?;
     if let Some(test) = result.tests.iter().find(|t| t.state == State::Failed) {
-        let says_so = test.message.to_lowercase().contains("timed out");
+        // As vitest and jest say it.
+        let message = test.message.to_lowercase();
+        let says_so = ["timed out", "exceeded timeout"]
+            .iter()
+            .any(|text| message.contains(text));
         return Some(By::Test {
             id: test.id.clone(),
             timed_out: says_so.then_some(test.millis),

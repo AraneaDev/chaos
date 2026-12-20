@@ -13,7 +13,7 @@ use crate::python::select::select_tests;
 use crate::report::{Facts, LineRange, Report};
 use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, Results, test_mutants};
-use crate::typescript::runner::{Runner, RunnerKind, find_runner};
+use crate::typescript::runner::{Runner, find_runner};
 use crate::{python, typescript};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
@@ -77,8 +77,6 @@ pub enum AuditError {
     Decode { file: PathBuf, error: DecodeError },
     #[error("{}: {error}", .file.display())]
     Find { file: PathBuf, error: FindError },
-    #[error("The tests of {} run with jest. Chaos can only test changes with vitest so far. `chaos audit <file> --list` prints them. When the project has vitest too, set `runner = \"vitest\"` in chaos.toml.", .0.display())]
-    OnlyListed(PathBuf),
     #[error("{0}")]
     NoStack(#[from] NoStack),
     #[error("{0}")]
@@ -372,9 +370,6 @@ async fn runner_for(
 ) -> Result<Runner, AuditError> {
     let (opened, settings) = (project.clone(), settings.clone());
     let runner = blocking(move || find_runner(&opened, &settings)).await??;
-    if runner.kind == RunnerKind::Jest {
-        return Err(AuditError::OnlyListed(project.file.clone()));
-    }
     notes.extend(runner.notes.iter().cloned());
     Ok(runner)
 }
