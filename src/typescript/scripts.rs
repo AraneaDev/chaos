@@ -85,7 +85,7 @@ pub(super) fn read(scripts: &Map<String, Value>, name: &str) -> Reading {
         }
         // Whether the folder is still that of the package.
         let mut moved = false;
-        for whole in &commands {
+        for whole in commands.iter().map(|words| without_packages(words)) {
             let start = whole.iter().position(|word| !word.is_assignment());
             let command = &whole[start.unwrap_or(whole.len())..];
             let first = command.first().map_or("", |word| word.text.as_str());
@@ -161,7 +161,7 @@ impl ScriptStart {
     /// Adds what the words in front of a program say.
     fn with(mut self, before: &[Word]) -> ScriptStart {
         // These start another program and give it nothing, or only what is read here.
-        const PLAIN: [&str; 19] = [
+        const PLAIN: [&str; 22] = [
             "cross-env",
             "cross-env-shell",
             "npx",
@@ -179,13 +179,22 @@ impl ScriptStart {
             "command",
             "time",
             "nice",
+            "timeout",
+            "xvfb-run",
+            "workspace",
             "c8",
             "nyc",
         ];
         self.assign(before);
-        let is_number = |word: &Word| word.text.parse::<u32>().is_ok();
-        let mut words = before
-            .iter()
+        // Also a time, as in `timeout 1.5m`.
+        let is_number = |word: &Word| {
+            let number = word.text.trim_end_matches(['s', 'm', 'h', 'd']);
+            number.parse::<f64>().is_ok()
+        };
+        let is_name = |at: usize| at > 0 && before[at - 1].text == "workspace";
+        let mut words = (before.iter().enumerate())
+            .filter(|(at, _)| !is_name(*at))
+            .map(|(_, word)| word)
             .filter(|word| !word.is_assignment() && !word.is_option() && !is_number(word))
             .map(|word| word.text.rsplit('/').next().unwrap_or_default());
         let program = words.find(|name| !PLAIN.contains(name));
@@ -225,6 +234,30 @@ impl ScriptStart {
 const MANAGERS: [&str; 4] = ["npm", "pnpm", "yarn", "bun"];
 /// These start several scripts.
 const SEVERAL: [&str; 3] = ["npm-run-all", "run-s", "run-p"];
+
+/// The words of a command without the packages that `npx -p jest` names, which are no programs.
+fn without_packages(words: &[Word]) -> Vec<Word> {
+    let is = |at: usize, text: &str| words.get(at).is_some_and(|word| word.text == text);
+    let start = (0..words.len()).find_map(|at| match () {
+        () if is(at, "npx") => Some(at + 1),
+        () if is(at, "npm") && is(at + 1, "exec") => Some(at + 2),
+        () => None,
+    });
+    let Some(mut at) = start else {
+        return words.to_vec();
+    };
+    let mut kept = words[..at].to_vec();
+    while at < words.len() && words[at].is_option() && words[at].text != "--" {
+        if is(at, "-p") || is(at, "--package") {
+            at += 2;
+            continue;
+        }
+        kept.push(words[at].clone());
+        at += 1;
+    }
+    kept.extend(words.iter().skip(at).cloned());
+    kept
+}
 
 /// The scripts of this package that a command runs, with the arguments they get. `None` when
 /// the command runs none but a program. Empty when it does something else, or something in

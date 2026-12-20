@@ -297,6 +297,13 @@ fn a_program_that_is_not_followed_is_named() {
         ("tsc -p x && rimraf out && yarn run jest", ""),
         ("node --expose-gc node_modules/jest/bin/jest.js", ""),
         ("c8 jest", ""),
+        ("timeout 60 jest", ""),
+        ("timeout -k 5s 1m jest", ""),
+        ("xvfb-run -a jest", ""),
+        ("yarn workspace x jest", ""),
+        ("npx -p jest jest", ""),
+        ("npx --package=jest jest", ""),
+        ("timeout 60 dotenv -- jest", "dotenv"),
         ("dotenv -e .env.test -- jest", "dotenv"),
         ("npx env-cmd -f .env.test jest", "env-cmd"),
         (". ./.env && jest", ". ./.env"),
@@ -311,4 +318,20 @@ fn a_program_that_is_not_followed_is_named() {
         let found = reading.starts[0].how.not_followed.join(", ");
         assert_eq!(found, expected, "{script}");
     }
+}
+
+#[test]
+fn the_package_that_npx_installs_is_not_the_runner() {
+    for script in [
+        "npx -p jest jest --ci",
+        "npx --package jest jest --ci",
+        "npx -y -p jest@30 -p ts-jest jest --ci",
+        "npx --package=jest jest --ci",
+    ] {
+        assert_eq!(given(script), " |  | --ci", "{script}");
+    }
+    let scripts = package(&[("test", "npx -p vitest vitest run -c a.ts")]);
+    let starts = read(&scripts, "test").starts;
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].config.as_deref(), Some("a.ts"));
 }
