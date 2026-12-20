@@ -135,6 +135,8 @@ pub struct Listing {
     pub skipped: Vec<Skipped>,
     /// Found but impossible to switch, so an audit would not test them, with the reason.
     pub left_out: Vec<(Mutant, &'static str)>,
+    /// Set aside in `.chaos/ignored.json`, so an audit would not test them, with the reason.
+    pub ignored: Vec<(Mutant, String)>,
 }
 
 /// What `chaos audit --list` shows. Settings come from `chaos.toml` like for an audit, but
@@ -146,19 +148,21 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
         settings.strings = strings;
     }
     let language = location.language;
+    let file = shown_name(&location.file, &location.root);
+    // As for an audit: a file that cannot be read stops the list.
+    let ignored = load_ignored(&location.root)?;
+    let of_file = ignored.of_file(&file);
+    let mut subset = request.subset();
+    subset.ignored = of_file.keys().cloned().collect();
     let Read {
         source,
         found,
         chosen,
-        ..
-    } = read_and_find(
-        &location.file,
-        language,
-        &settings,
-        &request.subset(),
-        &|| false,
-    )?;
-    let file = shown_name(&location.file, &location.root);
+        ignored,
+    } = read_and_find(&location.file, language, &settings, &subset, &|| false)?;
+    let ignored = (ignored.into_iter())
+        .map(|(mutant, key)| (mutant, of_file[&key].reason.clone()))
+        .collect();
     // Whether a mutant can be switched depends on the source alone, so writing the switches
     // in memory tells which ones an audit would leave out, without running anything.
     let left_out = match language {
@@ -178,6 +182,7 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
         mutants,
         skipped: found.skipped,
         left_out,
+        ignored,
     })
 }
 
@@ -252,6 +257,23 @@ fn read_and_find(
         chosen,
         ignored,
     })
+}
+
+/// The keys of every change the file has now, made with these settings.
+pub(crate) fn keys_now(
+    file: &Path,
+    language: Language,
+    strings: bool,
+    mutations_off: &[Mutator],
+) -> Result<HashSet<MutantKey>, AuditError> {
+    let settings = Settings {
+        strings,
+        mutations_off: mutations_off.to_vec(),
+        ..Settings::default()
+    };
+    let read = read_and_find(file, language, &settings, &Subset::default(), &|| false)?;
+    let made = keys(&read.source, file, language, &read.found.mutants)?;
+    Ok(made.into_iter().collect())
 }
 
 pub(crate) fn find_in(

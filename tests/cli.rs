@@ -1915,6 +1915,7 @@ fn a_broken_file_stops_the_audit() {
         project.write(".chaos/ignored.json", &text);
         for args in [
             &["audit", "price.py"][..],
+            &["audit", "price.py", "--list"],
             &["verify", id],
             &["ignore", id, "1", "--reason", "x"],
         ] {
@@ -2017,13 +2018,13 @@ fn the_ignore_file_keeps_its_mode_and_leaves_no_other_file() {
             .mode()
             & 0o777
     };
-    // SAFETY: reads the mask and puts it back at once. `mode_t` is smaller than u32 on macOS.
-    #[allow(clippy::useless_conversion)]
-    let umask = unsafe {
-        let mask = libc::umask(0o022);
-        libc::umask(mask);
-        u32::from(mask)
-    };
+    // Read without setting it, which would change it for the other tests for a moment.
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let umask = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Umask:"))
+        .unwrap();
+    let umask = u32::from_str_radix(umask.trim(), 8).unwrap();
     assert_eq!(mode(), 0o666 & !umask, "a new file");
     fs::set_permissions(ignored_file(&project), fs::Permissions::from_mode(0o600)).unwrap();
     // What a killed `ignore` leaves is replaced, never followed.
@@ -2036,4 +2037,71 @@ fn the_ignore_file_keeps_its_mode_and_leaves_no_other_file() {
     assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "x");
     let names = fs::read_dir(project.repo.join(".chaos")).unwrap().count();
     assert_eq!(names, 1, "only the file");
+}
+
+#[test]
+fn list_shows_ignored_changes_as_ignored() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let number = survivor(&report, "amount >= 100").to_string();
+    let (code, _, err) = ignore(&project, &report, &[&number, "--reason", REASON]);
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = run(&project, &["audit", "price.py", "--list"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("price.py   37 mutants, no test run\n"),
+        "{out}"
+    );
+    let rows = listed(&out);
+    let row = "line 6 boundary amount > 100 -> amount >= 100";
+    assert!(!rows.iter().any(|r| r == row), "not as one to test: {out}");
+    let at = rows
+        .iter()
+        .position(|r| r == "Ignored 1, which .chaos/ignored.json sets aside:");
+    assert_eq!(
+        rows[at.expect(&out) + 1],
+        format!("{row} {REASON}"),
+        "{out}"
+    );
+    let (code, json, err) = run(&project, &["audit", "price.py", "--list", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["mutants"].as_array().unwrap().len(), 37, "{json}");
+    let ignored = json["ignored"].as_array().unwrap();
+    assert_eq!(ignored.len(), 1, "{json}");
+    assert_eq!(ignored[0]["replacement"], "amount >= 100");
+    assert_eq!(ignored[0]["reason"], REASON);
+}
+
+#[test]
+fn ignoring_from_a_run_whose_file_changed_says_so() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let number = survivor(&report, "amount >= 100").to_string();
+    project.write("price.py", &PRICE.replace("amount > 100", "amount > 200"));
+    let (code, _, err) = ignore(&project, &report, &[&number, "--reason", REASON]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.starts_with("chaos: "), "{err}");
+    assert!(err.contains("changed since run"), "{err}");
+    assert!(err.contains(&format!("#{number}")), "{err}");
+    // Unchanged, it says nothing.
+    project.write("price.py", PRICE);
+    let (code, _, err) = ignore(&project, &report, &[&number, "--reason", REASON]);
+    assert_eq!((code, err.as_str()), (0, ""), "{err}");
+}
+
+#[test]
+fn a_run_whose_file_is_gone_says_how_to_remove_its_entries() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let number = survivor(&report, "amount >= 100").to_string();
+    let (code, _, err) = ignore(&project, &report, &[&number, "--reason", REASON]);
+    assert_eq!(code, 0, "{err}");
+    let written = fs::read_to_string(ignored_file(&project)).unwrap();
+    fs::remove_file(project.repo.join("price.py")).unwrap();
+    let (code, out, err) = ignore(&project, &report, &[&number, "--remove"]);
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    let path = ignored_file(&project).display().to_string();
+    assert!(err.contains(&path) && err.contains("by hand"), "{err}");
+    assert_eq!(fs::read_to_string(ignored_file(&project)).unwrap(), written);
 }

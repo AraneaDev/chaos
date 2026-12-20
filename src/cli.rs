@@ -3,7 +3,7 @@
 
 use crate::audit::{AuditError, AuditRequest, audit, line_range, list, time_limit};
 use crate::config::{UserSettings, load_user_settings};
-use crate::ignored::{ignore, unignore};
+use crate::ignored::ignore;
 use crate::report::{Shown, list_json, list_text};
 use crate::runs::RunId;
 use crate::schedule::Progress;
@@ -191,9 +191,8 @@ async fn run_verify(args: VerifyArgs, user: &UserSettings) -> ExitCode {
 }
 
 async fn run_ignore(args: IgnoreArgs, user: &UserSettings) -> ExitCode {
-    run_and_print(false, async |_, _| match &args.reason {
-        Some(reason) => ignore(&args.run, &args.numbers, reason, user),
-        None => unignore(&args.run, &args.numbers, user),
+    run_and_print(false, async |_, _| {
+        ignore(&args.run, &args.numbers, args.reason.as_deref(), user)
     })
     .await
 }

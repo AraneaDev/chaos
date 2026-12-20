@@ -785,6 +785,7 @@ pub fn list_text(listing: &Listing) -> String {
         mutants,
         skipped,
         left_out,
+        ignored,
     } = listing;
     let word = if mutants.len() == 1 {
         "mutant"
@@ -807,6 +808,19 @@ pub fn list_text(listing: &Listing) -> String {
             m.original,
             m.replacement
         );
+    }
+    if !ignored.is_empty() {
+        let _ = writeln!(out, "Ignored {}, which {FILE} sets aside:", ignored.len());
+        for (m, reason) in ignored {
+            let _ = writeln!(
+                out,
+                " line {}  {}   {}  ->  {}   {reason}",
+                m.line,
+                name(m.mutator),
+                m.original,
+                m.replacement
+            );
+        }
     }
     if !skipped.is_empty() {
         let _ = writeln!(
@@ -895,6 +909,9 @@ pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
             .map(|(m, reason)| listed(m, Some(reason)))
             .collect::<Vec<_>>(),
         "skipped": listing.skipped.iter().map(skipped).collect::<Vec<_>>(),
+        "ignored": (listing.ignored.iter())
+            .map(|(m, reason)| listed(m, Some(reason)))
+            .collect::<Vec<_>>(),
     }))
 }
 
@@ -1101,6 +1118,7 @@ mod tests {
             mutants: Vec::new(),
             skipped: Vec::new(),
             left_out: vec![(mutants[0].clone(), reason)],
+            ignored: Vec::new(),
         };
         let first = "Left out 1 that could not be switched.\n";
         assert!(list_text(&listing(NOT_VALID)).ends_with(&format!(
@@ -1659,6 +1677,7 @@ Survived, worst first (10 of 10 places):
             mutants: found.mutants,
             skipped: found.skipped,
             left_out: Vec::new(),
+            ignored: Vec::new(),
         };
         let json: serde_json::Value = serde_json::from_str(&list_json(&listing).unwrap()).unwrap();
         let listed = json["mutants"].as_array().unwrap();

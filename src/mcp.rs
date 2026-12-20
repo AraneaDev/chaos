@@ -7,7 +7,7 @@
 
 use crate::audit::{AuditError, AuditRequest, audit, blocking, line_range, time_limit};
 use crate::config::UserSettings;
-use crate::ignored::{IgnoreReport, ignore, unignore};
+use crate::ignored::{IgnoreReport, ignore};
 use crate::report::{Report, Shown};
 use crate::runs::RunId;
 use crate::schedule::Progress;
@@ -242,11 +242,8 @@ impl ServerHandler for Chaos {
                     Ok((run, numbers, reason)) => {
                         // In the turn of an audit, so no audit reads the file while it is written.
                         let work = async move |user: Arc<UserSettings>, _, _| {
-                            blocking(move || match reason {
-                                Some(reason) => ignore(&run, &numbers, &reason, &user),
-                                None => unignore(&run, &numbers, &user),
-                            })
-                            .await?
+                            blocking(move || ignore(&run, &numbers, reason.as_deref(), &user))
+                                .await?
                         };
                         self.run(context, work).await
                     }

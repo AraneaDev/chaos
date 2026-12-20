@@ -5,11 +5,11 @@
 //! <project>/.chaos/ignored.json     meant to be committed
 //! ```
 
-use crate::audit::{AuditError, shown_name};
+use crate::audit::{AuditError, keys_now, shown_name};
 use crate::config::UserSettings;
 use crate::identity::MutantKey;
 use crate::mutant::Mutator;
-use crate::project::locate;
+use crate::project::{Language, locate};
 use crate::report::{Shown, name};
 use crate::runs::{self, RunId, SavedResult, SavedRun};
 use crate::sandbox::{cache_folder, own_folder};
@@ -25,6 +25,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const FOLDER: &str = ".chaos";
 const NAME: &CStr = c"ignored.json";
@@ -37,6 +38,8 @@ pub const FILE: &str = ".chaos/ignored.json";
 /// Of the files that this Chaos writes. Another one can mean something else with the same words.
 const VERSION: u32 = 1;
 const MOST_CHARS: usize = 500;
+/// How long `ignore` waits for another one. Writing the file takes milliseconds.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
 
 /// One change that is set aside: its key, the file it is in, and why.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
@@ -166,6 +169,15 @@ pub enum IgnoredError {
         was: PathBuf,
         now: PathBuf,
     },
+    #[error(
+        "the file of run {run}, {}, is not there any more, so Chaos cannot tell which project reads its entries. Nothing is written. Its entries can be deleted from {} by hand.",
+        .file.display(), .ignored.display()
+    )]
+    FileGone {
+        run: RunId,
+        file: PathBuf,
+        ignored: PathBuf,
+    },
     #[error("cannot lock the ignore file of the project: {0}")]
     Lock(String),
 }
@@ -178,8 +190,14 @@ pub(crate) fn checked_reason(reason: &str) -> Result<&str, IgnoredError> {
             "is empty, and every ignored change needs one",
         ));
     }
-    if reason.contains(['\n', '\r']) {
-        return Err(IgnoredError::Reason("has to be one line"));
+    // A control character or a Unicode line end would print as something else on a terminal.
+    if reason
+        .chars()
+        .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+    {
+        return Err(IgnoredError::Reason(
+            "has to be one line, without control characters",
+        ));
     }
     if reason.chars().count() > MOST_CHARS {
         return Err(IgnoredError::Reason("has more than 500 characters"));
@@ -286,6 +304,10 @@ impl Folder {
         self.path.join(NAME.to_string_lossy().as_ref())
     }
 
+    fn temporary(&self) -> PathBuf {
+        self.path.join(TEMPORARY.to_string_lossy().as_ref())
+    }
+
     /// `None` when there is no file.
     fn read(&self) -> Result<Option<Vec<u8>>, IgnoredError> {
         let Some((mut file, _)) = self.existing()? else {
@@ -325,15 +347,13 @@ impl Folder {
         let path = self.file();
         // What is there must be a file, not a link or a folder that the rename would replace.
         let mode = self.existing()?.map(|(_, mode)| mode);
-        let write = |source| IgnoredError::Write {
-            path: path.clone(),
-            source,
-        };
+        // Named after the file that it is about, so that the user knows what is in the way.
+        let write = |path: PathBuf| move |source| IgnoredError::Write { path, source };
         // One name, under the lock: what a killed `ignore` left goes here, also a link.
         let temporary = TEMPORARY;
         remove_in(&self.dir, temporary);
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
-        let mut file = open_in(&self.dir, temporary, flags).map_err(write)?;
+        let mut file = open_in(&self.dir, temporary, flags).map_err(write(self.temporary()))?;
         // A new file has the mode of the umask, one that is there keeps its own.
         let kept = mode.map_or(Ok(()), |mode| {
             file.set_permissions(fs::Permissions::from_mode(mode))
@@ -342,12 +362,12 @@ impl Folder {
             .and_then(|()| file.write_all(text))
             // Some file systems only tell here that the disk is full.
             .and_then(|()| file.sync_all())
-            .and_then(|()| rename_in(&self.dir, temporary, NAME));
-        if let Err(source) = written {
+            .map_err(write(self.temporary()))
+            .and_then(|()| rename_in(&self.dir, temporary, NAME).map_err(write(path)));
+        if written.is_err() {
             remove_in(&self.dir, temporary);
-            return Err(write(source));
         }
-        Ok(())
+        written
     }
 }
 
@@ -406,6 +426,8 @@ pub struct IgnoreReport {
     pub removed: bool,
     /// By number.
     pub changes: Vec<IgnoredChange>,
+    /// What you should know, such as that the file has changed since the run.
+    pub notes: Vec<String>,
 }
 
 /// A change that is set aside. In an audit as the file has it now, and in the answer of `ignore`
@@ -423,7 +445,7 @@ pub struct IgnoredChange {
 
 impl Shown for IgnoreReport {
     fn notes(&self) -> &[String] {
-        &[]
+        &self.notes
     }
 
     fn text(&self) -> String {
@@ -450,38 +472,28 @@ impl Shown for IgnoreReport {
     }
 }
 
-/// Sets these changes of the run aside, for good, with the reason. Only one that survived or was
-/// not reached can be, and with one that cannot, nothing is written.
+/// With a reason, sets these changes of the run aside for good. Only one that survived or was not
+/// reached can be, and with one that cannot, nothing is written. Without, brings them back, so
+/// that they are tested again.
 pub fn ignore(
-    run: &RunId,
-    numbers: &[u32],
-    reason: &str,
-    user: &UserSettings,
-) -> Result<IgnoreReport, AuditError> {
-    let reason = checked_reason(reason)?;
-    change(run, numbers, user, Some(reason))
-}
-
-/// Brings these changes of the run back, so that they are tested again.
-pub fn unignore(
-    run: &RunId,
-    numbers: &[u32],
-    user: &UserSettings,
-) -> Result<IgnoreReport, AuditError> {
-    change(run, numbers, user, None)
-}
-
-/// Ignores with `reason`, and brings back without.
-fn change(
     id: &RunId,
     numbers: &[u32],
-    user: &UserSettings,
     reason: Option<&str>,
+    user: &UserSettings,
 ) -> Result<IgnoreReport, AuditError> {
+    let reason = reason.map(checked_reason).transpose()?;
     if numbers.is_empty() {
         return Err(IgnoredError::NoNumber.into());
     }
     let run = runs::load(id)?;
+    if fs::symlink_metadata(&run.file).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return Err(IgnoredError::FileGone {
+            run: id.clone(),
+            file: run.file,
+            ignored: run.root.join(FILE),
+        }
+        .into());
+    }
     // Where an audit of the file reads now. Another root would get a file that no audit reads.
     let location = locate(&run.file, user)?;
     if location.root != run.root {
@@ -497,11 +509,45 @@ fn change(
     let (path, changes) = update_in(&cache, &location.root, |ignored| {
         apply(id, &run, &file, numbers, reason, ignored)
     })?;
+    let mut notes = location.notes;
+    if reason.is_some() {
+        notes.extend(not_in_the_file_now(id, &run, location.language, &changes));
+    }
     Ok(IgnoreReport {
         file: path.display().to_string(),
         run: id.to_string(),
         removed: reason.is_none(),
         changes,
+        notes,
+    })
+}
+
+/// A note when the file has changed since the run, so that some of the new entries match
+/// nothing in it now.
+fn not_in_the_file_now(
+    id: &RunId,
+    run: &SavedRun,
+    language: Language,
+    changes: &[IgnoredChange],
+) -> Option<String> {
+    let made = match keys_now(&run.file, language, run.strings, &run.mutations_off) {
+        Ok(made) => made,
+        Err(error) => {
+            return Some(format!(
+                "Chaos could not read the file as it is now, so it cannot tell whether these changes are still in it: {error}"
+            ));
+        }
+    };
+    let numbers: BTreeSet<u32> = changes.iter().map(|c| c.number).collect();
+    let gone: Vec<String> = (run.mutants.iter())
+        .filter(|m| numbers.contains(&m.number) && !made.contains(&m.key))
+        .map(|m| format!("#{}", m.number))
+        .collect();
+    (!gone.is_empty()).then(|| {
+        format!(
+            "The file has changed since run {id}: {} are not in it as it is now, so their entries match nothing until that code is back. Audit the file again to ignore what it has now.",
+            gone.join(", ")
+        )
     })
 }
 
@@ -572,14 +618,15 @@ fn update_in<T>(
     root: &Path,
     change: impl FnOnce(&mut Ignored) -> Result<T, AuditError>,
 ) -> Result<(PathBuf, T), AuditError> {
-    let _held = lock(cache, root)?;
+    let _held = lock(cache, root, LOCK_WAIT)?;
     let mut ignored = load_ignored(root)?;
     let done = change(&mut ignored)?;
     Ok((save(root, &ignored)?, done))
 }
 
-/// Held until it is dropped. One file for each project, named after its folder.
-fn lock(cache: &Path, root: &Path) -> Result<File, IgnoredError> {
+/// Held until it is dropped. One file for each project, named after its folder. Tried again
+/// for at most `wait`, so that Ctrl-C still works while another `ignore` holds it.
+fn lock(cache: &Path, root: &Path, wait: Duration) -> Result<File, IgnoredError> {
     let folder = own_folder(cache, LOCKS_DIR).map_err(IgnoredError::Lock)?;
     let digest = Sha256::digest(root.as_os_str().as_bytes());
     let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
@@ -593,14 +640,26 @@ fn lock(cache: &Path, root: &Path) -> Result<File, IgnoredError> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&path)
         .map_err(failed)?;
+    let until = Instant::now() + wait;
     loop {
         // SAFETY: the descriptor is open. The lock goes when the file is closed.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(file);
         }
         let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(failed(error));
+        match error.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            io::ErrorKind::WouldBlock => {
+                return Err(IgnoredError::Lock(format!(
+                    "another ignore has held {} for {} seconds. Try again when it is done.",
+                    path.display(),
+                    wait.as_secs_f32()
+                )));
+            }
+            _ => return Err(failed(error)),
         }
     }
 }

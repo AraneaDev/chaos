@@ -1,5 +1,6 @@
 use super::*;
 use std::os::unix::fs::symlink;
+use std::time::Duration;
 
 fn entry(file: &str, function: &str, replacement: &str, reason: &str) -> Entry {
     let key = MutantKey {
@@ -202,7 +203,20 @@ fn a_reason_is_one_line_of_1_to_500_characters() {
     assert_eq!(checked_reason("  why  ").unwrap(), "why");
     let most = "é".repeat(500);
     assert_eq!(checked_reason(&format!(" {most}\n")).unwrap(), most);
-    for wrong in ["", "  \n ", "a\nb", "a\rb", &"x".repeat(501)] {
+    let wrong = [
+        "",
+        "  \n ",
+        "a\nb",
+        "a\rb",
+        &"x".repeat(501),
+        "a\u{2028}b",
+        "a\u{2029}b",
+        "a\u{85}b",
+        "a\u{1b}[31mb",
+        "a\0b",
+        "a\tb",
+    ];
+    for wrong in wrong {
         assert!(
             matches!(checked_reason(wrong), Err(IgnoredError::Reason(_))),
             "{wrong:?}"
@@ -245,4 +259,35 @@ fn two_that_change_the_file_at_once_lose_nothing() {
         names(&root).iter().all(|n| n == ".chaos"),
         "no lock in the project"
     );
+}
+
+#[test]
+fn a_lock_that_is_held_too_long_is_an_error_that_names_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cache, root) = (tmp.path().join("cache"), tmp.path().join("p"));
+    let held = lock(&cache, &root, Duration::from_secs(1)).unwrap();
+    let began = std::time::Instant::now();
+    let error = lock(&cache, &root, Duration::from_millis(300)).unwrap_err();
+    assert!(began.elapsed() >= Duration::from_millis(300));
+    let locks = cache.join("chaos/locks");
+    let name = &names(&locks)[0];
+    let text = error.to_string();
+    assert!(
+        text.contains(&locks.join(name).display().to_string()),
+        "{text}"
+    );
+    drop(held);
+    lock(&cache, &root, Duration::from_secs(1)).unwrap();
+}
+
+#[test]
+fn an_error_with_the_temporary_file_names_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join(".chaos/.ignored.json.new")).unwrap();
+    let mut ignored = Ignored::default();
+    ignored.set(entry("a.py", "f", "total>=100", "why"));
+    let error = save(root, &ignored).unwrap_err().to_string();
+    assert!(error.contains(".chaos/.ignored.json.new"), "{error}");
+    assert!(!root.join(".chaos/ignored.json").exists());
 }
