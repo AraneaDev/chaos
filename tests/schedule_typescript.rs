@@ -2196,3 +2196,182 @@ test("more", () => { expect(process.env.MORE).toBe("yes"); });
         assert_eq!(json["notes"], serde_json::json!([]));
     }
 }
+
+/// With a config above that lists both packages. A package can have no test of its own, and the
+/// scripts can set what the tests need. Each case has the files and what comes of the audit.
+#[tokio::test]
+async fn a_config_above_gets_what_its_own_script_gives_and_needs_no_test_of_the_package() {
+    enum Ends {
+        Above,
+        Own,
+        Refused,
+    }
+    let test = |body: &str| {
+        format!(
+            "import {{ expect, test }} from 'vitest'; import {{ net }} from '../src/price';\n{body}\n"
+        )
+    };
+    let app = |body: &str| test(body).replace("../src", "../../core/src");
+    let scripts = |name: &str, script: &str| {
+        let more = match name {
+            "top" => r#", "workspaces": ["packages/*"]"#,
+            _ => "",
+        };
+        format!(
+            r#"{{"name": "{name}", "type": "module", "scripts": {{"test": "{script}"}}{more}}}"#
+        )
+    };
+    let (top, core) = ("package.json", "packages/core/package.json");
+    let own = "packages/core/tests/price.test.ts";
+    let others = "packages/app/tests/app.test.ts";
+    let strong = "test('strong', () => { expect(net(5)).toBe(4); });";
+    let limit = "test('limit', () => { expect(net(5)).toBe(Number(process.env.LIMIT)); });";
+    let weak = "test('weak', () => { net(1); });";
+    let flags = "dotenv -- node --no-warnings ../../node_modules/vitest/vitest.mjs run";
+    let patterns = r#"export default {
+  plugins: [{ name: "own", transform: { filter: { id: /\/\.cache\// }, handler() { throw new Error("not for this file"); } } }],
+  test: { server: { deps: { external: [/\/\.cache\//] } }, projects: [{ extends: true, test: { root: "packages/core" } }] },
+};"#;
+    let used = "The tests ran with the vitest config vitest.config.ts, because packages/core";
+    let cases = [
+        (
+            "no test in the package",
+            vec![(others, app(strong))],
+            Ends::Above,
+            used,
+        ),
+        (
+            "no test at all",
+            vec![],
+            Ends::Refused,
+            "vitest finds no test file that can run",
+        ),
+        (
+            "a test that is not copied",
+            vec![
+                (own, test(weak)),
+                (others, app(strong)),
+                ("packages/core/target/CACHEDIR.TAG", String::new()),
+                ("packages/core/target/tests/b.test.ts", test(strong)),
+            ],
+            Ends::Refused,
+            "not copy: packages/core/target/tests/b.test.ts. ",
+        ),
+        (
+            "tests that the config above does not find",
+            vec![
+                (
+                    "vitest.config.ts",
+                    "export default { test: { projects: ['packages/app', { test: { name: 'core', root: 'packages/core', include: ['**/*.spec.ts'] } }] } };\n".into(),
+                ),
+                (own, test(strong)),
+                (others, app(weak)),
+            ],
+            Ends::Own,
+            "packages/core/tests/price.test.ts",
+        ),
+        (
+            "the same variable in both scripts",
+            vec![
+                (core, scripts("core", "LIMIT=4 vitest run")),
+                (top, scripts("top", "cross-env LIMIT=4 vitest run")),
+                (own, test(limit)),
+            ],
+            Ends::Above,
+            used,
+        ),
+        (
+            "a variable that only the package sets",
+            vec![
+                (core, scripts("core", "LIMIT=4 vitest run")),
+                (top, scripts("top", "vitest run")),
+                (own, test(limit)),
+            ],
+            Ends::Own,
+            "price.test.ts > limit",
+        ),
+        (
+            "what the tests of the package do not need",
+            vec![
+                (core, scripts("core", flags)),
+                (top, scripts("top", "turbo run test")),
+                (own, test(strong)),
+            ],
+            Ends::Above,
+            used,
+        ),
+        (
+            "a variable that only the top sets",
+            vec![
+                (top, scripts("top", "export LIMIT=4 && vitest run")),
+                (own, test(weak)),
+                (others, app(limit)),
+            ],
+            Ends::Above,
+            used,
+        ),
+        (
+            "a program at the top that sets more",
+            vec![
+                (top, scripts("top", "dotenv -- vitest run")),
+                (own, test(strong)),
+            ],
+            Ends::Above,
+            "uses `dotenv`, which Chaos does not follow",
+        ),
+        (
+            "patterns that fit the place of the copy",
+            vec![("vitest.config.ts", patterns.into()), (own, test(strong))],
+            Ends::Above,
+            used,
+        ),
+    ];
+    for major in VERSIONS {
+        for (name, extra, ends, note) in &cases {
+            let mut files = vec![
+                (top, scripts("top", "vitest run")),
+                (core, scripts("core", "vitest run")),
+                ("packages/app/package.json", scripts("app", "vitest run")),
+                (
+                    "vitest.config.ts",
+                    "export default { test: { projects: ['packages/*'] } };\n".into(),
+                ),
+                (
+                    "packages/core/vitest.config.ts",
+                    "export default {};\n".into(),
+                ),
+                (
+                    "packages/app/vitest.config.ts",
+                    "export default {};\n".into(),
+                ),
+                (
+                    "packages/core/src/price.ts",
+                    "export const net = (a: number) => a - 1;\n".into(),
+                ),
+            ];
+            files.extend(extra.iter().cloned());
+            let files: Vec<_> = (files.iter())
+                .map(|(f, text)| (*f, text.as_str()))
+                .collect();
+            let world = World::new(major, &files).await;
+            let (code, out, err) =
+                chaos(&world, &["audit", "packages/core/src/price.ts", "--json"]);
+            let what = format!("vitest {major}, {name}: {err} {out}");
+            if matches!(ends, Ends::Refused) {
+                assert!(code != 0 && out.is_empty(), "{what}");
+                assert!(err.contains(note), "{what}");
+                continue;
+            }
+            assert_eq!(code, 0, "{what}");
+            let json: Value = serde_json::from_str(&out).unwrap();
+            let notes = json["notes"].to_string();
+            assert!(notes.contains(note), "{what}");
+            assert_eq!(notes.contains(used), matches!(ends, Ends::Above), "{what}");
+            // Then nothing is started as the package does it.
+            let about_core = notes.contains("packages/core/package.json");
+            assert!(!about_core || matches!(ends, Ends::Own), "{what}");
+            assert!(!notes.contains("fail without any change"), "{what}");
+            assert!(json["killed"].as_u64().unwrap() > 0, "{what}");
+        }
+    }
+}

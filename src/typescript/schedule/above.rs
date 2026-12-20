@@ -8,7 +8,6 @@ use super::{Context, Work};
 use crate::schedule::Failure;
 use crate::schedule::bounds::Halt;
 use crate::typescript::runner::Runner;
-use crate::typescript::scripts::ScriptStart;
 use crate::typescript::session::{FirstRun, SessionError, State, TestFile, TestId, TestResult};
 use crate::typescript::workspace::is_part;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -52,8 +51,9 @@ pub(super) async fn choose(
         let higher = Runner {
             package_root: above.folder,
             config: Some(above.config),
-            // That is how the package itself starts vitest, with its own config.
-            script: ScriptStart::default(),
+            // A test run in that folder gets this, and nothing of what the script of the package
+            // sets. Tests that need that fail there, so then the config is not used.
+            script: above.script,
             ..runner.clone()
         };
         let there = match run_above(ctx, &higher, stop).await? {
@@ -67,6 +67,7 @@ pub(super) async fn choose(
             }
             Above::Lists(there) => there,
         };
+        notes.extend(above.notes);
         let why_not = match *there {
             Ok(there) => {
                 let own = match &own {
@@ -77,7 +78,7 @@ pub(super) async fn choose(
                     Ok(own) => lost(ctx, own, there, &higher, stop).await?,
                     Err(why) => Some(format!(
                         "nobody knows whether the tests of the package do the same there, because \
-                         with its own config {why}"
+                         with its own config they {why}"
                     )),
                 }
             }
@@ -89,6 +90,8 @@ pub(super) async fn choose(
                  the projects that it lists. The tests of its other projects count too. Set \
                  `runner_config` to use another config."
             ));
+            // What is known of the package's own config and script does not count any more.
+            notes.retain(|note| !runner.notes.contains(note));
             runner = higher;
             break;
         };
@@ -173,8 +176,9 @@ async fn run(
     match run_all(work, lane, files.as_deref(), work.ctx.instrumented, end).await {
         Ok(Ok(first)) if first.signal.is_some() => Ok(Err("were stopped".to_string())),
         Ok(Ok(first)) => Ok(Ok(first)),
-        // It runs nothing at all, so there is nothing to lose.
-        Ok(Err(SessionError::Load(..))) => Ok(Ok(FirstRun::default())),
+        // It runs nothing at all, so there is nothing to lose. Test files that are only not in the
+        // copy are another error.
+        Ok(Err(SessionError::Load(..) | SessionError::NoTests(..))) => Ok(Ok(FirstRun::default())),
         Ok(Err(error)) => Ok(Err(format!("do not run ({error})"))),
         Err(Failure::TooSlowFor { .. }) => Ok(Err("take too long".to_string())),
         Err(Failure::NotEnoughMemory { .. }) => Ok(Err("need too much memory".to_string())),

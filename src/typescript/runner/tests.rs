@@ -639,14 +639,22 @@ fn vitest_configs_above_the_package_are_given_unless_the_settings_name_one() {
 
     // Without a package of its own, and one that its script names.
     let middle = f.write("repo/packages/vite.config.ts", "");
-    let scripts = r#"{"name": "top", "scripts": {"test": "vitest run --config all.ts"}}"#;
+    let scripts =
+        r#"{"name": "top", "scripts": {"test": "TZ=UTC dotenv -- vitest run --config all.ts"}}"#;
     f.write("repo/package.json", scripts);
     f.write("repo/vitest.config.ts", "");
     let top = f.write("repo/all.ts", "");
     let runner = f.find().unwrap();
     assert_eq!(runner.package_root, f.base.join("repo/packages/a"));
-    let found: Vec<_> = runner.above.into_iter().map(|one| one.config).collect();
-    assert_eq!(found, [middle, top]);
+    let found: Vec<_> = runner.above.iter().map(|one| &one.config).collect();
+    assert_eq!(found, [&middle, &top]);
+    // Each is started as the script in its own folder does it.
+    assert_eq!(runner.script, ScriptStart::default());
+    assert_eq!(runner.above[0].script, ScriptStart::default());
+    let variable = ("TZ".to_string(), "UTC".to_string());
+    assert_eq!(runner.above[1].script.environment, [variable]);
+    assert!(runner.above[1].notes[0].contains("`dotenv`"));
+    assert_eq!(runner.notes, [] as [&str; 0]);
 
     let settings = Settings {
         runner_config: Some(PathBuf::from("vitest.config.ts")),

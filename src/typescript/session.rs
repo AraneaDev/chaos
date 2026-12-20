@@ -18,7 +18,8 @@
 //!   runs tests with a mutant. `only` has ids of the runner and `skip` names.
 //! - `{"close": true}` lets the runner end.
 //!
-//! The answer is `{"result": ..}`, or `{"failed": text}` when nothing could be run. Before that
+//! The answer is `{"result": ..}`, or `{"failed": text}` when nothing could be run. When that is
+//! because there is no test file it is `{"no_tests": text}`. Before that
 //! comes `{"test": ..}` for each test that has ended.
 
 mod files;
@@ -102,6 +103,9 @@ pub enum SessionError {
     Load(RunnerKind, String),
     #[error("{0} could not run the tests:\n{1}")]
     Run(RunnerKind, String),
+    /// No test file can run. Where nobody needs one, that is no error.
+    #[error("{0} could not run the tests:\n{1}")]
+    NoTests(RunnerKind, String),
     #[error("The test runner did not run the test files that it should, so nothing is known: {0}.")]
     Files(String),
     #[error("Node ended before the test runner had answered ({status}):\n{output}")]
@@ -360,6 +364,7 @@ impl Session {
         match live.ask(request, None, stop, &mut Vec::new()).await.0 {
             Answer::Result(value) => Ok(value),
             Answer::Failed(text) => Err(SessionError::Run(self.launch.kind, text)),
+            Answer::NoTests(text) => Err(SessionError::NoTests(self.launch.kind, text)),
             Answer::Signal(signal) => Err(self.stopped_by(signal).await),
             Answer::Ended | Answer::TimedOut | Answer::Stopped => Err(self.gone(stop).await),
         }
@@ -526,7 +531,7 @@ impl Session {
             }
             let value = match answer {
                 Answer::Result(value) => value,
-                Answer::Failed(_) => {
+                Answer::Failed(_) | Answer::NoTests(_) => {
                     unused.push(name(extra));
                     continue;
                 }
@@ -642,7 +647,7 @@ impl Session {
         self.launch.name_files(&mut finished, &mut []);
         let value = match answer {
             Answer::Result(value) => value,
-            Answer::Failed(reason) => {
+            Answer::Failed(reason) | Answer::NoTests(reason) => {
                 self.live = Some(live);
                 return failed(reason);
             }

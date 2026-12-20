@@ -117,7 +117,7 @@ pub struct Runner {
     /// the package as a project goes before `config`, but only vitest can tell. Empty when the
     /// settings name the config.
     pub above: Vec<Above>,
-    /// What the `test` script gives to jest and its Node. Empty for vitest.
+    /// What the `test` script gives to the runner and its Node.
     pub script: ScriptStart,
 }
 
@@ -126,6 +126,10 @@ pub struct Runner {
 pub struct Above {
     pub folder: PathBuf,
     pub config: PathBuf,
+    /// As `Runner::script`, for the `test` script in that folder.
+    pub script: ScriptStart,
+    /// What to know about that script.
+    pub notes: Vec<String>,
 }
 
 const OLDEST_NODE: u32 = 22;
@@ -318,9 +322,13 @@ fn configs_above(project: &Project, package: &Package, settings: &Settings) -> V
             };
             let config = config_file(project, &higher, kind, settings, &mut vec![]).ok()??;
             installed_version(project, &higher, kind).ok()?;
+            let mut notes = vec![];
+            let script = script_start(&higher, kind, &mut notes);
             Some(Above {
                 folder: higher.folder,
                 config,
+                script,
+                notes,
             })
         })
         .collect()
