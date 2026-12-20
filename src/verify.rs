@@ -4,6 +4,7 @@
 use crate::audit::{AuditError, Job, STILL_LOOKING, Tested, blocking, shown_name};
 use crate::config::{UserSettings, load_settings};
 use crate::identity::{MutantKey, Subset, keys};
+use crate::ignored::load_ignored;
 use crate::mutant::{Mutant, Mutator, Place, Skipped};
 use crate::project::{Language, locate};
 use crate::report::{
@@ -98,8 +99,25 @@ pub async fn verify(
     .await??;
     let location = locate(&run.file, user)?;
     let mut report = VerifyReport::empty(&run, shown_name(&location.file, &location.root));
-    let missed: Vec<SavedMutant> = (run.mutants.iter())
-        .filter(|m| is_missed(&m.result))
+    let ignored = blocking({
+        let root = location.root.clone();
+        move || load_ignored(&root)
+    })
+    .await??;
+    let of_file = ignored.of_file(&report.file);
+    // What is ignored by now is not tested, whatever that run says.
+    let is_ignored = |m: &SavedMutant| of_file.contains_key(&m.key);
+    let was_ignored = |m: &SavedMutant| matches!(m.result, SavedResult::Ignored { .. });
+    let mutants = run.mutants.iter();
+    report.ignored = (mutants.clone())
+        .filter(|m| (is_missed(&m.result) || was_ignored(m)) && is_ignored(m))
+        .count();
+    // Then it had no result either.
+    report.not_checked += (mutants.clone())
+        .filter(|m| was_ignored(m) && !is_ignored(m))
+        .count();
+    let missed: Vec<SavedMutant> = mutants
+        .filter(|m| is_missed(&m.result) && !is_ignored(m))
         .cloned()
         .collect();
     if missed.is_empty() {
@@ -123,6 +141,7 @@ pub async fn verify(
             subset: Subset {
                 lines: None,
                 only: Some(missed.iter().map(|m| m.key.clone()).collect()),
+                ignored: of_file.keys().cloned().collect(),
             },
             settings,
             began,
@@ -302,7 +321,8 @@ impl VerifyReport {
             Some(SavedResult::NotMeasured { reason }) => format!("{NOT_MEASURED}: {reason}"),
             Some(SavedResult::NotRun { reason }) => format!("{NOT_RUN}: {reason}"),
             Some(SavedResult::CouldNotBeSwitched { reason }) => format!("{SWITCH}: {reason}"),
-            None => NOT_RUN.to_string(),
+            // Ignored ones are not tested, so this check never gives one.
+            Some(SavedResult::Ignored { .. }) | None => NOT_RUN.to_string(),
         };
         self.unknown.push(UnknownChange { change, reason });
     }
@@ -365,7 +385,9 @@ impl Shown for VerifyReport {
             "{}   run {} checked again   {}s\n",
             self.file, self.run, self.seconds
         );
-        if self.checked() == 0 {
+        if self.checked() == 0 && self.ignored > 0 {
+            out.push_str("No test ran: what that run had missed is ignored now.\n");
+        } else if self.checked() == 0 {
             out.push_str("That run had missed nothing, so no test ran.\n");
         } else {
             let _ = writeln!(

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::project::{PRICE, PRICE_TESTS, PRICE_TS, Project};
+use common::project::{PRICE, PRICE_TESTS, PRICE_TS, PRICE_TS_TESTS, Project};
 use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1450,4 +1450,484 @@ fn ctrl_c_during_verify_leaves_no_sandbox() {
     let report = audited(&project, &["price.py"]);
     let id = report["run"].as_str().unwrap();
     stop_in(&project, &["verify", id], libc::SIGINT);
+}
+
+// --- chaos ignore ---------------------------------------------------------------------
+
+const REASON: &str = "A total of exactly 100 cannot occur: the caller refuses it.";
+
+/// The number of the change that survived with this replacement.
+fn survivor(report: &serde_json::Value, replacement: &str) -> u64 {
+    for entry in report["survivors"].as_array().unwrap() {
+        let replacements = entry["replacements"].as_array().unwrap();
+        if let Some(index) = replacements.iter().position(|r| r == replacement) {
+            return entry["numbers"][index].as_u64().unwrap();
+        }
+    }
+    panic!("no survivor {replacement} in {report}");
+}
+
+fn survives(report: &serde_json::Value, replacement: &str) -> bool {
+    let entries = report["survivors"].as_array().unwrap().iter();
+    entries
+        .flat_map(|e| e["replacements"].as_array().unwrap())
+        .any(|r| r == replacement)
+}
+
+/// Sets aside these changes of the run of `report`, or brings them back with `--remove`.
+fn ignore(project: &Project, report: &serde_json::Value, rest: &[&str]) -> (i32, String, String) {
+    let id = report["run"].as_str().unwrap();
+    run(project, &[&["ignore", id], rest].concat())
+}
+
+fn ignored_file(project: &Project) -> std::path::PathBuf {
+    project.repo.join(".chaos/ignored.json")
+}
+
+/// The entry `ignore` writes for change `number` of the run of `report`.
+fn entry_of(project: &Project, report: &serde_json::Value, number: u64, reason: &str) -> String {
+    let saved = saved_run(project, report["run"].as_str().unwrap());
+    let mutants = saved["mutants"].as_array().unwrap();
+    let key = &mutants.iter().find(|m| m["number"] == number).unwrap()["key"];
+    let text = |name: &str| serde_json::to_string(&key[name]).unwrap();
+    format!(
+        "    {{\n      \"file\": {},\n      \"function\": {},\n      \"statement\": {},\n      \"mutator\": {},\n      \"original\": {},\n      \"replacement\": {},\n      \"occurrence\": {},\n      \"of\": {},\n      \"reason\": {}\n    }}",
+        report["file"],
+        text("function"),
+        text("statement"),
+        text("mutator"),
+        text("original"),
+        text("replacement"),
+        key["occurrence"],
+        key["of"],
+        serde_json::to_string(reason).unwrap()
+    )
+}
+
+fn file_with(entries: &[String]) -> String {
+    if entries.is_empty() {
+        return "{\n  \"version\": 1,\n  \"ignored\": []\n}\n".to_string();
+    }
+    format!(
+        "{{\n  \"version\": 1,\n  \"ignored\": [\n{}\n  ]\n}}\n",
+        entries.join(",\n")
+    )
+}
+
+fn result_in(project: &Project, report: &serde_json::Value, number: u64) -> serde_json::Value {
+    let saved = saved_run(project, report["run"].as_str().unwrap());
+    let mutants = saved["mutants"].as_array().unwrap();
+    mutants.iter().find(|m| m["number"] == number).unwrap()["result"].clone()
+}
+
+#[test]
+fn an_ignored_change_is_not_run_and_is_counted() {
+    let python = Project::priced();
+    let typescript = Project::priced_typescript();
+    for (project, file, line, catching) in [
+        (
+            &python,
+            "price.py",
+            6,
+            (
+                "tests/test_price.py",
+                format!("{PRICE_TESTS}{AT_THE_LIMIT}"),
+            ),
+        ),
+        (
+            &typescript,
+            "price.ts",
+            2,
+            (
+                "price.test.ts",
+                format!(
+                    "{PRICE_TS_TESTS}\ntest('limit', () => {{\n  expect(discount(100)).toBe(100);\n}});\n"
+                ),
+            ),
+        ),
+    ] {
+        let report = audited(project, &[file]);
+        let number = survivor(&report, "amount >= 100");
+        let (code, out, err) = ignore(project, &report, &[&number.to_string(), "--reason", REASON]);
+        assert_eq!(code, 0, "{err}");
+        let path = ignored_file(project);
+        assert!(out.contains(&path.display().to_string()), "{out}");
+        assert!(out.contains(&format!("#{number}")), "{out}");
+        assert!(
+            out.contains(REASON) && out.contains(&format!(" line {line} ")),
+            "{out}"
+        );
+        let written = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            written,
+            file_with(&[entry_of(project, &report, number, REASON)])
+        );
+
+        // Now a test would catch it, but it is not tested and not scored.
+        project.write(catching.0, &catching.1);
+        let again = audited(project, &[file]);
+        assert!(!survives(&again, "amount >= 100"), "{again}");
+        assert_eq!(again["mutants"], report["mutants"]);
+        assert_eq!(again["not_scored"]["ignored"], 1, "{again}");
+        let listed = again["ignored_mutants"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{again}");
+        assert_eq!(listed[0]["number"], number);
+        assert_eq!(listed[0]["replacement"], "amount >= 100");
+        assert_eq!(listed[0]["original"], "amount > 100");
+        assert_eq!(listed[0]["reason"], REASON);
+        assert_eq!(again["outdated_ignored"], serde_json::json!([]));
+        let saved = result_in(project, &again, number);
+        assert_eq!(saved, serde_json::json!({"ignored": {"reason": REASON}}));
+        let (_, text, _) = run(project, &["audit", file]);
+        assert!(text.contains(" not scored: 1 ignored"), "{text}");
+
+        // A check of either run does not test it either.
+        for of in [&report, &again] {
+            let id = of["run"].as_str().unwrap();
+            let (code, json, err) = run(project, &["verify", id, "--json"]);
+            assert_eq!(code, 0, "{err}");
+            let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(json["ignored"], 1, "{json}");
+            for list in LISTS {
+                assert!(!numbers_in(&json, list).contains(&number), "{json}");
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            written,
+            "nothing else writes it"
+        );
+        assert_eq!(project.sandboxes(), 0);
+    }
+}
+
+#[test]
+fn it_stays_ignored_after_reformatting() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let number = survivor(&report, "amount >= 100");
+    let (code, _, err) = ignore(
+        &project,
+        &report,
+        &[&number.to_string(), "--reason", REASON],
+    );
+    assert_eq!(code, 0, "{err}");
+    let moved = PRICE.replace(
+        "if amount > 100:",
+        "if (\n            amount\n            > 100\n    ):",
+    );
+    project.write("price.py", &format!("import os\n\n\n{moved}"));
+    let again = audited(&project, &["price.py"]);
+    assert!(!survives(&again, "amount >= 100"), "{again}");
+    let listed = again["ignored_mutants"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{again}");
+    assert_eq!(listed[0]["line"], 10, "where it is now");
+    assert_eq!(again["outdated_ignored"], serde_json::json!([]));
+}
+
+#[test]
+fn it_comes_back_when_the_statement_changes() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let number = survivor(&report, "amount >= 100");
+    let (code, _, err) = ignore(
+        &project,
+        &report,
+        &[&number.to_string(), "--reason", REASON],
+    );
+    assert_eq!(code, 0, "{err}");
+    let entry = entry_of(&project, &report, number, REASON);
+    project.write(
+        "price.py",
+        &PRICE.replace("if amount > 100:", "if amount > 100 and amount < 10000:"),
+    );
+    let again = audited(&project, &["price.py"]);
+    assert!(survives(&again, "amount >= 100"), "{again}");
+    assert_eq!(again["not_scored"]["ignored"], 0, "{again}");
+    let outdated = again["outdated_ignored"].as_array().unwrap();
+    assert_eq!(outdated.len(), 1, "{again}");
+    assert_eq!(outdated[0]["reason"], REASON);
+    assert_eq!(
+        fs::read_to_string(ignored_file(&project)).unwrap(),
+        file_with(&[entry])
+    );
+}
+
+/// The same statement twice in a function, and one of the two goes: nobody knows which one is
+/// left, so the entry does not move to it.
+#[test]
+fn an_entry_never_moves_to_an_equal_change() {
+    let project = Project::priced();
+    let twice = "    if a < 0:\n        return a + b\n    return a + b";
+    project.write("price.py", &PRICE.replace("    return a + b", twice));
+    let report = audited(&project, &["price.py"]);
+    let unreached = report["not_reached_mutants"].as_array().unwrap();
+    let first = unreached
+        .iter()
+        .find(|m| m["line"] == 3 && m["replacement"] == "a | b");
+    let number = first.expect("not reached")["number"].as_u64().unwrap();
+    let (code, _, err) = ignore(
+        &project,
+        &report,
+        &[&number.to_string(), "--reason", "never"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let again = audited(&project, &["price.py"]);
+    assert_eq!(again["not_scored"]["ignored"], 1, "{again}");
+    assert!(
+        survives(&again, "a | b"),
+        "the other one is still tested: {again}"
+    );
+
+    project.write("price.py", PRICE);
+    let again = audited(&project, &["price.py"]);
+    assert_eq!(again["not_scored"]["ignored"], 0, "{again}");
+    assert!(survives(&again, "a | b"), "{again}");
+    assert_eq!(
+        again["outdated_ignored"].as_array().unwrap().len(),
+        1,
+        "{again}"
+    );
+}
+
+#[test]
+fn a_caught_change_cannot_be_ignored() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let saved = saved_run(&project, report["run"].as_str().unwrap());
+    let mutants = saved["mutants"].as_array().unwrap();
+    let killed = mutants
+        .iter()
+        .find(|m| m["result"].get("killed").is_some())
+        .unwrap();
+    let killed = killed["number"].to_string();
+    let number = survivor(&report, "amount >= 100").to_string();
+    let (code, out, err) = ignore(&project, &report, &[&number, &killed, "--reason", REASON]);
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(
+        err.contains(&format!("#{killed}")) && err.contains("caught"),
+        "{err}"
+    );
+    let (code, _, err) = ignore(&project, &report, &[&number, "9999", "--reason", REASON]);
+    assert_eq!(code, 1);
+    assert!(err.contains("#9999"), "{err}");
+    assert!(!project.repo.join(".chaos").exists(), "nothing is written");
+    let (code, _, err) = run(&project, &["ignore", "abcdef", "1", "--reason", REASON]);
+    assert_eq!(code, 1);
+    assert!(err.contains("there is no run abcdef"), "{err}");
+    assert!(!project.repo.join(".chaos").exists());
+}
+
+#[test]
+fn a_reason_is_needed() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let number = survivor(&report, "amount >= 100").to_string();
+    let long = "x".repeat(501);
+    for rest in [
+        &[number.as_str()][..],
+        &[&number, "--reason", ""],
+        &[&number, "--reason", "   "],
+        &[&number, "--reason", "two\nlines"],
+        &[&number, "--reason", &long],
+        &[&number, "--reason", REASON, "--remove"],
+        &["--reason", REASON],
+    ] {
+        let (code, out, err) = ignore(&project, &report, rest);
+        assert_eq!((code, out.as_str()), (1, ""), "{rest:?}: {err}");
+        assert!(!err.is_empty());
+    }
+    assert!(!project.repo.join(".chaos").exists(), "nothing is written");
+    let padded = format!("  {}  ", "y".repeat(500));
+    let (code, _, err) = ignore(&project, &report, &[&number, "--reason", &padded]);
+    assert_eq!(code, 0, "{err}");
+    let written = fs::read_to_string(ignored_file(&project)).unwrap();
+    assert!(
+        written.contains(&format!("\"{}\"", "y".repeat(500))),
+        "trimmed: {written}"
+    );
+}
+
+#[test]
+fn remove_brings_it_back() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let number = survivor(&report, "amount >= 100");
+    let n = number.to_string();
+    let (code, _, err) = ignore(&project, &report, &[&n, "--reason", "first"]);
+    assert_eq!(code, 0, "{err}");
+    // The same again replaces the reason.
+    let (code, _, err) = ignore(&project, &report, &[&n, "--reason", REASON]);
+    assert_eq!(code, 0, "{err}");
+    let entry = entry_of(&project, &report, number, REASON);
+    assert_eq!(
+        fs::read_to_string(ignored_file(&project)).unwrap(),
+        file_with(&[entry])
+    );
+    let again = audited(&project, &["price.py"]);
+    assert_eq!(
+        result_in(&project, &again, number)["ignored"]["reason"],
+        REASON
+    );
+
+    // By its number in the run where it was ignored.
+    let (code, out, err) = ignore(&project, &again, &[&n, "--remove"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(&format!("#{number}")) && out.contains(REASON),
+        "{out}"
+    );
+    assert_eq!(
+        fs::read_to_string(ignored_file(&project)).unwrap(),
+        file_with(&[])
+    );
+    let back = audited(&project, &["price.py"]);
+    assert!(survives(&back, "amount >= 100"), "{back}");
+    assert_eq!(back["not_scored"]["ignored"], 0);
+    let (code, _, err) = ignore(&project, &again, &[&n, "--remove"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("is not ignored"), "{err}");
+}
+
+#[test]
+fn an_outdated_entry_is_told_after_a_full_audit_only() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let number = survivor(&report, "amount >= 100");
+    let (code, _, err) = ignore(
+        &project,
+        &report,
+        &[&number.to_string(), "--reason", REASON],
+    );
+    assert_eq!(code, 0, "{err}");
+    let written = fs::read_to_string(ignored_file(&project)).unwrap();
+    project.write("price.py", &PRICE.replace("amount > 100", "amount > 101"));
+    let part = audited(&project, &["price.py", "--lines", "6"]);
+    assert_eq!(part["outdated_ignored"], serde_json::json!([]), "{part}");
+    let whole = audited(&project, &["price.py"]);
+    let outdated = whole["outdated_ignored"].as_array().unwrap();
+    assert_eq!(outdated.len(), 1, "{whole}");
+    assert_eq!(outdated[0]["original"], "amount>100");
+    let (_, text, _) = run(&project, &["audit", "price.py"]);
+    assert!(
+        text.contains("1 entry in .chaos/ignored.json matches nothing"),
+        "{text}"
+    );
+    assert_eq!(
+        fs::read_to_string(ignored_file(&project)).unwrap(),
+        written,
+        "never removed"
+    );
+}
+
+#[test]
+fn an_entry_for_strings_is_not_outdated_when_they_are_off() {
+    let project = Project::priced();
+    project.write(
+        "price.py",
+        &format!("{PRICE}\n\ndef name():\n    return 'cart'\n"),
+    );
+    let report = audited(&project, &["price.py", "--strings"]);
+    let unreached = report["not_reached_mutants"].as_array().unwrap();
+    let string = unreached
+        .iter()
+        .find(|m| m["mutator"] == "string")
+        .expect("a string");
+    let string = string["number"].to_string();
+    let limit = survivor(&report, "amount >= 100").to_string();
+    let (code, _, err) = ignore(&project, &report, &[&string, &limit, "--reason", REASON]);
+    assert_eq!(code, 0, "{err}");
+    let json = audited(&project, &["price.py"]);
+    assert_eq!(json["strings"], false);
+    assert_eq!(json["outdated_ignored"], serde_json::json!([]), "{json}");
+    assert_eq!(json["not_scored"]["ignored"], 1, "{json}");
+    let settings = fs::read_to_string(project.repo.join("chaos.toml")).unwrap();
+    project.write(
+        "chaos.toml",
+        &format!("{settings}mutations_off = [\"boundary\"]\n"),
+    );
+    let json = audited(&project, &["price.py", "--strings"]);
+    assert_eq!(json["outdated_ignored"], serde_json::json!([]), "{json}");
+    assert_eq!(json["not_scored"]["ignored"], 1, "the string: {json}");
+}
+
+#[test]
+fn a_link_out_of_the_project_is_refused_and_nothing_is_written() {
+    use std::os::unix::fs::symlink;
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let number = survivor(&report, "amount >= 100").to_string();
+    let elsewhere = project.base().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    symlink(&elsewhere, project.repo.join(".chaos")).unwrap();
+    let (code, _, err) = ignore(&project, &report, &[&number, "--reason", REASON]);
+    assert_eq!(code, 1);
+    assert!(err.contains(".chaos is a link"), "{err}");
+    assert_eq!(
+        fs::read_dir(&elsewhere).unwrap().count(),
+        0,
+        "nothing outside"
+    );
+    let (code, _, err) = run(&project, &["audit", "price.py"]);
+    assert_eq!(code, 1, "no audit that ignores nothing");
+    assert!(err.contains(".chaos is a link"), "{err}");
+
+    fs::remove_file(project.repo.join(".chaos")).unwrap();
+    fs::create_dir(project.repo.join(".chaos")).unwrap();
+    let outside = elsewhere.join("ignored.json");
+    fs::write(&outside, file_with(&[])).unwrap();
+    symlink(&outside, ignored_file(&project)).unwrap();
+    let (code, _, err) = ignore(&project, &report, &[&number, "--reason", REASON]);
+    assert_eq!(code, 1);
+    assert!(err.contains("ignored.json is a link"), "{err}");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), file_with(&[]));
+    let id = report["run"].as_str().unwrap();
+    for args in [&["audit", "price.py"][..], &["verify", id]] {
+        let (code, _, err) = run(&project, args);
+        assert_eq!(code, 1, "{args:?}");
+        assert!(err.contains("ignored.json is a link"), "{err}");
+    }
+    let names = fs::read_dir(project.repo.join(".chaos")).unwrap().count();
+    assert_eq!(names, 1, "no file is left behind");
+}
+
+#[test]
+fn a_broken_file_stops_the_audit() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let id = report["run"].as_str().unwrap();
+    let good = file_with(&[entry_of(
+        &project,
+        &report,
+        survivor(&report, "amount >= 100"),
+        REASON,
+    )]);
+    for (text, expected) in [
+        ("{".to_string(), "is broken"),
+        ("{\"version\": 2, \"ignored\": []}".to_string(), "version 2"),
+        (
+            "{\"version\": 1, \"ignored\": [], \"more\": 1}".to_string(),
+            "more",
+        ),
+        (good.replace("\"of\"", "\"line\": 3, \"of\""), "line"),
+        (good.replace(REASON, " "), "reason"),
+    ] {
+        project.write(".chaos/ignored.json", &text);
+        for args in [
+            &["audit", "price.py"][..],
+            &["verify", id],
+            &["ignore", id, "1", "--reason", "x"],
+        ] {
+            let (code, out, err) = run(&project, args);
+            assert_eq!((code, out.as_str()), (1, ""), "{args:?} {text}: {err}");
+            assert!(err.contains(".chaos/ignored.json"), "{err}");
+            assert!(err.contains(expected), "{expected}: {err}");
+        }
+        assert_eq!(fs::read_to_string(ignored_file(&project)).unwrap(), text);
+    }
+    fs::remove_file(ignored_file(&project)).unwrap();
+    fs::create_dir(ignored_file(&project)).unwrap();
+    let (code, _, err) = run(&project, &["audit", "price.py"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("is not a file"), "{err}");
 }

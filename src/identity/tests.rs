@@ -408,6 +408,7 @@ fn only_what_is_selected_is_chosen() {
     let lines = |ranges: &[(u32, u32)]| Subset {
         lines: Some(ranges.iter().map(|&(from, to)| from..=to).collect()),
         only: None,
+        ..Default::default()
     };
     assert_eq!(chosen(&Subset::default()), all);
     assert_eq!(chosen(&lines(&[(2, 2)])), on(2));
@@ -420,6 +421,7 @@ fn only_what_is_selected_is_chosen() {
     let mut subset = Subset {
         lines: None,
         only: Some(BTreeSet::from([keys[0].clone(), keys[12].clone()])),
+        ..Default::default()
     };
     assert_eq!(chosen(&subset), [all[0], all[12]]);
     subset.lines = lines(&[(1, 1)]).lines;

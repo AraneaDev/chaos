@@ -4,7 +4,8 @@
 
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::find::{FindError, FindOptions, Found};
-use crate::identity::{Subset, keys};
+use crate::identity::{MutantKey, Split, Subset, keys};
+use crate::ignored::{Entry, IgnoredChange, IgnoredError, load_ignored};
 use crate::mutant::{Mutant, Mutator, Skipped};
 use crate::project::{Language, Location, Project, SetupError, locate, open_project};
 use crate::python::compiler::Compiler;
@@ -17,7 +18,7 @@ use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, Results, test_mutants};
 use crate::typescript::runner::{Runner, find_runner};
 use crate::{python, typescript};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -44,6 +45,7 @@ impl AuditRequest {
         Subset {
             lines: self.lines.clone().map(|range| vec![range]),
             only: None,
+            ..Default::default()
         }
     }
 }
@@ -94,6 +96,8 @@ pub enum AuditError {
     Failed(#[from] Failure),
     #[error("{0}")]
     Run(#[from] RunError),
+    #[error("{0}")]
+    Ignored(#[from] IgnoredError),
     #[error("a step of the audit stopped unexpectedly: {0}")]
     Internal(String),
     #[error("{error}. The copy of your project could not be deleted and is still at {}. Delete it by hand.", .folder.display())]
@@ -146,6 +150,7 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
         source,
         found,
         chosen,
+        ..
     } = read_and_find(
         &location.file,
         language,
@@ -211,6 +216,8 @@ pub(crate) struct Read {
     pub found: Found,
     /// The mutants to test.
     pub chosen: Vec<Mutant>,
+    /// Those that would be tested, but are ignored, with their keys.
+    pub ignored: Vec<(Mutant, MutantKey)>,
 }
 
 /// Reads the file and finds its mutants, the one way both an audit and a list do it. For
@@ -238,11 +245,12 @@ fn read_and_find(
     found
         .skipped
         .retain(|skipped| subset.has_line(skipped.line));
-    let chosen = subset.choose(&source, file, language, &found.mutants)?;
+    let Split { chosen, ignored } = subset.split(&source, file, language, &found.mutants)?;
     Ok(Read {
         source,
         found,
         chosen,
+        ignored,
     })
 }
 
@@ -304,9 +312,18 @@ async fn audit_located(
     if let Some(limit) = request.time_limit {
         settings.time_limit = limit;
     }
+    // A file that cannot be read stops the audit: one that ignores nothing would score more.
+    let ignored = blocking({
+        let root = location.root.clone();
+        move || load_ignored(&root)
+    })
+    .await??;
+    let of_file = ignored.of_file(&shown_name(&location.file, &location.root));
+    let mut subset = request.subset();
+    subset.ignored = of_file.keys().cloned().collect();
     let job = Job {
         user,
-        subset: request.subset(),
+        subset,
         settings: settings.clone(),
         began,
     };
@@ -320,6 +337,17 @@ async fn audit_located(
         left_behind,
     } = job.run(location, stop, progress, notes).await?;
 
+    let ignored_mutants: Vec<IgnoredChange> = (read.ignored.iter())
+        .map(|(mutant, key)| IgnoredChange {
+            number: mutant.id,
+            line: mutant.line,
+            function: mutant.function.clone(),
+            mutator: mutant.mutator,
+            original: mutant.original.clone(),
+            replacement: mutant.replacement.clone(),
+            reason: of_file[key].reason.clone(),
+        })
+        .collect();
     let mut report = Report::build(&Facts {
         file: shown_name(&project.file, &project.root),
         seconds: began.elapsed().as_secs(),
@@ -332,10 +360,20 @@ async fn audit_located(
         mutants: &read.chosen,
         skipped: &read.found.skipped,
         left_out: &left_out,
+        ignored: ignored_mutants,
         results: results.as_ref(),
     });
     report.sandbox_left_behind = left_behind.map(|folder| folder.display().to_string());
     report.notes = notes.clone();
+    let subset = request.subset();
+    let is_whole = subset.lines.is_none() && subset.only.is_none();
+    // Only what the whole file has tells that an entry matches nothing.
+    if is_whole && all_looked_at && !report.partial && !of_file.is_empty() {
+        let (source, file) = (read.source.clone(), project.file.clone());
+        let mutants = read.found.mutants.clone();
+        let made = blocking(move || keys(&source, &file, language, &mutants)).await??;
+        report.outdated_ignored = outdated(&of_file, &made.into_iter().collect(), &settings);
+    }
     let Some(results) = results else {
         // Nothing was tested, so there is nothing to save.
         return Ok(report);
@@ -344,14 +382,17 @@ async fn audit_located(
         report.notes.push(not_saved(&STILL_LOOKING));
         return Ok(report);
     }
-    let subset = request.subset();
-    let is_whole = subset.lines.is_none() && subset.only.is_none();
+    let mut saved = runs::results_of(&read.chosen, &results, &left_out);
+    for change in &report.ignored_mutants {
+        let reason = change.reason.clone();
+        saved.insert(change.number, SavedResult::Ignored { reason });
+    }
     let run = NewRun {
         strings: settings.strings,
         mutations_off: settings.mutations_off,
         partial: report.partial,
         complete: is_whole && !report.partial,
-        results: runs::results_of(&read.chosen, &results, &left_out),
+        results: saved,
         read,
         language,
         root: project.root,
@@ -364,6 +405,23 @@ async fn audit_located(
         Err(error) => report.notes.push(not_saved(&error)),
     }
     Ok(report)
+}
+
+/// The entries that match no change that the file has now. Changes that are not made with these
+/// settings can still be there.
+fn outdated(
+    of_file: &BTreeMap<MutantKey, &Entry>,
+    made: &HashSet<MutantKey>,
+    settings: &Settings,
+) -> Vec<Entry> {
+    let is_made = |mutator: Mutator| {
+        !settings.mutations_off.contains(&mutator)
+            && (settings.strings || mutator != Mutator::String)
+    };
+    let outdated = of_file
+        .iter()
+        .filter(|(key, entry)| is_made(entry.mutator) && !made.contains(*key));
+    outdated.map(|(_, entry)| (*entry).clone()).collect()
 }
 
 /// Why nothing is known about the keys of the mutants.
@@ -692,6 +750,7 @@ mod tests {
                 let subset = Subset {
                     lines: lines.map(|range| vec![range]),
                     only: None,
+                    ..Default::default()
                 };
                 let settings = Settings::default();
                 let read = read_and_find(&file, language, &settings, &subset, &|| false);
@@ -726,6 +785,7 @@ mod tests {
         let subset = Subset {
             lines: Some(vec![line]),
             only: None,
+            ..Default::default()
         };
         let settings = Settings::default();
         let read = read_and_find(&file, Language::Python, &settings, &subset, &|| false);

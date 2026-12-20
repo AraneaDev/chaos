@@ -66,6 +66,8 @@ pub struct Subset {
     /// A mutant belongs to the line that it starts on.
     pub lines: Option<Vec<RangeInclusive<u32>>>,
     pub only: Option<BTreeSet<MutantKey>>,
+    /// Set aside in `.chaos/ignored.json`: never tested, also when the rest selects them.
+    pub ignored: BTreeSet<MutantKey>,
 }
 
 impl Subset {
@@ -81,18 +83,45 @@ impl Subset {
         language: Language,
         mutants: &[Mutant],
     ) -> Result<Vec<Mutant>, AuditError> {
-        let mut is_chosen: Vec<bool> = mutants.iter().map(|m| self.has_line(m.line)).collect();
-        if let Some(only) = &self.only {
-            for (chosen, key) in is_chosen
-                .iter_mut()
-                .zip(keys(source, path, language, mutants)?)
-            {
-                *chosen &= only.contains(&key);
+        Ok(self.split(source, path, language, mutants)?.chosen)
+    }
+
+    /// Those to test, and those that would be but are ignored. `mutants` as for `keys`.
+    pub fn split(
+        &self,
+        source: &str,
+        path: &Path,
+        language: Language,
+        mutants: &[Mutant],
+    ) -> Result<Split, AuditError> {
+        let in_lines = mutants.iter().filter(|m| self.has_line(m.line));
+        if self.only.is_none() && self.ignored.is_empty() {
+            let chosen = in_lines.cloned().collect();
+            let ignored = Vec::new();
+            return Ok(Split { chosen, ignored });
+        }
+        let (mut chosen, mut ignored) = (Vec::new(), Vec::new());
+        for (mutant, key) in mutants.iter().zip(keys(source, path, language, mutants)?) {
+            let only = self.only.as_ref();
+            if !self.has_line(mutant.line) || only.is_some_and(|only| !only.contains(&key)) {
+                continue;
+            }
+            if self.ignored.contains(&key) {
+                ignored.push((mutant.clone(), key));
+            } else {
+                chosen.push(mutant.clone());
             }
         }
-        let chosen = mutants.iter().zip(is_chosen).filter(|(_, chosen)| *chosen);
-        Ok(chosen.map(|(mutant, _)| mutant.clone()).collect())
+        Ok(Split { chosen, ignored })
     }
+}
+
+/// What a `Subset` makes of the mutants of a file.
+#[derive(Debug, Clone, Default)]
+pub struct Split {
+    pub chosen: Vec<Mutant>,
+    /// With their keys.
+    pub ignored: Vec<(Mutant, MutantKey)>,
 }
 
 /// What a file is made of, as far as keys need it.

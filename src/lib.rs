@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod find;
 pub mod identity;
+pub mod ignored;
 pub mod limits;
 pub mod mcp;
 pub mod mutant;

@@ -103,13 +103,27 @@ pub struct SavedMutant {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SavedResult {
-    Killed { test: String },
+    Killed {
+        test: String,
+    },
     TimedOut,
-    Survived { tests_run: usize },
+    Survived {
+        tests_run: usize,
+    },
     NotReached,
-    NotMeasured { reason: String },
-    NotRun { reason: String },
-    CouldNotBeSwitched { reason: String },
+    NotMeasured {
+        reason: String,
+    },
+    NotRun {
+        reason: String,
+    },
+    CouldNotBeSwitched {
+        reason: String,
+    },
+    /// Set aside in `.chaos/ignored.json`, so not tested.
+    Ignored {
+        reason: String,
+    },
 }
 
 impl From<&Outcome> for SavedResult {
@@ -357,6 +371,7 @@ mod tests {
             SavedResult::NotMeasured { reason: "a".into() },
             SavedResult::NotRun { reason: "b".into() },
             SavedResult::CouldNotBeSwitched { reason: "c".into() },
+            SavedResult::Ignored { reason: "d".into() },
         ];
         let mutants = results.into_iter().zip(1..).map(|(result, number)| {
             let key = MutantKey {
@@ -366,7 +381,7 @@ mod tests {
                 original: "\"a b\"+c".into(),
                 replacement: "\"a b\"-c".into(),
                 occurrence: number,
-                of: 7,
+                of: 8,
             };
             SavedMutant {
                 number,

@@ -367,24 +367,7 @@ pub(crate) fn locate_with(
 ) -> Result<Location, SetupError> {
     let (real, language) = real_source_file(file)?;
     let allowed = allowed_folders(user);
-    let boundary = widest_around(&allowed, &real).ok_or_else(|| {
-        if user.allowed_folders.is_empty() {
-            SetupError::NoAllowedFolder {
-                file: real.clone(),
-                config: crate::config::user_config_path()
-                    .map_or_else(|| USER_FILE.to_string(), |p| p.display().to_string()),
-            }
-        } else {
-            SetupError::OutsideAllowed {
-                file: real.clone(),
-                allowed: allowed
-                    .iter()
-                    .map(|f| f.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            }
-        }
-    })?;
+    let boundary = boundary_of(&allowed, &real, user)?;
     let file_dir = real.parent().unwrap_or(&real);
     let mut notes = vec![];
     let git =
@@ -491,6 +474,37 @@ fn allowed_folders(user: &UserSettings) -> Vec<PathBuf> {
         .filter_map(|folder| folder.canonicalize().ok())
         .filter(|folder| folder.is_dir())
         .collect()
+}
+
+/// Fails when Chaos may not use `real`, a real path, by the user's own settings.
+pub(crate) fn check_allowed(real: &Path, user: &UserSettings) -> Result<(), SetupError> {
+    boundary_of(&allowed_folders(user), real, user).map(|_| ())
+}
+
+/// The widest of `allowed` that holds `real`, or why there is none.
+fn boundary_of<'a>(
+    allowed: &'a [PathBuf],
+    real: &Path,
+    user: &UserSettings,
+) -> Result<&'a PathBuf, SetupError> {
+    widest_around(allowed, real).ok_or_else(|| {
+        if user.allowed_folders.is_empty() {
+            SetupError::NoAllowedFolder {
+                file: real.to_path_buf(),
+                config: crate::config::user_config_path()
+                    .map_or_else(|| USER_FILE.to_string(), |p| p.display().to_string()),
+            }
+        } else {
+            SetupError::OutsideAllowed {
+                file: real.to_path_buf(),
+                allowed: allowed
+                    .iter()
+                    .map(|f| f.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }
+        }
+    })
 }
 
 /// The widest of the allowed folders that holds `path`. It bounds a search, so adding a

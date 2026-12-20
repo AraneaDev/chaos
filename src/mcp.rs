@@ -1,11 +1,13 @@
-//! `chaos mcp`: the audit and the check of a run as MCP tools over stdin and stdout.
+//! `chaos mcp`: the audit, the check of a run and ignoring changes as MCP tools over stdin and
+//! stdout.
 //!
 //! stdout belongs to the protocol. At the start it is moved to a private descriptor and
 //! descriptor 1 is pointed at stderr, so a stray `println!`, a library or a process that
 //! inherits it can never put a line in the middle of the conversation.
 
-use crate::audit::{AuditError, AuditRequest, audit, line_range, time_limit};
+use crate::audit::{AuditError, AuditRequest, audit, blocking, line_range, time_limit};
 use crate::config::UserSettings;
+use crate::ignored::{IgnoreReport, ignore, unignore};
 use crate::report::{Report, Shown};
 use crate::runs::RunId;
 use crate::schedule::Progress;
@@ -30,9 +32,12 @@ use tokio_util::sync::CancellationToken;
 
 const AUDIT: &str = "audit";
 const VERIFY: &str = "verify";
-const AUDIT_DESCRIPTION: &str = "Mutation testing for one Python, TypeScript or JavaScript file. Makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off).";
+const IGNORE: &str = "ignore";
+const AUDIT_DESCRIPTION: &str = "Mutation testing for one Python, TypeScript or JavaScript file. Makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Changes set aside with the ignore tool are not tested and are counted as ignored. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off).";
 
 const VERIFY_DESCRIPTION: &str = "Checks a run of `audit` again, after you have added or changed tests. Give it the \"runId\" from the first line of that audit. It runs the project's tests only for the changes which survived or were not reached in that run, also those that the report did not show, so it is faster than another audit. Each change is then in one list. Now caught means the tests notice it now. Still missed means it was tested again and no test notices it. Gone means its code has changed, so it was not tested and that says nothing about the tests. Unknown means it has no result, with the reason. Each change keeps its number of that run. The run stays as it is, so you can do this again after more tests.";
+
+const IGNORE_DESCRIPTION: &str = "Sets changes of a run of `audit` aside for good, with a reason, so that later audits do not test them and do not score them. Use it only for a change that no test can or should notice, such as a limit that the caller never reaches, and say why in \"reason\". Give the \"runId\" and the numbers of the changes in \"mutants\". Only a change that survived or was not reached can be ignored, and with one that cannot, nothing is written. They are written to .chaos/ignored.json in the project, which is meant to be committed. Every audit counts the ignored changes and lists them with their reasons, and names an entry that matches nothing any more. With \"remove\": true instead of a reason, the changes come back.";
 
 /// How far the work is, for whoever has asked for it.
 type OnProgress = Box<dyn Fn(Progress) + Send + Sync>;
@@ -114,6 +119,52 @@ impl VerifyInput {
     }
 }
 
+/// What a client may send to the `ignore` tool.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct IgnoreInput {
+    /// The id of the run: `run` in the result of `audit`.
+    #[schemars(with = "String")]
+    run_id: RunId,
+    /// The numbers of the changes in that run, as `numbers` and `number` in its result give them.
+    mutants: Vec<u32>,
+    /// Why no test needs to notice these changes: one line of at most 500 characters. Either this
+    /// or `remove`.
+    reason: Option<String>,
+    /// True brings the changes back, so that they are tested again. Either this or `reason`.
+    remove: Option<bool>,
+}
+
+/// A run, the numbers of its changes, and the reason, which is `None` to bring them back.
+type Ignoring = (RunId, Vec<u32>, Option<String>);
+
+impl IgnoreInput {
+    fn wanted(self) -> Result<Ignoring, String> {
+        if self.mutants.is_empty() {
+            return Err("`mutants` needs the number of at least one change".to_string());
+        }
+        let reason = match (self.reason, self.remove) {
+            (Some(reason), None) => Some(reason),
+            (None, Some(true)) => None,
+            (None, Some(false)) => {
+                return Err(
+                    "`remove` can only be true. Give `reason` to ignore the changes.".to_string(),
+                );
+            }
+            (Some(_), Some(_)) => {
+                return Err("give either `reason` or `remove`, not both".to_string());
+            }
+            (None, None) => {
+                return Err(
+                    "give `reason` to ignore the changes, or `remove`: true to bring them back"
+                        .to_string(),
+                );
+            }
+        };
+        Ok((self.run_id, self.mutants, reason))
+    }
+}
+
 #[derive(Clone)]
 struct Chaos {
     user: Arc<UserSettings>,
@@ -144,8 +195,11 @@ impl ServerHandler for Chaos {
         let verify = tool(VERIFY, VERIFY_DESCRIPTION)
             .with_input_schema::<VerifyInput>()
             .with_output_schema::<VerifyReport>();
+        let ignore = tool(IGNORE, IGNORE_DESCRIPTION)
+            .with_input_schema::<IgnoreInput>()
+            .with_output_schema::<IgnoreReport>();
         Ok(ListToolsResult {
-            tools: vec![audit, verify],
+            tools: vec![audit, verify, ignore],
             ..Default::default()
         })
     }
@@ -158,7 +212,7 @@ impl ServerHandler for Chaos {
         let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
         let result = match request.name.as_ref() {
             AUDIT => {
-                let input = parse_input::<AuditInput>(arguments, ("file", "x"));
+                let input = parse_input::<AuditInput>(arguments, &[("file", "x".into())]);
                 match input.and_then(AuditInput::request) {
                     Ok(request) => {
                         let work = async move |user: Arc<UserSettings>, stop, progress| {
@@ -170,11 +224,29 @@ impl ServerHandler for Chaos {
                 }
             }
             VERIFY => {
-                let input = parse_input::<VerifyInput>(arguments, ("runId", "000000"));
+                let input = parse_input::<VerifyInput>(arguments, &[("runId", "000000".into())]);
                 match input.and_then(VerifyInput::limited) {
                     Ok((run, limit)) => {
                         let work = async move |user: Arc<UserSettings>, stop, progress| {
                             verify(&run, limit, &user, stop, progress).await
+                        };
+                        self.run(context, work).await
+                    }
+                    Err(message) => failure(message),
+                }
+            }
+            IGNORE => {
+                let required = [("runId", "000000".into()), ("mutants", vec![1].into())];
+                let input = parse_input::<IgnoreInput>(arguments, &required);
+                match input.and_then(IgnoreInput::wanted) {
+                    Ok((run, numbers, reason)) => {
+                        // In the turn of an audit, so no audit reads the file while it is written.
+                        let work = async move |user: Arc<UserSettings>, _, _| {
+                            blocking(move || match reason {
+                                Some(reason) => ignore(&run, &numbers, &reason, &user),
+                                None => unignore(&run, &numbers, &user),
+                            })
+                            .await?
                         };
                         self.run(context, work).await
                     }
@@ -310,11 +382,11 @@ fn panic_once_for_tests() {
 }
 
 /// Reads the input. A wrong value is reported with the name of its field, which serde does
-/// not do for a value of the wrong type. `required` is the field that has to be there, with a
-/// value that is valid.
+/// not do for a value of the wrong type. `required` are the fields that have to be there, each
+/// with a value that is valid.
 fn parse_input<T: DeserializeOwned>(
     arguments: serde_json::Value,
-    required: (&str, &str),
+    required: &[(&str, serde_json::Value)],
 ) -> Result<T, String> {
     let error = match serde_json::from_value::<T>(arguments.clone()) {
         Ok(input) => return Ok(input),
@@ -322,9 +394,11 @@ fn parse_input<T: DeserializeOwned>(
     };
     if let Some(fields) = arguments.as_object() {
         for (name, value) in fields {
-            // Alone with the required one, so that only this field can be the problem.
-            let (required, valid) = required;
-            let mut alone = serde_json::Map::from_iter([(required.to_string(), valid.into())]);
+            // Alone with the required ones, so that only this field can be the problem.
+            let valid = required
+                .iter()
+                .map(|(name, valid)| (name.to_string(), valid.clone()));
+            let mut alone = serde_json::Map::from_iter(valid);
             alone.insert(name.clone(), value.clone());
             if let Err(culprit) = serde_json::from_value::<T>(alone.into()) {
                 let culprit = culprit.to_string();

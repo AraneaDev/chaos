@@ -330,6 +330,7 @@ fn a_mutant_that_spans_lines_belongs_to_the_range_of_its_first_line() {
         let subset = Subset {
             lines: Some(vec![lines]),
             only: None,
+            ..Default::default()
         };
         let chosen = subset.choose(
             source,

@@ -3,6 +3,7 @@
 //! Both forms come from the same `Report`, so they never disagree about a number.
 
 use crate::audit::Listing;
+use crate::ignored::{Entry, FILE, IgnoredChange};
 use crate::mutant::{Mutant, Mutator, Outcome, RAISES, Skipped};
 use crate::project::Language;
 use crate::python::instrument::{LeftOut, NOT_VALID};
@@ -276,6 +277,13 @@ pub struct Report {
     /// The mutants no test reaches, by line. One entry for each of `not_reached`. They are
     /// not in the text, which only counts them.
     pub not_reached_mutants: Vec<Unreached>,
+    /// The changes that `.chaos/ignored.json` sets aside, which were not tested. One for each of
+    /// `not_scored.ignored`.
+    pub ignored_mutants: Vec<IgnoredChange>,
+    /// Entries of `.chaos/ignored.json` for this file that match no change in it any more. Only
+    /// known after an audit of the whole file that did not stop early. They stay in the file
+    /// until you remove them.
+    pub outdated_ignored: Vec<Entry>,
     /// Set when the copy of the project could not be deleted: where it is still.
     pub sandbox_left_behind: Option<String>,
     /// What you should know about the project and its tests, such as a folder that is not copied,
@@ -292,6 +300,8 @@ pub struct LineRange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct NotScored {
     pub total: usize,
+    /// Set aside in `.chaos/ignored.json`, each with its reason in `ignored_mutants`.
+    pub ignored: usize,
     /// Places Chaos found and could not write a switch for.
     pub could_not_be_switched: usize,
     /// Nothing certain can be said, for example because a test file fails before it loads the
@@ -363,6 +373,8 @@ pub struct Facts<'a> {
     pub mutants: &'a [Mutant],
     pub skipped: &'a [Skipped],
     pub left_out: &'a [LeftOut],
+    /// Not tested, because they are set aside.
+    pub ignored: Vec<IgnoredChange>,
     /// `None` when there was nothing to test, so no test ran.
     pub results: Option<&'a Results>,
 }
@@ -421,7 +433,8 @@ impl Report {
                 .sum()
         };
         let not_scored = NotScored {
-            total: reasons.iter().map(|r| r.count).sum(),
+            total: reasons.iter().map(|r| r.count).sum::<usize>() + facts.ignored.len(),
+            ignored: facts.ignored.len(),
             could_not_be_switched: of_kind(SWITCH),
             not_measured: of_kind(NOT_MEASURED),
             not_run: of_kind(NOT_RUN),
@@ -448,7 +461,7 @@ impl Report {
             run: None,
             file: facts.file.clone(),
             score: score(&all),
-            mutants: outcomes.len() + facts.skipped.len(),
+            mutants: outcomes.len() + facts.skipped.len() + facts.ignored.len(),
             seconds: facts.seconds,
             killed,
             timed_out,
@@ -472,6 +485,8 @@ impl Report {
             survivors,
             survivors_hidden,
             not_reached_mutants,
+            ignored_mutants: facts.ignored.clone(),
+            outdated_ignored: Vec::new(),
             sandbox_left_behind: None,
             notes: vec![],
         }
@@ -502,6 +517,19 @@ impl Report {
             self.killed, self.timed_out, self.survived, self.not_reached
         );
         self.not_scored_lines(&mut out);
+        let outdated = self.outdated_ignored.len();
+        if outdated > 0 {
+            let (entries, match_, stay) = if outdated == 1 {
+                ("entry", "matches", "stays")
+            } else {
+                ("entries", "match", "stay")
+            };
+            let _ = writeln!(
+                out,
+                "{outdated} {entries} in {FILE} {match_} nothing in this file any more, and {stay} there until you remove {}.",
+                if outdated == 1 { "it" } else { "them" }
+            );
+        }
         if self.test_files_used > 0 || self.test_files_left_out > 0 {
             let _ = write!(out, "Used {}.", files(self.test_files_used));
             if self.test_files_left_out > 0 {
@@ -534,6 +562,7 @@ impl Report {
             return;
         }
         let parts: Vec<String> = [
+            (n.ignored, "ignored"),
             (n.could_not_be_switched, SWITCH),
             (n.not_measured, NOT_MEASURED),
             (n.not_run, NOT_RUN),
@@ -1055,6 +1084,7 @@ mod tests {
             max_survivors: 2,
             mutants: &mutants,
             skipped: &[],
+            ignored: Vec::new(),
             left_out: &left_out,
             results: None,
         });
@@ -1174,6 +1204,7 @@ mod tests {
             not_reached: 2,
             not_scored: NotScored {
                 total: 7,
+                ignored: 0,
                 could_not_be_switched: 7,
                 not_measured: 0,
                 not_run: 0,
@@ -1205,9 +1236,41 @@ mod tests {
             )],
             survivors_hidden: 9,
             not_reached_mutants: Vec::new(),
+            ignored_mutants: Vec::new(),
+            outdated_ignored: Vec::new(),
             sandbox_left_behind: None,
             notes: vec![],
         }
+    }
+
+    #[test]
+    fn ignored_changes_and_outdated_entries_are_counted_in_the_text() {
+        let mut report = full();
+        report.not_scored.ignored = 2;
+        report.not_scored.total = 9;
+        let text = report.text();
+        assert!(
+            text.contains("\n9 not scored: 2 ignored, 7 could not be switched. "),
+            "{text}"
+        );
+        assert!(!text.contains("ignored.json"), "{text}");
+        let entry = Entry {
+            file: "src/pricing.py".into(),
+            function: "f".into(),
+            statement: "x".into(),
+            mutator: Mutator::Boundary,
+            original: "a".into(),
+            replacement: "b".into(),
+            occurrence: 1,
+            of: 1,
+            reason: "why".into(),
+        };
+        report.outdated_ignored = vec![entry.clone()];
+        let one = "1 entry in .chaos/ignored.json matches nothing in this file any more, and stays there until you remove it.\n";
+        assert!(report.text().contains(one), "{}", report.text());
+        report.outdated_ignored = vec![entry.clone(), entry];
+        let two = "2 entries in .chaos/ignored.json match nothing in this file any more, and stay there until you remove them.\n";
+        assert!(report.text().contains(two), "{}", report.text());
     }
 
     #[test]
@@ -1493,6 +1556,7 @@ Survived, worst first (10 of 10 places):
             max_survivors: 2,
             mutants: &mutants,
             skipped: &skipped,
+            ignored: Vec::new(),
             left_out: &left_out,
             results: Some(&results),
         });
@@ -1520,6 +1584,7 @@ Survived, worst first (10 of 10 places):
             max_survivors,
             mutants: &found.mutants,
             skipped: &found.skipped,
+            ignored: Vec::new(),
             left_out: &[],
             results: Some(&Results {
                 outcomes,
@@ -1656,6 +1721,7 @@ Survived, worst first (10 of 10 places):
             max_survivors: 5,
             mutants: &mutants,
             skipped: &[],
+            ignored: Vec::new(),
             left_out: &[],
             results: Some(&results),
         });
@@ -1719,6 +1785,7 @@ Survived, worst first (10 of 10 places):
             max_survivors: 20,
             mutants: &found.mutants,
             skipped: &[],
+            ignored: Vec::new(),
             left_out: &[],
             results: Some(&results),
         });

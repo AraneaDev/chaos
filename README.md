@@ -22,6 +22,8 @@ Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScr
 chaos audit <file> [--lines 10-40] [--strings | --no-strings] [--max-survivors N] [--time-limit SECONDS] [--json]
 chaos audit <file> --list [--lines 10-40] [--strings | --no-strings] [--json]
 chaos verify <run> [--time-limit SECONDS] [--json]
+chaos ignore <run> <number>... --reason TEXT
+chaos ignore <run> <number>... --remove
 ```
 
 - `--lines 10-40` only changes code on those lines. `--lines 12` is one line.
@@ -66,6 +68,31 @@ After you have added tests, `chaos verify 7f3a2c` tests again every change that 
 
 `verify` uses the `strings` and `mutations_off` of the run, and `chaos.toml` for the rest, such as the tests and the time limit. So it makes the changes that the run made, also when `strings` or `mutations_off` in `chaos.toml` changed since. It saves no run of its own and leaves the one it checked as it is, so you can run it again after more tests. When the tests fail without any change, it stops with the same message as an audit.
 
+Some changes no test can or should notice, such as a limit that the caller never reaches. `chaos ignore 7f3a2c 12 --reason "A total of exactly 100 cannot occur: the caller refuses it."` sets change #12 of that run aside for good. Only a change that survived or was not reached can be ignored. The reason is one line of at most 500 characters. With a number that the run does not have, or one that was caught, nothing is written. The same change again gets the new reason, and `--remove` brings it back.
+
+The changes are written to `.chaos/ignored.json` in the project folder, the one with `chaos.toml`. It is meant to be committed, and it is the only file in your project that Chaos writes, and only through `ignore`. An entry names the file, the function, the statement without its layout, the kind of change, the change itself, which of equal changes in that function it is, and the reason:
+
+```json
+{
+  "version": 1,
+  "ignored": [
+    {
+      "file": "src/pricing.py",
+      "function": "apply_discount",
+      "statement": "if total>100:",
+      "mutator": "boundary",
+      "original": "total>100",
+      "replacement": "total>=100",
+      "occurrence": 1,
+      "of": 1,
+      "reason": "A total of exactly 100 cannot occur: the caller refuses it."
+    }
+  ]
+}
+```
+
+So moving or reformatting the code keeps the entry, and changing the statement brings the change back. When one of two equal changes in a function goes, nobody knows which one is left, so the one that is left is tested again. An ignored change is not tested and not scored, and every audit counts the ignored changes, with each one and its reason in the JSON. `verify` does not test a change that is ignored by then either. An entry that matches nothing in the file any more is named after an audit of the whole file that did not stop early, and stays in the file until you remove it: Chaos never removes one by itself. A change of a kind that is switched off, or a string change while strings are off, is not made, so its entry is not called outdated. `.chaos` and the file must be a real folder and a real file in the project, never a link. A file that cannot be read, has another version or an unknown field stops the audit and `verify` with a message, rather than ignoring nothing.
+
 This is what each outcome means:
 
 | Outcome | Meaning | Score |
@@ -77,8 +104,9 @@ This is what each outcome means:
 | not measured | Nothing certain can be said, for example because a test file fails before it loads your file | not counted |
 | not run | There was no time or memory left for it | not counted |
 | could not be switched | Chaos cannot put the change in the file, see below for such places | not counted |
+| ignored | Set aside with `chaos ignore`, with a reason | not counted |
 
-The score is caught divided by caught plus missed, rounded down, so 100 means nothing was missed. It counts every change by itself, also where the report shows several as one entry. Caught is killed plus timed out. Missed is survived plus not reached by any test. Mutants that could not be switched, were not measured or were not run are not scored, and the report counts them. A file with nothing to score has no score. A file that no test loads scores 0 and the report says so. A project without any test file gets a message and no report, since nothing can be said about its tests. `--list` works there too.
+The score is caught divided by caught plus missed, rounded down, so 100 means nothing was missed. It counts every change by itself, also where the report shows several as one entry. Caught is killed plus timed out. Missed is survived plus not reached by any test. Mutants that could not be switched, were not measured, were not run or are ignored are not scored, and the report counts them. A file with nothing to score has no score. A file that no test loads scores 0 and the report says so. A project without any test file gets a message and no report, since nothing can be said about its tests. `--list` works there too.
 
 The report only claims what was measured. The line under a place says what no test notices, and not that nothing is checked there: the tests may well catch the other changes at that place. When some test files were not tried, it says how many instead of saying "not reached by any test". When the time limit stops the audit, the report is marked partial and the score covers only what ran.
 
@@ -98,7 +126,7 @@ Other clients take the same command in their config:
 
 The server runs in the folder your client starts it in, and a relative `file` is resolved from there. The allowed folders are the same as for `chaos audit`: without `allowed_folders` in your settings file, only the git root of that folder, or the folder itself outside git.
 
-There are two tools, `audit` and `verify`. The inputs of `audit` use the same limits as the command line:
+There are three tools, `audit`, `verify` and `ignore`. The inputs of `audit` use the same limits as the command line:
 
 | Input | Meaning |
 |---|---|
@@ -109,6 +137,8 @@ There are two tools, `audit` and `verify`. The inputs of `audit` use the same li
 | `timeLimit` | Seconds for the whole audit, 1 to 86400. |
 
 `verify` takes `runId`, the id from the first line of the audit, and optionally `timeLimit`.
+
+`ignore` takes `runId`, the numbers of the changes in `mutants`, and either `reason` or `remove: true`. It waits for its turn like an audit, so an audit never reads `.chaos/ignored.json` while it is written.
 
 Inputs that are left out come from the project's `chaos.toml`, else the defaults: no string changes, 20 places with survivors, 900 seconds. Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
 

@@ -1,8 +1,9 @@
 //! The command line: reads the arguments, shows progress and prints the report. The work
-//! itself is in `audit.rs` and `verify.rs`.
+//! itself is in `audit.rs`, `verify.rs` and `ignored.rs`.
 
 use crate::audit::{AuditError, AuditRequest, audit, line_range, list, time_limit};
 use crate::config::{UserSettings, load_user_settings};
+use crate::ignored::{ignore, unignore};
 use crate::report::{Shown, list_json, list_text};
 use crate::runs::RunId;
 use crate::schedule::Progress;
@@ -34,6 +35,8 @@ enum Command {
     Audit(AuditArgs),
     /// Test again what an earlier audit had missed, after you have added tests
     Verify(VerifyArgs),
+    /// Set changes of a run aside for good, with a reason, in .chaos/ignored.json
+    Ignore(IgnoreArgs),
     /// Serve the same as MCP tools over stdin and stdout
     Mcp,
 }
@@ -75,6 +78,22 @@ struct VerifyArgs {
     /// Print the result as JSON
     #[arg(long)]
     json: bool,
+}
+
+#[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("what").required(true).args(["reason", "remove"])))]
+struct IgnoreArgs {
+    /// The id of the run, from the first line of the audit
+    run: RunId,
+    /// The numbers of the changes, as `#12` in the audit shows them
+    #[arg(required = true)]
+    numbers: Vec<u32>,
+    /// Why no test needs to notice these changes, in one line
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
+    /// Bring the changes back, so that they are tested again
+    #[arg(long)]
+    remove: bool,
 }
 
 fn parse_lines(text: &str) -> Result<RangeInclusive<u32>, String> {
@@ -121,6 +140,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 match cli.command {
                     Command::Audit(args) => run_audit(args, &user).await,
                     Command::Verify(args) => run_verify(args, &user).await,
+                    Command::Ignore(args) => run_ignore(args, &user).await,
                     Command::Mcp => run_mcp(user).await,
                 }
             });
@@ -166,6 +186,14 @@ async fn run_audit(args: AuditArgs, user: &UserSettings) -> ExitCode {
 async fn run_verify(args: VerifyArgs, user: &UserSettings) -> ExitCode {
     run_and_print(args.json, async |stop, progress| {
         verify(&args.run, args.time_limit, user, stop, progress).await
+    })
+    .await
+}
+
+async fn run_ignore(args: IgnoreArgs, user: &UserSettings) -> ExitCode {
+    run_and_print(false, async |_, _| match &args.reason {
+        Some(reason) => ignore(&args.run, &args.numbers, reason, user),
+        None => unignore(&args.run, &args.numbers, user),
     })
     .await
 }

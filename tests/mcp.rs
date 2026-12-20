@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const TOOL_DESCRIPTION: &str = "Mutation testing for one Python, TypeScript or JavaScript file. Makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off).";
+const TOOL_DESCRIPTION: &str = "Mutation testing for one Python, TypeScript or JavaScript file. Makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Changes set aside with the ignore tool are not tested and are counted as ignored. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off).";
 
 #[derive(Clone, Default)]
 struct Notices(Arc<Mutex<Vec<ProgressNotificationParam>>>);
@@ -205,7 +205,7 @@ async fn lists_the_tools_with_their_schemas() {
     let project = Project::priced();
     let server = Server::start(&project).await;
     let tools = server.client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 2);
+    assert_eq!(tools.len(), 3);
     let tool = serde_json::to_value(&tools[0]).unwrap();
     assert_eq!(tool["name"], "audit");
     assert_eq!(tool["description"], TOOL_DESCRIPTION);
@@ -242,6 +242,109 @@ async fn lists_the_tools_with_their_schemas() {
     ] {
         assert!(output[name].is_object(), "{name}: {tool}");
     }
+
+    let tool = serde_json::to_value(&tools[2]).unwrap();
+    assert_eq!(tool["name"], "ignore");
+    let description = tool["description"].as_str().unwrap();
+    assert!(description.contains(".chaos/ignored.json"), "{description}");
+    let input = &tool["inputSchema"];
+    assert_eq!(input["required"], json!(["runId", "mutants"]));
+    assert_eq!(input["additionalProperties"], json!(false));
+    let properties = input["properties"].as_object().unwrap();
+    let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["mutants", "reason", "remove", "runId"]);
+    let output = &tool["outputSchema"]["properties"];
+    for name in ["file", "changes"] {
+        assert!(output[name].is_object(), "{name}: {tool}");
+    }
+}
+
+fn ignore_call(arguments_value: Value) -> CallToolRequestParams {
+    CallToolRequestParams::new("ignore").with_arguments(arguments(arguments_value))
+}
+
+/// An audit never reads the ignore file while it is written: `ignore` waits for its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ignore_waits_for_the_audit_before_it() {
+    let project = Project::priced();
+    let server = Server::start(&project).await;
+    let first = call(&server, json!({"file": "price.py"})).await;
+    let data = &first["structuredContent"];
+    let run = data["run"].as_str().unwrap();
+    let survivors = data["survivors"].as_array().unwrap();
+    let limit = survivors
+        .iter()
+        .find(|s| s["mutator"] == "boundary")
+        .unwrap();
+    let number = limit["numbers"][0].as_u64().unwrap();
+
+    delay_first_probe(&project, 3);
+    let started = project.base().join("probe-started");
+    let reason = "Exactly 100 never comes in.";
+    let (audit, ignored) = tokio::join!(
+        async {
+            let result = call(&server, json!({"file": "price.py"})).await;
+            (result, Instant::now())
+        },
+        async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let input = json!({"runId": run, "mutants": [number], "reason": reason});
+            let result = call_with(&server, ignore_call(input)).await;
+            (result, Instant::now())
+        }
+    );
+    assert_eq!(audit.0["isError"], json!(false), "{}", audit.0);
+    assert_eq!(ignored.0["isError"], json!(false), "{}", ignored.0);
+    assert!(ignored.1 > audit.1, "ignore answered while the audit ran");
+    assert_eq!(audit.0["structuredContent"]["not_scored"]["ignored"], 0);
+    let data = &ignored.0["structuredContent"];
+    let file = project.repo.join(".chaos/ignored.json");
+    assert_eq!(data["file"], file.display().to_string());
+    assert_eq!(data["changes"][0]["number"], number);
+    assert_eq!(data["changes"][0]["reason"], reason);
+    assert!(text_of(&ignored.0).contains(reason));
+    let again = call(&server, json!({"file": "price.py"})).await;
+    assert_eq!(
+        again["structuredContent"]["not_scored"]["ignored"], 1,
+        "{again}"
+    );
+
+    let wrong = [
+        (json!({"runId": run, "mutants": [number]}), "reason"),
+        (
+            json!({"runId": run, "mutants": [number], "reason": reason, "remove": true}),
+            "reason",
+        ),
+        (
+            json!({"runId": run, "mutants": [number], "remove": false}),
+            "remove",
+        ),
+        (
+            json!({"runId": run, "mutants": [], "remove": true}),
+            "mutants",
+        ),
+        (
+            json!({"runId": run, "mutants": ["x"], "remove": true}),
+            "mutants",
+        ),
+        (
+            json!({"runId": run, "mutants": [number], "why": reason}),
+            "why",
+        ),
+    ];
+    for (input, expected) in wrong {
+        let result = call_with(&server, ignore_call(input.clone())).await;
+        assert_eq!(result["isError"], json!(true), "{input}: {result}");
+        assert!(text_of(&result).contains(expected), "{input}: {result}");
+    }
+    let input = json!({"runId": run, "mutants": [number], "remove": true});
+    let result = call_with(&server, ignore_call(input)).await;
+    assert_eq!(result["isError"], json!(false), "{result}");
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(written, "{\n  \"version\": 1,\n  \"ignored\": []\n}\n");
 }
 
 /// The run of an audit of `price.py`, with the tests as they are.
