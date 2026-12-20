@@ -471,3 +471,33 @@ fn a_regexp_for_a_transformer_stays_one() {
     assert_eq!(json["test_files_used"], 1, "{json}");
     assert!(json["killed"].as_u64() > Some(0), "{json}");
 }
+
+#[test]
+fn the_own_order_and_filter_of_a_project_are_named() {
+    let files = [
+        ("tests/a.test.ts", ADDS),
+        (
+            "jest.config.js",
+            "module.exports = { testSequencer: './order.js' };",
+        ),
+        (
+            "order.js",
+            "const { default: Sequencer } = require('@jest/test-sequencer');
+             module.exports = class extends Sequencer {};",
+        ),
+        (
+            "only.js",
+            "module.exports = async (files) => ({ filtered: files });",
+        ),
+        (
+            "package.json",
+            r#"{"name": "p", "scripts": {"test": "jest --filter=./only.js"}}"#,
+        ),
+    ];
+    let json = World::new(&files).audit();
+    let notes = json["notes"].to_string();
+    assert!(notes.contains("testSequencer order.js"), "{notes}");
+    assert!(notes.contains("filter only.js"), "{notes}");
+    let json = World::new(&files[..1]).audit();
+    assert_eq!(json["notes"], serde_json::json!([]));
+}

@@ -214,10 +214,9 @@ function nameAll(configs) {
   return longer.map((name, at) => (isDouble(name, longer) ? `${name} (${at + 1})` : name));
 }
 
-const isPlainRunner = (file) => {
-  const own = createRequire(installed.core).resolve("jest-runner");
-  return realpathSync(file) === realpathSync(own);
-};
+const isOwn = (file, name) =>
+  realpathSync(file) === realpathSync(createRequire(installed.core).resolve(name));
+const isPlainRunner = (file) => isOwn(file, "jest-runner");
 
 // Whether Chaos knows how this project runs its tests: with the runner of jest or one that
 // extends it, and with jest-circus.
@@ -579,6 +578,16 @@ async function list({ files: asked }) {
   const notes = [...left].map(([what, count]) => {
     return `${count} test file${count === 1 ? "" : "s"}${what}, which Chaos does not know.`;
   });
+  const { filter, testSequencer } = globalConfig;
+  if (!isOwn(testSequencer, "@jest/test-sequencer")) {
+    notes.push(
+      `The testSequencer ${testSequencer} is not used. Chaos runs each test file in a process of ` +
+      "its own, so files that it would leave out ran too.",
+    );
+  }
+  if (filter) {
+    notes.push(`The filter ${filter} is not used, so test files that it would leave out ran too.`);
+  }
   // Each can be a folder too.
   const isIn = (file, one) => file === one || file.startsWith(one + path.sep);
   const isAsked = (file) => !asked || asked.some((one) => isIn(file, one));
