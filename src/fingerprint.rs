@@ -325,8 +325,7 @@ impl Print {
         if let Ok(text) = fs::read_link(path) {
             self.field(text.as_os_str().as_bytes());
             let real = path.canonicalize().ok()?;
-            let installed = real.iter().any(|part| part == "node_modules");
-            if !real.starts_with(copy_root) && !installed {
+            if !real.starts_with(copy_root) && !installed(&real) {
                 return None;
             }
         }
@@ -452,6 +451,24 @@ fn sorted(folder: &Path) -> Option<Vec<(OsString, PathBuf)>> {
     }
     entries.sort();
     Some(entries)
+}
+
+/// A package that sits directly in a `node_modules` folder, in a scope there, or in the store of
+/// pnpm, as a package manager puts it. A folder that only lies somewhere below one is not.
+fn installed(real: &Path) -> bool {
+    if real.iter().any(|part| part == ".pnpm") {
+        return true;
+    }
+    let mut parent = real.parent();
+    if parent
+        .and_then(Path::file_name)
+        .is_some_and(|name| name.as_bytes().starts_with(b"@"))
+    {
+        parent = parent.and_then(Path::parent);
+    }
+    parent
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "node_modules")
 }
 
 /// False for an editable install of a folder outside the copy, whose code can change without

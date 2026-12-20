@@ -287,6 +287,30 @@ fn a_node_package_outside_the_copy_is_not_seen() {
 }
 
 #[test]
+fn a_package_is_installed_only_directly_in_node_modules_or_the_pnpm_store() {
+    let folder = Folder::new();
+    folder.write("package.json", "{}");
+    let modules = folder.root.join("node_modules");
+    fs::create_dir_all(&modules).unwrap();
+    let shared = folder.root.with_file_name("shared");
+    let place = |rel: &str| {
+        let path = shared.join(rel);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("package.json"), r#"{"version": "1.0.0"}"#).unwrap();
+        path
+    };
+    // Directly in a `node_modules`, in a scope there, and in the store of pnpm.
+    symlink(place("node_modules/a"), modules.join("a")).unwrap();
+    fs::create_dir_all(modules.join("@scope")).unwrap();
+    symlink(place("node_modules/@scope/b"), modules.join("@scope/b")).unwrap();
+    symlink(place("store/.pnpm/c@1.0.0/c"), modules.join("c")).unwrap();
+    assert!(folder.files(true).is_some());
+    // A `file:` dependency that only happens to sit below a folder of that name.
+    symlink(place("node_modules/tools/lib"), modules.join("lib")).unwrap();
+    assert_eq!(folder.files(true), None);
+}
+
+#[test]
 fn python_loads_code_only_from_where_it_is_seen() {
     let folder = Folder::new();
     let base = folder.root.parent().unwrap();
