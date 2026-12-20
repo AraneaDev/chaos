@@ -553,6 +553,14 @@ fn plan(
                     vec![Edit::at(first, Layer::Block, format!("if({on})break;"))]
                 }
                 None => vec![edit(body, Layer::Block, format!("if({on});else{{"), "}")],
+                // With only functions and the like in it there is nowhere to write a switch.
+                Some(parts)
+                    if parts
+                        .iter()
+                        .all(|part| matches!(part, Part::Unended { .. })) =>
+                {
+                    return Err(CASE_DECLARES);
+                }
                 // Brackets would hide what it declares from the other cases.
                 Some(parts) => (parts.iter())
                     .map(|part| match *part {

@@ -297,6 +297,9 @@ impl<'a> Places<'a> {
             let Statement::VariableDeclaration(node) = statement else {
                 if !declares(statement) {
                     parts.push(Part::Runs { start: span.start });
+                } else if matches!(statement, Statement::ClassDeclaration(class) if runs_code(class))
+                {
+                    parts.push(Part::Fixed);
                 }
                 continue;
             };
@@ -305,11 +308,17 @@ impl<'a> Places<'a> {
                 continue;
             }
             for variable in &node.declarations {
-                // Making a function does nothing, and a switch would take its name.
-                let Some(value) = (variable.init.as_ref()).filter(|value| !takes_name(value))
-                else {
+                let Some(value) = &variable.init else {
                     continue;
                 };
+                // Making a function does nothing, and a switch would take its name.
+                if takes_name(value) {
+                    if matches!(value.get_inner_expression(), Expression::ClassExpression(class) if runs_code(class))
+                    {
+                        parts.push(Part::Fixed);
+                    }
+                    continue;
+                }
                 parts.push(match instead_of_value(&variable.id) {
                     Some(instead) if !node.kind.is_using() => Part::Value {
                         value: span_of(value.span()),
@@ -526,6 +535,28 @@ fn declares(statement: &Statement<'_>) -> bool {
         Statement::VariableDeclaration(node) => !node.kind.is_var(),
         _ => statement.as_declaration().is_some(),
     }
+}
+
+/// Whether making this class runs code of its own, and not only what its methods do later.
+fn runs_code(class: &Class<'_>) -> bool {
+    let element_runs = |element: &ClassElement<'_>| {
+        let (decorators, has_value) = match element {
+            ClassElement::StaticBlock(block) => return !block.body.is_empty(),
+            ClassElement::TSIndexSignature(_) => return false,
+            ClassElement::MethodDefinition(node) => (&node.decorators, false),
+            ClassElement::PropertyDefinition(node) => (&node.decorators, node.value.is_some()),
+            ClassElement::AccessorProperty(node) => (&node.decorators, node.value.is_some()),
+        };
+        let key = element.property_key().and_then(PropertyKey::as_expression);
+        !decorators.is_empty()
+            || key.is_some_and(|key| !key.is_literal())
+            || element.r#static() && has_value
+    };
+    let base = class.heritage.as_ref().map(|base| &base.expression);
+    !class.declare
+        && (!class.decorators.is_empty()
+            || base.is_some_and(|base| !base.get_inner_expression().is_identifier_reference())
+            || class.body.body.iter().any(element_runs))
 }
 
 /// What a variable gets when the statement that gives it a value is skipped. Nothing for a

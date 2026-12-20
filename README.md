@@ -190,7 +190,7 @@ Chaos tests changes in TypeScript and JavaScript with the vitest 4 or 5 or the j
 | `regex` | In a literal and in the text given to `RegExp`: an anchor or a quantifier goes away (an anchor that is an alternative by itself also goes with its alternative), a class, `\d`, `\w`, `\s`, `\b`, `\v` or `\p{..}` is negated and back, and a look ahead or behind into its opposite. |
 | `string` | A text or template into an empty one, and an empty one into a filled one, also when it names a method of a class. Off by default, as for Python. |
 
-Some changes are left out of a test run, each with its reason, because a build tool reads that code before it runs: the arguments of `import.meta.glob`, of `new URL(.., import.meta.url)` and of a worker made with one, and `vi.mock`, `vi.hoisted` and `jest.mock` with what is in them.
+Some changes are left out of a test run, each with its reason, because a build tool reads that code before it runs: the arguments of `import.meta.glob`, of `new URL(.., import.meta.url)` and of a worker made with one, and `vi.mock`, `vi.hoisted` and `jest.mock` with what is in them. The same goes for a `case` that only declares functions or classes, since nothing in it can be skipped, and for one with a class that runs code while it is made.
 
 `bench/stryker_gaps.py` compares this with the changes that Stryker 10.2 makes to any file and prints what is missing. Where Chaos fills an empty text or array, it uses another text than Stryker of the same length and with the same spaces, which does not count as missing. `bench/random_typescript.py` writes files with odd code to try it on.
 

@@ -174,6 +174,33 @@ fn what_cannot_hold_a_switch_says_why() {
         reasons("switch (a) { case b: const { c: { d } } = e; f: 1; case g: }"),
         [CASE_DECLARES]
     );
+    // There is nothing here that a switch could skip, so without a reason nobody would know.
+    for only in [
+        "function f() {}",
+        "class C {}",
+        "const f = () => {};",
+        "const f = function () {}",
+        "let c, d;",
+        "function f() {} class C {} const g = () => {}",
+        // Making these runs code, also when all around them is skipped.
+        "class C { static { b(); } } b();",
+        "class C { static a = b; } b();",
+        "class C { static accessor a = b; } b();",
+        "class C { [a] = b; } b();",
+        "class C { [a]() {} } b();",
+        "class C extends b() {} b();",
+        "@a class C {} b();",
+        "class C { @a b() {} } b();",
+        "const C = class { static { b(); } }; b();",
+    ] {
+        let left = reasons(&format!("switch (a) {{ case b: {only}\n case c: }}"));
+        assert!(left.contains(&CASE_DECLARES), "{only}: {left:?}");
+        let last = reasons(&format!("switch (a) {{ case b: {only}\n }}"));
+        assert!(!last.contains(&CASE_DECLARES), "{only}: {last:?}");
+    }
+    let switched = "class C extends A { a = b; static c() {} ['d']() {} static e; } f();";
+    let left = reasons(&format!("switch (a) {{ case b: {switched} case c: }}"));
+    assert_eq!(left, [""; 0], "{switched}");
     let deep = format!("{}1{};", "a(".repeat(300), ")".repeat(300));
     let reasons = reasons(&deep);
     assert!(!reasons.is_empty() && reasons.iter().all(|r| *r == TOO_DEEP));
