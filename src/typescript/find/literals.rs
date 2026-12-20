@@ -70,24 +70,36 @@ impl Finder<'_> {
     /// The text that names a method of a class, as Stryker does. The names of fields and of
     /// what is in an object stay.
     pub(super) fn method_text(&mut self, method: &MethodDefinition<'_>) {
-        let (text, computed) = match &method.key {
-            PropertyKey::StaticStringLiteral(text) => (text, false),
-            key => match key.as_expression().map(Expression::without_parentheses) {
-                Some(Expression::StringLiteral(text)) => (text, true),
-                _ => return,
-            },
-        };
         // Under another name it is no constructor, and cannot call `super`.
         let stays = method.kind.is_constructor() && calls_super(&method.value);
-        if !self.options.strings || method.value.body.is_none() || stays {
+        if method.value.body.is_some() && !stays {
+            self.key_text(&method.key, method.span);
+        }
+    }
+
+    /// The same for an `accessor`, which Stryker does not count as a field.
+    pub(super) fn accessor_text(&mut self, accessor: &AccessorProperty<'_>) {
+        if accessor.r#type == AccessorPropertyType::AccessorProperty {
+            self.key_text(&accessor.key, accessor.span);
+        }
+    }
+
+    fn key_text(&mut self, key: &PropertyKey<'_>, member: Range) {
+        if !self.options.strings {
             return;
         }
-        if computed {
-            self.string(text);
-            return;
-        }
+        let text = match key {
+            PropertyKey::StaticStringLiteral(text) => text,
+            key => {
+                let key = key.as_expression().map(Expression::without_parentheses);
+                if let Some(Expression::StringLiteral(text)) = key {
+                    self.string(text);
+                }
+                return;
+            }
+        };
         let place = Place::Statement {
-            statement: span_of(method.span),
+            statement: span_of(member),
         };
         let original = normalise(self.text(text.span));
         self.emit_full(
@@ -271,12 +283,20 @@ mod tests {
                 "1:51 'd' -> \"\"",
             ]
         );
+        assert_eq!(
+            texts(
+                "class A { accessor 'b' = c; static accessor \"d\"; accessor ['e'] = f; }",
+                "a.ts"
+            ),
+            ["1:20 'b' -> \"\"", "1:45 \"d\" -> \"\"", "1:60 'e' -> \"\"",]
+        );
         // Fields, objects, what has no code, and a constructor that could not call `super`.
         for src in [
             "class A { 'b' = c; static 'd'; }",
             "a = { 'b'() {}, get 'c'() { return d; } };",
             "class A { 'b'(): void; 'c'?(): void; }",
             "declare class A { 'b'(): void; }",
+            "abstract class A { abstract accessor 'b': number; }",
             "class A extends B { 'constructor'() { super(); } }",
         ] {
             assert!(texts(src, "a.ts").is_empty(), "{src}");

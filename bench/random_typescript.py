@@ -412,7 +412,8 @@ class Code:
             elif k == 4:
                 o.append("static {" + self.statements(1) + "}")
             elif k == 5 and self.typed:
-                o.append("accessor z" + str(len(o)) + " = " + self.expression() + ";")
+                key = self.one_of(f"z{len(o)}", f"'z {len(o)}'", f"['z{len(o)}']")
+                o.append(f"accessor {key} = {self.expression()};")
             elif k == 6:
                 o.append("set s" + str(len(o)) + "(v) { this.#p" + self.one_of("=", "+=", "&&=") + " v; }")
             elif k == 7 and self.typed:

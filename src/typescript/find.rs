@@ -661,6 +661,11 @@ impl<'a> Visit<'a> for Finder<'_> {
         self.name = None;
     }
 
+    fn visit_accessor_property(&mut self, it: &AccessorProperty<'a>) {
+        self.accessor_text(it);
+        walk::walk_accessor_property(self, it);
+    }
+
     fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
         self.visit_decorators(&it.decorators);
         self.visit_property_key(&it.key);
