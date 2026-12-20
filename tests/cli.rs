@@ -2172,7 +2172,13 @@ fn only_mutants_on_changed_lines_run() {
         "{report}"
     );
     let id = report["run"].as_str().unwrap();
-    assert_eq!(saved_run(&project, id)["complete"], false);
+    let saved = saved_run(&project, id);
+    assert_eq!(saved["complete"], false);
+    // So that a later command can tell which part of the file it was.
+    assert_eq!(
+        saved["limit"],
+        serde_json::json!({"lines": null, "diff_base": "HEAD", "changed_lines": [{"from": 7, "to": 7}]})
+    );
     let (code, text, err) = run(&project, &["audit", "price.py", "--diff-base", "HEAD"]);
     assert_eq!(code, 0, "{err}");
     assert!(
@@ -2334,7 +2340,7 @@ fn lines_and_diff_base_together() {
     );
     assert_eq!(code, 0, "{err}");
     assert!(
-        text.contains("\nNothing to change on the changed lines.\n"),
+        text.contains("\nNo change on the changed lines starts on lines 3-5.\n"),
         "{text}"
     );
     assert!(text.contains(&format!("\n{BOTH}3-5.\n")), "{text}");
@@ -2366,7 +2372,7 @@ fn lines_on_a_statement_that_reaches_a_changed_line() {
     );
     assert_eq!(code, 0, "{err}");
     assert!(
-        text.contains("\nOnly the lines changed since HEAD were audited: 3, and of those changes only the ones that start on lines 2-2.\n"),
+        text.contains("\nOnly the lines changed since HEAD were audited: 3, and of those changes only the ones that start on line 2.\n"),
         "{text}"
     );
 }

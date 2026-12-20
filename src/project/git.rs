@@ -340,7 +340,11 @@ fn run_git_with<S: AsRef<OsStr>>(
         return Err(GitFailed(format!("git failed: {}", text.trim())));
     }
     if stdout.1 {
-        return Err(GitFailed("git listed too many files".to_string()));
+        // The same cap holds for a list of files and for a diff.
+        return Err(GitFailed(format!(
+            "git gave more than the {} MB of output that Chaos reads",
+            OUTPUT_CAP / (1024 * 1024)
+        )));
     }
     Ok((code, stdout.0))
 }

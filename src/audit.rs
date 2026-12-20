@@ -14,7 +14,7 @@ use crate::python::instrument::{DecodeError, LeftOut, decode_source, instrument,
 use crate::python::parse::NoStack;
 use crate::python::select::select_tests;
 use crate::report::{Facts, LineRange, Report};
-use crate::runs::{self, RunError, RunId, SavedMutant, SavedResult, SavedRun};
+use crate::runs::{self, Limit, RunError, RunId, SavedMutant, SavedResult, SavedRun};
 use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, Results, test_mutants};
 use crate::typescript::runner::{Runner, find_runner};
@@ -498,6 +498,11 @@ async fn audit_located(
         mutations_off: settings.mutations_off,
         partial: report.partial,
         complete: is_whole && !report.partial,
+        limit: Limit {
+            lines: report.lines.clone(),
+            diff_base: report.diff_base.clone(),
+            changed_lines: report.changed_lines.clone(),
+        },
         results: saved,
         read,
         language,
@@ -669,6 +674,7 @@ struct NewRun {
     mutations_off: Vec<Mutator>,
     partial: bool,
     complete: bool,
+    limit: Limit,
     read: Read,
     results: HashMap<u32, SavedResult>,
     language: Language,
@@ -700,6 +706,7 @@ impl NewRun {
             mutations_off: self.mutations_off,
             partial: self.partial,
             complete: self.complete,
+            limit: self.limit,
             fingerprint: None,
         };
         runs::save(run)

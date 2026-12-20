@@ -10,7 +10,7 @@ use crate::python::instrument::{LeftOut, NOT_VALID};
 use crate::schedule::{Results, reason};
 use crate::typescript::instrument::BREAKS_FILE;
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::ops::RangeInclusive;
@@ -298,7 +298,7 @@ pub struct Report {
     pub notes: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LineRange {
     pub from: u32,
     pub to: u32,
@@ -579,38 +579,30 @@ impl Report {
 
     /// The one line that says which part of the file was audited, whenever it was a part.
     fn limit(&self) -> Option<String> {
-        let ranges = |lines: &[LineRange], short: bool| {
-            let text: Vec<String> = (lines.iter())
-                .map(|l| {
-                    if short {
-                        l.short()
-                    } else {
-                        format!("{}-{}", l.from, l.to)
-                    }
-                })
-                .collect();
-            text.join(", ")
-        };
-        let asked = self.lines.as_deref().map(|lines| ranges(lines, false));
+        let asked = self.lines.as_deref().map(lines_named);
         let Some(base) = &self.diff_base else {
-            return asked.map(|asked| format!("Only lines {asked} were audited."));
+            return asked.map(|asked| format!("Only {asked} {} audited.", were(&self.lines)));
+        };
+        let changed = |lines: &[LineRange]| {
+            let text: Vec<String> = lines.iter().map(LineRange::short).collect();
+            text.join(", ")
         };
         Some(match (self.changed_lines.as_deref(), asked) {
             (None, None) => format!("The file is new since {base}, so all of it was audited."),
             (None, Some(asked)) => format!(
-                "The file is new since {base}, and only the changes that start on lines {asked} were audited."
+                "The file is new since {base}, and only the changes that start on {asked} were audited."
             ),
             (Some([]), None) => format!("No line changed since {base}."),
             (Some([]), Some(asked)) => {
-                format!("No line changed since {base}, so nothing on lines {asked} was audited.")
+                format!("No line changed since {base}, so nothing on {asked} was audited.")
             }
-            (Some(changed), None) => format!(
+            (Some(lines), None) => format!(
                 "Only the lines changed since {base} were audited: {}.",
-                ranges(changed, true)
+                changed(lines)
             ),
-            (Some(changed), Some(asked)) => format!(
-                "Only the lines changed since {base} were audited: {}, and of those changes only the ones that start on lines {asked}.",
-                ranges(changed, true)
+            (Some(lines), Some(asked)) => format!(
+                "Only the lines changed since {base} were audited: {}, and of those changes only the ones that start on {asked}.",
+                changed(lines)
             ),
         })
     }
@@ -726,7 +718,17 @@ impl Report {
         }
         if self.score.is_none() {
             if self.mutants == 0 && self.diff_base.is_some() {
-                out.push_str("Nothing to change on the changed lines.\n");
+                // Whatever the changed lines have, none of it starts on the asked lines.
+                let none_start = (self.changed_lines.as_deref() != Some(&[]))
+                    .then_some(self.lines.as_deref())
+                    .flatten();
+                match none_start {
+                    Some(asked) => {
+                        let asked = lines_named(asked);
+                        let _ = writeln!(out, "No change on the changed lines starts on {asked}.");
+                    }
+                    None => out.push_str("Nothing to change on the changed lines.\n"),
+                }
             } else if self.mutants == 0 {
                 out.push_str("No score: there was nothing to test.\n");
             } else {
@@ -784,6 +786,26 @@ impl Report {
                 let _ = writeln!(out, "          {hint}");
             }
         }
+    }
+}
+
+/// `line 3`, `lines 3-5` or `lines 2, 7`, for the lines that were asked for.
+fn lines_named(lines: &[LineRange]) -> String {
+    let text: Vec<String> = lines.iter().map(LineRange::short).collect();
+    let word = if let [one] = lines
+        && one.from == one.to
+    {
+        "line"
+    } else {
+        "lines"
+    };
+    format!("{word} {}", text.join(", "))
+}
+
+fn were(lines: &Option<Vec<LineRange>>) -> &'static str {
+    match lines.as_deref() {
+        Some([one]) if one.from == one.to => "was",
+        _ => "were",
     }
 }
 
@@ -1332,6 +1354,65 @@ mod tests {
             sandbox_left_behind: None,
             notes: vec![],
         }
+    }
+
+    #[test]
+    fn the_limit_is_named_short_and_a_new_file_says_so() {
+        let range = |from, to| LineRange { from, to };
+        let text = |lines: Option<Vec<LineRange>>, base: Option<&str>, changed| {
+            let mut report = full();
+            (report.lines, report.diff_base, report.changed_lines) =
+                (lines, base.map(str::to_string), changed);
+            report.limit().unwrap()
+        };
+        assert_eq!(
+            text(Some(vec![range(2, 2)]), None, None),
+            "Only line 2 was audited."
+        );
+        assert_eq!(
+            text(Some(vec![range(2, 4)]), None, None),
+            "Only lines 2-4 were audited."
+        );
+        assert_eq!(
+            text(Some(vec![range(3, 5)]), Some("HEAD"), None),
+            "The file is new since HEAD, and only the changes that start on lines 3-5 were audited."
+        );
+        assert_eq!(
+            text(
+                Some(vec![range(4, 4)]),
+                Some("HEAD"),
+                Some(vec![range(3, 3)])
+            ),
+            "Only the lines changed since HEAD were audited: 3, and of those changes only the ones that start on line 4."
+        );
+    }
+
+    #[test]
+    fn with_both_limits_and_nothing_chosen_the_text_names_the_asked_lines() {
+        let mut report = full();
+        (report.mutants, report.score) = (0, None);
+        report.diff_base = Some("HEAD".into());
+        report.lines = Some(vec![LineRange { from: 4, to: 4 }]);
+        report.changed_lines = Some(vec![LineRange { from: 3, to: 3 }]);
+        let text = report.text();
+        assert!(
+            text.contains("\nNo change on the changed lines starts on line 4.\n"),
+            "{text}"
+        );
+        report.lines = None;
+        let text = report.text();
+        assert!(
+            text.contains("\nNothing to change on the changed lines.\n"),
+            "{text}"
+        );
+        // Nothing changed, so the asked lines are not the reason.
+        report.lines = Some(vec![LineRange { from: 4, to: 4 }]);
+        report.changed_lines = Some(Vec::new());
+        let text = report.text();
+        assert!(
+            text.contains("\nNothing to change on the changed lines.\n"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -519,6 +519,7 @@ mod tests {
             mutations_off: vec![],
             partial: false,
             complete: true,
+            limit: runs::Limit::default(),
             fingerprint: None,
             mutants: mutants.collect(),
         };

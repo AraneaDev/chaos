@@ -8,6 +8,7 @@ use crate::audit::AuditError;
 use crate::identity::MutantKey;
 use crate::mutant::{Mutant, Mutator, Outcome};
 use crate::python::instrument::LeftOut;
+use crate::report::LineRange;
 use crate::sandbox::{RUNS_DIR, cache_folder, own_folder, random_u32};
 use crate::schedule::Results;
 use serde::{Deserialize, Serialize};
@@ -84,10 +85,21 @@ pub struct SavedRun {
     /// The whole file was audited and the audit did not stop early. A mutant can still have no
     /// result, with the reason, as when the tests could not say anything about it.
     pub complete: bool,
+    /// Which part of the file was audited. Required: without it a later command cannot tell.
+    pub limit: Limit,
     /// What the project was like, for using the results again.
     pub fingerprint: Option<String>,
     /// Those that the audit was to test, also when it could not.
     pub mutants: Vec<SavedMutant>,
+}
+
+/// The limits of an audit, as its report gives them. All absent for the whole file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+    pub lines: Option<Vec<LineRange>>,
+    pub diff_base: Option<String>,
+    /// With `diff_base`: absent when the file was new since then, empty when nothing changed.
+    pub changed_lines: Option<Vec<LineRange>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +412,11 @@ mod tests {
             mutations_off: vec![Mutator::Equality],
             partial: false,
             complete: true,
+            limit: Limit {
+                lines: Some(vec![LineRange { from: 3, to: 9 }]),
+                diff_base: Some("main".into()),
+                changed_lines: Some(vec![LineRange { from: 4, to: 4 }]),
+            },
             fingerprint: None,
             mutants: mutants.collect(),
         }
@@ -594,6 +611,11 @@ mod tests {
             &whole.replace("timed_out", "eaten"),
             // Without it nothing says what that audit had switched off.
             &whole.replace(r#""mutations_off":["equality"],"#, ""),
+            // Nor which part of the file it audited.
+            &whole.replace(
+                r#""limit":{"lines":[{"from":3,"to":9}],"diff_base":"main","changed_lines":[{"from":4,"to":4}]},"#,
+                "",
+            ),
         ] {
             fs::write(&path, text).unwrap();
             let error = error();
