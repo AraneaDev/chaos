@@ -684,4 +684,22 @@ fn the_script_tells_how_jest_is_started() {
     let found = f.find().unwrap();
     assert_eq!(found.script.arguments, ["--ci"]);
     assert!(found.notes[0].contains("only a shell"), "{:?}", found.notes);
+
+    let script = "dotenv -e .env.test -- jest a && . ./.env && jest b";
+    f.scripts(&[("test", script)]);
+    let found = f.find().unwrap();
+    let note = found.notes.last().unwrap();
+    assert!(note.contains("uses `dotenv`, `. ./.env`"), "{note}");
+}
+
+#[test]
+fn a_program_before_vitest_that_is_not_followed_is_named() {
+    let f = Fixture::new();
+    f.install("repo", "vitest", VITEST);
+    f.scripts(&[("test", "env-cmd -f .env.test vitest run")]);
+    let found = f.find().unwrap();
+    let [note] = &found.notes[..] else {
+        panic!("{:?}", found.notes);
+    };
+    assert!(note.contains("uses `env-cmd`, which"), "{note}");
 }

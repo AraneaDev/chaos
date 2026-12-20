@@ -33,7 +33,7 @@ pub(super) struct Start {
 }
 
 /// What a command gives to the runner and to its Node.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ScriptStart {
     /// The variables that it sets, also through `cross-env`.
     pub environment: Vec<(String, String)>,
@@ -43,6 +43,8 @@ pub struct ScriptStart {
     pub arguments: Vec<String>,
     /// Some of it has a value that only a shell knows, and is not in here.
     pub is_partial: bool,
+    /// What can set variables for the runner and is not read: `dotenv` or `. ./.env`.
+    pub not_followed: Vec<String>,
 }
 
 impl Reading {
@@ -61,8 +63,9 @@ const MOST_SCRIPTS: usize = 100;
 /// Reads the script `name`.
 pub(super) fn read(scripts: &Map<String, Value>, name: &str) -> Reading {
     let mut reading = Reading::default();
-    let mut seen: HashSet<(String, Vec<Word>)> = HashSet::new();
-    let mut pending = vec![(name.to_string(), vec![])];
+    // With each the arguments it gets, and what is set when it starts.
+    let mut seen: HashSet<(String, Vec<Word>, ScriptStart)> = HashSet::new();
+    let mut pending = vec![(name.to_string(), vec![], ScriptStart::default())];
     while let Some(next) = pending.pop() {
         if seen.len() == MOST_SCRIPTS {
             reading.cut_short = true;
@@ -71,7 +74,7 @@ pub(super) fn read(scripts: &Map<String, Value>, name: &str) -> Reading {
         if !seen.insert(next.clone()) {
             continue;
         }
-        let (name, arguments) = next;
+        let (name, arguments, mut set) = next;
         let Some(text) = scripts.get(&name).and_then(Value::as_str) else {
             continue;
         };
@@ -90,6 +93,15 @@ pub(super) fn read(scripts: &Map<String, Value>, name: &str) -> Reading {
                 moved = true;
                 continue;
             }
+            if first == "export" {
+                set.assign(&command[1..]);
+                continue;
+            }
+            if [".", "source"].contains(&first) && command.len() > 1 {
+                set.not_followed
+                    .push(format!("{first} {}", command[1].text));
+                continue;
+            }
             if first != "echo" {
                 let unread = command.iter().filter(|word| word.holds_command());
                 let named = |word: &Word| {
@@ -102,7 +114,11 @@ pub(super) fn read(scripts: &Map<String, Value>, name: &str) -> Reading {
             let called = called_scripts(command, scripts);
             if let Some(called) = called {
                 if !moved {
-                    pending.extend(called);
+                    let at = whole.iter().position(Word::is_manager);
+                    let before = &whole[..at.unwrap_or(whole.len() - command.len())];
+                    let set = set.clone().with(before);
+                    let called = called.into_iter();
+                    pending.extend(called.map(|(name, words)| (name, words, set.clone())));
                 }
                 continue;
             }
@@ -112,7 +128,12 @@ pub(super) fn read(scripts: &Map<String, Value>, name: &str) -> Reading {
                 let (config, clear) = named_config(&command[at + 1..], kind);
                 let clear = clear && !moved;
                 let before = whole.len() - command.len() + at;
-                let how = ScriptStart::read(&whole[..before], &command[at + 1..]);
+                // Chaos uses no other options for vitest than the config.
+                let after = match kind {
+                    RunnerKind::Vitest => &[],
+                    RunnerKind::Jest => &command[at + 1..],
+                };
+                let how = set.clone().read(&whole[..before], after);
                 reading.starts.push(Start {
                     kind,
                     script: name.clone(),
@@ -127,17 +148,56 @@ pub(super) fn read(scripts: &Map<String, Value>, name: &str) -> Reading {
 }
 
 impl ScriptStart {
-    /// From the words before the runner and those after it.
-    fn read(before: &[Word], after: &[Word]) -> ScriptStart {
-        let mut how = ScriptStart::default();
-        let node = (before.iter()).position(|word| word.text == "node" && word.plain);
-        let (setting, flags) = before.split_at(node.unwrap_or(before.len()));
-        for word in setting.iter().filter(|word| word.is_assignment()) {
+    /// Adds the variables that these words set.
+    fn assign(&mut self, words: &[Word]) {
+        for word in words.iter().filter(|word| word.is_assignment()) {
             match word.assignment() {
-                Some(pair) => how.environment.push(pair),
-                None => how.is_partial = true,
+                Some(pair) => self.environment.push(pair),
+                None => self.is_partial = true,
             }
         }
+    }
+
+    /// Adds what the words in front of a program say.
+    fn with(mut self, before: &[Word]) -> ScriptStart {
+        // These start another program and give it nothing, or only what is read here.
+        const PLAIN: [&str; 19] = [
+            "cross-env",
+            "cross-env-shell",
+            "npx",
+            "bunx",
+            "npm",
+            "pnpm",
+            "yarn",
+            "bun",
+            "corepack",
+            "run",
+            "exec",
+            "x",
+            "dlx",
+            "env",
+            "command",
+            "time",
+            "nice",
+            "c8",
+            "nyc",
+        ];
+        self.assign(before);
+        let is_number = |word: &Word| word.text.parse::<u32>().is_ok();
+        let mut words = before
+            .iter()
+            .filter(|word| !word.is_assignment() && !word.is_option() && !is_number(word))
+            .map(|word| word.text.rsplit('/').next().unwrap_or_default());
+        let program = words.find(|name| !PLAIN.contains(name));
+        self.not_followed.extend(program.map(str::to_string));
+        self
+    }
+
+    /// Adds what the words before the runner and those after it say.
+    fn read(self, before: &[Word], after: &[Word]) -> ScriptStart {
+        let node = (before.iter()).position(|word| word.text == "node" && word.plain);
+        let (setting, flags) = before.split_at(node.unwrap_or(before.len()));
+        let mut how = self.with(setting);
         // A word like `>log` goes, and after a lone `>` the next one too.
         let mut words = Vec::new();
         let mut rest = after.iter();
@@ -162,6 +222,10 @@ impl ScriptStart {
     }
 }
 
+const MANAGERS: [&str; 4] = ["npm", "pnpm", "yarn", "bun"];
+/// These start several scripts.
+const SEVERAL: [&str; 3] = ["npm-run-all", "run-s", "run-p"];
+
 /// The scripts of this package that a command runs, with the arguments they get. `None` when
 /// the command runs none but a program. Empty when it does something else, or something in
 /// another package.
@@ -169,8 +233,6 @@ fn called_scripts(
     command: &[Word],
     scripts: &Map<String, Value>,
 ) -> Option<Vec<(String, Vec<Word>)>> {
-    const MANAGERS: [&str; 4] = ["npm", "pnpm", "yarn", "bun"];
-    const SEVERAL: [&str; 3] = ["npm-run-all", "run-s", "run-p"];
     // These choose another package, wherever they stand.
     const ELSEWHERE: [&str; 12] = [
         "-w",
@@ -193,10 +255,7 @@ fn called_scripts(
         return Some(vec![(name.text.clone(), after_dashes(rest))]);
     }
     // Not only in front: `cross-env A=b npm run x`.
-    let at = command.iter().position(|word| {
-        let text = word.text.as_str();
-        MANAGERS.contains(&text) || SEVERAL.contains(&text)
-    })?;
+    let at = command.iter().position(Word::is_manager)?;
     let manager = command[at].text.as_str();
     let words = &command[at + 1..];
     let own = words.iter().take_while(|word| word.text != "--");
@@ -297,6 +356,12 @@ struct Word {
 }
 
 impl Word {
+    /// Whether this starts the scripts of a package.
+    fn is_manager(&self) -> bool {
+        let text = self.text.as_str();
+        MANAGERS.contains(&text) || SEVERAL.contains(&text)
+    }
+
     fn is_option(&self) -> bool {
         self.text.starts_with('-')
     }

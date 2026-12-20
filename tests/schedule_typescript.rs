@@ -1878,3 +1878,23 @@ test("adds", () => { expect(total(1, 2)).toBe(3); });
         assert_eq!(json["test_files_used"], 1, "{json}");
     }
 }
+
+#[tokio::test]
+async fn vitest_gets_the_variables_and_flags_of_the_script() {
+    let tests = r#"
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("adds", () => { expect(total(1, 2)).toBe(Number(process.env.LIMIT)); });
+test("more", () => { expect(process.env.MORE).toBe("yes"); });
+"#;
+    let script = r#"{"name": "p", "type": "module",
+"scripts": {"test": "export MORE=yes && LIMIT=3 vitest run --coverage"}}"#;
+    for major in VERSIONS {
+        let files = [("tests/a.test.ts", tests), ("package.json", script)];
+        let world = World::new(major, &files).await;
+        let (code, out, error) = chaos(&world, &["audit", "src/price.ts", "--json"]);
+        assert_eq!(code, 0, "{error}");
+        let json: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["notes"], serde_json::json!([]));
+    }
+}

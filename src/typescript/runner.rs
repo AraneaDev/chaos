@@ -165,10 +165,7 @@ fn find_runner_with(
         (RunnerKind::Vitest, None) => configs_above(project, package, settings),
         _ => vec![],
     };
-    let script = match kind {
-        RunnerKind::Vitest => ScriptStart::default(),
-        RunnerKind::Jest => script_start(package, kind, &mut notes),
-    };
+    let script = script_start(package, kind, &mut notes);
     Ok(Runner {
         above,
         script,
@@ -285,6 +282,17 @@ fn script_start(package: &Package, kind: RunnerKind, notes: &mut Vec<String>) ->
         if first.arguments != other.arguments {
             first.arguments.clear();
         }
+        let more = other.not_followed.into_iter();
+        let is_new = |name: &String| !first.not_followed.contains(name);
+        let more: Vec<_> = more.filter(is_new).collect();
+        first.not_followed.extend(more);
+    }
+    if !first.not_followed.is_empty() {
+        notes.push(format!(
+            "The `test` script in {} uses `{}`, which Chaos does not follow. The variables that it sets for the tests have to be there when Chaos starts.",
+            shown.display(),
+            first.not_followed.join("`, `")
+        ));
     }
     if first.is_partial {
         notes.push(format!(

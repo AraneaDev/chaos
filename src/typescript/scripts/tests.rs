@@ -214,10 +214,13 @@ fn any_text_is_read_to_its_end() {
 /// What the `test` script gives to its runner, as variables, flags of Node and arguments. A `?`
 /// at the end says that something in it is not known.
 fn given(script: &str) -> String {
-    let how = read(&package(&[("test", script)]), "test")
-        .starts
-        .remove(0)
-        .how;
+    let how = read(
+        &package(&[("test", script), ("called", "C=2 jest")]),
+        "test",
+    )
+    .starts
+    .remove(0)
+    .how;
     let pairs = how
         .environment
         .iter()
@@ -263,5 +266,49 @@ fn a_command_gives_its_runner_variables_flags_and_arguments() {
         ("tsc -p x && B=1 jest --ci && echo", "B=1 |  | --ci"),
     ] {
         assert_eq!(given(script), expected, "{script}");
+    }
+}
+
+#[test]
+fn what_is_exported_or_set_for_a_called_script_is_there() {
+    for (script, expected) in [
+        ("export A=1 && jest", "A=1 |  | "),
+        (
+            "export A=1 B='c d'; export A=2; C=3 jest --ci",
+            "A=1,B=c d,A=2,C=3 |  | --ci",
+        ),
+        ("export A=$B && jest", " |  |  ?"),
+        ("export A && B=1; jest", " |  | "),
+        ("A=1 npm run called", "A=1,C=2 |  | "),
+        (
+            "export A=1 && cross-env B=2 npm run called",
+            "A=1,B=2,C=2 |  | ",
+        ),
+    ] {
+        assert_eq!(given(script), expected, "{script}");
+    }
+}
+
+#[test]
+fn a_program_that_is_not_followed_is_named() {
+    for (script, expected) in [
+        ("jest", ""),
+        ("A=1 cross-env B=2 npx --no-install jest --ci", ""),
+        ("tsc -p x && rimraf out && yarn run jest", ""),
+        ("node --expose-gc node_modules/jest/bin/jest.js", ""),
+        ("c8 jest", ""),
+        ("dotenv -e .env.test -- jest", "dotenv"),
+        ("npx env-cmd -f .env.test jest", "env-cmd"),
+        (". ./.env && jest", ". ./.env"),
+        ("set -a; source .env; jest", "source .env"),
+        ("dotenv -- npm run called", "dotenv"),
+        ("node_modules/.bin/dotenv -- jest", "dotenv"),
+    ] {
+        let reading = read(
+            &package(&[("test", script), ("called", "C=2 jest")]),
+            "test",
+        );
+        let found = reading.starts[0].how.not_followed.join(", ");
+        assert_eq!(found, expected, "{script}");
     }
 }

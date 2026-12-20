@@ -6,6 +6,7 @@ use super::lane::left_running;
 use crate::schedule::Failure;
 use crate::schedule::bounds::Halt;
 use crate::typescript::runner::Runner;
+use crate::typescript::scripts::ScriptStart;
 use crate::typescript::session::{Options, Session, SessionError};
 use crate::typescript::workspace::is_part;
 use std::path::Path;
@@ -34,6 +35,8 @@ pub(super) async fn choose(
         let higher = Runner {
             package_root: above.folder,
             config: Some(above.config),
+            // That is how the package itself starts vitest, with its own config.
+            script: ScriptStart::default(),
             ..runner.clone()
         };
         match lists(ctx, &higher, stop).await? {
