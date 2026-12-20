@@ -96,7 +96,11 @@ export class Modules {
     if (this.copy.isChanged) await this.goBack();
     for (const known of this.knownPackages()) this.packages.set(known, new Map(known));
     if (this.copy.hasChangedSettings) this.forgetSettings();
-    this.copy.begin();
+    if (this.copy.begin()) {
+      // Nobody knows what has changed meanwhile, or whether that was a setting.
+      this.clean = new WeakSet();
+      this.forgetSettings();
+    }
     this.hasForgotten = false;
     this.turn += 1;
     for (const { graph, environment } of this.graphs) {

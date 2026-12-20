@@ -1602,6 +1602,9 @@ import { Copy } from MODULE;
 import fs from "node:fs"; import assert from "node:assert"; import { execSync } from "node:child_process";
 const top = process.argv[2]; process.chdir(top);
 const sh = (text) => () => execSync(text);
+const room = process.platform === "linux" ? +fs.readFileSync("/proc/sys/fs/inotify/max_queued_events") : 0;
+const many = `i=0; while [ $i -lt ${room} ]; do : > f$i; i=$((i+1)); done; find . -maxdepth 1 -name "f*" -delete`;
+const again = "cp -r a/gone a/other && rm -r a/gone && cp -r a/other a/gone && rm -r a/other";
 const steps = [
   ["nothing", () => {}, false],
   ["a file that is written over by another process", sh("echo 2 > a/b/old"), true],
@@ -1619,6 +1622,13 @@ const steps = [
   ["reading", sh("cat a/gone/old; ls -R ."), false],
   ["another copy in its place", sh("cd .. && mv copy old && cp -r old copy"), true],
   ["a file in that", () => fs.writeFileSync(top + "/a/gone/old", "3"), true],
+  // More than the queue of the system holds, so that it loses what comes after.
+  ["many files and then a folder in the place of another", sh(`cd ${top}; ${many}; ${again}`), true],
+  ["a file in that folder", sh(`echo 4 > ${top}/a/gone/old`), true],
+  ["a folder that will go away", () => fs.mkdirSync(top + "/a/x"), true],
+  // Nobody hears of these, because the folder that they are in went away first.
+  ["many in a folder that went away", sh(`cd ${top}; mv a/x ../x; cd ../x; ${many}; cd ${top}; ${again}`), true],
+  ["a file in the folder after that", sh(`echo 5 > ${top}/a/gone/old`), true],
 ];
 const watches = process.argv[3] === "true";
 const copy = new Copy(top, watches);

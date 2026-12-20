@@ -1,14 +1,18 @@
 // Tells whether anything has changed in the copy of the project since it was put back.
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, watch } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, watch } from "node:fs";
 import path from "node:path";
 
 // A config or a global setup runs in this process and can change these.
-const { Error, Map, Promise, setImmediate } = globalThis;
+const { Error, Map, Math, Promise, setImmediate } = globalThis;
 
 // What Vite writes while it reads a config, and deletes again. Nothing else reads that.
 const OF_VITE = /^\.vite-temp$|\.timestamp-\d+-[0-9a-f]+\.mjs$/;
 const SETTINGS = /\.jsonc?$/;
+// Linux queues this many changes for a process that does not look, and loses what comes after.
+// Node does not tell of that. Others can watch in this process too, so far fewer count as too many.
+const QUEUE = "/proc/sys/fs/inotify/max_queued_events";
+const PART_OF_QUEUE = 1 / 16;
 
 export class Copy {
   // `watches` is whether the system tells of a change before whoever made it goes on. Linux does.
@@ -18,15 +22,26 @@ export class Copy {
     this.isChanged = false;
     this.hasChangedSettings = false;
     this.watchers = new Map();
+    this.heard = 0;
+    this.hasLeft = false;
+    this.most = watches ? mostHeard() : 0;
     if (watches) this.follow(top);
     this.begin();
   }
 
-  // From now on the copy is as it should be.
+  // From now on the copy is as it should be. Gives true when changes since the last time may have
+  // been lost. A folder that was put in the place of another can be one of those, and then nothing
+  // would tell of a change in there, so all folders are watched anew.
   begin() {
+    const hasLost = this.watches && this.heard >= this.most;
+    // What is still queued of a folder that went away is not told, so nobody can count it.
+    if (this.watches && (hasLost || this.hasLeft)) this.follow(this.top);
+    this.heard = 0;
+    this.hasLeft = false;
     this.isChanged = false;
     this.hasChangedSettings = false;
     if (!this.watches) this.before = this.look();
+    return hasLost;
   }
 
   // After this, `isChanged` knows of every change up to the call. The system has queued what has
@@ -56,13 +71,17 @@ export class Copy {
   follow(folder) {
     this.leave(folder);
     if (folder === this.top) this.inode = inodeOf(folder);
+    this.enter(folder);
+  }
+
+  enter(folder) {
     try {
       const watcher = watch(folder, { persistent: false }, (_, name) => this.hear(folder, name));
       watcher.on("error", () => this.giveUp());
       this.watchers.set(folder, watcher);
       for (const entry of readdirSync(folder, { withFileTypes: true })) {
         if (entry.isDirectory() && !OF_VITE.test(entry.name)) {
-          this.follow(path.join(folder, entry.name));
+          this.enter(path.join(folder, entry.name));
         }
         if (!this.watches) return;
       }
@@ -77,6 +96,7 @@ export class Copy {
       if (at !== folder && !at.startsWith(folder + path.sep)) continue;
       watcher.close();
       this.watchers.delete(at);
+      this.hasLeft = true;
     }
   }
 
@@ -88,6 +108,7 @@ export class Copy {
   }
 
   hear(folder, name) {
+    this.heard += 1;
     if (OF_VITE.test(name ?? "")) return;
     this.isChanged = true;
     this.hasChangedSettings ||= !name || SETTINGS.test(name);
@@ -120,6 +141,14 @@ export class Copy {
       }
     }
     return { all: all.digest("hex"), settings: settings.digest("hex") };
+  }
+}
+
+function mostHeard() {
+  try {
+    return Math.max(1, parseInt(readFileSync(QUEUE, "utf8")) * PART_OF_QUEUE || 1);
+  } catch {
+    return 1;
   }
 }
 
