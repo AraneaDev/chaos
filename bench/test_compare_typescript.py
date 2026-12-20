@@ -194,9 +194,47 @@ class Copying(unittest.TestCase):
             compare.copy_packages(project, dest)
             self.assertTrue(os.path.isfile(os.path.join(dest, "packages/a/node_modules/b/index.js")))
             self.assertFalse(os.path.exists(os.path.join(dest, "node_modules/.vite")))
-            self.assertEqual(compare.vitest_version(compare.vitest_folder(dest, "packages/a")), "5.1.2")
+            self.assertEqual(compare.find_runner(dest, "packages/a")[::2], ("vitest", "5.1.2"))
+            with self.assertRaisesRegex(compare.SetupError, "jest is not installed"):
+                compare.find_runner(dest, "packages/a", "jest")
             with self.assertRaises(compare.SetupError):
                 compare.package_folder(os.path.join(project, "node_modules/vitest/.."), "x.ts")
+
+
+class Runners(unittest.TestCase):
+    def project(self, top, script="jest", **versions):
+        for name, version in versions.items():
+            os.makedirs(os.path.join(top, "node_modules", name))
+            with open(os.path.join(top, "node_modules", name, "package.json"), "w") as opened:
+                json.dump({"version": version}, opened)
+        with open(os.path.join(top, "package.json"), "w") as opened:
+            json.dump({"scripts": {"test": script}}, opened)
+        return top
+
+    def test_the_installed_one_is_used_and_two_need_a_choice(self):
+        with tempfile.TemporaryDirectory() as top:
+            self.project(top, jest="30.5.2")
+            self.assertEqual(compare.find_runner(top, "")[::2], ("jest", "30.5.2"))
+        with tempfile.TemporaryDirectory() as top:
+            self.project(top, jest="30.5.2", vitest="4.1.0")
+            with self.assertRaisesRegex(compare.SetupError, "--runner"):
+                compare.find_runner(top, "")
+            self.assertEqual(compare.find_runner(top, "", "jest")[0], "jest")
+        with tempfile.TemporaryDirectory() as top:
+            with self.assertRaisesRegex(compare.SetupError, "jest 29.7.0 is not one of 30"):
+                compare.find_runner(self.project(top, jest="29.7.0"), "")
+
+    def test_stryker_gets_the_settings_of_jest(self):
+        config = compare.stryker_config("a.ts", 2, "p", "r", "j.js", "jest", [compare.ESM])
+        self.assertEqual(config["testRunner"], "jest")
+        self.assertEqual(config["jest"], {"projectType": "custom", "enableFindRelatedTests": False, "configFile": "j.js"})
+        self.assertEqual(config["testRunnerNodeArgs"], ["--experimental-vm-modules"])
+        self.assertNotIn("vitest", config)
+
+    def test_native_modules_are_seen_in_the_script(self):
+        for script, flags in (("jest", []), ("NODE_OPTIONS=--experimental-vm-modules jest", [compare.ESM])):
+            with tempfile.TemporaryDirectory() as top:
+                self.assertEqual(compare.node_flags(self.project(top, script)), flags)
 
 
 class Links(unittest.TestCase):
@@ -258,7 +296,7 @@ do echo written >> $file; done
         modules = os.path.join(fakes, "modules")
         fake = mock.patch.object(
             compare.stryker_gaps, "installed",
-            lambda name, *flags: modules if name == "stryker-vitest" else installed(name, *flags),
+            lambda name, *flags: modules if name in ("stryker-vitest", "stryker-jest") else installed(name, *flags),
         )  # fmt: skip
         arguments = [project, "packages/a/src/a.ts", "--tests", "packages/a/src/a.test.ts", "--keep-every", "2"]
         arguments += ["--runs", "1", "--chaos", os.path.join(fakes, "chaos"), "--out", os.path.join(away, "out")]

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Compare Chaos with Stryker 10.2 on one TypeScript or JavaScript file that vitest tests: does
-Chaos find every weak spot that Stryker finds, and how long does each take?
+"""Compare Chaos with Stryker 10.2 on one TypeScript or JavaScript file that vitest or jest
+tests: does Chaos find every weak spot that Stryker finds, and how long does each take?
 
     python3 bench/compare_typescript.py PROJECT FILE --tests TEST [TEST ...] \\
         --chaos CHAOS --out FOLDER [--keep-every N] [--runs 3] [--workers 2]
@@ -8,12 +8,12 @@ Chaos find every weak spot that Stryker finds, and how long does each take?
 FILE and the tests are relative to PROJECT. The project is never written to: each tool works on
 its own copy in a short temporary folder, with the packages of the project, and the copies are
 removed afterwards, also on Ctrl-C and on errors. Stryker is installed once into a cache outside
-the repository and from there only into its own copy, in a folder where it finds the vitest of
-the project. A project with a link to a place outside of it is refused, because the tools could
-write there through it. Only a `node_modules` that is a link is copied instead. The tools do not
-get the environment variables that name the project. When a file of the project has changed all
-the same, for example because a setting of the project names its full path, the result does not
-count and says which one.
+the repository and from there only into its own copy, in a folder where it finds the vitest or
+jest of the project. With both installed, `--runner` says which one to use. A project with a link
+to a place outside of it is refused, because the tools could write there through it. Only a
+`node_modules` that is a link is copied instead. The tools do not get the environment variables
+that name the project. When a file of the project has changed all the same, for example because a
+setting of the project names its full path, the result does not count and says which one.
 
 One audit at a time, the tools take turns, and the middle run by total time counts. Both get the
 same number of workers and the same test files, and neither changes texts. With `--keep-every N`
@@ -47,7 +47,9 @@ import stryker_gaps  # noqa: E402
 SetupError = shared.SetupError
 HERE = os.path.dirname(os.path.abspath(__file__))
 STRYKER = "10.2.0"
-VITEST = ("4", "5")
+# The major versions that Chaos knows, with the program of each.
+RUNNERS = {"vitest": (("4", "5"), "vitest.mjs"), "jest": (("30",), "bin/jest.js")}
+ESM = "--experimental-vm-modules"
 CAUGHT = ("Killed", "Timeout")
 DECIDED = (*CAUGHT, "Survived", "NoCoverage")
 # Caches that a tool writes beside the packages.
@@ -65,13 +67,19 @@ UNKNOWN_END = "it is not known how"
 # --- Reading results. Tested in bench/test_compare_typescript.py. ---------------------------
 
 
-def stryker_config(file, workers, runner, report, vitest_config=None):
+def stryker_config(file, workers, plugin, report, config=None, runner="vitest", node_flags=()):
     """The whole configuration of Stryker. The one of the project is not read. It does not name
     the tests: with its option `testFiles`, Stryker 10.2 tests a mutant that runs while the file
     loads without loading the file again, so that it survives whatever the tests check."""
+    file_of = {"configFile": config} if config else {}
+    # Chaos runs every test file that it is given too.
+    of_runner = {"related": False, **file_of}
+    if runner == "jest":
+        of_runner = {"projectType": "custom", "enableFindRelatedTests": False, **file_of}
     return {
-        "testRunner": "vitest",
-        "plugins": [runner],
+        "testRunner": runner,
+        "testRunnerNodeArgs": list(node_flags),
+        "plugins": [plugin],
         "mutate": [file],
         "concurrency": workers,
         "mutator": {"excludedMutations": ["StringLiteral"]},
@@ -79,8 +87,7 @@ def stryker_config(file, workers, runner, report, vitest_config=None):
         "jsonReporter": {"fileName": report},
         "coverageAnalysis": "perTest",
         "checkers": [],
-        # Chaos runs every test file that it is given too.
-        "vitest": {"related": False, **({"configFile": vitest_config} if vitest_config else {})},
+        runner: of_runner,
         "allowConsoleColors": False,
         "cleanTempDir": "always",
     }
@@ -282,26 +289,49 @@ def copy_packages(project, dest):
         shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns(*NOT_COPIED))
 
 
-def vitest_folder(dest, package):
-    """Where the vitest is that the code in this package gets."""
+def runner_folder(dest, package, name):
+    """Where the test runner is that the code in this package gets, or None."""
     folder = os.path.join(dest, package).rstrip("/")
     while folder.startswith(dest):
-        found = os.path.join(folder, "node_modules", "vitest")
+        found = os.path.join(folder, "node_modules", name)
         if os.path.isfile(os.path.join(found, "package.json")):
             return found
         folder = os.path.dirname(folder)
-    raise SetupError("vitest is not installed in the project")
+    return None
 
 
-def vitest_version(folder):
+def find_runner(dest, package, wanted=None):
+    """`(name, folder, version)` of the test runner of this package."""
+    found = {name: folder for name in RUNNERS if (folder := runner_folder(dest, package, name))}
+    if wanted is None and len(found) > 1:
+        raise SetupError("vitest and jest are both installed in the project, choose one with --runner")
+    name = wanted or next(iter(found), None)
+    if name not in found:
+        raise SetupError(f"{name or 'vitest or jest'} is not installed in the project")
+    version = package_version(found[name])
+    versions = RUNNERS[name][0]
+    if version.split(".")[0] not in versions:
+        raise SetupError(f"{name} {version} is not one of {', '.join(versions)}")
+    return name, found[name], version
+
+
+def package_version(folder):
     with open(os.path.join(folder, "package.json")) as opened:
         return json.load(opened)["version"]
 
 
-def remove_other_tests(vitest, dest, package, tests, config, names):
-    """Takes every test file away from the copy `dest` that vitest would run for this package and
+def node_flags(package):
+    """What Node needs for the native modules of jest, when the `test` script asks for them."""
+    with open(os.path.join(package, "package.json")) as opened:
+        script = json.load(opened).get("scripts", {}).get("test", "")
+    return [ESM] if ESM in script else []
+
+
+def remove_other_tests(runner, folder, dest, package, tests, config, names):
+    """Takes every test file away from the copy `dest` that the runner would run for this package and
     that is not one of `tests`. Returns how many."""
-    command = ["node", os.path.join(vitest, "vitest.mjs"), "list", "--filesOnly", "--json"]
+    command = ["node", os.path.join(folder, RUNNERS[runner][1])]
+    command += ["list", "--filesOnly", "--json"] if runner == "vitest" else ["--listTests", "--json"]
     command += ["--config", config] if config else []
     env, _ = shared.tool_env(names, package)
     done = subprocess.run(command, cwd=package, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -309,11 +339,11 @@ def remove_other_tests(vitest, dest, package, tests, config, names):
         # Something in the project can write a line of its own before it.
         listed = json.loads(done.stdout[done.stdout.index("["):])
     except ValueError:
-        raise SetupError(f"vitest does not list its test files: {(done.stderr or done.stdout).strip()[-500:]}")
-    files = {os.path.realpath(each["file"]) for each in listed}
+        raise SetupError(f"{runner} does not list its test files: {(done.stderr or done.stdout).strip()[-500:]}")
+    files = {os.path.realpath(each["file"] if runner == "vitest" else each) for each in listed}
     given = {os.path.realpath(os.path.join(package, test)) for test in tests}
     if missing := sorted(given - files):
-        raise SetupError(f"vitest does not run {', '.join(os.path.relpath(each, package) for each in missing)}")
+        raise SetupError(f"{runner} does not run {', '.join(os.path.relpath(each, package) for each in missing)}")
     others = sorted(files - given)
     for file in others:
         if not file.startswith(os.path.realpath(package) + os.sep):
@@ -385,12 +415,11 @@ class Copies:
             raise SetupError(f"the tests are not in the package of the file, `{self.package}`")
         self.chaos = os.path.join(new_copy(args, work, "k"), self.package)
         stryker = new_copy(args, work, "r")
-        vitest = vitest_folder(stryker, self.package)
-        self.vitest = vitest_version(vitest)
-        if self.vitest.split(".")[0] not in VITEST:
-            raise SetupError(f"vitest {self.vitest} is not one of {', '.join(VITEST)}")
+        self.runner, folder, self.version = find_runner(stryker, self.package, args.runner)
         self.stryker = os.path.join(stryker, self.package).rstrip("/")
-        self.removed = remove_other_tests(vitest, stryker, self.stryker, self.tests, args.vitest_config, args.names)
+        self.removed = remove_other_tests(
+            self.runner, folder, stryker, self.stryker, self.tests, args.runner_config, args.names
+        )
         self.prepare_chaos()
         self.prepare_stryker()
 
@@ -403,23 +432,26 @@ class Copies:
         settings = (
             f"tests = {shared.toml_list(self.tests)}\n"
             f"workers = {self.args.workers}\nstrings = false\ntime_limit = 86400\n"
-            f'max_survivors = {shared.SURVIVOR_LIMIT}\nrunner = "vitest"\n'
+            f'max_survivors = {shared.SURVIVOR_LIMIT}\nrunner = "{self.runner}"\n'
         )
-        if self.args.vitest_config:
-            settings += f"runner_config = {shared.toml_string(self.args.vitest_config)}\n"
+        if self.args.runner_config:
+            settings += f"runner_config = {shared.toml_string(self.args.runner_config)}\n"
         shared.write_file(self.work, os.path.join(self.chaos, "chaos.toml"), settings)
 
     def prepare_stryker(self):
         # A `node_modules` of its own in the one of the project: Stryker finds its packages in
-        # there first, and the vitest of the project one folder up.
+        # there first, and the test runner of the project one folder up.
         packages = os.path.join(self.stryker, "node_modules", ".stryker", "node_modules")
         shared.inside(self.work, packages)
-        shutil.copytree(stryker_gaps.installed("stryker-vitest", "--legacy-peer-deps"), packages, symlinks=True)
+        shutil.copytree(stryker_gaps.installed(f"stryker-{self.runner}", "--legacy-peer-deps"), packages, symlinks=True)
         scope = os.path.join(packages, "@stryker-mutator")
         self.program = os.path.join(scope, "core", "bin", "stryker.js")
         self.report = os.path.join(self.work, "stryker.json")
-        runner = os.path.join(scope, "vitest-runner", "dist", "src", "index.js")
-        config = stryker_config(self.file, self.args.workers, runner, self.report, self.args.vitest_config)
+        plugin = os.path.join(scope, f"{self.runner}-runner", "dist", "src", "index.js")
+        flags = node_flags(self.stryker) if self.runner == "jest" else []
+        config = stryker_config(
+            self.file, self.args.workers, plugin, self.report, self.args.runner_config, self.runner, flags
+        )
         self.config = os.path.join(self.stryker, "stryker.compare.json")
         shared.write_file(self.work, self.config, json.dumps(config))
 
@@ -637,7 +669,8 @@ def parse_args(argv):
     parser.add_argument("--keep-every", type=int, default=1, metavar="N", help="keep test functions 1, N+1, 2N+1 and so on in each test file, in the copies only (default 1, all)")
     parser.add_argument("--runs", type=int, default=3, help="runs per tool (default 3)")
     parser.add_argument("--workers", type=int, default=2, help="workers of each tool (default 2)")
-    parser.add_argument("--vitest-config", help="the config file of vitest, relative to the package of the file")
+    parser.add_argument("--runner", choices=list(RUNNERS), help="the test runner (default: the one that is installed)")
+    parser.add_argument("--runner-config", "--vitest-config", help="the config file of the test runner, relative to the package of the file")
     parser.add_argument("--chaos", required=True, help="the Chaos binary (a release build)")
     parser.add_argument("--out", required=True, help="folder for the results")
     parser.add_argument("--tmp-base", default="/tmp", help="where the short temporary folder goes (default /tmp)")
@@ -657,15 +690,15 @@ def parse_args(argv):
         if not os.path.isfile(os.path.join(args.project, each)):
             parser.error(f"{each} is no file in {args.project}")
     args.config = None
-    if args.vitest_config:
-        # Relative to the folder of the package, as vitest itself reads it there.
+    if args.runner_config:
+        # Relative to the folder of the package, as the runner itself reads it there.
         package = package_folder(args.project, args.file)
-        config = os.path.normpath(os.path.join(package, args.vitest_config))
-        if os.path.isabs(args.vitest_config) or config.split("/")[0] == "..":
-            parser.error(f"{args.vitest_config} is not relative to the package and inside of the project")
+        config = os.path.normpath(os.path.join(package, args.runner_config))
+        if os.path.isabs(args.runner_config) or config.split("/")[0] == "..":
+            parser.error(f"{args.runner_config} is not relative to the package and inside of the project")
         if not os.path.isfile(os.path.join(args.project, config)):
             parser.error(f"{config} is no file in {args.project}")
-        args.vitest_config = os.path.relpath(config, package or ".")
+        args.runner_config = os.path.relpath(config, package or ".")
         args.config = config
     if len(os.path.realpath(args.tmp_base)) > shared.MAX_TMP_BASE:
         parser.error(f"--tmp-base is longer than {shared.MAX_TMP_BASE} characters, Chaos's socket path would be too long")
@@ -693,7 +726,7 @@ def run_all(args, work):
         "workers of each tool": args.workers,
         "chaos": shared.tool_version(args, shlex.quote(args.chaos)),
         "stryker": STRYKER,
-        "vitest": copies.vitest,
+        copies.runner: copies.version,
         "test files taken from the copy of Stryker": copies.removed,
         "variables the tools do not get": " ".join(shared.tool_env(args.names, work)[1]) or "(none)",
         "copy": "git ls-files and the installed packages" if args.use_git else "whole folder without caches",
