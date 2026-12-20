@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::project::{PRICE, PRICE_TESTS, Project};
+use common::project::{PRICE, PRICE_TESTS, PRICE_TS, Project};
 use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1358,6 +1358,51 @@ fn a_change_that_now_stands_twice_is_unknown_and_not_gone() {
             "{entry}"
         );
     }
+}
+
+#[test]
+fn typescript_code_that_changed_is_gone_or_unknown() {
+    let project = Project::priced_typescript();
+    let report = audited(&project, &["price.ts"]);
+    let twice = "  if (a < 0) {\n    return a * 2;\n  }\n  return a * 2;";
+    let changed =
+        (PRICE_TS.replace("amount > 100", "amount > 101")).replace("  return a * 2;", twice);
+    project.write("price.ts", &changed);
+    let json = verified(&project, &report, &[]);
+    let (list, entry) = found(&json, "amount>=100");
+    assert_eq!(list, "gone", "{json}");
+    assert_eq!(entry["line"], 2, "where it was");
+    let unknown = json["unknown"].as_array().unwrap();
+    let of_twice: Vec<_> = unknown
+        .iter()
+        .filter(|m| m["function"] == "twice")
+        .collect();
+    assert!(!of_twice.is_empty(), "{json}");
+    for entry in of_twice {
+        assert!(
+            entry["reason"].as_str().unwrap().contains("times"),
+            "{entry}"
+        );
+    }
+    assert!(numbers_in(&json, "now_caught").is_empty(), "{json}");
+}
+
+/// A note about the copy is said once, also when the run is checked again.
+#[test]
+fn verify_says_each_note_once() {
+    let project = Project::priced();
+    common::git(&project.base(), &["init", "-q"]);
+    let note = "it does not track this project";
+    let report = audited(&project, &["price.py"]);
+    let json = verified(&project, &report, &[]);
+    let notes = json["notes"].as_array().unwrap();
+    let with_note = notes.iter().filter(|n| n.as_str().unwrap().contains(note));
+    assert_eq!(with_note.count(), 1, "{json}");
+    let id = report["run"].as_str().unwrap();
+    let (code, out, err) = run(&project, &["verify", id]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.matches(note).count(), 1, "{out}");
+    assert_eq!(err.matches(note).count(), 1, "{err}");
 }
 
 #[test]

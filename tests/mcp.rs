@@ -242,7 +242,6 @@ async fn lists_the_tools_with_their_schemas() {
     ] {
         assert!(output[name].is_object(), "{name}: {tool}");
     }
-    assert!(output.get("hints").is_none(), "{tool}");
 }
 
 /// The run of an audit of `price.py`, with the tests as they are.

@@ -77,7 +77,7 @@ pub struct SavedRun {
     pub strings: bool,
     /// What was switched off. A check of the run makes its changes with these, since some are
     /// only made with them, such as a `not` in front of `a is None` while `equality` is off.
-    #[serde(default)]
+    /// Required: a run without it cannot say what was off.
     pub mutations_off: Vec<Mutator>,
     /// The audit stopped before every result was in.
     pub partial: bool,
@@ -577,6 +577,8 @@ mod tests {
             &whole.replace("7f3a2c", "../../x"),
             &whole.replace("7f3a2c", "aaaaaa"),
             &whole.replace("timed_out", "eaten"),
+            // Without it nothing says what that audit had switched off.
+            &whole.replace(r#""mutations_off":["equality"],"#, ""),
         ] {
             fs::write(&path, text).unwrap();
             let error = error();

@@ -656,6 +656,5 @@ async fn a_check_of_the_run_after_new_tests_says_what_they_catch() {
         assert_eq!(list_of(&json, "amount >= 100"), "now_caught", "{json}");
         assert_eq!(list_of(&json, "amount / 2"), "now_caught", "{json}");
         assert_eq!(list_of(&json, "a - b"), "none", "caught by the audit");
-        println!("vitest {major}: {json}");
     }
 }

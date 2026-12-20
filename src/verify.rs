@@ -98,12 +98,13 @@ pub async fn verify(
     .await??;
     let location = locate(&run.file, user)?;
     let mut report = VerifyReport::empty(&run, shown_name(&location.file, &location.root));
-    report.notes = location.notes.clone();
     let missed: Vec<SavedMutant> = (run.mutants.iter())
         .filter(|m| is_missed(&m.result))
         .cloned()
         .collect();
     if missed.is_empty() {
+        // Otherwise the notes come from the project, which has those of `locate` too.
+        report.notes = location.notes;
         return Ok(report);
     }
 
