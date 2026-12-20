@@ -50,6 +50,7 @@ function hear() {
 }
 
 const setup = parse(fs.readFileSync(process.argv[2], "utf8"));
+require("./chaos_patterns.cjs").placesOf(setup).install();
 const jest = (name) => {
   const loaded = createRequire(setup.core)(name);
   return loaded.__esModule && loaded.default ? loaded.default : loaded;

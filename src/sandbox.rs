@@ -74,6 +74,9 @@ pub struct Sandbox {
     made: Made,
     /// What the copy holds, with the size of each folder at its top, biggest first.
     contents: CopySize,
+    /// Folders of a Node project that a runner could find test files in and the copy does not
+    /// have, in the project. Those of `exclude` are not in here, because the user left them out.
+    left_out: Vec<PathBuf>,
     /// Held while the sandbox exists. Whoever can take it knows nobody uses this sandbox.
     _lock: fs::File,
     /// Set once `delete` has tried, so that `drop` does not report the same failure again.
@@ -188,6 +191,7 @@ impl Sandbox {
             cache: cache.to_path_buf(),
             made: Made::default(),
             contents: CopySize::default(),
+            left_out: Vec::new(),
             states: CopyStates(Arc::default()),
             _lock: lock,
             deleted: false,
@@ -231,9 +235,11 @@ impl Sandbox {
             },
             written: AtomicU64::new(0),
             folders: Mutex::new(BTreeMap::new()),
+            left_out: Mutex::default(),
         };
         let copied = copier.copy_tree()?;
         let bytes = copier.written.into_inner();
+        sandbox.left_out = copier.left_out.into_inner().unwrap_or_default();
         sandbox.contents = CopySize::from_folders(copier.folders.into_inner().unwrap_or_default());
         match fs::symlink_metadata(sandbox.copy.join(&file_rel)) {
             Ok(meta) if meta.is_file() => {}
@@ -278,6 +284,11 @@ impl Sandbox {
     /// they can list what the tests do not need in `exclude`.
     pub fn large_copy_note(&self) -> Option<String> {
         self.copy_note_over(LARGE_COPY)
+    }
+
+    /// Folders that a runner could find test files in and that are only in the project.
+    pub fn left_out(&self) -> &[PathBuf] {
+        &self.left_out
     }
 
     /// As `large_copy_note`, for a copy above `limit` bytes. Tests lower the limit.
@@ -566,6 +577,8 @@ struct Copier<'a> {
     /// The size of the files in each folder at the top of the copy, `.` for those in the
     /// top itself.
     folders: Mutex<BTreeMap<OsString, u64>>,
+    /// See `Sandbox::left_out`.
+    left_out: Mutex<Vec<PathBuf>>,
 }
 
 /// A copy above this many bytes is worth a note.
@@ -662,10 +675,20 @@ impl Copier<'_> {
                 children.extend(node.map(|node| (c_string(&entry.file_name()), node)));
                 continue;
             }
-            if self.rules.skips_entry(&rel, &path, kind.is_dir())
-                || path == self.sandboxes
-                || (self.node && packages::is_store(&rel))
-            {
+            let is_skipped = self.rules.skips_entry(&rel, &path, kind.is_dir());
+            if is_skipped || path == self.sandboxes || (self.node && packages::is_store(&rel)) {
+                let is_history = [".git", ".hg"]
+                    .iter()
+                    .any(|name| entry.file_name() == *name);
+                if is_skipped
+                    && self.node
+                    && kind.is_dir()
+                    && !is_history
+                    && !self.rules.is_excluded(&rel)
+                {
+                    let mut left_out = self.left_out.lock().unwrap_or_else(PoisonError::into_inner);
+                    left_out.push(path);
+                }
                 continue;
             }
             let node = if kind.is_symlink() {

@@ -83,8 +83,17 @@ impl World {
             .args(["audit", "src/price.ts", "--json"])
             .current_dir(&self.repo)
             .env("XDG_CONFIG_HOME", self.base.join("cfg"))
-            .env("XDG_CACHE_HOME", self.base.join("cache"));
+            .env("XDG_CACHE_HOME", self.base.join(".cache"));
         command
+    }
+
+    /// What it says when there can be no report.
+    fn refused(&self) -> String {
+        let output = self.command().output().unwrap();
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success() && out.is_empty(), "{out}");
+        assert_eq!(processes_in(&self.base), Vec::<String>::new());
+        String::from_utf8_lossy(&output.stderr).into_owned()
     }
 
     /// Runs the program as a person would. Nothing may be left of it.
@@ -375,4 +384,58 @@ fn a_mutant_that_breaks_the_config_never_survives() {
     let json = World::new(&files).audit();
     assert!(!survivors(&json).iter().any(|s| s == "a - b"), "{json}");
     assert_eq!(json["timed_out"], 0, "{json}");
+}
+
+const ADDS: &str = r#"
+import { total } from "../src/price";
+test("adds", () => { expect(total(1, 2)).toBe(3); });
+"#;
+
+#[test]
+fn without_the_test_files_of_the_project_there_is_no_report() {
+    let config =
+        "module.exports = { testMatch: ['**/*.spec.ts'], testPathIgnorePatterns: ['/old/'] };";
+    let none = World::new(&[("tests/a.test.ts", ADDS), ("jest.config.js", config)]);
+    let error = none.refused();
+    for part in [
+        "jest finds no test file",
+        "testMatch **/*.spec.ts",
+        "testPathIgnorePatterns /old/",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    drop(none);
+
+    let script = r#"{"name": "p", "scripts": {"test": "jest nothing"}}"#;
+    let none = World::new(&[("tests/a.test.ts", ADDS), ("package.json", script)]);
+    let error = none.refused();
+    assert!(error.contains("the arguments nothing"), "{error}");
+    drop(none);
+
+    // `target` is a build folder here, and those are not copied.
+    let files = [
+        ("tests/a.test.ts", ADDS),
+        ("target/CACHEDIR.TAG", ""),
+        (
+            "target/tests/b.test.ts",
+            &ADDS.replace("../src", "../../src"),
+        ),
+        ("target/tests/notes.txt", ""),
+    ];
+    let world = World::new(&files);
+    let error = world.refused();
+    assert!(
+        error.contains("not copy: target/tests/b.test.ts. "),
+        "{error}"
+    );
+    let settings = "workers = 2\nexclude = [\"target\"]\n";
+    fs::write(world.repo.join("chaos.toml"), settings).unwrap();
+    assert_eq!(world.audit()["test_files_used"], 1);
+}
+
+#[test]
+fn files_after_find_related_tests_are_no_patterns() {
+    let script = r#"{"name": "p", "scripts": {"test": "jest --findRelatedTests src/price.ts"}}"#;
+    let world = World::new(&[("tests/a.test.ts", ADDS), ("package.json", script)]);
+    assert_eq!(world.audit()["test_files_used"], 1);
 }

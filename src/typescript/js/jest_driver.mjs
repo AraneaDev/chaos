@@ -14,6 +14,8 @@ import { Copy } from "./chaos_copy.mjs";
 import {
   FileGraph,
   both,
+  checkFound,
+  filesLeftOut,
   firstRun,
   folder,
   helper,
@@ -48,6 +50,8 @@ const TRANSFORM = path.join(here, "jest_transform.cjs");
 const STAY_TIME = 5000;
 
 const copy = new Copy(start.copy);
+const { placesOf } = createRequire(import.meta.url)("./chaos_patterns.cjs");
+const places = placesOf(start);
 
 let installed;
 let globalConfig;
@@ -97,6 +101,8 @@ async function open() {
   process.argv = [process.argv[0], command, ...start.arguments];
   const { buildArgv } = createRequire(command)("../build/index.js");
   const argv = await buildArgv(start.arguments);
+  // Then what stands after the options are not patterns for test files.
+  if (argv.findRelatedTests) argv._ = [];
   for (const name of NOT_OURS) delete argv[name];
   Object.assign(argv, {
     config: start.config ?? undefined,
@@ -112,6 +118,7 @@ async function open() {
   argv.seed ??= 1;
   const listed = argv.projects?.length > 0 ? argv.projects : [process.cwd()];
   const read = await allOf("jest-config").readConfigs(argv, listed);
+  places.install();
   globalConfig = { ...read.globalConfig, bail: 0, collectCoverage: false, reporters: [] };
   const isAsked = chooseProjects(argv);
   const configs = read.configs.filter(isAsked);
@@ -135,6 +142,8 @@ async function open() {
   for (const { config } of projects) runners[config.runner] = !isPlainRunner(config.runner);
   writeFileSync(setupPath, stringify({
     core: installed.core,
+    copy: start.copy,
+    original: start.original,
     command,
     args: start.arguments,
     helper: runtime,
@@ -197,7 +206,7 @@ function unknownPart(config) {
 
 async function readProject(read, name) {
   const real = read.transform.map(([pattern, file, options]) => [pattern, file, options ?? {}]);
-  const config = {
+  const config = places.marked({
     ...read,
     cache: false,
     collectCoverage: undefined,
@@ -207,7 +216,7 @@ async function readProject(read, name) {
       TRANSFORM,
       { real: file, options, config: { ...read, cache: false, transform: real } },
     ]),
-  };
+  });
   const Runtime = fromJest("jest-runtime");
   await allOf("jest-resolve").preloadResolver?.(config.resolver);
   const context = await Runtime.createContext(config, {
@@ -216,14 +225,23 @@ async function readProject(read, name) {
     watch: false,
     watchman: false,
   });
-  const { SearchSource } = allOf("@jest/core");
-  const found = await new SearchSource(context).getTestPaths(globalConfig, config);
-  const tests = found.tests.map((test) => test.path).sort();
+  const tests = (await testsIn(config, context, context.hasteFS.getAllFiles())).sort();
   const unknown = tests.length > 0 && unknownPart(config);
-  if (!unknown) return { name, config, context, tests };
+  if (!unknown) return { name, read, config, context, tests };
   const what = `${name ? ` of the jest project "${name}"` : ""} left out: they use ${unknown}`;
   left.set(what, (left.get(what) ?? 0) + tests.length);
-  return { name, config, context, tests: [] };
+  return { name, read, config, context, tests: [] };
+}
+
+// Those of `files` that are test files. jest decides that by whole paths, so it gets the paths
+// that they have in the project.
+async function testsIn(config, context, files) {
+  const { SearchSource } = allOf("@jest/core");
+  const original = places.searched(config);
+  const hasteFS = { getAllFiles: () => files.map(places.toOriginal) };
+  const source = new SearchSource({ ...context, config: original, hasteFS });
+  const found = await source.getTestPaths(globalConfig, original);
+  return found.tests.map((test) => places.toCopy(test.path));
 }
 
 // What a worker can load before it knows what to run: nothing that a test can change.
@@ -547,12 +565,42 @@ async function list({ files: asked }) {
     const isKnown = files.some(({ file }) => isIn(file, one)) || left.size > 0;
     if (!isKnown) notes.push(`jest has no test file ${one}.`);
   }
+  const missing = asked ? [] : await testsLeftOut();
+  checkFound("jest", { count: files.length, missing, notes, looked: howItLooks() });
   // Nothing in the source says who uses it, so ask all of them.
   if (files.every(({ found }) => found !== "loads")) {
     for (const file of files) file.found = "unsure";
   }
   const others = files.filter(({ found }) => found === "nothing");
   return { files, notes, skips: skipsOf(others.map(({ file }) => file), files) };
+}
+
+// The test files of the project in folders that the copy does not have.
+async function testsLeftOut() {
+  const left = filesLeftOut();
+  const missing = new Set();
+  for (const { config, context } of left.length > 0 ? projects : []) {
+    const known = new Set(config.moduleFileExtensions.map((extension) => `.${extension}`));
+    const ignored = config.modulePathIgnorePatterns.map((pattern) => new RegExp(pattern));
+    const isKnown = (file) =>
+      known.has(path.extname(file)) && !ignored.some((pattern) => pattern.test(file));
+    for (const file of await testsIn(config, context, left.filter(isKnown))) missing.add(file);
+  }
+  return [...missing].map((file) => path.relative(start.copy, file));
+}
+
+// The settings that say which files are tests, for a message.
+function howItLooks() {
+  const given = start.arguments.length > 0 ? ` with the arguments ${start.arguments.join(" ")}` : "";
+  const settings = projects.map(({ name, config, read }) => {
+    const { roots, testMatch, testRegex, testPathIgnorePatterns } = places.searched(config);
+    const { modulePathIgnorePatterns } = read;
+    const used = { roots, testMatch, testRegex, testPathIgnorePatterns, modulePathIgnorePatterns };
+    const all = Object.entries(used).filter(([, value]) => value.length > 0);
+    const of = name ? `the project "${name}" has ` : "";
+    return of + all.map(([key, value]) => `${key} ${value.join(", ")}`).join("; ");
+  });
+  return `jest looks for them${given} with these settings: ${settings.join(". ")}.`;
 }
 
 // Whether the config lists projects and this package is in one of them.

@@ -1,7 +1,14 @@
 // What the driver of every test runner does alike: the connection with Chaos, the helper in the
 // process of the driver, what the tests and what they start write down, and what the source of a
 // file tells about the files that it loads. `session.rs` describes the messages.
-import { appendFileSync, existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import process from "node:process";
@@ -9,7 +16,7 @@ import { stripVTControlCharacters } from "node:util";
 import { fileKey } from "./chaos_tests.mjs";
 
 // A config or a global setup runs in here and can change these.
-const { Map, RegExp, Set, String } = globalThis;
+const { Error, Map, RegExp, Set, String } = globalThis;
 const { parse, stringify } = JSON;
 
 const MESSAGE_LIMIT = 2000;
@@ -130,6 +137,45 @@ export function skipsOf(others, all) {
     "through a package or a server can be among them. Then name the test files in the " +
     '"tests" setting, and exactly those run.'
   );
+}
+
+// A report says which mutants no test reaches, so it needs the test files that the project has.
+// `count` is how many there are to run, `missing` are those that the copy does not have, and
+// `looked` says how they were looked for.
+export function checkFound(name, { count, missing, notes, looked }) {
+  if (missing.length > 0) {
+    const names = missing.slice(0, NAMES).join(", ");
+    const more = missing.length > NAMES ? ` and ${missing.length - NAMES} more` : "";
+    throw new Error(
+      `${name} also runs test files that Chaos does not copy: ${names}${more}. They are in a ` +
+      "cache, a build folder or a virtual environment. Put that folder in the `exclude` setting " +
+      `to do without them. ${looked}`,
+    );
+  }
+  if (count > 0) return;
+  const why = notes.length > 0 ? ` ${notes.join(" ")}` : "";
+  throw new Error(`${name} finds no test file that can run.${why} ${looked}`);
+}
+
+// The files in the project that are not in the copy and that no setting leaves out.
+export function filesLeftOut() {
+  const files = [];
+  const folders = [...start.left_out];
+  while (folders.length > 0) {
+    const at = folders.pop();
+    let entries = [];
+    try {
+      entries = readdirSync(at, { withFileTypes: true });
+    } catch {
+      // The runner cannot read it either.
+    }
+    for (const entry of entries) {
+      const file = path.join(at, entry.name);
+      if (entry.isDirectory() && entry.name !== "node_modules") folders.push(file);
+      if (entry.isFile()) files.push(file);
+    }
+  }
+  return files.sort();
 }
 
 // Runs those of `files` that load the audited file for sure, and gives the others in `rest`: first

@@ -73,7 +73,7 @@ impl World {
         let project = open_project(location, &settings, &user).unwrap();
         let runner = find_runner(&project, &settings).unwrap();
         assert_eq!(runner.version.major, major);
-        let sandbox = Sandbox::create_in(&project, &[], &base.join("cache")).unwrap();
+        let sandbox = Sandbox::create_in(&project, &[], &base.join(".cache")).unwrap();
         let source = fs::read_to_string(&file).unwrap();
         let found = find_mutants(&source, &file, &FindOptions::default()).unwrap();
         let instrumented = instrument(&source, &file, &found, TOKEN).unwrap();
@@ -427,7 +427,7 @@ test("sleeps", () => net(1) === 0 || new Promise(() => {}), 1e9);
         let next = done(&mut session, None, &all(&first)).await;
         assert_eq!(next.failure(), None);
         session.close().await.unwrap();
-        let cache = world.repo.parent().unwrap().join("cache");
+        let cache = world.repo.parent().unwrap().join(".cache");
         assert_eq!(running_with(&cache), Vec::<String>::new());
     }
 }
@@ -848,7 +848,7 @@ test("leaves one", () => {
             Some(Signal::Number(libc::SIGKILL)),
             "{end:#?}"
         );
-        let cache = world.repo.parent().unwrap().join("cache");
+        let cache = world.repo.parent().unwrap().join(".cache");
         let sleeping = || {
             let all = running_with(&cache).into_iter();
             all.filter(|command| command.starts_with("sleep")).count()

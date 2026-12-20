@@ -55,7 +55,7 @@ use wire::{Answer, Extra, Live, Message, Named, Request, Run, Spec};
 
 /// The folder in that of the session where everything writes down what it reaches in a job.
 const REACHED: &str = "reached";
-const FILES: [(&str, &str); 10] = [
+const FILES: [(&str, &str); 11] = [
     ("chaos_runtime.js", include_str!("js/chaos_runtime.js")),
     ("chaos_copy.mjs", include_str!("js/chaos_copy.mjs")),
     ("chaos_modules.mjs", include_str!("js/chaos_modules.mjs")),
@@ -63,6 +63,7 @@ const FILES: [(&str, &str); 10] = [
     ("chaos_driver.mjs", include_str!("js/chaos_driver.mjs")),
     ("vitest_runner.mjs", include_str!("js/vitest_runner.mjs")),
     ("vitest_driver.mjs", include_str!("js/vitest_driver.mjs")),
+    ("chaos_patterns.cjs", include_str!("js/chaos_patterns.cjs")),
     ("jest_transform.cjs", include_str!("js/jest_transform.cjs")),
     ("jest_worker.cjs", include_str!("js/jest_worker.cjs")),
     ("jest_driver.mjs", include_str!("js/jest_driver.mjs")),
@@ -211,6 +212,10 @@ struct Start<'a> {
     modules: &'a Path,
     /// The copy of everything that can change during an audit.
     copy: &'a Path,
+    /// What that is the copy of. A runner can match a pattern against a whole path.
+    original: &'a Path,
+    /// Folders in `original` that are not in the copy and can have test files.
+    left_out: &'a [PathBuf],
     root: &'a Path,
     config: Option<PathBuf>,
     /// What the `test` script of the project gives to the runner.
@@ -263,6 +268,8 @@ impl Session {
             folder: &folder,
             modules: &modules,
             copy: &copy,
+            original: &copy_root,
+            left_out: s.left_out(),
             root: &root,
             config: runner.config.as_ref().map(|config| s.path_of(config)),
             arguments: &runner.script.arguments,

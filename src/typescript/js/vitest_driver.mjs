@@ -8,12 +8,15 @@
 import { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   FileGraph,
   both,
+  checkFound,
+  filesLeftOut,
   firstRun,
   folder,
   helper,
@@ -128,6 +131,14 @@ async function open() {
     // Without a seed of the user it is the time, and every session would have another order.
     const { seed } = config.sequence;
     if (seed >= began && seed <= Date.now()) config.sequence.seed = 1;
+  }
+  // Which modules Node loads itself, and for which a hook of a plugin is there.
+  const { seeAll } = createRequire(import.meta.url)("./chaos_patterns.cjs").placesOf(start);
+  for (const { config, vite } of everyProject()) {
+    seeAll(config.server?.deps);
+    for (const plugin of vite.config.plugins) {
+      for (const hook of ["resolveId", "load", "transform"]) seeAll(plugin[hook]?.filter);
+    }
   }
   compiled.watch(vitest, everyProject());
   keepOrder();
@@ -263,6 +274,8 @@ async function choose(files) {
     const known = all.some((spec) => isIn(spec.moduleId, file)) || left.size > 0;
     if (!known) notes.push(`vitest has no test file ${file}.`);
   }
+  const missing = files ? [] : testsLeftOut();
+  checkFound("vitest", { count: all.length, missing, notes, looked: howItLooks() });
   if (files) return { all, chosen: all, unsure: new Set(), notes };
   const { config } = vitest;
   config.related = [start.audited];
@@ -513,6 +526,31 @@ async function run(specs, { active, loading, bail, files, doubtful, last }) {
   const cut = vitest.isCancelling && failed.every((list) => list.length === 0);
   const { ids, tokens } = away;
   return { ...result, signal: stoppedBy, unhandled, met, cut, outside: { ids, tokens } };
+}
+
+// The test files of the project in folders that the copy does not have.
+function testsLeftOut() {
+  const left = filesLeftOut().map((file) => path.relative(start.original, file));
+  const isTest = (file) =>
+    vitest.projects.some((project) =>
+      project.matchesTestGlob(path.join(start.copy, file), () =>
+        readFileSync(path.join(start.original, file), "utf8"),
+      ),
+    );
+  return left.filter(isTest);
+}
+
+// The settings that say which files are tests, for a message.
+function howItLooks() {
+  const settings = vitest.projects.map(({ name, config }) => {
+    const { dir, root, include, exclude, includeSource } = config;
+    const used = { include, exclude, includeSource };
+    const all = Object.entries(used).filter(([, value]) => value?.length > 0);
+    const of = name ? `the project "${name}" has ` : "";
+    const at = path.relative(start.copy, dir || root) || ".";
+    return `${of}folder ${at}; ${all.map(([key, value]) => `${key} ${value.join(", ")}`).join("; ")}`;
+  });
+  return `vitest looks for them with these settings: ${settings.join(". ")}.`;
 }
 
 // The test files of the project, and what their source tells about the audited file. vitest reads

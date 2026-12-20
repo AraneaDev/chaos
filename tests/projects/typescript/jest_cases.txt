@@ -973,3 +973,95 @@ export { sum } from "./gen";
 --- tests/a.test.ts
 import { build, net } from "../src/price";
 test("writes", async () => { net(1); build(4, 2); const { sum } = await import("../src/use"); expect(sum).toBe(6); });
+
+=== path_tests
+forms: babel
+mutant: a + b => a - b
+--- jest.config.js
+module.exports = { testPathIgnorePatterns: ['/node_modules/', '\\.cache', '/p/', 'sandboxes', '/chaos/'], watchPathIgnorePatterns: ['/p/'], coveragePathIgnorePatterns: ['/p/'] };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(total(1, 2)).toBe(3); });
+
+=== path_modules
+mutant: a + b => a - b
+--- jest.config.js
+module.exports = { modulePathIgnorePatterns: ['/\\.cache/', '/p/src/old/'] };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(total(1, 2)).toBe(3); });
+--- src/old/package.json
+{"name": "x"}
+
+=== path_regex
+mutant: a + b => a - b
+--- jest.config.js
+module.exports = { testRegex: ['^(?!.*/p/).*\\.test\\.ts$'] };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(total(1, 2)).toBe(3); });
+
+=== path_match
+mutant: a + b => a - b
+--- jest.config.js
+module.exports = { testMatch: ['**/*.test.ts', '!**/.cache/**', '!**/p/**'] };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(total(1, 2)).toBe(3); });
+
+=== path_transform
+mutant: a + b => a - b
+--- jest.config.js
+module.exports = { transform: { '/\\.cache/.*\\.ts$': '<rootDir>/broken.js', '^.+\\.ts$': 'babel-jest' }, transformIgnorePatterns: ['/node_modules/', '/\\.cache/', '/p/'] };
+--- broken.js
+module.exports = { process() { throw new Error('not for this file'); } };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(total(1, 2)).toBe(3); });
+
+=== path_mapper
+mutant: a + b => a - b
+--- jest.config.js
+module.exports = { moduleNameMapper: { '/sandboxes/': '<rootDir>/other.js', '^@/(.*)$': '<rootDir>/src/$1' } };
+--- other.js
+module.exports = {};
+--- tests/a.test.ts
+import { total } from "@/price";
+test("a", () => { expect(total(1, 2)).toBe(3); });
+
+=== path_unmocked
+mutant: a + b => a - b
+--- jest.config.js
+module.exports = { automock: true, unmockedModulePathPatterns: ['/sandboxes/', 'table'] };
+--- src/table.ts
+import { total } from "./price";
+export const table = () => total(1, 2);
+--- tests/a.test.ts
+import { table } from "../src/table";
+jest.unmock("../src/price");
+test("a", () => { expect(table()).toBe(3); });
+--- tests/b.test.ts
+import { net, rate, total } from "../src/price";
+test("mocked", () => { expect(total(1, 2)).toBeUndefined(); });
+
+=== path_own_folder
+mutant: a + b => a - b
+--- jest.config.js
+module.exports = { testPathIgnorePatterns: [__dirname + '/skipped/', __dirname.replaceAll('/', '[/]') + '/x/'], modulePathIgnorePatterns: ['<rootDir>/skipped/'], transformIgnorePatterns: ['<rootDir>/plain/'], testMatch: ['<rootDir>/**/*.test.ts'] };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(total(1, 2)).toBe(3); });
+--- skipped/b.test.ts
+test("b", () => { throw new Error("not a test"); });
+
+=== path_projects
+mutant: a + b => a - b
+mutant: 10 + 2 => 10 - 2
+--- jest.config.js
+module.exports = { projects: [{ displayName: 'a', testMatch: ['**/a.test.ts'], testPathIgnorePatterns: ['/\\.cache/'] }, { displayName: 'b', testMatch: ['**/b.test.ts'] }] };
+--- tests/a.test.ts
+import { net, rate, total } from "../src/price";
+test("a", () => { expect(total(1, 2)).toBe(3); });
+--- tests/b.test.ts
+import { net, rate, total } from "../src/price";
+test("b", () => { expect(rate).toBe(12); });

@@ -132,7 +132,7 @@ impl World {
         let project = open_project(location, &settings, &user).unwrap();
         let runner = find_runner(&project, &settings).unwrap();
         assert_eq!((runner.kind, runner.version.major), (RunnerKind::Jest, 30));
-        let sandbox = Sandbox::create_in(&project, &[], &base.join("cache")).unwrap();
+        let sandbox = Sandbox::create_in(&project, &[], &base.join(".cache")).unwrap();
         let source = fs::read_to_string(&file).unwrap();
         let found = find_mutants(&source, &file, &FindOptions::default()).unwrap();
         let instrumented = instrument(&source, &file, &found, TOKEN).unwrap();
@@ -401,7 +401,7 @@ test("sleeps", () => net(1) === 0 ? undefined : new Promise(() => {}), 1e9);
         assert_eq!((names(&next).len(), next.failure()), (3, None));
     }
     session.close().await.unwrap();
-    let cache = world.repo.parent().unwrap().join("cache");
+    let cache = world.repo.parent().unwrap().join(".cache");
     assert_eq!(running_with(&cache), Vec::<String>::new());
 }
 
@@ -449,7 +449,7 @@ test("leaves one", () => {
     assert!(failure.contains("ended before its tests did"), "{failure}");
     assert!(result.reached);
 
-    let cache = world.repo.parent().unwrap().join("cache");
+    let cache = world.repo.parent().unwrap().join(".cache");
     let sleeping = || {
         let all = running_with(&cache).into_iter();
         all.filter(|command| command.starts_with("sleep")).count()
@@ -971,7 +971,7 @@ async fn plain_fails(world: &World, form: &str, case: &Case, id: Option<u32>) ->
     let json = fs::read_to_string(repo.join("package.json")).unwrap();
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
     let script = json["scripts"]["test"].as_str().unwrap();
-    let cache = base.join("cache");
+    let cache = base.join(".cache");
     let script = format!(
         "{script} --maxWorkers=2 --no-watchman --cacheDirectory={}",
         cache.display()

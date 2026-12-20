@@ -50,7 +50,7 @@ impl Project {
         let repo = base.join("repo");
         fs::create_dir_all(&repo).unwrap();
         fs::create_dir_all(base.join("cfg/chaos")).unwrap();
-        fs::create_dir_all(base.join("cache")).unwrap();
+        fs::create_dir_all(base.join(".cache")).unwrap();
         fs::write(
             base.join("cfg/chaos/config.toml"),
             format!(
@@ -94,7 +94,7 @@ impl Project {
     }
 
     pub fn sandboxes(&self) -> usize {
-        let folder = self.base().join("cache/chaos/sandboxes");
+        let folder = self.base().join(".cache/chaos/sandboxes");
         let Ok(entries) = fs::read_dir(folder) else {
             return 0;
         };
@@ -106,7 +106,7 @@ impl Project {
     pub fn env(&self, cmd: &mut Command) {
         cmd.current_dir(&self.repo)
             .env("XDG_CONFIG_HOME", self.base().join("cfg"))
-            .env("XDG_CACHE_HOME", self.base().join("cache"))
+            .env("XDG_CACHE_HOME", self.base().join(".cache"))
             .env_remove("VIRTUAL_ENV");
     }
 
@@ -115,7 +115,7 @@ impl Project {
         cmd.args(args)
             .current_dir(&self.repo)
             .env("XDG_CONFIG_HOME", self.base().join("cfg"))
-            .env("XDG_CACHE_HOME", self.base().join("cache"))
+            .env("XDG_CACHE_HOME", self.base().join(".cache"))
             .env_remove("VIRTUAL_ENV")
             .timeout(Duration::from_secs(600));
         cmd
