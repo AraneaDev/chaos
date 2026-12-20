@@ -545,3 +545,39 @@ fn a_mock_of_a_package_and_an_environment_lead_to_the_file() {
         "{json}"
     );
 }
+
+/// The only test file that uses the audited one cannot load in the copy.
+#[test]
+fn a_test_file_that_fails_before_it_loads_the_file_leaves_the_mutants_open() {
+    let mut files = vec![
+        ("tests/a.test.ts", ADDS),
+        ("tests/b.test.ts", "test('b', () => {});"),
+        (
+            "jest.config.js",
+            "module.exports = { resolver: '<rootDir>/own.js' };",
+        ),
+        (
+            "own.js",
+            "module.exports = (name, options) => {
+               if (/\\/\\.cache\\/.*\\/tests$/.test(options.basedir) && name === '../src/price') {
+                 throw new Error('outside');
+               }
+               return options.defaultResolver(name, options);
+             };",
+        ),
+    ];
+    let json = World::new(&files).audit();
+    // jest says it in its own words.
+    let why = "Cannot find module '../src/price' from 'tests/a.test.ts'";
+    common::nothing_is_known(&json, "tests/a.test.ts", why);
+
+    // With another file that does load it, everything is as it was.
+    files.push((
+        "tests/more/c.test.ts",
+        "import { total } from '../../src/price'; test('c', () => { expect(total(1, 2)).toBe(3); });",
+    ));
+    let json = World::new(&files).audit();
+    assert_eq!(json["not_scored"]["total"], 0, "{json}");
+    assert!(json["killed"].as_u64() > Some(0), "{json}");
+    assert!(json["not_reached"].as_u64() > Some(0), "{json}");
+}

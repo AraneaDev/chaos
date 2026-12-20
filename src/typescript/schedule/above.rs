@@ -227,6 +227,7 @@ async fn lost(
     let inside = package.strip_prefix(&ctx.project.copy_root);
     let inside = inside.unwrap_or(package);
     let mut far = files_of(own);
+    far.extend(open_files(own));
     far.retain(|file| !file.starts_with(inside));
     if ctx.settings.tests.is_none() && !far.is_empty() {
         let top = &ctx.project.copy_root;
@@ -250,6 +251,16 @@ fn files_of(run: &FirstRun) -> BTreeSet<&Path> {
     files.filter(|file| passed.contains(file)).collect()
 }
 
+/// The test files that failed before they could load the audited file, when no other loads it. One
+/// of them may use it, so then nobody knows what the tests say about a mutant.
+fn open_files(run: &FirstRun) -> Vec<&Path> {
+    let failed = run.failed_files.iter().map(|(file, _)| file);
+    let broken = run.errors.iter().filter_map(|error| error.file.as_ref());
+    let all = failed.chain(broken).chain(&run.late_files);
+    let open = all.filter(|_| !run.is_loaded()).map(PathBuf::as_path);
+    open.collect::<BTreeSet<_>>().into_iter().collect()
+}
+
 fn passed(run: &FirstRun) -> impl Iterator<Item = &TestResult> {
     run.tests.iter().filter(|test| test.state == State::Passed)
 }
@@ -263,7 +274,8 @@ fn difference(own: &FirstRun, there: &[FirstRun]) -> Option<String> {
     let ran: HashSet<&Path> = (there.iter().flat_map(|run| &run.ran))
         .map(|id| id.file.as_path())
         .collect();
-    let gone = files.iter().filter(|file| !ran.contains(*file));
+    let open = open_files(own);
+    let gone = (files.iter().chain(&open)).filter(|file| !ran.contains(*file));
     let gone: Vec<String> = gone.map(|file| file.display().to_string()).collect();
     if !gone.is_empty() {
         let verb = if gone.len() == 1 { "does" } else { "do" };
@@ -290,7 +302,10 @@ fn difference(own: &FirstRun, there: &[FirstRun]) -> Option<String> {
         .filter(|_| own.unhandled.is_empty())
         .map(|error| format!("{}: {}", error.name, error.message));
     let ended = (there.iter())
-        .flat_map(|run| run.late_files.iter().chain(&run.failed_files))
+        .flat_map(|run| {
+            let failed = run.failed_files.iter().map(|(file, _)| file);
+            run.late_files.iter().chain(failed)
+        })
         .chain(there.iter().flat_map(|run| &run.lost).map(|id| &id.file))
         .filter(|file| files.contains(file.as_path()))
         .map(|file| file.display().to_string());

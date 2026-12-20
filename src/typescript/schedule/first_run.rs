@@ -8,10 +8,10 @@ use crate::schedule::together::{TESTS_CLASH, join_all};
 use crate::schedule::{Failure, stopped_note};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::session::{
-    Failure as Problem, FirstRun, SessionError, State, TestFiles, TestId, signal_of,
+    Failure as Problem, FileId, FirstRun, SessionError, State, TestFiles, TestId, signal_of,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
 
@@ -182,12 +182,15 @@ async fn judge(
             // What has failed once is not used, whatever it did the other time.
             let notes = std::mem::take(&mut first.notes);
             let late_files = std::mem::take(&mut first.late_files);
+            let failed_files = std::mem::take(&mut first.failed_files);
             first = merged(again, &failed);
             first.notes = notes;
             first.late_files = late_files;
+            first.failed_files = failed_files;
             took = began.elapsed();
         }
-        if !first.tests.iter().any(|test| test.state == State::Passed) {
+        let passes = first.tests.iter().any(|test| test.state == State::Passed);
+        if !passes && !is_open(&first) {
             return Err(Failure::TestsFail {
                 names: failed.described(&failed.names()),
                 output: failed.said.values().cloned().collect::<Vec<_>>().join("\n"),
@@ -227,6 +230,8 @@ async fn judge(
     }
     let is_incomplete = !first.errors.is_empty()
         || !first.late_files.is_empty()
+        // One of these may be the one that uses it.
+        || (!loaded && !first.failed_files.is_empty())
         || !first.lost.is_empty()
         || !unreliable.is_empty()
         || (first.tests.iter()).any(|t| matches!(t.state, State::Failed | State::Unfinished));
@@ -237,6 +242,26 @@ async fn judge(
         loaded,
         is_incomplete,
     })
+}
+
+/// Whether a test file failed before it could load the audited file, while another one works and
+/// none loads it. Then nobody knows whether a test reaches a mutant. An error of no file in
+/// particular is of the whole run.
+fn is_open(first: &FirstRun) -> bool {
+    if first.is_loaded() || !first.unhandled.is_empty() {
+        return false;
+    }
+    let failed_tests = (first.tests.iter())
+        .filter(|test| matches!(test.state, State::Failed | State::Unfinished))
+        .map(|test| Some(test.id.file.as_path()));
+    let failed: HashSet<Option<&Path>> = (first.errors.iter().map(|e| e.file.as_deref()))
+        .chain(failed_tests)
+        .chain(first.failed_files.iter().map(|(file, _)| Some(&**file)))
+        .chain(first.late_files.iter().map(|file| Some(&**file)))
+        .chain(first.lost.iter().map(|id| Some(&*id.file)))
+        .collect();
+    let works = |id: &FileId| !failed.contains(&Some(&id.file));
+    !failed.contains(&None) && first.ran.iter().any(works)
 }
 
 /// The test files that are asked for, and the list that the first lane makes of them.

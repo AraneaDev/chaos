@@ -94,6 +94,38 @@ fn each_way_to_lose_a_test_is_named() {
     );
 }
 
+/// Such a file could use the audited one, so with the own config nothing is known of the mutants.
+#[test]
+fn a_file_that_fails_before_it_loads_anything_has_to_run() {
+    let mut own = run(&[], false);
+    own.failed_files.push(("a".into(), "Error: no".into()));
+    let gone = "a does not run there";
+    let other = run(&[test("", "c", "y", PASSED, &[])], false);
+    assert_eq!(difference(&own, &[other]).unwrap(), gone);
+    let there = run(&[test("", "a", "x", PASSED, &[2])], false);
+    assert_eq!(difference(&own, &[there]), None);
+    let mut fails = FirstRun::default();
+    fails.ran.push(FileId {
+        project: String::new(),
+        file: "a".into(),
+    });
+    assert_eq!(difference(&own, &[fails]), None);
+    // vitest 5 knows more often that a file uses the audited one, and then it is an error.
+    let mut broken = FirstRun::default();
+    broken.errors.push(Problem {
+        name: "Error".into(),
+        message: "no".into(),
+        file: Some("a".into()),
+    });
+    let other = run(&[test("", "c", "y", PASSED, &[])], false);
+    assert_eq!(difference(&broken, &[other]).unwrap(), gone);
+    // With another file that uses the audited one it is not used here either.
+    let b = [test("", "b", "x", PASSED, &[2])];
+    let mut own = run(&b, false);
+    own.failed_files.push(("a".into(), "Error: no".into()));
+    assert_eq!(difference(&own, &[run(&b, false)]), None);
+}
+
 /// A package can run its files twice, such as once for each environment.
 #[test]
 fn a_test_in_two_projects_has_to_run_twice() {

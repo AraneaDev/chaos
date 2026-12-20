@@ -2375,3 +2375,44 @@ async fn a_config_above_gets_what_its_own_script_gives_and_needs_no_test_of_the_
         }
     }
 }
+
+/// The only test file that uses the audited one cannot load in the copy.
+#[tokio::test]
+async fn a_test_file_that_fails_before_it_loads_the_file_leaves_the_mutants_open() {
+    let uses = r#"
+import { expect, test } from "vitest";
+import { total } from "../src/price";
+test("adds", () => { expect(total(1, 2)).toBe(3); });
+"#;
+    // Nobody can tell from its source that this one uses the file.
+    let hidden = r#"
+import { expect, test } from "vitest";
+const name = ["..", "src", "price.ts"].join("/");
+const { total } = await import(name);
+test("adds", () => { expect(total(1, 2)).toBe(3); });
+"#;
+    let other = "import { test } from 'vitest'; test('b', () => {});";
+    let config = r#"export default {
+  plugins: [{ name: "own", enforce: "pre", load(id) { if (/\/\.cache\/.*tests\/a/.test(id)) throw new Error("outside"); } }],
+};"#;
+    for (major, test) in [(4, uses), (4, hidden), (5, uses), (5, hidden)] {
+        let mut files = vec![
+            ("tests/a.test.ts", test),
+            ("tests/b.test.ts", other),
+            ("vitest.config.mjs", config),
+        ];
+        let world = World::new(major, &files).await;
+        let (code, out, error) = chaos(&world, &["audit", "src/price.ts", "--json"]);
+        assert_eq!(code, 0, "{major} {test}: {error}");
+        let json: Value = serde_json::from_str(&out).unwrap();
+        common::nothing_is_known(&json, "tests/a.test.ts", "outside");
+        drop(world);
+
+        files.push(("tests/c.test.ts", uses));
+        let world = World::new(major, &files).await;
+        let (code, out, error) = chaos(&world, &["audit", "src/price.ts", "--json"]);
+        assert_eq!(code, 0, "{major} {test}: {error}");
+        let json: Value = serde_json::from_str(&out).unwrap();
+        assert!(json["killed"].as_u64() > Some(0), "{json}");
+    }
+}

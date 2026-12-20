@@ -10,6 +10,8 @@ use std::time::Duration;
 const LONG_NUMBER: usize = 4;
 /// How many files a note names.
 const NAMES: usize = 10;
+/// And how many characters of an error.
+const WHY: usize = 300;
 
 /// Which test. The same in every session of the same copy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -159,9 +161,9 @@ pub struct FirstRun {
     /// What was left out and what to know about the project, one or two sentences each.
     pub notes: Vec<String>,
     /// Files that ran only to see whether they use the audited file, and failed without having
-    /// loaded it.
+    /// loaded it. With each what was wrong.
     #[serde(default)]
-    pub failed_files: Vec<PathBuf>,
+    pub failed_files: Vec<(PathBuf, String)>,
     /// The same for those that took too long, so nobody knows what they use.
     #[serde(default)]
     pub late_files: Vec<PathBuf>,
@@ -246,13 +248,23 @@ impl FirstRun {
     pub(super) fn note_unused(&mut self) {
         let mut why = Vec::new();
         if !self.failed_files.is_empty() {
-            let files = listed(&self.failed_files);
+            // Without any file that uses it, one of these may have been the one.
+            let is_loaded = self.is_loaded();
+            let names = self.failed_files.iter().map(|(file, why)| match is_loaded {
+                true => file.display().to_string(),
+                false => format!("{} ({why})", file.display()),
+            });
+            let files = listed(names);
             why.push(format!(
                 "fails in the copy of the project and did not load it: {files}"
             ));
         }
         if !self.late_files.is_empty() {
-            why.push(format!("did not finish: {}", listed(&self.late_files)));
+            let late = self
+                .late_files
+                .iter()
+                .map(|file| file.display().to_string());
+            why.push(format!("did not finish: {}", listed(late)));
         }
         let count = self.failed_files.len() + self.late_files.len();
         if count > 0 {
@@ -265,6 +277,11 @@ impl FirstRun {
                 why.join(". What ")
             ));
         }
+    }
+
+    /// Whether anything has loaded the audited file.
+    pub fn is_loaded(&self) -> bool {
+        !self.outside.tokens.is_empty() || self.files.iter().any(|file| !file.tokens.is_empty())
     }
 
     /// Adds what the end of the global setup gave.
@@ -405,6 +422,18 @@ impl fmt::Display for FileId {
 
 impl JobResult {
     /// Why a run of these tests fails, `None` when it passes.
+    /// What kept this file from loading the audited one, in short and without its name.
+    pub(super) fn why_unused(&self) -> String {
+        let test = self.tests.iter().find(|test| test.state == State::Failed);
+        let error = self.errors.iter().chain(&self.unhandled).next();
+        let why = match (test, error) {
+            (Some(test), _) => test.message.clone(),
+            (None, Some(error)) => format!("{}: {}", error.name, error.message),
+            (None, None) => "its process ended".to_string(),
+        };
+        short(&why)
+    }
+
     pub fn failure(&self) -> Option<String> {
         let test = self.tests.iter().find(|test| test.state == State::Failed);
         test.map(|test| format!("{}: {}", test.id, test.message))
@@ -418,16 +447,21 @@ impl JobResult {
     }
 }
 
-fn listed(files: &[PathBuf]) -> String {
-    let names = files
-        .iter()
-        .take(NAMES)
-        .map(|file| file.display().to_string());
-    let mut text = names.collect::<Vec<_>>().join(", ");
-    if files.len() > NAMES {
-        text.push_str(&format!(" and {} more", files.len() - NAMES));
+fn listed(names: impl ExactSizeIterator<Item = String>) -> String {
+    let count = names.len();
+    let mut text = names.take(NAMES).collect::<Vec<_>>().join(", ");
+    if count > NAMES {
+        text.push_str(&format!(" and {} more", count - NAMES));
     }
     text
+}
+
+/// The first line of an error that says something.
+pub(super) fn short(text: &str) -> String {
+    let line = text.lines().find(|line| !line.trim().is_empty());
+    (line.unwrap_or("no reason was given").trim().chars())
+        .take(WHY)
+        .collect()
 }
 
 fn add_new<T: Clone + PartialEq>(to: &mut Vec<T>, from: &[T]) {
@@ -553,7 +587,9 @@ mod tests {
                 "tests": [], "files": [], "errors": [], "unhandled": [], "others": ["a.js"],
                 "outside": {"ids": [], "tokens": tokens.split_terminator(' ').collect::<Vec<_>>()},
                 "globalSetup": false, "notes": ["same"],
-                "failed_files": files("f", failed), "late_files": files("l", late),
+                "failed_files": (files("f", failed).iter())
+                    .map(|file| (file, format!("no {file}")))
+                    .collect::<Vec<_>>(), "late_files": files("l", late),
             });
             serde_json::from_value::<FirstRun>(first).unwrap()
         };
@@ -561,8 +597,10 @@ mod tests {
         assert_eq!(joined.others, [PathBuf::from("a.js")]);
         assert_eq!(joined.notes.len(), 2, "{:?}", joined.notes);
         assert!(joined.notes[1].starts_with("7 test files"));
-        assert!(joined.notes[1].contains("did not load it: f0, f1, f0."));
+        assert!(joined.notes[1].contains("did not load it: f0 (no f0), f1 (no f1), f0 (no f0)."));
         assert!(joined.notes[1].contains("did not finish: l0, l1, l2, l3."));
+        let joined = FirstRun::joined(vec![part(2, 0, "t"), part(0, 0, "t")]).unwrap();
+        assert!(joined.notes[1].contains("did not load it: f0, f1."));
         let joined = FirstRun::joined(vec![part(0, 0, ""), part(0, 0, "")]).unwrap();
         assert_eq!(joined.notes, ["same"]);
         // Only one of them knows that a server has loaded the file.

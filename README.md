@@ -208,7 +208,8 @@ Chaos follows the config of jest, with its `projects`, transforms, environments 
 - Test files never share a process, also with `--runInBand`, and `workerThreads` becomes processes.
 - A project with a `testRunner` other than `jest-circus`, or a `runner` that is not built on the one of jest, is left out, with a note.
 - The option `--filter` and the setting `testSequencer` are not followed, and the report says so.
-- A function in the config, such as a plugin written inside the options of `babel-jest`, cannot be given to another process. Chaos stops and names the place. In a file of its own, such as `babel.config.js`, it works.
+- A function in the config, such as a plugin written inside the options of `babel-jest`, cannot be given to another process. Chaos stops and names the place. In a file of its own, such as `babel.config.js`, it works. This also stops a project with a function in `globals` or `testEnvironmentOptions`, which jest drops without a word when it uses workers.
+- In a folder with glob characters in its name, such as `[id]`, `<rootDir>` in the `testMatch` of `projects` finds nothing in jest itself, while Chaos does run those files.
 
 Patterns such as `testPathIgnorePatterns` and `transformIgnorePatterns` see each path as it is in your project, not where the copy is. Code of your own that looks at whole paths, in a transformer or a resolver, gets those of the copy.
 
@@ -223,6 +224,8 @@ The config file is the one that the `test` script gives the runner, also when it
 The tests get the variables that the script sets, in front of the runner, through `cross-env` or with `export`, and the flags for Node. Chaos does not follow a program that sets more, such as `dotenv` or `env-cmd`, or a file that the script reads with `source`. The report names it, and what it sets has to be there when you start Chaos. With a vitest config above the package, this is the script next to that config, as when you run `npm test` there. What only the script of the package sets is then not there.
 
 When the runner has no test file to run, or finds test files in a folder that Chaos does not copy, such as a build folder, there is no report but a message that names them. Put such a folder in `exclude` to do without its tests.
+
+When no test file loads the audited file and one fails before it could, the changes are not measured, rather than not reached, and they do not count for the score. The report names that test file and its error.
 
 Node is the first one on your path that is not in the project, in the workspace or repository around it, or in any `node_modules`. The `node` key in your own settings file names another.
 

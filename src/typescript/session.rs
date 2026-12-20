@@ -41,7 +41,7 @@ use crate::schedule::{stopped_by, stopped_note};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::runner::{Runner, RunnerKind, ScriptStart};
 use node::Node;
-use results::LastErrors;
+use results::{LastErrors, short};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -469,12 +469,13 @@ impl Session {
         let ids = first.ran.iter_mut().chain(&mut first.lost);
         ids.for_each(|id| launch.name_file(&mut id.file));
         for path in (first.others.iter_mut())
-            .chain(&mut first.failed_files)
+            .chain(first.failed_files.iter_mut().map(|(file, _)| file))
             .chain(&mut first.late_files)
         {
             launch.name_file(path);
         }
-        for note in &mut first.notes {
+        let why = first.failed_files.iter_mut().map(|(_, why)| why);
+        for note in first.notes.iter_mut().chain(why) {
             launch.name_in(note);
         }
         share.check(&first).map_err(SessionError::Files)?;
@@ -531,8 +532,8 @@ impl Session {
             }
             let value = match answer {
                 Answer::Result(value) => value,
-                Answer::Failed(_) | Answer::NoTests(_) => {
-                    unused.push(name(extra));
+                Answer::Failed(why) | Answer::NoTests(why) => {
+                    unused.push((name(extra), short(&why)));
                     continue;
                 }
                 Answer::Stopped => return Err(self.gone(stop).await),
@@ -552,7 +553,7 @@ impl Session {
                         (Some(signal), None) => rest.push_front((extra, Some(signal))),
                         (Some(_), Some(_)) => late.push(name(extra)),
                         _ if matches!(end, Answer::TimedOut) => late.push(name(extra)),
-                        _ => unused.push(name(extra)),
+                        _ => unused.push((name(extra), "its process ended".to_string())),
                     }
                     continue;
                 }
@@ -571,8 +572,9 @@ impl Session {
             }
             let used = peak();
             let before = first.files.len();
+            let why = result.why_unused();
             if !first.add(result) {
-                unused.push(name(extra));
+                unused.push((name(extra), why));
             } else if first.files.len() > before {
                 first.peak = first.peak.max(used);
             }
