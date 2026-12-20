@@ -230,10 +230,15 @@ pub struct Report {
     pub mutants: usize,
     /// The whole audit, from the start.
     pub seconds: u64,
+    /// Changes with which a test fails, or the tests do not load or run to their end.
     pub killed: usize,
+    /// Changes with which the tests take far longer than without. They count as noticed.
     pub timed_out: usize,
+    /// Changes in code that tests run, and that none of them notices.
     pub survived: usize,
+    /// Changes in code that no test runs. They count as missed.
     pub not_reached: usize,
+    /// Changes that say nothing about the tests, with the reasons.
     pub not_scored: NotScored,
     /// Whether string literals were mutated.
     pub strings: bool,
@@ -245,6 +250,7 @@ pub struct Report {
     pub test_files_left_out: usize,
     /// Test files that do not seem to load the file and were not tried.
     pub test_files_not_tried: usize,
+    /// The tests ran, and none of them loads the file.
     pub no_test_loads_file: bool,
     /// The audit stopped before every result was in.
     pub partial: bool,
@@ -269,8 +275,8 @@ pub struct Report {
     pub not_reached_mutants: Vec<Unreached>,
     /// Set when the copy of the project could not be deleted: where it is still.
     pub sandbox_left_behind: Option<String>,
-    /// What Chaos decided about the project's folders that you should know, such as a
-    /// folder it would not copy. One sentence each.
+    /// What you should know about the project and its tests, such as a folder that is not copied,
+    /// tests that fail without any change, or which config of a workspace was used.
     pub notes: Vec<String>,
 }
 
@@ -285,7 +291,10 @@ pub struct NotScored {
     pub total: usize,
     /// Places Chaos found and could not write a switch for.
     pub could_not_be_switched: usize,
+    /// Nothing certain can be said, for example because a test file fails before it loads the
+    /// audited file.
     pub not_measured: usize,
+    /// There was no time or memory left.
     pub not_run: usize,
     /// Why, for each kind and reason.
     pub reasons: Vec<ReasonCount>,

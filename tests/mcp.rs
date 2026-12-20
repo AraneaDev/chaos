@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const TOOL_DESCRIPTION: &str = "Find changes to one source file that its tests do not notice. Start with only \"file\". Runs the project's tests in a copy, so it can take minutes.";
+const TOOL_DESCRIPTION: &str = "Mutation testing for one Python, TypeScript or JavaScript file. Makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off).";
 
 #[derive(Clone, Default)]
 struct Notices(Arc<Mutex<Vec<ProgressNotificationParam>>>);

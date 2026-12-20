@@ -14,7 +14,7 @@ cargo build --release
 
 The binary is `target/release/chaos`.
 
-Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScript and JavaScript with vitest 4 or 5 or jest 30. Other versions are refused with a message. I have never run it on a real Mac yet.
+Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScript and JavaScript with vitest 4 or 5 or jest 30 on Node 22 or newer. Other versions are refused with a message. I have never run it on a real Mac yet.
 
 ## Use
 
@@ -52,7 +52,19 @@ Survived, worst first (3 of 3 places):
           No test tells this number from the changed one.
 ```
 
-The score is caught divided by caught plus missed, rounded down, so 100 means nothing was missed. It counts every change by itself, also where the report shows several as one entry. Caught is killed plus timed out. Missed is survived plus not reached by any test. Mutants that could not be switched, were not measured or were not run are not scored, and the report counts them. A file with nothing to score has no score. A file that no test loads scores 0 and the report says so.
+This is what each outcome means:
+
+| Outcome | Meaning | Score |
+|---|---|---|
+| killed | A test fails with the change, or the tests no longer load or run to their end | caught |
+| timed out | The tests take far longer than without the change | caught |
+| survived | Tests run the changed code, and all of them pass | missed |
+| not reached | No test runs the changed code | missed |
+| not measured | Nothing certain can be said, for example because a test file fails before it loads your file | not counted |
+| not run | There was no time or memory left for it | not counted |
+| could not be switched | Chaos cannot put the change in the file, see below for such places | not counted |
+
+The score is caught divided by caught plus missed, rounded down, so 100 means nothing was missed. It counts every change by itself, also where the report shows several as one entry. Caught is killed plus timed out. Missed is survived plus not reached by any test. Mutants that could not be switched, were not measured or were not run are not scored, and the report counts them. A file with nothing to score has no score. A file that no test loads scores 0 and the report says so. A project without any test file gets a message and no report, since nothing can be said about its tests. `--list` works there too.
 
 The report only claims what was measured. The line under a place says what no test notices, and not that nothing is checked there: the tests may well catch the other changes at that place. When some test files were not tried, it says how many instead of saying "not reached by any test". When the time limit stops the audit, the report is marked partial and the score covers only what ran.
 
@@ -158,7 +170,7 @@ VariableReplacer and VariableInserter are no part of that: they only run for a n
 
 ### TypeScript and JavaScript
 
-Chaos tests changes in TypeScript and JavaScript with the vitest or jest of the project. It reads `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` and `.cjs`, and no `.d.ts` files, which hold only types. The project folder is the nearest one with a `package.json`, else as for Python. The kinds of change have the same names as for Python:
+Chaos tests changes in TypeScript and JavaScript with the vitest 4 or 5 or the jest 30 in the `node_modules` of the project. A project with Yarn Plug'n'Play has no such folder and is refused. Chaos does not check types, so a change that the compiler would refuse is tested like any other. It reads `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` and `.cjs`, and no `.d.ts` files, which hold only types. The project folder is the nearest one with a `package.json`, else as for Python. The kinds of change have the same names as for Python:
 
 | Kind | Change |
 |---|---|
@@ -184,15 +196,34 @@ Some changes are left out of a test run, each with its reason, because a build t
 
 An emptied block or `case` still declares its names. So where the code after it uses a `var` from that block, it finds `undefined` and not an error, and a name from an emptied `case` hides one with the same name outside the `switch`. Such a change can survive where the same edit by hand would fail.
 
-Types, imports, `declare`, overloads and the names of decorators are never changed, and neither are enums. A text that is a key in an object or the name of a field, an attribute of a JSX element, a directive, or what `require` or `Symbol` is called with is left alone too.
+Types, imports, `declare`, overloads and the names of decorators are never changed, since they are no code that runs or only say what is used. Enums are left alone too, because TypeScript does not allow a value that is worked out later in every one of them. A text that is a key in an object or the name of a field, an attribute of a JSX element, a directive, or what `require` or `Symbol` is called with is left alone too.
 
-The first run takes the test files whose imports lead to the changed file. The source does not always tell, for example when a test starts a program or asks a server. So test files that have something like that in their source run once too, and when at most 100 others are left, those do as well. Only test files that used the changed file are run again for the changes. With more than 100 others a note names the first ten that did not run. If one of them matters, name the test files in the `tests` setting: then exactly those run, all of them.
+How the tests for a file are found: the first run takes the test files whose imports lead to the changed file. The source does not always tell, for example when a test starts a program or asks a server. So test files that have something like that in their source run once too, and when at most 100 others are left, those do as well. Only test files that used the changed file are run again for the changes. With more than 100 others a note names the first ten that did not run. If one of them matters, name the test files in the `tests` setting: then exactly those run, all of them.
+
+With several workers the first run is divided over them, and each test file runs in one. When the tests fail or take too long that way, they run one after the other and one worker does the rest of the audit, which the report says. A change is caught as soon as one test fails. It survives only when every test passes of each file that has reached it.
 
 A test can start a program or a worker thread that loads the changed file itself. It learns from the environment which change is switched on. In these cases Chaos does not notice what happens there, so a change can look as if no test notices or reaches it:
 
 - The test gives the program an environment of its own without `CHAOS_MUTANT` (so `env: {}`, and not `{ ...process.env, .. }`). It then runs the original code.
 - The program may not read or write files in the cache folder, as with `node --permission`. Without reading it runs the original code, and without writing it cannot tell what it reached.
 - The test reads the changed file and runs its text in a new context with `vm.runInNewContext` and the like. That runs the original code, unless the context gets `process`. A note names test files that look like it.
+
+### Compared with Stryker
+
+This is about Stryker 10.2 with its default settings, as its code and the description of its settings have it.
+
+| | Chaos | Stryker |
+|---|---|---|
+| What is changed | One file at a time | Every file that the setting `mutate` names |
+| Text in the code | Only with `--strings` or `strings = true` | Changed by default |
+| Comparison | `a < b` becomes each of the other comparisons, and so does `a === b` | `<` becomes `<=` and `>=`, `===` becomes `!==` |
+| Calculation | `+` becomes each of `-`, `*`, `/`, `%` and `**` | `+` becomes `-` |
+| Tests that fail without any change | Left out and named in the report | The run stops |
+| Tests for one change | All tests of the files that reach it | The tests that cover it |
+| Pool of vitest | That of your config | `threads`, unless you set another one |
+| Time for one change | 3 times the usual time and 2 seconds, or 1.5 times and 5 seconds when that is longer | 1.5 times the usual time and 5 seconds, and what Stryker itself needs on top |
+| Types | Not checked | Checked when you add a checker plugin |
+| Switching changes off | By kind, with `mutations_off` | Also by line, with a `// Stryker disable` comment |
 
 ### The interpreter
 
@@ -203,21 +234,23 @@ Chaos uses a `.venv` or `venv` in the project if there is one, else the active `
 Chaos follows the config of jest, with its `projects`, transforms, environments and setup files, and what the `test` script gives to jest: variables, flags for Node and arguments. Native modules work when the script has `--experimental-vm-modules`, as jest itself asks for. Each test file runs in a Node process of its own, so nothing that one change leaves behind reaches the next. A few things are different from running jest yourself:
 
 - `ts-jest` does not check types, because the switches that Chaos puts in the file are not typed as your code is.
-- A change that ends the process before the tests are done is caught, also when the exit code is 0. With one test file jest itself then ends without an error and without a result.
+- A change that ends the process before the tests are done is caught, also when the exit code is 0. With one test file jest itself then ends without an error and without a result. Chaos counts this the same way with vitest.
 - What a change leaves open, such as a timer or a server, counts as it does in jest. With one test file or `--runInBand` jest waits for it and never ends, so the change is caught as a timeout. With more test files jest stops its worker processes, and nobody notices.
-- Test files never share a process, also with `--runInBand`, and `workerThreads` becomes processes.
+- Test files never share a process, also with `--runInBand`, and `workerThreads` becomes processes. So when one test file looks at what another one has left behind, it does not see that, and a change that only shows there survives or counts as not reached.
 - A project with a `testRunner` other than `jest-circus`, or a `runner` that is not built on the one of jest, is left out, with a note.
 - The option `--filter` and the setting `testSequencer` are not followed, and the report says so.
 - A function in the config, such as a plugin written inside the options of `babel-jest`, cannot be given to another process. Chaos stops and names the place. In a file of its own, such as `babel.config.js`, it works. This also stops a project with a function in `globals` or `testEnvironmentOptions`, which jest drops without a word when it uses workers.
-- In a folder with glob characters in its name, such as `[id]`, `<rootDir>` in the `testMatch` of `projects` finds nothing in jest itself, while Chaos does run those files.
+- When your project lies in a folder with glob characters in its name, such as `[id]`, jest finds nothing with `<rootDir>` in the `testMatch` of `projects`. The copy has another name, so Chaos does run those files.
 
-Patterns such as `testPathIgnorePatterns` and `transformIgnorePatterns` see each path as it is in your project, not where the copy is. Code of your own that looks at whole paths, in a transformer or a resolver, gets those of the copy.
+Patterns such as `testPathIgnorePatterns` and `transformIgnorePatterns` see each path as it is in your project, not where the copy is.
 
 ### The runner
 
 For TypeScript and JavaScript, Chaos runs the tests with the vitest or jest in your `node_modules`. They run from the nearest package above the file that names one of the two in its `test` script or in a config file. When no package does, they run from the nearest one that depends on a runner, else from the nearest package. With a runner in every package, only the tests of the package of the file run, not those of other packages that use it.
 
-There is one exception, for a vitest workspace. When a vitest config in a folder above that package lists `projects`, and the package is one of them, the tests run from there. Then the tests of its other projects count too, as they do when you run vitest there yourself. This holds only when no test of the package itself is lost: every test file that its own config runs for this file has to run there too, its tests have to pass without a change, and they have to reach the same code. A test that fails with its own config too does not count for this, and a package without tests of its own has none to lose. Otherwise the tests run with the config of the package, and those of other packages do not count. To find out, Chaos lets vitest load each config above the package, the nearest first, in the copy. When one lists the package, Chaos runs the tests of the package once there and once with its own config, which takes extra time. A config that does not load, or that lists only other packages, changes nothing. The report says which config was used and why. With `runner_config` Chaos does not look above, so name the config of the package itself to run only its own tests. vitest 4 and 5 do not read `vitest.workspace` files any more, so Chaos does not either.
+#### Which config in a workspace
+
+There is one exception to that, for a vitest workspace. When a vitest config in a folder above that package lists `projects`, and the package is one of them, the tests run from there. Then the tests of its other projects count too, as they do when you run vitest there yourself. This holds only when no test of the package itself is lost: every test file that its own config runs for this file has to run there too, its tests have to pass without a change, and they have to reach the same code. They also have to check as much: a setup file that the package gives them has to be there with the same text, and `dangerouslyIgnoreUnhandledErrors` must not be set only above. A test that fails with its own config too does not count for this. A package that has no tests of its own, or whose own config does not load or has a global setup that fails, has none to lose. The same goes when its config and global setup are not ready after two minutes, or after a quarter of the time that is left when that is less. Otherwise the tests run with the config of the package, and those of other packages do not count. To find out, Chaos lets vitest load each config above the package, the nearest first, in the copy. When one lists the package, Chaos runs the tests of the package once there and once with its own config, which takes extra time. A config that does not load, or that lists only other packages, changes nothing. The report says which config was used and why. To choose the config yourself, name it in `runner_config` in the `chaos.toml` next to the `package.json` of the package. Then Chaos does not look above, so with the config of the package itself only its own tests run. vitest 4 and 5 do not read `vitest.workspace` files any more, so Chaos does not either.
 
 The config file is the one that the `test` script gives the runner, also when it starts the runner through another script, as with `npm run unit`. A config that only another script names is not used. When the script names none, it is the one that the runner finds by itself. Chaos reads only simple commands. When a script holds more, such as a variable in the name of the config, a `cd` or another `--root`, the runner's default config is used and the report says so. A config file that is named but does not exist is an error, and so are two commands that name different ones. With `runner_config` the scripts do not choose the config or the runner. For vitest the other options of the script, such as `--project` and `--dir`, are not used.
 
@@ -254,9 +287,12 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - Tests run as normal programs, so only audit code you trust. A project's own `.venv/bin/python` is started without asking. The copy keeps tests from changing your project by accident; it does not stop a test that means harm. For code you do not trust, run Chaos in a container or a virtual machine.
 - A virtual environment in the project is used where it is, not copied, and so are the packages in `node_modules`. A test that writes into either changes the original. New files next to those packages, such as a cache, stay in the copy.
 - Links inside an installed package are not looked for, since that would mean reading all packages. When one leads into your project, a test that goes through it reaches the original. That holds for a link to your source in a package (`node_modules/x/src`), for one in a `node_modules` below a subfolder of a package, and for a package outside the project that links back to your source. An installed package that imports a package of your workspace gets the original too.
-- A virtual environment in the project is used where it is, not copied, and so is `node_modules`. A test that writes into either changes the original.
 - A link in the project that leads outside the copy still points at the real place. A test that writes through it changes what is there.
 - With vitest on Linux, a test that writes to a file of the project through a hard link outside the project can give a wrong "survived", because Chaos does not see that change and can use what was compiled before it.
+- Tests that use a fixed port can get in each other's way when several changes are tested at once. When they fail that way, Chaos uses one worker. When they do not, because a test gets its answer from the server of another worker, a change can wrongly survive. Set `workers = 1` for such tests.
+- The tests see the paths of the copy. For TypeScript and JavaScript, a test that expects the full path of your project fails without any change and is left out, and a transformer, resolver or plugin of your own that looks at full paths gets those of the copy.
+- A TypeScript or JavaScript project with a global setup, or with a test that always fails, can take several times longer to audit, because many changes then get a new session of the runner.
+- In a vitest workspace, tests are compared by name to choose the config. A test whose name is another one each time, with a random part or a full path, counts as lost there, and then the config of the package is used. Of two cases of `test.each` whose names only differ in digits, one can stand in for another that is lost. The same test on random data can make the choice differ between two audits. When the system stops the process that loads the config above, that config is not used, and the report says so. Set `runner_config` in such a project.
 - The copies live in `$XDG_CACHE_HOME/chaos/sandboxes`, else `~/.cache/chaos/sandboxes`, and are deleted at the end. Every worker has its own copy, so a 1 GB project with four workers needs about 4 GB there, less on a file system that shares blocks between copies. Chaos makes no extra copies once less than 512 MB would be left.
 - A Unix socket path is limited to about 100 bytes, and the sockets live in that cache folder. When its path is too long, Chaos says so: set `XDG_CACHE_HOME` to a shorter folder.
 - A mutant that takes far longer than usual counts as timed out. On Linux, time in which other programs kept it from running does not count, up to 60 seconds. On macOS it does count, so leave the machine some room there.
@@ -274,7 +310,7 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - A vitest snapshot that is not stored yet is written as vitest does it, so a test passes with it, also with a change in the code. In CI it fails. Nothing is written in your own project.
 - Chaos keeps what vitest has compiled for the length of one audit. It does not do that in a project with other plugins than those of Vite and vitest themselves, since their output can differ each time. Such an audit is slower.
 - It uses a compiled file again only while nothing has changed in the copy of the project. After a test has written something in there, the files that are asked for next are compiled again, so an audit with such tests takes longer. What a plugin reads outside the project is not looked at, and neither is what a plugin remembers itself.
-- A vitest project with a global setup gets a new session of vitest for every change, since a test can leave something behind in there. That takes longer.
+- A vitest or jest project with a global setup gets a new session for every change, since a test can leave something behind in there.
 - Results can be wrong when tests keep state outside the project, such as a cache or a database.
 - A process in its own session with an emptied environment escapes if its test kills pytest itself.
 - A test file or `conftest.py` cannot be audited. Audit the code it tests instead.
