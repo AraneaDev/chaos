@@ -43,30 +43,54 @@ fn added_changed_and_deleted_lines() {
     let dir = base_of(&tmp);
     repo(&dir, &[("a.py", TEN)]);
     let file = dir.join("a.py");
-    // Line 2 changed, a line after 4 added, 7 and 8 deleted.
+    // Line 2 changed, a line after 4 added, 7 and 8 deleted: f and i are around them now.
     let now = TEN
         .replace("b = 2", "b = 20")
         .replace("d = 4\n", "d = 4\nnew = 0\n")
         .replace("g = 7\nh = 8\n", "");
     fs::write(&file, now).unwrap();
-    assert_eq!(lines(&file, "HEAD"), [(2, 2), (5, 5)]);
-    // Moved: two lines swap places, and only those count.
+    assert_eq!(lines(&file, "HEAD"), [(2, 2), (5, 5), (7, 8)]);
+    // Moved: two lines swap places, and only those and the lines around them count.
     fs::write(&file, TEN.replace("c = 3\nd = 4\n", "d = 4\nc = 3\n")).unwrap();
     let moved = lines(&file, "HEAD");
     assert!(!moved.is_empty(), "{moved:?}");
-    assert!(moved.iter().all(|(a, b)| *a >= 3 && *b <= 4), "{moved:?}");
+    assert!(moved.iter().all(|(a, b)| *a >= 2 && *b <= 5), "{moved:?}");
     fs::write(&file, TEN).unwrap();
     assert_eq!(lines(&file, "HEAD"), []);
 }
 
 #[test]
-fn only_deleted_lines_count_as_no_line() {
+fn deleted_lines_count_the_lines_around_them() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = base_of(&tmp);
     repo(&dir, &[("a.py", TEN)]);
     let file = dir.join("a.py");
-    fs::write(&file, TEN.replace("e = 5\n", "").replace("j = 10\n", "")).unwrap();
-    assert_eq!(lines(&file, "HEAD"), []);
+    // Removing a guard changes what the code around it does.
+    let now = TEN.replace("e = 5\n", "").replace("j = 10\n", "");
+    fs::write(&file, now).unwrap();
+    // Around e: d and f. After the last line there is nothing, which selects nothing.
+    assert_eq!(lines(&file, "HEAD"), [(4, 5), (8, 9)]);
+    fs::write(&file, TEN.replace("a = 1\n", "")).unwrap();
+    assert_eq!(lines(&file, "HEAD"), [(1, 1)]);
+}
+
+#[test]
+fn a_hunk_header_that_does_not_parse_is_an_error_that_names_it() {
+    assert_eq!(
+        new_lines(b"@@ -3,2 +3,0 @@\n@@ -9 +8 @@ x\n").unwrap(),
+        [3..=4, 8..=8]
+    );
+    for header in [
+        "@@ -1 +x @@",
+        "@@ -1 @@",
+        "@@ -1 +2,y @@",
+        "@@ -1 +4294967295,2 @@",
+    ] {
+        let error = new_lines(format!("{header}\n").as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(header), "{error}");
+    }
 }
 
 #[test]
@@ -203,12 +227,18 @@ fn changed_files_are_the_existing_ones_below_the_folder_untracked_too() {
     test_git(&dir, &["mv", "app/moved_and_edited.py", "app/both.py"]);
     write(&dir, &[("app/both.py", &TEN.replace("a = 1", "a = 2"))]);
     let app = dir.join("app");
-    let expected: Vec<PathBuf> = [".gitignore", "both.py", "edited.py", "loose.py"]
-        .iter()
-        .map(|n| app.join(n))
-        .collect();
+    let expected: Vec<PathBuf> = [
+        ".gitignore",
+        "both.py",
+        "deleted_lines.py",
+        "edited.py",
+        "loose.py",
+    ]
+    .iter()
+    .map(|n| app.join(n))
+    .collect();
     assert_eq!(changed_files(&app, "HEAD").unwrap(), expected);
-    assert_eq!(changed_files(&dir, "HEAD").unwrap().len(), 5);
+    assert_eq!(changed_files(&dir, "HEAD").unwrap().len(), 6);
 }
 
 #[test]
@@ -273,7 +303,7 @@ fn an_unknown_base_and_no_repository_are_clear_errors() {
 fn nothing_of_the_repository_runs() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = base_of(&tmp);
-    repo(&dir, &[("a.py", TEN)]);
+    repo(&dir, &[("a.py", TEN), ("b.py", TEN)]);
     let marker = dir.join("ran");
     let touch = format!("touch {}", marker.display());
     // Set after the commit, so that only Chaos could run them.
@@ -294,13 +324,51 @@ fn nothing_of_the_repository_runs() {
     ] {
         test_git(&dir, &["config", key, value]);
     }
-    let file = dir.join("a.py");
-    fs::write(
-        &file,
-        TEN.replace("b = 2", "b = 3").replace("e = 5", "e = 6"),
-    )
-    .unwrap();
-    assert_eq!(lines(&file, "HEAD"), [(2, 2), (5, 5)]);
-    assert_eq!(changed_files(&dir, "HEAD").unwrap(), [file]);
+    // A filter whose name is not UTF-8, for `b.py`.
+    let mut config = fs::read(dir.join(".git/config")).unwrap();
+    config.extend(b"[filter \"\xff\"]\n\tclean = ");
+    config.extend(format!("{touch}; cat\n").as_bytes());
+    fs::write(dir.join(".git/config"), config).unwrap();
+    fs::create_dir_all(dir.join(".git/info")).unwrap();
+    fs::write(dir.join(".git/info/attributes"), b"b.py filter=\xff\n").unwrap();
+    let (a, b) = (dir.join("a.py"), dir.join("b.py"));
+    let now = TEN.replace("b = 2", "b = 3").replace("e = 5", "e = 6");
+    for file in [&a, &b] {
+        fs::write(file, &now).unwrap();
+        assert_eq!(lines(file, "HEAD"), [(2, 2), (5, 5)]);
+    }
+    assert_eq!(changed_files(&dir, "HEAD").unwrap(), [a, b]);
     assert!(!marker.exists(), "a command of the repository ran");
+
+    // A partial clone fetches a blob that it lacks to compare it, through the ssh command of
+    // the repository.
+    let clone = dir.join("clone");
+    repo(&clone, &[("a.py", TEN)]);
+    let fetched = dir.join("fetched");
+    let ssh = format!("touch {}; false", fetched.display());
+    for (key, value) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.url", "ssh://example.invalid/r"),
+        ("core.sshCommand", &ssh),
+    ] {
+        test_git(&clone, &["config", key, value]);
+    }
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD:a.py"])
+        .current_dir(&clone)
+        .output()
+        .unwrap();
+    let blob = String::from_utf8(out.stdout).unwrap();
+    let blob = blob.trim();
+    let objects = clone.join(".git/objects");
+    fs::remove_file(objects.join(&blob[..2]).join(&blob[2..])).unwrap();
+    let file = clone.join("a.py");
+    fs::write(&file, TEN.replace("b = 2", "b = 3")).unwrap();
+    assert!(changed_lines(&file, "HEAD").is_err());
+    assert!(
+        !fetched.exists(),
+        "git fetched through the ssh command of the repository"
+    );
 }

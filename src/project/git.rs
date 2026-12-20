@@ -9,7 +9,7 @@ use crate::limits::stop_tree;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -146,24 +146,31 @@ pub fn diff(
 fn no_filters(top: &Path) -> Result<Vec<OsString>, GitFailed> {
     let args = ["config", "-z", "--name-only", "--get-regexp", r"^filter\."];
     let (_, out) = run_git_with(top, &args, None, &[0, 1])?;
-    let mut names = BTreeSet::new();
+    // As bytes: a name that is not UTF-8 is a filter too, and has to be switched off as it is.
+    let mut names: BTreeSet<&[u8]> = BTreeSet::new();
     for key in out.split(|b| *b == 0).filter(|k| !k.is_empty()) {
-        let key = String::from_utf8_lossy(key);
-        let name = (key.strip_prefix("filter.")).and_then(|rest| rest.rsplit_once('.'));
-        if let Some((name, _)) = name {
-            names.insert(name.to_string());
+        let Some(rest) = key.strip_prefix(b"filter.") else {
+            continue;
+        };
+        if let Some(dot) = rest.iter().rposition(|b| *b == b'.') {
+            names.insert(&rest[..dot]);
         }
     }
     let mut options = Vec::new();
     for name in names {
-        if name.contains(['=', '\n']) {
+        if name.iter().any(|b| matches!(b, b'=' | b'\n')) {
             return Err(GitFailed(format!(
-                "the git filter {name:?} cannot be switched off, so Chaos does not run git diff"
+                "the git filter {:?} cannot be switched off, so Chaos does not run git diff",
+                String::from_utf8_lossy(name)
             )));
         }
         for setting in ["clean=", "smudge=", "process=", "required=false"] {
+            let mut option = b"filter.".to_vec();
+            option.extend_from_slice(name);
+            option.push(b'.');
+            option.extend_from_slice(setting.as_bytes());
             options.push(OsString::from("-c"));
-            options.push(OsString::from(format!("filter.{name}.{setting}")));
+            options.push(OsString::from_vec(option));
         }
     }
     Ok(options)
@@ -255,7 +262,15 @@ fn run_git_with<S: AsRef<OsStr>>(
     command
         // Of all a repository's configuration, the file system monitor is what ls-files
         // and rev-parse could run. Hooks do not run for them.
-        .args(["-c", "core.fsmonitor=false", "-C"])
+        // No transport either: a partial clone fetches what it lacks, and that can run the
+        // ssh command of the repository's config.
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.allow=never",
+            "-C",
+        ])
         .arg(dir)
         .args(args)
         // Variables that point git at another repository than the one at `dir`.
@@ -268,6 +283,9 @@ fn run_git_with<S: AsRef<OsStr>>(
         .env_remove("GIT_DIFF_OPTS")
         // Chaos writes nothing in the project, also not a refreshed index.
         .env("GIT_OPTIONAL_LOCKS", "0")
+        // Never a fetch of a missing object (git 2.45 and later), and never a prompt.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

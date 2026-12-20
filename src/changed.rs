@@ -124,10 +124,10 @@ pub fn changed_lines(file: &Path, base: &str) -> Result<ChangedLines, ChangedErr
     };
     let args = ["--unified=0", "--inter-hunk-context=0", filter];
     let patch = git::diff(&compared.top, &compared.commit, &args, &paths)?;
-    Ok(ChangedLines::Lines(new_lines(&patch)))
+    Ok(ChangedLines::Lines(new_lines(&patch)?))
 }
 
-/// The files below `folder` that exist and have a line that is new since `base`, real paths in
+/// The files below `folder` that exist and have a line added or deleted since `base`, real paths in
 /// order. Files that git does not track count, unless git ignores them.
 pub fn changed_files(folder: &Path, base: &str) -> Result<Vec<PathBuf>, ChangedError> {
     let folder = real(folder)?;
@@ -136,7 +136,8 @@ pub fn changed_files(folder: &Path, base: &str) -> Result<Vec<PathBuf>, ChangedE
     let stat = git::diff(&compared.top, &compared.commit, &["-z", "--numstat"], &[])?;
     let mut found: Vec<PathBuf> = numstat(&stat)
         .into_iter()
-        .filter(|(added, _)| *added > 0)
+        // Lines only deleted count too: the lines around them are changed lines.
+        .filter(|(changed, _)| *changed > 0)
         .map(|(_, path)| path)
         .chain(git::untracked(&compared.top)?)
         .filter(|rel| rel.starts_with(below))
@@ -188,13 +189,13 @@ fn name_status(out: &[u8]) -> Vec<NameStatus> {
     found
 }
 
-/// The lines added to each file in `git diff -z --numstat`, with its name now.
+/// The lines added and deleted in each file in `git diff -z --numstat`, with its name now.
 fn numstat(out: &[u8]) -> Vec<(u64, PathBuf)> {
     let mut parts = out.split(|b| *b == 0);
     let mut found = Vec::new();
     while let Some(part) = parts.next() {
         let mut fields = part.splitn(3, |b| *b == b'\t');
-        let (Some(added), Some(_deleted), Some(path)) =
+        let (Some(added), Some(deleted), Some(path)) =
             (fields.next(), fields.next(), fields.next())
         else {
             continue;
@@ -210,40 +211,53 @@ fn numstat(out: &[u8]) -> Vec<(u64, PathBuf)> {
             path
         };
         // `-` for a binary file, which `--text` leaves none of.
-        let added = std::str::from_utf8(added).ok().and_then(|a| a.parse().ok());
-        found.push((added.unwrap_or(1), path_of(path)));
+        let count = |n: &[u8]| {
+            std::str::from_utf8(n)
+                .ok()
+                .and_then(|n| n.parse::<u64>().ok())
+        };
+        let changed = count(added).unwrap_or(1) + count(deleted).unwrap_or(1);
+        found.push((changed, path_of(path)));
     }
     found
 }
 
 /// The lines on the new side of each `@@ -a,b +c,d @@` of a patch without context. A hunk with
-/// `d` of 0 only deletes.
-fn new_lines(patch: &[u8]) -> Vec<RangeInclusive<u32>> {
+/// `d` of 0 only deletes after line `c`: then the lines on both sides of it count, as what they
+/// do can change with it, such as code that a removed guard kept from running.
+fn new_lines(patch: &[u8]) -> Result<Vec<RangeInclusive<u32>>, ChangedError> {
     let mut lines = Vec::new();
     for line in patch.split(|b| *b == b'\n') {
         let Some(rest) = line.strip_prefix(b"@@ -") else {
             continue;
         };
-        let Some(plus) = rest.iter().position(|b| *b == b'+') else {
-            continue;
+        // Skipped, it would leave changed lines out.
+        let unknown = || {
+            ChangedError::Git(format!(
+                "git wrote a hunk header that Chaos does not know: {}",
+                String::from_utf8_lossy(line)
+            ))
         };
+        let plus = rest.iter().position(|b| *b == b'+').ok_or_else(unknown)?;
         let new = &rest[plus + 1..];
         let end = new.iter().position(|b| *b == b' ').unwrap_or(new.len());
-        let Ok(new) = std::str::from_utf8(&new[..end]) else {
-            continue;
-        };
+        let new = std::str::from_utf8(&new[..end]).map_err(|_| unknown())?;
         let (start, count) = match new.split_once(',') {
             Some((start, count)) => (start.parse::<u32>(), count.parse::<u32>()),
             None => (new.parse::<u32>(), Ok(1)),
         };
-        if let (Ok(start), Ok(count)) = (start, count)
-            && count > 0
-        {
-            lines.push(start..=start + (count - 1));
-        }
+        let (Ok(start), Ok(count)) = (start, count) else {
+            return Err(unknown());
+        };
+        let range = if count == 0 {
+            start.max(1)..=start.checked_add(1).ok_or_else(unknown)?
+        } else {
+            start..=start.checked_add(count - 1).ok_or_else(unknown)?
+        };
+        lines.push(range);
     }
     lines.sort_by_key(|r| *r.start());
-    lines
+    Ok(lines)
 }
 
 #[cfg(test)]

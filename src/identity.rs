@@ -65,14 +65,30 @@ pub fn keys(
 pub struct Subset {
     /// A mutant belongs to the line that it starts on.
     pub lines: Option<Vec<RangeInclusive<u32>>>,
+    /// Lines that changed. A mutant is in them when any line from its start to its end is, so
+    /// a change on the second line of a statement tests the operator on its first.
+    pub changed: Option<Vec<RangeInclusive<u32>>>,
     pub only: Option<BTreeSet<MutantKey>>,
     /// Set aside in `.chaos/ignored.json`: never tested, also when the rest selects them.
     pub ignored: BTreeSet<MutantKey>,
 }
 
 impl Subset {
-    pub fn has_line(&self, line: u32) -> bool {
-        (self.lines.as_ref()).is_none_or(|lines| lines.iter().any(|range| range.contains(&line)))
+    /// Whether the lines select the code at `span` of `source`, which starts on `line`.
+    pub fn has_place(&self, source: &str, line: u32, span: &Span) -> bool {
+        let in_lines = (self.lines.as_ref())
+            .is_none_or(|lines| lines.iter().any(|range| range.contains(&line)));
+        in_lines
+            && self.changed.as_ref().is_none_or(|changed| {
+                // A line end that closes the span is not one more line of it.
+                let bytes = source.as_bytes();
+                let inside = bytes.get(span.start..span.end.max(span.start + 1) - 1);
+                let ends = inside.map_or(0, |b| b.iter().filter(|b| **b == b'\n').count());
+                let last = line.saturating_add(u32::try_from(ends).unwrap_or(u32::MAX));
+                changed
+                    .iter()
+                    .any(|range| *range.start() <= last && line <= *range.end())
+            })
     }
 
     /// Those of `mutants` that are selected. `mutants` as for `keys`.
@@ -94,7 +110,8 @@ impl Subset {
         language: Language,
         mutants: &[Mutant],
     ) -> Result<Split, AuditError> {
-        let in_lines = mutants.iter().filter(|m| self.has_line(m.line));
+        let selected = |m: &Mutant| self.has_place(source, m.line, &m.span);
+        let in_lines = mutants.iter().filter(|m| selected(m));
         if self.only.is_none() && self.ignored.is_empty() {
             let chosen = in_lines.cloned().collect();
             let ignored = Vec::new();
@@ -103,7 +120,7 @@ impl Subset {
         let (mut chosen, mut ignored) = (Vec::new(), Vec::new());
         for (mutant, key) in mutants.iter().zip(keys(source, path, language, mutants)?) {
             let only = self.only.as_ref();
-            if !self.has_line(mutant.line) || only.is_some_and(|only| !only.contains(&key)) {
+            if !selected(mutant) || only.is_some_and(|only| !only.contains(&key)) {
                 continue;
             }
             if self.ignored.contains(&key) {

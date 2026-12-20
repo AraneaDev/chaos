@@ -2151,18 +2151,22 @@ fn listed_lines(project: &Project, args: &[&str]) -> Vec<u64> {
 fn only_mutants_on_changed_lines_run() {
     let project = committed();
     project.write("price.py", &PRICE.replace("amount - 10", "(amount - 10)"));
-    let line_7 = listed_lines(&project, &["--lines", "7"]);
-    assert!(!line_7.is_empty());
-    assert_eq!(listed_lines(&project, &["--diff-base", "HEAD"]), line_7);
+    // Those on line 7, and the `if` of line 6 as a whole, which reaches line 7.
+    let changed = [&[6][..], &listed_lines(&project, &["--lines", "7"])].concat();
+    assert!(changed.len() > 1);
+    assert_eq!(listed_lines(&project, &["--diff-base", "HEAD"]), changed);
     let report = audited(&project, &["price.py", "--diff-base", "HEAD"]);
     assert_eq!(
         report["mutants"].as_u64().unwrap(),
-        line_7.len() as u64,
+        changed.len() as u64,
         "{report}"
     );
     assert_eq!(report["lines"], serde_json::json!([{"from": 7, "to": 7}]));
     assert_eq!(report["diff_base"], "HEAD");
-    assert!(lines_named(&report).iter().all(|l| *l == 7), "{report}");
+    assert!(
+        lines_named(&report).iter().all(|l| *l == 6 || *l == 7),
+        "{report}"
+    );
     let id = report["run"].as_str().unwrap();
     assert_eq!(saved_run(&project, id)["complete"], false);
     let (code, text, err) = run(&project, &["audit", "price.py", "--diff-base", "HEAD"]);
@@ -2190,13 +2194,14 @@ fn uncommitted_changes_count() {
             .replace("a + b", "b + a")
             .replace("amount - 10", "(amount - 10)"),
     );
+    // The `if` of line 6 reaches line 7.
     assert_eq!(
         listed_lines(&project, &["--diff-base", "HEAD"]),
-        listed_lines(&project, &["--lines", "7"])
+        [&[6][..], &listed_lines(&project, &["--lines", "7"])].concat()
     );
     let both = listed_lines(&project, &["--diff-base", "HEAD~1"]);
     assert!(both.contains(&2) && both.contains(&7), "{both:?}");
-    assert!(both.iter().all(|l| *l == 2 || *l == 7), "{both:?}");
+    assert!(both.iter().all(|l| [2, 6, 7].contains(l)), "{both:?}");
     // Staged counts the same.
     common::git(&project.repo, &["add", "price.py"]);
     assert_eq!(listed_lines(&project, &["--diff-base", "HEAD~1"]), both);
@@ -2226,11 +2231,15 @@ fn only_deleted_lines_give_no_score_and_run_nothing() {
         "tests/test_price.py",
         "def test_fails():\n    assert False\n",
     );
+    let notes = format!("{PRICE}\n# One.\n# Two.\n# Three.\n");
+    project.write("price.py", &notes);
+    commit_all(&project, "notes");
     for (now, lines) in [
-        (PRICE.to_string(), "[]"),
-        (PRICE.replace("\n\n\ndef discount", "\ndef discount"), "[]"),
+        (notes.clone(), "[]"),
+        // The lines around a deletion count, and these have nothing to change on them.
+        (notes.replace("# Two.\n", ""), "[{\"from\":10,\"to\":11}]"),
         // A changed line without anything to change on it.
-        (format!("{PRICE}# A note.\n"), "[{\"from\":9,\"to\":9}]"),
+        (format!("{notes}# A note.\n"), "[{\"from\":13,\"to\":13}]"),
     ] {
         project.write("price.py", &now);
         let (code, text, err) = run(&project, &["audit", "price.py", "--diff-base", "HEAD"]);
@@ -2309,11 +2318,88 @@ fn lines_and_diff_base_together() {
     );
     let (code, text, err) = run(
         &project,
-        &["audit", "price.py", "--diff-base", "HEAD", "--lines", "6"],
+        &["audit", "price.py", "--diff-base", "HEAD", "--lines", "3-5"],
     );
     assert_eq!(code, 0, "{err}");
     assert!(
         text.contains("\nNothing to change on the changed lines.\n"),
         "{text}"
     );
+}
+
+/// The lines and replacements of the mutants that `--list` shows for `file`.
+fn listed_changes(project: &Project, file: &str, args: &[&str]) -> Vec<(u64, String)> {
+    let (code, json, err) = run(
+        project,
+        &[&["audit", file, "--list", "--json"], args].concat(),
+    );
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let mutants = json["mutants"].as_array().unwrap().iter();
+    let change = |m: &serde_json::Value| {
+        let line = m["line"].as_u64().unwrap();
+        (line, m["replacement"].as_str().unwrap().to_string())
+    };
+    mutants.map(change).collect()
+}
+
+/// A change on a later line of a statement tests what starts on an earlier one.
+#[test]
+fn a_change_on_a_later_line_tests_the_whole_statement() {
+    let project = committed();
+    let files = [
+        (
+            "sum.py",
+            "def total(x):\n    return (x\n            + 1)\n",
+            ("+ 1)", "- 1)"),
+        ),
+        (
+            "logic.py",
+            "def both(a, b):\n    return (a\n            and not b)\n",
+            ("and not b", "and b"),
+        ),
+        (
+            "sum.ts",
+            "export function total(x: number) {\n  return (x\n    + 1);\n}\n",
+            ("+ 1)", "- 1)"),
+        ),
+    ];
+    for (file, text, _) in files {
+        project.write(file, text);
+    }
+    commit_all(&project, "statements");
+    for (file, text, (from, to)) in files {
+        project.write(file, &text.replace(from, to));
+        let all = listed_changes(&project, file, &[]);
+        let changed = listed_changes(&project, file, &["--diff-base", "HEAD"]);
+        // Every mutant that reaches line 3, also those that start on line 2.
+        let on_2: Vec<&(u64, String)> = changed.iter().filter(|(l, _)| *l == 2).collect();
+        assert!(!on_2.is_empty(), "{file}: {changed:?}");
+        assert!(changed.iter().all(|c| all.contains(c)), "{file}");
+        let operator = if file.starts_with("logic") {
+            "or "
+        } else {
+            "+"
+        };
+        assert!(
+            on_2.iter().any(|(_, r)| r.contains(operator)),
+            "{file}: {changed:?}"
+        );
+        // `--lines` still goes by the line a mutant starts on.
+        let third = listed_changes(&project, file, &["--lines", "3"]);
+        assert!(third.iter().all(|(l, _)| *l == 3), "{file}: {third:?}");
+    }
+}
+
+#[test]
+fn deleted_lines_test_the_code_around_them() {
+    let project = committed();
+    // The blank lines between the functions go: lines 2 and 3 are the ones around them now.
+    project.write(
+        "price.py",
+        &PRICE.replace("\n\n\ndef discount", "\ndef discount"),
+    );
+    let around = listed_lines(&project, &["--diff-base", "HEAD"]);
+    assert_eq!(around, listed_lines(&project, &["--lines", "2-3"]));
+    assert!(!around.is_empty());
 }

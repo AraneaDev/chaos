@@ -50,27 +50,21 @@ impl AuditRequest {
         Ok(())
     }
 
-    /// The lines to audit, `None` for all of them: those of `lines`, those that changed since
-    /// `diff_base`, or those of `lines` that changed. For a file that is new since the base, all
-    /// that `lines` has.
-    fn chosen_lines(&self, file: &Path) -> Result<Option<Vec<RangeInclusive<u32>>>, AuditError> {
-        let asked = self.lines.clone();
+    /// Which lines are audited: those of `lines` by the line a mutant starts on, and those
+    /// that changed since `diff_base` by any line of a mutant. A file that is new since the base
+    /// has all of its lines changed.
+    fn chosen_lines(&self, file: &Path) -> Result<Chosen, AuditError> {
         let changed = match &self.diff_base {
-            None => return Ok(asked.map(|range| vec![range])),
-            Some(base) => changed_lines(file, base)?,
+            None => None,
+            Some(base) => match changed_lines(file, base)? {
+                ChangedLines::WholeFile => None,
+                ChangedLines::Lines(lines) => Some(lines),
+            },
         };
-        let ChangedLines::Lines(changed) = changed else {
-            return Ok(asked.map(|range| vec![range]));
-        };
-        let Some(asked) = asked else {
-            return Ok(Some(changed));
-        };
-        let both = changed.into_iter().filter_map(|range| {
-            let from = *range.start().max(asked.start());
-            let to = *range.end().min(asked.end());
-            (from <= to).then_some(from..=to)
-        });
-        Ok(Some(both.collect()))
+        Ok(Chosen {
+            lines: self.lines.clone().map(|range| vec![range]),
+            changed,
+        })
     }
 
     /// Whether every line of the file is audited.
@@ -79,10 +73,42 @@ impl AuditRequest {
     }
 }
 
-fn subset_of(lines: Option<Vec<RangeInclusive<u32>>>) -> Subset {
-    Subset {
-        lines,
-        ..Default::default()
+/// The lines an audit chooses its mutants by, as `Subset` has them.
+#[derive(Debug, Clone)]
+struct Chosen {
+    lines: Option<Vec<RangeInclusive<u32>>>,
+    changed: Option<Vec<RangeInclusive<u32>>>,
+}
+
+impl Chosen {
+    fn subset(&self) -> Subset {
+        Subset {
+            lines: self.lines.clone(),
+            changed: self.changed.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Nothing changed since the base, so no mutant can be chosen.
+    fn is_empty(&self) -> bool {
+        self.changed.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    /// The lines for the report: the changed ones, those of `lines` among them, or `lines`.
+    fn shown(&self) -> Option<Vec<LineRange>> {
+        let Some(changed) = &self.changed else {
+            return (self.lines.as_ref()).map(|lines| lines.iter().map(LineRange::of).collect());
+        };
+        let asked = self.lines.as_ref().and_then(|lines| lines.first());
+        let both = changed.iter().filter_map(|range| {
+            let Some(asked) = asked else {
+                return Some(LineRange::of(range));
+            };
+            let from = *range.start().max(asked.start());
+            let to = *range.end().min(asked.end());
+            (from <= to).then_some(LineRange { from, to })
+        });
+        Some(both.collect())
     }
 }
 
@@ -191,7 +217,7 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     // As for an audit: a file that cannot be read stops the list.
     let ignored = load_ignored(&location.root)?;
     let of_file = ignored.of_file(&file);
-    let mut subset = subset_of(request.chosen_lines(&location.file)?);
+    let mut subset = request.chosen_lines(&location.file)?.subset();
     subset.ignored = of_file.keys().cloned().collect();
     let Read {
         source,
@@ -288,7 +314,7 @@ fn read_and_find(
     let mut found = find_in(&source, file, language, settings, time_is_up)?;
     found
         .skipped
-        .retain(|skipped| subset.has_line(skipped.line));
+        .retain(|skipped| subset.has_place(&source, skipped.line, &skipped.span));
     let Split { chosen, ignored } = subset.split(&source, file, language, &found.mutants)?;
     Ok(Read {
         source,
@@ -374,13 +400,13 @@ async fn audit_located(
     if let Some(limit) = request.time_limit {
         settings.time_limit = limit;
     }
-    let lines = blocking({
+    let chosen = blocking({
         let (request, file) = (request.clone(), location.file.clone());
         move || request.chosen_lines(&file)
     })
     .await??;
-    if lines.as_ref().is_some_and(Vec::is_empty) {
-        // Nothing changed on the lines asked for, so there is nothing to find, copy or run.
+    if chosen.is_empty() {
+        // Nothing changed, so there is nothing to find, copy or run.
         let mut report = Report::build(&Facts {
             file: shown_name(&location.file, &location.root),
             seconds: began.elapsed().as_secs(),
@@ -404,7 +430,7 @@ async fn audit_located(
     })
     .await??;
     let of_file = ignored.of_file(&shown_name(&location.file, &location.root));
-    let mut subset = subset_of(lines.clone());
+    let mut subset = chosen.subset();
     subset.ignored = of_file.keys().cloned().collect();
     let job = Job {
         user,
@@ -437,7 +463,7 @@ async fn audit_located(
         file: shown_name(&project.file, &project.root),
         seconds: began.elapsed().as_secs(),
         strings: settings.strings,
-        lines: (lines.as_ref()).map(|lines| lines.iter().map(LineRange::of).collect()),
+        lines: chosen.shown(),
         diff_base: request.diff_base.clone(),
         max_survivors: settings.max_survivors,
         mutants: &read.chosen,

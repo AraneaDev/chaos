@@ -140,6 +140,7 @@ pub async fn verify(
             user,
             subset: Subset {
                 lines: None,
+                changed: None,
                 only: Some(missed.iter().map(|m| m.key.clone()).collect()),
                 ignored: of_file.keys().cloned().collect(),
             },
