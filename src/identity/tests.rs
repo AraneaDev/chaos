@@ -723,3 +723,142 @@ fn another_meaning_is_another_key() {
         "a/f(()=>{b;})",
     );
 }
+
+#[test]
+fn brackets_around_the_value_of_a_python_statement_are_layout() {
+    let equal = [
+        ("x = (a + b)", "x = a + b"),
+        ("x = (\n    a\n    + b  # why\n)", "x = a + b"),
+        ("x = ((a))", "x = a"),
+        ("x = y = (a)", "x = y = a"),
+        ("x: int = (a)", "x: int = a"),
+        ("x += (a)", "x += a"),
+        ("x = ('a'\n     'b')", "x = 'a' 'b'"),
+        ("x = ((a, b))", "x = (a, b)"),
+        ("x = (yield)", "x = yield"),
+        ("def f():\n  return (a)", "def f():\n  return a"),
+        ("assert (a)", "assert a"),
+        ("assert (a), (\n    'b'\n)", "assert a, 'b'"),
+        ("(a.b())", "a.b()"),
+        ("if (a): b\nelif (c): d", "if a: b\nelif c: d"),
+        ("while (a): (b)", "while a: b"),
+        ("for a in (b): c", "for a in b: c"),
+        ("match (a):\n case 1: b", "match a:\n case 1: b"),
+        ("with (a): b", "with a: b"),
+        ("with (a) as b, (c): d", "with a as b, c: d"),
+        ("with (a as b): c", "with a as b: c"),
+        ("with (a, b): c", "with a, b: c"),
+        (
+            "with (\n    a as b,\n    (c) as d,\n): e",
+            "with a as b, c as d: e",
+        ),
+        ("with (a,): b", "with a: b"),
+        (
+            "async def f():\n  async for a in (b): c\n  async with (a, b): c",
+            "async def f():\n  async for a in b: c\n  async with a, b: c",
+        ),
+    ];
+    let other = [
+        ("x = (a, b)", "x = a, b"),
+        ("x = (a,)", "x = (a)"),
+        ("x = ()", "x = a"),
+        ("return_(a)", "return_, a"),
+        ("x = (a for a in b)", "x = [a for a in b]"),
+        ("f((a for a in b))", "f(a for a in b)"),
+        ("for a in (b, c): d", "for a in b, c: d"),
+        ("with (a, b) as c: d", "with a, b as c: d"),
+        ("with ((a, b)): c", "with (a, b): c"),
+        ("assert (a, b)", "assert a, b"),
+        ("x = (a + b) * c", "x = a + b * c"),
+        ("x = a * (b + c)", "x = a * b + c"),
+        ("x = (a).b", "x = a.b"),
+        ("x = (a) + (b)", "x = a + b"),
+        ("f((a))", "f(a)"),
+        ("x = [(a)]", "x = [a]"),
+        ("x = lambda: (a)", "x = lambda: a"),
+        ("if (a) and (b): c", "if a and b: c"),
+        ("(x) = a", "x = a"),
+        ("(x): int = a", "x: int = a"),
+    ];
+    check_pairs(Python, "a.py", &equal, &other);
+    for (before, after) in [
+        ("x = (\n    a\n    + b\n)\n", "x = a + b\n"),
+        ("x += (\n    a\n    + b\n)\n", "x += a + b\n"),
+        ("x = -(\n    a\n    + b\n)\n", "x = -(a + b)\n"),
+        (
+            "if (\n    a > b\n):\n    c = (1)\n",
+            "if a > b:\n    c = 1\n",
+        ),
+        (
+            "with (\n    a(b + 1) as c,\n):\n    d()\n",
+            "with a(b + 1) as c:\n    d()\n",
+        ),
+    ] {
+        assert_eq!(python(before), python(after), "{before}");
+    }
+}
+
+#[test]
+fn brackets_around_the_value_of_a_typescript_statement_are_layout() {
+    let equal = [
+        ("x = (a + b)", "x = a + b"),
+        ("x = (\n  // why\n  a +\n  b\n);", "x = a + b;"),
+        ("x = ((a))", "x = a"),
+        ("x = y = (a)", "x = y = a"),
+        ("x += (a)", "x += a"),
+        ("const x = (a), y = (b)", "const x = a, y = b"),
+        ("class A { a = (b) }", "class A { a = b }"),
+        ("x = (<p>a</p>)", "x = <p>a</p>"),
+        ("function f() { return (a) }", "function f() { return a }"),
+        ("function f() { throw (a) }", "function f() { throw a }"),
+        (
+            "function f() { return (\na, b) }",
+            "function f() { return a, b }",
+        ),
+        ("f(a => (b))", "f(a => b)"),
+        ("x = () => (a ? b : c)", "x = () => a ? b : c"),
+        ("x = (() => ({ a }))", "x = () => ({ a })"),
+        ("x = () => (({ a }))", "x = () => ({ a })"),
+        (
+            "type A = { [B in C]: D }",
+            "type A = {\n  [B in C]: D; // why;\n};",
+        ),
+        ("type A = { [B in C] }", "type A = { [B in C]; /* ; */ }"),
+        (
+            "type A = { [B in C]?: { d: E } }",
+            "type A = { [B in C]?: { d: E; }; }",
+        ),
+    ];
+    let other = [
+        ("x = (a, b)", "x = a, b"),
+        ("let x = (a, b)", "let x = a, b"),
+        ("f(a => (b, c))", "f(a => b, c)"),
+        ("x = () => ({})", "x = () => {}"),
+        ("x = () => ({ a })", "x = () => { a }"),
+        ("x = (a + b) * c", "x = a + b * c"),
+        ("x = a * (b + c)", "x = a * b + c"),
+        ("x = (a).b", "x = a.b"),
+        ("f((a))", "f(a)"),
+        ("x = [(a)]", "x = [a]"),
+        ("f(a = (b))", "f(a = b)"),
+        (
+            "function f() { return (\na) }",
+            "function f() { return\na }",
+        ),
+        ("x = (() => a)()", "x = () => a()"),
+        ("type A = { [B in C]: D }", "type A = { [B in C]?: D }"),
+    ];
+    check_pairs(TypeScript, "a.tsx", &equal, &other);
+    for (before, after) in [
+        ("x = (\n  a + b\n);\n", "x = a + b;\n"),
+        ("x += (\n  a + b\n);\n", "x += a + b;\n"),
+        ("f(() => (\n  a + b\n));\n", "f(() => a + b);\n"),
+        ("x = a * f(b => (c));\n", "x = a * f(b => c);\n"),
+        (
+            "function f() {\n  return (\n    a > b\n  );\n}\n",
+            "function f() { return a > b; }\n",
+        ),
+    ] {
+        assert_eq!(typescript(before), typescript(after), "{before}");
+    }
+}

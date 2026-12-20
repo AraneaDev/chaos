@@ -40,7 +40,9 @@ const AROUND: [(&str, &str); 5] = [
 /// The pieces of some code that does not have to be valid on its own.
 pub(crate) fn pieces_of(code: &str, path: &Path) -> Vec<Piece> {
     // The others have only tokens, and looking at the tree takes a while.
-    let is_plain = !code.contains(['"', '\'', '`', '/', '<', ';', '{', '\n']);
+    let is_plain = !code.contains(['"', '\'', '`', '/', '<', ';', '{', '\n'])
+        // Brackets around the value of a statement say nothing.
+        && !(code.contains('(') && ["=", "return", "throw"].iter().any(|of| code.contains(of)));
     let read_in = |(before, after): &(&str, &str)| {
         let mut pieces = read(&format!("{before}{code}{after}"), path)?.pieces;
         let all = before.len()..before.len() + code.len();
@@ -137,6 +139,29 @@ impl Walk<'_> {
         }
     }
 
+    /// The brackets around the whole value of a statement say nothing, but without them `x = (a, b)`
+    /// and `() => ({})` would be read as something else.
+    fn drop_brackets(&mut self, value: &Expression<'_>, kept: &dyn Fn(&Expression<'_>) -> bool) {
+        let mut value = value;
+        while let Expression::ParenthesizedExpression(node) = value {
+            if kept(&node.expression) {
+                return;
+            }
+            let Range { start, end, .. } = node.span;
+            self.closed.push(span_of(Range::new(start, start + 1)));
+            self.closed.push(span_of(Range::new(end - 1, end)));
+            value = &node.expression;
+        }
+    }
+
+    /// Of `a = b = (c)` too.
+    fn assigned(&mut self, mut value: &Expression<'_>) {
+        while let Expression::AssignmentExpression(node) = value {
+            value = &node.right;
+        }
+        self.drop_brackets(value, &is_sequence);
+    }
+
     fn add(&mut self, inside: Range, text: Range) {
         self.code.statements.push(Found {
             inside: span_of(inside),
@@ -155,8 +180,27 @@ impl Walk<'_> {
     }
 }
 
+fn is_sequence(it: &Expression<'_>) -> bool {
+    matches!(it, Expression::SequenceExpression(_))
+}
+
 impl<'a> Visit<'a> for Walk<'_> {
     fn visit_statement(&mut self, it: &Statement<'a>) {
+        match it {
+            Statement::ExpressionStatement(node) => {
+                let expression = node.expression.without_parentheses();
+                if matches!(expression, Expression::AssignmentExpression(_)) {
+                    self.assigned(expression);
+                }
+            }
+            Statement::ReturnStatement(node) => {
+                if let Some(value) = &node.argument {
+                    self.drop_brackets(value, &|_| false);
+                }
+            }
+            Statement::ThrowStatement(node) => self.drop_brackets(&node.argument, &|_| false),
+            _ => {}
+        }
         match it {
             // Belongs to the statement around it.
             Statement::BlockStatement(_) => {}
@@ -206,6 +250,31 @@ impl<'a> Visit<'a> for Walk<'_> {
             self.closed.push(span_of(empty.span()));
         }
         walk::walk_statements(self, it);
+    }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let Some(value) = &it.init {
+            self.assigned(value);
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+
+    fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+        if let Some(value) = &it.value {
+            self.assigned(value);
+        }
+        walk::walk_property_definition(self, it);
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        if let Some(value) = it.body.as_expression() {
+            let source = self.source;
+            // Read as the body of the function without its brackets.
+            let is_object =
+                |it: &Expression<'_>| source[span_of(it.span()).start..].starts_with('{');
+            self.drop_brackets(value, &|it| is_sequence(it) || is_object(it));
+        }
+        walk::walk_arrow_function_expression(self, it);
     }
 
     fn visit_directive(&mut self, it: &Directive<'a>) {
@@ -295,6 +364,22 @@ impl<'a> Visit<'a> for Walk<'_> {
     fn visit_ts_type_literal(&mut self, it: &TSTypeLiteral<'a>) {
         self.members(it.span, &it.members);
         walk::walk_ts_type_literal(self, it);
+    }
+
+    fn visit_ts_mapped_type(&mut self, it: &TSMappedType<'a>) {
+        // Between this and the `}` there can only be a `]`, a `?`, a `;` and comments.
+        let last =
+            (it.type_annotation.as_ref().or(it.name_type.as_ref())).unwrap_or(&it.constraint);
+        let (from, to) = (last.span().end as usize, it.span.end as usize - 1);
+        let in_comment = |at: usize| self.closed.iter().any(|c| c.start <= at && at < c.end);
+        let ends = self.source[from..to]
+            .match_indices(';')
+            .map(|(at, _)| from + at);
+        if let Some(start) = ends.into_iter().find(|&at| !in_comment(at)) {
+            let end = start + 1;
+            self.closed.push(Span { start, end });
+        }
+        walk::walk_ts_mapped_type(self, it);
     }
 
     fn visit_ts_type_parameter_instantiation(&mut self, it: &TSTypeParameterInstantiation<'a>) {

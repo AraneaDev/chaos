@@ -4,17 +4,18 @@
 use super::parse::parse;
 use crate::identity::{Code, Kind, Piece, Statement};
 use crate::mutant::Span;
-use ruff_python_ast::token::TokenKind;
+use ruff_python_ast::token::{Token, TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr, Pattern, Stmt};
 use ruff_python_parser::Mode;
 use ruff_python_parser::lexer::lex;
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use std::collections::BTreeSet;
 
 /// `None` when `source` is not valid. Call it where the stack is large enough, as `parse`.
 pub(crate) fn read(source: &str) -> Option<Code> {
     let parsed = parse(source).ok()?;
-    let mut walk = Walk::default();
+    let mut walk = Walk::new(parsed.tokens());
     // Not `visit_body`, because the file itself is no block.
     for stmt in parsed.suite() {
         walk.visit_stmt(stmt);
@@ -22,6 +23,9 @@ pub(crate) fn read(source: &str) -> Option<Code> {
     let mut code = walk.code;
     code.pieces.extend(tokens(source));
     keep_commas(source, &mut code.pieces, &walk.alone);
+    let layout = walk.layout;
+    // The marks that are at the same place stay.
+    (code.pieces).retain(|p| p.kind != Kind::Token || !layout.contains(&p.span.start));
     Some(code)
 }
 
@@ -38,8 +42,10 @@ pub(crate) fn pieces_of(code: &str) -> Vec<Piece> {
         }
         Some(pieces)
     };
-    // The others have only tokens.
-    if !code.contains([',', ';', '\n', ':']) {
+    // Of the others only these can have brackets that say nothing, and looking at the tree of each
+    // `f()()()` in a long chain would take the square of it.
+    let has_brackets = code.starts_with('(') || code.contains('(') && code.contains('=');
+    if !has_brackets && !code.contains([',', ';', '\n', ':']) {
         return tokens(code);
     }
     read(&in_brackets, BEFORE.len())
@@ -109,14 +115,101 @@ fn span_of(range: TextRange) -> Span {
     }
 }
 
-#[derive(Default)]
-struct Walk {
+struct Walk<'t> {
+    tokens: &'t Tokens,
     code: Code,
     /// Of each tuple of one element, what comes after that.
     alone: Vec<TextRange>,
+    /// Where the tokens start that say nothing: brackets around the value of a statement.
+    layout: BTreeSet<usize>,
 }
 
-impl Walk {
+impl<'t> Walk<'t> {
+    fn new(tokens: &'t Tokens) -> Walk<'t> {
+        Walk {
+            tokens,
+            code: Code::default(),
+            alone: Vec::new(),
+            layout: BTreeSet::new(),
+        }
+    }
+
+    fn before(&self, at: TextSize) -> Option<&'t Token> {
+        let mut tokens = self.tokens.before(at).iter().rev();
+        tokens.find(|token| !is_line_or_comment(token))
+    }
+
+    fn after(&self, at: TextSize) -> Option<&'t Token> {
+        let mut tokens = self.tokens.after(at).iter();
+        tokens.find(|token| !is_line_or_comment(token))
+    }
+
+    /// Those of a tuple or a generator are in its own range, so they stay. Gives where the value
+    /// starts with its brackets.
+    fn drop_brackets(&mut self, value: &Expr) -> TextSize {
+        let (mut start, mut end) = (value.start(), value.end());
+        while let (Some(open), Some(close)) = (self.before(start), self.after(end))
+            && open.kind() == TokenKind::Lpar
+            && close.kind() == TokenKind::Rpar
+        {
+            (start, end) = (open.start(), close.end());
+            self.drop(open);
+            self.drop(close);
+        }
+        start
+    }
+
+    fn drop(&mut self, token: &Token) {
+        self.layout.insert(token.start().to_usize());
+    }
+
+    /// Of each item, and those around all of them.
+    fn drop_brackets_of_with(&mut self, node: &ast::StmtWith) {
+        let mut starts = Vec::new();
+        for item in &node.items {
+            starts.push(self.drop_brackets(&item.context_expr));
+        }
+        let (Some(&first), Some(body)) = (starts.first(), node.body.first()) else {
+            return;
+        };
+        let colon = self.before(body.start());
+        if let Some(open) = self.before(first)
+            && open.kind() == TokenKind::Lpar
+            && let Some(close) = colon.and_then(|colon| self.before(colon.start()))
+        {
+            self.drop(open);
+            self.drop(close);
+            if let Some(comma) = self.before(close.start())
+                && comma.kind() == TokenKind::Comma
+            {
+                self.drop(comma);
+            }
+        }
+    }
+
+    fn drop_brackets_in(&mut self, stmt: &Stmt) {
+        let value = match stmt {
+            Stmt::Assign(node) => Some(&node.value),
+            Stmt::AugAssign(node) => Some(&node.value),
+            Stmt::AnnAssign(node) => node.value.as_ref(),
+            Stmt::Return(node) => node.value.as_ref(),
+            Stmt::Expr(node) => Some(&node.value),
+            Stmt::If(node) => Some(&node.test),
+            Stmt::While(node) => Some(&node.test),
+            Stmt::For(node) => Some(&node.iter),
+            Stmt::Match(node) => Some(&node.subject),
+            Stmt::Assert(node) => {
+                self.drop_brackets(&node.test);
+                node.msg.as_ref()
+            }
+            Stmt::With(node) => return self.drop_brackets_of_with(node),
+            _ => None,
+        };
+        if let Some(value) = value {
+            self.drop_brackets(value);
+        }
+    }
+
     fn mark(&mut self, at: TextSize, kind: Kind) {
         let span = span_of(TextRange::empty(at));
         self.code.pieces.push(Piece { span, kind });
@@ -132,8 +225,18 @@ impl Walk {
     }
 }
 
-impl<'a> Visitor<'a> for Walk {
+fn is_line_or_comment(token: &Token) -> bool {
+    let kind = token.kind();
+    kind.is_trivia()
+        || matches!(
+            kind,
+            TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent
+        )
+}
+
+impl<'a> Visitor<'a> for Walk<'_> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        self.drop_brackets_in(stmt);
         let body = match stmt {
             Stmt::FunctionDef(node) => &node.body,
             Stmt::ClassDef(node) => &node.body,
@@ -189,6 +292,9 @@ impl<'a> Visitor<'a> for Walk {
 
     fn visit_elif_else_clause(&mut self, clause: &'a ast::ElifElseClause) {
         self.add(clause.range(), clause.body.first().map(Ranged::start));
+        if let Some(test) = &clause.test {
+            self.drop_brackets(test);
+        }
         visitor::walk_elif_else_clause(self, clause);
     }
 
