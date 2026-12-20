@@ -449,6 +449,7 @@ fn a_function_in_the_config_is_named() {
     let error = world.refused();
     let place = r#"transform["\\.ts$"][1].plugins[1] in the jest config is a function"#;
     assert!(error.contains(place), "{error}");
+    assert!(!error.contains("jest_driver"), "{error}");
 }
 
 #[test]

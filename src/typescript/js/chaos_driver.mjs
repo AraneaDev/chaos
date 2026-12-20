@@ -139,6 +139,9 @@ export function skipsOf(others, all) {
   );
 }
 
+// An error that is told as it is, without where it comes from.
+export const refusal = (text) => globalThis.Object.assign(new Error(text), { stack: text });
+
 // A report says which mutants no test reaches, so it needs the test files that the project has.
 // `count` is how many there are to run, `missing` are those that the copy does not have, and
 // `looked` says how they were looked for.
@@ -146,7 +149,7 @@ export function checkFound(name, { count, missing, notes, looked }) {
   if (missing.length > 0) {
     const names = missing.slice(0, NAMES).join(", ");
     const more = missing.length > NAMES ? ` and ${missing.length - NAMES} more` : "";
-    throw new Error(
+    throw refusal(
       `${name} also runs test files that Chaos does not copy: ${names}${more}. They are in a ` +
       "cache, a build folder or a virtual environment. Put that folder in the `exclude` setting " +
       `to do without them. ${looked}`,
@@ -154,7 +157,7 @@ export function checkFound(name, { count, missing, notes, looked }) {
   }
   if (count > 0) return;
   const why = notes.length > 0 ? ` ${notes.join(" ")}` : "";
-  throw new Error(`${name} finds no test file that can run.${why} ${looked}`);
+  throw refusal(`${name} finds no test file that can run.${why} ${looked}`);
 }
 
 // The files in the project that are not in the copy and that no setting leaves out.

@@ -30,6 +30,7 @@ import {
   outsidePath,
   reachedPath,
   readLines,
+  refusal,
   runtime,
   said,
   send,
@@ -145,7 +146,7 @@ async function open() {
     const where = functionIn(read);
     if (!where) continue;
     const of = name ? ` of the jest project "${name}"` : "";
-    throw new Error(
+    throw refusal(
       `${where} in the jest config${of} is a function. Chaos runs each test file in a process of ` +
       "its own, and no function can be given to another process. Put it in a file, and name that " +
       "file in the config.",
