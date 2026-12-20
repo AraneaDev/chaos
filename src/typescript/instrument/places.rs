@@ -787,18 +787,18 @@ fn is_file_url(node: &NewExpression<'_>) -> bool {
         matches!(base.get_inner_expression(), Expression::StaticMemberExpression(member)
             if member.property.name == "url" && is_import_meta(&member.object))
     };
-    is_named(&node.callee, &["URL"]) && base.is_some_and(is_own)
+    is_named_behind_casts(&node.callee, &["URL"]) && base.is_some_and(is_own)
 }
 
 fn starts_worker(node: &NewExpression<'_>) -> bool {
     let file = node.arguments.first().and_then(Argument::as_expression);
-    is_named(&node.callee, &["Worker", "SharedWorker"])
+    is_named_behind_casts(&node.callee, &["Worker", "SharedWorker"])
         && file.is_some_and(|file| {
             matches!(file.get_inner_expression(), Expression::NewExpression(url) if is_file_url(url))
         })
 }
 
-fn is_named(expr: &Expression<'_>, names: &[&str]) -> bool {
+fn is_named_behind_casts(expr: &Expression<'_>, names: &[&str]) -> bool {
     matches!(expr.get_inner_expression(), Expression::Identifier(name)
         if names.contains(&name.name.as_str()))
 }

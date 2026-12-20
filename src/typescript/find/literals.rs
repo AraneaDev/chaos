@@ -4,15 +4,15 @@ use super::blocks::calls_super;
 use super::*;
 
 /// Functions whose text is a name that the code looks something up by.
-const TAKES_NAME: [&str; 2] = ["require", "Symbol"];
+const LOOK_UP_NAME: [&str; 2] = ["require", "Symbol"];
 
 pub(super) fn is_named(expr: &Expression<'_>, names: &[&str]) -> bool {
     matches!(expr.without_parentheses(), Expression::Identifier(name)
         if names.contains(&name.name.as_str()))
 }
 
-pub(super) fn takes_name(call: &CallExpression<'_>) -> bool {
-    is_named(&call.callee, &TAKES_NAME)
+pub(super) fn looks_up_name(call: &CallExpression<'_>) -> bool {
+    is_named(&call.callee, &LOOK_UP_NAME)
 }
 
 pub(super) fn is_string(expr: &Expression<'_>) -> bool {

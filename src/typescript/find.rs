@@ -24,7 +24,7 @@ use crate::stack::on_stack;
 use blocks::{Around, gives_values};
 use calls::dot_after;
 use conditions::{Role, Steps, is_signed_number};
-use literals::{is_named, is_string, takes_name};
+use literals::{is_named, is_string, looks_up_name};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -522,7 +522,7 @@ impl<'a> Visit<'a> for Finder<'_> {
         self.array_call(it.span, "", &it.callee, &it.arguments);
         self.regex_text(&it.callee, &it.arguments);
         self.operand(|this| this.visit_expression(&it.callee));
-        if takes_name(it) {
+        if looks_up_name(it) {
             let others = (it.arguments.iter())
                 .filter(|argument| !argument.as_expression().is_some_and(is_string));
             for argument in others {
