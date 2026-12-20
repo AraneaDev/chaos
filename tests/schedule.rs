@@ -1605,9 +1605,8 @@ async fn untested_file_reports_not_reached() {
 }
 
 #[tokio::test]
-async fn project_without_tests_reports_not_reached() {
+async fn a_project_with_an_empty_test_file_reports_not_reached() {
     let sample = Sample::with("A = 1 + 1\n", "");
-    fs::remove_dir_all(sample.repo.join("tests")).unwrap();
     let audit = sample.audit("price.py").await;
     assert!(audit.results().no_test_loads_file);
     assert!(audit.all_are("not reached"));

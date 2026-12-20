@@ -59,6 +59,8 @@ impl Selection {
     }
 }
 
+/// The test files for an audit. It is an error when the project has none at all: without any,
+/// "not reached" would say nothing about the tests.
 pub fn select_tests(project: &Project, settings: &Settings) -> Result<Selection, SetupError> {
     let pytest = pytest_config::load(&project.root, &project.copy_root)?;
     // The whole copy takes part in the graph, since `root` can be a folder inside it. Test
@@ -69,11 +71,9 @@ pub fn select_tests(project: &Project, settings: &Settings) -> Result<Selection,
     }
     let tests = collect_tests(project, &tree, &pytest);
     if tests.is_empty() {
-        return Ok(Selection {
-            rings: Vec::new(),
-            fixed: false,
-            fallback: false,
-            rest: Vec::new(),
+        return Err(SetupError::NoTestFile {
+            folder: project.root.clone(),
+            names: pytest.python_files,
         });
     }
     let Some(&audited) = tree.index.get(&project.file) else {

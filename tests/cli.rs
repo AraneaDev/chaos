@@ -757,6 +757,38 @@ fn an_ignored_file_a_test_needs_reaches_the_copy() {
     assert_eq!(code, 0, "{out}{err}");
 }
 
+/// Without a test file nothing can be said about the tests, so there is no report. With one that
+/// does not use the file there is.
+#[test]
+fn a_project_without_a_test_file_gets_a_message_and_no_report() {
+    let project = Project::priced();
+    fs::remove_dir_all(project.repo.join("tests")).unwrap();
+    project.write("checks.py", PRICE_TESTS);
+    let (code, out, err) = run(&project, &["audit", "price.py", "--json"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("Chaos finds no test file"), "{err}");
+    assert!(err.contains("test_*.py, *_test.py"), "{err}");
+    assert_eq!(project.sandboxes(), 0);
+    let (code, out, err) = run(&project, &["audit", "price.py", "--list"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("amount > 100"), "{out}");
+
+    project.write("chaos.toml", "tests = [\"checks.py\"]\n");
+    let (code, out, err) = run(&project, &["audit", "price.py", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(json["killed"].as_u64().unwrap() > 0, "{json}");
+
+    fs::remove_file(project.repo.join("chaos.toml")).unwrap();
+    project.write("tests/test_other.py", "def test_other():\n    pass\n");
+    let (code, out, err) = run(&project, &["audit", "price.py", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["no_test_loads_file"], true, "{json}");
+    assert_eq!(json["not_reached"], json["mutants"], "{json}");
+}
+
 /// The notes that explain a narrower copy matter most when the audit then fails.
 #[test]
 fn copy_notes_are_printed_when_the_audit_fails() {

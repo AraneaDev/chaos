@@ -98,6 +98,13 @@ pub enum SetupError {
         key: &'static str,
         allowed: String,
     },
+    #[error(
+        "Chaos finds no test file in {}. It looks for the names in the pytest setting \
+         `python_files`: {}. A file with another name counts when `tests` in chaos.toml names it.",
+        .folder.display(),
+        .names.join(", ")
+    )]
+    NoTestFile { folder: PathBuf, names: Vec<String> },
     #[error("{}: allowed_folders entry `{entry}`: {problem}.", .file.display())]
     BadAllowedFolder {
         file: PathBuf,

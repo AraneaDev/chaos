@@ -477,11 +477,10 @@ fn no_test_imports_it_falls_back_to_all_test_files() {
 }
 
 #[test]
-fn no_test_files_at_all_gives_no_rings() {
+fn no_test_files_at_all_is_an_error() {
     let f = fixture(&[CART, ("shop/other.py", "import os\n")]);
-    let selection = f.selection("shop/cart.py");
-    assert!(selection.rings.is_empty());
-    assert!(!selection.fallback);
+    let found = select_tests(&f.project("shop/cart.py"), &Settings::default());
+    assert!(matches!(found, Err(SetupError::NoTestFile { .. })));
 }
 
 #[test]
@@ -754,7 +753,8 @@ fn a_link_to_a_file_outside_the_project_is_ignored() {
         f.root.join("tests/test_out.py"),
     )
     .unwrap();
-    assert!(f.select("shop/cart.py").is_empty());
+    let found = select_tests(&f.project("shop/cart.py"), &Settings::default());
+    assert!(matches!(found, Err(SetupError::NoTestFile { .. })));
 }
 
 #[test]
