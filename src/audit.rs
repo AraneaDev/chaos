@@ -5,8 +5,8 @@
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::find::{FindError, FindOptions, Found};
 use crate::identity::{Subset, keys};
-use crate::mutant::{Mutant, Skipped};
-use crate::project::{Language, Project, SetupError, locate, open_project};
+use crate::mutant::{Mutant, Mutator, Skipped};
+use crate::project::{Language, Location, Project, SetupError, locate, open_project};
 use crate::python::compiler::Compiler;
 use crate::python::instrument::{DecodeError, LeftOut, decode_source, instrument, instrument_for};
 use crate::python::parse::NoStack;
@@ -92,6 +92,8 @@ pub enum AuditError {
     NoStack(#[from] NoStack),
     #[error("{0}")]
     Failed(#[from] Failure),
+    #[error("{0}")]
+    Run(#[from] RunError),
     #[error("a step of the audit stopped unexpectedly: {0}")]
     Internal(String),
     #[error("{error}. The copy of your project could not be deleted and is still at {}. Delete it by hand.", .folder.display())]
@@ -109,7 +111,7 @@ pub enum AuditError {
 }
 
 impl AuditError {
-    fn noted(self, notes: &[String]) -> AuditError {
+    pub(crate) fn noted(self, notes: &[String]) -> AuditError {
         if notes.is_empty() {
             return self;
         }
@@ -194,7 +196,7 @@ fn switch_in(
     })
 }
 
-fn shown_name(file: &Path, root: &Path) -> String {
+pub(crate) fn shown_name(file: &Path, root: &Path) -> String {
     file.strip_prefix(root)
         .unwrap_or(file)
         .display()
@@ -202,13 +204,13 @@ fn shown_name(file: &Path, root: &Path) -> String {
 }
 
 /// The file to audit and what can be changed in it.
-struct Read {
-    source: String,
+pub(crate) struct Read {
+    pub source: String,
     /// Every mutant, as each gets a switch: so a part of them never makes another file than all
     /// of them do. Skipped is only what the selection has.
-    found: Found,
+    pub found: Found,
     /// The mutants to test.
-    chosen: Vec<Mutant>,
+    pub chosen: Vec<Mutant>,
 }
 
 /// Reads the file and finds its mutants, the one way both an audit and a list do it. For
@@ -232,19 +234,7 @@ fn read_and_find(
         file: file.to_path_buf(),
         error,
     })?;
-    let options = FindOptions {
-        strings: settings.strings,
-        off: settings.mutations_off.clone(),
-        number_defaults: NUMBER_DEFAULTS,
-    };
-    let mut found = match language {
-        Language::Python => python::find::find_mutants_until(&source, &options, time_is_up),
-        Language::TypeScript => typescript::find::find_mutants(&source, file, &options),
-    }
-    .map_err(|error| {
-        let file = file.to_path_buf();
-        AuditError::Find { file, error }
-    })?;
+    let mut found = find_in(&source, file, language, settings, time_is_up)?;
     found
         .skipped
         .retain(|skipped| subset.has_line(skipped.line));
@@ -253,6 +243,28 @@ fn read_and_find(
         source,
         found,
         chosen,
+    })
+}
+
+pub(crate) fn find_in(
+    source: &str,
+    file: &Path,
+    language: Language,
+    settings: &Settings,
+    time_is_up: &(dyn Fn() -> bool + Sync),
+) -> Result<Found, AuditError> {
+    let options = FindOptions {
+        strings: settings.strings,
+        off: settings.mutations_off.clone(),
+        number_defaults: NUMBER_DEFAULTS,
+    };
+    match language {
+        Language::Python => python::find::find_mutants_until(source, &options, time_is_up),
+        Language::TypeScript => typescript::find::find_mutants(source, file, &options),
+    }
+    .map_err(|error| {
+        let file = file.to_path_buf();
+        AuditError::Find { file, error }
     })
 }
 
@@ -279,10 +291,9 @@ async fn audit_located(
     stop: CancellationToken,
     progress: impl Fn(Progress),
     began: Instant,
-    location: crate::project::Location,
+    location: Location,
     notes: &mut Vec<String>,
 ) -> Result<Report, AuditError> {
-    let language = location.language;
     let mut settings = load_settings(&location.root)?;
     if let Some(strings) = request.strings {
         settings.strings = strings;
@@ -293,131 +304,194 @@ async fn audit_located(
     if let Some(limit) = request.time_limit {
         settings.time_limit = limit;
     }
-    let deadline = began + settings.time_limit;
-    let project = blocking({
-        let settings = settings.clone();
-        let user = user.clone();
-        move || open_project(location, &settings, &user)
-    })
-    .await??;
-    notes.clone_from(&project.notes);
-    // A large file takes a while, and the runtime may have to answer somebody meanwhile.
-    let read = blocking({
-        let (file, settings) = (project.file.clone(), settings.clone());
-        let (subset, stop) = (request.subset(), stop.clone());
-        move || {
-            let time_is_up = || stop.is_cancelled() || Instant::now() >= deadline;
-            read_and_find(&file, language, &settings, &subset, &time_is_up)
-        }
-    })
-    .await??;
-    check(&stop)?;
-    // Then the replacements were not all looked at for brackets, so a key can be wrong.
-    let all_looked_at = Instant::now() < deadline;
+    let job = Job {
+        user,
+        subset: request.subset(),
+        settings: settings.clone(),
+        began,
+    };
+    let language = location.language;
+    let Tested {
+        project,
+        read,
+        all_looked_at,
+        results,
+        left_out,
+        left_behind,
+    } = job.run(location, stop, progress, notes).await?;
 
-    let shown = shown_name(&project.file, &project.root);
-    let lines = request.lines.as_ref().map(|r| LineRange {
-        from: *r.start(),
-        to: *r.end(),
+    let mut report = Report::build(&Facts {
+        file: shown_name(&project.file, &project.root),
+        seconds: began.elapsed().as_secs(),
+        strings: settings.strings,
+        lines: request.lines.as_ref().map(|r| LineRange {
+            from: *r.start(),
+            to: *r.end(),
+        }),
+        max_survivors: settings.max_survivors,
+        mutants: &read.chosen,
+        skipped: &read.found.skipped,
+        left_out: &left_out,
+        results: results.as_ref(),
     });
-    // A macro, not a closure: a closure cannot tell that each use borrows something new.
-    macro_rules! facts {
-        ($results:expr, $left_out:expr, $seconds:expr) => {
-            Facts {
-                file: shown.clone(),
-                seconds: $seconds,
-                strings: settings.strings,
-                lines,
-                max_survivors: settings.max_survivors,
-                mutants: &read.chosen,
-                skipped: &read.found.skipped,
-                left_out: $left_out,
-                results: $results,
-            }
-        };
-    }
-    if read.chosen.is_empty() {
-        // Nothing to test, so there is nothing to copy or run.
-        progress(Progress { done: 0, total: 0 });
-        let mut report = Report::build(&facts!(None, &[], began.elapsed().as_secs()));
-        report.notes = notes.clone();
+    report.sandbox_left_behind = left_behind.map(|folder| folder.display().to_string());
+    report.notes = notes.clone();
+    let Some(results) = results else {
+        // Nothing was tested, so there is nothing to save.
+        return Ok(report);
+    };
+    if !all_looked_at {
+        report.notes.push(not_saved(&STILL_LOOKING));
         return Ok(report);
     }
-
-    let runner = match language {
-        Language::Python => None,
-        Language::TypeScript => Some(runner_for(&project, &settings, notes).await?),
+    let subset = request.subset();
+    let is_whole = subset.lines.is_none() && subset.only.is_none();
+    let run = NewRun {
+        strings: settings.strings,
+        mutations_off: settings.mutations_off,
+        partial: report.partial,
+        complete: is_whole && !report.partial,
+        results: runs::results_of(&read.chosen, &results, &left_out),
+        read,
+        language,
+        root: project.root,
+        file: project.file,
     };
-    let sandbox = blocking({
-        let project = project.clone();
-        let exclude = settings.exclude.clone();
-        move || Sandbox::create(&project, &exclude)
-    })
-    .await??;
-    notes.extend(sandbox.large_copy_note());
-    // Whatever happens in the steps, the copy of the project is deleted below, before the
-    // caller prints anything, and a copy that stays is named in the result.
-    let outcome = async {
-        check(&stop)?;
-        let steps = Steps {
-            project: &project,
-            settings: &settings,
-            sandbox: &sandbox,
-            read: &read,
-            token: &random_token(),
-            deadline,
-        };
-        let (results, mut left_out) = match &runner {
-            None => steps.python(stop, progress).await?,
-            Some(runner) => steps.typescript(runner, stop, progress, notes).await?,
-        };
-        let ids: HashSet<u32> = read.chosen.iter().map(|m| m.id).collect();
-        left_out.retain(|l| ids.contains(&l.id));
-        let report = Report::build(&facts!(
-            Some(&results),
-            &left_out,
-            began.elapsed().as_secs()
-        ));
-        let saved = runs::results_of(&read.chosen, &results, &left_out);
-        Ok::<_, AuditError>((report, saved))
+    // The results are there, so whatever goes wrong here is no reason to lose them.
+    match blocking(move || run.save()).await {
+        Ok(Ok(id)) => report.run = Some(id.to_string()),
+        Ok(Err(error)) => report.notes.push(not_saved(&error)),
+        Err(error) => report.notes.push(not_saved(&error)),
     }
-    .await;
-    // Deleting a large copy takes a while, and must not hold up the runtime's thread.
-    let left = blocking(move || sandbox.delete()).await?;
-    match (outcome, left) {
-        (Ok((mut report, results)), left) => {
-            report.sandbox_left_behind = left.map(|folder| folder.display().to_string());
-            report.notes = notes.clone();
-            if all_looked_at {
-                let subset = request.subset();
-                let is_whole = subset.lines.is_none() && subset.only.is_none();
-                let run = NewRun {
-                    strings: settings.strings,
-                    partial: report.partial,
-                    complete: is_whole && !report.partial,
-                    read,
-                    results,
-                    language,
-                    root: project.root,
-                    file: project.file,
-                };
-                // The results are there, so whatever goes wrong here is no reason to lose them.
-                match blocking(move || run.save()).await {
-                    Ok(Ok(id)) => report.run = Some(id.to_string()),
-                    Ok(Err(error)) => report.notes.push(not_saved(&error)),
-                    Err(error) => report.notes.push(not_saved(&error)),
-                }
-            } else {
-                let why = "the time was up while Chaos still looked for changes";
-                report.notes.push(not_saved(&why));
+    Ok(report)
+}
+
+/// Why nothing is known about the keys of the mutants.
+pub(crate) const STILL_LOOKING: &str = "the time was up while Chaos still looked for changes";
+
+/// Tests some mutants of a file, the one way both an audit and a check of a run do it.
+pub(crate) struct Job<'a> {
+    pub user: &'a UserSettings,
+    pub settings: Settings,
+    pub subset: Subset,
+    /// The time limit counts from here.
+    pub began: Instant,
+}
+
+/// What came out, with the copy of the project deleted.
+pub(crate) struct Tested {
+    pub project: Project,
+    pub read: Read,
+    /// False when the time was up before. Then the replacements were not all looked at for
+    /// brackets, so a key can be wrong.
+    pub all_looked_at: bool,
+    /// `None` when there was nothing to test, and then nothing has run.
+    pub results: Option<Results>,
+    /// Those to test that cannot be switched.
+    pub left_out: Vec<LeftOut>,
+    /// Where the copy still is, when it could not be deleted.
+    pub left_behind: Option<PathBuf>,
+}
+
+impl Job<'_> {
+    /// `notes` as for `audit_located`.
+    pub async fn run(
+        self,
+        location: Location,
+        stop: CancellationToken,
+        progress: impl Fn(Progress),
+        notes: &mut Vec<String>,
+    ) -> Result<Tested, AuditError> {
+        let Job {
+            user,
+            settings,
+            subset,
+            began,
+        } = self;
+        let language = location.language;
+        let deadline = began + settings.time_limit;
+        let project = blocking({
+            let settings = settings.clone();
+            let user = user.clone();
+            move || open_project(location, &settings, &user)
+        })
+        .await??;
+        notes.clone_from(&project.notes);
+        // A large file takes a while, and the runtime may have to answer somebody meanwhile.
+        let read = blocking({
+            let (file, settings) = (project.file.clone(), settings.clone());
+            let stop = stop.clone();
+            move || {
+                let time_is_up = || stop.is_cancelled() || Instant::now() >= deadline;
+                read_and_find(&file, language, &settings, &subset, &time_is_up)
             }
-            Ok(report)
+        })
+        .await??;
+        check(&stop)?;
+        let all_looked_at = Instant::now() < deadline;
+        if read.chosen.is_empty() {
+            // Nothing to test, so there is nothing to copy or run.
+            progress(Progress { done: 0, total: 0 });
+            return Ok(Tested {
+                project,
+                read,
+                all_looked_at,
+                results: None,
+                left_out: Vec::new(),
+                left_behind: None,
+            });
         }
-        (Err(error), Some(folder)) => Err(AuditError::CopyLeft {
-            error: Box::new(error),
-            folder,
-        }),
-        (Err(error), None) => Err(error),
+
+        let runner = match language {
+            Language::Python => None,
+            Language::TypeScript => Some(runner_for(&project, &settings, notes).await?),
+        };
+        let sandbox = blocking({
+            let project = project.clone();
+            let exclude = settings.exclude.clone();
+            move || Sandbox::create(&project, &exclude)
+        })
+        .await??;
+        notes.extend(sandbox.large_copy_note());
+        // Whatever happens in the steps, the copy of the project is deleted below, before the
+        // caller prints anything, and a copy that stays is named in the result.
+        let outcome = async {
+            check(&stop)?;
+            let steps = Steps {
+                project: &project,
+                settings: &settings,
+                sandbox: &sandbox,
+                read: &read,
+                token: &random_token(),
+                deadline,
+            };
+            match &runner {
+                None => steps.python(stop, progress).await,
+                Some(runner) => steps.typescript(runner, stop, progress, notes).await,
+            }
+        }
+        .await;
+        // Deleting a large copy takes a while, and must not hold up the runtime's thread.
+        let left_behind = blocking(move || sandbox.delete()).await?;
+        match (outcome, left_behind) {
+            (Ok((results, mut left_out)), left_behind) => {
+                let ids: HashSet<u32> = read.chosen.iter().map(|m| m.id).collect();
+                left_out.retain(|l| ids.contains(&l.id));
+                Ok(Tested {
+                    project,
+                    read,
+                    all_looked_at,
+                    results: Some(results),
+                    left_out,
+                    left_behind,
+                })
+            }
+            (Err(error), Some(folder)) => Err(AuditError::CopyLeft {
+                error: Box::new(error),
+                folder,
+            }),
+            (Err(error), None) => Err(error),
+        }
     }
 }
 
@@ -428,6 +502,7 @@ fn not_saved(why: &dyn std::fmt::Display) -> String {
 /// What an audit has to save, before its mutants have keys.
 struct NewRun {
     strings: bool,
+    mutations_off: Vec<Mutator>,
     partial: bool,
     complete: bool,
     read: Read,
@@ -458,6 +533,7 @@ impl NewRun {
             root: self.root,
             file: self.file,
             strings: self.strings,
+            mutations_off: self.mutations_off,
             partial: self.partial,
             complete: self.complete,
             fingerprint: None,
@@ -571,7 +647,7 @@ fn check(stop: &CancellationToken) -> Result<(), AuditError> {
 
 /// Runs `work` where it may block. It is always waited for, so what it makes is dropped
 /// here and never left behind when the audit is cancelled.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, AuditError> {
     tokio::task::spawn_blocking(work)

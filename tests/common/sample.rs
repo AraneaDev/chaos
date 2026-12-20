@@ -111,6 +111,65 @@ impl Copy {
     }
 }
 
+/// Runs the `chaos` binary in the copy, which may use only the copy, with a cache of its own.
+/// Gives the exit code, stdout and stderr.
+pub fn chaos(copy: &Copy, args: &[&str]) -> (i32, String, String) {
+    let base = copy.tmp.path().canonicalize().unwrap();
+    let config = base.join("cfg/chaos");
+    fs::create_dir_all(&config).unwrap();
+    let allowed = format!(
+        "allowed_folders = [{:?}]\nallow_project_commands = true\n",
+        copy.repo.display().to_string()
+    );
+    fs::write(config.join("config.toml"), allowed).unwrap();
+    let output = assert_cmd::cargo::cargo_bin_cmd!("chaos")
+        .args(args)
+        .current_dir(&copy.repo)
+        .env("XDG_CONFIG_HOME", base.join("cfg"))
+        .env("XDG_CACHE_HOME", copy.cache())
+        .env_remove("VIRTUAL_ENV")
+        .timeout(Duration::from_secs(1800))
+        .output()
+        .unwrap();
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    let code = output.status.code().unwrap_or(-1);
+    (code, text(output.stdout), text(output.stderr))
+}
+
+/// Audits `file`, adds `tests` to the test file `to`, and checks the run again. Every change that
+/// the audit had missed is then either caught or still missed, and gives the list it is in.
+pub fn verified(copy: &Copy, file: &str, to: &str, tests: &str) -> serde_json::Value {
+    let json = |(code, out, err): (i32, String, String)| -> serde_json::Value {
+        assert_eq!(code, 0, "{err}");
+        serde_json::from_str(&out).unwrap()
+    };
+    let report = json(chaos(copy, &["audit", file, "--json"]));
+    let missed = report["survived"].as_u64().unwrap() + report["not_reached"].as_u64().unwrap();
+    assert!(missed > 0, "{report}");
+    let before = fs::read_to_string(copy.repo.join(to)).unwrap();
+    copy.write(to, &format!("{before}{tests}"));
+    let run = report["run"].as_str().unwrap();
+    let verified = json(chaos(copy, &["verify", run, "--json"]));
+    let count = |list: &str| verified[list].as_array().unwrap().len() as u64;
+    assert_eq!(
+        count("now_caught") + count("still_missed"),
+        missed,
+        "{verified}"
+    );
+    assert_eq!(copy.sandboxes(), 0);
+    verified
+}
+
+/// The list in which the change into `replacement` is.
+pub fn list_of(verified: &serde_json::Value, replacement: &str) -> &'static str {
+    let lists = ["now_caught", "still_missed", "gone", "unknown"];
+    let has = |list: &&str| {
+        let mut changes = verified[*list].as_array().unwrap().iter();
+        changes.any(|m| m["replacement"] == replacement)
+    };
+    lists.into_iter().find(has).unwrap_or("none")
+}
+
 /// What an audit gave.
 pub struct Audited {
     pub rows: Rows,

@@ -1,13 +1,15 @@
-//! `chaos mcp`: the audit as an MCP tool over stdin and stdout.
+//! `chaos mcp`: the audit and the check of a run as MCP tools over stdin and stdout.
 //!
 //! stdout belongs to the protocol. At the start it is moved to a private descriptor and
 //! descriptor 1 is pointed at stderr, so a stray `println!`, a library or a process that
 //! inherits it can never put a line in the middle of the conversation.
 
-use crate::audit::{AuditRequest, audit, line_range, time_limit};
+use crate::audit::{AuditError, AuditRequest, audit, line_range, time_limit};
 use crate::config::UserSettings;
-use crate::report::Report;
+use crate::report::{Report, Shown};
+use crate::runs::RunId;
 use crate::schedule::Progress;
+use crate::verify::{VerifyReport, verify};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ProgressToken,
@@ -17,6 +19,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, Peer, RoleServer, ServerHandler, ServiceExt};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use std::io;
 use std::os::fd::FromRawFd;
 use std::sync::Arc;
@@ -25,8 +28,14 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 
-const TOOL_NAME: &str = "audit";
-const TOOL_DESCRIPTION: &str = "Mutation testing for one Python, TypeScript or JavaScript file. Makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off).";
+const AUDIT: &str = "audit";
+const VERIFY: &str = "verify";
+const AUDIT_DESCRIPTION: &str = "Mutation testing for one Python, TypeScript or JavaScript file. Makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off).";
+
+const VERIFY_DESCRIPTION: &str = "Checks a run of `audit` again, after you have added or changed tests. Give it the \"runId\" from the first line of that audit. It runs the project's tests only for the changes which survived or were not reached in that run, also those that the report did not show, so it is faster than another audit. Each change is then in one list. Now caught means the tests notice it now. Still missed means it was tested again and no test notices it. Gone means its code has changed, so it was not tested and that says nothing about the tests. Unknown means it has no result, with the reason. Each change keeps its number of that run. The run stays as it is, so you can do this again after more tests.";
+
+/// How far the work is, for whoever has asked for it.
+type OnProgress = Box<dyn Fn(Progress) + Send + Sync>;
 
 /// The shortest time between two progress messages. An audit can finish a mutant every few
 /// milliseconds, and a client should not have to keep up with that.
@@ -85,6 +94,26 @@ impl AuditInput {
     }
 }
 
+/// What a client may send to the `verify` tool.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct VerifyInput {
+    /// The id of the run to check again: `run` in the result of `audit`.
+    #[schemars(with = "String")]
+    run_id: RunId,
+    /// Stop after this many seconds, 1 to 86400, for the whole check. It starts when the check
+    /// starts, not while the call waits for another one. Without it, what chaos.toml says, else
+    /// 900.
+    time_limit: Option<u64>,
+}
+
+impl VerifyInput {
+    fn limited(self) -> Result<(RunId, Option<Duration>), String> {
+        let limit = self.time_limit.map(time_limit).transpose()?;
+        Ok((self.run_id, limit))
+    }
+}
+
 #[derive(Clone)]
 struct Chaos {
     user: Arc<UserSettings>,
@@ -106,15 +135,17 @@ impl ServerHandler for Chaos {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tool = Tool::new(
-            TOOL_NAME,
-            TOOL_DESCRIPTION,
-            Arc::new(serde_json::Map::new()),
-        )
-        .with_input_schema::<AuditInput>()
-        .with_output_schema::<Report>();
+        let tool = |name, description| {
+            Tool::new::<&str, &str, _>(name, description, Arc::new(serde_json::Map::new()))
+        };
+        let audit = tool(AUDIT, AUDIT_DESCRIPTION)
+            .with_input_schema::<AuditInput>()
+            .with_output_schema::<Report>();
+        let verify = tool(VERIFY, VERIFY_DESCRIPTION)
+            .with_input_schema::<VerifyInput>()
+            .with_output_schema::<VerifyReport>();
         Ok(ListToolsResult {
-            tools: vec![tool],
+            tools: vec![audit, verify],
             ..Default::default()
         })
     }
@@ -124,29 +155,55 @@ impl ServerHandler for Chaos {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        if request.name != TOOL_NAME {
-            return Err(McpError::invalid_params(
-                format!("there is no tool `{}`", request.name),
-                None,
-            ));
-        }
-        Ok(self.audit(request, context).await.into())
+        let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
+        let result = match request.name.as_ref() {
+            AUDIT => {
+                let input = parse_input::<AuditInput>(arguments, ("file", "x"));
+                match input.and_then(AuditInput::request) {
+                    Ok(request) => {
+                        let work = async move |user: Arc<UserSettings>, stop, progress| {
+                            audit(request, &user, stop, progress).await
+                        };
+                        self.run(context, work).await
+                    }
+                    Err(message) => failure(message),
+                }
+            }
+            VERIFY => {
+                let input = parse_input::<VerifyInput>(arguments, ("runId", "000000"));
+                match input.and_then(VerifyInput::limited) {
+                    Ok((run, limit)) => {
+                        let work = async move |user: Arc<UserSettings>, stop, progress| {
+                            verify(&run, limit, &user, stop, progress).await
+                        };
+                        self.run(context, work).await
+                    }
+                    Err(message) => failure(message),
+                }
+            }
+            name => {
+                return Err(McpError::invalid_params(
+                    format!("there is no tool `{name}`"),
+                    None,
+                ));
+            }
+        };
+        Ok(result.into())
     }
 }
 
 impl Chaos {
-    async fn audit(
+    /// Does `work` in its turn, sends its progress, stops it when the call is cancelled, and
+    /// answers with what came out. Every tool that tests mutants goes through here.
+    async fn run<R, F>(
         &self,
-        request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> CallToolResult {
-        let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
-        let request = parse_input(arguments).and_then(AuditInput::request);
-        let request = match request {
-            Ok(request) => request,
-            Err(message) => return failure(message),
-        };
-
+        work: impl FnOnce(Arc<UserSettings>, CancellationToken, OnProgress) -> F + Send + 'static,
+    ) -> CallToolResult
+    where
+        R: Shown + Send + 'static,
+        F: Future<Output = Result<R, AuditError>> + Send,
+    {
         // A call that is cancelled while it waits never starts. Cancelling comes first when
         // both are ready.
         let turn = tokio::select! {
@@ -175,14 +232,14 @@ impl Chaos {
         let mut task = run_owning_turn(turn, {
             let (user, stop) = (Arc::clone(&self.user), stop.clone());
             async move {
-                audit(request, &user, stop, move |progress| {
+                let on_progress = move |progress| {
                     #[cfg(debug_assertions)]
                     panic_once_for_tests();
                     if let Some(on_progress) = &on_progress {
                         on_progress(progress);
                     }
-                })
-                .await
+                };
+                work(user, stop, Box::new(on_progress)).await
             }
         });
         let result = loop {
@@ -253,18 +310,23 @@ fn panic_once_for_tests() {
 }
 
 /// Reads the input. A wrong value is reported with the name of its field, which serde does
-/// not do for a value of the wrong type.
-fn parse_input(arguments: serde_json::Value) -> Result<AuditInput, String> {
-    let error = match serde_json::from_value::<AuditInput>(arguments.clone()) {
+/// not do for a value of the wrong type. `required` is the field that has to be there, with a
+/// value that is valid.
+fn parse_input<T: DeserializeOwned>(
+    arguments: serde_json::Value,
+    required: (&str, &str),
+) -> Result<T, String> {
+    let error = match serde_json::from_value::<T>(arguments.clone()) {
         Ok(input) => return Ok(input),
         Err(error) => error,
     };
     if let Some(fields) = arguments.as_object() {
         for (name, value) in fields {
-            // Alone, with a valid `file`, so that only this field can be the problem.
-            let mut alone = serde_json::Map::from_iter([("file".to_string(), "x".into())]);
+            // Alone with the required one, so that only this field can be the problem.
+            let (required, valid) = required;
+            let mut alone = serde_json::Map::from_iter([(required.to_string(), valid.into())]);
             alone.insert(name.clone(), value.clone());
-            if let Err(culprit) = serde_json::from_value::<AuditInput>(alone.into()) {
+            if let Err(culprit) = serde_json::from_value::<T>(alone.into()) {
                 let culprit = culprit.to_string();
                 return Err(if culprit.contains(&format!("`{name}`")) {
                     culprit

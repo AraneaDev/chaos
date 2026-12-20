@@ -6,7 +6,7 @@
 
 use crate::audit::AuditError;
 use crate::identity::MutantKey;
-use crate::mutant::{Mutant, Outcome};
+use crate::mutant::{Mutant, Mutator, Outcome};
 use crate::python::instrument::LeftOut;
 use crate::sandbox::{RUNS_DIR, cache_folder, own_folder, random_u32};
 use crate::schedule::Results;
@@ -75,6 +75,10 @@ pub struct SavedRun {
     /// The audited file, absolute.
     pub file: PathBuf,
     pub strings: bool,
+    /// With these some changes are made that are not made without, such as a `not` in front of
+    /// `a is None`, which is the same as what `equality` does.
+    #[serde(default)]
+    pub mutations_off: Vec<Mutator>,
     /// The audit stopped before every result was in.
     pub partial: bool,
     /// The whole file was audited and the audit did not stop early. A mutant can still have no
@@ -336,7 +340,6 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mutant::Mutator;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     fn id(text: &str) -> RunId {
@@ -379,6 +382,7 @@ mod tests {
             root: "/p".into(),
             file: "/p/src/a.py".into(),
             strings: true,
+            mutations_off: vec![Mutator::Equality],
             partial: false,
             complete: true,
             fingerprint: None,

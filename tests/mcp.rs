@@ -67,13 +67,17 @@ fn audit_call(arguments_value: Value) -> CallToolRequestParams {
     CallToolRequestParams::new("audit").with_arguments(arguments(arguments_value))
 }
 
+fn verify_call(arguments_value: Value) -> CallToolRequestParams {
+    CallToolRequestParams::new("verify").with_arguments(arguments(arguments_value))
+}
+
 /// The result as plain JSON, so a test reads it the way a client does.
 async fn call(server: &Server, arguments_value: Value) -> Value {
-    let result = server
-        .client
-        .call_tool(audit_call(arguments_value))
-        .await
-        .unwrap();
+    call_with(server, audit_call(arguments_value)).await
+}
+
+async fn call_with(server: &Server, request: CallToolRequestParams) -> Value {
+    let result = server.client.call_tool(request).await.unwrap();
     serde_json::to_value(result).unwrap()
 }
 
@@ -197,11 +201,11 @@ fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lists_one_tool_with_its_schema() {
+async fn lists_the_tools_with_their_schemas() {
     let project = Project::priced();
     let server = Server::start(&project).await;
     let tools = server.client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 1);
+    assert_eq!(tools.len(), 2);
     let tool = serde_json::to_value(&tools[0]).unwrap();
     assert_eq!(tool["name"], "audit");
     assert_eq!(tool["description"], TOOL_DESCRIPTION);
@@ -218,6 +222,142 @@ async fn lists_one_tool_with_its_schema() {
     assert!(tool["outputSchema"]["properties"]["survivors"].is_object());
     assert!(tool["outputSchema"]["properties"]["not_reached_mutants"].is_object());
     assert!(tool["outputSchema"]["properties"]["run"].is_object());
+
+    let tool = serde_json::to_value(&tools[1]).unwrap();
+    assert_eq!(tool["name"], "verify");
+    assert!(tool["description"].as_str().unwrap().contains("runId"));
+    let input = &tool["inputSchema"];
+    assert_eq!(input["required"], json!(["runId"]));
+    assert_eq!(input["additionalProperties"], json!(false));
+    let properties = input["properties"].as_object().unwrap();
+    let names: Vec<&str> = properties.keys().map(String::as_str).collect();
+    assert_eq!(names, ["runId", "timeLimit"]);
+    let output = &tool["outputSchema"]["properties"];
+    for name in [
+        "now_caught",
+        "still_missed",
+        "gone",
+        "unknown",
+        "not_checked",
+    ] {
+        assert!(output[name].is_object(), "{name}: {tool}");
+    }
+    assert!(output.get("hints").is_none(), "{tool}");
+}
+
+/// The run of an audit of `price.py`, with the tests as they are.
+async fn audited_run(server: &Server) -> String {
+    let result = call(server, json!({"file": "price.py"})).await;
+    assert_eq!(result["isError"], json!(false), "{result}");
+    result["structuredContent"]["run"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_returns_text_and_structured_data() {
+    let project = Project::priced();
+    let server = Server::start(&project).await;
+    let run = audited_run(&server).await;
+    let limit = "\n\ndef test_limit():\n    assert discount(100) == 100\n";
+    project.write("tests/test_price.py", &format!("{PRICE_TESTS}{limit}"));
+    let result = call_with(&server, verify_call(json!({"runId": run}))).await;
+    assert_eq!(result["isError"], json!(false), "{result}");
+    let data = &result["structuredContent"];
+    assert_eq!(data["run"], run);
+    let caught = data["now_caught"].as_array().unwrap();
+    let limit = caught.iter().find(|m| m["replacement"] == "amount >= 100");
+    let limit = limit.expect("the limit is caught now");
+    let text = text_of(&result);
+    assert!(
+        text.starts_with(&format!("price.py   run {run} ")),
+        "{text}"
+    );
+    let line = format!("amount > 100  ->  amount >= 100   #{}\n", limit["number"]);
+    assert!(text.contains(&line), "{text}");
+    let missed = data["still_missed"].as_array().unwrap().len();
+    assert!(
+        text.contains(&format!(", {missed} still missed, ")),
+        "{text}"
+    );
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_refuses_what_is_no_run_with_the_name_of_the_field() {
+    let project = Project::priced();
+    let server = Server::start(&project).await;
+    let cases = [
+        (
+            json!({"runId": "../x"}),
+            "`runId`: `../x` is not the id of a run",
+        ),
+        (json!({"runId": 7}), "runId"),
+        (json!({}), "runId"),
+        (json!({"runId": "abcdef", "file": "price.py"}), "file"),
+        (
+            json!({"runId": "abcdef", "timeLimit": 0}),
+            "the time limit must be between 1 and 86400 seconds",
+        ),
+        (json!({"runId": "abcdef"}), "there is no run abcdef"),
+    ];
+    for (input, expected) in cases {
+        let result = call_with(&server, verify_call(input.clone())).await;
+        assert_eq!(result["isError"], json!(true), "{input}: {result}");
+        let text = text_of(&result);
+        assert!(text.contains(expected), "{input}: {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_verify_stops_the_tests() {
+    let project = Project::priced();
+    let server = Server::start(&project).await;
+    let run = audited_run(&server).await;
+    project.write(
+        "tests/test_price.py",
+        &format!("import time\n{PRICE_TESTS}\n\ndef test_slow():\n    time.sleep(30)\n"),
+    );
+    let request = CallToolRequest::new(verify_call(json!({"runId": run})));
+    let handle = server
+        .client
+        .send_cancellable_request(
+            ClientRequest::CallToolRequest(request),
+            PeerRequestOptions::no_options(),
+        )
+        .await
+        .unwrap();
+    wait_for_sandbox(&project);
+    assert!(!processes_in(&project.base(), server.pid).is_empty());
+    handle.cancel(Some("test".into())).await.unwrap();
+    wait_until(
+        "the tests were still running",
+        Duration::from_secs(5),
+        || processes_in(&project.base(), server.pid).is_empty(),
+    );
+    wait_until("the sandbox was left", Duration::from_secs(5), || {
+        project.sandboxes() == 0
+    });
+    // The server still works.
+    let result = call_with(&server, verify_call(json!({"runId": "abcdef"}))).await;
+    assert!(text_of(&result).contains("there is no run"), "{result}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_verify_is_a_tool_error() {
+    let project = Project::priced();
+    let run = audited_run(&Server::start(&project).await).await;
+    let server = Server::start_with(&project, &[("CHAOS_TEST_PANIC_ONCE", "1")]).await;
+    let result = call_with(&server, verify_call(json!({"runId": run}))).await;
+    assert_eq!(result["isError"], json!(true), "{result}");
+    let text = text_of(&result);
+    assert!(text.starts_with("the audit stopped unexpectedly"), "{text}");
+    wait_until("something was left", Duration::from_secs(5), || {
+        processes_in(&project.base(), server.pid).is_empty() && project.sandboxes() == 0
+    });
+    let result = call_with(&server, verify_call(json!({"runId": run}))).await;
+    assert_eq!(result["isError"], json!(false), "{result}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

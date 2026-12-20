@@ -10,7 +10,7 @@
 mod common;
 
 use common::expected::Rows;
-use common::sample::{Audited, Copy, audit, audit_with, sample_folder};
+use common::sample::{Audited, Copy, audit, audit_with, list_of, sample_folder, verified};
 
 /// Audits `file` of the sample and compares with its `expected.toml`. The sample is copied
 /// first, and afterwards the copy has to be as it was, with no sandbox left.
@@ -386,4 +386,21 @@ fn the_readme_lists_every_setting() {
             "{key}"
         );
     }
+}
+
+/// The tests added after the audit catch the limit and call the function that no test called.
+#[test]
+fn a_check_of_the_run_after_new_tests_says_what_they_catch() {
+    let copy = Copy::of("outcomes");
+    let python = format!("python = {:?}\n", common::python().display().to_string());
+    copy.write("chaos.toml", &python);
+    let tests = "\n\ndef test_more():\n    assert not is_large(100)\n    assert unused(3) == 6\n";
+    let to = "tests/test_price.py";
+    let tests = format!("{tests}\n\nfrom price import unused\n");
+    let json = verified(&copy, "price.py", to, &tests);
+    assert_eq!(list_of(&json, "amount >= 100"), "now_caught", "{json}");
+    assert_eq!(list_of(&json, "amount + 2"), "now_caught", "{json}");
+    // 3 ** 2 is 9.
+    assert_eq!(list_of(&json, "amount ** 2"), "now_caught", "{json}");
+    assert_eq!(list_of(&json, "a | b"), "still_missed", "{json}");
 }

@@ -21,6 +21,7 @@ Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScr
 ```text
 chaos audit <file> [--lines 10-40] [--strings | --no-strings] [--max-survivors N] [--time-limit SECONDS] [--json]
 chaos audit <file> --list [--lines 10-40] [--strings | --no-strings] [--json]
+chaos verify <run> [--time-limit SECONDS] [--json]
 ```
 
 - `--lines 10-40` only changes code on those lines. `--lines 12` is one line.
@@ -56,6 +57,15 @@ Survived, worst first (3 of 3 places):
 After adding tests: verify 7f3a2c
 ```
 
+After you have added tests, `chaos verify 7f3a2c` tests again every change that survived or was not reached in that run, also those that the report did not show, and nothing else. It finds each change by what the code says, not by its line, so code that moved or was reformatted is still checked. Each change keeps its number and is in one list:
+
+- now caught: a test notices it now;
+- still missed: it was tested again and survived or was not reached, with the same hints as in an audit;
+- gone: the code it changed is not there any more, or is written otherwise, so it was not tested;
+- unknown: the change can still be made but has no result, with the reason, for example when there was no time left or Chaos now skips that place.
+
+`verify` uses the settings of the run for which changes are made, and `chaos.toml` for the rest, such as the tests and the time limit. It saves no run of its own and leaves the one it checked as it is, so you can run it again after more tests. When the tests fail without any change, it stops with the same message as an audit. A change that was only made because a kind of change was switched off then, such as the `not` in front of `a is None` while `equality` is off, comes out as unknown.
+
 This is what each outcome means:
 
 | Outcome | Meaning | Score |
@@ -88,7 +98,7 @@ Other clients take the same command in their config:
 
 The server runs in the folder your client starts it in, and a relative `file` is resolved from there. The allowed folders are the same as for `chaos audit`: without `allowed_folders` in your settings file, only the git root of that folder, or the folder itself outside git.
 
-The tool is called `audit`. Its inputs use the same limits as the command line:
+There are two tools, `audit` and `verify`. The inputs of `audit` use the same limits as the command line:
 
 | Input | Meaning |
 |---|---|
@@ -97,6 +107,8 @@ The tool is called `audit`. Its inputs use the same limits as the command line:
 | `strings` | Also change string literals. |
 | `maxSurvivors` | Show at most this many places with survivors. |
 | `timeLimit` | Seconds for the whole audit, 1 to 86400. |
+
+`verify` takes `runId`, the id from the first line of the audit, and optionally `timeLimit`.
 
 Inputs that are left out come from the project's `chaos.toml`, else the defaults: no string changes, 20 places with survivors, 900 seconds. Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
 

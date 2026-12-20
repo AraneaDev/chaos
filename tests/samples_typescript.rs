@@ -17,7 +17,7 @@ use chaos::typescript::instrument::instrument;
 use chaos::typescript::runner::find_runner;
 use chaos::typescript::schedule::{Context, test_mutants};
 use common::expected::{Rows, rows_of};
-use common::sample::{Audited, Copy, copy_folder};
+use common::sample::{Audited, Copy, copy_folder, list_of, verified};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -641,4 +641,21 @@ async fn plain_jest_agrees_with_each_outcome() {
     println!("{compared} rows compared, {} differ", wrong.len());
     println!("jest ended with 0 and no result:\n{}", no_result.join("\n"));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The tests added after the audit catch the limit and call the function that no test called.
+#[tokio::test]
+async fn a_check_of_the_run_after_new_tests_says_what_they_catch() {
+    for major in versions() {
+        let _turn = AUDITS.acquire().await.unwrap();
+        let copy = copy_of("outcomes", major);
+        let tests = "\nimport { unused } from \"../src/price\";\n\
+                     test(\"more\", () => {\n  expect(isLarge(100)).toBe(false);\n  \
+                     expect(unused(3)).toBe(6);\n});\n";
+        let json = verified(&copy, "src/price.ts", "tests/price.test.ts", tests);
+        assert_eq!(list_of(&json, "amount >= 100"), "now_caught", "{json}");
+        assert_eq!(list_of(&json, "amount / 2"), "now_caught", "{json}");
+        assert_eq!(list_of(&json, "a - b"), "none", "caught by the audit");
+        println!("vitest {major}: {json}");
+    }
 }

@@ -1,0 +1,645 @@
+//! Tests again what an earlier audit had missed, after somebody has added tests. The steps are
+//! those of an audit, with fewer mutants.
+
+use crate::audit::{AuditError, Job, STILL_LOOKING, Tested, blocking, find_in, shown_name};
+use crate::config::{Settings, UserSettings, load_settings};
+use crate::identity::{MutantKey, Subset, keys};
+use crate::mutant::{Mutant, Mutator, Place, Skipped};
+use crate::project::{Language, locate};
+use crate::report::{
+    NOT_MEASURED, NOT_RUN, RAISE_THE_LIMIT, SWITCH, Shown, copy_is_left, hint_in, name,
+    no_test_loads, rank, stopped_at_time_limit, unreliable,
+};
+use crate::runs::{self, RunId, SavedMutant, SavedResult, SavedRun, results_of};
+use crate::schedule::{Failure, Progress, Results};
+use schemars::JsonSchema;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// Every change that the run had missed is in exactly one of the four lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct VerifyReport {
+    /// Relative to the project folder.
+    pub file: String,
+    /// The run that was checked. It stays as it is, and so do the numbers of its changes.
+    pub run: String,
+    /// The whole check, from the start.
+    pub seconds: u64,
+    /// Changes that the tests notice now.
+    pub now_caught: Vec<Change>,
+    /// Changes that were tested again and still no test notices, worst first.
+    pub still_missed: Vec<Change>,
+    /// Changes of code that is not there any more or is written otherwise, so they were not
+    /// tested. That says nothing about the tests.
+    pub gone: Vec<Change>,
+    /// Changes that could still be made and for which there is no result, with the reason.
+    pub unknown: Vec<UnknownChange>,
+    /// Changes that somebody has set aside, which are not tested.
+    pub ignored: usize,
+    /// Changes that had no result in that run either, which are not tested.
+    pub not_checked: usize,
+    /// The check stopped before every result was in.
+    pub partial: bool,
+    /// What you should know about the project and its tests.
+    pub notes: Vec<String>,
+    /// For each of `still_missed`, by its number.
+    #[serde(skip)]
+    hints: HashMap<u32, &'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Change {
+    /// Its number in the run.
+    pub number: u32,
+    /// Where it is now, or where it was when it is gone.
+    pub line: u32,
+    pub function: String,
+    pub mutator: Mutator,
+    pub original: String,
+    pub replacement: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct UnknownChange {
+    #[serde(flatten)]
+    pub change: Change,
+    pub reason: String,
+}
+
+/// What has become of a change that the run had missed.
+enum Now<'a> {
+    /// It is still made, and this came out.
+    Made(&'a Mutant, Option<&'a SavedResult>),
+    /// Its code is still there, but nothing has tested it.
+    NotMade(String),
+    Gone,
+}
+
+/// For a change that no test runs the code of. The other hints say what the tests do not notice.
+const NOT_REACHED_HINT: &str = "None of the tests that ran reaches this code.";
+const OTHER_COUNT: &str = "this change stands another number of times in its function now, so which one it was is not known";
+const OTHER_SETTINGS: &str =
+    "it is only made with the `mutations_off` that chaos.toml had in that run";
+
+/// Tests again what survived or was not reached in this run. The time limit is that of
+/// `chaos.toml` without one, and counts from here.
+pub async fn verify(
+    run: &RunId,
+    time_limit: Option<Duration>,
+    user: &UserSettings,
+    stop: CancellationToken,
+    progress: impl Fn(Progress),
+) -> Result<VerifyReport, AuditError> {
+    let began = Instant::now();
+    let run = blocking({
+        let id = run.clone();
+        move || runs::load(&id)
+    })
+    .await??;
+    let location = locate(&run.file, user)?;
+    let mut report = VerifyReport::empty(&run, shown_name(&location.file, &location.root));
+    report.notes = location.notes.clone();
+    let missed: Vec<SavedMutant> = (run.mutants.iter())
+        .filter(|m| is_missed(&m.result))
+        .cloned()
+        .collect();
+    if missed.is_empty() {
+        return Ok(report);
+    }
+
+    let mut notes = location.notes.clone();
+    let tested = async {
+        let mut settings = load_settings(&location.root)?;
+        if let Some(limit) = time_limit {
+            settings.time_limit = limit;
+        }
+        // What is made has to be what that run made, or a change would look gone because of a
+        // setting.
+        settings.strings = run.strings;
+        settings.mutations_off.clear();
+        let deadline = began + settings.time_limit;
+        let job = Job {
+            user,
+            subset: Subset {
+                lines: None,
+                only: Some(missed.iter().map(|m| m.key.clone()).collect()),
+            },
+            settings: settings.clone(),
+            began,
+        };
+        let language = location.language;
+        let tested = job
+            .run(location, stop.clone(), progress, &mut notes)
+            .await?;
+        let compare = move || {
+            let mut report = report;
+            let was_off = Settings {
+                mutations_off: run.mutations_off,
+                ..settings
+            };
+            let time_is_up = || stop.is_cancelled() || Instant::now() >= deadline;
+            report.compare(&missed, &tested, language, &was_off, &time_is_up)?;
+            if stop.is_cancelled() {
+                return Err(Failure::Cancelled.into());
+            }
+            report.add_notes(&tested, language);
+            Ok::<_, AuditError>(report)
+        };
+        blocking(compare).await?
+    }
+    .await;
+    let mut report = tested.map_err(|error: AuditError| error.noted(&notes))?;
+    notes.append(&mut report.notes);
+    report.notes = notes;
+    report.seconds = began.elapsed().as_secs();
+    Ok(report)
+}
+
+fn is_missed(result: &SavedResult) -> bool {
+    matches!(
+        result,
+        SavedResult::Survived { .. } | SavedResult::NotReached
+    )
+}
+
+fn has_no_result(result: &SavedResult) -> bool {
+    matches!(
+        result,
+        SavedResult::NotMeasured { .. }
+            | SavedResult::NotRun { .. }
+            | SavedResult::CouldNotBeSwitched { .. }
+    )
+}
+
+impl VerifyReport {
+    fn empty(run: &SavedRun, file: String) -> VerifyReport {
+        VerifyReport {
+            file,
+            run: run.id.to_string(),
+            seconds: 0,
+            now_caught: Vec::new(),
+            still_missed: Vec::new(),
+            gone: Vec::new(),
+            unknown: Vec::new(),
+            ignored: 0,
+            not_checked: (run.mutants.iter())
+                .filter(|m| has_no_result(&m.result))
+                .count(),
+            partial: false,
+            notes: Vec::new(),
+            hints: HashMap::new(),
+        }
+    }
+
+    /// Puts each of `missed` in its list. `was_off` are the settings with the `mutations_off` of
+    /// the run.
+    fn compare(
+        &mut self,
+        missed: &[SavedMutant],
+        tested: &Tested,
+        language: Language,
+        was_off: &Settings,
+        time_is_up: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), AuditError> {
+        self.partial = !tested.all_looked_at || tested.results.as_ref().is_some_and(|r| r.partial);
+        if !tested.all_looked_at {
+            for saved in missed {
+                self.add(saved, Now::NotMade(STILL_LOOKING.to_string()), language);
+            }
+            return Ok(());
+        }
+        let (source, file) = (&tested.read.source, &tested.project.file);
+        let found = &tested.read.found;
+        let made = keys(source, file, language, &found.mutants)?;
+        let made: HashMap<MutantKey, &Mutant> = made.into_iter().zip(&found.mutants).collect();
+        let results = (tested.results.as_ref())
+            .map(|results| results_of(&tested.read.chosen, results, &tested.left_out))
+            .unwrap_or_default();
+
+        // A key without the count of equal ones.
+        let uncounted = |key: &MutantKey| MutantKey {
+            occurrence: 0,
+            of: 0,
+            ..key.clone()
+        };
+        let made_uncounted: HashSet<MutantKey> = made.keys().map(uncounted).collect();
+        let mut absent = Vec::new();
+        for saved in missed {
+            match made.get(&saved.key) {
+                Some(mutant) => {
+                    let now = Now::Made(mutant, results.get(&mutant.id));
+                    self.add(saved, now, language);
+                }
+                None => absent.push(saved),
+            }
+        }
+        if !absent.is_empty() {
+            let skipped = skipped_places(source, &found.skipped);
+            let places = keys(source, file, language, &skipped)?;
+            let other = if was_off.mutations_off.is_empty() {
+                HashSet::new()
+            } else {
+                let other = find_in(source, file, language, was_off, time_is_up)?;
+                HashSet::from_iter(keys(source, file, language, &other.mutants)?)
+            };
+            let all_looked_at = !time_is_up();
+            for saved in absent {
+                let place = (places.iter().zip(&found.skipped)).find(|(place, _)| {
+                    // Nobody knows the rest of the key of what was not made.
+                    place.statement == saved.key.statement
+                        && place.mutator == saved.key.mutator
+                        && place.original == saved.key.original
+                });
+                let now = if made_uncounted.contains(&uncounted(&saved.key)) {
+                    Now::NotMade(OTHER_COUNT.to_string())
+                } else if let Some((_, skipped)) = place {
+                    Now::NotMade(format!("{SWITCH}: {}", skipped.reason))
+                } else if other.contains(&saved.key) {
+                    Now::NotMade(OTHER_SETTINGS.to_string())
+                } else if !was_off.mutations_off.is_empty() && !all_looked_at {
+                    Now::NotMade(STILL_LOOKING.to_string())
+                } else {
+                    Now::Gone
+                };
+                self.add(saved, now, language);
+            }
+        }
+        for list in [&mut self.now_caught, &mut self.gone] {
+            list.sort_by_key(|change| change.number);
+        }
+        self.unknown.sort_by_key(|unknown| unknown.change.number);
+        self.still_missed
+            .sort_by_key(|change| (rank(change.mutator), change.line, change.number));
+        Ok(())
+    }
+
+    fn add(&mut self, saved: &SavedMutant, now: Now<'_>, language: Language) {
+        let then = || Change {
+            number: saved.number,
+            line: saved.line,
+            function: saved.key.function.clone(),
+            mutator: saved.key.mutator,
+            original: saved.key.original.clone(),
+            replacement: saved.key.replacement.clone(),
+        };
+        let (mutant, result) = match now {
+            Now::Made(mutant, result) => (mutant, result),
+            Now::NotMade(reason) => {
+                let change = then();
+                self.unknown.push(UnknownChange { change, reason });
+                return;
+            }
+            Now::Gone => {
+                self.gone.push(then());
+                return;
+            }
+        };
+        let change = Change {
+            number: saved.number,
+            line: mutant.line,
+            function: mutant.function.clone(),
+            mutator: mutant.mutator,
+            original: mutant.original.clone(),
+            replacement: mutant.replacement.clone(),
+        };
+        let reason = match result {
+            Some(SavedResult::Killed { .. } | SavedResult::TimedOut) => {
+                self.now_caught.push(change);
+                return;
+            }
+            Some(SavedResult::Survived { .. }) => {
+                self.hints.insert(change.number, hint_in(mutant, language));
+                self.still_missed.push(change);
+                return;
+            }
+            Some(SavedResult::NotReached) => {
+                self.hints.insert(change.number, NOT_REACHED_HINT);
+                self.still_missed.push(change);
+                return;
+            }
+            Some(SavedResult::NotMeasured { reason }) => format!("{NOT_MEASURED}: {reason}"),
+            Some(SavedResult::NotRun { reason }) => format!("{NOT_RUN}: {reason}"),
+            Some(SavedResult::CouldNotBeSwitched { reason }) => format!("{SWITCH}: {reason}"),
+            None => NOT_RUN.to_string(),
+        };
+        self.unknown.push(UnknownChange { change, reason });
+    }
+
+    /// What an audit says about its tests in lines of their own.
+    fn add_notes(&mut self, tested: &Tested, language: Language) {
+        if self.partial {
+            let at_limit = |results: &Results| stopped_at_time_limit(results);
+            self.notes
+                .push(if tested.results.as_ref().is_none_or(at_limit) {
+                    format!("Partial: stopped at the time limit. {RAISE_THE_LIMIT}")
+                } else {
+                    "Partial: stopped early.".to_string()
+                });
+        }
+        if let Some(results) = &tested.results {
+            if results.no_test_loads_file {
+                self.notes.push(no_test_loads(language).to_string());
+            }
+            if !results.unreliable_tests.is_empty() {
+                self.notes.push(unreliable(&results.unreliable_tests));
+            }
+        }
+        if let Some(folder) = &tested.left_behind {
+            self.notes.push(copy_is_left(&folder.display().to_string()));
+        }
+    }
+
+    fn checked(&self) -> usize {
+        self.now_caught.len() + self.still_missed.len() + self.gone.len() + self.unknown.len()
+    }
+}
+
+/// The places that Chaos leaves alone, as if each had a mutant, so that they have keys.
+fn skipped_places(source: &str, skipped: &[Skipped]) -> Vec<Mutant> {
+    let place = |(skipped, id): (&Skipped, u32)| Mutant {
+        id,
+        mutator: skipped.mutator,
+        line: skipped.line,
+        column: 1,
+        function: String::new(),
+        original: source[skipped.span.start..skipped.span.end].to_string(),
+        replacement: String::new(),
+        span: skipped.span,
+        place: Place::Expression,
+        default_value: false,
+        compared: None,
+        written: None,
+    };
+    skipped.iter().zip(1..).map(place).collect()
+}
+
+impl Shown for VerifyReport {
+    fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    fn text(&self) -> String {
+        let mut out = format!(
+            "{}   run {} checked again   {}s\n",
+            self.file, self.run, self.seconds
+        );
+        if self.checked() == 0 {
+            out.push_str("That run had missed nothing, so no test ran.\n");
+        } else {
+            let _ = writeln!(
+                out,
+                "{} now caught, {} still missed, {} gone, {} unknown",
+                self.now_caught.len(),
+                self.still_missed.len(),
+                self.gone.len(),
+                self.unknown.len()
+            );
+        }
+        if self.ignored > 0 {
+            let _ = writeln!(out, "{} ignored.", self.ignored);
+        }
+        if self.not_checked > 0 {
+            let _ = writeln!(
+                out,
+                "Not checked: {} that had no result in that run either.",
+                self.not_checked
+            );
+        }
+        for note in &self.notes {
+            let _ = writeln!(out, "{note}");
+        }
+
+        list(&mut out, "Now caught", &self.now_caught, &HashMap::new());
+        let missed = "Still missed, worst first";
+        list(&mut out, missed, &self.still_missed, &self.hints);
+        let gone = "Gone, because this code has changed (the line is where it was)";
+        list(&mut out, gone, &self.gone, &HashMap::new());
+        let mut reasons: Vec<&str> = Vec::new();
+        for UnknownChange { reason, .. } in &self.unknown {
+            if !reasons.contains(&reason.as_str()) {
+                reasons.push(reason);
+            }
+        }
+        for reason in reasons {
+            let of_reason = self.unknown.iter().filter(|u| u.reason == reason);
+            let changes: Vec<Change> = of_reason.map(|u| u.change.clone()).collect();
+            let title = format!("Unknown, {reason}");
+            list(&mut out, &title, &changes, &HashMap::new());
+        }
+        out
+    }
+}
+
+/// One line for each change. A hint comes once below the changes of one place that share it.
+fn list(out: &mut String, title: &str, changes: &[Change], hints: &HashMap<u32, &'static str>) {
+    if changes.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\n{title}:");
+    let width = |of: &dyn Fn(&Change) -> usize| changes.iter().map(of).max().unwrap_or(0);
+    let w_line = width(&|c| c.line.to_string().len());
+    let w_function = width(&|c| c.function.chars().count());
+    let w_kind = width(&|c| name(c.mutator).len());
+    for (index, change) in changes.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            " line {:<w_line$}  {:<w_function$}   {:<w_kind$}   {}  ->  {}   #{}",
+            change.line,
+            change.function,
+            name(change.mutator),
+            change.original,
+            change.replacement,
+            change.number
+        );
+        let place = |c: &Change| (c.line, c.mutator, c.original.clone(), hints.get(&c.number));
+        let goes_on = (changes.get(index + 1)).is_some_and(|next| place(next) == place(change));
+        if let Some(hint) = hints.get(&change.number)
+            && !goes_on
+        {
+            let _ = writeln!(out, "          {hint}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mutant::Span;
+
+    fn mutant(id: u32, replacement: &str) -> Mutant {
+        Mutant {
+            id,
+            mutator: Mutator::Boundary,
+            line: 12,
+            column: 8,
+            function: "f".into(),
+            original: "a > b".into(),
+            replacement: replacement.into(),
+            span: Span { start: 0, end: 5 },
+            place: Place::Expression,
+            default_value: false,
+            compared: None,
+            written: None,
+        }
+    }
+
+    fn saved(number: u32, replacement: &str) -> SavedMutant {
+        SavedMutant {
+            number,
+            key: MutantKey {
+                function: "f".into(),
+                statement: "if a>b".into(),
+                mutator: Mutator::Boundary,
+                original: "a>b".into(),
+                replacement: replacement.into(),
+                occurrence: 1,
+                of: 1,
+            },
+            line: 3,
+            result: SavedResult::NotReached,
+        }
+    }
+
+    fn empty(results: Vec<SavedResult>) -> VerifyReport {
+        let mutants = results.into_iter().zip(1..).map(|(result, number)| {
+            let saved = saved(number, "a<b");
+            SavedMutant { result, ..saved }
+        });
+        let run = SavedRun {
+            version: runs::VERSION,
+            id: "7f3a2c".parse().unwrap(),
+            saved_at: 0,
+            root: "/p".into(),
+            file: "/p/a.py".into(),
+            strings: false,
+            mutations_off: vec![],
+            partial: false,
+            complete: true,
+            fingerprint: None,
+            mutants: mutants.collect(),
+        };
+        VerifyReport::empty(&run, "a.py".into())
+    }
+
+    fn reason() -> String {
+        "why".into()
+    }
+
+    #[test]
+    fn only_a_test_that_noticed_it_makes_a_change_caught() {
+        let results = [
+            Some(SavedResult::Killed { test: "t".into() }),
+            Some(SavedResult::TimedOut),
+            Some(SavedResult::Survived { tests_run: 2 }),
+            Some(SavedResult::NotReached),
+            Some(SavedResult::NotMeasured { reason: reason() }),
+            Some(SavedResult::NotRun { reason: reason() }),
+            Some(SavedResult::CouldNotBeSwitched { reason: reason() }),
+            None,
+        ];
+        let mut report = empty(vec![]);
+        for (result, number) in results.iter().zip(1..) {
+            // The number is that of the run, also when the mutant has another one now.
+            let now = mutant(number + 100, "a >= b");
+            let now = Now::Made(&now, result.as_ref());
+            report.add(&saved(number, "a>=b"), now, Language::Python);
+        }
+        report.add(&saved(9, "a>=b"), Now::Gone, Language::Python);
+        let not_made = Now::NotMade(reason());
+        report.add(&saved(10, "a>=b"), not_made, Language::Python);
+
+        let numbers = |list: &[Change]| list.iter().map(|c| c.number).collect::<Vec<_>>();
+        assert_eq!(numbers(&report.now_caught), [1, 2]);
+        assert_eq!(numbers(&report.still_missed), [3, 4]);
+        assert_eq!(numbers(&report.gone), [9]);
+        let unknown = report.unknown.iter();
+        let unknown: Vec<_> = unknown
+            .map(|u| (u.change.number, u.reason.as_str()))
+            .collect();
+        assert_eq!(
+            unknown,
+            [
+                (5, "not measured: why"),
+                (6, "not run: why"),
+                (7, "could not be switched: why"),
+                (8, "not run"),
+                (10, "why"),
+            ]
+        );
+        // Where it is now, and where it was when it is not made any more.
+        assert_eq!(report.now_caught[0].line, 12);
+        assert_eq!(report.now_caught[0].original, "a > b");
+        assert_eq!(report.gone[0].line, 3);
+    }
+
+    #[test]
+    fn what_had_no_result_is_counted_and_what_was_caught_is_not() {
+        let report = empty(vec![
+            SavedResult::Killed { test: "t".into() },
+            SavedResult::TimedOut,
+            SavedResult::NotMeasured { reason: reason() },
+            SavedResult::NotRun { reason: reason() },
+            SavedResult::CouldNotBeSwitched { reason: reason() },
+        ]);
+        assert_eq!(report.not_checked, 3);
+        assert_eq!(
+            report.text(),
+            "a.py   run 7f3a2c checked again   0s\n\
+             That run had missed nothing, so no test ran.\n\
+             Not checked: 3 that had no result in that run either.\n"
+        );
+    }
+
+    #[test]
+    fn the_text_has_the_counts_first_and_hints_only_for_what_is_missed() {
+        let mut report = empty(vec![]);
+        let survived = SavedResult::Survived { tests_run: 1 };
+        let (killed, not_reached) = (SavedResult::TimedOut, SavedResult::NotReached);
+        let made = [
+            (7, "a >= b", &killed),
+            (8, "a < b", &survived),
+            (19, "a <= b", &survived),
+            (20, "a == b", &not_reached),
+        ];
+        for (number, replacement, result) in made {
+            let now = mutant(1, replacement);
+            let now = Now::Made(&now, Some(result));
+            report.add(&saved(number, ""), now, Language::Python);
+        }
+        report.add(&saved(21, "a!=b"), Now::Gone, Language::Python);
+        for (number, reason) in [(22, "x"), (23, "y"), (24, "x")] {
+            let now = Now::NotMade(reason.into());
+            report.add(&saved(number, "a!=b"), now, Language::Python);
+        }
+        report.notes.push("A note.".into());
+        let expected = "\
+a.py   run 7f3a2c checked again   0s
+1 now caught, 3 still missed, 1 gone, 3 unknown
+A note.
+
+Now caught:
+ line 12  f   boundary   a > b  ->  a >= b   #7
+
+Still missed, worst first:
+ line 12  f   boundary   a > b  ->  a < b   #8
+ line 12  f   boundary   a > b  ->  a <= b   #19
+          No test notices what happens exactly on this limit.
+ line 12  f   boundary   a > b  ->  a == b   #20
+          None of the tests that ran reaches this code.
+
+Gone, because this code has changed (the line is where it was):
+ line 3  f   boundary   a>b  ->  a!=b   #21
+
+Unknown, x:
+ line 3  f   boundary   a>b  ->  a!=b   #22
+ line 3  f   boundary   a>b  ->  a!=b   #24
+
+Unknown, y:
+ line 3  f   boundary   a>b  ->  a!=b   #23
+";
+        assert_eq!(report.text(), expected);
+    }
+}

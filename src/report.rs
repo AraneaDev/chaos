@@ -100,7 +100,7 @@ fn typescript_hint(mutant: &Mutant) -> Option<&'static str> {
     })
 }
 
-fn hint_in(mutant: &Mutant, language: Language) -> &'static str {
+pub(crate) fn hint_in(mutant: &Mutant, language: Language) -> &'static str {
     match language {
         Language::Python => hint_of(mutant),
         Language::TypeScript => typescript_hint(mutant).unwrap_or_else(|| hint_of(mutant)),
@@ -172,7 +172,7 @@ fn hint_of(mutant: &Mutant) -> &'static str {
     }
 }
 
-fn name(mutator: Mutator) -> &'static str {
+pub(crate) fn name(mutator: Mutator) -> &'static str {
     match mutator {
         Mutator::Arithmetic => "arithmetic",
         Mutator::Boundary => "boundary",
@@ -197,7 +197,7 @@ fn name(mutator: Mutator) -> &'static str {
     }
 }
 
-fn rank(mutator: Mutator) -> usize {
+pub(crate) fn rank(mutator: Mutator) -> usize {
     ORDER
         .iter()
         .position(|m| *m == mutator)
@@ -337,6 +337,22 @@ pub struct Unreached {
     pub replacement: String,
 }
 
+/// What a command prints and a tool sends: as text, or as data with the same numbers.
+pub trait Shown: Serialize {
+    fn notes(&self) -> &[String];
+    fn text(&self) -> String;
+}
+
+impl Shown for Report {
+    fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    fn text(&self) -> String {
+        Report::text(self)
+    }
+}
+
 /// What an audit knew when it ended.
 pub struct Facts<'a> {
     pub file: String,
@@ -427,10 +443,7 @@ impl Report {
             })
             .collect();
         let results = facts.results;
-        let stopped_at_time_limit = outcomes
-            .values()
-            .any(|o| matches!(o, Outcome::NotRun { reason } if *reason == reason::TIME_UP))
-            || results.is_some_and(|r| r.partial && not_scored.not_run == 0);
+        let stopped_at_time_limit = results.is_some_and(stopped_at_time_limit);
         Report {
             run: None,
             file: facts.file.clone(),
@@ -548,10 +561,7 @@ impl Report {
             let _ = writeln!(out, "{note}");
         }
         if let Some(path) = &self.sandbox_left_behind {
-            let _ = writeln!(
-                out,
-                "The copy of your project could not be deleted and is still at {path}. Delete it by hand."
-            );
+            let _ = writeln!(out, "{}", copy_is_left(path));
         }
         if let Some(lines) = self.lines {
             let _ = writeln!(out, "Only lines {}-{} were audited.", lines.from, lines.to);
@@ -569,10 +579,7 @@ impl Report {
                 let _ = write!(out, "Partial: {why}, so some results are not checked.");
             }
             if self.stopped_at_time_limit {
-                out.push_str(
-                    " Raise it with `time_limit` in chaos.toml, `--time-limit` or, over MCP, \
-                     `timeLimit`.",
-                );
+                let _ = write!(out, " {RAISE_THE_LIMIT}");
             }
             out.push('\n');
         }
@@ -595,23 +602,14 @@ impl Report {
             );
         }
         if self.no_test_loads_file {
-            out.push_str(match language_of(&self.file) {
-                Language::Python => "No test loads this file.\n",
-                Language::TypeScript => "None of the tests that ran loads this file.\n",
-            });
+            let _ = writeln!(out, "{}", no_test_loads(language_of(&self.file)));
         } else if self.killed + self.timed_out == 0 && self.score.is_some() {
             out.push_str(
                 "Nothing was caught. Check that the tests assert something. The setup can be the cause too: tests that do not reach this code, or a copy of the project that lacks a file they need.\n",
             );
         }
         if !self.unreliable_tests.is_empty() {
-            let n = self.unreliable_tests.len();
-            let word = if n == 1 { "test" } else { "tests" };
-            let _ = writeln!(
-                out,
-                "Left out {n} unreliable {word}: {}",
-                self.unreliable_tests.join(", ")
-            );
+            let _ = writeln!(out, "{}", unreliable(&self.unreliable_tests));
         }
         if let Some(why) = &self.one_worker_reason {
             let _ = writeln!(out, "Ran on 1 worker: {why}.");
@@ -689,6 +687,40 @@ impl Report {
             }
         }
     }
+}
+
+pub(crate) const RAISE_THE_LIMIT: &str =
+    "Raise it with `time_limit` in chaos.toml, `--time-limit` or, over MCP, `timeLimit`.";
+
+pub(crate) fn stopped_at_time_limit(results: &Results) -> bool {
+    let mut not_run = (results.outcomes.values()).filter_map(|outcome| match outcome {
+        Outcome::NotRun { reason } => Some(*reason),
+        _ => None,
+    });
+    match not_run.next() {
+        // Then what is missing are the last checks, for which there was no time.
+        None => results.partial,
+        Some(first) => first == reason::TIME_UP || not_run.any(|r| r == reason::TIME_UP),
+    }
+}
+
+pub(crate) fn copy_is_left(path: &str) -> String {
+    format!(
+        "The copy of your project could not be deleted and is still at {path}. Delete it by hand."
+    )
+}
+
+pub(crate) fn no_test_loads(language: Language) -> &'static str {
+    match language {
+        Language::Python => "No test loads this file.",
+        Language::TypeScript => "None of the tests that ran loads this file.",
+    }
+}
+
+pub(crate) fn unreliable(tests: &[String]) -> String {
+    let (n, names) = (tests.len(), tests.join(", "));
+    let word = if n == 1 { "test" } else { "tests" };
+    format!("Left out {n} unreliable {word}: {names}")
 }
 
 /// The survivors as entries, worst first: one for each place and mutator.
@@ -837,12 +869,12 @@ pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
     }))
 }
 
-const SWITCH: &str = "could not be switched";
-const NOT_MEASURED: &str = "not measured";
-const NOT_RUN: &str = "not run";
+pub(crate) const SWITCH: &str = "could not be switched";
+pub(crate) const NOT_MEASURED: &str = "not measured";
+pub(crate) const NOT_RUN: &str = "not run";
 
 /// Every file that can be audited says its language in its name.
-fn language_of(file: &str) -> Language {
+pub(crate) fn language_of(file: &str) -> Language {
     Language::of(Path::new(file)).unwrap_or(Language::Python)
 }
 

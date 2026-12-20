@@ -1,10 +1,12 @@
-//! `chaos audit`: reads the arguments, shows progress and prints the report. The audit
-//! itself is in `audit.rs`.
+//! The command line: reads the arguments, shows progress and prints the report. The work
+//! itself is in `audit.rs` and `verify.rs`.
 
 use crate::audit::{AuditError, AuditRequest, audit, line_range, list, time_limit};
 use crate::config::{UserSettings, load_user_settings};
-use crate::report::{list_json, list_text};
+use crate::report::{Shown, list_json, list_text};
+use crate::runs::RunId;
 use crate::schedule::Progress;
+use crate::verify::verify;
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
@@ -30,7 +32,9 @@ struct Cli {
 enum Command {
     /// Change one source file in small ways and see whether the tests notice
     Audit(AuditArgs),
-    /// Serve the audit as an MCP tool over stdin and stdout
+    /// Test again what an earlier audit had missed, after you have added tests
+    Verify(VerifyArgs),
+    /// Serve the same as MCP tools over stdin and stdout
     Mcp,
 }
 
@@ -59,6 +63,18 @@ struct AuditArgs {
     /// Only print the mutants the audit would make; no test runs
     #[arg(long, conflicts_with_all = ["max_survivors", "time_limit"])]
     list: bool,
+}
+
+#[derive(clap::Args)]
+struct VerifyArgs {
+    /// The id of the run, from the first line of the audit
+    run: RunId,
+    /// Stop after this many seconds, for the whole check [default: chaos.toml, else 900]
+    #[arg(long, value_name = "SECONDS", value_parser = parse_time_limit)]
+    time_limit: Option<Duration>,
+    /// Print the result as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 fn parse_lines(text: &str) -> Result<RangeInclusive<u32>, String> {
@@ -98,9 +114,14 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match runtime {
         Ok(runtime) => {
             let code = runtime.block_on(async {
+                let user = match user_settings() {
+                    Ok(user) => user,
+                    Err(error) => return fail(&error),
+                };
                 match cli.command {
-                    Command::Audit(args) => run_audit(args).await,
-                    Command::Mcp => run_mcp().await,
+                    Command::Audit(args) => run_audit(args, &user).await,
+                    Command::Verify(args) => run_verify(args, &user).await,
+                    Command::Mcp => run_mcp(user).await,
                 }
             });
             // A blocked read of stdin must not hold the process up once it is done.
@@ -116,33 +137,45 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::from(1)
 }
 
-async fn run_mcp() -> ExitCode {
-    let working_dir = match std::env::current_dir() {
-        Ok(dir) => dir,
-        Err(error) => return fail(&format!("cannot find the current folder: {error}")),
-    };
-    let user = match load_user_settings(&working_dir) {
-        Ok(user) => user,
-        Err(error) => return fail(&error.to_string()),
-    };
+/// The user's settings for the folder Chaos runs in.
+fn user_settings() -> Result<UserSettings, String> {
+    let working_dir = std::env::current_dir()
+        .map_err(|error| format!("cannot find the current folder: {error}"))?;
+    load_user_settings(&working_dir).map_err(|error| error.to_string())
+}
+
+async fn run_mcp(user: UserSettings) -> ExitCode {
     match crate::mcp::serve(user).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&error.to_string()),
     }
 }
 
-async fn run_audit(args: AuditArgs) -> ExitCode {
-    let working_dir = match std::env::current_dir() {
-        Ok(dir) => dir,
-        Err(error) => return fail(&format!("cannot find the current folder: {error}")),
-    };
-    let user = match load_user_settings(&working_dir) {
-        Ok(user) => user,
-        Err(error) => return fail(&error.to_string()),
-    };
+async fn run_audit(args: AuditArgs, user: &UserSettings) -> ExitCode {
     if args.list {
-        return run_list(args, &user);
+        return run_list(args, user);
     }
+    let json = args.json;
+    let request = request_of(args);
+    run_and_print(json, async |stop, progress| {
+        audit(request, user, stop, progress).await
+    })
+    .await
+}
+
+async fn run_verify(args: VerifyArgs, user: &UserSettings) -> ExitCode {
+    run_and_print(args.json, async |stop, progress| {
+        verify(&args.run, args.time_limit, user, stop, progress).await
+    })
+    .await
+}
+
+/// Runs something that tests mutants, with progress on a terminal and a clean end when it is
+/// stopped, and prints what came out.
+async fn run_and_print<R: Shown>(
+    json: bool,
+    work: impl AsyncFnOnce(CancellationToken, &dyn Fn(Progress)) -> Result<R, AuditError>,
+) -> ExitCode {
     // Ctrl-C, SIGTERM and SIGHUP end the audit the same way, so the copy is deleted either
     // way. A closed terminal sends SIGHUP.
     let stop = CancellationToken::new();
@@ -172,10 +205,8 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
         }
     });
 
-    let json = args.json;
-    let request = request_of(args);
     let show = std::io::stderr().is_terminal();
-    let result = audit(request, &user, stop, |progress: Progress| {
+    let result = work(stop, &|progress: Progress| {
         if show {
             eprint!("\r{} of {} mutants done", progress.done, progress.total);
             let _ = std::io::stderr().flush();
@@ -187,7 +218,7 @@ async fn run_audit(args: AuditArgs) -> ExitCode {
     }
     match result {
         Ok(report) => {
-            for note in &report.notes {
+            for note in report.notes() {
                 eprintln!("chaos: {note}");
             }
             let text = if json {

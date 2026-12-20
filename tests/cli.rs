@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::project::{PRICE_TESTS, Project};
+use common::project::{PRICE, PRICE_TESTS, Project};
 use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -287,14 +287,17 @@ fn project_is_unchanged_afterwards() {
 }
 
 fn stop_with(signal: libc::c_int) {
-    let project = Project::priced();
-    // Slow enough to be stopped in the middle.
+    stop_in(&Project::priced(), &["audit", "price.py"], signal);
+}
+
+/// Runs `args` with tests that are slow enough to be stopped in the middle, and stops it.
+fn stop_in(project: &Project, args: &[&str], signal: libc::c_int) {
     project.write(
         "tests/test_price.py",
         &format!("import time\n{PRICE_TESTS}\n\ndef test_slow():\n    time.sleep(20)\n"),
     );
     let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
-    command.args(["audit", "price.py"]);
+    command.args(args);
     project.env(&mut command);
     let mut child = command
         .stdout(Stdio::null())
@@ -986,4 +989,391 @@ fn git_is_never_taken_from_the_project_through_path() {
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(!marker.exists(), "the project's git ran: {err}");
     assert_eq!(output.status.code(), Some(0), "{err}");
+}
+
+// --- chaos verify ---------------------------------------------------------------------
+
+/// Audits the file and gives the report.
+fn audited(project: &Project, args: &[&str]) -> serde_json::Value {
+    let (code, json, err) = run(project, &[&["audit", "--json"], args].concat());
+    assert_eq!(code, 0, "{err}");
+    serde_json::from_str(&json).unwrap()
+}
+
+/// Checks the run of `report` again, as JSON and only once. Whatever it says, each change that
+/// the run had missed is in exactly one list, the saved run is as it was, and nothing is left.
+fn verified(project: &Project, report: &serde_json::Value, args: &[&str]) -> serde_json::Value {
+    let id = report["run"].as_str().unwrap();
+    let before = saved_run(project, id);
+    let runs = || fs::read_dir(project.base().join(".cache/chaos/runs")).unwrap();
+    let count = runs().count();
+    let (code, json, err) = run(project, &[&["verify", id, "--json"], args].concat());
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["run"], id);
+    let mut numbers: Vec<u64> = LISTS.iter().flat_map(|l| numbers_in(&json, l)).collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, missed_in(&before), "{json}");
+    assert_eq!(saved_run(project, id), before);
+    assert_eq!(runs().count(), count, "it saves no run of its own");
+    assert_eq!(project.sandboxes(), 0);
+    json
+}
+
+const LISTS: [&str; 4] = ["now_caught", "still_missed", "gone", "unknown"];
+
+fn numbers_in(json: &serde_json::Value, list: &str) -> Vec<u64> {
+    let list = json[list].as_array().expect(list);
+    list.iter().map(|m| m["number"].as_u64().unwrap()).collect()
+}
+
+/// The numbers of what survived or was not reached in a saved run.
+fn missed_in(saved: &serde_json::Value) -> Vec<u64> {
+    let mutants = saved["mutants"].as_array().unwrap().iter();
+    mutants
+        .filter(|m| m["result"] == "not_reached" || m["result"].get("survived").is_some())
+        .map(|m| m["number"].as_u64().unwrap())
+        .collect()
+}
+
+/// The entry with this replacement, with its list.
+fn found<'j>(
+    json: &'j serde_json::Value,
+    replacement: &str,
+) -> (&'static str, &'j serde_json::Value) {
+    for list in LISTS {
+        let mut entries = json[list].as_array().unwrap().iter();
+        if let Some(entry) = entries.find(|m| m["replacement"] == replacement) {
+            return (list, entry);
+        }
+    }
+    panic!("no {replacement} in {json}");
+}
+
+const AT_THE_LIMIT: &str = "\n\ndef test_limit():\n    assert discount(100) == 100\n";
+
+#[test]
+fn a_new_test_turns_a_survivor_into_now_caught() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    project.write(
+        "tests/test_price.py",
+        &format!("{PRICE_TESTS}{AT_THE_LIMIT}"),
+    );
+    let json = verified(&project, &report, &[]);
+    assert_eq!(json["file"], "price.py");
+    assert_eq!(json["partial"], false);
+    let (list, entry) = found(&json, "amount >= 100");
+    assert_eq!(list, "now_caught");
+    assert_eq!(entry["line"], 6);
+    assert_eq!(entry["function"], "discount");
+    assert_eq!(entry["mutator"], "boundary");
+    assert_eq!(entry["original"], "amount > 100");
+    // Nothing tells `1 + 2` from `1 | 2` yet.
+    assert_eq!(found(&json, "a | b").0, "still_missed");
+
+    // A second time, and the text has the same numbers.
+    let id = report["run"].as_str().unwrap();
+    let (code, out, err) = run(&project, &["verify", id]);
+    assert_eq!(code, 0, "{err}");
+    let mut lines = out.lines();
+    let first = lines.next().unwrap();
+    assert!(
+        first.starts_with("price.py   ") && first.contains(id),
+        "{out}"
+    );
+    let count = |list: &str| json[list].as_array().unwrap().len();
+    let counts = format!(
+        "{} now caught, {} still missed, 0 gone, 0 unknown",
+        count("now_caught"),
+        count("still_missed")
+    );
+    assert_eq!(lines.next().unwrap(), counts, "{out}");
+    let (caught, missed) = out.split_once("\nStill missed").unwrap();
+    let line = format!("amount > 100  ->  amount >= 100   #{}\n", entry["number"]);
+    assert!(
+        caught.contains("\nNow caught") && caught.contains(&line),
+        "{out}"
+    );
+    assert!(
+        !caught.contains("No test "),
+        "hints are for what is missed: {out}"
+    );
+    assert!(missed.contains("a + b  ->  a | b   #"), "{out}");
+    assert!(
+        missed.contains("No test tells the result of this calculation"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_survivor_without_a_new_test_is_still_missed() {
+    let project = Project::priced();
+    project.write("lonely.py", "def twice(a):\n    return a * 2\n");
+    for file in ["price.py", "lonely.py"] {
+        let report = audited(&project, &[file]);
+        let json = verified(&project, &report, &[]);
+        let saved = saved_run(&project, report["run"].as_str().unwrap());
+        let mut still = numbers_in(&json, "still_missed");
+        still.sort_unstable();
+        assert_eq!(still, missed_in(&saved), "{json}");
+        assert!(!still.is_empty());
+        assert_eq!(json["not_checked"], 0);
+        assert_eq!(json["ignored"], 0);
+    }
+}
+
+#[test]
+fn changed_code_is_gone_and_never_caught() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let changed = PRICE.replace("amount > 100", "amount > 101");
+    project.write("price.py", &format!("# new\n{changed}"));
+    project.write(
+        "tests/test_price.py",
+        &format!("{PRICE_TESTS}{AT_THE_LIMIT}"),
+    );
+    let json = verified(&project, &report, &[]);
+    let (list, entry) = found(&json, "amount>=100");
+    assert_eq!(list, "gone");
+    assert_eq!(entry["line"], 6, "where it was");
+    for number in numbers_in(&json, "now_caught") {
+        let caught = json["now_caught"].as_array().unwrap();
+        let caught = caught.iter().find(|m| m["number"] == number).unwrap();
+        assert_ne!(caught["line"], 7, "{caught}");
+    }
+    // Without any of its code nothing has to run.
+    project.write("price.py", "");
+    project.write("tests/test_price.py", "def test_x():\n    assert False\n");
+    let json = verified(&project, &report, &[]);
+    for list in ["now_caught", "still_missed", "unknown"] {
+        assert!(numbers_in(&json, list).is_empty(), "{json}");
+    }
+}
+
+#[test]
+fn moved_code_is_still_checked() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let moved = PRICE.replace(
+        "if amount > 100:",
+        "if (\n            amount\n            > 100\n    ):",
+    );
+    project.write("price.py", &format!("import os\n\n\n{moved}"));
+    project.write(
+        "tests/test_price.py",
+        &format!("{PRICE_TESTS}{AT_THE_LIMIT}"),
+    );
+    let json = verified(&project, &report, &[]);
+    assert!(numbers_in(&json, "gone").is_empty(), "{json}");
+    assert!(numbers_in(&json, "unknown").is_empty(), "{json}");
+    let survivors = report["survivors"].as_array().unwrap();
+    let limit = survivors
+        .iter()
+        .find(|s| s["mutator"] == "boundary")
+        .unwrap();
+    let caught = json["now_caught"].as_array().unwrap();
+    let entry = caught.iter().find(|m| m["number"] == limit["numbers"][0]);
+    let entry = entry.expect("the limit is caught now");
+    assert_eq!(entry["line"], 10, "where it is now");
+}
+
+#[test]
+fn a_failing_test_suite_is_an_error_and_not_all_caught() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let id = report["run"].as_str().unwrap();
+    project.write(
+        "tests/test_price.py",
+        &format!("{PRICE_TESTS}\n\ndef test_broken():\n    assert total(1, 1) == 3\n"),
+    );
+    let (code, out, err) = run(&project, &["verify", id]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.is_empty(), "{out}");
+    let (_, _, of_audit) = run(&project, &["audit", "price.py"]);
+    assert_eq!(err, of_audit, "the same as for an audit");
+    assert!(err.contains("fail without any change"), "{err}");
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[test]
+fn a_mutant_without_time_is_unknown() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    // The interpreter alone takes longer than the limit.
+    let wrapper = project.base().join("slow-python");
+    let python = common::python();
+    let script = format!("#!/bin/sh\nsleep 3\nexec '{}' \"$@\"\n", python.display());
+    fs::write(&wrapper, script).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let python = format!("python = {:?}\n", wrapper.display().to_string());
+    project.write("chaos.toml", &python);
+    let json = verified(&project, &report, &["--time-limit", "1"]);
+    let unknown = json["unknown"].as_array().unwrap();
+    assert!(!unknown.is_empty());
+    for list in ["now_caught", "still_missed", "gone"] {
+        assert!(numbers_in(&json, list).is_empty(), "{json}");
+    }
+    for entry in unknown {
+        assert!(
+            entry["reason"].as_str().unwrap().contains("time"),
+            "{entry}"
+        );
+    }
+    assert_eq!(json["partial"], true);
+}
+
+#[test]
+fn hidden_survivors_are_checked_too() {
+    let project = Project::priced();
+    let settings = fs::read_to_string(project.repo.join("chaos.toml")).unwrap();
+    project.write("chaos.toml", &format!("{settings}max_survivors = 1\n"));
+    let report = audited(&project, &["price.py"]);
+    assert!(report["survivors_hidden"].as_u64().unwrap() > 0);
+    let json = verified(&project, &report, &[]);
+    let still = numbers_in(&json, "still_missed").len() as u64;
+    assert_eq!(report["survived"], still);
+}
+
+#[test]
+fn a_run_without_missed_changes_says_so_and_runs_nothing() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py", "--lines", "8"]);
+    assert_eq!(report["survived"], 0, "{report}");
+    assert!(report["killed"].as_u64().unwrap() > 0);
+    // Neither of these can go well when something runs.
+    project.write("chaos.toml", "python = \"/nowhere/python\"\n");
+    project.write("tests/test_price.py", "def test_x():\n    assert False\n");
+    let id = report["run"].as_str().unwrap();
+    let json = verified(&project, &report, &[]);
+    assert_eq!(json["file"], "price.py");
+    let (code, out, err) = run(&project, &["verify", id]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("had missed nothing"), "{out}");
+    assert!(!out.contains("0 now caught"), "{out}");
+}
+
+/// The settings about what is changed are those of the run, however `chaos.toml` is now.
+#[test]
+fn settings_that_changed_since_the_run_make_nothing_look_gone() {
+    let project = Project::priced();
+    project.write(
+        "price.py",
+        "def name(a):\n    if a is None:\n        return 'none'\n    return a\n",
+    );
+    project.write(
+        "tests/test_price.py",
+        "from price import name\n\n\ndef test_name():\n    name(None)\n    name('a')\n",
+    );
+    let settings = fs::read_to_string(project.repo.join("chaos.toml")).unwrap();
+    let with = |more: &str| project.write("chaos.toml", &format!("{settings}{more}"));
+    with("strings = true\n");
+    let report = audited(&project, &["price.py"]);
+    with("mutations_off = [\"string\", \"return\", \"condition\", \"equality\"]\n");
+    let json = verified(&project, &report, &[]);
+    assert!(numbers_in(&json, "still_missed").len() > 5);
+    assert!(numbers_in(&json, "gone").is_empty(), "{json}");
+
+    // Only made while `equality` is off, because that makes the same change.
+    with("mutations_off = [\"equality\"]\n");
+    let report = audited(&project, &["price.py"]);
+    for now in ["mutations_off = [\"equality\"]\n", ""] {
+        with(now);
+        let json = verified(&project, &report, &[]);
+        let (list, entry) = found(&json, "not a is None");
+        assert_eq!(list, "unknown", "it is still there: {json}");
+        let reason = entry["reason"].as_str().unwrap();
+        assert!(reason.contains("mutations_off"), "{reason}");
+        assert!(numbers_in(&json, "gone").is_empty(), "{json}");
+    }
+}
+
+#[test]
+fn code_that_chaos_skips_now_is_unknown_and_not_gone() {
+    let project = Project::priced();
+    let add = "\n\ndef add(a, b):\n    a += b\n    return a\n";
+    project.write("price.py", &format!("{PRICE}{add}"));
+    let report = audited(&project, &["price.py"]);
+    let shared = add.replace("a += b", "a += b; c = 1");
+    project.write("price.py", &format!("{PRICE}{shared}"));
+    let json = verified(&project, &report, &[]);
+    let gone = json["gone"].as_array().unwrap();
+    assert!(gone.iter().all(|m| m["mutator"] != "assignment"), "{json}");
+    let unknown = json["unknown"].as_array().unwrap();
+    assert!(!unknown.is_empty(), "{json}");
+    for entry in unknown {
+        assert_eq!(entry["function"], "add");
+        assert_eq!(entry["mutator"], "assignment");
+        let reason = "could not be switched: shares its line with other code";
+        assert_eq!(entry["reason"], reason);
+    }
+}
+
+/// Which of two equal changes is which cannot be known, so neither is called gone.
+#[test]
+fn a_change_that_now_stands_twice_is_unknown_and_not_gone() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let twice = "    if a < 0:\n        return a + b\n    return a + b";
+    project.write("price.py", &PRICE.replace("    return a + b", twice));
+    let json = verified(&project, &report, &[]);
+    let gone = json["gone"].as_array().unwrap();
+    assert!(gone.iter().all(|m| m["function"] != "total"), "{json}");
+    let unknown = json["unknown"].as_array().unwrap();
+    let of_total = unknown.iter().filter(|m| m["function"] == "total");
+    assert_eq!(of_total.count(), 2, "{json}");
+    for entry in unknown {
+        assert!(
+            entry["reason"].as_str().unwrap().contains("times"),
+            "{entry}"
+        );
+    }
+}
+
+#[test]
+fn verify_names_a_file_that_is_missing_or_not_allowed_any_more() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let id = report["run"].as_str().unwrap();
+    let file = project.repo.join("price.py").display().to_string();
+    let moved = project.repo.join("cost.py");
+    fs::rename(&file, &moved).unwrap();
+    let (code, out, err) = run(&project, &["verify", id]);
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(err.contains(&format!("{file} does not exist")), "{err}");
+    fs::rename(&moved, &file).unwrap();
+    let other = project.base().join("other");
+    fs::create_dir(&other).unwrap();
+    let config = format!("allowed_folders = [{:?}]\n", other.display().to_string());
+    fs::write(project.base().join("cfg/chaos/config.toml"), config).unwrap();
+    let (code, _, err) = run(&project, &["verify", id]);
+    assert_eq!(code, 1);
+    assert!(err.contains(&file), "{err}");
+    assert!(
+        err.contains("is not inside a folder Chaos may use"),
+        "{err}"
+    );
+}
+
+#[test]
+fn verify_of_a_run_that_is_none_is_an_error() {
+    let project = Project::priced();
+    let (code, _, err) = run(&project, &["verify", "../../x"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("`../../x` is not the id of a run"), "{err}");
+    let (code, _, err) = run(&project, &["verify", "abcdef"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("there is no run abcdef"), "{err}");
+    let (code, _, err) = run(&project, &["verify", "abcdef", "--time-limit", "0"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("between 1 and 86400 seconds"), "{err}");
+}
+
+#[test]
+fn ctrl_c_during_verify_leaves_no_sandbox() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let id = report["run"].as_str().unwrap();
+    stop_in(&project, &["verify", id], libc::SIGINT);
 }

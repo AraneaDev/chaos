@@ -14,3 +14,4 @@ pub mod sandbox;
 pub mod schedule;
 pub mod stack;
 pub mod typescript;
+pub mod verify;
