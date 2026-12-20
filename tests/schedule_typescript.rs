@@ -2036,3 +2036,85 @@ async fn a_config_above_is_left_alone_when_tests_of_the_package_would_be_lost() 
         }
     }
 }
+
+/// What fails with the package's own config too is used under neither, so the config above loses
+/// nothing by it. What passes there still has to pass above. The other package notices the change.
+#[tokio::test]
+async fn a_test_that_fails_under_both_configs_does_not_keep_the_config_above_away() {
+    let own = "packages/core/vitest.config.ts";
+    let test = |body: &str| {
+        format!(
+            "import {{ expect, test }} from 'vitest'; import {{ net }} from '../src/price';\n{body}\n"
+        )
+    };
+    let weak = "test('weak', () => { net(1); });";
+    let red = "test('red', () => { expect(net(1)).toBe(7); });";
+    let needs_own = "test('strong', () => { expect(process.env.FULL).toBe('1'); net(1); });";
+    let load = "net(1); throw new Error('no good');";
+    let file = "packages/core/tests/price.test.ts";
+    let other = "packages/core/tests/whole.test.ts";
+    let cases = [
+        (
+            "one test",
+            vec![(file, format!("{weak}\n{red}"))],
+            true,
+            "price.test.ts > red",
+        ),
+        (
+            "a whole file",
+            vec![(file, weak.to_string()), (other, load.to_string())],
+            true,
+            "whole.test.ts",
+        ),
+        (
+            "one test, and another that only passes with the own config",
+            vec![(file, format!("{red}\n{needs_own}"))],
+            false,
+            "this fails there: [core] packages/core/tests/price.test.ts > strong. Set",
+        ),
+    ];
+    let config = "export default { test: { projects: [\n\
+        { test: { name: 'core', include: ['packages/core/**/*.test.ts'] } },\n\
+        { test: { name: 'app', include: ['packages/app/**/*.test.ts'] } }] } };\n";
+    let strong = "import { expect, test } from 'vitest'; import { net } from '../../core/src/price'; \
+                  test('app', () => { expect(net(5)).toBe(4); });";
+    for major in VERSIONS {
+        for (name, tests, is_above, note) in &cases {
+            let tests: Vec<_> = tests.iter().map(|(f, body)| (*f, test(body))).collect();
+            let mut files = vec![
+                (
+                    "package.json",
+                    r#"{"type": "module", "workspaces": ["packages/*"]}"#,
+                ),
+                ("vitest.config.ts", config),
+                (
+                    "packages/core/package.json",
+                    r#"{"name": "core", "type": "module"}"#,
+                ),
+                (own, "export default { test: { env: { FULL: '1' } } };\n"),
+                (
+                    "packages/core/src/price.ts",
+                    "export const net = (a: number) => a - 1;\n",
+                ),
+                (
+                    "packages/app/package.json",
+                    r#"{"name": "app", "type": "module"}"#,
+                ),
+                ("packages/app/tests/app.test.ts", strong),
+            ];
+            files.extend(tests.iter().map(|(f, text)| (*f, text.as_str())));
+            let world = World::new(major, &files).await;
+            let (code, out, err) =
+                chaos(&world, &["audit", "packages/core/src/price.ts", "--json"]);
+            let what = format!("vitest {major}, {name}: {err} {out}");
+            assert_eq!(code, 0, "{what}");
+            let json: Value = serde_json::from_str(&out).unwrap();
+            let notes = json["notes"].to_string();
+            let says = "The tests ran with the vitest config vitest.config.ts, because";
+            assert_eq!(notes.contains(says), *is_above, "{what}");
+            assert!(notes.contains(note), "{what}");
+            assert!(notes.contains("These fail without any change"), "{what}");
+            assert_eq!(json["killed"].as_u64().unwrap() > 0, *is_above, "{what}");
+        }
+    }
+}

@@ -1,5 +1,5 @@
 use super::*;
-use crate::typescript::session::{Failure as Problem, FileId, TestResult};
+use crate::typescript::session::{Failure as Problem, FileId};
 
 fn test(project: &str, file: &str, name: &str, state: State, reached: &[u32]) -> TestResult {
     TestResult {
@@ -110,4 +110,54 @@ fn files_that_share_a_process_reach_code_for_each_other() {
     let own = run(&files(&[2, 3], &[]), true);
     assert_eq!(difference(&own, &[run(&files(&[], &[2, 3]), true)]), None);
     assert!(difference(&own, &[run(&files(&[], &[2]), true)]).is_some());
+}
+
+#[test]
+fn what_fails_with_the_own_config_too_is_not_lost() {
+    let failed = State::Failed;
+    let one = |file, name, state, reached: &[u32]| test("", file, name, state, reached);
+    let a = || one("a", "x 1", PASSED, &[2]);
+    // One test of `a`, and all of `b`, with code that only they reach.
+    let own = run(
+        &[
+            a(),
+            one("a", "x 2", failed, &[3]),
+            one("b", "y", failed, &[4]),
+        ],
+        false,
+    );
+    let says = |there: &[TestResult]| difference(&own, &[run(there, false)]);
+    let red = || one("a", "x 2", failed, &[]);
+    assert_eq!(says(&[a(), red(), one("b", "y", failed, &[])]), None);
+    assert_eq!(says(&[a(), red()]), None, "b does not run");
+    // The other one of the two passes there, and it does not stand for the first.
+    let swapped = [one("a", "x 1", failed, &[2]), one("a", "x 2", PASSED, &[2])];
+    let fails = "without any change to the code this fails there: a > x 1";
+    assert_eq!(says(&swapped).unwrap(), fails);
+    // What a test reaches that fails there is of no use.
+    let there = [one("a", "x 1", PASSED, &[]), one("a", "x 2", failed, &[2])];
+    let why = says(&there).unwrap();
+    assert!(why.contains("a does not reach"), "{why}");
+}
+
+#[test]
+fn an_error_outside_of_a_test_counts_only_when_it_is_new() {
+    let error = |file: Option<&str>| Problem {
+        name: "Error".into(),
+        message: "late".into(),
+        file: file.map(Into::into),
+    };
+    let clean = || run(&[test("", "a", "x", PASSED, &[2])], false);
+    let in_file = || FirstRun {
+        errors: vec![error(Some("a"))],
+        ..clean()
+    };
+    let loose = || FirstRun {
+        unhandled: vec![error(None)],
+        ..clean()
+    };
+    for broken in [&in_file as &dyn Fn() -> FirstRun, &loose] {
+        assert!(difference(&clean(), &[broken()]).is_some());
+        assert_eq!(difference(&broken(), &[broken()]), None);
+    }
 }

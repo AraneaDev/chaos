@@ -8,7 +8,7 @@ use super::{Context, Work};
 use crate::schedule::Failure;
 use crate::schedule::bounds::Halt;
 use crate::typescript::runner::Runner;
-use crate::typescript::session::{FirstRun, SessionError, State, TestFile, TestId};
+use crate::typescript::session::{FirstRun, SessionError, State, TestFile, TestId, TestResult};
 use crate::typescript::workspace::is_part;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -235,14 +235,22 @@ async fn lost(
     Ok(difference(own, &runs))
 }
 
-/// The test files that use the audited file.
+/// The test files that use the audited file and have a test that passes. The others say nothing
+/// about a mutant.
 fn files_of(run: &FirstRun) -> BTreeSet<&Path> {
-    run.files.iter().map(|file| file.file.as_path()).collect()
+    let passed: HashSet<&Path> = passed(run).map(|test| test.id.file.as_path()).collect();
+    let files = run.files.iter().map(|file| file.file.as_path());
+    files.filter(|file| passed.contains(file)).collect()
+}
+
+fn passed(run: &FirstRun) -> impl Iterator<Item = &TestResult> {
+    run.tests.iter().filter(|test| test.state == State::Passed)
 }
 
 /// Why `there` does not stand for `own`: a test file that is not run, one that fails, a test
-/// that passes only in `own`, or code that only `own` reaches. vitest projects can have other
-/// names there, so those do not count.
+/// that passes only in `own`, or code that only `own` reaches. What fails in `own` too is used
+/// with neither, so it is not lost. vitest projects can have other names there, so those do not
+/// count.
 fn difference(own: &FirstRun, there: &[FirstRun]) -> Option<String> {
     let files = files_of(own);
     let ran: HashSet<&Path> = (there.iter().flat_map(|run| &run.ran))
@@ -255,24 +263,32 @@ fn difference(own: &FirstRun, there: &[FirstRun]) -> Option<String> {
         return Some(format!("{} {verb} not run there", listed(&gone)));
     }
 
+    let missing = not_passed(own, there);
     let tests = || there.iter().flat_map(|run| &run.tests);
-    let failed = tests()
-        .filter(|test| files.contains(test.id.file.as_path()))
-        .filter(|test| matches!(test.state, State::Failed | State::Unfinished))
-        .map(|test| test.id.to_string());
+    let fails_there = |id: &TestId| {
+        let mut same = tests().filter(|test| name_of(&test.id) == name_of(id));
+        same.find(|test| matches!(test.state, State::Failed | State::Unfinished))
+    };
+    let failed = missing.iter().filter_map(|id| fails_there(id));
+    let failed = failed.map(|test| test.id.to_string());
     let broken = (there.iter())
-        .flat_map(|run| run.errors.iter().chain(&run.unhandled))
-        .filter_map(|error| match &error.file {
-            Some(file) => (files.contains(file.as_path())).then(|| file.display().to_string()),
-            None => Some(format!("{}: {}", error.name, error.message)),
-        });
+        .flat_map(|run| &run.errors)
+        .filter(|error| !own.errors.iter().any(|usual| usual.file == error.file))
+        .filter_map(|error| error.file.as_deref())
+        .filter(|file| files.contains(file))
+        .map(|file| file.display().to_string());
+    // These can say something else every time, so only whether there are any is compared.
+    let unhandled = (there.iter())
+        .flat_map(|run| &run.unhandled)
+        .filter(|_| own.unhandled.is_empty())
+        .map(|error| format!("{}: {}", error.name, error.message));
     let ended = (there.iter())
         .flat_map(|run| run.late_files.iter().chain(&run.failed_files))
         .chain(there.iter().flat_map(|run| &run.lost).map(|id| &id.file))
         .filter(|file| files.contains(file.as_path()))
         .map(|file| file.display().to_string());
     let mut fails: Vec<String> = Vec::new();
-    for name in failed.chain(broken).chain(ended) {
+    for name in failed.chain(broken).chain(unhandled).chain(ended) {
         if !fails.contains(&name) {
             fails.push(name);
         }
@@ -283,22 +299,11 @@ fn difference(own: &FirstRun, there: &[FirstRun]) -> Option<String> {
             listed(&fails)
         ));
     }
-
-    let mut left: BTreeMap<_, usize> = BTreeMap::new();
-    for test in tests().filter(|test| test.state == State::Passed) {
-        *left.entry(name_of(&test.id)).or_default() += 1;
-    }
-    let mut missing = Vec::new();
-    for test in own.tests.iter().filter(|test| test.state == State::Passed) {
-        match left.get_mut(&name_of(&test.id)) {
-            Some(count) if *count > 0 => *count -= 1,
-            _ => missing.push(test.id.to_string()),
-        }
-    }
     if !missing.is_empty() {
+        let names: Vec<String> = missing.iter().map(ToString::to_string).collect();
         return Some(format!(
             "this runs with the config of the package and not there: {}",
-            listed(&missing)
+            listed(&names)
         ));
     }
 
@@ -334,12 +339,44 @@ fn difference(own: &FirstRun, there: &[FirstRun]) -> Option<String> {
     })
 }
 
-/// The mutants that these test files reach, and those that came by outside of any file.
+/// The tests that pass in `own` and have none in `there` that passes for them.
+fn not_passed<'a>(own: &'a FirstRun, there: &[FirstRun]) -> Vec<&'a TestId> {
+    let exact = |id: &'_ TestId| (id.file.clone(), id.names.clone(), id.nth);
+    let mut left: BTreeMap<_, Vec<&TestId>> = BTreeMap::new();
+    for test in there.iter().flat_map(passed) {
+        left.entry(exact(&test.id)).or_default().push(&test.id);
+    }
+    let mut missing: Vec<&TestId> = passed(own).map(|test| &test.id).collect();
+    missing.retain(|id| (left.get_mut(&exact(id)).and_then(Vec::pop)).is_none());
+    // Of the others a name can have changed. One that `own` knows by that name is another test.
+    for test in own.tests.iter().filter(|test| test.state != State::Passed) {
+        left.remove(&exact(&test.id));
+    }
+    let mut others: BTreeMap<_, usize> = BTreeMap::new();
+    for id in left.into_values().flatten() {
+        *others.entry(name_of(id)).or_default() += 1;
+    }
+    missing.retain(|id| match others.get_mut(&name_of(id)) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            false
+        }
+        _ => true,
+    });
+    missing
+}
+
+/// The mutants that tests which pass reach in these test files, and those that came by outside of
+/// any file.
 fn reached(runs: &[FirstRun], of: impl Fn(&Path) -> bool) -> HashSet<u32> {
-    let tests = runs.iter().flat_map(|run| &run.tests);
+    let tests = runs.iter().flat_map(passed);
     let tests = tests.filter(|test| of(&test.id.file));
-    let files = runs.iter().flat_map(|run| &run.files);
-    let files = files.filter(|file: &&TestFile| of(&file.file));
+    let files = runs.iter().flat_map(|run| {
+        let used = files_of(run);
+        let files = run.files.iter();
+        files.filter(move |file: &&TestFile| used.contains(file.file.as_path()))
+    });
+    let files = files.filter(|file| of(&file.file));
     let outside = runs.iter().flat_map(|run| &run.outside.ids);
     (tests.flat_map(|test| &test.reached))
         .chain(files.flat_map(|file| &file.loading))
