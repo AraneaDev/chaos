@@ -14,7 +14,7 @@ cargo build --release
 
 The binary is `target/release/chaos`.
 
-Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScript and JavaScript with vitest 4 or 5. Other versions are refused with a message. Projects that test with jest can only be listed so far. I have never run it on a real Mac yet.
+Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScript and JavaScript with vitest 4 or 5 or jest 30. Other versions are refused with a message. I have never run it on a real Mac yet.
 
 ## Use
 
@@ -158,7 +158,7 @@ VariableReplacer and VariableInserter are no part of that: they only run for a n
 
 ### TypeScript and JavaScript
 
-Chaos tests changes in TypeScript and JavaScript with the vitest of the project. With jest it only prints them, with `chaos audit file.ts --list`. It reads `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` and `.cjs`, and no `.d.ts` files, which hold only types. The project folder is the nearest one with a `package.json`, else as for Python. The kinds of change have the same names as for Python:
+Chaos tests changes in TypeScript and JavaScript with the vitest or jest of the project. It reads `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` and `.cjs`, and no `.d.ts` files, which hold only types. The project folder is the nearest one with a `package.json`, else as for Python. The kinds of change have the same names as for Python:
 
 | Kind | Change |
 |---|---|
@@ -197,6 +197,16 @@ A test can start a program or a worker thread that loads the changed file itself
 ### The interpreter
 
 Chaos uses a `.venv` or `venv` in the project if there is one, else the active `VIRTUAL_ENV`, else `python3` from your path. The `python` key only works when `allow_project_commands = true` is set in your own settings file.
+
+### jest
+
+Chaos follows the config of jest, with its `projects`, transforms, environments and setup files, and what the `test` script gives to jest: variables, flags for Node and arguments. Native modules work when the script has `--experimental-vm-modules`, as jest itself asks for. Each test file runs in a Node process of its own, so nothing that one change leaves behind reaches the next. A few things are different from running jest yourself:
+
+- `ts-jest` does not check types, because the switches that Chaos puts in the file are not typed as your code is.
+- A change that makes a test file end its process is caught, also with `process.exit(0)` in a project with one test file, where jest itself ends without an error and without a result.
+- Test files never share a process, also with `--runInBand`, and `workerThreads` becomes processes.
+- A project with a `testRunner` other than `jest-circus`, or a `runner` that is not built on the one of jest, is left out, with a note.
+- The option `--filter` and the setting `testSequencer` are not followed.
 
 ### The runner
 
