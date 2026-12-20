@@ -1,8 +1,8 @@
 //! Tests again what an earlier audit had missed, after somebody has added tests. The steps are
 //! those of an audit, with fewer mutants.
 
-use crate::audit::{AuditError, Job, STILL_LOOKING, Tested, blocking, find_in, shown_name};
-use crate::config::{Settings, UserSettings, load_settings};
+use crate::audit::{AuditError, Job, STILL_LOOKING, Tested, blocking, shown_name};
+use crate::config::{UserSettings, load_settings};
 use crate::identity::{MutantKey, Subset, keys};
 use crate::mutant::{Mutant, Mutator, Place, Skipped};
 use crate::project::{Language, locate};
@@ -45,9 +45,6 @@ pub struct VerifyReport {
     pub partial: bool,
     /// What you should know about the project and its tests.
     pub notes: Vec<String>,
-    /// For each of `still_missed`, by its number.
-    #[serde(skip)]
-    hints: HashMap<u32, &'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -60,6 +57,8 @@ pub struct Change {
     pub mutator: Mutator,
     pub original: String,
     pub replacement: String,
+    /// What the tests do not notice, as in the text. Only for still missed changes.
+    pub hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -81,8 +80,6 @@ enum Now<'a> {
 /// For a change that no test runs the code of. The other hints say what the tests do not notice.
 const NOT_REACHED_HINT: &str = "None of the tests that ran reaches this code.";
 const OTHER_COUNT: &str = "this change stands another number of times in its function now, so which one it was is not known";
-const OTHER_SETTINGS: &str =
-    "it is only made with the `mutations_off` that chaos.toml had in that run";
 
 /// Tests again what survived or was not reached in this run. The time limit is that of
 /// `chaos.toml` without one, and counts from here.
@@ -117,17 +114,16 @@ pub async fn verify(
             settings.time_limit = limit;
         }
         // What is made has to be what that run made, or a change would look gone because of a
-        // setting.
+        // setting that changed since.
         settings.strings = run.strings;
-        settings.mutations_off.clear();
-        let deadline = began + settings.time_limit;
+        settings.mutations_off.clone_from(&run.mutations_off);
         let job = Job {
             user,
             subset: Subset {
                 lines: None,
                 only: Some(missed.iter().map(|m| m.key.clone()).collect()),
             },
-            settings: settings.clone(),
+            settings,
             began,
         };
         let language = location.language;
@@ -136,12 +132,7 @@ pub async fn verify(
             .await?;
         let compare = move || {
             let mut report = report;
-            let was_off = Settings {
-                mutations_off: run.mutations_off,
-                ..settings
-            };
-            let time_is_up = || stop.is_cancelled() || Instant::now() >= deadline;
-            report.compare(&missed, &tested, language, &was_off, &time_is_up)?;
+            report.compare(&missed, &tested, language)?;
             if stop.is_cancelled() {
                 return Err(Failure::Cancelled.into());
             }
@@ -190,19 +181,15 @@ impl VerifyReport {
                 .count(),
             partial: false,
             notes: Vec::new(),
-            hints: HashMap::new(),
         }
     }
 
-    /// Puts each of `missed` in its list. `was_off` are the settings with the `mutations_off` of
-    /// the run.
+    /// Puts each of `missed` in its list.
     fn compare(
         &mut self,
         missed: &[SavedMutant],
         tested: &Tested,
         language: Language,
-        was_off: &Settings,
-        time_is_up: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), AuditError> {
         self.partial = !tested.all_looked_at || tested.results.as_ref().is_some_and(|r| r.partial);
         if !tested.all_looked_at {
@@ -239,13 +226,6 @@ impl VerifyReport {
         if !absent.is_empty() {
             let skipped = skipped_places(source, &found.skipped);
             let places = keys(source, file, language, &skipped)?;
-            let other = if was_off.mutations_off.is_empty() {
-                HashSet::new()
-            } else {
-                let other = find_in(source, file, language, was_off, time_is_up)?;
-                HashSet::from_iter(keys(source, file, language, &other.mutants)?)
-            };
-            let all_looked_at = !time_is_up();
             for saved in absent {
                 let place = (places.iter().zip(&found.skipped)).find(|(place, _)| {
                     // Nobody knows the rest of the key of what was not made.
@@ -257,10 +237,6 @@ impl VerifyReport {
                     Now::NotMade(OTHER_COUNT.to_string())
                 } else if let Some((_, skipped)) = place {
                     Now::NotMade(format!("{SWITCH}: {}", skipped.reason))
-                } else if other.contains(&saved.key) {
-                    Now::NotMade(OTHER_SETTINGS.to_string())
-                } else if !was_off.mutations_off.is_empty() && !all_looked_at {
-                    Now::NotMade(STILL_LOOKING.to_string())
                 } else {
                     Now::Gone
                 };
@@ -284,6 +260,7 @@ impl VerifyReport {
             mutator: saved.key.mutator,
             original: saved.key.original.clone(),
             replacement: saved.key.replacement.clone(),
+            hint: None,
         };
         let (mutant, result) = match now {
             Now::Made(mutant, result) => (mutant, result),
@@ -304,6 +281,7 @@ impl VerifyReport {
             mutator: mutant.mutator,
             original: mutant.original.clone(),
             replacement: mutant.replacement.clone(),
+            hint: None,
         };
         let reason = match result {
             Some(SavedResult::Killed { .. } | SavedResult::TimedOut) => {
@@ -311,13 +289,13 @@ impl VerifyReport {
                 return;
             }
             Some(SavedResult::Survived { .. }) => {
-                self.hints.insert(change.number, hint_in(mutant, language));
-                self.still_missed.push(change);
+                let hint = Some(hint_in(mutant, language).to_string());
+                self.still_missed.push(Change { hint, ..change });
                 return;
             }
             Some(SavedResult::NotReached) => {
-                self.hints.insert(change.number, NOT_REACHED_HINT);
-                self.still_missed.push(change);
+                let hint = Some(NOT_REACHED_HINT.to_string());
+                self.still_missed.push(Change { hint, ..change });
                 return;
             }
             Some(SavedResult::NotMeasured { reason }) => format!("{NOT_MEASURED}: {reason}"),
@@ -412,11 +390,10 @@ impl Shown for VerifyReport {
             let _ = writeln!(out, "{note}");
         }
 
-        list(&mut out, "Now caught", &self.now_caught, &HashMap::new());
-        let missed = "Still missed, worst first";
-        list(&mut out, missed, &self.still_missed, &self.hints);
+        list(&mut out, "Now caught", &self.now_caught);
+        list(&mut out, "Still missed, worst first", &self.still_missed);
         let gone = "Gone, because this code has changed (the line is where it was)";
-        list(&mut out, gone, &self.gone, &HashMap::new());
+        list(&mut out, gone, &self.gone);
         let mut reasons: Vec<&str> = Vec::new();
         for UnknownChange { reason, .. } in &self.unknown {
             if !reasons.contains(&reason.as_str()) {
@@ -427,14 +404,14 @@ impl Shown for VerifyReport {
             let of_reason = self.unknown.iter().filter(|u| u.reason == reason);
             let changes: Vec<Change> = of_reason.map(|u| u.change.clone()).collect();
             let title = format!("Unknown, {reason}");
-            list(&mut out, &title, &changes, &HashMap::new());
+            list(&mut out, &title, &changes);
         }
         out
     }
 }
 
 /// One line for each change. A hint comes once below the changes of one place that share it.
-fn list(out: &mut String, title: &str, changes: &[Change], hints: &HashMap<u32, &'static str>) {
+fn list(out: &mut String, title: &str, changes: &[Change]) {
     if changes.is_empty() {
         return;
     }
@@ -454,9 +431,9 @@ fn list(out: &mut String, title: &str, changes: &[Change], hints: &HashMap<u32, 
             change.replacement,
             change.number
         );
-        let place = |c: &Change| (c.line, c.mutator, c.original.clone(), hints.get(&c.number));
+        let place = |c: &Change| (c.line, c.mutator, c.original.clone(), c.hint.clone());
         let goes_on = (changes.get(index + 1)).is_some_and(|next| place(next) == place(change));
-        if let Some(hint) = hints.get(&change.number)
+        if let Some(hint) = &change.hint
             && !goes_on
         {
             let _ = writeln!(out, "          {hint}");
@@ -573,6 +550,14 @@ mod tests {
         assert_eq!(report.now_caught[0].line, 12);
         assert_eq!(report.now_caught[0].original, "a > b");
         assert_eq!(report.gone[0].line, 3);
+        let hints = |list: &[Change]| list.iter().map(|c| c.hint.clone()).collect::<Vec<_>>();
+        let limit = "No test notices what happens exactly on this limit.";
+        let unreached = "None of the tests that ran reaches this code.";
+        let missed = [Some(limit.to_string()), Some(unreached.to_string())];
+        assert_eq!(hints(&report.still_missed), missed);
+        assert_eq!(hints(&report.now_caught), [None, None]);
+        assert_eq!(hints(&report.gone), [None]);
+        assert!(report.unknown.iter().all(|u| u.change.hint.is_none()));
     }
 
     #[test]

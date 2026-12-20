@@ -64,7 +64,7 @@ After you have added tests, `chaos verify 7f3a2c` tests again every change that 
 - gone: the code it changed is not there any more, or is written otherwise, so it was not tested;
 - unknown: the change can still be made but has no result, with the reason, for example when there was no time left or Chaos now skips that place.
 
-`verify` uses the settings of the run for which changes are made, and `chaos.toml` for the rest, such as the tests and the time limit. It saves no run of its own and leaves the one it checked as it is, so you can run it again after more tests. When the tests fail without any change, it stops with the same message as an audit. A change that was only made because a kind of change was switched off then, such as the `not` in front of `a is None` while `equality` is off, comes out as unknown.
+`verify` uses the `strings` and `mutations_off` of the run, and `chaos.toml` for the rest, such as the tests and the time limit. So it makes the changes that the run made, also when `strings` or `mutations_off` in `chaos.toml` changed since. It saves no run of its own and leaves the one it checked as it is, so you can run it again after more tests. When the tests fail without any change, it stops with the same message as an audit.
 
 This is what each outcome means:
 

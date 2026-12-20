@@ -75,8 +75,8 @@ pub struct SavedRun {
     /// The audited file, absolute.
     pub file: PathBuf,
     pub strings: bool,
-    /// With these some changes are made that are not made without, such as a `not` in front of
-    /// `a is None`, which is the same as what `equality` does.
+    /// What was switched off. A check of the run makes its changes with these, since some are
+    /// only made with them, such as a `not` in front of `a is None` while `equality` is off.
     #[serde(default)]
     pub mutations_off: Vec<Mutator>,
     /// The audit stopped before every result was in.

@@ -1262,10 +1262,8 @@ fn settings_that_changed_since_the_run_make_nothing_look_gone() {
         "price.py",
         "def name(a):\n    if a is None:\n        return 'none'\n    return a\n",
     );
-    project.write(
-        "tests/test_price.py",
-        "from price import name\n\n\ndef test_name():\n    name(None)\n    name('a')\n",
-    );
+    let tests = "from price import name\n\n\ndef test_name():\n    name(None)\n    name('a')\n";
+    project.write("tests/test_price.py", tests);
     let settings = fs::read_to_string(project.repo.join("chaos.toml")).unwrap();
     let with = |more: &str| project.write("chaos.toml", &format!("{settings}{more}"));
     with("strings = true\n");
@@ -1278,15 +1276,46 @@ fn settings_that_changed_since_the_run_make_nothing_look_gone() {
     // Only made while `equality` is off, because that makes the same change.
     with("mutations_off = [\"equality\"]\n");
     let report = audited(&project, &["price.py"]);
-    for now in ["mutations_off = [\"equality\"]\n", ""] {
+    let none = "\n\ndef test_none():\n    assert name(None) == 'none'\n";
+    project.write("tests/test_price.py", &format!("{tests}{none}"));
+    for now in [
+        "mutations_off = [\"equality\"]\n",
+        "",
+        "mutations_off = [\"condition\"]\n",
+    ] {
         with(now);
         let json = verified(&project, &report, &[]);
-        let (list, entry) = found(&json, "not a is None");
-        assert_eq!(list, "unknown", "it is still there: {json}");
-        let reason = entry["reason"].as_str().unwrap();
-        assert!(reason.contains("mutations_off"), "{reason}");
+        assert_eq!(
+            found(&json, "not a is None").0,
+            "now_caught",
+            "{now}: {json}"
+        );
         assert!(numbers_in(&json, "gone").is_empty(), "{json}");
+        assert!(numbers_in(&json, "unknown").is_empty(), "{json}");
     }
+}
+
+/// The hint of a change that is still missed is in the data too, and only there.
+#[test]
+fn a_still_missed_change_has_its_hint_in_the_data() {
+    let project = Project::priced();
+    let report = audited(&project, &["price.py"]);
+    let json = verified(&project, &report, &[]);
+    let id = report["run"].as_str().unwrap();
+    let (_, text, _) = run(&project, &["verify", id]);
+    let (list, entry) = found(&json, "amount >= 100");
+    assert_eq!(list, "still_missed");
+    let hint = entry["hint"].as_str().unwrap();
+    assert_eq!(hint, "No test notices what happens exactly on this limit.");
+    assert!(text.contains(&format!("\n          {hint}\n")), "{text}");
+    project.write(
+        "tests/test_price.py",
+        &format!("{PRICE_TESTS}{AT_THE_LIMIT}"),
+    );
+    let json = verified(&project, &report, &[]);
+    let (list, entry) = found(&json, "amount >= 100");
+    assert_eq!(list, "now_caught");
+    assert!(entry["hint"].is_null(), "{entry}");
 }
 
 #[test]
