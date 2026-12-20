@@ -102,3 +102,21 @@ fn a_copy_of_ordinary_size_gets_no_note() {
     let folders = BTreeMap::from([(OsString::from("src"), 499 * 1024 * 1024)]);
     assert_eq!(CopySize::from_folders(folders).note(LARGE_COPY), None);
 }
+
+#[test]
+fn own_places_are_real_paths_before_they_exist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().canonicalize().unwrap().join("real");
+    fs::create_dir_all(&real).unwrap();
+    let link = tmp.path().join("link");
+    symlink(&real, &link).unwrap();
+    // As a copy walking the project will meet them, once they are made.
+    let (sandboxes, runs) = own_places(&link.join("cache"));
+    assert_eq!(sandboxes, real.join("cache/chaos/sandboxes"));
+    assert_eq!(runs, real.join("cache/chaos/runs"));
+    fs::create_dir_all(real.join("cache/chaos/runs")).unwrap();
+    assert_eq!(
+        own_places(&link.join("cache")).1,
+        real.join("cache/chaos/runs")
+    );
+}

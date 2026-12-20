@@ -672,11 +672,18 @@ impl Choice<'_> {
     }
 }
 
-/// `<cache>/chaos/sandboxes` and `<cache>/chaos/runs` as a copy compares them, made or not.
+/// `<cache>/chaos/sandboxes` and `<cache>/chaos/runs` as a copy compares them, made or not: the
+/// real path of the nearest folder that exists, with the rest of the path after it.
 pub(crate) fn own_places(cache: &Path) -> (PathBuf, PathBuf) {
     let place = |name: &str| {
         let path = cache.join("chaos").join(name);
-        path.canonicalize().unwrap_or(path)
+        let found = path
+            .ancestors()
+            .find_map(|above| Some((above, above.canonicalize().ok()?)));
+        match found {
+            Some((above, real)) => real.join(path.strip_prefix(above).unwrap_or(Path::new(""))),
+            None => path,
+        }
     };
     (place("sandboxes"), place(RUNS_DIR))
 }

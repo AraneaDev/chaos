@@ -107,43 +107,35 @@ pub(crate) struct Earlier {
     pub run: RunId,
 }
 
-/// What may stand for a test of each change, from `runs` of the same fingerprint. A change that
-/// was caught was caught in any run. One that was missed only counts from a run that did not
-/// stop early and ran every test that could catch it. A time-out, and whatever said nothing
-/// about the tests, is tested again. That a change cannot be switched is no test result, and
-/// stays as it was.
+/// What may stand for a test of each change, from `runs` of the same fingerprint, the newest
+/// first. A change that was caught was caught in any run. One that was missed only counts from a
+/// run that did not stop early and ran every test that could catch it. A time-out, and whatever
+/// said nothing about the tests, is tested again. That a change cannot be switched is no test
+/// result, and stays as it was. Of the results that may be used, the newest counts: an older catch
+/// never overrules a miss measured since, as after `--fresh`.
 pub(crate) fn reusable(runs: &[SavedRun]) -> HashMap<MutantKey, Earlier> {
-    let weight = |result: &SavedResult, run: &SavedRun| match result {
-        SavedResult::Killed { .. } | SavedResult::CouldNotBeSwitched { .. } => Some(2),
-        SavedResult::Survived { .. } | SavedResult::NotReached
-            if !run.partial && !run.left_tests_out =>
-        {
-            Some(1)
+    let may_be_used = |result: &SavedResult, run: &SavedRun| match result {
+        SavedResult::Killed { .. } | SavedResult::CouldNotBeSwitched { .. } => true,
+        SavedResult::Survived { .. } | SavedResult::NotReached => {
+            !run.partial && !run.left_tests_out
         }
-        _ => None,
+        _ => false,
     };
-    let mut found: HashMap<MutantKey, (u8, Earlier)> = HashMap::new();
+    let mut found: HashMap<MutantKey, Earlier> = HashMap::new();
     for run in runs {
         for mutant in &run.mutants {
-            let Some(weight) = weight(&mutant.result, run) else {
+            if found.contains_key(&mutant.key) || !may_be_used(&mutant.result, run) {
                 continue;
-            };
+            }
             let earlier = Earlier {
                 result: mutant.result.clone(),
                 // The run that measured it, also when this one had it from another.
                 run: mutant.measured_in.clone().unwrap_or_else(|| run.id.clone()),
             };
-            // A catch wins over a miss: the change was seen to be caught.
-            let better = found.get(&mutant.key).is_none_or(|(had, _)| weight > *had);
-            if better {
-                found.insert(mutant.key.clone(), (weight, earlier));
-            }
+            found.insert(mutant.key.clone(), earlier);
         }
     }
     found
-        .into_iter()
-        .map(|(key, (_, earlier))| (key, earlier))
-        .collect()
 }
 
 /// The reason of a saved result as the report has reasons: one string for the whole process for
@@ -289,7 +281,7 @@ impl Print {
             let modules = above.join("node_modules");
             if modules.is_dir() {
                 self.field(modules.as_os_str().as_bytes());
-                self.modules(&modules, &mut 0)?;
+                self.modules(&modules, copy_root, &mut 0)?;
             }
         }
         Some(())
@@ -298,7 +290,7 @@ impl Print {
     /// The versions in a `node_modules`: what the package manager wrote down, and the
     /// `package.json` of every package. A folder there without one is not installed, so all of it
     /// is read.
-    fn modules(&mut self, folder: &Path, total: &mut u64) -> Option<()> {
+    fn modules(&mut self, folder: &Path, copy_root: &Path, total: &mut u64) -> Option<()> {
         for (name, path) in sorted(folder)? {
             let text = name.as_bytes();
             if INSTALLED
@@ -316,19 +308,27 @@ impl Print {
                 }
             } else if text.starts_with(b"@") {
                 for (_, package) in sorted(&path)? {
-                    self.package(&package, total)?;
+                    self.package(&package, copy_root, total)?;
                 }
             } else if !text.starts_with(b".") {
-                self.package(&path, total)?;
+                self.package(&path, copy_root, total)?;
             }
         }
         Some(())
     }
 
-    fn package(&mut self, path: &Path, total: &mut u64) -> Option<()> {
+    /// `None` for a package outside the copy and outside every `node_modules`, such as a `file:`
+    /// dependency or `npm link`: its code changes without another version, as an editable install
+    /// does in Python.
+    fn package(&mut self, path: &Path, copy_root: &Path, total: &mut u64) -> Option<()> {
         self.field(path.as_os_str().as_bytes());
         if let Ok(text) = fs::read_link(path) {
             self.field(text.as_os_str().as_bytes());
+            let real = path.canonicalize().ok()?;
+            let installed = real.iter().any(|part| part == "node_modules");
+            if !real.starts_with(copy_root) && !installed {
+                return None;
+            }
         }
         let manifest = path.join("package.json");
         if manifest.is_file() {
@@ -532,7 +532,7 @@ impl Walk<'_> {
                 Copied::Modules => {
                     print.field(b"modules");
                     print.field(rel.as_os_str().as_bytes());
-                    print.modules(&path, total)?;
+                    print.modules(&path, self.copy_root, total)?;
                     continue;
                 }
                 Copied::Yes => {}

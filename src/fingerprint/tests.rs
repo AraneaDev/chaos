@@ -77,14 +77,28 @@ fn a_partial_run_gives_only_its_kills() {
 }
 
 #[test]
-fn a_catch_wins_and_names_the_run_that_measured_it() {
-    let missed = run("bbbbbb", vec![SavedResult::Survived { tests_run: 1 }]);
-    let mut caught = run("aaaaaa", vec![SavedResult::Killed { test: "t".into() }]);
-    caught.mutants[0].measured_in = Some("cccccc".parse().unwrap());
-    let found = reusable(&[missed, caught]);
-    let earlier = &found[&key(1)];
+fn the_newest_result_that_may_be_used_counts_and_names_the_run_that_measured_it() {
+    let killed = || vec![SavedResult::Killed { test: "t".into() }];
+    let survived = || vec![SavedResult::Survived { tests_run: 1 }];
+    // Run 1 caught it, run 2 (`--fresh`) did not, and run 3 had that miss from run 2.
+    let first = run("aaaaaa", killed());
+    let second = run("bbbbbb", survived());
+    let mut third = run("cccccc", survived());
+    third.mutants[0].measured_in = Some("bbbbbb".parse().unwrap());
+    for runs in [
+        vec![second.clone(), first.clone()],
+        vec![third, second.clone(), first.clone()],
+    ] {
+        let earlier = &reusable(&runs)[&key(1)];
+        assert_eq!(earlier.result, SavedResult::Survived { tests_run: 1 });
+        assert_eq!(earlier.run.to_string(), "bbbbbb");
+    }
+    // A newer miss that may not be used leaves the catch before it.
+    let mut partial = second;
+    partial.partial = true;
+    let earlier = &reusable(&[partial, first])[&key(1)];
     assert_eq!(earlier.result, SavedResult::Killed { test: "t".into() });
-    assert_eq!(earlier.run.to_string(), "cccccc");
+    assert_eq!(earlier.run.to_string(), "aaaaaa");
 }
 
 #[test]
@@ -242,6 +256,34 @@ fn a_node_package_counts_by_its_version() {
     assert_eq!(package("1.0.1"), package("1.0.1"));
     folder.write("node_modules/.package-lock.json", "{\"a\": 1}");
     assert_ne!(package("1.0.1"), before);
+}
+
+#[test]
+fn a_node_package_outside_the_copy_is_not_seen() {
+    let folder = Folder::new();
+    folder.write("package.json", "{}");
+    let modules = folder.root.join("node_modules");
+    fs::create_dir_all(&modules).unwrap();
+    // Installed elsewhere, as the packages of a shared cache are: seen by its version.
+    let installed = folder.root.with_file_name("cache/node_modules/fake");
+    fs::create_dir_all(&installed).unwrap();
+    fs::write(installed.join("package.json"), r#"{"version": "1.0.0"}"#).unwrap();
+    symlink(&installed, modules.join("fake")).unwrap();
+    // Of the project itself, as a workspace package.
+    folder.write("packages/own/package.json", "{}");
+    symlink("../packages/own", modules.join("own")).unwrap();
+    assert!(folder.files(true).is_some());
+    // A `file:` dependency or `npm link`: code whose edits no version shows.
+    let outside = folder.root.with_file_name("lib");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("package.json"), r#"{"version": "1.0.0"}"#).unwrap();
+    symlink(&outside, modules.join("lib")).unwrap();
+    assert_eq!(folder.files(true), None);
+    fs::remove_file(modules.join("lib")).unwrap();
+    // The same in a scope.
+    fs::create_dir_all(modules.join("@scope")).unwrap();
+    symlink(&outside, modules.join("@scope/lib")).unwrap();
+    assert_eq!(folder.files(true), None);
 }
 
 #[test]
