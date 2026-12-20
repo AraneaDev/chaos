@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { serialize } from "node:v8";
 import { Copy } from "./chaos_copy.mjs";
 import {
   FileGraph,
@@ -63,7 +64,7 @@ const left = new Map();
 // over then fails the run, and so does a process that never ends.
 let inBand = false;
 // Where a worker reads what is the same for all of them.
-const setupPath = path.join(folder, "worker.json");
+const setupPath = path.join(folder, "worker");
 // What is compiled goes to the folder of all sessions, or to that of this one.
 let kept;
 
@@ -140,14 +141,25 @@ async function open() {
 
   const runners = {};
   for (const { config } of projects) runners[config.runner] = !isPlainRunner(config.runner);
-  writeFileSync(setupPath, stringify({
+  for (const { name, read } of projects) {
+    const where = functionIn(read);
+    if (!where) continue;
+    const of = name ? ` of the jest project "${name}"` : "";
+    throw new Error(
+      `${where} in the jest config${of} is a function. Chaos runs each test file in a process of ` +
+      "its own, and no function can be given to another process. Put it in a file, and name that " +
+      "file in the config.",
+    );
+  }
+  // As jest gives it to its own workers, so a RegExp stays one.
+  writeFileSync(setupPath, serialize({
     core: installed.core,
     copy: start.copy,
     original: start.original,
     command,
     args: start.arguments,
     helper: runtime,
-    globalConfig,
+    globalConfig: parse(stringify(globalConfig)),
     runners,
     early: [...new Set(projects.flatMap(({ config }) => earlyOf(config)))],
     projects: projects.map(({ config, context }) => ({
@@ -156,6 +168,25 @@ async function open() {
     })),
   }));
   return { setup: hasSetup(), own: [] };
+}
+
+// Where a function stands in the settings of a project, as someone would write it.
+function functionIn(value, where = "", met = new Set()) {
+  if (typeof value === "function") return where;
+  if (typeof value !== "object" || value === null || met.has(value)) return undefined;
+  met.add(value);
+  for (const [key, inner] of Object.entries(value)) {
+    let place = /^\w+$/.test(key) ? `${where}.${key}` : `${where}[${stringify(key)}]`;
+    if (!where) place = key;
+    if (Array.isArray(value)) place = `${where}[${key}]`;
+    // jest has made a list of these, with the pattern in front.
+    const isPaired = where === "transform" || where === "moduleNameMapper";
+    const found = isPaired
+      ? functionIn(inner[2], `${where}[${stringify(inner[0])}][1]`, met)
+      : functionIn(inner, place, met);
+    if (found) return found;
+  }
+  return undefined;
 }
 
 // From now on this session shares nothing that it compiles.

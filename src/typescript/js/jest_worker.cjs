@@ -13,6 +13,7 @@ const { createRequire } = require("node:module");
 const path = require("node:path");
 const process = require("node:process");
 const { stripVTControlCharacters } = require("node:util");
+const { deserialize } = require("node:v8");
 const vm = require("node:vm");
 
 // Taken before any code of the project runs. Tests put spies on what is built in, and many
@@ -49,7 +50,7 @@ function hear() {
   }
 }
 
-const setup = parse(fs.readFileSync(process.argv[2], "utf8"));
+const setup = deserialize(fs.readFileSync(process.argv[2]));
 require("./chaos_patterns.cjs").placesOf(setup).install();
 const jest = (name) => {
   const loaded = createRequire(setup.core)(name);

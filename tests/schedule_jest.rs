@@ -439,3 +439,35 @@ fn files_after_find_related_tests_are_no_patterns() {
     let world = World::new(&[("tests/a.test.ts", ADDS), ("package.json", script)]);
     assert_eq!(world.audit()["test_files_used"], 1);
 }
+
+#[test]
+fn a_function_in_the_config_is_named() {
+    let config = r#"module.exports = {
+  transform: { '\\.ts$': ['babel-jest', { presets: ['@babel/preset-typescript'], plugins: ['@babel/plugin-transform-modules-commonjs', () => ({})] }] },
+};"#;
+    let world = World::new(&[("tests/a.test.ts", ADDS), ("jest.config.js", config)]);
+    let error = world.refused();
+    let place = r#"transform["\\.ts$"][1].plugins[1] in the jest config is a function"#;
+    assert!(error.contains(place), "{error}");
+}
+
+#[test]
+fn a_regexp_for_a_transformer_stays_one() {
+    let files = [
+        ("tests/a.test.ts", &*ADDS.replace("2)", "TWO)")),
+        (
+            "jest.config.js",
+            "module.exports = { transform: { '\\\\.ts$': ['<rootDir>/own.js', { only: /test/ }] } };",
+        ),
+        (
+            "own.js",
+            "exports.process = (text, file, { transformerConfig: { only } }) => {
+               const made = require('typescript').transpileModule(text, { compilerOptions: { module: 1, target: 9 } });
+               return { code: only.test(file) ? made.outputText.replace('TWO', '2') : made.outputText };
+             };",
+        ),
+    ];
+    let json = World::new(&files).audit();
+    assert_eq!(json["test_files_used"], 1, "{json}");
+    assert!(json["killed"].as_u64() > Some(0), "{json}");
+}
