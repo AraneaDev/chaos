@@ -19,6 +19,7 @@ import {
   describe,
   filesLeftOut,
   firstRun,
+  noTestFile,
   folder,
   helper,
   here,
@@ -275,7 +276,7 @@ async function choose(files) {
   }
   for (const file of files ?? []) {
     const known = all.some((spec) => isIn(spec.moduleId, file)) || left.size > 0;
-    if (!known) notes.push(`vitest has no test file ${file}.`);
+    if (!known) notes.push(noTestFile("vitest", file));
   }
   const missing = files ? [] : testsLeftOut();
   checkFound("vitest", { count: all.length, missing, notes, looked: howItLooks() });

@@ -170,7 +170,10 @@ fn a_function_gets_its_name_from_a_plain_key() {
         ("const f = (b) => a;", r#"({"f":(((b) => "#),
         ("x = { 'b c': (b) => a };", r#"({"b c":(((b) => "#),
         ("x = { 0x1F: (b) => a };", "({0x1F:(((b) => "),
-        ("const __proto__ = (b) => a;", r#"({["__proto__"]:(((b) => "#),
+        (
+            "const __proto__ = (b) => a;",
+            r#"({["__proto__"]:(((b) => "#,
+        ),
     ] {
         let body = body(source);
         assert!(body.contains(switched), "{body}");

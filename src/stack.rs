@@ -6,7 +6,10 @@ pub struct NoStack;
 
 impl std::fmt::Display for NoStack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "cannot start a thread with enough stack to read Python")
+        write!(
+            f,
+            "cannot start a thread with enough stack to read the file"
+        )
     }
 }
 

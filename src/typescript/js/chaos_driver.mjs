@@ -143,6 +143,13 @@ export function skipsOf(others, all) {
 // An error that is told as it is, without where it comes from.
 export const refusal = (text) => globalThis.Object.assign(new Error(text), { stack: text });
 
+// For a name in the `tests` setting. The pattern of a Python project would find nothing here.
+export const noTestFile = (name, file) =>
+  `${name} has no test file ${file}.` +
+  (/[*?{]/.test(path.relative(start.copy, file))
+    ? ' The "tests" setting takes files and folders here, not patterns.'
+    : "");
+
 // A report says which mutants no test reaches, so it needs the test files that the project has.
 // `count` is how many there are to run, `missing` are those that the copy does not have, and
 // `looked` says how they were looked for.

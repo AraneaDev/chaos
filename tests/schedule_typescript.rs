@@ -899,6 +899,26 @@ async fn every_note_and_the_message_of_vitest_reach_the_user() {
     }
 }
 
+/// Only Python projects can have patterns there. The path is the one in the project, since the
+/// copy is gone when somebody reads it.
+#[tokio::test]
+async fn a_pattern_in_the_tests_setting_is_refused_with_the_reason() {
+    for (tests, is_pattern) in [("tests/*.test.ts", true), ("tests/gone.test.ts", false)] {
+        let settings = format!("tests = [\"{tests}\"]\n");
+        let files = [
+            ("tests/price.test.ts", TESTS),
+            ("chaos.toml", settings.as_str()),
+        ];
+        let world = World::new(5, &files).await;
+        let (code, _, error) = chaos(&world, &["audit", "src/price.ts"]);
+        assert_eq!(code, 1, "{error}");
+        let named = format!("vitest has no test file {tests}.");
+        assert!(error.contains(&named), "{error}");
+        assert_eq!(error.contains("not patterns"), is_pattern, "{error}");
+        assert!(!error.contains("sandboxes"), "{error}");
+    }
+}
+
 /// As a setup does that builds the project with a compiler that checks types.
 #[tokio::test]
 async fn a_build_that_checks_types_accepts_the_switches() {
@@ -2645,7 +2665,7 @@ async fn a_package_that_does_not_work_on_its_own_gets_the_config_above() {
             "export default {};\n",
             red,
             "",
-            "no test of the package passes",
+            "no test of the package that uses this file passes",
         ),
     ];
     for major in VERSIONS {

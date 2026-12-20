@@ -10,7 +10,8 @@
 //!
 //! - `{"list": {"files": [..] or null}}` gives the test files there are, all or those in here,
 //!   with what their source tells about the audited file.
-//! - `{"lists": folder}` tells whether that package is in one of the projects of the config.
+//! - `{"lists": folder}` tells whether that package is in one of the projects of the config. Only
+//!   the driver of vitest has this.
 //! - `{"first": {"files": [..], "skips"}}` runs every test of those of them that load it. The
 //!   answer has in `rest` the files that may load it, or may not.
 //! - `{"extra": {"project", "file"}}` runs one of those.
@@ -84,8 +85,9 @@ const CLEAN_UP_TIME: Duration = Duration::from_secs(5);
 /// How long the driver gets to end once its connection is closed. That takes no work, but a busy
 /// machine can make it wait, and one that has ended must not look like one that went on.
 const END_TIME: Duration = Duration::from_secs(3);
-/// See `Session::limit_extra_files`.
-const EXTRA_TIME: Duration = Duration::from_secs(120);
+/// The most that one test file gets to show that it uses the audited file. See
+/// `Session::limit_extra_files`.
+pub const EXTRA_TIME: Duration = Duration::from_secs(120);
 
 /// Several sessions can share one sandbox, and need different file names.
 static NEXT_SESSION: AtomicU32 = AtomicU32::new(1);
@@ -300,7 +302,7 @@ impl Session {
             socket,
             copy,
             project_root: p.root.clone(),
-            sandbox_root: s.path_of(&p.root),
+            sandbox_root: s.path_of(&p.root).canonicalize()?,
         };
         let live = Some(launch.start(stop, started).await?);
         Ok(Session {
@@ -369,7 +371,10 @@ impl Session {
         match live.ask(request, None, stop, &mut Vec::new()).await.0 {
             Answer::Result(value) => Ok(value),
             Answer::Failed(text) => Err(SessionError::Run(self.launch.kind, text)),
-            Answer::NoTests(text) => Err(SessionError::NoTests(self.launch.kind, text)),
+            Answer::NoTests(mut text) => {
+                self.launch.name_in(&mut text);
+                Err(SessionError::NoTests(self.launch.kind, text))
+            }
             Answer::NoSetup(text) => Err(SessionError::NoSetup(self.launch.kind, text)),
             Answer::Signal(signal) => Err(self.stopped_by(signal).await),
             Answer::Ended | Answer::TimedOut | Answer::Stopped => Err(self.gone(stop).await),

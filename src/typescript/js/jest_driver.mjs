@@ -18,6 +18,7 @@ import {
   checkFound,
   filesLeftOut,
   firstRun,
+  noTestFile,
   folder,
   helper,
   here,
@@ -627,7 +628,7 @@ async function list({ files: asked }) {
   }
   for (const one of asked ?? []) {
     const isKnown = files.some(({ file }) => isIn(file, one)) || left.size > 0;
-    if (!isKnown) notes.push(`jest has no test file ${one}.`);
+    if (!isKnown) notes.push(noTestFile("jest", one));
   }
   const missing = asked ? [] : await testsLeftOut();
   checkFound("jest", { count: files.length, missing, notes, looked: howItLooks() });
@@ -667,18 +668,10 @@ function howItLooks() {
   return `jest looks for them${given} with these settings: ${settings.join(". ")}.`;
 }
 
-// Whether the config lists projects and this package is in one of them.
-function lists(of) {
-  const isIn = ({ config, tests }) =>
-    realpathSync(config.rootDir) === of || tests.some((file) => file.startsWith(of + path.sep));
-  return { lists: projects.length > 1 && projects.some(isIn) };
-}
-
 serve(open, {
   set_up: setUp,
   tear_down: () => lastErrors(tearDown),
   list,
-  lists,
   first: (first) => firstRun(first, { name: "jest", run, hasSetup }),
   extra: (one) => run([one], { active: 0, loading: false, bail: 0, doubtful: true }),
   run: runJob,

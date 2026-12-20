@@ -212,8 +212,12 @@ async fn run_own(ctx: &Context<'_>, stop: &CancellationToken) -> Result<Own, Fai
                     || !tests.failed_files.is_empty();
                 let why = (tests.errors.iter().chain(&tests.unhandled)).next();
                 let why = why.map(|error| format!(" ({})", first_line(&error.message)));
-                let nothing = (!passes && fails)
-                    .then(|| format!("no test of the package passes{}", why.unwrap_or_default()));
+                let nothing = (!passes && fails).then(|| {
+                    format!(
+                        "no test of the package that uses this file passes{}",
+                        why.unwrap_or_default()
+                    )
+                });
                 Own {
                     tests: Ok(tests),
                     nothing,

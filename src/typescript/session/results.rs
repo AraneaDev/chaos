@@ -442,7 +442,6 @@ impl fmt::Display for FileId {
 }
 
 impl JobResult {
-    /// Why a run of these tests fails, `None` when it passes.
     /// What kept this file from loading the audited one, in short and without its name.
     pub(super) fn why_unused(&self) -> String {
         let test = self.tests.iter().find(|test| test.state == State::Failed);
@@ -455,6 +454,7 @@ impl JobResult {
         short(&why)
     }
 
+    /// Why a run of these tests fails, `None` when it passes.
     pub fn failure(&self) -> Option<String> {
         let test = self.tests.iter().find(|test| test.state == State::Failed);
         test.map(|test| format!("{}: {}", test.id, test.message))

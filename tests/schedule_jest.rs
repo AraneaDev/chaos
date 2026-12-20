@@ -618,3 +618,15 @@ fn a_build_for_es5_keeps_the_names_of_functions() {
     assert_eq!(json["not_scored"]["total"], 0, "{json}");
     assert!(json["killed"].as_u64() > Some(0), "{json}");
 }
+
+#[test]
+fn a_pattern_in_the_tests_setting_is_refused_with_the_reason() {
+    let settings = "workers = 1\ntests = [\"tests/*.test.ts\"]\n";
+    let error = World::new(&[("tests/a.test.ts", ADDS), ("chaos.toml", settings)]).refused();
+    assert!(
+        error.contains("jest has no test file tests/*.test.ts."),
+        "{error}"
+    );
+    assert!(error.contains("not patterns"), "{error}");
+    assert!(!error.contains("sandboxes"), "{error}");
+}

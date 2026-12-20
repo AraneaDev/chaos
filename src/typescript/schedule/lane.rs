@@ -10,7 +10,7 @@ use crate::schedule::bounds::{Halt, Run};
 use crate::schedule::signals::{Judge, Verdict};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::session::{
-    FirstRun, JobEnd, Options, Session, SessionError, TestFiles, TestId, signal_of,
+    EXTRA_TIME, FirstRun, JobEnd, Options, Session, SessionError, TestFiles, TestId, signal_of,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -22,8 +22,6 @@ use tokio::sync::OnceCell;
 const NO_LIMIT: Duration = Duration::from_secs(2 * 86_400);
 /// How long Node may take to load the config, next to what it took before.
 const START_TIME: Duration = Duration::from_secs(10);
-/// The most that one test file gets to show that it uses the audited file.
-const EXTRA_TIME: Duration = Duration::from_secs(120);
 
 pub struct Lane<'a> {
     /// 0 for the one that the audit begins with.
