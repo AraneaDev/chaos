@@ -50,42 +50,70 @@ fn nesting_that_python_accepts_is_still_mutated() {
     assert!(find_mutants(&source, &FindOptions::default()).is_ok());
 }
 
+/// The deepest of a shape that is let through does not overflow. Each shape has a test of its
+/// own, since some take over a GB: they can then run one at a time.
+fn does_not_overflow(source: &str) {
+    let found = find_mutants(source, &FindOptions::default())
+        .unwrap_or_else(|e| panic!("{e} in {}", &source[..30]));
+    let out =
+        chaos::python::instrument::instrument(source, &found.mutants, "token", Path::new("/tmp/r"))
+            .unwrap();
+    assert!(!out.source.is_empty());
+    let keys =
+        chaos::identity::keys(source, Path::new("a.py"), Language::Python, &found.mutants).unwrap();
+    assert_eq!(keys.len(), found.mutants.len());
+}
+
 #[test]
-fn the_deepest_shapes_that_are_let_through_do_not_overflow() {
+fn the_deepest_sum_does_not_overflow() {
+    does_not_overflow(&format!("x = 1{}\n", "+1".repeat(11_900)));
+}
+
+#[test]
+fn the_deepest_call_chain_does_not_overflow() {
+    does_not_overflow(&format!("x = f{}\n", "()".repeat(11_900)));
+}
+
+#[test]
+fn the_deepest_attribute_chain_does_not_overflow() {
+    does_not_overflow(&format!("x = a{}\n", ".b".repeat(11_900)));
+}
+
+#[test]
+fn the_deepest_row_of_nots_does_not_overflow() {
+    does_not_overflow(&format!("x = {}1\n", "not ".repeat(3_000)));
+}
+
+#[test]
+fn the_deepest_row_of_signs_does_not_overflow() {
+    does_not_overflow(&format!("x = {}1\n", "-".repeat(11_900)));
+}
+
+#[test]
+fn the_deepest_row_of_lambdas_does_not_overflow() {
+    does_not_overflow(&format!("x = {}1\n", "lambda a,b:".repeat(11_900)));
+}
+
+#[test]
+fn the_deepest_elif_ladder_does_not_overflow() {
     let mut elifs = String::from("if a:\n    pass\n");
     for i in 0..5900 {
         elifs.push_str(&format!("elif a == {i}:\n    x = a + 1\n"));
     }
+    does_not_overflow(&elifs);
+}
+
+#[test]
+fn the_deepest_nesting_of_brackets_does_not_overflow() {
     let link = "[1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+";
     let nested = format!("x = {}1 + 1{}\n", link.repeat(197), "]".repeat(197));
-    let in_f_strings = format!("x = {}1{}\n", "f\"{".repeat(95), "}\"".repeat(95));
-    let sources = [
-        format!("x = 1{}\n", "+1".repeat(11_900)),
-        format!("x = f{}\n", "()".repeat(11_900)),
-        format!("x = a{}\n", ".b".repeat(11_900)),
-        format!("x = {}1\n", "not ".repeat(3_000)),
-        format!("x = {}1\n", "-".repeat(11_900)),
-        format!("x = {}1\n", "lambda a,b:".repeat(11_900)),
-        elifs,
-        nested,
-        in_f_strings,
-    ];
-    for source in &sources {
-        let found = find_mutants(source, &FindOptions::default())
-            .unwrap_or_else(|e| panic!("{e} in {}", &source[..30]));
-        let out = chaos::python::instrument::instrument(
-            source,
-            &found.mutants,
-            "token",
-            std::path::Path::new("/tmp/r"),
-        )
-        .unwrap();
-        assert!(!out.source.is_empty());
-        let keys =
-            chaos::identity::keys(source, Path::new("a.py"), Language::Python, &found.mutants)
-                .unwrap();
-        assert_eq!(keys.len(), found.mutants.len());
-    }
+    does_not_overflow(&nested);
+}
+
+#[test]
+fn the_deepest_nesting_of_f_strings_does_not_overflow() {
+    let nested = format!("x = {}1{}\n", "f\"{".repeat(95), "}\"".repeat(95));
+    does_not_overflow(&nested);
 }
 
 #[test]
