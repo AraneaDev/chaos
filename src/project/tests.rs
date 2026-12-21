@@ -1002,7 +1002,7 @@ fn a_missing_python3_on_the_path_does_not_refuse_a_project_with_its_own() {
         Duration::from_secs(20),
     ));
     assert!(text.contains("a.py"), "{text}");
-    assert!(text.contains("Python 3.11 or newer"), "{text}");
+    assert!(text.contains("Python 3.11 to 3.15"), "{text}");
     assert!(text.contains(".venv"), "{text}");
 }
 

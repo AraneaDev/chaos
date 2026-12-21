@@ -14,11 +14,11 @@ cargo build --release
 
 The binary is `target/release/chaos`. The examples below type `chaos`, so put it on your path, for example with `cargo install --locked --path .`. An MCP client starts it by that name too, unless you give it the full path.
 
-Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScript and JavaScript with vitest 4 or 5 or jest 30 on Node 22 or newer. Other versions are refused with a message. I have never run it on a real Mac yet.
+Chaos supports Linux and macOS, Python 3.11 to 3.15 with pytest 9, and TypeScript and JavaScript with vitest 4 or 5 or jest 30 on Node 22 or newer. Other versions are refused with a message. I have never run it on a real Mac yet.
 
 ## What this machine supports
 
-Each time Chaos starts, every command and once when `chaos mcp` starts, it checks which languages this machine can run. Python needs the first `python3` on your path to be 3.11 or newer. TypeScript and JavaScript need Node 22 or newer: the one that `node` in your own settings file names, else the first on your path outside any `node_modules`. Each is asked `--version` once, which takes well under a second, and nothing is kept for the next start, so a Node you install later is simply found.
+Each time Chaos starts, every command and once when `chaos mcp` starts, it checks which languages this machine can run. Python needs the first `python3` on your path to be 3.11 to 3.15: an older or a newer one counts as off. TypeScript and JavaScript need Node 22 or newer: the one that `node` in your own settings file names, else the first on your path outside any `node_modules`. Each is asked `--version` once, which takes well under a second, and nothing is kept for the next start, so a Node you install later is simply found.
 
 ```text
 chaos check [<folder>] [--json]

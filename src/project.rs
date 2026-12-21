@@ -92,7 +92,18 @@ fn is_declaration(path: &Path) -> bool {
         .is_some_and(|stem| Path::new(stem).extension().is_some_and(|ext| ext == "d"))
 }
 
-const SUPPORTED: &str = "Chaos supports Python 3.11 to 3.15 and pytest 9";
+/// The Pythons that Chaos runs with, as (major, minor), both ends included. The host check
+/// and `probe` both go by these, so they cannot tell different stories.
+pub(crate) const PYTHON_OLDEST: (u32, u32) = (3, 11);
+pub(crate) const PYTHON_NEWEST: (u32, u32) = (3, 15);
+/// The same as text for messages. A test holds them to the numbers.
+pub(crate) const PYTHON_OLDEST_TEXT: &str = "3.11";
+pub(crate) const PYTHON_RANGE_TEXT: &str = "3.11 to 3.15";
+
+/// Whether Chaos runs with this Python.
+pub(crate) fn python_supported(version: (u32, u32)) -> bool {
+    (PYTHON_OLDEST..=PYTHON_NEWEST).contains(&version)
+}
 const SUPPORTED_RUNNERS: &str = "Chaos supports vitest 4 and 5, and jest 30";
 
 /// Everything that can stop an audit before it starts. The messages are for the person
@@ -175,11 +186,11 @@ pub enum SetupError {
     InterpreterTimeout { program: PathBuf, seconds: u64 },
     #[error("The interpreter {} failed when asked for its versions: {detail}", .program.display())]
     InterpreterFailed { program: PathBuf, detail: String },
-    #[error("pytest is not installed for the interpreter {}. {SUPPORTED}.", .python.display())]
+    #[error("pytest is not installed for the interpreter {}. Chaos supports Python {PYTHON_RANGE_TEXT} and pytest 9.", .python.display())]
     NoPytest { python: PathBuf },
-    #[error("The interpreter {} has pytest {found}, which is not supported. {SUPPORTED}.", .python.display())]
+    #[error("The interpreter {} has pytest {found}, which is not supported. Chaos supports Python {PYTHON_RANGE_TEXT} and pytest 9.", .python.display())]
     UnsupportedPytest { python: PathBuf, found: String },
-    #[error("The interpreter {} is Python {found}, which is not supported. {SUPPORTED}.", .python.display())]
+    #[error("The interpreter {} is Python {found}, which is not supported. Chaos supports Python {PYTHON_RANGE_TEXT} and pytest 9.", .python.display())]
     UnsupportedPython { python: PathBuf, found: String },
     #[error("The interpreter {} answered with too much output.", .python.display())]
     TooMuchOutput { python: PathBuf },
@@ -1025,7 +1036,7 @@ fn probe(python: &Path, timeout: Duration) -> Result<Probe, SetupError> {
         .and_then(|line| line.split_once(' '))
         .and_then(|(major, minor)| Some((major.parse::<u8>().ok()?, minor.parse::<u8>().ok()?)));
     if let Some((major, minor)) = version
-        && (major != 3 || !(11..=15).contains(&minor))
+        && !python_supported((major.into(), minor.into()))
     {
         return Err(unsupported(format!("{major}.{minor}")));
     }

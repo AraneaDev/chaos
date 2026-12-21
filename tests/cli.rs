@@ -3295,7 +3295,7 @@ fn check_without_interpreters_says_what_is_missing() {
     // Missing languages are no failure of the check itself.
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("Python: off"), "{out}");
-    assert!(out.contains("Python 3.11 or newer"), "{out}");
+    assert!(out.contains("Python 3.11 to 3.15"), "{out}");
     assert!(out.contains("TypeScript and JavaScript: off"), "{out}");
     assert!(out.contains("Node 22 or newer"), "{out}");
 }
@@ -3342,5 +3342,38 @@ fn a_language_turned_off_in_the_user_file_is_refused() {
     assert!(
         err.contains("`languages_off` cannot be set in a project"),
         "{err}"
+    );
+}
+
+#[test]
+fn check_counts_a_python_newer_than_supported_as_off() {
+    let project = Project::priced();
+    let path = path_without_interpreters(&project);
+    let python3 = project.base().join("nobin/python3");
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_python.sh");
+    std::os::unix::fs::symlink(script, &python3).unwrap();
+    // The script prints its answer with `cat`, which this path does not have otherwise.
+    let cat = ["/bin/cat", "/usr/bin/cat"]
+        .into_iter()
+        .find(|cat| std::path::Path::new(cat).is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(cat, project.base().join("nobin/cat")).unwrap();
+    fs::write(
+        project.base().join("nobin/python3.answer"),
+        "Python 3.16.0\n",
+    )
+    .unwrap();
+    let (code, out, err) = run_with_path(&project, &path, &["check", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let python = &report["languages"][0];
+    assert_eq!(python["language"], "python", "{report}");
+    assert_eq!(python["on"], false, "{report}");
+    assert_eq!(python["off"], "too_new", "{report}");
+    assert_eq!(python["version"], "3.16.0", "{report}");
+    assert!(
+        python["why"].as_str().unwrap().contains("3.11 to 3.15"),
+        "{report}"
     );
 }

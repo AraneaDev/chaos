@@ -132,7 +132,10 @@ pub struct Above {
     pub notes: Vec<String>,
 }
 
-const OLDEST_NODE: u32 = 22;
+/// The oldest Node that Chaos runs with. There is no newest. The host check goes by it too.
+pub(crate) const OLDEST_NODE: u32 = 22;
+/// The same as text for messages. A test holds it to the number.
+pub(crate) const OLDEST_NODE_TEXT: &str = "22";
 
 /// Where Node can come from, replaceable in tests.
 #[derive(Debug, Clone, Default)]

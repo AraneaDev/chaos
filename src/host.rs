@@ -6,18 +6,19 @@
 //! project, in `project::open_project` and `typescript::runner`.
 
 use crate::config::{UserSettings, load_settings, load_user_node, user_config_path};
-use crate::project::{Language, SetupError, ask, language_off, locate_folder, open_project};
-use crate::typescript::runner::{can_run, find_runner, node_on_path};
+use crate::project::{
+    Language, PYTHON_NEWEST, PYTHON_OLDEST, PYTHON_OLDEST_TEXT, PYTHON_RANGE_TEXT, SetupError, ask,
+    language_off, locate_folder, open_project,
+};
+use crate::typescript::runner::{
+    OLDEST_NODE, OLDEST_NODE_TEXT, can_run, find_runner, node_on_path,
+};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-
-/// The oldest of each that Chaos runs with, as the README says.
-const PYTHON_NEEDS: (u32, u32) = (3, 11);
-const NODE_NEEDS: u32 = 22;
 
 /// What this machine can run, one entry per language. Empty when it was not checked.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -43,6 +44,11 @@ pub enum Off {
     Setting,
     /// No interpreter on the path, or none where the `node` setting points.
     Missing,
+    /// Newer than Chaos supports: `supports` names the versions it does.
+    TooNew {
+        found: String,
+        supports: &'static str,
+    },
     TooOld {
         found: String,
         needs: &'static str,
@@ -116,14 +122,22 @@ fn check_typescript(user: &UserSettings, env: &Env) -> LanguageCheck {
 
 /// `3.12.0+` is 3.12: whatever follows the digits of a part is left out.
 fn python_needs(version: &str) -> Option<Option<Off>> {
-    let (major, minor) = major_minor(version)?;
-    let old = (major, minor) < PYTHON_NEEDS;
-    Some(old.then(|| too_old(version, "3.11")))
+    let found = major_minor(version)?;
+    Some(if found < PYTHON_OLDEST {
+        Some(too_old(version, PYTHON_OLDEST_TEXT))
+    } else if found > PYTHON_NEWEST {
+        Some(Off::TooNew {
+            found: version.to_string(),
+            supports: PYTHON_RANGE_TEXT,
+        })
+    } else {
+        None
+    })
 }
 
 fn node_needs(version: &str) -> Option<Option<Off>> {
     let (major, _) = major_minor(version)?;
-    Some((major < NODE_NEEDS).then(|| too_old(version, "22")))
+    Some((major < OLDEST_NODE).then(|| too_old(version, OLDEST_NODE_TEXT)))
 }
 
 fn too_old(found: &str, needs: &'static str) -> Off {
@@ -256,31 +270,40 @@ impl Off {
                 language.key()
             ),
             (Off::Missing, Language::Python) => format!(
-                "no `python3` was found on your path. Install Python 3.11 or newer. A project with an interpreter of its own (a .venv or venv folder, an active virtual environment, or `python` in chaos.toml) is still audited with that one. {LOOKS_AGAIN}"
+                "no `python3` was found on your path. Install Python {PYTHON_RANGE_TEXT}. A project with an interpreter of its own (a .venv or venv folder, an active virtual environment, or `python` in chaos.toml) is still audited with that one. {LOOKS_AGAIN}"
             ),
             (Off::Missing, Language::TypeScript) => match program {
                 Some(node) => format!(
-                    "`node` in your own settings file ({file}) names {}, which is not a program that can run. Set `node` to the path of Node 22 or newer. {LOOKS_AGAIN}",
+                    "`node` in your own settings file ({file}) names {}, which is not a program that can run. Set `node` to the path of Node {OLDEST_NODE_TEXT} or newer. {LOOKS_AGAIN}",
                     node.display()
                 ),
                 None => format!(
-                    "Node was not found on your path. Install Node 22 or newer, or set `node` to its path in your own settings file ({file}). {LOOKS_AGAIN}"
+                    "Node was not found on your path. Install Node {OLDEST_NODE_TEXT} or newer, or set `node` to its path in your own settings file ({file}). {LOOKS_AGAIN}"
                 ),
             },
+            (Off::TooNew { found, supports }, Language::Python) => format!(
+                "{} is Python {found}, which is newer than Chaos supports: Python {supports}. Put a supported `python3` first on your path, or give the project an interpreter of its own (a .venv or venv folder, or `python` in chaos.toml). {LOOKS_AGAIN}",
+                shown(program)
+            ),
+            // Node has no newest version, so this is not found today.
+            (Off::TooNew { found, supports }, Language::TypeScript) => format!(
+                "{} is Node {found}, which is newer than Chaos supports: Node {supports}. Set `node` to the path of a supported one in your own settings file ({file}). {LOOKS_AGAIN}",
+                shown(program)
+            ),
             (Off::TooOld { found, .. }, Language::Python) => format!(
-                "{} is Python {found}, and Chaos needs Python 3.11 or newer. Put a newer `python3` first on your path, or give the project an interpreter of its own. {LOOKS_AGAIN}",
+                "{} is Python {found}, and Chaos supports Python {PYTHON_RANGE_TEXT}. Put a newer `python3` first on your path, or give the project an interpreter of its own. {LOOKS_AGAIN}",
                 shown(program)
             ),
             (Off::TooOld { found, .. }, Language::TypeScript) => format!(
-                "{} is Node {found}, and Chaos needs Node 22 or newer. Put a newer one first on your path, or set `node` to its path in your own settings file ({file}). {LOOKS_AGAIN}",
+                "{} is Node {found}, and Chaos needs Node {OLDEST_NODE_TEXT} or newer. Put a newer one first on your path, or set `node` to its path in your own settings file ({file}). {LOOKS_AGAIN}",
                 shown(program)
             ),
             (Off::Unreadable(detail), Language::Python) => format!(
-                "`{} --version` gave no version that Chaos can read ({detail}). Chaos needs Python 3.11 or newer as `python3` on your path. {LOOKS_AGAIN}",
+                "`{} --version` gave no version that Chaos can read ({detail}). Chaos supports Python {PYTHON_RANGE_TEXT} as `python3` on your path. {LOOKS_AGAIN}",
                 shown(program)
             ),
             (Off::Unreadable(detail), Language::TypeScript) => format!(
-                "`{} --version` gave no version that Chaos can read ({detail}). Chaos needs Node 22 or newer, on your path or as `node` in your own settings file ({file}). {LOOKS_AGAIN}",
+                "`{} --version` gave no version that Chaos can read ({detail}). Chaos needs Node {OLDEST_NODE_TEXT} or newer, on your path or as `node` in your own settings file ({file}). {LOOKS_AGAIN}",
                 shown(program)
             ),
         }
@@ -291,6 +314,7 @@ impl Off {
             Off::Setting => "setting",
             Off::Missing => "missing",
             Off::TooOld { .. } => "too_old",
+            Off::TooNew { .. } => "too_new",
             Off::Unreadable(_) => "unreadable",
         }
     }
@@ -342,7 +366,7 @@ pub struct LanguageReport {
     /// The interpreter that was asked.
     pub program: Option<String>,
     pub version: Option<String>,
-    /// `setting`, `missing`, `too_old` or `unreadable`, when it is off.
+    /// `setting`, `missing`, `too_old`, `too_new` or `unreadable`, when it is off.
     pub off: Option<String>,
     /// Why it is off and what to do, when it is off.
     pub why: Option<String>,

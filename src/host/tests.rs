@@ -278,7 +278,7 @@ fn each_reason_says_what_to_do() {
     let machine = Machine::new();
     let host = check(&user(), &machine.env());
     let python = of(&host, Language::Python).why().unwrap();
-    assert!(python.contains("Python 3.11 or newer"), "{python}");
+    assert!(python.contains("Python 3.11 to 3.15"), "{python}");
     let node = of(&host, Language::TypeScript).why().unwrap();
     assert!(node.contains("Node 22 or newer"), "{node}");
     assert!(node.contains("`node`"), "{node}");
@@ -318,4 +318,50 @@ fn json_lists_both_languages() {
     assert_eq!(languages[1]["on"], false);
     assert_eq!(languages[1]["off"], "missing");
     assert!(languages[1]["why"].as_str().unwrap().contains("Node 22"));
+}
+
+#[test]
+fn newer_than_chaos_supports_is_off() {
+    for (python, on) in [
+        ("Python 3.15.9\n", true),
+        ("Python 3.16.0\n", false),
+        ("Python 4.0.0\n", false),
+    ] {
+        let machine = Machine::new();
+        machine.program("bin", "python3", python);
+        let host = check(&user(), &machine.env());
+        let found = of(&host, Language::Python);
+        if on {
+            assert_eq!(found.off, None, "{python}: {found:?}");
+            continue;
+        }
+        let version = python.trim().trim_start_matches("Python ").to_string();
+        assert_eq!(
+            found.off,
+            Some(Off::TooNew {
+                found: version,
+                supports: "3.11 to 3.15"
+            }),
+            "{python}"
+        );
+        let why = found.why().unwrap();
+        assert!(why.contains("Python 3.11 to 3.15"), "{why}");
+        assert!(why.contains("`python`"), "{why}");
+        let json = serde_json::to_value(host.report()).unwrap();
+        assert_eq!(json["languages"][0]["off"], "too_new", "{json}");
+    }
+}
+
+/// The texts in the messages say what the numbers say.
+#[test]
+fn the_supported_versions_read_as_their_numbers() {
+    use crate::project::{PYTHON_NEWEST, PYTHON_OLDEST, PYTHON_OLDEST_TEXT, PYTHON_RANGE_TEXT};
+    use crate::typescript::runner::{OLDEST_NODE, OLDEST_NODE_TEXT};
+    let (oldest, newest) = (PYTHON_OLDEST, PYTHON_NEWEST);
+    assert_eq!(PYTHON_OLDEST_TEXT, format!("{}.{}", oldest.0, oldest.1));
+    assert_eq!(
+        PYTHON_RANGE_TEXT,
+        format!("{}.{} to {}.{}", oldest.0, oldest.1, newest.0, newest.1)
+    );
+    assert_eq!(OLDEST_NODE_TEXT, OLDEST_NODE.to_string());
 }
