@@ -262,7 +262,7 @@ Inputs that are left out come from the project's `chaos.toml`, else the defaults
 
 - Calls run one after the other. A call that waits for another one does not use up its `timeLimit` while it waits.
 - Progress is sent when the client asks for it with a progress token, at most four times a second.
-- Cancelling a call stops the tests and deletes the copy. So do SIGINT, SIGTERM and SIGHUP, and then the server exits. When the client closes stdin, the call that runs stops at once, without waiting for an answer that nobody would read, and the server exits once its tests have ended and its copy is gone.
+- Cancelling a call stops the tests and deletes the copy. So do SIGINT, SIGTERM and SIGHUP, and then the server exits. When the client closes stdin, the call that runs stops at once, without waiting for an answer that nobody would read, and the server exits once its tests have ended and its copy is gone. So a script that talks to the server keeps stdin open until it has every answer it waits for: piping in the requests and closing stdin stops the call before it answers.
 - stdout only carries MCP messages. Anything else goes to stderr.
 
 ## What is stored where
