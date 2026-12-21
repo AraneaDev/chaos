@@ -134,6 +134,7 @@ fn tests_and_packages_are_not_audited() {
         "web/setupTests.ts",
         "noxfile.py",
         "docs/conf.py",
+        "jest.setup.js",
     ] {
         folder.write(rel, "x = 1\n");
     }
@@ -149,11 +150,78 @@ fn tests_and_packages_are_not_audited() {
     // Nothing is dropped without a word: what the filters skip is counted.
     let notes = notes.join("\n");
     assert!(
-        notes.contains("23 files skipped as tests, fixtures, configuration or generated code"),
+        notes.contains("24 files skipped as tests, fixtures, configuration or generated code"),
         "{notes}"
     );
     assert!(notes.contains("1 link"), "{notes}");
     assert!(notes.contains("not entered"), "{notes}");
+    // The folders are named, and the way back is told.
+    assert!(
+        notes.contains(
+            "Skipped folders: .hidden, env, fixtures, migrations, node_modules and 5 more."
+        ),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("Name a file or folder to audit it anyway."),
+        "{notes}"
+    );
+}
+
+#[test]
+fn naming_a_skipped_folder_or_file_audits_it() {
+    let folder = Folder::new();
+    folder.write("pyproject.toml", "");
+    for rel in [
+        "tests/helpers.py",
+        "tests/test_shop.py",
+        ".hidden/secret.py",
+        "fixtures/data.py",
+    ] {
+        folder.write(rel, "x = 1\n");
+    }
+    let found = |rel: &str| {
+        let stop = CancellationToken::new();
+        let paths = [folder.root.join(rel)];
+        let found = sources(&paths, None, &folder.user(), &stop).unwrap();
+        let mut names: Vec<String> = (found.planned.iter())
+            .map(|planned| shown_below(&planned.file, &folder.root))
+            .collect();
+        names.sort();
+        let failed: Vec<String> = found.failed.iter().map(|(e, _)| e.to_string()).collect();
+        (names, failed)
+    };
+    // Below a named folder only the parts below it count. A test stays a test by its name.
+    assert_eq!(found("tests").0, ["tests/helpers.py"]);
+    assert_eq!(found(".hidden").0, [".hidden/secret.py"]);
+    // A named file is taken as it is.
+    assert_eq!(found("fixtures/data.py").0, ["fixtures/data.py"]);
+    // And then an audit judges it, as `chaos audit` would: a test file is refused, with a word.
+    let (names, failed) = found("tests/test_shop.py");
+    assert!(names.is_empty());
+    assert!(failed[0].contains("is a test file"), "{failed:?}");
+}
+
+#[test]
+fn the_values_of_triage_progress_strictly_increase() {
+    let seen = Mutex::new(Vec::new());
+    let on = |progress| seen.lock().unwrap().push(progress);
+    let tracker = Tracker::new(&[2, 3], &on);
+    tracker.start(0);
+    tracker.audit(Progress { done: 1, total: 2 });
+    tracker.audit(Progress { done: 2, total: 2 });
+    // The next file starts where the first ended.
+    tracker.start(1);
+    tracker.audit(Progress { done: 3, total: 3 });
+    tracker.finish();
+    let seen = seen.into_inner().unwrap();
+    let values: Vec<usize> = seen.iter().map(ProgressText::value).collect();
+    for pair in values.windows(2) {
+        assert!(pair[1] > pair[0], "{values:?}");
+    }
+    let last = seen.last().unwrap();
+    assert_eq!(last.value(), last.limit(), "{seen:?}");
+    assert_eq!(last.text(), "file 2 of 2, 5 of 5 mutants done");
 }
 
 #[test]
@@ -298,9 +366,14 @@ fn the_time_is_shared() {
     assert_eq!(share(s(55), 2, s(900)), Some(Duration::from_millis(27_500)));
     // Never more than the project allows for one audit.
     assert_eq!(share(s(3600), 2, s(900)), Some(s(900)));
-    // Less than 10 seconds for each file left is no share: the rest is not run.
-    assert_eq!(share(s(19), 2, s(900)), None);
+    // At least 10 seconds while that much is left, so a short limit still audits files.
+    assert_eq!(share(s(35), 4, s(900)), Some(s(10)));
+    assert_eq!(share(s(19), 2, s(900)), Some(s(10)));
     assert_eq!(share(s(10), 1, s(900)), Some(s(10)));
+    // Never more than the project allows, also then.
+    assert_eq!(share(s(35), 4, s(5)), Some(s(5)));
+    // Less than 10 seconds left is no share: the rest is not run.
+    assert_eq!(share(s(9), 1, s(900)), None);
 }
 
 #[test]

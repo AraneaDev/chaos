@@ -3038,18 +3038,21 @@ fn a_project_error_after_the_first_file_keeps_the_rows() {
 }
 
 #[test]
-fn files_without_ten_seconds_each_are_not_run() {
+fn a_short_time_limit_still_audits_the_files_it_has_time_for() {
     let project = Project::priced();
-    project.write("tax.py", TAX);
-    let (code, report, err) = triage_json(&project, &[".", "--time-limit", "15"]);
+    for name in ["a.py", "b.py", "c.py"] {
+        project.write(name, TAX);
+    }
+    // Under 10 seconds for each of the four, and enough for some of them at 10 seconds each.
+    let (code, report, err) = triage_json(&project, &[".", "--time-limit", "35"]);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(
-        report["not_run"],
-        serde_json::json!(["price.py", "tax.py"]),
-        "{report}"
-    );
+    assert!(!rows(&report).is_empty(), "{report}");
+    // Less than 10 seconds in all: nothing runs, and the text says why.
+    let (code, report, err) = triage_json(&project, &[".", "--time-limit", "5"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(report["not_run"].as_array().unwrap().len(), 4, "{report}");
     assert_eq!(report["partial"], true, "{report}");
-    let (_, out, _) = run(&project, &["triage", ".", "--time-limit", "15"]);
+    let (_, out, _) = run(&project, &["triage", ".", "--time-limit", "5"]);
     assert!(out.contains("as the time was up"), "{out}");
     assert_eq!(project.sandboxes(), 0);
 }

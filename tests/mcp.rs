@@ -1282,8 +1282,8 @@ async fn triage_returns_text_and_structured_data_and_its_progress_never_goes_bac
     let notices = server.notices.0.lock().unwrap();
     let mut last = -1.0;
     for notice in notices.iter() {
-        // The same number again when only the file changes, never less.
-        assert!(notice.progress >= last, "progress went back");
+        // Strictly higher each time, as MCP asks, also when only the file changes.
+        assert!(notice.progress > last, "progress did not grow");
         last = notice.progress;
         assert!(notice.total.is_some_and(|t| t >= notice.progress));
     }

@@ -390,6 +390,13 @@ pub trait ProgressText: Copy + Send + Sync + 'static {
     fn done(&self) -> usize;
     fn total(&self) -> usize;
     fn text(&self) -> String;
+    /// The number a client is sent: it grows with every step, and reaches `limit` at the end.
+    fn value(&self) -> usize {
+        self.done()
+    }
+    fn limit(&self) -> usize {
+        self.total()
+    }
 }
 
 impl ProgressText for Progress {

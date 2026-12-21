@@ -497,9 +497,10 @@ fn failure(message: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message)])
 }
 
-/// Whether `progress` says something that the last message sent did not.
-fn is_news(last: Option<&str>, progress: &impl ProgressText) -> bool {
-    progress.total() > 0 && last != Some(progress.text().as_str())
+/// Whether `progress` is worth a message: its value must be higher than the last one sent, as
+/// MCP asks.
+fn is_news(last: Option<usize>, progress: &impl ProgressText) -> bool {
+    progress.total() > 0 && last.is_none_or(|last| progress.value() > last)
 }
 
 /// Sends the latest progress to the client, at most once per `PROGRESS_INTERVAL`. The audit
@@ -518,11 +519,11 @@ fn forward_progress<P: ProgressText>(
                 let Some(progress) = *latest.borrow() else {
                     return;
                 };
-                if is_news(last_sent.as_deref(), &progress) {
-                    last_sent = Some(progress.text());
+                if is_news(last_sent, &progress) {
+                    last_sent = Some(progress.value());
                     let notice =
-                        ProgressNotificationParam::new(token.clone(), progress.done() as f64)
-                            .with_total(progress.total() as f64)
+                        ProgressNotificationParam::new(token.clone(), progress.value() as f64)
+                            .with_total(progress.limit() as f64)
                             .with_message(progress.text());
                     // A client that stopped listening is the connection's business.
                     let _ = peer.notify_progress(notice).await;
@@ -652,7 +653,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn progress_is_sent_when_its_text_changes() {
+    fn progress_is_sent_when_its_value_grows() {
         use crate::triage::TriageProgress;
         let first = TriageProgress {
             file: 1,
@@ -660,12 +661,17 @@ mod tests {
             done: 3,
             total: 5,
         };
+        // The next file starts with the same number done, and still a higher value.
         let next = TriageProgress { file: 2, ..first };
         assert!(is_news(None, &first));
-        assert!(!is_news(Some(&first.text()), &first));
-        // The next file starts with the same number done.
-        assert!(is_news(Some(&first.text()), &next));
+        assert!(!is_news(Some(first.value()), &first));
+        assert!(next.value() > first.value());
+        assert!(is_news(Some(first.value()), &next));
+        assert!(!is_news(Some(next.value()), &first));
         assert!(!is_news(None, &TriageProgress { total: 0, ..first }));
+        // An audit counts its mutants.
+        let audit = Progress { done: 4, total: 9 };
+        assert_eq!((audit.value(), audit.limit()), (4, 9));
     }
 
     #[tokio::test]

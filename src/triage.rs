@@ -293,6 +293,15 @@ impl ProgressText for TriageProgress {
             self.file, self.files, self.done, self.total
         )
     }
+
+    /// One more for each file started, so that the start of the next file is a step too.
+    fn value(&self) -> usize {
+        self.done + self.file.saturating_sub(1)
+    }
+
+    fn limit(&self) -> usize {
+        self.total + self.files.saturating_sub(1)
+    }
 }
 
 /// The most files to audit, as the command line and the MCP tool both take it.
@@ -623,10 +632,13 @@ struct Skipped {
     folders: usize,
     /// Folders that could not be listed, with the reason.
     unlisted: Vec<String>,
+    /// The folders that were skipped whole, or by their names.
+    names: BTreeSet<PathBuf>,
 }
 
 impl Skipped {
-    fn notes(&self) -> Vec<String> {
+    /// `folders` are those that were searched, so that a skipped one is named below them.
+    fn notes(&self, folders: &[PathBuf]) -> Vec<String> {
         let count = |n: usize, one: &str, more: &str| match n {
             0 => None,
             1 => Some(format!("1 {one}")),
@@ -656,7 +668,22 @@ impl Skipped {
         .collect();
         let mut notes = self.unlisted.clone();
         if !parts.is_empty() {
-            notes.insert(0, format!("Not audited: {}.", parts.join("; ")));
+            let mut note = format!("Not audited: {}.", parts.join("; "));
+            if !self.names.is_empty() {
+                let shown = |name: &PathBuf| {
+                    let below = folders.iter().find_map(|f| name.strip_prefix(f).ok());
+                    below.unwrap_or(name).display().to_string()
+                };
+                let named: Vec<String> = self.names.iter().take(5).map(shown).collect();
+                let _ = write!(note, " Skipped folders: {}", named.join(", "));
+                let more = self.names.len().saturating_sub(5);
+                if more > 0 {
+                    let _ = write!(note, " and {more} more");
+                }
+                note.push('.');
+            }
+            note.push_str(" Name a file or folder to audit it anyway.");
+            notes.insert(0, note);
         }
         notes
     }
@@ -687,7 +714,11 @@ fn sources(
                 None => files_below(&real, &boundary, &mut skipped, stop),
             };
             for file in files {
-                match kind_of(&file, &real) {
+                let kind = kind_of(&file, &real);
+                if matches!(kind, Kind::ByName | Kind::Hidden) {
+                    skipped.names.extend(skipping_folder(&file, &real));
+                }
+                match kind {
                     Kind::Source => {
                         walked.insert(file);
                     }
@@ -758,7 +789,7 @@ fn sources(
             limit: of_project.time_limit,
         });
     }
-    found.notes = skipped.notes();
+    found.notes = skipped.notes(&folders);
     if stop.is_cancelled() {
         found.stopped = true;
         found.notes.push(
@@ -857,6 +888,7 @@ fn walk(folder: &Path, files: &mut Vec<PathBuf>, skipped: &mut Skipped, stop: &C
         if kind.is_dir() {
             if hidden || rules.skips(Path::new(&name), &path, true) {
                 skipped.folders += 1;
+                skipped.names.insert(path.clone());
             } else if fs::symlink_metadata(path.join(".git")).is_ok() {
                 listed(&path, &path, files, skipped, stop);
             } else {
@@ -896,6 +928,20 @@ enum Kind {
 /// Whether a file found below `folder` can be source code: a regular file of a language Chaos
 /// reads, no test, test double or fixture, nothing hidden, not the configuration of a tool and not
 /// generated.
+/// The first folder below `folder` that a filter skips by its name, on the way to `file`.
+fn skipping_folder(file: &Path, folder: &Path) -> Option<PathBuf> {
+    let rel = file.strip_prefix(folder).ok()?;
+    let mut place = folder.to_path_buf();
+    for part in rel.parent()?.iter() {
+        place.push(part);
+        let hidden = part.as_encoded_bytes().starts_with(b".");
+        if hidden || NOT_SOURCE_FOLDERS.iter().any(|name| part == *name) {
+            return Some(place);
+        }
+    }
+    None
+}
+
 fn kind_of(file: &Path, folder: &Path) -> Kind {
     let (Ok(rel), Some(language)) = (file.strip_prefix(folder), Language::of(file)) else {
         return Kind::NoSource;
@@ -932,6 +978,7 @@ fn kind_of(file: &Path, folder: &Path) -> Kind {
                 .iter()
                 .any(|end| stem.ends_with(end))
                 || stem.starts_with("vitest.setup")
+                || stem.starts_with("jest.setup")
                 || stem == "setupTests"
         }
     };
@@ -1002,11 +1049,12 @@ fn told_once(failures: Vec<(String, String)>) -> Vec<FailedFile> {
 /// one audit.
 fn share(left: Duration, files_left: usize, project_limit: Duration) -> Option<Duration> {
     let files = u32::try_from(files_left.max(1)).unwrap_or(u32::MAX);
-    let even = left / files;
-    (even >= MIN_SHARE).then(|| even.min(project_limit))
+    let even = (left / files).max(MIN_SHARE);
+    (left >= MIN_SHARE).then(|| even.min(project_limit))
 }
 
-/// Less than this for each file left, and an audit is mostly its setup: the rest is not run.
+/// Each file gets at least this, while it is left: less, and an audit is mostly its setup. With
+/// less left, the rest is not run.
 const MIN_SHARE: Duration = Duration::from_secs(10);
 
 /// Turns the progress of each audit into that of the whole triage. `done` never goes back:
