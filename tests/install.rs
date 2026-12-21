@@ -1,0 +1,764 @@
+//! `install.sh`, run the way a new user runs it, against a release on a local HTTP server signed
+//! with the throwaway key in `tests/fixtures/release/install`. Every run gets its own HOME,
+//! XDG_CONFIG_HOME and TMPDIR, a PATH with no `claude` on it and a fake `sudo` that records being
+//! called. The asset served is a stand-in script that records how it was called. No test leaves
+//! the loopback address.
+
+use chaos::release::asset_name;
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+const FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/release/install"
+);
+const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh");
+const ASSET: &str = "chaos-x86_64-linux";
+const KEY_LINE: &str = "RELEASE_KEY=\"\"";
+
+fn fixture(name: &str) -> Vec<u8> {
+    fs::read(Path::new(FIXTURES).join(name)).unwrap()
+}
+
+fn fixture_text(name: &str) -> String {
+    String::from_utf8(fixture(name)).unwrap()
+}
+
+/// The test public key, as the release script puts it into `install.sh`: the second line of
+/// the key file.
+fn test_key() -> String {
+    fixture_text("install.pub")
+        .lines()
+        .nth(1)
+        .unwrap()
+        .to_string()
+}
+
+/// A tiny HTTP/1.1 server on 127.0.0.1 that answers one request per connection from a fixed
+/// table, and records every path it was asked for.
+struct Server {
+    port: u16,
+    hits: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    fn start(routes: HashMap<String, Vec<u8>>) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&hits);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buffer[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&request);
+                let path = text.split(' ').nth(1).unwrap_or("").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let reply = match routes.get(&path) {
+                    Some(body) => {
+                        let mut out = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(body);
+                        out
+                    }
+                    None => {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    }
+                };
+                let _ = stream.write_all(&reply);
+            }
+        });
+        Server { port, hits }
+    }
+
+    /// The fixture release under `/r`, with `changes` laid over it. An empty body for a name
+    /// takes that file away.
+    fn release(changes: &[(&str, Vec<u8>)]) -> Server {
+        let mut routes = HashMap::new();
+        for name in ["SHA256SUMS", "SHA256SUMS.minisig", ASSET] {
+            routes.insert(format!("/r/{name}"), fixture(name));
+        }
+        for (name, body) in changes {
+            if body.is_empty() {
+                routes.remove(&format!("/r/{name}"));
+            } else {
+                routes.insert(format!("/r/{name}"), body.clone());
+            }
+        }
+        Server::start(routes)
+    }
+
+    fn base(&self) -> String {
+        format!("http://127.0.0.1:{}/r", self.port)
+    }
+
+    fn hits(&self) -> Vec<String> {
+        self.hits.lock().unwrap().clone()
+    }
+}
+
+/// A HOME, a config folder, a TMPDIR and a folder of fake tools, all in one temporary folder.
+struct Sandbox {
+    root: tempfile::TempDir,
+}
+
+struct Run {
+    status: bool,
+    text: String,
+}
+
+impl Sandbox {
+    fn new() -> Sandbox {
+        let root = tempfile::tempdir().unwrap();
+        for sub in ["home/.config", "tmp", "fake"] {
+            fs::create_dir_all(root.path().join(sub)).unwrap();
+        }
+        let sandbox = Sandbox { root };
+        let marker = sandbox.root.path().join("sudo-was-called");
+        sandbox.fake(
+            "sudo",
+            &format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n", marker.display()),
+        );
+        sandbox
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.path().join("home")
+    }
+
+    fn fakes(&self) -> PathBuf {
+        self.root.path().join("fake")
+    }
+
+    /// The default install folder, `~/.local/bin`.
+    fn dir(&self) -> PathBuf {
+        self.home().join(".local/bin")
+    }
+
+    fn log(&self) -> Vec<String> {
+        fs::read_to_string(self.root.path().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn fake(&self, name: &str, body: &str) {
+        let path = self.fakes().join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A copy of `install.sh` with `key` in its key line, as the release script makes it.
+    fn script(&self, key: &str) -> PathBuf {
+        let text = fs::read_to_string(SCRIPT).unwrap();
+        assert_eq!(text.matches(KEY_LINE).count(), 1, "one empty key line");
+        let path = self.root.path().join("install.sh");
+        fs::write(
+            &path,
+            text.replacen(KEY_LINE, &format!("RELEASE_KEY=\"{key}\""), 1),
+        )
+        .unwrap();
+        path
+    }
+
+    fn default_path(&self) -> String {
+        format!("{}:/usr/bin:/bin", self.fakes().display())
+    }
+
+    /// Runs `script` with `args`, in a new session where `setsid` is there so it has no
+    /// terminal, and checks what every run must leave: no call to sudo, an empty TMPDIR and
+    /// nothing but `chaos` in the install folder.
+    fn run(&self, script: &Path, base: &str, args: &[&str], path: &str) -> Run {
+        self.run_with(script, base, args, path, None)
+    }
+
+    fn run_with(
+        &self,
+        script: &Path,
+        base: &str,
+        args: &[&str],
+        path: &str,
+        stdin: Option<&[u8]>,
+    ) -> Run {
+        let shell = if Path::new("/usr/bin/dash").exists() {
+            "/usr/bin/dash"
+        } else {
+            "/bin/sh"
+        };
+        let mut command = if Path::new("/usr/bin/setsid").exists() {
+            let mut command = Command::new("/usr/bin/setsid");
+            command.arg("-w").arg(shell);
+            command
+        } else {
+            Command::new(shell)
+        };
+        match stdin {
+            Some(_) => {
+                command.arg("-s").arg("--");
+            }
+            None => {
+                command.arg(script);
+            }
+        }
+        command
+            .args(args)
+            .env_clear()
+            .env("HOME", self.home())
+            .env("XDG_CONFIG_HOME", self.home().join(".config"))
+            .env("TMPDIR", self.root.path().join("tmp"))
+            .env("PATH", path)
+            .env("CHAOS_STUB_LOG", self.root.path().join("calls"))
+            .env("CHAOS_RELEASE_URL", base)
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        if let Some(bytes) = stdin {
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+        }
+        let Output {
+            status,
+            stdout,
+            stderr,
+        } = child.wait_with_output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+        assert!(
+            !self.root.path().join("sudo-was-called").exists(),
+            "sudo was called:\n{text}"
+        );
+        let left: Vec<_> = fs::read_dir(self.root.path().join("tmp"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "TMPDIR not cleaned: {left:?}\n{text}");
+        if let Ok(entries) = fs::read_dir(self.dir()) {
+            let names: Vec<String> = entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                names.is_empty() || names == ["chaos"],
+                "stray files in the install folder: {names:?}\n{text}"
+            );
+        }
+        Run {
+            status: status.success(),
+            text,
+        }
+    }
+
+    fn placed(&self) -> bool {
+        self.dir().join("chaos").exists()
+    }
+}
+
+/// The signature file with line `number` (from 1) changed by `change`.
+fn signature_with(number: usize, change: impl Fn(&str) -> String) -> Vec<u8> {
+    let text = fixture_text("SHA256SUMS.minisig");
+    let lines: Vec<String> = text
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            if index + 1 == number {
+                change(line)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    format!("{}\n", lines.join("\n")).into_bytes()
+}
+
+/// `line` with the base64 character at `index` swapped for another valid one.
+fn swap_char(line: &str, index: usize, to: char) -> String {
+    let mut chars: Vec<char> = line.chars().collect();
+    assert_ne!(chars[index], to);
+    chars[index] = to;
+    chars.into_iter().collect()
+}
+
+/// Runs the signed script against a release with `changes`, and asserts it refused, placed
+/// nothing, ran nothing and said something containing `says`.
+fn refused(changes: &[(&str, Vec<u8>)], args: &[&str], says: &str) {
+    let sandbox = Sandbox::new();
+    let server = Server::release(changes);
+    let script = sandbox.script(&test_key());
+    let run = sandbox.run(&script, &server.base(), args, &sandbox.default_path());
+    assert!(!run.status, "it should have refused:\n{}", run.text);
+    assert!(!sandbox.placed(), "a binary was placed:\n{}", run.text);
+    assert!(sandbox.log().is_empty(), "chaos was run:\n{}", run.text);
+    assert!(
+        run.text.contains(says),
+        "expected {says:?} in:\n{}",
+        run.text
+    );
+}
+
+#[test]
+fn it_installs_to_local_bin_then_runs_check_and_setup_with_yes() {
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    let run = sandbox.run(&script, &server.base(), &["--yes"], &sandbox.default_path());
+    assert!(run.status, "{}", run.text);
+    let binary = sandbox.dir().join("chaos");
+    assert_eq!(fs::read(&binary).unwrap(), fixture(ASSET));
+    assert_eq!(
+        fs::metadata(&binary).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(sandbox.log(), ["check", "setup --yes"], "{}", run.text);
+    // Setup gives the PATH advice when it runs, so the installer does not repeat it.
+    assert!(!run.text.contains("export PATH"), "{}", run.text);
+    let asked: BTreeSet<String> = server.hits().into_iter().collect();
+    let want: BTreeSet<String> = ["SHA256SUMS", "SHA256SUMS.minisig", ASSET]
+        .iter()
+        .map(|name| format!("/r/{name}"))
+        .collect();
+    assert_eq!(asked, want);
+}
+
+#[test]
+fn a_code_folder_is_passed_on_to_setup() {
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    let run = sandbox.run(
+        &script,
+        &server.base(),
+        &["--yes", "--code-folder", "/some/code"],
+        &sandbox.default_path(),
+    );
+    assert!(run.status, "{}", run.text);
+    assert_eq!(
+        sandbox.log(),
+        ["check", "setup --yes --code-folder /some/code"]
+    );
+}
+
+#[test]
+fn without_a_terminal_or_yes_setup_is_left_for_later_with_the_command() {
+    if !Path::new("/usr/bin/setsid").exists() {
+        eprintln!("skipped: no setsid to take the terminal away");
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    let run = sandbox.run(&script, &server.base(), &[], &sandbox.default_path());
+    assert!(run.status, "{}", run.text);
+    assert_eq!(sandbox.log(), ["check"], "{}", run.text);
+    let later = format!("{} setup\n", sandbox.dir().join("chaos").display());
+    assert!(run.text.contains(&later), "{}", run.text);
+}
+
+#[test]
+fn the_command_left_for_later_keeps_the_code_folder() {
+    if !no_terminal() {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    let run = sandbox.run(
+        &script,
+        &server.base(),
+        &["--code-folder", "/some/code"],
+        &sandbox.default_path(),
+    );
+    assert!(run.status, "{}", run.text);
+    assert_eq!(sandbox.log(), ["check"]);
+    let later = format!(
+        "{} setup --code-folder \"/some/code\"",
+        sandbox.dir().join("chaos").display()
+    );
+    assert!(run.text.contains(&later), "{}", run.text);
+}
+
+#[test]
+fn it_works_piped_into_sh_as_curl_pipes_it() {
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    let bytes = fs::read(&script).unwrap();
+    let run = sandbox.run_with(
+        &script,
+        &server.base(),
+        &["--yes"],
+        &sandbox.default_path(),
+        Some(&bytes),
+    );
+    assert!(run.status, "{}", run.text);
+    assert_eq!(sandbox.log(), ["check", "setup --yes"]);
+}
+
+#[test]
+fn a_named_version_is_checked_against_the_signed_comment() {
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    let run = sandbox.run(
+        &script,
+        &server.base(),
+        &["--yes", "--version", "v3.0.0"],
+        &sandbox.default_path(),
+    );
+    assert!(run.status, "{}", run.text);
+    refused(&[], &["--yes", "--version", "v3.0.1"], "v3.0.1");
+}
+
+#[test]
+fn a_bad_signature_stops_before_anything_is_placed() {
+    // A character late in the second line sits in the signature bytes.
+    let bad = signature_with(2, |line| {
+        let index = line.len() - 10;
+        let to = if line.as_bytes()[index] == b'A' {
+            'B'
+        } else {
+            'A'
+        };
+        swap_char(line, index, to)
+    });
+    refused(&[("SHA256SUMS.minisig", bad)], &["--yes"], "signature");
+}
+
+#[test]
+fn a_changed_listing_fails_the_signature() {
+    let mut sums = fixture("SHA256SUMS");
+    sums.extend_from_slice(format!("{}  chaos-extra\n", "0".repeat(64)).as_bytes());
+    refused(&[("SHA256SUMS", sums)], &["--yes"], "signature");
+}
+
+#[test]
+fn a_tampered_trusted_comment_is_refused() {
+    let bad = signature_with(3, |_| "trusted comment: chaos v3.0.1".to_string());
+    refused(&[("SHA256SUMS.minisig", bad)], &["--yes"], "signature");
+}
+
+#[test]
+fn a_wrong_key_id_is_refused_even_with_a_valid_signature() {
+    // Characters 3 to 12 of the second line encode only key id bytes, which no signature
+    // covers, so the Ed25519 checks alone would still pass.
+    let bad = signature_with(2, |line| {
+        let to = if line.as_bytes()[5] == b'A' { 'B' } else { 'A' };
+        swap_char(line, 5, to)
+    });
+    refused(&[("SHA256SUMS.minisig", bad)], &["--yes"], "key id");
+}
+
+#[test]
+fn a_signature_by_another_key_is_refused() {
+    refused(
+        &[("SHA256SUMS.minisig", fixture("other.minisig"))],
+        &["--yes"],
+        "key id",
+    );
+}
+
+#[test]
+fn a_legacy_signature_is_refused() {
+    // `RU` starts `ED` (prehashed), `RW` starts `Ed` (legacy); the rest stays the same.
+    let legacy = signature_with(2, |line| swap_char(line, 1, 'W'));
+    refused(&[("SHA256SUMS.minisig", legacy)], &["--yes"], "legacy");
+}
+
+#[test]
+fn a_signed_comment_in_another_form_is_refused() {
+    refused(
+        &[("SHA256SUMS.minisig", fixture("odd.minisig"))],
+        &["--yes"],
+        "chaos v3.0.0-rc.1",
+    );
+}
+
+#[test]
+fn a_binary_that_does_not_match_its_checksum_is_refused() {
+    let mut asset = fixture(ASSET);
+    asset.extend_from_slice(b"echo tampered\n");
+    refused(&[(ASSET, asset)], &["--yes"], "checksum");
+}
+
+#[test]
+fn a_missing_file_is_named() {
+    refused(
+        &[("SHA256SUMS.minisig", Vec::new())],
+        &["--yes"],
+        "SHA256SUMS.minisig",
+    );
+}
+
+#[test]
+fn the_script_as_committed_has_no_key_and_refuses_every_download() {
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let run = sandbox.run(
+        Path::new(SCRIPT),
+        &server.base(),
+        &["--yes"],
+        &sandbox.default_path(),
+    );
+    assert!(!run.status, "{}", run.text);
+    assert!(run.text.contains("--from-source"), "{}", run.text);
+    assert!(
+        server.hits().is_empty(),
+        "it downloaded: {:?}",
+        server.hits()
+    );
+    assert!(!sandbox.placed());
+}
+
+/// A PATH of links to everything in /usr/bin but `openssl` and `sudo`, plus the fakes.
+fn path_without_openssl(sandbox: &Sandbox) -> String {
+    let tools = sandbox.root.path().join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    for entry in fs::read_dir("/usr/bin").unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if ["openssl", "minisign", "sudo", "claude"]
+            .iter()
+            .any(|skip| name == *skip)
+        {
+            continue;
+        }
+        std::os::unix::fs::symlink(entry.path(), tools.join(&name)).unwrap();
+    }
+    format!("{}:{}", sandbox.fakes().display(), tools.display())
+}
+
+#[test]
+fn with_neither_minisign_nor_openssl_it_refuses_and_names_from_source() {
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    let path = path_without_openssl(&sandbox);
+    let run = sandbox.run(&script, &server.base(), &["--yes"], &path);
+    assert!(!run.status, "{}", run.text);
+    assert!(run.text.contains("--from-source"), "{}", run.text);
+    assert!(run.text.contains("minisign"), "{}", run.text);
+    assert!(
+        server.hits().is_empty(),
+        "it downloaded: {:?}",
+        server.hits()
+    );
+    assert!(!sandbox.placed());
+}
+
+#[test]
+fn an_openssl_older_than_3_counts_as_none() {
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    sandbox.fake("openssl", "#!/bin/sh\necho 'OpenSSL 1.1.1w  11 Sep 2023'\n");
+    let run = sandbox.run(&script, &server.base(), &["--yes"], &sandbox.default_path());
+    assert!(!run.status, "{}", run.text);
+    assert!(run.text.contains("--from-source"), "{}", run.text);
+    assert!(server.hits().is_empty());
+}
+
+#[test]
+fn a_minisign_that_refuses_stops_the_install() {
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    sandbox.fake(
+        "minisign",
+        "#!/bin/sh\necho 'Signature verification failed' >&2\nexit 1\n",
+    );
+    let run = sandbox.run(&script, &server.base(), &["--yes"], &sandbox.default_path());
+    assert!(!run.status, "{}", run.text);
+    assert!(!sandbox.placed());
+    assert!(sandbox.log().is_empty());
+}
+
+#[test]
+fn with_minisign_the_trusted_comment_is_still_read_and_checked() {
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[("SHA256SUMS.minisig", fixture("odd.minisig"))]);
+    let script = sandbox.script(&test_key());
+    // A minisign that passes everything, so only the comment check can stop this.
+    sandbox.fake("minisign", "#!/bin/sh\nexit 0\n");
+    let run = sandbox.run(&script, &server.base(), &["--yes"], &sandbox.default_path());
+    assert!(!run.status, "{}", run.text);
+    assert!(run.text.contains("chaos v3.0.0-rc.1"), "{}", run.text);
+    assert!(!sandbox.placed());
+}
+
+#[test]
+fn an_unknown_platform_offers_from_source() {
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    sandbox.fake(
+        "uname",
+        "#!/bin/sh\ncase \"$1\" in -s) echo FreeBSD ;; -m) echo amd64 ;; esac\n",
+    );
+    let run = sandbox.run(&script, &server.base(), &["--yes"], &sandbox.default_path());
+    assert!(!run.status, "{}", run.text);
+    assert!(run.text.contains("FreeBSD"), "{}", run.text);
+    assert!(run.text.contains("--from-source"), "{}", run.text);
+    assert!(server.hits().is_empty());
+}
+
+#[test]
+fn from_source_without_cargo_says_how_to_get_rust() {
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    let run = sandbox.run(
+        &script,
+        &server.base(),
+        &["--from-source", "--yes"],
+        &sandbox.default_path(),
+    );
+    assert!(!run.status, "{}", run.text);
+    assert!(run.text.contains("https://rustup.rs"), "{}", run.text);
+    assert!(server.hits().is_empty());
+}
+
+/// The PATH advice is the installer's own only when it leaves setup for later, which it does
+/// with no terminal and no `--yes`: setup gives the same advice when it runs. A run with no
+/// terminal needs `setsid`.
+fn no_terminal() -> bool {
+    let there = Path::new("/usr/bin/setsid").exists();
+    if !there {
+        eprintln!("skipped: no setsid to take the terminal away");
+    }
+    there
+}
+
+#[test]
+fn a_folder_not_on_the_path_gets_the_line_to_add() {
+    if !no_terminal() {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    let run = sandbox.run(&script, &server.base(), &[], &sandbox.default_path());
+    assert!(run.status, "{}", run.text);
+    let line = format!("export PATH=\"{}:$PATH\"", sandbox.dir().display());
+    assert!(run.text.contains(&line), "{}", run.text);
+}
+
+#[test]
+fn a_chosen_folder_on_the_path_gets_no_line() {
+    if !no_terminal() {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    let dir = sandbox.dir();
+    let path = format!("{}:{}", dir.display(), sandbox.default_path());
+    let dir_text = dir.display().to_string();
+    let run = sandbox.run(&script, &server.base(), &["--dir", &dir_text], &path);
+    assert!(run.status, "{}", run.text);
+    assert!(!run.text.contains("export PATH"), "{}", run.text);
+    assert!(sandbox.placed());
+}
+
+#[test]
+fn another_chaos_earlier_on_the_path_is_named() {
+    if !no_terminal() {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    sandbox.fake("chaos", "#!/bin/sh\nexit 0\n");
+    let path = format!("{}:{}", sandbox.default_path(), sandbox.dir().display());
+    let run = sandbox.run(&script, &server.base(), &[], &path);
+    assert!(run.status, "{}", run.text);
+    let other = sandbox.fakes().join("chaos").display().to_string();
+    assert!(run.text.contains(&other), "{}", run.text);
+    assert!(!run.text.contains("export PATH"), "{}", run.text);
+}
+
+#[test]
+fn it_never_calls_sudo() {
+    // Every run above checks that the fake sudo was not called; this checks the text, so a
+    // path that no test reaches cannot call it either.
+    let text = fs::read_to_string(SCRIPT).unwrap();
+    assert!(!text.contains("sudo"), "install.sh mentions sudo");
+}
+
+#[test]
+fn shellcheck_finds_nothing() {
+    let Ok(output) = Command::new("shellcheck")
+        .args(["-s", "sh", SCRIPT])
+        .output()
+    else {
+        eprintln!("skipped: shellcheck is not installed");
+        return;
+    };
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn the_asset_names_in_the_script_match_the_release_module() {
+    let text = fs::read_to_string(SCRIPT).unwrap();
+    let mut patterns = BTreeSet::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some((cases, rest)) = line.split_once(") asset=") else {
+            continue;
+        };
+        let asset = rest.trim_end_matches(";;").trim();
+        if cases == "*" && asset == "\"\"" {
+            continue;
+        }
+        for case in cases.split('|').map(str::trim) {
+            let (os, arch) = case.split_once(':').unwrap();
+            let os = match os {
+                "Linux" => "linux",
+                "Darwin" => "macos",
+                other => panic!("unexpected system {other}"),
+            };
+            let arch = if arch == "arm64" { "aarch64" } else { arch };
+            assert_eq!(asset_name(os, arch), Some(asset), "{case}");
+            patterns.insert(case.to_string());
+        }
+    }
+    let want: BTreeSet<String> = [
+        "Linux:x86_64",
+        "Linux:aarch64",
+        "Linux:arm64",
+        "Darwin:arm64",
+        "Darwin:x86_64",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(patterns, want);
+    assert_eq!(text.matches("asset=chaos-").count(), 4);
+}

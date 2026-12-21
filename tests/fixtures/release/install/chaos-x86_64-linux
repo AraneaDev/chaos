@@ -1,0 +1,3 @@
+#!/bin/sh
+# A stand-in for chaos in tests/install.rs: it records each call and does nothing else.
+printf '%s\n' "$*" >> "${CHAOS_STUB_LOG:-/dev/null}"

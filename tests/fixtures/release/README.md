@@ -16,3 +16,10 @@ are committed. To change a fixture, make new keys and sign again the same way.
 same way. `update.pub` is the key, `chaos-x86_64-linux` the asset and `SHA256SUMS` lists it.
 `SHA256SUMS.minisig` signs that listing with the trusted comment `chaos v2.0.0`, and
 `odd.minisig` signs the same listing with `chaos v2.0.0-rc.1`, a version in a form Chaos refuses.
+
+`install/` is the release that `tests/install.rs` serves to `install.sh`, with its own throwaway
+key pair made the same way. `install.pub` is the key, and the tests put its second line into a
+copy of the script. `chaos-x86_64-linux` is a stand-in shell script that records how it was called.
+`SHA256SUMS.minisig` signs the listing with `chaos v3.0.0`, `odd.minisig` with `chaos v3.0.0-rc.1`,
+and `other.minisig` signs it with `chaos v3.0.0` under a second key whose public half was never
+kept, for a signature by a key the script does not trust.
