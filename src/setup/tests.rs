@@ -15,6 +15,7 @@ case "$1 $2" in
     if [ -f "$s/mcp-chaos" ]; then echo "MCP server chaos already exists in user config" >&2; exit 1; fi
     shift 2; printf '%s\n' "$*" > "$s/mcp-chaos"; echo "Added stdio MCP server chaos" ;;
   "mcp get")
+    if [ -f "$s/fail-get" ]; then echo "Error: the user config is locked" >&2; exit 1; fi
     if [ -f "$s/mcp-chaos" ]; then echo "chaos:"; echo "  Command: $(cat "$s/mcp-chaos")"
     else echo "No MCP server found with name: $3" >&2; exit 1; fi ;;
   "mcp remove")
@@ -951,6 +952,100 @@ fn an_entry_in_a_file_that_is_no_longer_valid_json_is_left() {
     let text = machine.uninstall(&mut Answers::All);
     assert_eq!(fs::read_to_string(machine.cursor()).unwrap(), broken);
     assert!(text.contains("not valid JSON"), "{text}");
+}
+
+/// Whether the record still holds a JSON step for `file`.
+fn record_has_json_step(machine: &Machine, file: &Path) -> bool {
+    machine
+        .record()
+        .is_some_and(|record| {
+            record
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::JsonEntry { file: f, .. } if f == file))
+        })
+}
+
+#[test]
+fn a_client_file_with_comments_keeps_the_step_and_the_binary() {
+    let machine = Machine::with_clients();
+    machine.setup(&mut Answers::All, None);
+    let broken = "{ // now with a comment\n  \"mcpServers\": {}\n}\n";
+    fs::write(machine.cursor(), broken).unwrap();
+    let text = machine.uninstall(&mut Answers::All);
+    assert_eq!(fs::read_to_string(machine.cursor()).unwrap(), broken);
+    assert!(text.contains("stays in the record"), "{text}");
+    assert!(record_has_json_step(&machine, &machine.cursor()), "{text}");
+    assert!(machine.ctx.binary.exists(), "{text}");
+}
+
+#[test]
+fn an_unreadable_client_file_keeps_the_step_and_the_binary() {
+    let machine = Machine::with_clients();
+    machine.setup(&mut Answers::All, None);
+    // A folder in the file's place cannot be read as a file.
+    fs::remove_file(machine.cursor()).unwrap();
+    fs::create_dir(machine.cursor()).unwrap();
+    let text = machine.uninstall(&mut Answers::All);
+    assert!(text.contains("cannot be read"), "{text}");
+    assert!(record_has_json_step(&machine, &machine.cursor()), "{text}");
+    assert!(machine.ctx.binary.exists(), "{text}");
+}
+
+#[test]
+fn an_entry_that_cannot_be_cut_out_keeps_the_step_and_the_binary() {
+    let machine = Machine::with_clients();
+    // A file that was there, so uninstall does not remove it as its own.
+    fs::write(machine.cursor(), "{\"theme\": \"dark\"}\n").unwrap();
+    machine.setup(&mut Answers::All, None);
+    let entry = serde_json::to_string(&entry(&machine.ctx.binary)).unwrap();
+    // The same key twice: taking one out leaves the other, so no cut gives the file back.
+    let twice = format!(
+        "{{\"theme\": \"dark\", \"mcpServers\": {{\"chaos\": {entry}, \"chaos\": {entry}}}}}\n"
+    );
+    fs::write(machine.cursor(), &twice).unwrap();
+    let text = machine.uninstall(&mut Answers::All);
+    assert_eq!(fs::read_to_string(machine.cursor()).unwrap(), twice);
+    assert!(text.contains("cannot be taken out"), "{text}");
+    assert!(record_has_json_step(&machine, &machine.cursor()), "{text}");
+    assert!(machine.ctx.binary.exists(), "{text}");
+}
+
+#[test]
+fn a_failing_claude_mcp_get_keeps_the_step_and_the_binary() {
+    let machine = Machine::with_clients();
+    let mut ask = scripted(&["n", "y", "n", "n", ""]);
+    machine.setup(&mut Answers::Ask(&mut ask), None);
+    fs::write(machine.ctx.home.join("fake-claude/fail-get"), "").unwrap();
+    let text = machine.uninstall(&mut Answers::All);
+    assert!(
+        !machine
+            .claude_changes()
+            .iter()
+            .any(|c| c.starts_with("mcp remove")),
+        "{text}"
+    );
+    assert!(text.contains("cannot tell whether the server"), "{text}");
+    assert!(text.contains("the user config is locked"), "{text}");
+    let record = machine.record().unwrap();
+    assert!(
+        record.steps.contains(&Step::ClaudeCode {
+            name: "chaos".to_string()
+        }),
+        "{text}"
+    );
+    assert!(machine.ctx.binary.exists(), "{text}");
+}
+
+#[test]
+fn a_claude_code_server_that_is_not_found_is_done() {
+    let machine = Machine::with_clients();
+    let mut ask = scripted(&["n", "y", "n", "n", ""]);
+    machine.setup(&mut Answers::Ask(&mut ask), None);
+    fs::remove_file(machine.ctx.home.join("fake-claude/mcp-chaos")).unwrap();
+    let text = machine.uninstall(&mut Answers::All);
+    assert!(text.contains("has no server `chaos` anymore"), "{text}");
+    assert!(!machine.ctx.binary.exists(), "{text}");
 }
 
 #[test]

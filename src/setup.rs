@@ -912,11 +912,24 @@ impl Session<'_, '_> {
             return Undone::Kept;
         };
         let server = claude.run(&["mcp", "get", name]);
-        if !server.ok {
+        if !server.ok && server.output.contains("No MCP server found") {
             self.say(&format!(
                 "Claude Code has no server `{name}` anymore. Nothing to do."
             ));
             return Undone::Gone;
+        }
+        if !server.ok {
+            let output = if server.output.is_empty() {
+                "    (it printed nothing)".to_string()
+            } else {
+                indented(&server.output)
+            };
+            self.say(&format!(
+                "Claude Code: `claude mcp get {name}` failed, so uninstall cannot tell whether \
+                 the server `{name}` is still there. It is left, and stays in the record. Run \
+                 `chaos uninstall` again, or remove it with: {remove}\nWhat it printed:\n{output}"
+            ));
+            return Undone::Kept;
         }
         if !mentions_path(&server.output, &binary) {
             self.say(&format!(
@@ -1006,11 +1019,12 @@ impl Session<'_, '_> {
             }
             JsonFile::Refused(why) => {
                 self.say(&format!(
-                    "{} is left as it is, because {why}. Remove the entry `{key}` by hand if it \
-                     is still there.",
+                    "{} is left as it is, because {why}. The entry `{key}` stays in the record: \
+                     remove it by hand if it is still there, or fix the file and run `chaos \
+                     uninstall` again.",
                     file.display()
                 ));
-                return Ok(Undone::Gone);
+                return Ok(Undone::Kept);
             }
             JsonFile::Object { root, text } => (root, text),
         };
@@ -1058,10 +1072,10 @@ impl Session<'_, '_> {
         let Some(new_text) = new_text.filter(|_| !delete).or(delete.then(String::new)) else {
             self.say(&format!(
                 "The entry `{key}` in {} cannot be taken out without changing other parts of the \
-                 file, so it is left. Remove it by hand.",
+                 file, so it is left, and stays in the record. Remove it by hand.",
                 file.display()
             ));
-            return Ok(Undone::Gone);
+            return Ok(Undone::Kept);
         };
         let what = if delete {
             ", and the file, which setup made and which holds nothing else now"
