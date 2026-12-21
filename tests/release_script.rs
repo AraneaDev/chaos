@@ -64,7 +64,10 @@ const SUMS: &str = "\
 /// A copy of the files the script reads, as a git repository with the release tag, plus a HOME
 /// with the default key, the fakes, and a folder for what was uploaded.
 struct Release {
-    root: tempfile::TempDir,
+    _temp: tempfile::TempDir,
+    /// The temporary folder with every link resolved, as the script sees its own folder with
+    /// `pwd -P`. On macOS the temporary folder is under /var, a link to /private/var.
+    root: PathBuf,
 }
 
 struct Run {
@@ -74,8 +77,9 @@ struct Run {
 
 impl Release {
     fn new() -> Release {
-        let root = tempfile::tempdir().unwrap();
-        let release = Release { root };
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let release = Release { _temp: temp, root };
         for dir in [
             "repo/scripts",
             "repo/release",
@@ -104,7 +108,7 @@ impl Release {
     }
 
     fn path(&self, relative: &str) -> PathBuf {
-        self.root.path().join(relative)
+        self.root.join(relative)
     }
 
     fn repo(&self) -> PathBuf {
@@ -148,7 +152,7 @@ impl Release {
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.path("fake").display()),
             )
-            .env("TMPDIR", self.root.path())
+            .env("TMPDIR", &self.root)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("FAKE_LOG", self.path("log"))
