@@ -83,10 +83,20 @@ async fn start(project: &Project) -> RunningService<RoleClient, ()> {
 /// Calls `tool` and returns the result as plain JSON, after checking that it is no error. Every
 /// audit tests everything again, so the loop never depends on what an earlier test left.
 async fn call(client: &RunningService<RoleClient, ()>, tool: &'static str, input: Value) -> Value {
-    let mut arguments = input.as_object().unwrap().clone();
+    let mut input = input;
     if tool == "audit" || tool == "triage" {
-        arguments.insert("fresh".into(), json!(true));
+        input["fresh"] = json!(true);
     }
+    call_reusing(client, tool, input).await
+}
+
+/// The same, as a person calls it: an audit may use what earlier ones measured.
+async fn call_reusing(
+    client: &RunningService<RoleClient, ()>,
+    tool: &'static str,
+    input: Value,
+) -> Value {
+    let arguments = input.as_object().unwrap().clone();
     let request = CallToolRequestParams::new(tool).with_arguments(arguments);
     let result = serde_json::to_value(client.call_tool(request).await.unwrap()).unwrap();
     assert_eq!(result["isError"], json!(false), "{tool} {input}: {result}");
@@ -140,6 +150,16 @@ async fn daily_loop(sample: Sample) {
     assert!(
         text(&triage).contains(&format!("Everything about {file}")),
         "{triage}"
+    );
+
+    // The next step of the day, as a person takes it: the audit of the weakest file uses what
+    // the triage measured, though the triage gave that file only its share of the time.
+    let reused = call_reusing(&client, "audit", json!({"file": file})).await;
+    let count = reused["structuredContent"]["reused"].as_u64().unwrap();
+    assert!(count > 0, "{reused}");
+    assert!(
+        text(&reused).contains("come from an earlier audit"),
+        "{reused}"
     );
 
     // Audit the weakest file: the limit survives, and the text says what to do next.

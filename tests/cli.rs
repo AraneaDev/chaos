@@ -2807,6 +2807,47 @@ fn a_second_triage_tells_what_it_reused() {
     assert!(line.contains(&format!("   {reused} reused")), "{out}");
 }
 
+/// Each file of a triage gets a share of the time that differs from one triage to the next. A
+/// time limit only decides when an audit stops, so the next triage still reuses.
+#[test]
+fn a_triage_with_its_own_time_limit_reuses_the_one_before() {
+    let project = Project::priced();
+    project.write("tax.py", TAX);
+    let triage = |args: &[&str]| run_reusing(&project, &[&["triage"], args].concat());
+    // 400 seconds for two files: the first gets about 200, below the 300 of the project, less
+    // what the triage took before it.
+    let (code, _, err) = triage(&[".", "--time-limit", "400"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = triage(&[".", "--time-limit", "400", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        row(&report, "price.py")["reused"].as_u64().unwrap() > 0,
+        "{report}"
+    );
+}
+
+/// A run whose time ran out is partial, so a later audit with more time uses only the changes
+/// it caught: what it reported as survived or not reached is tested again.
+#[test]
+fn a_run_that_ran_out_of_time_lends_only_its_kills() {
+    let project = Project::priced();
+    let python = common::python().display().to_string();
+    let settings = format!("python = {python:?}\nworkers = 1\ntime_limit = 300\n");
+    project.write("chaos.toml", &settings);
+    project.write(
+        "tests/conftest.py",
+        "import time\nimport pytest\n\n\n@pytest.fixture(autouse=True)\ndef slow():\n    time.sleep(0.4)\n    yield\n",
+    );
+    let short = reusing(&project, &["price.py", "--time-limit", "8"], &[]);
+    assert_eq!(short["partial"], true, "{short}");
+    let killed = short["killed"].as_u64().unwrap();
+    assert!(killed > 0, "{short}");
+    let long = reusing(&project, &["price.py"], &[]);
+    assert_eq!(reused(&long), killed, "{long}");
+    assert_eq!(long["partial"], false, "{long}");
+}
+
 #[test]
 fn one_broken_file_does_not_stop_the_rest() {
     let project = Project::priced();

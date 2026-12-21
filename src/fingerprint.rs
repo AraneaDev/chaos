@@ -87,6 +87,9 @@ pub fn fingerprint(
     let mut settings = settings.clone();
     // Only how many survivors are shown.
     settings.max_survivors = 0;
+    // Only when the audit stops, and a run that stops early is partial, so that only what it
+    // caught is used again. A triage gives each file another share on every run.
+    settings.time_limit = std::time::Duration::ZERO;
     print.field(format!("{settings:?}").as_bytes());
     let copy_root = project.copy_root.canonicalize().ok()?;
     let node = Language::of(&project.file) == Some(Language::TypeScript);
