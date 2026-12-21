@@ -836,10 +836,11 @@ impl Session<'_, '_> {
         let remove = format!("claude mcp remove --scope user {name}");
         let Some(claude) = self.ctx.claude() else {
             self.say(&format!(
-                "Claude Code: `claude` is not on the PATH, so its server `{name}` is left. To \
-                 remove it: {remove}"
+                "Claude Code: `claude` is not on the PATH, so its server `{name}` is left, and \
+                 stays in the record. Run `chaos uninstall` again where `claude` is found, or \
+                 remove it with: {remove}"
             ));
-            return Undone::Gone;
+            return Undone::Kept;
         };
         let server = claude.run(&["mcp", "get", name]);
         if !server.ok {
@@ -877,10 +878,11 @@ impl Session<'_, '_> {
         let remove = format!("claude plugin uninstall {id}");
         let Some(claude) = self.ctx.claude() else {
             self.say(&format!(
-                "Claude Code: `claude` is not on the PATH, so the plugin {id} is left. To \
-                 remove it: {remove}"
+                "Claude Code: `claude` is not on the PATH, so the plugin {id} is left, and stays \
+                 in the record. Run `chaos uninstall` again where `claude` is found, or remove \
+                 it with: {remove}"
             ));
-            return Undone::Gone;
+            return Undone::Kept;
         };
         let list = claude.run(&["plugin", "list"]);
         if !list.ok {

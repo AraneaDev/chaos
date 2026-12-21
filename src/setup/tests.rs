@@ -1079,3 +1079,28 @@ fn a_declined_step_keeps_the_binary() {
     assert_eq!(machine.record().unwrap().steps.len(), 1);
 }
 
+#[test]
+fn without_claude_on_the_path_its_steps_stay_in_the_record() {
+    for published in [false, true] {
+        let machine = Machine::with_clients();
+        if published {
+            machine.publish_plugin();
+        }
+        machine.setup(&mut Answers::All, None);
+        let before = machine.record().unwrap();
+        fs::remove_file(machine.root().join("fake/claude")).unwrap();
+        let text = machine.uninstall(&mut Answers::All);
+        assert!(text.contains("`claude` is not on the PATH"), "{text}");
+        let after = machine.record().unwrap();
+        let claude_steps = |record: &Record| -> Vec<Step> {
+            record
+                .steps
+                .iter()
+                .filter(|s| !matches!(s, Step::JsonEntry { .. }))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(claude_steps(&after), claude_steps(&before), "{text}");
+        assert!(machine.ctx.binary.exists(), "{text}");
+    }
+}
