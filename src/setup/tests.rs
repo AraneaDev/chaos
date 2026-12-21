@@ -70,7 +70,8 @@ struct Machine {
 }
 
 impl Machine {
-    /// A home with nothing in it, no `claude`, and the binary in `<tmp>/bin`.
+    /// A home with nothing in it, no `claude`, and the binary in `<tmp>/bin`, which is on the
+    /// PATH after `<tmp>/fake`, so a bare `chaos` runs this binary.
     fn empty() -> Machine {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -82,7 +83,11 @@ impl Machine {
         let binary = root.join("bin/chaos");
         fs::write(&binary, "the chaos binary\n").unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:/usr/bin:/bin", root.join("fake").display());
+        let path = format!(
+            "{}:{}:/usr/bin:/bin",
+            root.join("fake").display(),
+            root.join("bin").display()
+        );
         let ctx = Context {
             home: home.clone(),
             config_home: home.join(".config"),
@@ -111,6 +116,20 @@ impl Machine {
 
     fn root(&self) -> PathBuf {
         self.dir.path().canonicalize().unwrap()
+    }
+
+    /// Takes the binary's folder off the PATH, so no `chaos` is found there.
+    fn without_bin_on_the_path(&mut self) {
+        let path = format!("{}:/usr/bin:/bin", self.root().join("fake").display());
+        self.ctx.path = Some(path.into());
+    }
+
+    /// Puts another `chaos` in `<tmp>/fake`, which comes before the binary's folder.
+    fn another_chaos_first(&self) -> PathBuf {
+        let other = self.root().join("fake/chaos");
+        fs::write(&other, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+        other
     }
 
     fn code(&self) -> PathBuf {
@@ -713,7 +732,8 @@ fn a_record_for_another_binary_is_refused() {
 
 #[test]
 fn a_binary_whose_folder_is_not_on_the_path_gets_the_line_to_add() {
-    let machine = Machine::empty();
+    let mut machine = Machine::empty();
+    machine.without_bin_on_the_path();
     let text = machine.setup(&mut Answers::All, None);
     let folder = machine.ctx.binary.parent().unwrap().display().to_string();
     assert!(
@@ -746,6 +766,96 @@ fn the_binary_on_the_path_gets_no_note() {
     machine.ctx.path = Some(path.into());
     let text = machine.setup(&mut Answers::All, None);
     assert!(!text.contains("export PATH"), "{text}");
+}
+
+#[test]
+fn another_chaos_first_on_the_path_gets_the_full_path_in_claude_code_not_the_plugin() {
+    let machine = Machine::with_clients();
+    machine.publish_plugin();
+    let other = machine.another_chaos_first();
+    let text = machine.setup(&mut Answers::All, None);
+    let binary = machine.ctx.binary.display().to_string();
+    // Only the direct registration with the full path: no plugin, so no second server.
+    let claude_code: Vec<_> = machine.claude_changes().into_iter().take(1).collect();
+    assert_eq!(
+        claude_code,
+        [format!("mcp add --scope user chaos -- {binary} mcp")],
+        "{text}"
+    );
+    assert!(
+        !machine
+            .claude_changes()
+            .iter()
+            .any(|line| line.starts_with("plugin")),
+        "{text}"
+    );
+    assert!(text.contains("the Chaos plugin is not offered"), "{text}");
+    assert!(
+        text.contains(&format!("that is {}, not {binary}", other.display())),
+        "{text}"
+    );
+    assert!(!text.contains("so they run this one either way.\n"), "{text}");
+    assert!(text.contains("The Chaos plugin for Claude Code does not"), "{text}");
+    let record = machine.record().unwrap();
+    assert!(record.steps.contains(&Step::ClaudeCode {
+        name: "chaos".to_string()
+    }));
+    assert!(!record.steps.iter().any(|step| matches!(step, Step::Plugin { .. })));
+}
+
+#[test]
+fn no_chaos_on_the_path_gets_the_full_path_in_claude_code_not_the_plugin() {
+    let mut machine = Machine::with_clients();
+    machine.publish_plugin();
+    machine.without_bin_on_the_path();
+    let mut ask = scripted(&["y", "n", "n", ""]);
+    let text = machine.setup(&mut Answers::Ask(&mut ask), None);
+    assert!(
+        !ask.asked.iter().any(|question| question.contains("plugin")),
+        "{:?}",
+        ask.asked
+    );
+    let binary = machine.ctx.binary.display().to_string();
+    assert_eq!(
+        machine.claude_changes(),
+        [format!("mcp add --scope user chaos -- {binary} mcp")],
+        "{text}"
+    );
+    assert!(text.contains("there is none on your PATH"), "{text}");
+}
+
+#[test]
+fn an_installed_plugin_with_another_chaos_first_gets_no_second_server() {
+    let machine = Machine::with_clients();
+    machine.another_chaos_first();
+    fs::create_dir_all(machine.ctx.home.join("fake-claude")).unwrap();
+    fs::write(machine.ctx.home.join("fake-claude/plugins"), "chaos@aranea\n").unwrap();
+    let text = machine.setup(&mut Answers::All, None);
+    assert!(
+        !machine
+            .claude_changes()
+            .iter()
+            .any(|line| line.starts_with("mcp add")),
+        "{text}"
+    );
+    assert!(text.contains("does not register a second server"), "{text}");
+    assert!(text.contains("claude plugin uninstall chaos@aranea"), "{text}");
+}
+
+#[test]
+fn this_binary_first_on_the_path_keeps_the_plugin_offer() {
+    let machine = Machine::with_clients();
+    machine.publish_plugin();
+    let text = machine.setup(&mut Answers::All, None);
+    assert_eq!(
+        machine.claude_changes()[..2],
+        [
+            "plugin marketplace add AraneaDev/aranea-marketplace",
+            "plugin install chaos@aranea"
+        ],
+        "{text}"
+    );
+    assert!(!text.contains("not offered"), "{text}");
 }
 
 // Uninstall

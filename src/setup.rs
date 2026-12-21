@@ -475,16 +475,29 @@ impl Session<'_, '_> {
 
     // Setup
 
-    fn path_notes(&mut self) {
-        let binary = self.ctx.binary.clone();
+    /// `None` when the first `chaos` on the PATH is this binary, else that first one, if any.
+    fn other_chaos(&self) -> Option<Option<PathBuf>> {
         let first = find_program(self.ctx.path.as_deref(), "chaos");
-        if first
+        let ours = first
             .as_ref()
             .and_then(|path| path.canonicalize().ok())
-            .is_some_and(|path| path == binary)
-        {
-            return;
+            .is_some_and(|path| path == self.ctx.binary);
+        (!ours).then_some(first)
+    }
+
+    /// What a bare `chaos` on the PATH runs instead of this binary.
+    fn bare_chaos_runs(&self, first: Option<&Path>) -> String {
+        match first {
+            Some(other) => format!("that is {}, not {}", other.display(), self.ctx.binary.display()),
+            None => "there is none on your PATH".to_string(),
         }
+    }
+
+    fn path_notes(&mut self) {
+        let binary = self.ctx.binary.clone();
+        let Some(first) = self.other_chaos() else {
+            return;
+        };
         let folder = binary.parent().unwrap_or(Path::new("/")).to_path_buf();
         let line = format!(
             "export PATH=\"{}:$PATH\"",
@@ -506,7 +519,9 @@ impl Session<'_, '_> {
         };
         self.say(&text);
         self.say(&format!(
-            "The clients get the full path {}, so they run this one either way.\n",
+            "Claude Desktop, Cursor and `claude mcp add` get the full path {}, so they run this \
+             one either way. The Chaos plugin for Claude Code does not: its server runs the \
+             `chaos` it finds on the PATH, so setup does not offer it for the server.\n",
             binary.display()
         ));
     }
@@ -516,8 +531,20 @@ impl Session<'_, '_> {
             self.say("Claude Code: already set up by an earlier `chaos setup`. Nothing to do.\n");
             return Ok(());
         }
+        let other = self.other_chaos();
         let plugins = claude.run(&["plugin", "list"]);
         if plugins.ok && has_name(&plugins.output, PLUGIN) {
+            if let Some(first) = other {
+                let runs = self.bare_chaos_runs(first.as_deref());
+                self.say(&format!(
+                    "Claude Code: the plugin {PLUGIN} is already installed, but its MCP server \
+                     runs the `chaos` it finds on the PATH, and {runs}. Setup does not register \
+                     a second server `{SERVER}` next to it. Put this binary first on the PATH \
+                     (the line above), or remove the plugin with `claude plugin uninstall \
+                     {PLUGIN}` and run `chaos setup` again.\n"
+                ));
+                return Ok(());
+            }
             self.say(&format!(
                 "Claude Code: the plugin {PLUGIN} is already installed, and it registers the \
                  MCP server. Nothing to do.\n"
@@ -534,14 +561,25 @@ impl Session<'_, '_> {
             ));
             return Ok(());
         }
-        self.say(&format!(
-            "Claude Code: install the Chaos plugin, which registers the MCP server. This runs:\n    \
-             claude plugin marketplace add {MARKETPLACE_SOURCE}   (only when the marketplace \
-             {MARKETPLACE} is not added yet)\n    claude plugin install {PLUGIN}"
-        ));
-        if self.confirm("Install the plugin?") && self.install_plugin(claude)? {
-            self.say("");
-            return Ok(());
+        if let Some(first) = other {
+            let runs = self.bare_chaos_runs(first.as_deref());
+            self.say(&format!(
+                "Claude Code: the Chaos plugin is not offered, because its MCP server runs the \
+                 `chaos` it finds on the PATH, and {runs}. Setup registers the full path \
+                 instead. You can still install the plugin by hand for its skill, but its \
+                 server would then run that other `chaos`, next to this one under the same \
+                 name `{SERVER}`."
+            ));
+        } else {
+            self.say(&format!(
+                "Claude Code: install the Chaos plugin, which registers the MCP server. This \
+                 runs:\n    claude plugin marketplace add {MARKETPLACE_SOURCE}   (only when the \
+                 marketplace {MARKETPLACE} is not added yet)\n    claude plugin install {PLUGIN}"
+            ));
+            if self.confirm("Install the plugin?") && self.install_plugin(claude)? {
+                self.say("");
+                return Ok(());
+            }
         }
         let line = self.claude_add_line();
         self.say(&format!(

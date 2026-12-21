@@ -196,16 +196,14 @@ fn setup_with_yes_and_uninstall_leave_the_home_as_it_was() {
     let (status, text) = machine.run(&["setup", "--yes", "--code-folder", code.to_str().unwrap()]);
     assert_eq!(status, 0, "{text}");
     let binary = machine.binary().display().to_string();
+    // The binary's folder is not on the PATH, so the plugin, whose server runs a bare
+    // `chaos`, is not offered: Claude Code gets the full path.
     assert_eq!(
         machine.claude_changes(),
-        [
-            "plugin marketplace add AraneaDev/aranea-marketplace".to_string(),
-            "plugin install chaos@aranea".to_string(),
-            format!("mcp add --scope user chaos -- {binary} mcp"),
-        ],
+        [format!("mcp add --scope user chaos -- {binary} mcp")],
         "{text}"
     );
-    assert!(text.contains("may not be published yet"), "{text}");
+    assert!(text.contains("the Chaos plugin is not offered"), "{text}");
     let desktop: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(machine.desktop()).unwrap()).unwrap();
     assert_eq!(desktop["mcpServers"]["chaos"]["command"], binary.as_str());
@@ -221,7 +219,7 @@ fn setup_with_yes_and_uninstall_leave_the_home_as_it_was() {
         serde_json::from_str(&fs::read_to_string(machine.record()).unwrap()).unwrap();
     assert_eq!(record["version"], 1);
     assert_eq!(record["binary"], binary.as_str());
-    assert_eq!(record["steps"].as_array().unwrap().len(), 5, "{record}");
+    assert_eq!(record["steps"].as_array().unwrap().len(), 4, "{record}");
 
     let (status, text) = machine.run(&["uninstall", "--yes"]);
     assert_eq!(status, 0, "{text}");
