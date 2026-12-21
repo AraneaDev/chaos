@@ -2,7 +2,7 @@
 
 Chaos is a mutation testing tool for Python, TypeScript and JavaScript, written in Rust. It changes one source file in small ways, for example `>` to `>=`, and runs your tests against each change. A change that no test notices is a place where your tests are weak.
 
-It audits one file at a time, also when `chaos triage` goes through several, and runs the tests in a copy. The only file it writes in your project is `.chaos/ignored.json`, and only through `chaos ignore`.
+It audits one file at a time, also when `chaos triage` goes through several, and runs the tests in a copy. The only file it writes in your project is `.chaos/ignored.json`, through a temporary file beside it, and only through `chaos ignore`.
 
 ## Build
 
@@ -273,7 +273,9 @@ Inputs that are left out come from the project's `chaos.toml`, else the defaults
 | `chaos.toml` in the project root | The settings of the project, see below | you |
 | `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml` | Your own settings: the allowed folders, project commands and Node, see [What is copied](#what-is-copied) | you |
 | `chaos/runs` in `$XDG_CACHE_HOME`, else `~/.cache` | One file per run, readable only by you: the changes with their numbers and results, and the fingerprint that reuse compares. `verify` and `ignore` read them. The last 200, or fewer when they take more than 500 MB together. | every audit, unless its report says why it has no run |
-| `chaos/sandboxes` in the same cache folder | The copies of the project in which the tests run, deleted at the end of each audit | every audit and `verify` |
+| `chaos/sandboxes` in the same cache folder | The copies of the project in which the tests run, deleted at the end of each audit, or at the next audit after one was killed | every audit and `verify` |
+| `chaos/locks` in the same cache folder | One empty lock file for each project, so that two `chaos ignore` at once do not overwrite each other | `chaos ignore` |
+| `.chaos/.ignored.json.new` in the project folder | The new `ignored.json` for a moment, until it replaces the old one | `chaos ignore` |
 
 Nothing else is written. Deleting `chaos/runs` loses the runs, so `verify` and `ignore` no longer know their ids, and the next audit tests everything again.
 
