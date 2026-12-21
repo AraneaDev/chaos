@@ -290,6 +290,42 @@ fn it_signs_with_the_version_as_trusted_comment_and_publishes_once_the_version_i
 }
 
 #[test]
+fn the_installer_comes_from_the_tag_not_the_working_tree() {
+    let release = Release::new();
+    let tagged = fs::read_to_string(release.repo().join("install.sh")).unwrap();
+    // Edits after the tag, with a second key line, which the tag copy does not have.
+    let edited = format!("{tagged}echo changed after the tag\n{KEY_LINE}\n");
+    fs::write(release.repo().join("install.sh"), &edited).unwrap();
+    let run = release.run(&[VERSION], &typed_version(), &[]);
+    assert!(run.status, "{}", run.text);
+    let filled = release.uploaded("install.sh").expect("an installer");
+    let key_line = format!("RELEASE_KEY=\"{}\"", public_key().lines().nth(1).unwrap());
+    assert_eq!(filled, tagged.replacen(KEY_LINE, &key_line, 1));
+    assert!(!filled.contains("changed after the tag"), "{filled}");
+    assert_eq!(
+        fs::read_to_string(release.repo().join("install.sh")).unwrap(),
+        edited
+    );
+}
+
+#[test]
+fn a_tag_whose_installer_has_no_empty_key_line_is_refused() {
+    let release = Release::new();
+    let tagged = fs::read_to_string(release.repo().join("install.sh")).unwrap();
+    fs::write(
+        release.repo().join("install.sh"),
+        tagged.replacen(KEY_LINE, "RELEASE_KEY=\"filled by hand\"", 1),
+    )
+    .unwrap();
+    release.git(&["commit", "-q", "-a", "-m", "fill the key by hand"]);
+    release.git(&["tag", "-f", VERSION]);
+    // The working tree has the empty line again; the tag does not.
+    fs::write(release.repo().join("install.sh"), &tagged).unwrap();
+    let run = release.run(&[VERSION], &typed_version(), &[]);
+    refused_before_anything(&release, &run, "at the tag");
+}
+
+#[test]
 fn a_key_given_with_key_is_used() {
     let release = Release::new();
     let key = release.path("elsewhere.key");

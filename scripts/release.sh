@@ -6,7 +6,7 @@
 #
 # It downloads the draft's SHA256SUMS, signs it with minisign under the trusted comment
 # "chaos vX.Y.Z", checks the signature against release/minisign.pub, and uploads
-# SHA256SUMS.minisig with a copy of install.sh that has the release key filled in. Only after
+# SHA256SUMS.minisig with the install.sh of the tag, with the release key filled in. Only after
 # you type the version again does it publish the draft. The key is ~/.minisign/chaos.key unless
 # --key names another, and a key inside this repository is refused.
 
@@ -92,8 +92,14 @@ command -v gh >/dev/null 2>&1 || fail "gh is not on the PATH."
 pubkey=$(sed -n 2p "$public")
 printf '%s\n' "$pubkey" | grep -Eq '^[A-Za-z0-9+/]+={0,2}$' ||
     fail "the second line of release/minisign.pub is not a minisign public key."
-[ "$(grep -c '^RELEASE_KEY=""$' "$root/install.sh")" = 1 ] ||
-    fail "install.sh does not have exactly one empty RELEASE_KEY line."
+# The installer is taken from the tag, never from the working tree, which may be on another
+# branch or have edits: install.sh is the one release file the signature does not cover.
+tagged_installer() {
+    git -C "$root" show "refs/tags/$version:install.sh"
+}
+tagged_installer >/dev/null 2>&1 || fail "the tag $version has no install.sh."
+[ "$(tagged_installer | grep -c '^RELEASE_KEY=""$')" = 1 ] ||
+    fail "install.sh at the tag $version does not have exactly one empty RELEASE_KEY line."
 
 draft=$(gh release view "$version" -R "$repo" --json isDraft --jq .isDraft) ||
     fail "there is no release $version in $repo on GitHub. Push the tag and wait for the release workflow."
@@ -123,9 +129,10 @@ case "$(sed -n 2p "$signature")" in
     *) fail "minisign wrote a legacy signature, which Chaos refuses. Use minisign 0.10 or newer." ;;
 esac
 
-# The installer for this release: the repository copy with only the key line filled in.
+# The installer for this release: the copy at the tag with only the key line filled in.
+tagged_installer >"$work/install.tagged" || fail "could not read install.sh at the tag $version."
 awk -v line="RELEASE_KEY=\"$pubkey\"" '$0 == "RELEASE_KEY=\"\"" { print line; next } { print }' \
-    "$root/install.sh" >"$work/install.sh"
+    "$work/install.tagged" >"$work/install.sh"
 
 gh release upload "$version" -R "$repo" "$signature" "$work/install.sh" --clobber ||
     fail "could not upload the signature and install.sh to the draft $version."
