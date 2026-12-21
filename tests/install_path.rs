@@ -11,7 +11,9 @@
 //! ```
 //!
 //! `CHAOS_INSTALL_PATH_TARGET` names the cargo target folder for both builds (default
-//! `target/install-path`), so a second run only builds the `chaos` crate again. The build from
+//! `target/install-path`), so a second run only builds the `chaos` crate again. Both builds use
+//! the release profile with `opt-level = 0`: at the full level the `chaos` crate alone needs
+//! more than 2.5 GB to compile, and a binary that runs these commands needs no speed. The build from
 //! source clones the last commit of this checkout, not the files as they are on disk. It needs
 //! OpenSSL 3, which signs the test release with a key made for this run and checks it in
 //! `install.sh`, and `setsid`, so the installer has no terminal to ask on. Nothing leaves the
@@ -353,6 +355,7 @@ fn build(target: &Path, key: &str) -> Vec<u8> {
         ])
         .current_dir(CHECKOUT)
         .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0")
         .env("CHAOS_RELEASE_KEY", key)
         .status()
         .unwrap();
@@ -531,7 +534,12 @@ fn install_set_up_update_and_uninstall_leave_the_home_as_it_was_and_from_source_
         .arg(&built)
         .env("CARGO_HOME", cargo_home)
         .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0")
         .env("CARGO_TARGET_DIR", &target);
+    // The machine's limit on parallel jobs, which the cleared environment would drop.
+    if let Some(jobs) = std::env::var_os("CARGO_BUILD_JOBS") {
+        command.env("CARGO_BUILD_JOBS", jobs);
+    }
     let ran = machine.run(command, None);
     assert!(ran.ok, "{}", ran.text);
     let mut version = Command::new(built.join("chaos"));
