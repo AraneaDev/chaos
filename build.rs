@@ -4,8 +4,9 @@
 use std::fs;
 
 fn main() {
-    // Also reruns when the file appears, which is the case that matters.
-    println!("cargo:rerun-if-changed=release/minisign.pub");
+    // Watch the folder, not the file: a path that does not exist is always dirty, so watching the
+    // missing file would rebuild every time. A new file in the folder marks the build dirty.
+    println!("cargo:rerun-if-changed=release");
     println!("cargo:rerun-if-changed=build.rs");
     let Ok(text) = fs::read_to_string("release/minisign.pub") else {
         return;
