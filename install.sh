@@ -165,17 +165,26 @@ pick_checker() {
         checker=minisign
         return
     fi
+    openssl_found=""
     if command -v openssl >/dev/null 2>&1; then
-        case "$(openssl version 2>/dev/null || true)" in
+        openssl_found=$(openssl version 2>/dev/null || true)
+        case "$openssl_found" in
             "OpenSSL 3."* | "OpenSSL "[4-9].*)
                 checker=openssl
                 return
                 ;;
         esac
     fi
-    say "chaos install: checking the download needs minisign, or OpenSSL 3, and neither is on your PATH." >&2
-    say "Install minisign (https://jedisct1.github.io/minisign/, or 'brew install minisign'," >&2
-    say "or your package manager's minisign package) and run the installer again." >&2
+    say "chaos install: checking the download needs minisign, or OpenSSL 3, and this machine has neither on its PATH." >&2
+    if [ -n "$openssl_found" ]; then
+        say "The openssl on your PATH is '$openssl_found', which does not count." >&2
+    fi
+    if [ "$(uname -s)" = Darwin ]; then
+        say "Install minisign with 'brew install minisign' and run the installer again." >&2
+    else
+        say "Install minisign (https://jedisct1.github.io/minisign/, or 'brew install minisign'," >&2
+        say "or your package manager's minisign package) and run the installer again." >&2
+    fi
     from_source_hint >&2
     exit 1
 }

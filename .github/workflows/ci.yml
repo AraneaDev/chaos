@@ -43,6 +43,14 @@ jobs:
             pytest-randomly==5.1.0 pytest-xdist==3.9.0
           echo "CHAOS_TEST_PYTHON=$RUNNER_TEMP/chaos-py/bin/python" >> "$GITHUB_ENV"
 
+      # macOS has LibreSSL as /usr/bin/openssl, which install.sh does not accept, so the tests of
+      # its OpenSSL path use the OpenSSL 3 from Homebrew.
+      - name: Name an OpenSSL 3 for the install tests
+        if: runner.os == 'macOS'
+        run: |
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          echo "CHAOS_TEST_OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
+
       # rust-toolchain.toml names the version and components. rustup installs them.
       - name: Install the pinned Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
@@ -74,6 +82,14 @@ jobs:
             brew install minisign
           fi
           echo "CHAOS_TEST_MINISIGN=$(command -v minisign)" >> "$GITHUB_ENV"
+
+      # macOS has LibreSSL as /usr/bin/openssl, which install.sh does not accept, so the tests of
+      # its OpenSSL path use the OpenSSL 3 from Homebrew.
+      - name: Name an OpenSSL 3 for the install tests
+        if: runner.os == 'macOS'
+        run: |
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          echo "CHAOS_TEST_OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
 
       - name: Install the pinned Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install

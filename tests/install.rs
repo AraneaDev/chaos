@@ -22,6 +22,7 @@ const FIXTURES: &str = concat!(
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh");
 const ASSET: &str = "chaos-x86_64-linux";
 const KEY_LINE: &str = "RELEASE_KEY=\"\"";
+const SYSTEM: [&str; 2] = ["/usr/bin", "/bin"];
 
 fn fixture(name: &str) -> Vec<u8> {
     fs::read(Path::new(FIXTURES).join(name)).unwrap()
@@ -186,31 +187,53 @@ impl Sandbox {
         path
     }
 
-    /// The fakes, then the system folders. A real `minisign` there is left out, so these tests
-    /// check the OpenSSL path wherever they run; `real_minisign_path` checks the other.
+    /// Links in the folder `name` to everything in /usr/bin and /bin but `skip`. On macOS the
+    /// basic tools (`mkdir`, `chmod`, `mv`, `rm`) are only in /bin, so both are needed.
+    fn link_system(&self, name: &str, skip: &[&str]) -> PathBuf {
+        let tools = self.root.path().join(name);
+        if tools.exists() {
+            return tools;
+        }
+        fs::create_dir_all(&tools).unwrap();
+        for dir in SYSTEM {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                let taken = tools.join(&name).symlink_metadata().is_ok();
+                if taken || skip.iter().any(|skip| name == *skip) {
+                    continue;
+                }
+                std::os::unix::fs::symlink(entry.path(), tools.join(&name)).unwrap();
+            }
+        }
+        tools
+    }
+
+    /// The fakes, the OpenSSL that `CHAOS_TEST_OPENSSL` names when it is set, then the system
+    /// folders. A real `minisign` there is left out, so these tests check the OpenSSL path
+    /// wherever they run; `real_minisign_path` checks the other.
     fn default_path(&self) -> String {
-        let system = ["/usr/bin", "/bin"];
-        if !system
+        let mut parts = vec![self.fakes()];
+        if let Some(openssl) = std::env::var_os("CHAOS_TEST_OPENSSL") {
+            let dir = self.root.path().join("openssl");
+            if !dir.exists() {
+                fs::create_dir_all(&dir).unwrap();
+                std::os::unix::fs::symlink(openssl, dir.join("openssl")).unwrap();
+            }
+            parts.push(dir);
+        }
+        if SYSTEM
             .iter()
             .any(|dir| Path::new(dir).join("minisign").exists())
         {
-            return format!("{}:/usr/bin:/bin", self.fakes().display());
+            parts.push(self.link_system("system", &["minisign"]));
+        } else {
+            parts.extend(SYSTEM.iter().map(PathBuf::from));
         }
-        let tools = self.root.path().join("system");
-        if !tools.exists() {
-            fs::create_dir_all(&tools).unwrap();
-            for dir in system {
-                for entry in fs::read_dir(dir).unwrap() {
-                    let entry = entry.unwrap();
-                    let name = entry.file_name();
-                    if name == "minisign" || tools.join(&name).symlink_metadata().is_ok() {
-                        continue;
-                    }
-                    std::os::unix::fs::symlink(entry.path(), tools.join(&name)).unwrap();
-                }
-            }
-        }
-        format!("{}:{}", self.fakes().display(), tools.display())
+        std::env::join_paths(parts).unwrap().into_string().unwrap()
     }
 
     /// Runs `script` with `args`, in a new session where `setsid` is there so it has no
@@ -351,6 +374,9 @@ fn refused(changes: &[(&str, Vec<u8>)], args: &[&str], says: &str) {
 
 #[test]
 fn it_installs_to_local_bin_then_runs_check_and_setup_with_yes() {
+    if no_openssl_3() {
+        return;
+    }
     let sandbox = Sandbox::new();
     let server = Server::release(&[]);
     let script = sandbox.script(&test_key());
@@ -375,6 +401,9 @@ fn it_installs_to_local_bin_then_runs_check_and_setup_with_yes() {
 
 #[test]
 fn a_code_folder_is_passed_on_to_setup() {
+    if no_openssl_3() {
+        return;
+    }
     let sandbox = Sandbox::new();
     let server = Server::release(&[]);
     let script = sandbox.script(&test_key());
@@ -393,6 +422,9 @@ fn a_code_folder_is_passed_on_to_setup() {
 
 #[test]
 fn without_a_terminal_or_yes_setup_is_left_for_later_with_the_command() {
+    if no_openssl_3() {
+        return;
+    }
     if !Path::new("/usr/bin/setsid").exists() {
         eprintln!("skipped: no setsid to take the terminal away");
         return;
@@ -409,6 +441,9 @@ fn without_a_terminal_or_yes_setup_is_left_for_later_with_the_command() {
 
 #[test]
 fn the_command_left_for_later_keeps_the_code_folder() {
+    if no_openssl_3() {
+        return;
+    }
     if !no_terminal() {
         return;
     }
@@ -432,6 +467,9 @@ fn the_command_left_for_later_keeps_the_code_folder() {
 
 #[test]
 fn it_works_piped_into_sh_as_curl_pipes_it() {
+    if no_openssl_3() {
+        return;
+    }
     let sandbox = Sandbox::new();
     let server = Server::release(&[]);
     let script = sandbox.script(&test_key());
@@ -449,6 +487,9 @@ fn it_works_piped_into_sh_as_curl_pipes_it() {
 
 #[test]
 fn a_named_version_is_checked_against_the_signed_comment() {
+    if no_openssl_3() {
+        return;
+    }
     let sandbox = Sandbox::new();
     let server = Server::release(&[]);
     let script = sandbox.script(&test_key());
@@ -464,6 +505,9 @@ fn a_named_version_is_checked_against_the_signed_comment() {
 
 #[test]
 fn a_bad_signature_stops_before_anything_is_placed() {
+    if no_openssl_3() {
+        return;
+    }
     // A character late in the second line sits in the signature bytes.
     let bad = signature_with(2, |line| {
         let index = line.len() - 10;
@@ -479,6 +523,9 @@ fn a_bad_signature_stops_before_anything_is_placed() {
 
 #[test]
 fn a_changed_listing_fails_the_signature() {
+    if no_openssl_3() {
+        return;
+    }
     let mut sums = fixture("SHA256SUMS");
     sums.extend_from_slice(format!("{}  chaos-extra\n", "0".repeat(64)).as_bytes());
     refused(&[("SHA256SUMS", sums)], &["--yes"], "signature");
@@ -486,12 +533,18 @@ fn a_changed_listing_fails_the_signature() {
 
 #[test]
 fn a_tampered_trusted_comment_is_refused() {
+    if no_openssl_3() {
+        return;
+    }
     let bad = signature_with(3, |_| "trusted comment: chaos v3.0.1".to_string());
     refused(&[("SHA256SUMS.minisig", bad)], &["--yes"], "signature");
 }
 
 #[test]
 fn a_wrong_key_id_is_refused_even_with_a_valid_signature() {
+    if no_openssl_3() {
+        return;
+    }
     // Characters 3 to 12 of the second line encode only key id bytes, which no signature
     // covers, so the Ed25519 checks alone would still pass.
     let bad = signature_with(2, |line| {
@@ -503,6 +556,9 @@ fn a_wrong_key_id_is_refused_even_with_a_valid_signature() {
 
 #[test]
 fn a_signature_by_another_key_is_refused() {
+    if no_openssl_3() {
+        return;
+    }
     refused(
         &[("SHA256SUMS.minisig", fixture("other.minisig"))],
         &["--yes"],
@@ -512,6 +568,9 @@ fn a_signature_by_another_key_is_refused() {
 
 #[test]
 fn a_legacy_signature_is_refused() {
+    if no_openssl_3() {
+        return;
+    }
     // `RU` starts `ED` (prehashed), `RW` starts `Ed` (legacy); the rest stays the same.
     let legacy = signature_with(2, |line| swap_char(line, 1, 'W'));
     refused(&[("SHA256SUMS.minisig", legacy)], &["--yes"], "legacy");
@@ -519,6 +578,9 @@ fn a_legacy_signature_is_refused() {
 
 #[test]
 fn a_signed_comment_in_another_form_is_refused() {
+    if no_openssl_3() {
+        return;
+    }
     refused(
         &[("SHA256SUMS.minisig", fixture("odd.minisig"))],
         &["--yes"],
@@ -528,6 +590,9 @@ fn a_signed_comment_in_another_form_is_refused() {
 
 #[test]
 fn a_binary_that_does_not_match_its_checksum_is_refused() {
+    if no_openssl_3() {
+        return;
+    }
     let mut asset = fixture(ASSET);
     asset.extend_from_slice(b"echo tampered\n");
     refused(&[(ASSET, asset)], &["--yes"], "checksum");
@@ -535,6 +600,9 @@ fn a_binary_that_does_not_match_its_checksum_is_refused() {
 
 #[test]
 fn a_missing_file_is_named() {
+    if no_openssl_3() {
+        return;
+    }
     refused(
         &[("SHA256SUMS.minisig", Vec::new())],
         &["--yes"],
@@ -562,22 +630,41 @@ fn the_script_as_committed_has_no_key_and_refuses_every_download() {
     assert!(!sandbox.placed());
 }
 
-/// A PATH of links to everything in /usr/bin but `openssl` and `sudo`, plus the fakes.
+/// A PATH of links to everything in /usr/bin and /bin but `openssl` and `sudo`, plus the fakes.
 fn path_without_openssl(sandbox: &Sandbox) -> String {
-    let tools = sandbox.root.path().join("tools");
-    fs::create_dir_all(&tools).unwrap();
-    for entry in fs::read_dir("/usr/bin").unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name();
-        if ["openssl", "minisign", "sudo", "claude"]
-            .iter()
-            .any(|skip| name == *skip)
-        {
-            continue;
-        }
-        std::os::unix::fs::symlink(entry.path(), tools.join(&name)).unwrap();
-    }
+    let tools = sandbox.link_system("tools", &["openssl", "minisign", "sudo", "claude"]);
     format!("{}:{}", sandbox.fakes().display(), tools.display())
+}
+
+/// True, with the reason printed, when the OpenSSL that `default_path` gives install.sh is not
+/// OpenSSL 3, as on macOS, whose `/usr/bin/openssl` is LibreSSL. install.sh refuses that one, so
+/// a test of its OpenSSL path cannot run there. CI names an OpenSSL 3 in `CHAOS_TEST_OPENSSL`.
+fn no_openssl_3() -> bool {
+    let openssl = std::env::var_os("CHAOS_TEST_OPENSSL")
+        .map(PathBuf::from)
+        .or_else(|| {
+            SYSTEM
+                .iter()
+                .map(|dir| Path::new(dir).join("openssl"))
+                .find(|path| path.exists())
+        });
+    let version = openssl
+        .and_then(|openssl| Command::new(openssl).arg("version").output().ok())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default();
+    let three = version.starts_with("OpenSSL ")
+        && version["OpenSSL ".len()..]
+            .split('.')
+            .next()
+            .and_then(|major| major.parse::<u32>().ok())
+            .is_some_and(|major| major >= 3);
+    if !three {
+        eprintln!(
+            "skipped: the openssl for these tests is {version:?}, not OpenSSL 3; \
+             set CHAOS_TEST_OPENSSL to one"
+        );
+    }
+    !three
 }
 
 #[test]
@@ -595,6 +682,25 @@ fn with_neither_minisign_nor_openssl_it_refuses_and_names_from_source() {
         "it downloaded: {:?}",
         server.hits()
     );
+    assert!(!sandbox.placed());
+}
+
+#[test]
+fn on_macos_the_libressl_there_counts_as_none_and_brew_is_named() {
+    let sandbox = Sandbox::new();
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    sandbox.fake(
+        "uname",
+        "#!/bin/sh\ncase \"$1\" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n",
+    );
+    sandbox.fake("openssl", "#!/bin/sh\necho 'LibreSSL 3.3.6'\n");
+    let run = sandbox.run(&script, &server.base(), &["--yes"], &sandbox.default_path());
+    assert!(!run.status, "{}", run.text);
+    assert!(run.text.contains("LibreSSL"), "{}", run.text);
+    assert!(run.text.contains("brew install minisign"), "{}", run.text);
+    assert!(run.text.contains("--from-source"), "{}", run.text);
+    assert!(server.hits().is_empty());
     assert!(!sandbox.placed());
 }
 
@@ -746,6 +852,9 @@ fn no_terminal() -> bool {
 
 #[test]
 fn a_folder_not_on_the_path_gets_the_line_to_add() {
+    if no_openssl_3() {
+        return;
+    }
     if !no_terminal() {
         return;
     }
@@ -760,6 +869,9 @@ fn a_folder_not_on_the_path_gets_the_line_to_add() {
 
 #[test]
 fn a_chosen_folder_on_the_path_gets_no_line() {
+    if no_openssl_3() {
+        return;
+    }
     if !no_terminal() {
         return;
     }
@@ -777,6 +889,9 @@ fn a_chosen_folder_on_the_path_gets_no_line() {
 
 #[test]
 fn another_chaos_earlier_on_the_path_is_named() {
+    if no_openssl_3() {
+        return;
+    }
     if !no_terminal() {
         return;
     }
