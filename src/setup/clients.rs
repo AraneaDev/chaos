@@ -119,13 +119,6 @@ pub fn has_name(text: &str, word: &str) -> bool {
         .any(|token| token == word)
 }
 
-/// How a JSON file was laid out, so that a rewrite looks the same.
-#[derive(Debug, Clone)]
-pub struct Layout {
-    indent: String,
-    newline_at_end: bool,
-}
-
 /// A client configuration as setup finds it.
 pub enum JsonFile {
     Missing,
@@ -133,8 +126,7 @@ pub enum JsonFile {
     Refused(String),
     Object {
         root: Map<String, Value>,
-        layout: Layout,
-        bytes: Vec<u8>,
+        text: String,
     },
 }
 
@@ -144,61 +136,286 @@ pub fn read_json(file: &Path) -> JsonFile {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return JsonFile::Missing,
         Err(error) => return JsonFile::Refused(format!("it cannot be read: {error}")),
     };
-    let root = match serde_json::from_slice::<Value>(&bytes) {
+    let not_json = |detail: String| {
+        JsonFile::Refused(format!(
+            "it is not valid JSON ({detail}); comments are not JSON either, and setup never \
+             rewrites a file it cannot read whole"
+        ))
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => return not_json("it is not UTF-8".to_string()),
+    };
+    let root = match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(root)) => root,
         Ok(_) => return JsonFile::Refused("it does not hold a JSON object".to_string()),
-        Err(error) => {
-            return JsonFile::Refused(format!(
-                "it is not valid JSON ({error}); comments are not JSON either, and setup never \
-                 rewrites a file it cannot read whole"
-            ));
-        }
+        Err(error) => return not_json(error.to_string()),
     };
     match root.get(SERVERS) {
         None | Some(Value::Object(_)) => {}
         Some(_) => return JsonFile::Refused(format!("its `{SERVERS}` is not an object")),
     }
-    let layout = layout_of(&bytes);
-    JsonFile::Object {
-        root,
-        layout,
-        bytes,
+    JsonFile::Object { root, text }
+}
+
+/// A new file that holds only `mcpServers.<key>`.
+pub fn new_file_text(key: &str, value: &Value) -> String {
+    let root = serde_json::json!({ SERVERS: { key: value } });
+    serde_json::to_string_pretty(&root).unwrap_or_default() + "\n"
+}
+
+/// One `"key": value` of an object, by byte offsets into the text.
+#[derive(Debug)]
+pub struct Member {
+    pub key: String,
+    pub key_start: usize,
+    pub value_start: usize,
+    pub value_end: usize,
+}
+
+/// An object in the text: its braces and its members.
+#[derive(Debug)]
+pub struct Object {
+    pub open: usize,
+    pub close: usize,
+    pub members: Vec<Member>,
+}
+
+/// Replace `start..end` of the text with `new`. `old` is what was there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edit {
+    pub start: usize,
+    pub end: usize,
+    pub new: String,
+}
+
+impl Edit {
+    pub fn apply(&self, text: &str) -> String {
+        format!("{}{}{}", &text[..self.start], self.new, &text[self.end..])
     }
 }
 
-/// The indent of the first indented line, two spaces when there is none.
-fn layout_of(bytes: &[u8]) -> Layout {
-    let text = String::from_utf8_lossy(bytes);
-    let indent = text
-        .lines()
+const BAD: &str = "the JSON text could not be followed";
+
+fn skip_space(b: &[u8], mut i: usize) -> usize {
+    while matches!(b.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        i += 1;
+    }
+    i
+}
+
+/// The end of the string that starts at `i`, after its closing quote.
+fn string_end(b: &[u8], i: usize) -> Result<usize, String> {
+    let mut j = i + 1;
+    while let Some(&c) = b.get(j) {
+        match c {
+            b'\\' => j += 2,
+            b'"' => return Ok(j + 1),
+            _ => j += 1,
+        }
+    }
+    Err(BAD.to_string())
+}
+
+/// The end of the value that starts at `i`.
+fn value_end(b: &[u8], i: usize) -> Result<usize, String> {
+    match b.get(i) {
+        Some(b'"') => string_end(b, i),
+        Some(b'{' | b'[') => {
+            let mut depth = 0usize;
+            let mut j = i;
+            while let Some(&c) = b.get(j) {
+                match c {
+                    b'"' => {
+                        j = string_end(b, j)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Ok(j + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            Err(BAD.to_string())
+        }
+        Some(_) => {
+            let mut j = i;
+            while b
+                .get(j)
+                .is_some_and(|c| !matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                j += 1;
+            }
+            Ok(j)
+        }
+        None => Err(BAD.to_string()),
+    }
+}
+
+/// The object whose `{` is at `open`. The text must be valid JSON.
+pub fn object_at(text: &str, open: usize) -> Result<Object, String> {
+    let b = text.as_bytes();
+    if b.get(open) != Some(&b'{') {
+        return Err(BAD.to_string());
+    }
+    let mut members = vec![];
+    let mut i = skip_space(b, open + 1);
+    if b.get(i) == Some(&b'}') {
+        return Ok(Object {
+            open,
+            close: i,
+            members,
+        });
+    }
+    loop {
+        let key_end = string_end(b, i)?;
+        let key: String = serde_json::from_str(&text[i..key_end]).map_err(|_| BAD.to_string())?;
+        let colon = skip_space(b, key_end);
+        if b.get(colon) != Some(&b':') {
+            return Err(BAD.to_string());
+        }
+        let value_start = skip_space(b, colon + 1);
+        let end = value_end(b, value_start)?;
+        members.push(Member {
+            key,
+            key_start: i,
+            value_start,
+            value_end: end,
+        });
+        let next = skip_space(b, end);
+        match b.get(next) {
+            Some(b',') => i = skip_space(b, next + 1),
+            Some(b'}') => {
+                return Ok(Object {
+                    open,
+                    close: next,
+                    members,
+                });
+            }
+            _ => return Err(BAD.to_string()),
+        }
+    }
+}
+
+pub fn root_object(text: &str) -> Result<Object, String> {
+    object_at(text, skip_space(text.as_bytes(), 0))
+}
+
+/// The spaces and tabs that start the line `at` is on.
+fn line_indent(text: &str, at: usize) -> &str {
+    let start = text[..at].rfind('\n').map_or(0, |n| n + 1);
+    let line = &text[start..at];
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+}
+
+/// The indent step of the file: the first indented line's, else two spaces.
+fn indent_unit(text: &str) -> &str {
+    text.lines()
         .skip(1)
-        .map(|line| &line[..line.len() - line.trim_start().len()])
+        .map(|line| &line[..line.len() - line.trim_start_matches([' ', '\t']).len()])
         .find(|indent| !indent.is_empty())
         .unwrap_or("  ")
-        .to_string();
-    Layout {
-        indent,
-        newline_at_end: bytes.ends_with(b"\n") || bytes.is_empty(),
-    }
 }
 
-pub fn new_layout() -> Layout {
-    Layout {
-        indent: "  ".to_string(),
-        newline_at_end: true,
-    }
-}
-
-pub fn json_text(root: &Map<String, Value>, layout: &Layout) -> Result<Vec<u8>, String> {
+/// `value` laid out with `unit` per level, its later lines starting at `indent`.
+fn value_text(value: &Value, unit: &str, indent: &str) -> String {
     let mut out = Vec::new();
-    let formatter = serde_json::ser::PrettyFormatter::with_indent(layout.indent.as_bytes());
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(unit.as_bytes());
     let mut serializer = serde_json::Serializer::with_formatter(&mut out, formatter);
-    serde::Serialize::serialize(root, &mut serializer)
-        .map_err(|error| format!("cannot write JSON: {error}"))?;
-    if layout.newline_at_end {
-        out.push(b'\n');
+    let _ = serde::Serialize::serialize(value, &mut serializer);
+    String::from_utf8_lossy(&out).replace('\n', &format!("\n{indent}"))
+}
+
+/// The edit that adds `"key": value` as the last member of `object`, laid out like the
+/// members that are there: one per line at their indent, or on one line.
+pub fn insert_member(text: &str, object: &Object, key: &str, value: &Value) -> Edit {
+    let unit = indent_unit(text);
+    let name = serde_json::to_string(key).unwrap_or_default();
+    match (object.members.first(), object.members.last()) {
+        (Some(first), Some(last)) => {
+            let new = if text[object.open + 1..first.key_start].contains('\n') {
+                let indent = line_indent(text, first.key_start);
+                format!(",\n{indent}{name}: {}", value_text(value, unit, indent))
+            } else {
+                let compact = serde_json::to_string(value).unwrap_or_default();
+                format!(", {name}: {compact}")
+            };
+            Edit {
+                start: last.value_end,
+                end: last.value_end,
+                new,
+            }
+        }
+        _ => {
+            let outer = line_indent(text, object.open);
+            let indent = format!("{outer}{unit}");
+            Edit {
+                start: object.open + 1,
+                end: object.close,
+                new: format!(
+                    "\n{indent}{name}: {}\n{outer}",
+                    value_text(value, unit, &indent)
+                ),
+            }
+        }
     }
-    Ok(out)
+}
+
+/// The edit that takes member `index` out of `object`, with one comma next to it.
+pub fn remove_member(object: &Object, index: usize) -> Edit {
+    let members = &object.members;
+    let (start, end) = if index > 0 {
+        (members[index - 1].value_end, members[index].value_end)
+    } else if members.len() > 1 {
+        (members[0].key_start, members[1].key_start)
+    } else {
+        (object.open + 1, object.close)
+    };
+    Edit {
+        start,
+        end,
+        new: String::new(),
+    }
+}
+
+/// The edit that adds `mcpServers.<key> = value` to `text`, leaving every other byte as it
+/// is. `None` when the text could not be followed.
+pub fn add_entry(text: &str, key: &str, value: &Value) -> Option<Edit> {
+    let root = root_object(text).ok()?;
+    match root.members.iter().rev().find(|m| m.key == SERVERS) {
+        Some(servers) => {
+            let servers = object_at(text, servers.value_start).ok()?;
+            Some(insert_member(text, &servers, key, value))
+        }
+        None => {
+            let servers = serde_json::json!({ key: value });
+            Some(insert_member(text, &root, SERVERS, &servers))
+        }
+    }
+}
+
+/// The edit that takes `mcpServers.<key>` out of `text`, and `mcpServers` with it when
+/// `drop_servers` and it holds nothing else. Every other byte stays.
+pub fn cut_entry(text: &str, key: &str, drop_servers: bool) -> Option<Edit> {
+    let root = root_object(text).ok()?;
+    let (at, servers) = root
+        .members
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.key == SERVERS)?;
+    let servers = object_at(text, servers.value_start).ok()?;
+    let index = servers.members.iter().rposition(|m| m.key == key)?;
+    if drop_servers && servers.members.len() == 1 {
+        Some(remove_member(&root, at))
+    } else {
+        Some(remove_member(&servers, index))
+    }
 }
 
 /// The entry as a user would paste it inside `mcpServers`.

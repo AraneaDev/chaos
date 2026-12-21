@@ -8,9 +8,9 @@ pub mod clients;
 
 use crate::update::managed_by;
 use clients::{
-    Claude, JsonFile, SERVERS, SettingsFile, add_allowed, allowed_entries, backup, backup_path,
-    entry_text, find_program, has_name, json_text, new_layout, read_json, read_settings,
-    remove_allowed, write_atomic,
+    Claude, JsonFile, SERVERS, SettingsFile, add_allowed, add_entry, allowed_entries, backup,
+    backup_path, cut_entry, entry_text, find_program, has_name, new_file_text, read_json,
+    read_settings, remove_allowed, write_atomic,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -189,6 +189,9 @@ pub enum Step {
         /// Setup made the file, so it goes when it is `{}` again.
         #[serde(default)]
         created_file: bool,
+        /// The text setup put in, so that uninstall can take exactly that out again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        splice: Option<Splice>,
     },
     /// One folder added to the list `key` in the user's settings file.
     Setting {
@@ -200,6 +203,13 @@ pub enum Step {
         #[serde(default)]
         created_file: bool,
     },
+}
+
+/// What setup changed in the text of a JSON file: `before` became `after`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Splice {
+    pub before: String,
+    pub after: String,
 }
 
 /// The entry every JSON client gets.
@@ -597,20 +607,19 @@ impl Session<'_, '_> {
             "Add this by hand inside \"{SERVERS}\":\n{}",
             entry_text(SERVER, &value)
         );
-        let (mut root, layout, bytes) = match read_json(file) {
+        let refused = |why: &str| {
+            format!(
+                "{name}: {} is left as it is, because {why}. {by_hand}\n",
+                file.display()
+            )
+        };
+        let (root, text) = match read_json(file) {
             JsonFile::Refused(why) => {
-                self.say(&format!(
-                    "{name}: {} is left as it is, because {why}. {by_hand}\n",
-                    file.display()
-                ));
+                self.say(&refused(&why));
                 return Ok(());
             }
-            JsonFile::Missing => (Map::new(), new_layout(), None),
-            JsonFile::Object {
-                root,
-                layout,
-                bytes,
-            } => (root, layout, Some(bytes)),
+            JsonFile::Missing => (Map::new(), None),
+            JsonFile::Object { root, text } => (root, Some(text)),
         };
         if let Some(current) = root.get(SERVERS).and_then(|servers| servers.get(SERVER)) {
             let text = if *current == value {
@@ -629,22 +638,44 @@ impl Session<'_, '_> {
             self.say(&(text + "\n"));
             return Ok(());
         }
-        let after = match &bytes {
-            Some(bytes) => {
-                // Written back as it was read, would it be the same bytes?
-                let same = json_text(&root, &layout).is_ok_and(|text| text == *bytes);
-                let layout = if same {
-                    ""
-                } else {
-                    " The layout of the file changes, as it is written back with one key per \
-                     line."
-                };
-                format!(
-                    "Every other key keeps its value and its place.{layout} The file as it was \
-                     is kept in {}.",
-                    backup_path(file).display()
-                )
+        // What the file becomes: the entry spliced in, every other byte as it was.
+        let (new_text, splice) = match &text {
+            None => (new_file_text(SERVER, &value), None),
+            Some(text) => {
+                let mut expected = root.clone();
+                if let Value::Object(servers) = expected
+                    .entry(SERVERS)
+                    .or_insert_with(|| Value::Object(Map::new()))
+                {
+                    servers.insert(SERVER.to_string(), value.clone());
+                }
+                let edit = add_entry(text, SERVER, &value);
+                let new_text = edit.as_ref().map(|edit| edit.apply(text));
+                let checked = new_text
+                    .as_deref()
+                    .and_then(|t| serde_json::from_str::<Value>(t).ok());
+                match (edit, new_text) {
+                    (Some(edit), Some(new_text)) if checked == Some(Value::Object(expected)) => {
+                        let splice = Splice {
+                            before: text[edit.start..edit.end].to_string(),
+                            after: edit.new,
+                        };
+                        (new_text, Some(splice))
+                    }
+                    _ => {
+                        self.say(&refused(
+                            "setup could not add the entry without changing other parts of it",
+                        ));
+                        return Ok(());
+                    }
+                }
             }
+        };
+        let after = match &text {
+            Some(_) => format!(
+                "Every other byte of the file stays as it is, and the file as it was is kept in {}.",
+                backup_path(file).display()
+            ),
             None => "The file is new.".to_string(),
         };
         self.say(&format!(
@@ -656,24 +687,17 @@ impl Session<'_, '_> {
             self.say("");
             return Ok(());
         }
-        let created_object = !root.contains_key(SERVERS);
-        let servers = root
-            .entry(SERVERS)
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Value::Object(servers) = servers {
-            servers.insert(SERVER.to_string(), value.clone());
+        if let Some(text) = &text {
+            backup(file, text.as_bytes())?;
         }
-        let text = json_text(&root, &layout)?;
-        if let Some(bytes) = &bytes {
-            backup(file, bytes)?;
-        }
-        write_atomic(file, &text)?;
+        write_atomic(file, new_text.as_bytes())?;
         self.done(Step::JsonEntry {
             file: file.to_path_buf(),
             key: SERVER.to_string(),
             value,
-            created_object,
-            created_file: bytes.is_none(),
+            created_object: !root.contains_key(SERVERS),
+            created_file: text.is_none(),
+            splice,
         })?;
         self.say("Added.\n");
         Ok(())
@@ -819,7 +843,14 @@ impl Session<'_, '_> {
                 value,
                 created_object,
                 created_file,
-            } => self.undo_json(file, key, Some(value), *created_object, *created_file),
+                splice,
+            } => self.undo_json(
+                file,
+                key,
+                Some(value),
+                (*created_object, *created_file),
+                splice.as_ref(),
+            ),
             Step::Setting {
                 file,
                 key: _,
@@ -920,13 +951,14 @@ impl Session<'_, '_> {
         file: &Path,
         key: &str,
         value: Option<&Value>,
-        created_object: bool,
-        created_file: bool,
+        created: (bool, bool),
+        splice: Option<&Splice>,
     ) -> Result<Undone, String> {
+        let (created_object, created_file) = created;
         let expected = value
             .cloned()
             .unwrap_or_else(|| entry_value(&self.ctx.binary));
-        let (mut root, layout) = match read_json(file) {
+        let (mut root, text) = match read_json(file) {
             JsonFile::Missing => {
                 self.say(&format!(
                     "{} is not there anymore. Nothing to do.",
@@ -942,7 +974,7 @@ impl Session<'_, '_> {
                 ));
                 return Ok(Undone::Gone);
             }
-            JsonFile::Object { root, layout, .. } => (root, layout),
+            JsonFile::Object { root, text } => (root, text),
         };
         match root.get(SERVERS).and_then(|servers| servers.get(key)) {
             None => {
@@ -961,13 +993,38 @@ impl Session<'_, '_> {
             }
             Some(_) => {}
         }
+        // What is left once the entry is gone, as a value, to check the new text against.
+        let mut drop_servers = false;
         if let Some(Value::Object(servers)) = root.get_mut(SERVERS) {
-            servers.shift_remove(key);
-            if created_object && servers.is_empty() {
-                root.shift_remove(SERVERS);
-            }
+            servers.remove(key);
+            drop_servers = created_object && servers.is_empty();
+        }
+        if drop_servers {
+            root.remove(SERVERS);
         }
         let delete = created_file && root.is_empty();
+        let left = Value::Object(root);
+        let fits =
+            |candidate: &str| serde_json::from_str::<Value>(candidate).ok().as_ref() == Some(&left);
+        // The text setup put in, taken out again, gives the file back byte for byte; else
+        // the entry is cut out where it is now.
+        let undone = splice
+            .filter(|splice| !splice.after.is_empty() && text.matches(&splice.after).count() == 1)
+            .map(|splice| text.replacen(&splice.after, &splice.before, 1))
+            .filter(|candidate| fits(candidate));
+        let new_text = undone.or_else(|| {
+            cut_entry(&text, key, drop_servers)
+                .map(|edit| edit.apply(&text))
+                .filter(|candidate| fits(candidate))
+        });
+        let Some(new_text) = new_text.filter(|_| !delete).or(delete.then(String::new)) else {
+            self.say(&format!(
+                "The entry `{key}` in {} cannot be taken out without changing other parts of the \
+                 file, so it is left. Remove it by hand.",
+                file.display()
+            ));
+            return Ok(Undone::Gone);
+        };
         let what = if delete {
             ", and the file, which setup made and which holds nothing else now"
         } else {
@@ -984,7 +1041,7 @@ impl Session<'_, '_> {
             fs::remove_file(file)
                 .map_err(|error| format!("cannot remove {}: {error}", file.display()))?;
         } else {
-            write_atomic(file, &json_text(&root, &layout)?)?;
+            write_atomic(file, new_text.as_bytes())?;
         }
         self.say("Removed.");
         Ok(Undone::Gone)
@@ -1091,7 +1148,7 @@ impl Session<'_, '_> {
             if let JsonFile::Object { root, .. } = read_json(&file)
                 && root.get(SERVERS).and_then(|s| s.get(SERVER)).is_some()
             {
-                self.undo_json(&file, SERVER, None, false, false)?;
+                self.undo_json(&file, SERVER, None, (false, false), None)?;
             }
         }
         let settings = self.ctx.settings_path();

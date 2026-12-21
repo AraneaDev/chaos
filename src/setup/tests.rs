@@ -393,10 +393,16 @@ fn a_json_entry_is_added_with_every_other_key_kept_and_a_backup() {
     let written = fs::read_to_string(machine.desktop()).unwrap();
     let json: serde_json::Value = serde_json::from_str(&written).unwrap();
     assert_eq!(json["mcpServers"]["chaos"], entry(&machine.ctx.binary));
-    let keys: Vec<&String> = json.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["globalShortcut", "mcpServers", "zoom"]);
-    let servers: Vec<&String> = json["mcpServers"].as_object().unwrap().keys().collect();
-    assert_eq!(servers, ["other", "chaos"]);
+    // The entry goes in after the last server, at its indent; nothing else changes.
+    let at = DESKTOP.find("\n    }\n  },").unwrap() + "\n    }".len();
+    let inserted = format!(
+        ",\n    \"chaos\": {{\n      \"args\": [\n        \"mcp\"\n      ],\n      \"command\": \"{}\"\n    }}",
+        machine.ctx.binary.display()
+    );
+    assert_eq!(
+        written,
+        format!("{}{inserted}{}", &DESKTOP[..at], &DESKTOP[at..])
+    );
     // The other entry is the same text, line for line.
     let other = &DESKTOP[DESKTOP.find("    \"other\"").unwrap()..DESKTOP.find("\n    }").unwrap()];
     assert!(written.contains(other), "{written}");
@@ -414,6 +420,10 @@ fn a_json_entry_is_added_with_every_other_key_kept_and_a_backup() {
             value: entry(&machine.ctx.binary),
             created_object: false,
             created_file: false,
+            splice: Some(Splice {
+                before: String::new(),
+                after: inserted,
+            }),
         }]
     );
 }
@@ -980,21 +990,76 @@ fn an_entry_added_again_after_it_was_removed_by_hand_is_recorded_once() {
     );
 }
 
+/// Values serde_json would write back differently: a float with a trailing zero, an escape,
+/// an integer beyond 64 bits, odd spacing and a key given twice.
+const ODD: &str = "{ \"x\" : 1.10,\t\"y\":\"\\u00e9\",\n \"big\": 123456789012345678901234567890 ,\n\n   \"mcpServers\" :{\n      \"other\":{\"command\":\"/o\"}\n   } , \"x\": 2.50e0 }";
+
 #[test]
-fn a_file_whose_layout_a_rewrite_changes_says_so_before_asking() {
+fn an_entry_is_spliced_in_and_out_leaving_every_other_byte() {
     let machine = Machine::with_clients();
-    fs::write(machine.cursor(), "{\"mcpServers\": {}, \"x\": 1}\n").unwrap();
-    let mut ask = scripted(&["n", "n", "n", "n", ""]);
-    let text = machine.setup(&mut Answers::Ask(&mut ask), None);
-    assert!(text.contains("layout"), "{text}");
-    fs::write(
-        machine.cursor(),
-        "{\n  \"mcpServers\": {},\n  \"x\": 1\n}\n",
-    )
-    .unwrap();
-    let mut ask = scripted(&["n", "n", "n", "n", ""]);
-    let text = machine.setup(&mut Answers::Ask(&mut ask), None);
-    assert!(!text.contains("layout"), "{text}");
+    fs::write(machine.cursor(), ODD).unwrap();
+    machine.setup(&mut Answers::All, None);
+    let written = fs::read_to_string(machine.cursor()).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(json["mcpServers"]["chaos"], entry(&machine.ctx.binary));
+    // Taking out what was added gives the file back.
+    let start = written.find(",\n      \"chaos\"").unwrap();
+    let end = start + written[start..].find("\n      }").unwrap() + "\n      }".len();
+    assert_eq!(format!("{}{}", &written[..start], &written[end..]), ODD);
+    machine.uninstall(&mut Answers::All);
+    assert_eq!(fs::read_to_string(machine.cursor()).unwrap(), ODD);
+}
+
+#[test]
+fn an_entry_moved_by_hand_is_still_cut_out_alone() {
+    let machine = Machine::with_clients();
+    fs::write(machine.cursor(), ODD).unwrap();
+    machine.setup(&mut Answers::All, None);
+    // Someone moves the entry to the front and adds a server after setup.
+    let entry_text = serde_json::to_string(&entry(&machine.ctx.binary)).unwrap();
+    let moved = format!(
+        "{{\"mcpServers\": {{\"chaos\": {entry_text}, \"other\": {{\"command\": \"/o\"}}, \"new\": 1}}, \"y\": \"\\u00e9\"}}\n"
+    );
+    fs::write(machine.cursor(), &moved).unwrap();
+    machine.uninstall(&mut Answers::All);
+    assert_eq!(
+        fs::read_to_string(machine.cursor()).unwrap(),
+        "{\"mcpServers\": {\"other\": {\"command\": \"/o\"}, \"new\": 1}, \"y\": \"\\u00e9\"}\n"
+    );
+}
+
+#[test]
+fn a_one_line_file_gets_the_entry_on_the_same_line() {
+    let machine = Machine::with_clients();
+    let text = "{\"mcpServers\": {\"a\": {\"command\": \"/a\"}}, \"x\": 1}\n";
+    fs::write(machine.cursor(), text).unwrap();
+    machine.setup(&mut Answers::All, None);
+    let entry_text = serde_json::to_string(&entry(&machine.ctx.binary)).unwrap();
+    assert_eq!(
+        fs::read_to_string(machine.cursor()).unwrap(),
+        format!(
+            "{{\"mcpServers\": {{\"a\": {{\"command\": \"/a\"}}, \"chaos\": {entry_text}}}, \"x\": 1}}\n"
+        )
+    );
+    machine.uninstall(&mut Answers::All);
+    assert_eq!(fs::read_to_string(machine.cursor()).unwrap(), text);
+}
+
+#[test]
+fn a_missing_mcp_servers_is_added_at_the_end_and_taken_out_again() {
+    let machine = Machine::with_clients();
+    let text = "{\n\t\"theme\": \"dark\"\n}\n";
+    fs::write(machine.cursor(), text).unwrap();
+    machine.setup(&mut Answers::All, None);
+    let written = fs::read_to_string(machine.cursor()).unwrap();
+    assert!(
+        written.starts_with(
+            "{\n\t\"theme\": \"dark\",\n\t\"mcpServers\": {\n\t\t\"chaos\": {\n\t\t\t\"args\""
+        ),
+        "{written}"
+    );
+    machine.uninstall(&mut Answers::All);
+    assert_eq!(fs::read_to_string(machine.cursor()).unwrap(), text);
 }
 
 #[test]
