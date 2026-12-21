@@ -27,6 +27,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+mod reuse;
+
+use reuse::{Carried, earlier_results, fingerprint_of, no_test_loads_in, repeat_notes};
+
 /// Whether a number that is the default value of a parameter is marked as one, for its own
 /// hint in the report. The number is mutated either way. Not a setting.
 const NUMBER_DEFAULTS: bool = true;
@@ -816,154 +820,6 @@ impl Job<'_> {
             }),
             (Err(error), None) => Err(error),
         }
-    }
-}
-
-/// The fingerprint of the project, when the file is still the one that was read: else the
-/// mutants are of another file than the one in the fingerprint. The error is why not, as the end
-/// of a sentence.
-fn fingerprint_of(
-    project: &Project,
-    settings: &Settings,
-    runner: Option<&Runner>,
-    source: &str,
-) -> Result<String, String> {
-    let print = fingerprint(project, settings, runner)?;
-    let changed = || format!("{} changed while Chaos read it", project.file.display());
-    let bytes = std::fs::read(&project.file).map_err(|_| changed())?;
-    let now = match Language::of(&project.file) {
-        Some(Language::Python) => decode_source(&bytes).ok(),
-        Some(Language::TypeScript) => String::from_utf8(bytes).ok(),
-        None => None,
-    };
-    match now {
-        Some(now) if now == source => Ok(print),
-        _ => Err(changed()),
-    }
-}
-
-/// What earlier runs with this fingerprint measured, by the number each mutant has now.
-/// What earlier runs with this fingerprint measured, by the number each mutant has now, with
-/// those runs.
-fn earlier_results(
-    root: &Path,
-    file: &Path,
-    print: &str,
-    source: &str,
-    mutants: &[Mutant],
-) -> (HashMap<u32, Earlier>, Vec<SavedRun>) {
-    let runs = runs::earlier(root, file, print);
-    let none = |runs| (HashMap::new(), runs);
-    if runs.is_empty() {
-        return none(runs);
-    }
-    let found = reusable(&runs);
-    let Some(language) = Language::of(file) else {
-        return none(runs);
-    };
-    // Without keys nothing can be matched, which only costs the tests.
-    let Ok(made) = keys(source, file, language, mutants) else {
-        return none(runs);
-    };
-    let matched = mutants.iter().zip(made);
-    let by_id = matched
-        .filter_map(|(mutant, key)| Some((mutant.id, found.get(&key)?.clone())))
-        .collect();
-    (by_id, runs)
-}
-
-/// Every run that results were read from found that no test loads the file.
-fn no_test_loads_in(runs: &[SavedRun], carriers: &[RunId]) -> bool {
-    let mut theirs = runs
-        .iter()
-        .filter(|run| carriers.contains(&run.id))
-        .peekable();
-    theirs.peek().is_some() && theirs.all(|run| run.no_test_loads_file)
-}
-
-/// What the runs that results were read from said about the tests, marked as theirs: a test file
-/// that is broken or left out is still named when no test ran this time. Notes that this audit
-/// has itself are left out, and so are those that are already marked.
-fn repeat_notes(runs: &[SavedRun], carriers: &[RunId], notes: &mut Vec<String>) {
-    for run in runs.iter().filter(|run| carriers.contains(&run.id)) {
-        let id = &run.id;
-        let mut theirs: Vec<String> = Vec::new();
-        for note in &run.notes {
-            if notes.contains(note) {
-                continue;
-            }
-            if note.starts_with("From run ") {
-                theirs.push(note.clone());
-            } else {
-                theirs.push(format!("From run {id}: {note}"));
-            }
-        }
-        if run.test_files_left_out > 0 {
-            let n = run.test_files_left_out;
-            let were = if n == 1 { "was" } else { "were" };
-            theirs.push(format!(
-                "From run {id}: {} that can load this file {were} not used.",
-                crate::report::files(n)
-            ));
-        }
-        if let Some(test) = &run.still_running {
-            theirs.push(format!(
-                "From run {id}: No time for the other test files: {test} was still running."
-            ));
-        }
-        if !run.unreliable_tests.is_empty() {
-            let tests = crate::report::unreliable(&run.unreliable_tests);
-            theirs.push(format!("From run {id}: {tests}"));
-        }
-        if run.test_files_not_tried > 0 {
-            let n = run.test_files_not_tried;
-            let (do_not, were) = if n == 1 {
-                ("does not", "was")
-            } else {
-                ("do not", "were")
-            };
-            theirs.push(format!(
-                "From run {id}: {} that {do_not} seem to load this file {were} not tried.",
-                crate::report::files(n)
-            ));
-        }
-        for note in theirs {
-            if !notes.contains(&note) {
-                notes.push(note);
-            }
-        }
-    }
-}
-
-/// The results that are used again, as the tests would have given them.
-#[derive(Default)]
-struct Carried {
-    outcomes: BTreeMap<u32, Outcome>,
-    left_out: Vec<LeftOut>,
-    reused: Vec<(u32, RunId)>,
-}
-
-impl Carried {
-    /// False when the result has to be tested again after all.
-    fn add(&mut self, id: u32, earlier: &Earlier) -> bool {
-        let outcome = match &earlier.result {
-            SavedResult::Killed { test } => Outcome::Killed { test: test.clone() },
-            SavedResult::Survived { tests_run } => Outcome::Survived {
-                tests_run: *tests_run,
-            },
-            SavedResult::NotReached => Outcome::NotReached,
-            // No test result, so not counted as one.
-            SavedResult::CouldNotBeSwitched { reason: text } => {
-                let reason = reason(text);
-                self.left_out.push(LeftOut { id, reason });
-                self.outcomes.insert(id, Outcome::NotMeasured { reason });
-                return true;
-            }
-            _ => return false,
-        };
-        self.outcomes.insert(id, outcome);
-        self.reused.push((id, earlier.run.clone()));
-        true
     }
 }
 
