@@ -682,7 +682,7 @@ impl Skipped {
                 }
                 note.push('.');
             }
-            note.push_str(" Name a file or folder to audit it anyway.");
+            note.push_str(" To audit a skipped test, fixture, configuration, generated or hidden file anyway, name it or its folder. Packages, environments and what the project leaves out stay out.");
             notes.insert(0, note);
         }
         notes
@@ -925,9 +925,6 @@ enum Kind {
     Hidden,
 }
 
-/// Whether a file found below `folder` can be source code: a regular file of a language Chaos
-/// reads, no test, test double or fixture, nothing hidden, not the configuration of a tool and not
-/// generated.
 /// The first folder below `folder` that a filter skips by its name, on the way to `file`.
 fn skipping_folder(file: &Path, folder: &Path) -> Option<PathBuf> {
     let rel = file.strip_prefix(folder).ok()?;
@@ -942,6 +939,9 @@ fn skipping_folder(file: &Path, folder: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Whether a file found below `folder` can be source code: a regular file of a language Chaos
+/// reads, no test, test double or fixture, nothing hidden, not the configuration of a tool and not
+/// generated.
 fn kind_of(file: &Path, folder: &Path) -> Kind {
     let (Ok(rel), Some(language)) = (file.strip_prefix(folder), Language::of(file)) else {
         return Kind::NoSource;
@@ -1016,17 +1016,16 @@ fn weakest_first(rows: &mut [TriageRow]) {
     });
 }
 
-/// With more than `max` files, those with the most mutants. Both lists are in the order of the
-/// names, which is also the order of the audits.
+/// With more than `max` files, those with the most mutants. The chosen ones in the order they are
+/// audited, most mutants first and then by name, so that a cut by the time keeps the same
+/// priority. Those left out by name.
 fn most_mutants_first(mut counted: Vec<(String, usize)>, max: usize) -> (Vec<String>, Vec<String>) {
     counted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let left_out = counted.split_off(max.min(counted.len()));
-    let names = |list: Vec<(String, usize)>| {
-        let mut names: Vec<String> = list.into_iter().map(|(name, _)| name).collect();
-        names.sort();
-        names
-    };
-    (names(counted), names(left_out))
+    let chosen = counted.into_iter().map(|(name, _)| name).collect();
+    let mut left_out: Vec<String> = left_out.into_iter().map(|(name, _)| name).collect();
+    left_out.sort();
+    (chosen, left_out)
 }
 
 /// Each reason once, with its files in order.

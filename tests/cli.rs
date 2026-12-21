@@ -2845,11 +2845,14 @@ fn triage_counts_and_names_the_files_over_the_limit() {
 #[test]
 fn triage_shares_the_time() {
     let project = Project::priced();
-    // Audited first, by its name: its tests never end.
-    project.write("a_slow.py", "def slow(x):\n    return x + 1\n");
+    // Audited first, as it has more changes than `price.py`: its tests never end.
+    project.write(
+        "a_slow.py",
+        "def slow(x):\n    return x * 2 + x * 3 - x * 4 + x * 5 - x // 6 + x % 7\n",
+    );
     project.write(
         "tests/test_a_slow.py",
-        "import time\nfrom a_slow import slow\n\n\ndef test_slow():\n    time.sleep(1000)\n    assert slow(1) == 2\n",
+        "import time\nfrom a_slow import slow\n\n\ndef test_slow():\n    time.sleep(1000)\n    assert slow(1) == 7\n",
     );
     let began = Instant::now();
     let (code, report, err) = triage_json(&project, &[".", "--time-limit", "40"]);
@@ -2978,7 +2981,7 @@ fn a_cancelled_triage_leaves_no_copy_and_no_process() {
 }
 
 /// Two projects: `price.py` in the usual one, and `tax.py` in a second one next to it, whose test
-/// breaks `.chaos/ignored.json` of the first. `tax.py` is audited first, as its name is absolute,
+/// breaks `.chaos/ignored.json` of the first. `tax.py` has more changes and is audited first,
 /// so `price.py` then meets an error that concerns its whole project. The name of `tax.py`.
 fn breaks_the_ignored_file() -> (Project, String) {
     let project = Project::priced();
@@ -3000,11 +3003,15 @@ fn breaks_the_ignored_file() -> (Project, String) {
             common::python().display().to_string()
         ),
     );
-    write("tax.py", TAX);
+    // More changes than `price.py`, so that it is audited first.
+    write(
+        "tax.py",
+        "def tax(a):\n    return a * 2 + a * 3 - a * 4 + a * 5 - a // 6 + a % 7\n",
+    );
     write(
         "tests/test_tax.py",
         &format!(
-            "from tax import tax\n\n\ndef test_tax():\n    assert tax(2) == 4\n\n\ndef test_breaks():\n    import pathlib\n    p = pathlib.Path({:?})\n    p.parent.mkdir(exist_ok=True)\n    p.write_text('{{ broken')\n",
+            "from tax import tax\n\n\ndef test_tax():\n    assert tax(2) == 14\n\n\ndef test_breaks():\n    import pathlib\n    p = pathlib.Path({:?})\n    p.parent.mkdir(exist_ok=True)\n    p.write_text('{{ broken')\n",
             file.display().to_string()
         ),
     );
@@ -3055,4 +3062,34 @@ fn a_short_time_limit_still_audits_the_files_it_has_time_for() {
     let (_, out, _) = run(&project, &["triage", ".", "--time-limit", "5"]);
     assert!(out.contains("as the time was up"), "{out}");
     assert_eq!(project.sandboxes(), 0);
+}
+
+#[test]
+fn a_time_cut_keeps_the_files_with_the_most_mutants() {
+    let project = Project::priced();
+    // Last by name, first by size.
+    let big = format!(
+        "{}\n\ndef more(a, b):\n    return a * b - 1\n",
+        common::project::PRICE
+    );
+    project.write("zz_big.py", &big);
+    // Its tests take all of its share, so that the time is up after it.
+    project.write(
+        "tests/test_zz_big.py",
+        "import time\nimport zz_big\n\n\ndef test_big():\n    time.sleep(30)\n",
+    );
+    // Time for one file of at least 10 seconds, not for two.
+    let (code, report, err) = triage_json(&project, &[".", "--time-limit", "12"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        report["not_run"],
+        serde_json::json!(["price.py"]),
+        "{report}"
+    );
+    // The big one had its turn: a row, or a failure with the reason.
+    let failed = report["failed"].to_string();
+    assert!(
+        rows(&report) == ["zz_big.py"] || failed.contains("zz_big.py"),
+        "{report}"
+    );
 }

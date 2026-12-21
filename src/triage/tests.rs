@@ -163,7 +163,7 @@ fn tests_and_packages_are_not_audited() {
         "{notes}"
     );
     assert!(
-        notes.contains("Name a file or folder to audit it anyway."),
+        notes.contains("To audit a skipped test, fixture, configuration, generated or hidden file anyway, name it or its folder."),
         "{notes}"
     );
 }
@@ -329,10 +329,14 @@ fn more_files_than_the_limit_are_counted_and_not_hidden() {
         ("c.py".to_string(), 1),
         ("d.py".to_string(), 9),
     ];
-    let (chosen, left_out) = most_mutants_first(counted, 2);
-    // Audited in the order of their names, whatever their size.
+    let (chosen, left_out) = most_mutants_first(counted.clone(), 2);
     assert_eq!(chosen, ["b.py", "d.py"]);
     assert_eq!(left_out, ["a.py", "c.py"]);
+    // Audited in that order too, so that a cut by the time keeps the same priority. What is left
+    // out is told by name.
+    let (chosen, left_out) = most_mutants_first(counted, 3);
+    assert_eq!(chosen, ["b.py", "d.py", "a.py"]);
+    assert_eq!(left_out, ["c.py"]);
 }
 
 #[test]

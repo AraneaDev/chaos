@@ -1320,11 +1320,15 @@ async fn a_project_error_after_the_first_file_returns_the_rows_with_the_error() 
             common::python().display().to_string()
         ),
     );
-    write("tax.py", "def tax(amount):\n    return amount * 2\n");
+    // More changes than `price.py`, so that it is audited first.
+    write(
+        "tax.py",
+        "def tax(a):\n    return a * 2 + a * 3 - a * 4 + a * 5 - a // 6 + a % 7\n",
+    );
     write(
         "tests/test_tax.py",
         &format!(
-            "from tax import tax\n\n\ndef test_tax():\n    assert tax(2) == 4\n\n\ndef test_breaks():\n    import pathlib\n    p = pathlib.Path({:?})\n    p.parent.mkdir(exist_ok=True)\n    p.write_text('{{ broken')\n",
+            "from tax import tax\n\n\ndef test_tax():\n    assert tax(2) == 14\n\n\ndef test_breaks():\n    import pathlib\n    p = pathlib.Path({:?})\n    p.parent.mkdir(exist_ok=True)\n    p.write_text('{{ broken')\n",
             file.display().to_string()
         ),
     );
