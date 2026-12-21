@@ -902,15 +902,15 @@ enum Stop {
     Int,
 }
 
+/// A server that a test talks to by hand, with an audit of `price.py` sent to it.
+struct RawServer {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
 /// Talks to the server by hand, one JSON message per line, as any client does.
-fn stop_server_during_audit(how: Stop, in_setup: bool) {
-    let project = if in_setup {
-        let project = Project::priced();
-        delay_first_probe(&project, 4);
-        project
-    } else {
-        slow_project()
-    };
+fn start_raw_audit(project: &Project) -> RawServer {
     let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
     command.arg("mcp");
     project.env(&mut command);
@@ -943,7 +943,27 @@ fn stop_server_during_audit(how: Stop, in_setup: bool) {
     assert!(first.contains("\"jsonrpc\""), "{first}");
     send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "audit", "arguments": {"file": "price.py"}}}));
+        "params": {"name": "audit", "arguments": {"file": "price.py", "fresh": true}}}));
+    RawServer {
+        child,
+        stdin,
+        lines,
+    }
+}
+
+fn stop_server_during_audit(how: Stop, in_setup: bool) {
+    let project = if in_setup {
+        let project = Project::priced();
+        delay_first_probe(&project, 4);
+        project
+    } else {
+        slow_project()
+    };
+    let RawServer {
+        mut child,
+        stdin,
+        lines,
+    } = start_raw_audit(&project);
     if in_setup {
         wait_for_probe(&project);
     } else {
@@ -1011,6 +1031,49 @@ fn closing_stdin_during_setup_stops_everything() {
 #[test]
 fn sigterm_during_setup_stops_everything() {
     stop_server_during_audit(Stop::Term, true);
+}
+
+/// A client that goes away stops the audit at once: its tests end and its copy is deleted,
+/// not when a test or the time limit would have ended them.
+#[test]
+fn a_lost_client_stops_the_audit_within_two_seconds() {
+    let project = Project::priced();
+    project.write(
+        "tests/test_price.py",
+        &format!("import time\n{PRICE_TESTS}\n\ndef test_slow():\n    time.sleep(300)\n"),
+    );
+    // Far longer than the test may take, so only the lost client can end the audit in time.
+    project.write("chaos.toml", "time_limit = 600\n");
+    let RawServer {
+        mut child,
+        stdin,
+        lines: _lines,
+    } = start_raw_audit(&project);
+    wait_for_sandbox(&project);
+    assert!(!processes_in(&project.base(), child.id()).is_empty());
+    drop(stdin);
+    let began = Instant::now();
+    wait_until(
+        "the tests were still running 2 seconds after the client left",
+        Duration::from_secs(2),
+        || processes_in(&project.base(), child.id()).is_empty(),
+    );
+    wait_until(
+        "the sandbox was left 2 seconds after the client left",
+        Duration::from_secs(2).saturating_sub(began.elapsed()),
+        || project.sandboxes() == 0,
+    );
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "the server did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

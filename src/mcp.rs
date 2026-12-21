@@ -25,8 +25,11 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::io;
 use std::os::fd::FromRawFd;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
@@ -582,6 +585,35 @@ fn take_stdout() -> io::Result<tokio::fs::File> {
     }
 }
 
+/// stdin, which says when the client has closed it. rmcp first lets the calls that are running
+/// finish, for up to 5 seconds, and only then ends the connection. An audit would go on for all
+/// of that time, for a client that is no longer there.
+struct Input {
+    stdin: tokio::io::Stdin,
+    closed: CancellationToken,
+}
+
+impl AsyncRead for Input {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let (wanted, before) = (buf.remaining() > 0, buf.filled().len());
+        let poll = Pin::new(&mut self.stdin).poll_read(context, buf);
+        // Nothing read into room for something is the end of the input.
+        let ended = match &poll {
+            Poll::Ready(Ok(())) => wanted && buf.filled().len() == before,
+            Poll::Ready(Err(_)) => true,
+            Poll::Pending => false,
+        };
+        if ended {
+            self.closed.cancel();
+        }
+        poll
+    }
+}
+
 struct Signals {
     interrupt: Signal,
     terminate: Signal,
@@ -613,9 +645,14 @@ pub async fn serve(user: UserSettings) -> Result<(), ServeError> {
         shutdown: CancellationToken::new(),
     };
     let (turn, shutdown) = (Arc::clone(&chaos.turn), chaos.shutdown.clone());
+    let input = Input {
+        stdin: tokio::io::stdin(),
+        closed: CancellationToken::new(),
+    };
+    let client_gone = input.closed.clone();
     // The signals count from the start, also while the client has not said hello yet.
     let running = tokio::select! {
-        running = chaos.serve((tokio::io::stdin(), output)) => {
+        running = chaos.serve((input, output)) => {
             running.map_err(|error| ServeError::Start(error.to_string()))?
         }
         () = signals.next() => return Ok(()),
@@ -624,8 +661,11 @@ pub async fn serve(user: UserSettings) -> Result<(), ServeError> {
     let waiting = running.waiting();
     tokio::pin!(waiting);
 
+    // A client that is gone stops every call at once: each stops its tests, deletes its copy
+    // and frees the turn.
     let client_left = tokio::select! {
         _ = &mut waiting => true,
+        () = client_gone.cancelled() => true,
         () = signals.next() => false,
     };
     shutdown.cancel();
