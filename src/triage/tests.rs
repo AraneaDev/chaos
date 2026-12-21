@@ -163,7 +163,7 @@ fn tests_and_packages_are_not_audited() {
         "{notes}"
     );
     assert!(
-        notes.contains("To audit a skipped test, fixture, configuration, generated or hidden file anyway, name it or its folder."),
+        notes.contains("To audit a skipped fixture, configuration, generated or hidden file anyway, name it or its folder. Tests, packages"),
         "{notes}"
     );
 }

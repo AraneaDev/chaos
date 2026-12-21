@@ -682,7 +682,7 @@ impl Skipped {
                 }
                 note.push('.');
             }
-            note.push_str(" To audit a skipped test, fixture, configuration, generated or hidden file anyway, name it or its folder. Packages, environments and what the project leaves out stay out.");
+            note.push_str(" To audit a skipped fixture, configuration, generated or hidden file anyway, name it or its folder. Tests, packages, environments and what the project leaves out stay out.");
             notes.insert(0, note);
         }
         notes
