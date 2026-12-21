@@ -4,6 +4,7 @@
 pub mod git;
 
 use crate::config::{Settings, UserSettings};
+use crate::host::Off;
 use crate::limits::stop_tree;
 use crate::typescript::workspace;
 use std::fs;
@@ -25,6 +26,24 @@ pub enum Language {
 }
 
 impl Language {
+    pub const ALL: [Language; 2] = [Language::Python, Language::TypeScript];
+
+    /// As `languages_off` and the JSON of `chaos check` name it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Language::Python => "python",
+            Language::TypeScript => "typescript",
+        }
+    }
+
+    /// As a sentence names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Language::Python => "Python",
+            Language::TypeScript => "TypeScript and JavaScript",
+        }
+    }
+
     /// Chosen by the file extension alone. A `.d.ts` file holds types and no code.
     pub fn of(path: &Path) -> Option<Language> {
         match path.extension()?.to_str()? {
@@ -204,6 +223,25 @@ pub enum SetupError {
     },
     #[error("Cannot set up the sandbox: {0}")]
     SandboxProblem(String),
+    #[error("{} cannot be audited: {}", .file.display(), language_off(*.language, .why))]
+    LanguageOff {
+        language: Language,
+        file: PathBuf,
+        /// What `host::LanguageCheck::why` says.
+        why: String,
+    },
+}
+
+/// Why a language is off, without the file, so that triage can tell files alike once.
+pub(crate) fn language_off(language: Language, why: &str) -> String {
+    let is = match language {
+        Language::Python => "is",
+        Language::TypeScript => "are",
+    };
+    format!(
+        "{} {is} off on this machine, because {why}",
+        language.name()
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -359,6 +397,72 @@ pub fn locate(file: &Path, user: &UserSettings) -> Result<Location, SetupError> 
     locate_with(file, user, &WideFolders::of_this_process())
 }
 
+/// The widest allowed folder around `real`, or why there is none.
+fn boundary_of<'a>(
+    allowed: &'a [PathBuf],
+    user: &UserSettings,
+    real: &Path,
+) -> Result<&'a PathBuf, SetupError> {
+    widest_around(allowed, real).ok_or_else(|| {
+        if user.allowed_folders.is_empty() {
+            SetupError::NoAllowedFolder {
+                file: real.to_path_buf(),
+                config: crate::config::user_config_path()
+                    .map_or_else(|| USER_FILE.to_string(), |p| p.display().to_string()),
+            }
+        } else {
+            SetupError::OutsideAllowed {
+                file: real.to_path_buf(),
+                allowed: allowed
+                    .iter()
+                    .map(|f| f.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }
+        }
+    })
+}
+
+/// For `chaos check` of a folder: the project of `language` around it, as an audit of a file
+/// in that folder would find it, but only its own folder as the copy. `folder` is a real path.
+/// `None` for TypeScript without a `package.json`. Python needs no project file, so without
+/// one the folder itself is the project.
+pub(crate) fn locate_folder(
+    folder: &Path,
+    language: Language,
+    user: &UserSettings,
+) -> Result<Option<Location>, SetupError> {
+    let allowed = allowed_folders(user);
+    let boundary = boundary_of(&allowed, user, folder)?;
+    if user.languages_off.contains(&language) {
+        return Err(SetupError::LanguageOff {
+            language,
+            file: folder.to_path_buf(),
+            why: Off::Setting.why(language, None),
+        });
+    }
+    let names = language.project_files();
+    let root = match (project_file_dir(folder, boundary, names), language) {
+        (Some(root), _) => root,
+        (None, Language::Python) => folder.to_path_buf(),
+        (None, Language::TypeScript) => return Ok(None),
+    };
+    // A file in the project's own folder, as the file an audit starts from.
+    let file = names
+        .iter()
+        .map(|name| root.join(name))
+        .find(|file| file.is_file())
+        .unwrap_or_else(|| root.join("chaos.toml"));
+    Ok(Some(Location {
+        file,
+        language,
+        root: root.clone(),
+        copy_root: root,
+        in_git: false,
+        notes: vec![],
+    }))
+}
+
 /// As `locate`, with the too-wide folders given, so tests can name a home folder.
 pub(crate) fn locate_with(
     file: &Path,
@@ -367,24 +471,16 @@ pub(crate) fn locate_with(
 ) -> Result<Location, SetupError> {
     let (real, language) = real_source_file(file)?;
     let allowed = allowed_folders(user);
-    let boundary = widest_around(&allowed, &real).ok_or_else(|| {
-        if user.allowed_folders.is_empty() {
-            SetupError::NoAllowedFolder {
-                file: real.clone(),
-                config: crate::config::user_config_path()
-                    .map_or_else(|| USER_FILE.to_string(), |p| p.display().to_string()),
-            }
-        } else {
-            SetupError::OutsideAllowed {
-                file: real.clone(),
-                allowed: allowed
-                    .iter()
-                    .map(|f| f.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            }
-        }
-    })?;
+    let boundary = boundary_of(&allowed, user, &real)?;
+    // Only the setting is told here, from the paths alone. Whether the interpreter works is
+    // known once the project says which one it uses, in `open_project`.
+    if user.languages_off.contains(&language) {
+        return Err(SetupError::LanguageOff {
+            language,
+            file: real,
+            why: Off::Setting.why(language, None),
+        });
+    }
     let file_dir = real.parent().unwrap_or(&real);
     let mut notes = vec![];
     let git =
@@ -556,14 +652,35 @@ pub fn open_project_with(
     probe_timeout: Duration,
 ) -> Result<Project, SetupError> {
     let mut location = location;
-    let (python, info) = match location.language {
+    let language = location.language;
+    // The host check looked at the interpreter that the machine offers: the first `python3` on
+    // the path, and the Node that Chaos picks. It refuses an audit only when that is also the
+    // one this audit would use. A project with an interpreter of its own (a `.venv`, an active
+    // environment, `python` in chaos.toml) is audited with that one and stands or falls by
+    // what `probe` finds in it, also when the `python3` on the path is missing or too old.
+    // Node never comes from the project, so for TypeScript it is the same one. The one case
+    // apart: `find_node` also passes over a Node inside the project, which the host check
+    // cannot know, so a Node there that is first on the path decides the check alone.
+    let off = |uses_the_checked_one: bool| match user.host.why_off(language) {
+        Some(why) if uses_the_checked_one => Err(SetupError::LanguageOff {
+            language,
+            file: location.file.clone(),
+            why,
+        }),
+        _ => Ok(()),
+    };
+    let (python, info) = match language {
         Language::Python => {
             let python = choose_python(settings, user, env, &location.root, &location.copy_root)?;
+            off(env.fallback_python.is_none() && python == Path::new("python3"))?;
             let info = probe(&python, probe_timeout)?;
             (python, info)
         }
         // `typescript::runner::find_runner` finds what runs these tests.
-        Language::TypeScript => (PathBuf::new(), Probe::default()),
+        Language::TypeScript => {
+            off(true)?;
+            (PathBuf::new(), Probe::default())
+        }
     };
     let mut notes = std::mem::take(&mut location.notes);
     if location.in_git && !nested_repositories_noted(&location, &mut notes) {

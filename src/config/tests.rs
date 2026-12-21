@@ -558,3 +558,44 @@ fn the_config_of_the_runner_can_be_set() {
         );
     }
 }
+
+#[test]
+fn a_project_cannot_turn_languages_off() {
+    let message = error_of("languages_off = [\"typescript\"]\n");
+    assert!(
+        message.contains("`languages_off` cannot be set in a project"),
+        "{message}"
+    );
+    assert!(message.contains("config.toml"), "{message}");
+}
+
+#[test]
+fn the_user_file_can_turn_languages_off() {
+    let tmp = TempDir::new().unwrap();
+    let file = user_file(tmp.path(), "languages_off = [\"typescript\"]\n");
+    let user = load_user_settings_at(tmp.path(), &file, None).unwrap();
+    assert_eq!(user.languages_off, [Language::TypeScript]);
+    let file = user_file(tmp.path(), "languages_off = [\"python\", \"typescript\"]\n");
+    let user = load_user_settings_at(tmp.path(), &file, None).unwrap();
+    assert_eq!(user.languages_off, [Language::Python, Language::TypeScript]);
+    let file = user_file(tmp.path(), "allow_project_commands = true\n");
+    let user = load_user_settings_at(tmp.path(), &file, None).unwrap();
+    assert!(user.languages_off.is_empty());
+}
+
+#[test]
+fn an_unknown_language_names_the_two_there_are() {
+    let tmp = TempDir::new().unwrap();
+    for name in ["javascript", "ruby", "Python"] {
+        let file = user_file(tmp.path(), &format!("languages_off = [\"{name}\"]\n"));
+        let message = load_user_settings_at(tmp.path(), &file, None)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("languages_off"), "{message}");
+        assert!(message.contains(&format!("`{name}`")), "{message}");
+        assert!(
+            message.contains("`python`") && message.contains("`typescript`"),
+            "{message}"
+        );
+    }
+}

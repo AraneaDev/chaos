@@ -28,6 +28,8 @@ impl Folder {
         UserSettings {
             allowed_folders: vec![self.root.clone()],
             allow_project_commands: false,
+            languages_off: vec![],
+            host: crate::host::HostCheck::default(),
         }
     }
 

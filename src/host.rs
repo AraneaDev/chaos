@@ -1,0 +1,526 @@
+//! The host check: which languages this machine can run, with the interpreter of each, its
+//! version, and why a language is off. It runs at every start of Chaos, once per interpreter,
+//! and nothing of it is kept for the next start, so a Node installed later is simply found.
+//!
+//! This is the answer for the machine. Which interpreter an audit uses is still decided per
+//! project, in `project::open_project` and `typescript::runner`.
+
+use crate::config::{UserSettings, load_settings, load_user_node, user_config_path};
+use crate::project::{Language, SetupError, ask, language_off, locate_folder, open_project};
+use crate::typescript::runner::{can_run, find_runner, node_on_path};
+use schemars::JsonSchema;
+use serde::Serialize;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+/// The oldest of each that Chaos runs with, as the README says.
+const PYTHON_NEEDS: (u32, u32) = (3, 11);
+const NODE_NEEDS: u32 = 22;
+
+/// What this machine can run, one entry per language. Empty when it was not checked.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HostCheck {
+    pub languages: Vec<LanguageCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LanguageCheck {
+    pub language: Language,
+    /// The interpreter that was asked, or would have been. `None` when there is none.
+    pub program: Option<PathBuf>,
+    /// As the interpreter wrote it, without `Python ` or `v` in front.
+    pub version: Option<String>,
+    /// `None` when the language is on.
+    pub off: Option<Off>,
+}
+
+/// Why a language is off.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Off {
+    /// `languages_off` in the user's own settings file.
+    Setting,
+    /// No interpreter on the path, or none where the `node` setting points.
+    Missing,
+    TooOld {
+        found: String,
+        needs: &'static str,
+    },
+    /// The interpreter gave no answer that has a version in it.
+    Unreadable(String),
+}
+
+/// Where the interpreters come from, replaceable in tests.
+#[derive(Debug, Clone)]
+pub struct Env {
+    /// As in the environment variable `PATH`.
+    pub path: Option<OsString>,
+    /// `node` from the user's own settings file.
+    pub node: Option<PathBuf>,
+    /// For each `--version`.
+    pub timeout: Duration,
+}
+
+impl Env {
+    pub fn of_this_process() -> Result<Env, SetupError> {
+        Ok(Env {
+            path: std::env::var_os("PATH"),
+            node: load_user_node()?,
+            timeout: Duration::from_secs(5),
+        })
+    }
+}
+
+/// Checks each language: Python with the first `python3` on the path, TypeScript and
+/// JavaScript with the Node that Chaos would pick. Each is asked `--version` once.
+pub fn check(user: &UserSettings, env: &Env) -> HostCheck {
+    HostCheck {
+        languages: vec![check_python(user, env), check_typescript(user, env)],
+    }
+}
+
+fn check_python(user: &UserSettings, env: &Env) -> LanguageCheck {
+    let program = std::env::split_paths(env.path.as_deref().unwrap_or_default())
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join("python3"))
+        .find(|python| can_run(python));
+    let (version, problem) = match &program {
+        None => (None, Some(Off::Missing)),
+        Some(python) => {
+            let mut command = Command::new(python);
+            command.arg("--version");
+            ask_version(&mut command, python, env.timeout, "Python ", python_needs)
+        }
+    };
+    LanguageCheck::new(Language::Python, user, program, version, problem)
+}
+
+fn check_typescript(user: &UserSettings, env: &Env) -> LanguageCheck {
+    let program = match &env.node {
+        Some(node) => Some(node.clone()),
+        // Outside a project: which project an audit is for is not known here.
+        None => node_on_path(env.path.as_deref(), &[]),
+    };
+    let (version, problem) = match &program {
+        None => (None, Some(Off::Missing)),
+        Some(node) if !can_run(node) => (None, Some(Off::Missing)),
+        Some(node) => {
+            let mut command = Command::new(node);
+            command.arg("--version").env_remove("NODE_OPTIONS");
+            ask_version(&mut command, node, env.timeout, "v", node_needs)
+        }
+    };
+    LanguageCheck::new(Language::TypeScript, user, program, version, problem)
+}
+
+/// `3.12.0+` is 3.12: whatever follows the digits of a part is left out.
+fn python_needs(version: &str) -> Option<Option<Off>> {
+    let (major, minor) = major_minor(version)?;
+    let old = (major, minor) < PYTHON_NEEDS;
+    Some(old.then(|| too_old(version, "3.11")))
+}
+
+fn node_needs(version: &str) -> Option<Option<Off>> {
+    let (major, _) = major_minor(version)?;
+    Some((major < NODE_NEEDS).then(|| too_old(version, "22")))
+}
+
+fn too_old(found: &str, needs: &'static str) -> Off {
+    Off::TooOld {
+        found: found.to_string(),
+        needs,
+    }
+}
+
+/// The first two numbers, each with at least one digit.
+fn major_minor(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.split('.');
+    let mut number = || -> Option<u32> {
+        let part = parts.next()?;
+        let digits = &part[..part
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(part.len())];
+        digits.parse().ok()
+    };
+    Some((number()?, number()?))
+}
+
+type Judge = fn(&str) -> Option<Option<Off>>;
+
+/// Runs `command` and reads its version after `prefix`. Python 2 writes it to stderr.
+fn ask_version(
+    command: &mut Command,
+    program: &Path,
+    timeout: Duration,
+    prefix: &str,
+    judge: Judge,
+) -> (Option<String>, Option<Off>) {
+    let answer = match ask(command, program, timeout) {
+        Ok(answer) => answer,
+        Err(error) => return (None, Some(Off::Unreadable(error.to_string()))),
+    };
+    if !answer.status.success() {
+        let said = answer.stderr.trim();
+        let detail = match said {
+            "" => format!("it ended with {}", answer.status),
+            said => format!("it ended with {}: {}", answer.status, first_line(said)),
+        };
+        return (None, Some(Off::Unreadable(detail)));
+    }
+    let text = match answer.stdout.trim() {
+        "" => answer.stderr.trim(),
+        text => text,
+    };
+    if text.is_empty() {
+        return (
+            None,
+            Some(Off::Unreadable("it printed nothing".to_string())),
+        );
+    }
+    let unreadable = || Off::Unreadable(format!("it printed `{}`", first_line(text)));
+    let Some(version) = text
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.split_whitespace().next())
+    else {
+        return (None, Some(unreadable()));
+    };
+    match judge(version) {
+        Some(off) => (Some(version.to_string()), off),
+        None => (None, Some(unreadable())),
+    }
+}
+
+fn first_line(text: &str) -> &str {
+    let line = text.lines().next().unwrap_or("");
+    match line.char_indices().nth(200) {
+        Some((end, _)) => &line[..end],
+        None => line,
+    }
+}
+
+impl LanguageCheck {
+    fn new(
+        language: Language,
+        user: &UserSettings,
+        program: Option<PathBuf>,
+        version: Option<String>,
+        problem: Option<Off>,
+    ) -> LanguageCheck {
+        // The setting wins, and what was found is still told.
+        let off = if user.languages_off.contains(&language) {
+            Some(Off::Setting)
+        } else {
+            problem
+        };
+        LanguageCheck {
+            language,
+            program,
+            version,
+            off,
+        }
+    }
+
+    /// Why the language is off, with what to do, or `None` when it is on. It follows a
+    /// "because", so it starts in lower case.
+    pub fn why(&self) -> Option<String> {
+        Some(
+            self.off
+                .as_ref()?
+                .why(self.language, self.program.as_deref()),
+        )
+    }
+}
+
+/// The user's own settings file, as messages name it.
+fn settings_file() -> String {
+    user_config_path().map_or_else(
+        || "$XDG_CONFIG_HOME/chaos/config.toml, else ~/.config/chaos/config.toml".to_string(),
+        |file| file.display().to_string(),
+    )
+}
+
+const LOOKS_AGAIN: &str = "Chaos looks again each time it starts.";
+
+impl Off {
+    /// As `LanguageCheck::why`, with the program that was asked or looked for.
+    pub fn why(&self, language: Language, program: Option<&Path>) -> String {
+        let shown = |program: Option<&Path>| match program {
+            Some(program) => program.display().to_string(),
+            None => language.key().to_string(),
+        };
+        let file = settings_file();
+        match (self, language) {
+            (Off::Setting, _) => format!(
+                "`languages_off` in your own settings file ({file}) turns it off. Take `{}` out of that list to turn it on.",
+                language.key()
+            ),
+            (Off::Missing, Language::Python) => format!(
+                "no `python3` was found on your path. Install Python 3.11 or newer. A project with an interpreter of its own (a .venv or venv folder, an active virtual environment, or `python` in chaos.toml) is still audited with that one. {LOOKS_AGAIN}"
+            ),
+            (Off::Missing, Language::TypeScript) => match program {
+                Some(node) => format!(
+                    "`node` in your own settings file ({file}) names {}, which is not a program that can run. Set `node` to the path of Node 22 or newer. {LOOKS_AGAIN}",
+                    node.display()
+                ),
+                None => format!(
+                    "Node was not found on your path. Install Node 22 or newer, or set `node` to its path in your own settings file ({file}). {LOOKS_AGAIN}"
+                ),
+            },
+            (Off::TooOld { found, .. }, Language::Python) => format!(
+                "{} is Python {found}, and Chaos needs Python 3.11 or newer. Put a newer `python3` first on your path, or give the project an interpreter of its own. {LOOKS_AGAIN}",
+                shown(program)
+            ),
+            (Off::TooOld { found, .. }, Language::TypeScript) => format!(
+                "{} is Node {found}, and Chaos needs Node 22 or newer. Put a newer one first on your path, or set `node` to its path in your own settings file ({file}). {LOOKS_AGAIN}",
+                shown(program)
+            ),
+            (Off::Unreadable(detail), Language::Python) => format!(
+                "`{} --version` gave no version that Chaos can read ({detail}). Chaos needs Python 3.11 or newer as `python3` on your path. {LOOKS_AGAIN}",
+                shown(program)
+            ),
+            (Off::Unreadable(detail), Language::TypeScript) => format!(
+                "`{} --version` gave no version that Chaos can read ({detail}). Chaos needs Node 22 or newer, on your path or as `node` in your own settings file ({file}). {LOOKS_AGAIN}",
+                shown(program)
+            ),
+        }
+    }
+
+    fn key(&self) -> &'static str {
+        match self {
+            Off::Setting => "setting",
+            Off::Missing => "missing",
+            Off::TooOld { .. } => "too_old",
+            Off::Unreadable(_) => "unreadable",
+        }
+    }
+}
+
+impl HostCheck {
+    fn of(&self, language: Language) -> Option<&LanguageCheck> {
+        self.languages.iter().find(|l| l.language == language)
+    }
+
+    /// Whether the language is on. One that was not checked counts as on.
+    pub fn is_on(&self, language: Language) -> bool {
+        self.why_off(language).is_none()
+    }
+
+    /// Why the language is off, or `None` when it is on or was not checked.
+    pub fn why_off(&self, language: Language) -> Option<String> {
+        self.of(language)?.why()
+    }
+
+    pub fn report(&self) -> CheckReport {
+        CheckReport {
+            languages: self.languages.iter().map(LanguageReport::of).collect(),
+            folder: None,
+        }
+    }
+
+    /// One line per language.
+    pub fn text(&self) -> String {
+        self.report().text()
+    }
+}
+
+/// What `chaos check` and the `check` tool answer.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct CheckReport {
+    /// Python, then TypeScript, which covers JavaScript too.
+    pub languages: Vec<LanguageReport>,
+    /// What an audit in the folder would use, when a folder was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<FolderReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct LanguageReport {
+    /// `python` or `typescript`.
+    pub language: String,
+    pub on: bool,
+    /// The interpreter that was asked.
+    pub program: Option<String>,
+    pub version: Option<String>,
+    /// `setting`, `missing`, `too_old` or `unreadable`, when it is off.
+    pub off: Option<String>,
+    /// Why it is off and what to do, when it is off.
+    pub why: Option<String>,
+}
+
+impl LanguageReport {
+    fn of(check: &LanguageCheck) -> LanguageReport {
+        LanguageReport {
+            language: check.language.key().to_string(),
+            on: check.off.is_none(),
+            program: check.program.as_ref().map(|p| p.display().to_string()),
+            version: check.version.clone(),
+            off: check.off.as_ref().map(|off| off.key().to_string()),
+            why: check.why(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct FolderReport {
+    pub path: String,
+    /// One per language.
+    pub tools: Vec<ToolReport>,
+}
+
+/// What runs the tests of one language in the folder, or why nothing can.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct ToolReport {
+    /// `python` or `typescript`.
+    pub language: String,
+    /// The folder of the project, where its tests run from.
+    pub project: Option<String>,
+    /// `pytest`, `vitest` or `jest`.
+    pub runner: Option<String>,
+    pub version: Option<String>,
+    /// The Python or the Node that runs the runner.
+    pub interpreter: Option<String>,
+    /// Why an audit there could not run, or that there is no project of this language.
+    pub problem: Option<String>,
+}
+
+impl CheckReport {
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        for (report, language) in self.languages.iter().zip(Language::ALL) {
+            let line = match (&report.why, &report.program, &report.version) {
+                (Some(why), _, _) => format!("{}: off. {}", language.name(), capital(why)),
+                (None, Some(program), Some(version)) => {
+                    let interpreter = match language {
+                        Language::Python => "Python",
+                        Language::TypeScript => "Node",
+                    };
+                    format!(
+                        "{}: on, {interpreter} {version} at {program}.",
+                        language.name()
+                    )
+                }
+                (None, _, _) => format!("{}: not checked.", language.name()),
+            };
+            text.push_str(&line);
+            text.push('\n');
+        }
+        if let Some(folder) = &self.folder {
+            text.push_str(&format!("\nAn audit in {} would use:\n", folder.path));
+            for (tool, language) in folder.tools.iter().zip(Language::ALL) {
+                let line = match tool {
+                    ToolReport {
+                        problem: Some(problem),
+                        ..
+                    } => format!("{}: nothing. {}", language.name(), capital(problem)),
+                    ToolReport {
+                        runner: Some(runner),
+                        version: Some(version),
+                        interpreter: Some(interpreter),
+                        project: Some(project),
+                        ..
+                    } => format!(
+                        "{}: {runner} {version}, run by {interpreter}, for the project in {project}.",
+                        language.name()
+                    ),
+                    _ => format!("{}: nothing.", language.name()),
+                };
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        text
+    }
+}
+
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// What `chaos check` and the `check` tool answer: the host check from the start, and with a
+/// folder also what an audit of a file in that folder would use. That runs no tests, but it
+/// asks the project's interpreter for its versions as an audit does.
+pub fn report(folder: Option<&Path>, user: &UserSettings) -> Result<CheckReport, String> {
+    let mut report = user.host.report();
+    if let Some(folder) = folder {
+        let real = folder
+            .canonicalize()
+            .map_err(|error| format!("cannot use {}: {error}", folder.display()))?;
+        if !real.is_dir() {
+            return Err(format!("{} is not a folder.", folder.display()));
+        }
+        report.folder = Some(FolderReport {
+            path: real.display().to_string(),
+            tools: Language::ALL
+                .into_iter()
+                .map(|language| tool_in(&real, language, user))
+                .collect(),
+        });
+    }
+    Ok(report)
+}
+
+fn tool_in(folder: &Path, language: Language, user: &UserSettings) -> ToolReport {
+    let mut tool = ToolReport {
+        language: language.key().to_string(),
+        project: None,
+        runner: None,
+        version: None,
+        interpreter: None,
+        problem: None,
+    };
+    let problem = |error: SetupError| match error {
+        // The folder stands for the file, so the reason alone says it.
+        SetupError::LanguageOff { language, why, .. } => language_off(language, &why) + ".",
+        error => error.to_string(),
+    };
+    let location = match locate_folder(folder, language, user) {
+        Ok(Some(location)) => location,
+        Ok(None) => {
+            tool.problem = Some(format!(
+                "there is no package.json in {} or in a folder above it that Chaos may use.",
+                folder.display()
+            ));
+            return tool;
+        }
+        Err(error) => {
+            tool.problem = Some(problem(error));
+            return tool;
+        }
+    };
+    tool.project = Some(location.root.display().to_string());
+    let found = load_settings(&location.root).and_then(|settings| {
+        let project = open_project(location, &settings, user)?;
+        match language {
+            Language::Python => Ok((
+                "pytest".to_string(),
+                format!("{}.{}", project.pytest_version.0, project.pytest_version.1),
+                project.python,
+            )),
+            Language::TypeScript => {
+                let runner = find_runner(&project, &settings)?;
+                Ok((
+                    runner.kind.name().to_string(),
+                    runner.version.to_string(),
+                    runner.node,
+                ))
+            }
+        }
+    });
+    match found {
+        Ok((runner, version, interpreter)) => {
+            tool.runner = Some(runner);
+            tool.version = Some(version);
+            tool.interpreter = Some(interpreter.display().to_string());
+        }
+        Err(error) => tool.problem = Some(problem(error)),
+    }
+    tool
+}
+
+#[cfg(test)]
+mod tests;

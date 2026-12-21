@@ -1,7 +1,8 @@
 //! `chaos.toml` and the user's own settings file.
 
+use crate::host::HostCheck;
 use crate::mutant::Mutator;
-use crate::project::{SetupError, WideFolders, git_root};
+use crate::project::{Language, SetupError, WideFolders, git_root};
 use crate::typescript::runner::RunnerKind;
 use serde::Deserialize;
 use std::io::Read;
@@ -64,11 +65,21 @@ impl Default for Settings {
 pub struct UserSettings {
     pub allowed_folders: Vec<PathBuf>,
     pub allow_project_commands: bool,
+    /// Off even when this machine can run them.
+    pub languages_off: Vec<Language>,
+    /// What this machine can run, as `host::check` found it when Chaos started. Not a setting:
+    /// empty until the command line or the MCP server fills it in, and empty means unchecked.
+    pub host: HostCheck,
 }
 
 /// Keys that only the user's own settings file may hold. A project that could set them
 /// would decide for itself what Chaos is allowed to copy and run.
-const USER_ONLY_KEYS: [&str; 3] = ["allowed_folders", "allow_project_commands", "node"];
+const USER_ONLY_KEYS: [&str; 4] = [
+    "allowed_folders",
+    "allow_project_commands",
+    "node",
+    "languages_off",
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,6 +103,7 @@ struct RawUserSettings {
     allowed_folders: Option<Vec<String>>,
     allow_project_commands: Option<bool>,
     node: Option<String>,
+    languages_off: Option<Vec<String>>,
 }
 
 fn invalid(file: &Path, key: &'static str, allowed: impl Into<String>) -> SetupError {
@@ -418,7 +430,26 @@ fn load_user_settings_with(
     Ok(UserSettings {
         allowed_folders,
         allow_project_commands: raw.allow_project_commands.unwrap_or(false),
+        languages_off: languages_of(file, raw.languages_off.unwrap_or_default())?,
+        host: HostCheck::default(),
     })
+}
+
+/// `python` and `typescript`, which covers JavaScript too.
+fn languages_of(file: &Path, names: Vec<String>) -> Result<Vec<Language>, SetupError> {
+    let mut languages = vec![];
+    for name in names {
+        let Some(language) = Language::ALL.into_iter().find(|l| l.key() == name) else {
+            let allowed = format!(
+                "a list of `python` and `typescript`, which covers JavaScript too (got `{name}`)"
+            );
+            return Err(invalid(file, "languages_off", allowed));
+        };
+        if !languages.contains(&language) {
+            languages.push(language);
+        }
+    }
+    Ok(languages)
 }
 
 /// Without a setting only the repository the user works in is open to Chaos, or the
@@ -449,6 +480,8 @@ fn default_user_settings(
     Ok(UserSettings {
         allowed_folders: folder.into_iter().collect(),
         allow_project_commands: false,
+        languages_off: vec![],
+        host: HostCheck::default(),
     })
 }
 

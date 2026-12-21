@@ -7,6 +7,7 @@
 
 use crate::audit::{AuditError, AuditRequest, audit, blocking, line_range, time_limit};
 use crate::config::UserSettings;
+use crate::host::{CheckReport, report};
 use crate::ignored::{IgnoreReport, ignore};
 use crate::report::{ProgressText, Report, Shown};
 use crate::runs::RunId;
@@ -25,6 +26,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::io;
 use std::os::fd::FromRawFd;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -38,6 +40,7 @@ const AUDIT: &str = "audit";
 const VERIFY: &str = "verify";
 const IGNORE: &str = "ignore";
 const TRIAGE: &str = "triage";
+const CHECK: &str = "check";
 const AUDIT_DESCRIPTION: &str = "Use this to find where the tests of one Python, TypeScript or JavaScript file are weak: it makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Changes set aside with the ignore tool are not tested and are counted as ignored. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off). Results of an earlier audit of the same code and tests are used again, and the result says how many; \"fresh\" tests everything again. When a change survived or was not reached, the answer ends with the run to give to verify once you have added tests.";
 
 const VERIFY_DESCRIPTION: &str = "Use this after you have added or changed tests for what an `audit` missed, to see whether the tests catch it now. Give it the \"runId\" from the first line of that audit. It runs the project's tests only for the changes which survived or were not reached in that run, also those that the report did not show, so it is faster than another audit. Each change is then in one list. Now caught means the tests notice it now. Still missed means it was tested again and no test notices it. Gone means its code has changed, so it was not tested and that says nothing about the tests. Unknown means it has no result, with the reason. Each change keeps its number of that run. The run stays as it is, so you can do this again after more tests.";
@@ -61,6 +64,17 @@ pub enum ServeError {
     Signals(io::Error),
     #[error("the MCP connection did not start: {0}")]
     Start(String),
+}
+
+const CHECK_DESCRIPTION: &str = "Use this when an audit is refused because a language is off, or before the first audit on a machine: it tells which languages this machine can run, Python with the first python3 on the path and TypeScript or JavaScript with Node, each with its version and path, or why it is off and what to install or change. Chaos needs Python 3.11 or newer and Node 22 or newer. The machine is checked when the server starts, so restart the server after installing one. With \"folder\" it also tells what an audit of a file in that folder would use: pytest and its interpreter, or vitest or jest and its Node, or why an audit there cannot run. That asks the project's interpreter for its versions and runs no tests.";
+
+/// What a client may send to the `check` tool.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CheckInput {
+    /// A folder, absolute or relative to the folder the server runs in, to also tell what an
+    /// audit there would use.
+    folder: Option<String>,
 }
 
 /// What a client may send to the `audit` tool.
@@ -262,8 +276,11 @@ impl ServerHandler for Chaos {
         let triage = tool(TRIAGE, TRIAGE_DESCRIPTION)
             .with_input_schema::<TriageInput>()
             .with_output_schema::<TriageReport>();
+        let check = tool(CHECK, CHECK_DESCRIPTION)
+            .with_input_schema::<CheckInput>()
+            .with_output_schema::<CheckReport>();
         Ok(ListToolsResult {
-            tools: vec![audit, verify, ignore, triage],
+            tools: vec![audit, verify, ignore, triage, check],
             ..Default::default()
         })
     }
@@ -326,6 +343,20 @@ impl ServerHandler for Chaos {
                     Err(message) => failure(message),
                 }
             }
+            CHECK => match parse_input::<CheckInput>(arguments, &[]) {
+                // Not in the turn of an audit: it changes nothing and tests nothing.
+                Ok(input) => {
+                    let user = Arc::clone(&self.user);
+                    let folder = input.folder.map(PathBuf::from);
+                    let found = blocking(move || report(folder.as_deref(), &user)).await;
+                    match found {
+                        Ok(Ok(report)) => checked(&report),
+                        Ok(Err(message)) => failure(message),
+                        Err(error) => failure(error.to_string()),
+                    }
+                }
+                Err(message) => failure(message),
+            },
             name => {
                 return Err(McpError::invalid_params(
                     format!("there is no tool `{name}`"),
@@ -495,6 +526,18 @@ fn cancelled() -> String {
     "The audit was cancelled".to_string()
 }
 
+/// The answer of the `check` tool, as text and as data.
+fn checked(report: &CheckReport) -> CallToolResult {
+    match serde_json::to_value(report) {
+        Ok(data) => {
+            let mut result = CallToolResult::success(vec![ContentBlock::text(report.text())]);
+            result.structured_content = Some(data);
+            result
+        }
+        Err(error) => failure(format!("cannot write the result: {error}")),
+    }
+}
+
 /// A tool error: the message as the client shows it, and nothing around it.
 fn failure(message: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message)])
@@ -634,6 +677,10 @@ impl Signals {
 /// running is stopped first, so no test process and no copy of a project stays behind.
 pub async fn serve(user: UserSettings) -> Result<(), ServeError> {
     let output = take_stdout().map_err(ServeError::Stdio)?;
+    // The check ran once at the start, and every audit of this server goes by it.
+    for line in user.host.text().lines() {
+        eprintln!("chaos: {line}");
+    }
     let mut signals = Signals {
         interrupt: signal(SignalKind::interrupt()).map_err(ServeError::Signals)?,
         terminate: signal(SignalKind::terminate()).map_err(ServeError::Signals)?,

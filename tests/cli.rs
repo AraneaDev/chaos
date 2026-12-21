@@ -3205,3 +3205,142 @@ fn a_time_cut_keeps_the_files_with_the_most_mutants() {
         "{report}"
     );
 }
+
+/// A path with git on it and nothing else, so that this machine has no Node and no `python3`.
+fn path_without_interpreters(project: &Project) -> String {
+    let folder = project.base().join("nobin");
+    fs::create_dir_all(&folder).unwrap();
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(git, folder.join("git")).unwrap();
+    folder.display().to_string()
+}
+
+fn run_with_path(project: &Project, path: &str, args: &[&str]) -> (i32, String, String) {
+    let output = project.chaos(args).env("PATH", path).output().unwrap();
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn an_audit_of_typescript_without_node_says_what_to_install() {
+    let project = Project::priced();
+    project.write("package.json", "{}");
+    project.write("price.ts", "export const a = (x: number) => x > 1;\n");
+    let path = path_without_interpreters(&project);
+    let (code, out, err) = run_with_path(&project, &path, &["audit", "price.ts"]);
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(err.contains("price.ts"), "{err}");
+    assert!(err.contains("Node 22 or newer"), "{err}");
+    assert!(err.contains("`node`"), "{err}");
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[test]
+fn triage_tells_a_file_of_a_language_that_is_off_and_goes_on() {
+    let project = Project::priced();
+    project.write("package.json", "{}");
+    project.write("price.ts", "export const a = (x: number) => x > 1;\n");
+    let path = path_without_interpreters(&project);
+    let (code, out, err) = run_with_path(
+        &project,
+        &path,
+        &["triage", "--fresh", "--json", "price.py", "price.ts"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rows(&report), ["price.py"], "{report}");
+    let failed = report["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{report}");
+    assert_eq!(
+        failed[0]["files"],
+        serde_json::json!(["price.ts"]),
+        "{report}"
+    );
+    let reason = failed[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("Node 22 or newer"), "{reason}");
+}
+
+#[test]
+fn check_as_json_lists_both_languages() {
+    let project = Project::priced();
+    let (code, out, err) = run(&project, &["check", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let languages = report["languages"].as_array().unwrap();
+    let names: Vec<&str> = languages
+        .iter()
+        .map(|l| l["language"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["python", "typescript"], "{report}");
+    for language in languages {
+        assert!(language["on"].is_boolean(), "{report}");
+    }
+    let (code, out, err) = run(&project, &["check"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Python: "), "{out}");
+    assert!(out.contains("TypeScript and JavaScript: "), "{out}");
+}
+
+#[test]
+fn check_without_interpreters_says_what_is_missing() {
+    let project = Project::priced();
+    let path = path_without_interpreters(&project);
+    let (code, out, err) = run_with_path(&project, &path, &["check"]);
+    // Missing languages are no failure of the check itself.
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Python: off"), "{out}");
+    assert!(out.contains("Python 3.11 or newer"), "{out}");
+    assert!(out.contains("TypeScript and JavaScript: off"), "{out}");
+    assert!(out.contains("Node 22 or newer"), "{out}");
+}
+
+#[test]
+fn check_of_a_folder_names_what_an_audit_there_would_use() {
+    let project = Project::priced();
+    let (code, out, err) = run(&project, &["check", "."]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("pytest 9"), "{out}");
+    let (code, out, err) = run(&project, &["check", ".", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let tools = report["folder"]["tools"].as_array().unwrap();
+    let python = tools.iter().find(|t| t["language"] == "python").unwrap();
+    assert_eq!(python["runner"], "pytest", "{report}");
+    assert!(
+        python["version"].as_str().unwrap().starts_with("9."),
+        "{report}"
+    );
+
+    let typescript = Project::priced_typescript();
+    let (code, out, err) = run(&typescript, &["check", "."]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("vitest 5"), "{out}");
+}
+
+#[test]
+fn a_language_turned_off_in_the_user_file_is_refused() {
+    let project = Project::priced();
+    let config = project.base().join("cfg/chaos/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{text}languages_off = [\"python\"]\n")).unwrap();
+    let (code, _, err) = run(&project, &["audit", "price.py"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("languages_off"), "{err}");
+    let (code, out, err) = run(&project, &["check"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Python: off"), "{out}");
+    fs::write(&config, text).unwrap();
+    project.write("chaos.toml", "languages_off = [\"typescript\"]\n");
+    let (code, _, err) = run(&project, &["audit", "price.py", "--list"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("`languages_off` cannot be set in a project"),
+        "{err}"
+    );
+}

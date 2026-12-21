@@ -91,6 +91,8 @@ async fn audit(copy: &Copy, file: &str) -> (Audited, Vec<String>) {
     let user = UserSettings {
         allowed_folders: vec![copy.repo.clone()],
         allow_project_commands: false,
+        languages_off: vec![],
+        host: chaos::host::HostCheck::default(),
     };
     let mut settings = chaos::config::load_settings(&copy.repo).unwrap();
     settings.workers = Some(2);

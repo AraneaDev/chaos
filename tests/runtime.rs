@@ -33,6 +33,8 @@ async fn finding_the_mutants_of_a_large_file_does_not_hold_up_the_runtime() {
     let user = UserSettings {
         allowed_folders: vec![project.base()],
         allow_project_commands: true,
+        languages_off: vec![],
+        host: chaos::host::HostCheck::default(),
     };
     let stop = CancellationToken::new();
     let mut longest = Duration::ZERO;

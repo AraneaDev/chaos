@@ -9,7 +9,7 @@ use super::scripts::{self, Reading};
 use crate::config::{Settings, load_user_node};
 use crate::project::{Project, SetupError, WideFolders, ask};
 use serde_json::{Map, Value};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::Read;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -659,18 +659,7 @@ fn find_node(
 ) -> Result<PathBuf, SetupError> {
     let node = match &source.configured {
         Some(node) => node.clone(),
-        None => {
-            let path = source.path.clone().unwrap_or_default();
-            std::env::split_paths(&path)
-                .filter(|folder| folder.is_absolute() && !is_of_packages(folder))
-                .map(|folder| folder.join("node"))
-                .find(|node| {
-                    let can_run = std::fs::metadata(node)
-                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-                    can_run && stays_outside(node, project)
-                })
-                .ok_or(SetupError::NoNode)?
-        }
+        None => node_on_path(source.path.as_deref(), project).ok_or(SetupError::NoNode)?,
     };
     // A version manager puts a program of its own on the path, which chooses a Node by the
     // folder it is started in. Asked for its real place, outside the project, the choice is
@@ -700,6 +689,20 @@ fn find_node(
     let real = lines.next().map(PathBuf::from);
     real.filter(|real| real.is_absolute() && real.is_file())
         .ok_or_else(unexpected)
+}
+
+/// The first `node` on the path that can run, in a folder that is no package folder and with
+/// a way to it that never enters one of `project`.
+pub(crate) fn node_on_path(path: Option<&OsStr>, project: &[PathBuf]) -> Option<PathBuf> {
+    std::env::split_paths(path.unwrap_or_default())
+        .filter(|folder| folder.is_absolute() && !is_of_packages(folder))
+        .map(|folder| folder.join("node"))
+        .find(|node| can_run(node) && stays_outside(node, project))
+}
+
+/// A regular file that someone may run.
+pub(crate) fn can_run(file: &Path) -> bool {
+    std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// Whether a folder of the path is in a `node_modules`. Those are put there for the tools of

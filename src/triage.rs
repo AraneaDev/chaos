@@ -6,7 +6,7 @@ use crate::audit::{AuditError, AuditRequest, audit, blocking, list};
 use crate::changed::{ChangedError, changed_files, checked_base};
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::ignored::{FILE, load_ignored};
-use crate::project::{Language, SetupError, allowed_folder, git, locate};
+use crate::project::{Language, SetupError, allowed_folder, git, language_off, locate};
 use crate::report::{ProgressText, Report, Shown, Survivor, copy_is_left, name};
 use crate::sandbox::Rules;
 use crate::schedule::Progress;
@@ -607,6 +607,9 @@ fn reason_of(error: &AuditError) -> String {
         AuditError::Decode { error, .. } => error.to_string(),
         AuditError::Find { error, .. } => error.to_string(),
         AuditError::Read { source, .. } => format!("cannot read it: {source}"),
+        AuditError::Setup(SetupError::LanguageOff { language, why, .. }) => {
+            language_off(*language, why)
+        }
         other => other.to_string(),
     }
 }

@@ -16,6 +16,24 @@ The binary is `target/release/chaos`. The examples below type `chaos`, so put it
 
 Chaos supports Linux and macOS, Python 3.11 and newer with pytest 9, and TypeScript and JavaScript with vitest 4 or 5 or jest 30 on Node 22 or newer. Other versions are refused with a message. I have never run it on a real Mac yet.
 
+## What this machine supports
+
+Each time Chaos starts, every command and once when `chaos mcp` starts, it checks which languages this machine can run. Python needs the first `python3` on your path to be 3.11 or newer. TypeScript and JavaScript need Node 22 or newer: the one that `node` in your own settings file names, else the first on your path outside any `node_modules`. Each is asked `--version` once, which takes well under a second, and nothing is kept for the next start, so a Node you install later is simply found.
+
+```text
+chaos check [<folder>] [--json]
+```
+
+`chaos check` shows each language with its version and path, or why it is off and what to install or change. With a folder it also shows what an audit of a file there would use: pytest and its interpreter, or vitest or jest and its Node, or why an audit there cannot run. It runs no tests, but it does ask the project's interpreter for its versions, as an audit does. A language that is off is no failure of the check, so it exits with 0.
+
+An audit, verify or triage of a file whose language is off stops before anything is copied or run, with a message that says why and what to do. Triage gives such a file its row with the reason and goes on with the others. A project with an interpreter of its own (a `.venv` or `venv`, an active virtual environment, or `python` in `chaos.toml`) is audited with that one, so it is not refused because the `python3` on your path is missing or too old. `--list` and `chaos ignore` run no interpreter, so only a language you turned off yourself stops them.
+
+To keep a language off even when it works, name it in your own settings file. `typescript` covers JavaScript too:
+
+```toml
+languages_off = ["typescript"]
+```
+
 ## Use
 
 A day with Chaos goes in four steps. `chaos triage` finds the files whose tests miss the most, `chaos audit` shows what the tests of one of them miss, `chaos verify` checks that the tests you then add catch it, and `chaos ignore` sets aside what no test needs to catch. Each has its section below, and the MCP server offers the same four as tools.
@@ -27,6 +45,7 @@ chaos verify <run> [--time-limit SECONDS] [--json]
 chaos ignore <run> <number>... --reason TEXT
 chaos ignore <run> <number>... --remove
 chaos triage [<path>...] [--diff-base COMMIT] [--max-files N] [--time-limit SECONDS] [--strings | --no-strings] [--fresh] [--json]
+chaos check [<folder>] [--json]
 ```
 
 ### `chaos audit`
@@ -226,7 +245,7 @@ Everything about tax.py: chaos audit tax.py. After adding tests: verify 2d49f4
 
 ## MCP server
 
-`chaos mcp` offers the four commands as MCP tools over stdin and stdout, so an AI agent can run the same loop. Add it to your client like any other stdio server. In Claude Code:
+`chaos mcp` offers the four commands and `check` as MCP tools over stdin and stdout, so an AI agent can run the same loop. Add it to your client like any other stdio server. In Claude Code:
 
 ```text
 claude mcp add chaos -- chaos mcp
@@ -240,7 +259,7 @@ Other clients take the same command in their config:
 
 The server runs in the folder your client starts it in, and a relative `file` is resolved from there. The allowed folders are the same as for `chaos audit`: without `allowed_folders` in your settings file, only the git root of that folder, or the folder itself outside git.
 
-There are four tools, `audit`, `verify`, `ignore` and `triage`. The inputs of `audit` use the same limits as the command line:
+There are five tools, `audit`, `verify`, `ignore`, `triage` and `check`. The inputs of `audit` use the same limits as the command line:
 
 | Input | Meaning |
 |---|---|
@@ -257,6 +276,8 @@ There are four tools, `audit`, `verify`, `ignore` and `triage`. The inputs of `a
 `triage` takes `paths`, a list of files and folders, or `diffBase`, or both, and optionally `maxFiles` (25), `timeLimit` (3600 seconds for the whole triage), `strings` and `fresh`, as the command line does. Its result has `files`, the rows weakest first, each with its `run`, and `failed`, `not_run`, `not_run_reason`, `left_out`, `nothing_to_change` and `error`. With an error after the first file the call is a tool error that still carries this result.
 
 `ignore` takes `runId`, the numbers of the changes in `mutants`, and either `reason` or `remove: true`. It waits for its turn like an audit, so an audit never reads `.chaos/ignored.json` while it is written.
+
+`check` takes an optional `folder` and answers what `chaos check --json` prints. The machine is checked once, when the server starts, and the server writes the result to stderr. Every audit of that server goes by it, so restart the server after you install Python or Node.
 
 Inputs that are left out come from the project's `chaos.toml`, else the defaults: no string changes, 20 places with survivors, 900 seconds. Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
 
@@ -450,12 +471,13 @@ The copy root is the project folder, or the git repository around it when git tr
 
 For TypeScript and JavaScript the copy gets its own `node_modules` folders. They hold a link to each installed package, so the packages are used where they are, and the packages of your own workspace are those of the copy. Own code in a `node_modules` folder, such as a fixture, is copied: what git tracks, or outside git what is in a `node_modules` without a `package.json` next to it. The caches `.cache`, `.vite`, `.vite-temp`, `.vitest`, `.vitest-cache` and `.experimental-vitest-cache` in it are left out, and so are the stores `.pnpm-store` and `.yarn/cache`. Outside git, a package of a workspace is copied with the whole workspace, as far as `allowed_folders` permits.
 
-Three settings cannot be set in a project, because a project must not decide what Chaos may copy or run. They go in `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`:
+Four settings cannot be set in a project, because a project must not decide what Chaos may copy or run. They go in `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`:
 
 ```toml
 allowed_folders = ["~/code"]
 allow_project_commands = false
 node = "~/.nvm/versions/node/v22.20.0/bin/node"
+languages_off = []
 ```
 
 Without `allowed_folders`, Chaos only allows the git root of the folder you start it in, or that folder itself outside git.

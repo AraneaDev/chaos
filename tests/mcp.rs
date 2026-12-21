@@ -209,7 +209,7 @@ async fn lists_the_tools_with_their_schemas() {
     let project = Project::priced();
     let server = Server::start(&project).await;
     let tools = server.client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     // The first sentence of each says when to use it, so an agent can choose by that alone.
     for tool in &tools {
         let description = tool.description.as_deref().unwrap();
@@ -1413,4 +1413,42 @@ async fn a_project_error_after_the_first_file_returns_the_rows_with_the_error() 
         "{result}"
     );
     assert!(text_of(&result).contains("ignored.json"), "{result}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_returns_the_same_report_as_the_command_line() {
+    let project = Project::priced();
+    let server = Server::start(&project).await;
+    let tools = server.client.list_all_tools().await.unwrap();
+    let tool = serde_json::to_value(&tools[4]).unwrap();
+    assert_eq!(tool["name"], "check");
+    let input = &tool["inputSchema"];
+    assert_eq!(input["additionalProperties"], json!(false));
+    let properties = input["properties"].as_object().unwrap();
+    let names: Vec<&str> = properties.keys().map(String::as_str).collect();
+    assert_eq!(names, ["folder"]);
+    assert!(
+        tool["outputSchema"]["properties"]["languages"].is_object(),
+        "{tool}"
+    );
+
+    let request = CallToolRequestParams::new("check").with_arguments(arguments(json!({})));
+    let result = call_with(&server, request).await;
+    assert_eq!(result["isError"], false, "{result}");
+    let mut command = project.chaos(&["check", "--json"]);
+    let output = command.output().unwrap();
+    let cli: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["structuredContent"], cli, "{result}");
+    assert!(text_of(&result).contains("Python: "), "{result}");
+
+    let request =
+        CallToolRequestParams::new("check").with_arguments(arguments(json!({"folder": "."})));
+    let result = call_with(&server, request).await;
+    let tools = result["structuredContent"]["folder"]["tools"].to_string();
+    assert!(tools.contains("pytest"), "{result}");
+
+    let request =
+        CallToolRequestParams::new("check").with_arguments(arguments(json!({"what": "."})));
+    let result = call_with(&server, request).await;
+    assert_eq!(result["isError"], true, "{result}");
 }

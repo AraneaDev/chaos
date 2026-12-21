@@ -195,6 +195,8 @@ pub async fn audit_with(
     let user = UserSettings {
         allowed_folders: vec![copy.repo.clone()],
         allow_project_commands: true,
+        languages_off: vec![],
+        host: chaos::host::HostCheck::default(),
     };
     let mut settings = chaos::config::load_settings(&copy.repo).map_err(|e| e.to_string())?;
     settings.python = Some(super::python());

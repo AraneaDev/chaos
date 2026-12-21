@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod find;
 pub mod fingerprint;
+pub mod host;
 pub mod identity;
 pub mod ignored;
 pub mod limits;

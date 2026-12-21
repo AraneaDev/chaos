@@ -1,0 +1,321 @@
+use super::*;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::time::Instant;
+use tempfile::TempDir;
+
+/// The committed scripts that stand in for an interpreter: each prints the file beside its
+/// link, so no test runs a file it has just written.
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+struct Machine {
+    _tmp: TempDir,
+    base: PathBuf,
+}
+
+impl Machine {
+    fn new() -> Machine {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("bin")).unwrap();
+        Machine { _tmp: tmp, base }
+    }
+
+    /// A program in `folder` that answers `--version` with `answer`.
+    fn program(&self, folder: &str, name: &str, answer: &str) -> PathBuf {
+        let dir = self.base.join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        let link = dir.join(name);
+        let script = match name {
+            "node" => "fake_node.sh",
+            _ => "fake_python.sh",
+        };
+        symlink(fixture(script), &link).unwrap();
+        fs::write(dir.join(format!("{name}.answer")), answer).unwrap();
+        link
+    }
+
+    fn env(&self) -> Env {
+        Env {
+            path: Some(self.base.join("bin").into_os_string()),
+            node: None,
+            timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+fn user() -> UserSettings {
+    UserSettings {
+        allowed_folders: vec![],
+        allow_project_commands: false,
+        languages_off: vec![],
+        host: HostCheck::default(),
+    }
+}
+
+fn of(host: &HostCheck, language: Language) -> &LanguageCheck {
+    host.languages
+        .iter()
+        .find(|l| l.language == language)
+        .unwrap()
+}
+
+#[test]
+fn the_floors_are_on_and_below_them_is_too_old() {
+    for (python, node, python_on, node_on) in [
+        ("Python 3.11.0\n", "v22.0.0\n", true, true),
+        ("Python 3.10.9\n", "v21.7.3\n", false, false),
+        ("Python 3.12.0+\n", "v22.1.0-nightly20250101\n", true, true),
+        ("Python 3.14.0rc1\n", "v25.9.0\n", true, true),
+        ("Python 2.7.18\n", "v8.17.0\n", false, false),
+    ] {
+        let machine = Machine::new();
+        let python3 = machine.program("bin", "python3", python);
+        let node_program = machine.program("bin", "node", node);
+        let host = check(&user(), &machine.env());
+        let (p, n) = (of(&host, Language::Python), of(&host, Language::TypeScript));
+        assert_eq!(p.program.as_deref(), Some(python3.as_path()), "{python}");
+        assert_eq!(n.program.as_deref(), Some(node_program.as_path()), "{node}");
+        assert_eq!(p.off.is_none(), python_on, "{python}: {p:?}");
+        assert_eq!(n.off.is_none(), node_on, "{node}: {n:?}");
+        if !python_on {
+            assert!(
+                matches!(&p.off, Some(Off::TooOld { needs: "3.11", .. })),
+                "{p:?}"
+            );
+        }
+        if !node_on {
+            assert!(
+                matches!(&n.off, Some(Off::TooOld { needs: "22", .. })),
+                "{n:?}"
+            );
+        }
+        assert_eq!(host.is_on(Language::Python), python_on);
+        assert_eq!(host.is_on(Language::TypeScript), node_on);
+    }
+}
+
+#[test]
+fn the_version_is_kept_as_the_program_wrote_it() {
+    let machine = Machine::new();
+    machine.program("bin", "python3", "Python 3.12.0+\n");
+    machine.program("bin", "node", "v22.1.0-nightly20250101\n");
+    let host = check(&user(), &machine.env());
+    let p = of(&host, Language::Python);
+    assert_eq!(p.version.as_deref(), Some("3.12.0+"));
+    let n = of(&host, Language::TypeScript);
+    assert_eq!(n.version.as_deref(), Some("22.1.0-nightly20250101"));
+    let too_old = Machine::new();
+    too_old.program("bin", "python3", "Python 3.10.9\n");
+    too_old.program("bin", "node", "v21.7.3\n");
+    let host = check(&user(), &too_old.env());
+    assert_eq!(
+        of(&host, Language::Python).off,
+        Some(Off::TooOld {
+            found: "3.10.9".to_string(),
+            needs: "3.11"
+        })
+    );
+    assert_eq!(
+        of(&host, Language::TypeScript).off,
+        Some(Off::TooOld {
+            found: "21.7.3".to_string(),
+            needs: "22"
+        })
+    );
+}
+
+#[test]
+fn a_shim_that_prints_nothing_is_unreadable() {
+    let machine = Machine::new();
+    machine.program("bin", "python3", "");
+    machine.program("bin", "node", "");
+    let host = check(&user(), &machine.env());
+    for language in [Language::Python, Language::TypeScript] {
+        let found = of(&host, language);
+        assert!(matches!(found.off, Some(Off::Unreadable(_))), "{found:?}");
+        assert!(found.version.is_none(), "{found:?}");
+        assert!(!host.is_on(language));
+    }
+}
+
+#[test]
+fn an_answer_that_is_no_version_is_unreadable() {
+    let machine = Machine::new();
+    machine.program("bin", "python3", "pyenv: python3: command not found\n");
+    machine.program("bin", "node", "v22\n");
+    let host = check(&user(), &machine.env());
+    for language in [Language::Python, Language::TypeScript] {
+        let found = of(&host, language);
+        let Some(Off::Unreadable(detail)) = &found.off else {
+            panic!("{found:?}");
+        };
+        assert!(!detail.is_empty(), "{found:?}");
+    }
+}
+
+#[test]
+fn no_program_is_missing() {
+    let machine = Machine::new();
+    let host = check(&user(), &machine.env());
+    for language in [Language::Python, Language::TypeScript] {
+        let found = of(&host, language);
+        assert_eq!(found.off, Some(Off::Missing), "{found:?}");
+        assert_eq!(found.program, None);
+    }
+    let host = super::check(
+        &user(),
+        &Env {
+            path: None,
+            ..machine.env()
+        },
+    );
+    assert_eq!(of(&host, Language::Python).off, Some(Off::Missing));
+}
+
+#[test]
+fn a_program_that_hangs_is_unreadable_after_the_limit() {
+    let machine = Machine::new();
+    let python3 = machine.program("bin", "python3", "Python 3.12.0\n");
+    fs::write(machine.base.join("bin/python3.sleep"), "").unwrap();
+    let env = Env {
+        timeout: Duration::from_millis(300),
+        ..machine.env()
+    };
+    let started = Instant::now();
+    let host = check(&user(), &env);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let found = of(&host, Language::Python);
+    assert_eq!(found.program.as_deref(), Some(python3.as_path()));
+    assert!(matches!(found.off, Some(Off::Unreadable(_))), "{found:?}");
+}
+
+#[test]
+fn the_setting_turns_a_working_language_off() {
+    let machine = Machine::new();
+    machine.program("bin", "python3", "Python 3.12.0\n");
+    machine.program("bin", "node", "v22.0.0\n");
+    let user = UserSettings {
+        languages_off: vec![Language::TypeScript],
+        ..user()
+    };
+    let host = check(&user, &machine.env());
+    assert_eq!(of(&host, Language::TypeScript).off, Some(Off::Setting));
+    assert!(!host.is_on(Language::TypeScript));
+    assert!(host.is_on(Language::Python));
+    let why = of(&host, Language::TypeScript).why().unwrap();
+    assert!(why.contains("languages_off"), "{why}");
+}
+
+#[test]
+fn the_node_setting_comes_before_the_path() {
+    let machine = Machine::new();
+    machine.program("bin", "node", "v20.0.0\n");
+    let chosen = machine.program("tools", "node", "v24.1.0\n");
+    let env = Env {
+        node: Some(chosen.clone()),
+        ..machine.env()
+    };
+    let host = check(&user(), &env);
+    let found = of(&host, Language::TypeScript);
+    assert_eq!(found.program.as_deref(), Some(chosen.as_path()));
+    assert_eq!(found.off, None, "{found:?}");
+    let gone = Env {
+        node: Some(machine.base.join("nowhere/node")),
+        ..machine.env()
+    };
+    let found = check_typescript(&user(), &gone);
+    assert_eq!(found.off, Some(Off::Missing), "{found:?}");
+    let why = found.why().unwrap();
+    assert!(
+        why.contains("nowhere/node") && why.contains("`node`"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_node_of_a_package_folder_is_not_taken() {
+    let machine = Machine::new();
+    machine.program("project/node_modules/.bin", "node", "v22.0.0\n");
+    let path = std::env::join_paths([
+        machine.base.join("project/node_modules/.bin"),
+        machine.base.join("bin"),
+    ])
+    .unwrap();
+    let env = Env {
+        path: Some(path),
+        ..machine.env()
+    };
+    let found = check_typescript(&user(), &env);
+    assert_eq!(found.off, Some(Off::Missing), "{found:?}");
+}
+
+#[test]
+fn a_relative_folder_on_the_path_is_passed_over() {
+    let machine = Machine::new();
+    machine.program("bin", "python3", "Python 3.12.0\n");
+    let env = Env {
+        path: Some(OsString::from(format!(
+            ".:bin:{}",
+            machine.base.join("bin").display()
+        ))),
+        ..machine.env()
+    };
+    let host = check(&user(), &env);
+    let found = of(&host, Language::Python);
+    assert_eq!(
+        found.program.as_deref(),
+        Some(machine.base.join("bin/python3").as_path())
+    );
+}
+
+#[test]
+fn each_reason_says_what_to_do() {
+    let machine = Machine::new();
+    let host = check(&user(), &machine.env());
+    let python = of(&host, Language::Python).why().unwrap();
+    assert!(python.contains("Python 3.11 or newer"), "{python}");
+    let node = of(&host, Language::TypeScript).why().unwrap();
+    assert!(node.contains("Node 22 or newer"), "{node}");
+    assert!(node.contains("`node`"), "{node}");
+    let text = host.text();
+    assert!(text.contains("Python: off"), "{text}");
+    assert!(text.contains("TypeScript and JavaScript: off"), "{text}");
+    assert!(!text.contains('\u{2014}'), "{text}");
+}
+
+#[test]
+fn the_check_is_quick() {
+    let machine = Machine::new();
+    machine.program("bin", "python3", "Python 3.12.0\n");
+    machine.program("bin", "node", "v22.0.0\n");
+    let started = Instant::now();
+    let host = check(&user(), &machine.env());
+    assert!(host.is_on(Language::Python) && host.is_on(Language::TypeScript));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn json_lists_both_languages() {
+    let machine = Machine::new();
+    machine.program("bin", "python3", "Python 3.12.0\n");
+    let host = check(&user(), &machine.env());
+    let json = serde_json::to_value(host.report()).unwrap();
+    let languages = json["languages"].as_array().unwrap();
+    assert_eq!(languages.len(), 2);
+    assert_eq!(languages[0]["language"], "python");
+    assert_eq!(languages[0]["on"], true);
+    assert_eq!(languages[0]["version"], "3.12.0");
+    assert_eq!(languages[1]["language"], "typescript");
+    assert_eq!(languages[1]["on"], false);
+    assert_eq!(languages[1]["off"], "missing");
+    assert!(languages[1]["why"].as_str().unwrap().contains("Node 22"));
+}

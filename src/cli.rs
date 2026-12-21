@@ -3,6 +3,7 @@
 
 use crate::audit::{AuditError, AuditRequest, audit, line_range, list, time_limit};
 use crate::config::{UserSettings, load_user_settings};
+use crate::host::{Env, check, report};
 use crate::ignored::ignore;
 use crate::report::{ProgressText, Shown, list_json, list_text};
 use crate::runs::RunId;
@@ -42,6 +43,17 @@ enum Command {
     Triage(TriageArgs),
     /// Serve the same as MCP tools over stdin and stdout
     Mcp,
+    /// Show which languages this machine can run, and with a folder what an audit there uses
+    Check(CheckArgs),
+}
+
+#[derive(clap::Args)]
+struct CheckArgs {
+    /// Also show the test runner and interpreter that an audit of a file in this folder uses
+    folder: Option<PathBuf>,
+    /// Print the result as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -181,9 +193,14 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match runtime {
         Ok(runtime) => {
             let code = runtime.block_on(async {
-                let user = match user_settings() {
+                let mut user = match user_settings() {
                     Ok(user) => user,
                     Err(error) => return fail(&error),
+                };
+                // Every start, and never kept: what was installed since is found.
+                user.host = match Env::of_this_process() {
+                    Ok(env) => check(&user, &env),
+                    Err(error) => return fail(&error.to_string()),
                 };
                 match cli.command {
                     Command::Audit(args) => run_audit(args, &user).await,
@@ -191,6 +208,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     Command::Ignore(args) => run_ignore(args, &user).await,
                     Command::Triage(args) => run_triage(args, &user).await,
                     Command::Mcp => run_mcp(user).await,
+                    Command::Check(args) => run_check(&args, &user),
                 }
             });
             // A blocked read of stdin must not hold the process up once it is done.
@@ -211,6 +229,27 @@ fn user_settings() -> Result<UserSettings, String> {
     let working_dir = std::env::current_dir()
         .map_err(|error| format!("cannot find the current folder: {error}"))?;
     load_user_settings(&working_dir).map_err(|error| error.to_string())
+}
+
+/// A language that is off is no failure here: saying so is what the check is for.
+fn run_check(args: &CheckArgs, user: &UserSettings) -> ExitCode {
+    let report = match report(args.folder.as_deref(), user) {
+        Ok(report) => report,
+        Err(error) => return fail(&error),
+    };
+    let text = if args.json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(json) => json + "\n",
+            Err(error) => return fail(&format!("cannot write the result as JSON: {error}")),
+        }
+    } else {
+        report.text()
+    };
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&format!("cannot write the result: {error}")),
+    }
 }
 
 async fn run_mcp(user: UserSettings) -> ExitCode {

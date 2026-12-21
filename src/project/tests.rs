@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::{HostCheck, LanguageCheck, Off};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::process::Command;
@@ -67,6 +68,8 @@ impl Fixture {
         UserSettings {
             allowed_folders: vec![self.base.join(folder)],
             allow_project_commands: false,
+            languages_off: vec![],
+            host: crate::host::HostCheck::default(),
         }
     }
 
@@ -187,6 +190,8 @@ fn a_narrower_allowed_folder_does_not_change_the_root() {
     let both = UserSettings {
         allowed_folders: vec![f.base.join("repo/service/pkg"), f.base.join("repo")],
         allow_project_commands: false,
+        languages_off: vec![],
+        host: crate::host::HostCheck::default(),
     };
     let with_narrow = f.open(&file, &both).unwrap();
     assert_eq!(wide.root, f.base.join("repo/service"));
@@ -673,6 +678,8 @@ fn allowed_folders_that_cannot_be_resolved_never_match() {
         let user = UserSettings {
             allowed_folders: vec![entry.clone()],
             allow_project_commands: false,
+            languages_off: vec![],
+            host: crate::host::HostCheck::default(),
         };
         assert!(f.open(&file, &user).is_err(), "{entry:?}");
     }
@@ -685,6 +692,8 @@ fn no_allowed_folder_says_why_and_where_to_set_it() {
     let user = UserSettings {
         allowed_folders: vec![],
         allow_project_commands: false,
+        languages_off: vec![],
+        host: crate::host::HostCheck::default(),
     };
     let text = message(f.open(&file, &user));
     assert!(text.contains("allowed_folders"), "{text}");
@@ -906,4 +915,110 @@ fn outside_git_the_whole_package_is_copied() {
     let declared = ("packages/a/src/package.json", r#"{"type": "module"}"#);
     let (f, project) = open_in_workspace(declared, "packages/a/src/x.ts");
     assert_eq!(project.copy_root, f.base.join("top/packages/a"));
+}
+
+/// What the host check found, for one language.
+fn host_with(language: Language, off: Off) -> HostCheck {
+    HostCheck {
+        languages: vec![LanguageCheck {
+            language,
+            program: None,
+            version: None,
+            off: Some(off),
+        }],
+    }
+}
+
+#[test]
+fn a_language_turned_off_is_refused_after_the_folder_check() {
+    let f = Fixture::new();
+    f.write("project/package.json", "{}");
+    let file = f.write("project/price.ts", "");
+    let user = UserSettings {
+        languages_off: vec![Language::TypeScript],
+        ..f.allow("project")
+    };
+    let text = locate(&file, &user).unwrap_err().to_string();
+    assert!(text.contains("price.ts"), "{text}");
+    assert!(text.contains("TypeScript and JavaScript"), "{text}");
+    assert!(text.contains("languages_off"), "{text}");
+    // The folder check comes first: a file outside is told that, not that it is off.
+    let outside = f.write("elsewhere/price.ts", "");
+    let text = locate(&outside, &user).unwrap_err().to_string();
+    assert!(text.contains("not inside a folder Chaos may use"), "{text}");
+    // Python is not touched by it.
+    let python = f.write("project/price.py", "");
+    assert!(locate(&python, &user).is_ok());
+}
+
+/// The host check looks at the first `python3` on the path. A project with an interpreter of
+/// its own is audited with that one, so it is refused only when that one fails.
+#[test]
+fn a_missing_python3_on_the_path_does_not_refuse_a_project_with_its_own() {
+    let f = Fixture::new();
+    f.write("repo/pyproject.toml", "");
+    let venv = fake_python(
+        &f.base.join("repo/.venv/bin"),
+        "python",
+        "3 13",
+        "9.0.1",
+        &[],
+    );
+    let file = f.write("repo/a.py", "");
+    for off in [
+        Off::Missing,
+        Off::TooOld {
+            found: "3.9.2".to_string(),
+            needs: "3.11",
+        },
+    ] {
+        let user = UserSettings {
+            host: host_with(Language::Python, off),
+            ..f.allow("repo")
+        };
+        let project = f
+            .open_with(
+                &file,
+                &Settings::default(),
+                &user,
+                &Environment::default(),
+                Duration::from_secs(20),
+            )
+            .unwrap();
+        assert_eq!(project.python, venv);
+    }
+    // Without one, the audit would use the first `python3` on the path, which the host check
+    // found missing: that is refused with what to do.
+    fs::remove_dir_all(f.base.join("repo/.venv")).unwrap();
+    let user = UserSettings {
+        host: host_with(Language::Python, Off::Missing),
+        ..f.allow("repo")
+    };
+    let text = message(f.open_with(
+        &file,
+        &Settings::default(),
+        &user,
+        &Environment::default(),
+        Duration::from_secs(20),
+    ));
+    assert!(text.contains("a.py"), "{text}");
+    assert!(text.contains("Python 3.11 or newer"), "{text}");
+    assert!(text.contains(".venv"), "{text}");
+}
+
+#[test]
+fn a_missing_node_refuses_a_typescript_project_before_anything_runs() {
+    let f = Fixture::new();
+    f.write("project/package.json", "{}");
+    let file = f.write("project/price.ts", "");
+    let user = UserSettings {
+        host: host_with(Language::TypeScript, Off::Missing),
+        ..f.allow("project")
+    };
+    // Listing reads the file alone, so the place is still found.
+    assert!(locate(&file, &user).is_ok());
+    let text = message(f.open(&file, &user));
+    assert!(text.contains("price.ts"), "{text}");
+    assert!(text.contains("Node 22 or newer"), "{text}");
+    assert!(text.contains("`node`"), "{text}");
 }

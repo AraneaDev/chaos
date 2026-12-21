@@ -119,6 +119,8 @@ impl World {
         let user = UserSettings {
             allowed_folders: vec![self.base()],
             allow_project_commands: false,
+            languages_off: vec![],
+            host: chaos::host::HostCheck::default(),
         };
         let location = locate(&self.repo.join("src/price.ts"), &user).unwrap();
         open_project(location, &self.settings, &user).unwrap()

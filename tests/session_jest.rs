@@ -127,6 +127,8 @@ impl World {
         let user = UserSettings {
             allowed_folders: vec![base.clone()],
             allow_project_commands: false,
+            languages_off: vec![],
+            host: chaos::host::HostCheck::default(),
         };
         let location = locate(&file, &user).unwrap();
         let project = open_project(location, &settings, &user).unwrap();

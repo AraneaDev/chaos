@@ -192,6 +192,8 @@ async fn a_project_below_the_root_of_the_repository() {
         &chaos::config::UserSettings {
             allowed_folders: vec![copy.repo.clone()],
             allow_project_commands: true,
+            languages_off: vec![],
+            host: chaos::host::HostCheck::default(),
         },
     )
     .unwrap();

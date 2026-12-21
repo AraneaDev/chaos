@@ -23,6 +23,8 @@ fn real_interpreter_reports_versions_and_plugins() {
     let user = UserSettings {
         allowed_folders: vec![base.join("repo")],
         allow_project_commands: true,
+        languages_off: vec![],
+        host: chaos::host::HostCheck::default(),
     };
     let location = locate(&base.join("repo/mod.py"), &user).unwrap();
     let project = open_project(location, &settings, &user).unwrap();
@@ -201,6 +203,8 @@ impl GitWorld {
         let user = UserSettings {
             allowed_folders: vec![self.base.join("repo")],
             allow_project_commands: true,
+            languages_off: vec![],
+            host: chaos::host::HostCheck::default(),
         };
         let location = locate(&self.base.join("repo/mod.py"), &user).unwrap();
         let project = open_project(location, &settings, &user).unwrap();
@@ -335,6 +339,8 @@ fn a_repository_git_cannot_list_narrows_to_the_project_and_says_so() {
     let user = UserSettings {
         allowed_folders: vec![w.base.join("repo")],
         allow_project_commands: true,
+        languages_off: vec![],
+        host: chaos::host::HostCheck::default(),
     };
     let location = locate(&w.base.join("repo/svc/mod.py"), &user).unwrap();
     let settings = Settings {
@@ -401,6 +407,8 @@ fn an_unreadable_folder_is_named_with_the_way_to_leave_it_out() {
     let user = UserSettings {
         allowed_folders: vec![w.base.join("repo")],
         allow_project_commands: true,
+        languages_off: vec![],
+        host: chaos::host::HostCheck::default(),
     };
     let settings = Settings {
         python: Some(common::python()),
@@ -436,6 +444,8 @@ fn a_large_copy_is_named_after_its_biggest_folders() {
     let user = UserSettings {
         allowed_folders: vec![w.base.join("repo")],
         allow_project_commands: true,
+        languages_off: vec![],
+        host: chaos::host::HostCheck::default(),
     };
     let settings = Settings {
         python: Some(common::python()),
