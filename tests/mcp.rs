@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const TOOL_DESCRIPTION: &str = "Mutation testing for one Python, TypeScript or JavaScript file. Makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Changes set aside with the ignore tool are not tested and are counted as ignored. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off). Results of an earlier audit of the same code and tests are used again, and the result says how many; \"fresh\" tests everything again.";
+const TOOL_DESCRIPTION: &str = "Use this to find where the tests of one Python, TypeScript or JavaScript file are weak: it makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Changes set aside with the ignore tool are not tested and are counted as ignored. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off). Results of an earlier audit of the same code and tests are used again, and the result says how many; \"fresh\" tests everything again. When a change survived or was not reached, the answer ends with the run to give to verify once you have added tests.";
 
 #[derive(Clone, Default)]
 struct Notices(Arc<Mutex<Vec<ProgressNotificationParam>>>);
@@ -210,6 +210,11 @@ async fn lists_the_tools_with_their_schemas() {
     let server = Server::start(&project).await;
     let tools = server.client.list_all_tools().await.unwrap();
     assert_eq!(tools.len(), 4);
+    // The first sentence of each says when to use it, so an agent can choose by that alone.
+    for tool in &tools {
+        let description = tool.description.as_deref().unwrap();
+        assert!(description.starts_with("Use this "), "{description}");
+    }
     let tool = serde_json::to_value(&tools[0]).unwrap();
     assert_eq!(tool["name"], "audit");
     assert_eq!(tool["description"], TOOL_DESCRIPTION);
