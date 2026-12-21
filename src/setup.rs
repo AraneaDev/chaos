@@ -1217,13 +1217,23 @@ pub fn uninstall(ctx: &Context, answers: &mut Answers, out: &mut dyn Write) -> R
         }
     }
     kept.reverse();
-    let binary_done = session.remove_binary(&record.binary)?;
+    let only_marketplace = kept.iter().all(|s| matches!(s, Step::Marketplace { .. }));
+    // The binary is what runs the next uninstall, so it stays while there is one to run.
+    let binary_done = if only_marketplace {
+        session.remove_binary(&record.binary)?
+    } else {
+        session.say(&format!(
+            "The binary {} stays while steps above are still to undo. Run `chaos uninstall` \
+             again to finish.",
+            record.binary.display()
+        ));
+        false
+    };
     if session.nobody() {
         session.say("\nNothing changed. Run `chaos uninstall --yes` to do it.");
         return Ok(());
     }
     let path = ctx.record_path();
-    let only_marketplace = kept.iter().all(|s| matches!(s, Step::Marketplace { .. }));
     if only_marketplace && binary_done {
         fs::remove_file(&path)
             .map_err(|error| format!("cannot remove {}: {error}", path.display()))?;

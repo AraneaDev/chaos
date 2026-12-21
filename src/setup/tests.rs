@@ -17,7 +17,9 @@ case "$1 $2" in
   "mcp get")
     if [ -f "$s/mcp-chaos" ]; then echo "chaos:"; echo "  Command: $(cat "$s/mcp-chaos")"
     else echo "No MCP server found with name: $3" >&2; exit 1; fi ;;
-  "mcp remove") rm -f "$s/mcp-chaos"; echo "Removed MCP server chaos" ;;
+  "mcp remove")
+    if [ -f "$s/fail-remove" ]; then echo "cannot write the user config" >&2; exit 1; fi
+    rm -f "$s/mcp-chaos"; echo "Removed MCP server chaos" ;;
   "plugin marketplace")
     case "$3" in
       list) cat "$s/marketplaces" 2>/dev/null; true ;;
@@ -795,8 +797,9 @@ fn uninstall_asks_for_each_step_and_keeps_what_was_declined() {
     let text = machine.uninstall(&mut Answers::Ask(&mut ask));
     assert!(machine.ctx.binary.exists(), "{text}");
     assert_eq!(machine.record().unwrap().steps.len(), steps);
-    // The marketplace is not asked about: it is left, with the command to remove it.
-    assert_eq!(ask.asked.len(), steps - 1 + 1, "{:?}", ask.asked);
+    // The marketplace is not asked about: it is left, with the command to remove it. Nor is
+    // the binary, while steps are left that a next uninstall has to run.
+    assert_eq!(ask.asked.len(), steps - 1, "{:?}", ask.asked);
 }
 
 #[test]
@@ -1038,3 +1041,41 @@ fn a_configuration_that_is_a_link_stays_a_link() {
         "{\n  \"mcpServers\": {}\n}\n"
     );
 }
+
+#[test]
+fn a_step_whose_command_fails_keeps_the_binary_and_its_record() {
+    let machine = Machine::with_clients();
+    machine.setup(&mut Answers::All, Some(machine.code()));
+    fs::write(machine.ctx.home.join("fake-claude/fail-remove"), "").unwrap();
+    let text = machine.uninstall(&mut Answers::All);
+    assert!(text.contains("cannot write the user config"), "{text}");
+    assert!(machine.ctx.binary.exists(), "{text}");
+    let record = machine.record().unwrap();
+    assert!(
+        record.steps.contains(&Step::ClaudeCode {
+            name: "chaos".to_string()
+        }),
+        "{record:?}"
+    );
+    // The rest was undone.
+    assert!(!machine.cursor().exists(), "{text}");
+    assert!(text.contains("chaos uninstall"), "{text}");
+    // A next run, once the command works, finishes the job.
+    fs::remove_file(machine.ctx.home.join("fake-claude/fail-remove")).unwrap();
+    let text = machine.uninstall(&mut Answers::All);
+    assert!(!machine.ctx.binary.exists(), "{text}");
+    assert!(machine.record().is_none(), "{text}");
+}
+
+#[test]
+fn a_declined_step_keeps_the_binary() {
+    let machine = Machine::with_clients();
+    let mut ask = scripted(&["n", "n", "n", "y", ""]);
+    machine.setup(&mut Answers::Ask(&mut ask), None);
+    // No to the Cursor entry; there is no binary question while a step is left.
+    let mut ask = scripted(&["n"]);
+    let text = machine.uninstall(&mut Answers::Ask(&mut ask));
+    assert!(machine.ctx.binary.exists(), "{text}");
+    assert_eq!(machine.record().unwrap().steps.len(), 1);
+}
+

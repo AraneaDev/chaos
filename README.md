@@ -61,7 +61,7 @@ chaos uninstall [--yes]
 - A JSON entry goes only when it is still exactly what setup wrote. Then an `mcpServers` that setup made goes too when it is empty, and a file that setup made when it is `{}`. The `.bak` files stay.
 - The Claude Code server goes, with `claude mcp remove --scope user chaos`, only when `claude mcp get chaos` still shows this binary. The plugin goes with `claude plugin uninstall chaos@aranea` when it is still installed. The marketplace stays, since other plugins may come from it, and uninstall prints the command that removes it.
 - The folder setup added to `allowed_folders` goes, and the key too when setup made it and it is empty now. A settings file that setup made goes when nothing is left in it.
-- The binary goes only when the record names it, it is still a file in that place, and no package manager owns its folder.
+- The binary goes last, and only when no step is left to undo, the record names it, it is still a file in that place, and no package manager owns its folder. While a step is left, because you said no or its command failed, the binary stays so that a next `chaos uninstall` can finish.
 
 An entry that was changed by hand since, or a file that is no longer valid JSON, is left, and the answer says which and why. Without a record, uninstall removes only the entries that still match what setup writes for this binary, and leaves your settings, the plugin and the binary, with the command for each. A step you say no to stays in the record, for the next `chaos uninstall`.
 
