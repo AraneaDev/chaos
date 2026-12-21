@@ -304,6 +304,35 @@ fn a_folder_too_wide_for_one_file_is_a_failure_of_that_file() {
     assert!(!is_about_the_project(&error));
 }
 
+/// A file that is gone, or that lies outside the repository of the base, fails alone. A base
+/// that git does not know fails for every file.
+#[test]
+fn a_changed_lines_error_stops_triage_only_when_it_is_about_the_project() {
+    use crate::changed::ChangedError;
+    let missing = ChangedError::Missing {
+        path: PathBuf::from("/p/a.py"),
+        source: std::io::Error::from(std::io::ErrorKind::NotFound),
+    };
+    let outside = ChangedError::Outside {
+        file: PathBuf::from("/q/a.py"),
+        top: PathBuf::from("/p"),
+    };
+    for error in [missing, outside] {
+        assert!(!is_about_the_project(&AuditError::Changed(error)));
+    }
+    let unknown = ChangedError::Unknown {
+        base: "nope".into(),
+        top: PathBuf::from("/p"),
+    };
+    for error in [
+        unknown,
+        ChangedError::NoRepository(PathBuf::from("/p")),
+        ChangedError::Git("broken".into()),
+    ] {
+        assert!(is_about_the_project(&AuditError::Changed(error)));
+    }
+}
+
 #[test]
 fn what_git_ignores_is_left_out() {
     let folder = Folder::new();

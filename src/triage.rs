@@ -3,7 +3,7 @@
 //! run. What is here: which files, in which order, how the time is shared, and the table.
 
 use crate::audit::{AuditError, AuditRequest, audit, blocking, list};
-use crate::changed::{changed_files, checked_base};
+use crate::changed::{ChangedError, changed_files, checked_base};
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::ignored::{FILE, load_ignored};
 use crate::project::{Language, SetupError, allowed_folder, git, locate};
@@ -578,7 +578,13 @@ fn file_request(request: &TriageRequest, file: &Path, limit: Option<Duration>) -
 fn is_about_the_project(error: &AuditError) -> bool {
     match error {
         AuditError::Noted { error, .. } => is_about_the_project(error),
-        AuditError::Ignored(_) | AuditError::Changed(_) | AuditError::Triage(_) => true,
+        // A file that is gone since it was found, or that lies outside the repository of the
+        // base, concerns that file only.
+        AuditError::Changed(error) => !matches!(
+            error,
+            ChangedError::Missing { .. } | ChangedError::Outside { .. }
+        ),
+        AuditError::Ignored(_) | AuditError::Triage(_) => true,
         AuditError::Setup(error) => matches!(
             error,
             SetupError::NoAllowedFolder { .. }
