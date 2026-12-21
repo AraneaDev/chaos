@@ -24,6 +24,7 @@ chaos audit <file> --list [--lines 10-40] [--diff-base COMMIT] [--strings | --no
 chaos verify <run> [--time-limit SECONDS] [--json]
 chaos ignore <run> <number>... --reason TEXT
 chaos ignore <run> <number>... --remove
+chaos triage [<path>...] [--diff-base COMMIT] [--max-files N] [--time-limit SECONDS] [--strings | --no-strings] [--fresh] [--json]
 ```
 
 - `--lines 10-40` only changes code that starts on those lines. `--lines 12` is one line.
@@ -116,6 +117,32 @@ The score is caught divided by caught plus missed, rounded down, so 100 means no
 
 The report only claims what was measured. The line under a place says what no test notices, and not that nothing is checked there: the tests may well catch the other changes at that place. When some test files were not tried, it says how many instead of saying "not reached by any test". When the time limit stops the audit, the report is marked partial and the score covers only what ran.
 
+### Several files at once
+
+`chaos triage src` audits the source files below `src`, one after another, and lists them weakest first: the lowest score first, and with equal scores the file with the most changes missed. A file that no test loads scores 0, so it stands among the first. Files without a score stand last. Each file gets the same audit as `chaos audit` would give it, with its own run, so `verify` and `ignore` work with the run of each row.
+
+```text
+$ chaos triage .
+Triage, weakest first: 2 files audited in 2s
+tax.py     score 0    14 mutants   0 survived   14 not reached   run e9df50
+price.py   score 86   38 mutants   5 survived    0 not reached   run 6330ef
+           worst: line 6  discount   boundary   amount > 100  ->  amount >= 100
+
+Could not be audited:
+  broken.py: syntax error on line 1: Expected a parameter or the end of the parameter list
+
+Everything about tax.py: chaos audit tax.py. After adding tests: verify e9df50
+```
+
+- A folder gives its source files: not the tests (by their names, and anything in a `tests`, `test` or `__tests__` folder or in what `tests` in `chaos.toml` names), not `.d.ts` files, `setup.py` or the config files of tools such as `vitest.config.ts`, and nothing in a hidden folder, `node_modules`, a virtual environment, what `exclude` names or what git ignores. A file you name is taken as it is. Files of more than one project can be in one triage.
+- `--diff-base main` takes only the files below the paths that changed since `main`, and audits each on its changed lines, as `chaos audit --diff-base` does. Without a path it takes the folder Chaos runs in. With neither a path nor `--diff-base`, triage asks for one of them.
+- `--max-files N` audits at most N files, 25 by default: those with the most changes. The others are named in `left_out`, and the text says how many.
+- `--time-limit SECONDS` is for the whole triage, an hour by default. Each file gets an equal share of the time that is left, and at most the `time_limit` of its project. What a file does not use goes to the files after it. The files that are not reached when the time is up are named in `not_run`, and the result is partial.
+- A file that cannot be audited, such as one with a syntax error or one whose tests fail without any change, is told with its reason, and the others go on. Files that failed for the same reason are told once. When every file failed, the exit code is 1. An error that concerns the whole project, such as a broken `.chaos/ignored.json` or a file outside the allowed folders, stops the triage with exit code 1.
+- Ctrl-C stops the audit that is running and deletes its copy, and the triage reports what it has, as partial, with exit code 0.
+- After a triage of a whole project without `--diff-base`, in which no file was left out or not reached, the notes name the entries of `.chaos/ignored.json` for files that no longer exist. They stay in the file until you remove them.
+- Progress counts the mutants of every chosen file: `file 3 of 12, 40 of 62 mutants done`.
+
 ## MCP server
 
 `chaos mcp` offers the same audit as an MCP tool over stdin and stdout, so an AI agent can run it. Add it to your client like any other stdio server. In Claude Code:
@@ -132,7 +159,7 @@ Other clients take the same command in their config:
 
 The server runs in the folder your client starts it in, and a relative `file` is resolved from there. The allowed folders are the same as for `chaos audit`: without `allowed_folders` in your settings file, only the git root of that folder, or the folder itself outside git.
 
-There are three tools, `audit`, `verify` and `ignore`. The inputs of `audit` use the same limits as the command line:
+There are four tools, `audit`, `verify`, `ignore` and `triage`. The inputs of `audit` use the same limits as the command line:
 
 | Input | Meaning |
 |---|---|
@@ -145,6 +172,8 @@ There are three tools, `audit`, `verify` and `ignore`. The inputs of `audit` use
 | `fresh` | Test every change again, as `--fresh`. |
 
 `verify` takes `runId`, the id from the first line of the audit, and optionally `timeLimit`.
+
+`triage` takes `paths`, a list of files and folders, or `diffBase`, or both, and optionally `maxFiles` (25), `timeLimit` (3600 seconds for the whole triage), `strings` and `fresh`, as the command line does. Its result has `files`, the rows weakest first, each with its `run`, and `failed`, `not_run`, `left_out` and `nothing_to_change`.
 
 `ignore` takes `runId`, the numbers of the changes in `mutants`, and either `reason` or `remove: true`. It waits for its turn like an audit, so an audit never reads `.chaos/ignored.json` while it is written.
 

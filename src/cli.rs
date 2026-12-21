@@ -1,12 +1,13 @@
 //! The command line: reads the arguments, shows progress and prints the report. The work
-//! itself is in `audit.rs`, `verify.rs` and `ignored.rs`.
+//! itself is in `audit.rs`, `verify.rs`, `ignored.rs` and `triage.rs`.
 
 use crate::audit::{AuditError, AuditRequest, audit, line_range, list, time_limit};
 use crate::config::{UserSettings, load_user_settings};
 use crate::ignored::ignore;
-use crate::report::{Shown, list_json, list_text};
+use crate::report::{ProgressText, Shown, list_json, list_text};
 use crate::runs::RunId;
 use crate::schedule::Progress;
+use crate::triage::{MAX_FILES, TIME_LIMIT, TriageRequest, max_files, triage};
 use crate::verify::verify;
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
@@ -37,6 +38,8 @@ enum Command {
     Verify(VerifyArgs),
     /// Set changes of a run aside for good, with a reason, in .chaos/ignored.json
     Ignore(IgnoreArgs),
+    /// Audit several files one after another, and show the weakest first
+    Triage(TriageArgs),
     /// Serve the same as MCP tools over stdin and stdout
     Mcp,
 }
@@ -103,6 +106,44 @@ struct IgnoreArgs {
     remove: bool,
 }
 
+#[derive(clap::Args)]
+struct TriageArgs {
+    /// Files and folders to audit. A folder gives its source files, not the tests, packages,
+    /// environments, hidden folders, what `exclude` names or what git ignores. With
+    /// --diff-base and no path, the folder Chaos runs in
+    paths: Vec<PathBuf>,
+    /// Only the files and lines that changed since this commit, saved changes included
+    #[arg(long, value_name = "COMMIT")]
+    diff_base: Option<String>,
+    /// Audit at most this many files: those with the most mutants
+    #[arg(long, value_name = "N", default_value_t = MAX_FILES, value_parser = parse_max_files)]
+    max_files: usize,
+    /// Stop after this many seconds, for the whole triage. Each file gets an equal share of what
+    /// is left [default: 3600]
+    #[arg(long, value_name = "SECONDS", value_parser = parse_time_limit)]
+    time_limit: Option<Duration>,
+    /// Also mutate string literals
+    #[arg(long)]
+    strings: bool,
+    /// Leave string literals alone, also when chaos.toml says `strings = true`
+    #[arg(long, conflicts_with = "strings")]
+    no_strings: bool,
+    /// Test everything again, also what an earlier audit of the same code and tests measured
+    #[arg(long)]
+    fresh: bool,
+    /// Print the report as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+fn parse_max_files(text: &str) -> Result<usize, String> {
+    let number = text
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("`{text}` is not a number of files"))?;
+    max_files(number)
+}
+
 fn parse_lines(text: &str) -> Result<RangeInclusive<u32>, String> {
     let number = |part: &str| {
         part.trim()
@@ -148,6 +189,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     Command::Audit(args) => run_audit(args, &user).await,
                     Command::Verify(args) => run_verify(args, &user).await,
                     Command::Ignore(args) => run_ignore(args, &user).await,
+                    Command::Triage(args) => run_triage(args, &user).await,
                     Command::Mcp => run_mcp(user).await,
                 }
             });
@@ -184,31 +226,46 @@ async fn run_audit(args: AuditArgs, user: &UserSettings) -> ExitCode {
     }
     let json = args.json;
     let request = request_of(args);
-    run_and_print(json, async |stop, progress| {
+    run_and_print::<_, Progress>(json, async |stop, progress| {
         audit(request, user, stop, progress).await
     })
     .await
 }
 
 async fn run_verify(args: VerifyArgs, user: &UserSettings) -> ExitCode {
-    run_and_print(args.json, async |stop, progress| {
+    run_and_print::<_, Progress>(args.json, async |stop, progress| {
         verify(&args.run, args.time_limit, user, stop, progress).await
     })
     .await
 }
 
 async fn run_ignore(args: IgnoreArgs, user: &UserSettings) -> ExitCode {
-    run_and_print(false, async |_, _| {
+    run_and_print::<_, Progress>(false, async |_, _| {
         ignore(&args.run, &args.numbers, args.reason.as_deref(), user)
+    })
+    .await
+}
+
+async fn run_triage(args: TriageArgs, user: &UserSettings) -> ExitCode {
+    let request = TriageRequest {
+        paths: args.paths,
+        diff_base: args.diff_base,
+        max_files: args.max_files,
+        time_limit: args.time_limit.unwrap_or(TIME_LIMIT),
+        strings: strings_of(args.strings, args.no_strings),
+        fresh: args.fresh,
+    };
+    run_and_print(args.json, async |stop, progress| {
+        triage(request, user, stop, progress).await
     })
     .await
 }
 
 /// Runs something that tests mutants, with progress on a terminal and a clean end when it is
 /// stopped, and prints what came out.
-async fn run_and_print<R: Shown>(
+async fn run_and_print<R: Shown, P: ProgressText>(
     json: bool,
-    work: impl AsyncFnOnce(CancellationToken, &dyn Fn(Progress)) -> Result<R, AuditError>,
+    work: impl AsyncFnOnce(CancellationToken, &(dyn Fn(P) + Sync)) -> Result<R, AuditError>,
 ) -> ExitCode {
     // Ctrl-C, SIGTERM and SIGHUP end the audit the same way, so the copy is deleted either
     // way. A closed terminal sends SIGHUP.
@@ -240,9 +297,9 @@ async fn run_and_print<R: Shown>(
     });
 
     let show = std::io::stderr().is_terminal();
-    let result = work(stop, &|progress: Progress| {
+    let result = work(stop, &|progress: P| {
         if show {
-            eprint!("\r{} of {} mutants done", progress.done, progress.total);
+            eprint!("\r{}\x1b[K", progress.text());
             let _ = std::io::stderr().flush();
         }
     })
@@ -286,14 +343,18 @@ fn request_of(args: AuditArgs) -> AuditRequest {
         file: args.file,
         lines: args.lines,
         diff_base: args.diff_base,
-        strings: match (args.strings, args.no_strings) {
-            (true, _) => Some(true),
-            (_, true) => Some(false),
-            _ => None,
-        },
+        strings: strings_of(args.strings, args.no_strings),
         max_survivors: args.max_survivors,
         time_limit: args.time_limit,
         fresh: args.fresh,
+    }
+}
+
+fn strings_of(strings: bool, no_strings: bool) -> Option<bool> {
+    match (strings, no_strings) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
     }
 }
 

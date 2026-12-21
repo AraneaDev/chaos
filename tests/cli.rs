@@ -14,6 +14,7 @@ fn run(project: &Project, args: &[&str]) -> (i32, String, String) {
         ["audit", rest @ ..] if !rest.contains(&"--list") => {
             run_reusing(project, &[&["audit", "--fresh"], rest].concat())
         }
+        ["triage", rest @ ..] => run_reusing(project, &[&["triage", "--fresh"], rest].concat()),
         _ => run_reusing(project, args),
     }
 }
@@ -2733,4 +2734,245 @@ fn fresh_runs_everything() {
     // `--list` runs nothing, so there is nothing to test again.
     let (code, _, err) = run_reusing(&project, &["audit", "price.py", "--list", "--fresh"]);
     assert_eq!(code, 1, "{err}");
+}
+
+// Triage: several files in one go.
+
+const TAX: &str = "def tax(amount):\n    return amount * 2\n";
+
+/// A triage as JSON, with its exit code and stderr.
+fn triage_json(project: &Project, args: &[&str]) -> (i32, serde_json::Value, String) {
+    let (code, out, err) = run(project, &[&["triage", "--json"], args].concat());
+    let json = serde_json::from_str(&out).unwrap_or(serde_json::Value::Null);
+    (code, json, err)
+}
+
+fn rows(report: &serde_json::Value) -> Vec<&str> {
+    let rows = report["files"].as_array().unwrap().iter();
+    rows.map(|row| row["file"].as_str().unwrap()).collect()
+}
+
+fn row<'a>(report: &'a serde_json::Value, file: &str) -> &'a serde_json::Value {
+    let mut rows = report["files"].as_array().unwrap().iter();
+    rows.find(|row| row["file"] == file).unwrap()
+}
+
+#[test]
+fn triage_puts_the_weakest_file_first() {
+    let project = Project::priced();
+    project.write("tax.py", TAX);
+    let (code, out, err) = run(&project, &["triage", "."]);
+    assert_eq!(code, 0, "{err}");
+    let (tax, price) = (out.find("tax.py").unwrap(), out.find("price.py").unwrap());
+    assert!(tax < price, "{out}");
+    assert!(out.contains("weakest first"), "{out}");
+    let (code, report, err) = triage_json(&project, &["."]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(rows(&report), ["tax.py", "price.py"], "{report}");
+    assert_eq!(row(&report, "tax.py")["score"], 0, "{report}");
+    let price = row(&report, "price.py");
+    assert_eq!(price["worst"]["original"], "amount > 100", "{report}");
+    assert_eq!(report["partial"], false, "{report}");
+    // Each row has its own run, which `verify` takes as that of any audit.
+    let id = price["run"].as_str().unwrap();
+    let (code, out, err) = run(&project, &["verify", id]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("still missed"), "{out}");
+}
+
+#[test]
+fn one_broken_file_does_not_stop_the_rest() {
+    let project = Project::priced();
+    project.write("broken.py", "def broken(:\n    pass\n");
+    let (code, report, err) = triage_json(&project, &["."]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(rows(&report), ["price.py"], "{report}");
+    let failed = report["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{report}");
+    assert_eq!(
+        failed[0]["files"],
+        serde_json::json!(["broken.py"]),
+        "{report}"
+    );
+    let (code, out, _) = run(&project, &["triage", "."]);
+    assert_eq!(code, 0);
+    assert!(out.contains("Could not be audited"), "{out}");
+}
+
+#[test]
+fn triage_tells_the_same_failure_once() {
+    let project = Project::priced();
+    fs::remove_file(project.repo.join("price.py")).unwrap();
+    fs::remove_dir_all(project.repo.join("tests")).unwrap();
+    project.write("tests/test_nothing.py", "def test_nothing():\n    pass\n");
+    for name in ["one.py", "two.py"] {
+        project.write(name, "def broken(:\n    pass\n");
+    }
+    // When every file failed, the triage could not do what it was asked: exit code 1.
+    let (code, out, err) = run(&project, &["triage", "."]);
+    assert_eq!(code, 1, "{out}");
+    assert!(err.contains("one.py") && err.contains("two.py"), "{err}");
+    project.write("price.py", common::project::PRICE);
+    project.write("tests/test_price.py", PRICE_TESTS);
+    let (code, report, err) = triage_json(&project, &["."]);
+    assert_eq!(code, 0, "{err}");
+    let failed = report["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{report}");
+    assert_eq!(failed[0]["files"], serde_json::json!(["one.py", "two.py"]));
+    let (_, out, _) = run(&project, &["triage", "."]);
+    let reason = failed[0]["reason"].as_str().unwrap();
+    assert_eq!(out.matches(reason).count(), 1, "{out}");
+}
+
+#[test]
+fn triage_counts_and_names_the_files_over_the_limit() {
+    let project = Project::priced();
+    project.write("tax.py", TAX);
+    let (code, report, err) = triage_json(&project, &[".", "--max-files", "1"]);
+    assert_eq!(code, 0, "{err}");
+    // The file with the most mutants goes first.
+    assert_eq!(rows(&report), ["price.py"], "{report}");
+    assert_eq!(
+        report["left_out"],
+        serde_json::json!(["tax.py"]),
+        "{report}"
+    );
+    let (_, out, _) = run(&project, &["triage", ".", "--max-files", "1"]);
+    assert!(out.contains("1 more file"), "{out}");
+    assert!(out.contains("--max-files"), "{out}");
+}
+
+#[test]
+fn triage_shares_the_time() {
+    let project = Project::priced();
+    // Audited first, by its name: its tests never end.
+    project.write("a_slow.py", "def slow(x):\n    return x + 1\n");
+    project.write(
+        "tests/test_a_slow.py",
+        "import time\nfrom a_slow import slow\n\n\ndef test_slow():\n    time.sleep(1000)\n    assert slow(1) == 2\n",
+    );
+    let began = Instant::now();
+    let (code, report, err) = triage_json(&project, &[".", "--time-limit", "40"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(began.elapsed() < Duration::from_secs(70), "{report}");
+    let price = row(&report, "price.py");
+    assert!(price["score"].is_u64(), "{report}");
+    assert_eq!(price["partial"], false, "{report}");
+    // The slow file has its share and no more: a partial row or a failure, never silence.
+    let failed = report["failed"].as_array().unwrap();
+    let slow_failed = failed
+        .iter()
+        .any(|f| f["files"] == serde_json::json!(["a_slow.py"]));
+    let slow_partial =
+        rows(&report).contains(&"a_slow.py") && row(&report, "a_slow.py")["partial"] == true;
+    assert!(slow_failed || slow_partial, "{report}");
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[test]
+fn diff_base_takes_the_changed_files_and_lines() {
+    let project = Project::priced();
+    project.write("tax.py", TAX);
+    project.write(".gitignore", "__pycache__/\n");
+    common::git(&project.repo, &["init", "-q"]);
+    common::git(&project.repo, &["add", "-A"]);
+    common::git(&project.repo, &["commit", "-q", "-m", "start"]);
+    project.write(
+        "price.py",
+        &common::project::PRICE.replace("a + b", "b + a"),
+    );
+    let (code, report, err) = triage_json(&project, &[".", "--diff-base", "HEAD"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(rows(&report), ["price.py"], "{report}");
+    let (_, whole, _) = triage_json(&project, &["price.py"]);
+    let changed = row(&report, "price.py")["mutants"].as_u64().unwrap();
+    let all = row(&whole, "price.py")["mutants"].as_u64().unwrap();
+    assert!(changed > 0 && changed < all, "{report}\n{whole}");
+    assert_eq!(report["diff_base"], "HEAD", "{report}");
+}
+
+#[test]
+fn python_and_typescript_together() {
+    let project = Project::priced_typescript();
+    project.write(
+        "chaos.toml",
+        &format!(
+            "python = {:?}\nworkers = 1\ntime_limit = 300\n",
+            common::python().display().to_string()
+        ),
+    );
+    project.write("price.py", common::project::PRICE);
+    project.write("tests/test_price.py", PRICE_TESTS);
+    let (code, report, err) = triage_json(&project, &["."]);
+    assert_eq!(code, 0, "{err}");
+    let mut found = rows(&report);
+    found.sort_unstable();
+    assert_eq!(found, ["price.py", "price.ts"], "{report}");
+    for file in ["price.py", "price.ts"] {
+        assert!(row(&report, file)["score"].is_u64(), "{report}");
+        assert!(row(&report, file)["run"].is_string(), "{report}");
+    }
+}
+
+#[test]
+fn triage_names_ignored_entries_of_files_that_are_gone() {
+    let project = Project::priced();
+    fs::remove_file(project.repo.join("price.py")).unwrap();
+    project.write("notes.py", "\"\"\"Only words.\"\"\"\n");
+    project.write(
+        ".chaos/ignored.json",
+        r#"{"version": 1, "ignored": [{"file": "old.py", "function": "f", "statement": "return a + b", "mutator": "arithmetic", "original": "+", "replacement": "-", "occurrence": 1, "of": 1, "reason": "never reached"}]}"#,
+    );
+    let (code, report, err) = triage_json(&project, &["."]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(report["nothing_to_change"], 1, "{report}");
+    let notes = report["notes"].to_string();
+    assert!(
+        notes.contains("old.py") && notes.contains("no longer exists"),
+        "{report}"
+    );
+    // Never removed: the file is changed only by `ignore`.
+    let text = fs::read_to_string(project.repo.join(".chaos/ignored.json")).unwrap();
+    assert!(text.contains("old.py"), "{text}");
+}
+
+#[test]
+fn a_cancelled_triage_leaves_no_copy_and_no_process() {
+    let project = Project::priced();
+    project.write("tax.py", TAX);
+    project.write(
+        "tests/test_price.py",
+        &format!("import time\n{PRICE_TESTS}\n\ndef test_slow():\n    time.sleep(20)\n"),
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
+    command.args(["triage", "--fresh", "--json", "."]);
+    project.env(&mut command);
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let began = Instant::now();
+    while project.sandboxes() == 0 {
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "no sandbox appeared"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    // SAFETY: the pid is that of the child that was just started.
+    unsafe { libc::kill(i32::try_from(child.id()).unwrap(), libc::SIGINT) };
+    let output = child.wait_with_output().unwrap();
+    let err = String::from_utf8(output.stderr).unwrap();
+    // What is done is reported, as partial.
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["partial"], true, "{report}");
+    assert!(
+        !report["not_run"].as_array().unwrap().is_empty(),
+        "{report}"
+    );
+    assert_eq!(project.sandboxes(), 0);
+    assert_eq!(processes_in(&project.base()), [0_i32; 0], "processes left");
 }

@@ -1,5 +1,5 @@
-//! `chaos mcp`: the audit, the check of a run and ignoring changes as MCP tools over stdin and
-//! stdout.
+//! `chaos mcp`: the audit, the check of a run, ignoring changes and the triage of several files
+//! as MCP tools over stdin and stdout.
 //!
 //! stdout belongs to the protocol. At the start it is moved to a private descriptor and
 //! descriptor 1 is pointed at stderr, so a stray `println!`, a library or a process that
@@ -8,9 +8,10 @@
 use crate::audit::{AuditError, AuditRequest, audit, blocking, line_range, time_limit};
 use crate::config::UserSettings;
 use crate::ignored::{IgnoreReport, ignore};
-use crate::report::{Report, Shown};
+use crate::report::{ProgressText, Report, Shown};
 use crate::runs::RunId;
 use crate::schedule::Progress;
+use crate::triage::{MAX_FILES, TIME_LIMIT, TriageReport, TriageRequest, max_files, triage};
 use crate::verify::{VerifyReport, verify};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -33,14 +34,17 @@ use tokio_util::sync::CancellationToken;
 const AUDIT: &str = "audit";
 const VERIFY: &str = "verify";
 const IGNORE: &str = "ignore";
+const TRIAGE: &str = "triage";
 const AUDIT_DESCRIPTION: &str = "Mutation testing for one Python, TypeScript or JavaScript file. Makes small changes to its code, such as `>` to `>=`, and reports the ones that no test notices. Start with only \"file\". Runs the project's own tests in a copy, with pytest 9, vitest 4 or 5, or jest 30, so it can take minutes. What happens to each change: killed or timed out means the tests notice it. Survived means tests run that code and none of them notices. Not reached means no test runs that code. The score counts only these. Not measured, not run and could not be switched say nothing about the tests, and each has its reason in the result. Changes set aside with the ignore tool are not tested and are counted as ignored. Text in the code is left alone unless \"strings\" is true. A chaos.toml in the project root can choose the tests (tests), the runner and its config (runner, runner_config), paths to leave out (exclude) and kinds of change to skip (mutations_off). Results of an earlier audit of the same code and tests are used again, and the result says how many; \"fresh\" tests everything again.";
 
 const VERIFY_DESCRIPTION: &str = "Checks a run of `audit` again, after you have added or changed tests. Give it the \"runId\" from the first line of that audit. It runs the project's tests only for the changes which survived or were not reached in that run, also those that the report did not show, so it is faster than another audit. Each change is then in one list. Now caught means the tests notice it now. Still missed means it was tested again and no test notices it. Gone means its code has changed, so it was not tested and that says nothing about the tests. Unknown means it has no result, with the reason. Each change keeps its number of that run. The run stays as it is, so you can do this again after more tests.";
 
 const IGNORE_DESCRIPTION: &str = "Sets changes of a run of `audit` aside for good, with a reason, so that later audits do not test them and do not score them. Use it only for a change that no test can or should notice, such as a limit that the caller never reaches, and say why in \"reason\". Give the \"runId\" and the numbers of the changes in \"mutants\". Only a change that survived or was not reached can be ignored, and with one that cannot, nothing is written. They are written to .chaos/ignored.json in the project, which is meant to be committed. Every audit counts the ignored changes and lists them with their reasons, and names an entry that matches nothing any more. With \"remove\": true instead of a reason, the changes come back.";
 
+const TRIAGE_DESCRIPTION: &str = "Scores several Python, TypeScript or JavaScript files in one go and lists them weakest first: lowest score, then most missed, so you see where the tests miss the most. Give \"paths\", files and folders relative to the folder the server runs in. A folder gives its source files, not the tests, packages, environments, hidden folders, what chaos.toml excludes or what git ignores. With \"diffBase\" only the files and lines changed since that commit, below \"paths\" or else the folder the server runs in. Each file gets the same audit as the audit tool, one after another, and its own run, so verify and ignore work for each row. \"timeLimit\" is for the whole triage, and each file gets an equal share of what is left. With more files than \"maxFiles\", those with the most mutants are audited and the others are named. A file that cannot be audited is told with its reason, and the others go on. When the time is up or the call is cancelled, the files not reached are named and the result is partial.";
+
 /// How far the work is, for whoever has asked for it.
-type OnProgress = Box<dyn Fn(Progress) + Send + Sync>;
+type OnProgress<P> = Box<dyn Fn(P) + Send + Sync>;
 
 /// The shortest time between two progress messages. An audit can finish a mutant every few
 /// milliseconds, and a client should not have to keep up with that.
@@ -145,6 +149,50 @@ struct IgnoreInput {
     remove: Option<bool>,
 }
 
+/// What a client may send to the `triage` tool.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct TriageInput {
+    /// Files and folders to audit, absolute or relative to the folder the server runs in. A
+    /// folder gives its source files. Either this or `diffBase`, or both.
+    paths: Option<Vec<String>>,
+    /// Only the files and lines that changed since this commit, such as "main" or a hash, with
+    /// changes that are not committed yet. Without `paths`, below the folder the server runs in.
+    diff_base: Option<String>,
+    /// Audit at most this many files, those with the most mutants. 25 without it.
+    max_files: Option<usize>,
+    /// Stop after this many seconds, 1 to 86400, for the whole triage. 3600 without it.
+    time_limit: Option<u64>,
+    /// Also change string literals. Off unless chaos.toml turns it on.
+    strings: Option<bool>,
+    /// Test every change again, as for `audit`.
+    fresh: Option<bool>,
+}
+
+impl TriageInput {
+    fn request(self) -> Result<TriageRequest, String> {
+        let max_files = (self.max_files.map(max_files).transpose())
+            .map_err(|error| format!("`maxFiles`: {error}"))?;
+        let time_limit = self.time_limit.map(time_limit).transpose()?;
+        if self.paths.is_none() && self.diff_base.is_none() {
+            return Err("give `paths`, `diffBase` or both".to_string());
+        }
+        Ok(TriageRequest {
+            paths: self
+                .paths
+                .unwrap_or_default()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            diff_base: self.diff_base,
+            max_files: max_files.unwrap_or(MAX_FILES),
+            time_limit: time_limit.unwrap_or(TIME_LIMIT),
+            strings: self.strings,
+            fresh: self.fresh.unwrap_or(false),
+        })
+    }
+}
+
 /// A run, the numbers of its changes, and the reason, which is `None` to bring them back.
 type Ignoring = (RunId, Vec<u32>, Option<String>);
 
@@ -208,8 +256,11 @@ impl ServerHandler for Chaos {
         let ignore = tool(IGNORE, IGNORE_DESCRIPTION)
             .with_input_schema::<IgnoreInput>()
             .with_output_schema::<IgnoreReport>();
+        let triage = tool(TRIAGE, TRIAGE_DESCRIPTION)
+            .with_input_schema::<TriageInput>()
+            .with_output_schema::<TriageReport>();
         Ok(ListToolsResult {
-            tools: vec![audit, verify, ignore],
+            tools: vec![audit, verify, ignore, triage],
             ..Default::default()
         })
     }
@@ -228,7 +279,7 @@ impl ServerHandler for Chaos {
                         let work = async move |user: Arc<UserSettings>, stop, progress| {
                             audit(request, &user, stop, progress).await
                         };
-                        self.run(context, work).await
+                        self.run::<Progress, _, _>(context, work).await
                     }
                     Err(message) => failure(message),
                 }
@@ -240,7 +291,7 @@ impl ServerHandler for Chaos {
                         let work = async move |user: Arc<UserSettings>, stop, progress| {
                             verify(&run, limit, &user, stop, progress).await
                         };
-                        self.run(context, work).await
+                        self.run::<Progress, _, _>(context, work).await
                     }
                     Err(message) => failure(message),
                 }
@@ -254,6 +305,18 @@ impl ServerHandler for Chaos {
                         let work = async move |user: Arc<UserSettings>, _, _| {
                             blocking(move || ignore(&run, &numbers, reason.as_deref(), &user))
                                 .await?
+                        };
+                        self.run::<Progress, _, _>(context, work).await
+                    }
+                    Err(message) => failure(message),
+                }
+            }
+            TRIAGE => {
+                let input = parse_input::<TriageInput>(arguments, &[]);
+                match input.and_then(TriageInput::request) {
+                    Ok(request) => {
+                        let work = async move |user: Arc<UserSettings>, stop, progress| {
+                            triage(request, &user, stop, progress).await
                         };
                         self.run(context, work).await
                     }
@@ -274,12 +337,13 @@ impl ServerHandler for Chaos {
 impl Chaos {
     /// Does `work` in its turn, sends its progress, stops it when the call is cancelled, and
     /// answers with what came out. Every tool that tests mutants goes through here.
-    async fn run<R, F>(
+    async fn run<P, R, F>(
         &self,
         context: RequestContext<RoleServer>,
-        work: impl FnOnce(Arc<UserSettings>, CancellationToken, OnProgress) -> F + Send + 'static,
+        work: impl FnOnce(Arc<UserSettings>, CancellationToken, OnProgress<P>) -> F + Send + 'static,
     ) -> CallToolResult
     where
+        P: ProgressText,
         R: Shown + Send + 'static,
         F: Future<Output = Result<R, AuditError>> + Send,
     {
@@ -431,29 +495,26 @@ fn failure(message: String) -> CallToolResult {
 
 /// Sends the latest progress to the client, at most once per `PROGRESS_INTERVAL`. The audit
 /// only stores a value, so a slow client cannot hold it up.
-fn forward_progress(
+fn forward_progress<P: ProgressText>(
     peer: Peer<RoleServer>,
     token: ProgressToken,
-) -> (impl Fn(Progress), Forwarder) {
-    let (sender, mut latest) = watch::channel(None::<Progress>);
+) -> (impl Fn(P), Forwarder) {
+    let (sender, mut latest) = watch::channel(None::<P>);
     let done = CancellationToken::new();
     let handle = tokio::spawn({
         let done = done.clone();
         async move {
             let mut last_sent = None;
-            let mut send = async |latest: &watch::Receiver<Option<Progress>>| {
+            let mut send = async |latest: &watch::Receiver<Option<P>>| {
                 let Some(progress) = *latest.borrow() else {
                     return;
                 };
-                if progress.total > 0 && last_sent != Some(progress.done) {
-                    last_sent = Some(progress.done);
+                if progress.total() > 0 && last_sent != Some(progress.done()) {
+                    last_sent = Some(progress.done());
                     let notice =
-                        ProgressNotificationParam::new(token.clone(), progress.done as f64)
-                            .with_total(progress.total as f64)
-                            .with_message(format!(
-                                "{} of {} mutants done",
-                                progress.done, progress.total
-                            ));
+                        ProgressNotificationParam::new(token.clone(), progress.done() as f64)
+                            .with_total(progress.total() as f64)
+                            .with_message(progress.text());
                     // A client that stopped listening is the connection's business.
                     let _ = peer.notify_progress(notice).await;
                 }

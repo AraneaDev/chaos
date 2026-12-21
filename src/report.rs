@@ -7,7 +7,7 @@ use crate::ignored::{Entry, FILE, IgnoredChange};
 use crate::mutant::{Mutant, Mutator, Outcome, RAISES, Skipped};
 use crate::project::Language;
 use crate::python::instrument::{LeftOut, NOT_VALID};
-use crate::schedule::{Results, reason};
+use crate::schedule::{Progress, Results, reason};
 use crate::typescript::instrument::BREAKS_FILE;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -383,6 +383,27 @@ pub struct Unreached {
     pub mutator: Mutator,
     pub original: String,
     pub replacement: String,
+}
+
+/// How far the work is, as a terminal and an MCP client show it. `done` never goes back.
+pub trait ProgressText: Copy + Send + Sync + 'static {
+    fn done(&self) -> usize;
+    fn total(&self) -> usize;
+    fn text(&self) -> String;
+}
+
+impl ProgressText for Progress {
+    fn done(&self) -> usize {
+        self.done
+    }
+
+    fn total(&self) -> usize {
+        self.total
+    }
+
+    fn text(&self) -> String {
+        format!("{} of {} mutants done", self.done, self.total)
+    }
 }
 
 /// What a command prints and a tool sends: as text, or as data with the same numbers.

@@ -517,7 +517,7 @@ impl Rules {
 
     /// As `excludes_names`, and also true when a folder on the way is a virtual environment
     /// or a build folder. `root` is where `rel` starts.
-    fn excludes_path(&self, root: &Path, rel: &Path) -> bool {
+    pub(crate) fn excludes_path(&self, root: &Path, rel: &Path) -> bool {
         if self.excludes_names(rel) {
             return true;
         }

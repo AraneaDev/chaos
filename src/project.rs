@@ -51,7 +51,7 @@ impl Language {
         }
     }
 
-    fn is_test_file(self, file: &Path) -> bool {
+    pub(crate) fn is_test_file(self, file: &Path) -> bool {
         let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
@@ -480,6 +480,39 @@ pub(crate) fn locate_with(
         in_git,
         notes,
     })
+}
+
+/// The real path of a folder that Chaos may look through, and the widest allowed folder around
+/// it, which bounds where git looks for a repository. Checked as `locate` checks a file, before
+/// anything below the folder is read.
+pub(crate) fn allowed_folder(
+    folder: &Path,
+    user: &UserSettings,
+) -> Result<(PathBuf, PathBuf), SetupError> {
+    let real = folder.canonicalize().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => SetupError::FileMissing(folder.to_path_buf()),
+        _ => SetupError::ReadFile {
+            file: folder.to_path_buf(),
+            source: e,
+        },
+    })?;
+    let allowed = allowed_folders(user);
+    match widest_around(&allowed, &real) {
+        Some(boundary) => Ok((real.clone(), boundary.clone())),
+        None if user.allowed_folders.is_empty() => Err(SetupError::NoAllowedFolder {
+            file: real,
+            config: crate::config::user_config_path()
+                .map_or_else(|| USER_FILE.to_string(), |p| p.display().to_string()),
+        }),
+        None => Err(SetupError::OutsideAllowed {
+            file: real,
+            allowed: allowed
+                .iter()
+                .map(|f| f.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+        }),
+    }
 }
 
 /// The folders that Chaos may use, as real paths. Entries that cannot be resolved are

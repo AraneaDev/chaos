@@ -209,7 +209,7 @@ async fn lists_the_tools_with_their_schemas() {
     let project = Project::priced();
     let server = Server::start(&project).await;
     let tools = server.client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 4);
     let tool = serde_json::to_value(&tools[0]).unwrap();
     assert_eq!(tool["name"], "audit");
     assert_eq!(tool["description"], TOOL_DESCRIPTION);
@@ -280,6 +280,38 @@ async fn lists_the_tools_with_their_schemas() {
     assert_eq!(names, ["mutants", "reason", "remove", "runId"]);
     let output = &tool["outputSchema"]["properties"];
     for name in ["file", "changes"] {
+        assert!(output[name].is_object(), "{name}: {tool}");
+    }
+
+    let tool = serde_json::to_value(&tools[3]).unwrap();
+    assert_eq!(tool["name"], "triage");
+    let description = tool["description"].as_str().unwrap();
+    assert!(description.contains("weakest first"), "{description}");
+    let input = &tool["inputSchema"];
+    assert_eq!(input["additionalProperties"], json!(false));
+    let properties = input["properties"].as_object().unwrap();
+    let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "diffBase",
+            "fresh",
+            "maxFiles",
+            "paths",
+            "strings",
+            "timeLimit"
+        ]
+    );
+    let output = &tool["outputSchema"]["properties"];
+    for name in [
+        "files",
+        "failed",
+        "not_run",
+        "left_out",
+        "nothing_to_change",
+        "partial",
+    ] {
         assert!(output[name].is_object(), "{name}: {tool}");
     }
 }
@@ -1183,4 +1215,83 @@ async fn a_second_audit_reuses_and_fresh_tests_again() {
     assert!(text_of(&second).contains(&line), "{second}");
     let fresh = audit(true).await;
     assert_eq!(fresh["structuredContent"]["reused"], 0, "{fresh}");
+}
+
+/// Tests everything again unless the call says otherwise.
+fn triage_call(arguments_value: Value) -> CallToolRequestParams {
+    let mut arguments = arguments(arguments_value);
+    arguments.entry("fresh").or_insert(json!(true));
+    CallToolRequestParams::new("triage").with_arguments(arguments)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn triage_refuses_unknown_and_wrong_input() {
+    let project = Project::priced();
+    let server = Server::start(&project).await;
+    let cases = [
+        (json!({"path": "."}), "path"),
+        (json!({"paths": ["."], "maxFiles": 0}), "maxFiles"),
+        (
+            json!({"paths": ["."], "timeLimit": 0}),
+            "the time limit must be between",
+        ),
+        (json!({}), "paths"),
+        (json!({"diffBase": "-x"}), "-x"),
+    ];
+    for (input, expected) in cases {
+        let result = call_with(&server, triage_call(input.clone())).await;
+        assert_eq!(result["isError"], json!(true), "{input}: {result}");
+        let text = text_of(&result);
+        assert!(text.contains(expected), "{input}: {text}");
+    }
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn triage_returns_text_and_structured_data_and_its_progress_never_goes_back() {
+    let project = Project::priced();
+    project.write("tax.py", "def tax(amount):\n    return amount * 2\n");
+    let server = Server::start(&project).await;
+    let handle = server
+        .client
+        .send_cancellable_request(
+            ClientRequest::CallToolRequest(CallToolRequest::new(triage_call(
+                json!({"paths": ["."]}),
+            ))),
+            PeerRequestOptions::no_options(),
+        )
+        .await
+        .unwrap();
+    let response = handle.await_response().await.unwrap();
+    let ServerResult::CallToolResult(result) = response else {
+        panic!("not a tool result");
+    };
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    let data = result.structured_content.clone().unwrap();
+    let files: Vec<&str> = (data["files"].as_array().unwrap().iter())
+        .map(|row| row["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["tax.py", "price.py"], "{data}");
+    assert!(data["files"][0]["run"].is_string(), "{data}");
+    let text = serde_json::to_value(&result).unwrap();
+    assert!(text_of(&text).contains("tax.py"), "{text}");
+    wait_until("the last value never came", Duration::from_secs(5), || {
+        let notices = server.notices.0.lock().unwrap();
+        notices.last().is_some_and(|n| Some(n.progress) == n.total)
+    });
+    let notices = server.notices.0.lock().unwrap();
+    let mut last = -1.0;
+    for notice in notices.iter() {
+        assert!(notice.progress > last, "progress went back");
+        last = notice.progress;
+        assert!(notice.total.is_some_and(|t| t >= notice.progress));
+    }
+    let messages: Vec<&str> = notices
+        .iter()
+        .filter_map(|n| n.message.as_deref())
+        .collect();
+    assert!(
+        messages.iter().any(|m| m.starts_with("file 2 of 2, ")),
+        "{messages:?}"
+    );
 }

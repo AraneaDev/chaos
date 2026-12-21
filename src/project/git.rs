@@ -191,6 +191,24 @@ pub fn untracked(top: &Path) -> Result<Vec<PathBuf>, GitFailed> {
     Ok(paths(&files.join(&0u8)))
 }
 
+/// The files below `top` that git tracks or would add, so not what it ignores, relative to it.
+/// A tracked file that is deleted is still named. Repositories inside are not entered.
+pub fn kept(top: &Path) -> Result<Vec<PathBuf>, GitFailed> {
+    let args = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ];
+    let listed = run_git(top, &args, None)?;
+    let files: Vec<&[u8]> = listed
+        .split(|b| *b == 0)
+        .filter(|part| !part.ends_with(b"/"))
+        .collect();
+    Ok(paths(&files.join(&0u8)))
+}
+
 /// The NUL separated paths git printed. A path that could leave the folder is dropped.
 fn paths(out: &[u8]) -> Vec<PathBuf> {
     out.split(|b| *b == 0)

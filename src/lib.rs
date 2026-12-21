@@ -16,5 +16,6 @@ pub mod runs;
 pub mod sandbox;
 pub mod schedule;
 pub mod stack;
+pub mod triage;
 pub mod typescript;
 pub mod verify;

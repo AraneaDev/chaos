@@ -1,0 +1,835 @@
+//! Several files of a project in one go, so that a person or an agent sees where the tests are
+//! weakest. Each file gets the same `audit` as on its own, one after another, and its own saved
+//! run. What is here: which files, in which order, how the time is shared, and the table.
+
+use crate::audit::{AuditError, AuditRequest, audit, blocking, list};
+use crate::changed::{changed_files, checked_base};
+use crate::config::{Settings, UserSettings, load_settings};
+use crate::ignored::{FILE, load_ignored};
+use crate::project::{Language, SetupError, allowed_folder, git, locate};
+use crate::report::{ProgressText, Report, Shown, Survivor, copy_is_left, name};
+use crate::sandbox::Rules;
+use crate::schedule::Progress;
+use schemars::JsonSchema;
+use serde::Serialize;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// At most this many files, unless the request says otherwise.
+pub const MAX_FILES: usize = 25;
+/// The time for the whole triage, unless the request says otherwise: an hour.
+pub const TIME_LIMIT: Duration = Duration::from_secs(3600);
+
+/// What to triage. `paths` are files and folders; with `diff_base` only the files below them
+/// that changed since then, each audited on its changed lines. Without paths, the folder Chaos
+/// runs in.
+#[derive(Debug, Clone)]
+pub struct TriageRequest {
+    pub paths: Vec<PathBuf>,
+    pub diff_base: Option<String>,
+    pub max_files: usize,
+    /// For the whole triage, from its start.
+    pub time_limit: Duration,
+    pub strings: Option<bool>,
+    /// Test everything again, also what an earlier audit of the same code and tests measured.
+    pub fresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct TriageReport {
+    /// One for each file that was audited, weakest first: lowest score, then most missed. Those
+    /// without a score come last.
+    pub files: Vec<TriageRow>,
+    /// The files that could not be audited, each reason once with its files.
+    pub failed: Vec<FailedFile>,
+    /// Files that were chosen and not audited, because the time was up or the triage was
+    /// stopped.
+    pub not_run: Vec<String>,
+    /// Files that were not chosen because there were more than `max_files`. Those with the most
+    /// mutants were chosen.
+    pub left_out: Vec<String>,
+    pub max_files: usize,
+    /// Files without any change to test.
+    pub nothing_to_change: usize,
+    /// The whole triage, from the start.
+    pub seconds: u64,
+    /// Some file was not audited, or not to its end.
+    pub partial: bool,
+    /// Set when only what changed since this commit was audited, as it was given.
+    pub diff_base: Option<String>,
+    /// What you should know, such as entries of `.chaos/ignored.json` for files that are gone.
+    pub notes: Vec<String>,
+}
+
+impl Shown for TriageReport {
+    fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    fn text(&self) -> String {
+        TriageReport::text(self)
+    }
+}
+
+impl TriageReport {
+    /// The table for a person or an agent. Every number in it is in the structured output too.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "Triage, weakest first: {} audited in {}s",
+            files(self.files.len()),
+            self.seconds
+        );
+        self.table(&mut out);
+        if !self.failed.is_empty() {
+            out.push_str("\nCould not be audited:\n");
+            for failed in &self.failed {
+                let reason = failed.reason.replace('\n', "\n    ");
+                let _ = writeln!(out, "  {}: {reason}", failed.files.join(", "));
+            }
+        }
+        let mut after = String::new();
+        if let Some(base) = &self.diff_base {
+            let _ = writeln!(
+                after,
+                "Only the files and lines changed since {base} were audited."
+            );
+        }
+        if self.nothing_to_change > 0 {
+            let (have, file) = if self.nothing_to_change == 1 {
+                ("has", "file")
+            } else {
+                ("have", "files")
+            };
+            let _ = writeln!(
+                after,
+                "{} {file} {have} nothing to test.",
+                self.nothing_to_change
+            );
+        }
+        if !self.left_out.is_empty() {
+            let more = self.left_out.len();
+            let file = if more == 1 { "file" } else { "files" };
+            let _ = writeln!(
+                after,
+                "{more} more {file} not audited: at most {} are, those with the most mutants. Raise it with --max-files or, over MCP, maxFiles, or name a narrower folder.",
+                self.max_files
+            );
+        }
+        if !self.not_run.is_empty() {
+            let _ = writeln!(
+                after,
+                "Partial: not audited, as the time was up or the triage was stopped: {}. Raise the limit with --time-limit or, over MCP, timeLimit.",
+                self.not_run.join(", ")
+            );
+        } else if self.partial {
+            after.push_str(
+                "Partial: an audit stopped before all its results were in, as its row says.\n",
+            );
+        }
+        for note in &self.notes {
+            let _ = writeln!(after, "{note}");
+        }
+        if self.files.is_empty() && self.failed.is_empty() && self.not_run.is_empty() {
+            match &self.diff_base {
+                Some(base) => {
+                    let _ = writeln!(after, "No source file with changes to test since {base}.");
+                }
+                None => after.push_str("No source file with changes to test.\n"),
+            }
+        }
+        if !after.is_empty() {
+            out.push('\n');
+            out.push_str(&after);
+        }
+        let first = (self.files.iter())
+            .find(|row| row.survived + row.not_reached > 0)
+            .and_then(|row| row.run.as_ref().map(|run| (row, run)));
+        if let Some((row, run)) = first {
+            let _ = writeln!(
+                out,
+                "\nEverything about {}: chaos audit {}. After adding tests: verify {run}",
+                row.file, row.file
+            );
+        }
+        out
+    }
+
+    fn table(&self, out: &mut String) {
+        if self.files.is_empty() {
+            return;
+        }
+        let scores: Vec<String> = (self.files.iter())
+            .map(|row| {
+                row.score
+                    .map_or_else(|| "no score".to_string(), |s| format!("score {s}"))
+            })
+            .collect();
+        let width = |f: &dyn Fn(&TriageRow) -> usize| self.files.iter().map(f).max().unwrap_or(0);
+        let w_file = width(&|row| row.file.chars().count());
+        let w_score = scores.iter().map(String::len).max().unwrap_or(0);
+        let digits = |n: usize| n.to_string().len();
+        let w_mutants = width(&|row| digits(row.mutants));
+        let w_survived = width(&|row| digits(row.survived));
+        let w_unreached = width(&|row| digits(row.not_reached));
+        for (row, score) in self.files.iter().zip(&scores) {
+            let _ = write!(
+                out,
+                "{:<w_file$}   {score:<w_score$}   {:>w_mutants$} mutants   {:>w_survived$} survived   {:>w_unreached$} not reached",
+                row.file, row.mutants, row.survived, row.not_reached
+            );
+            if row.ignored > 0 {
+                let _ = write!(out, "   {} ignored", row.ignored);
+            }
+            if let Some(run) = &row.run {
+                let _ = write!(out, "   run {run}");
+            }
+            if row.partial {
+                out.push_str("   partial");
+            }
+            out.push('\n');
+            if let Some(worst) = &row.worst {
+                let first = worst.replacements.first().map_or("", String::as_str);
+                let _ = writeln!(
+                    out,
+                    "{:w_file$}   worst: line {}  {}   {}   {}  ->  {first}",
+                    "",
+                    worst.line,
+                    worst.function,
+                    name(worst.mutator),
+                    worst.original
+                );
+            }
+        }
+    }
+}
+
+/// `1 file` or `3 files`.
+fn files(count: usize) -> String {
+    if count == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{count} files")
+    }
+}
+
+/// One audited file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct TriageRow {
+    /// Relative to the folder Chaos runs in, when it lies below it.
+    pub file: String,
+    /// The run of its audit, for `verify` and `ignore`. Absent when it could not be saved, and
+    /// then a note says why.
+    pub run: Option<String>,
+    /// Absent when nothing could be scored.
+    pub score: Option<u8>,
+    pub mutants: usize,
+    pub survived: usize,
+    pub not_reached: usize,
+    pub ignored: usize,
+    /// The audit stopped before every result was in.
+    pub partial: bool,
+    /// The worst place with survivors.
+    pub worst: Option<Survivor>,
+}
+
+/// Files that could not be audited for the same reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct FailedFile {
+    pub reason: String,
+    pub files: Vec<String>,
+}
+
+/// How far the whole triage is. `done` and `total` count the mutants of every chosen file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriageProgress {
+    /// Counts from 1.
+    pub file: usize,
+    pub files: usize,
+    pub done: usize,
+    pub total: usize,
+}
+
+impl ProgressText for TriageProgress {
+    fn done(&self) -> usize {
+        self.done
+    }
+
+    fn total(&self) -> usize {
+        self.total
+    }
+
+    fn text(&self) -> String {
+        format!(
+            "file {} of {}, {} of {} mutants done",
+            self.file, self.files, self.done, self.total
+        )
+    }
+}
+
+/// The most files to audit, as the command line and the MCP tool both take it.
+pub fn max_files(count: usize) -> Result<usize, String> {
+    if count == 0 {
+        return Err("the number of files must be 1 or more, not 0".to_string());
+    }
+    Ok(count)
+}
+
+pub async fn triage(
+    request: TriageRequest,
+    user: &UserSettings,
+    stop: CancellationToken,
+    progress: impl Fn(TriageProgress) + Sync,
+) -> Result<TriageReport, AuditError> {
+    let began = Instant::now();
+    if request.paths.is_empty() && request.diff_base.is_none() {
+        return Err(AuditError::Triage(
+            "give the files and folders to triage, a diff base, or both (`paths` and `diffBase` over MCP)".to_string(),
+        ));
+    }
+    max_files(request.max_files).map_err(AuditError::Triage)?;
+    if let Some(base) = &request.diff_base {
+        checked_base(base)?;
+    }
+    let paths = if request.paths.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        request.paths.clone()
+    };
+    let here = std::env::current_dir()
+        .ok()
+        .and_then(|d| d.canonicalize().ok());
+    let shown = move |file: &Path| match here.as_deref().and_then(|h| file.strip_prefix(h).ok()) {
+        Some(rel) if !rel.as_os_str().is_empty() => rel.display().to_string(),
+        _ => file.display().to_string(),
+    };
+
+    let found = blocking({
+        let (paths, base, user) = (paths.clone(), request.diff_base.clone(), user.clone());
+        move || sources(&paths, base.as_deref(), &user)
+    })
+    .await??;
+    let Found {
+        planned,
+        failed,
+        whole,
+    } = found;
+    let mut failures: Vec<(String, String)> = (failed.iter())
+        .map(|(error, file)| (reason_of(error), shown(file)))
+        .collect();
+
+    // Counted the way an audit finds them, with nothing copied or run.
+    let mut counted = Vec::new();
+    let mut nothing_to_change = 0;
+    let mut by_name = HashMap::new();
+    let mut not_counted = Vec::new();
+    for planned in planned {
+        if stop.is_cancelled() {
+            not_counted.push(shown(&planned.file));
+            continue;
+        }
+        let ask = file_request(&request, &planned.file, None);
+        let owned = user.clone();
+        let name = shown(&planned.file);
+        match blocking(move || list(&ask, &owned)).await? {
+            Ok(listing) if listing.mutants.is_empty() => nothing_to_change += 1,
+            Ok(listing) => {
+                counted.push((name.clone(), listing.mutants.len()));
+                by_name.insert(name, planned);
+            }
+            Err(error) if is_about_the_project(&error) => return Err(error),
+            Err(error) => failures.push((reason_of(&error), name)),
+        }
+    }
+    let counts: HashMap<String, usize> = counted.iter().cloned().collect();
+    let (chosen, left_out) = most_mutants_first(counted, request.max_files);
+    let planned_counts: Vec<usize> = chosen.iter().map(|name| counts[name]).collect();
+    let tracker = Tracker::new(&planned_counts, &progress);
+
+    // One at a time: one copy of a project and its tests at once is what the machine carries.
+    let mut rows = Vec::new();
+    let mut not_run = not_counted;
+    let mut notes = Vec::new();
+    let mut stopped = stop.is_cancelled();
+    for (index, name) in chosen.iter().enumerate() {
+        let left = request.time_limit.saturating_sub(began.elapsed());
+        if stop.is_cancelled() || left < Duration::from_secs(1) {
+            stopped |= stop.is_cancelled();
+            not_run.extend(chosen[index..].iter().cloned());
+            break;
+        }
+        let planned = &by_name[name];
+        let limit = share(left, chosen.len() - index, planned.limit);
+        tracker.start(index);
+        let ask = file_request(&request, &planned.file, Some(limit));
+        match audit(ask, user, stop.clone(), |done| tracker.audit(done)).await {
+            Ok(report) if report.mutants == 0 => nothing_to_change += 1,
+            Ok(report) => {
+                take_notes(&mut notes, &report, name);
+                rows.push(row_of(name, &report));
+            }
+            Err(error) if stop.is_cancelled() => {
+                if let Some(folder) = copy_left(&error) {
+                    notes.push(copy_is_left(&folder.display().to_string()));
+                }
+                stopped = true;
+                not_run.extend(chosen[index..].iter().cloned());
+                break;
+            }
+            Err(error) if is_about_the_project(&error) => return Err(error),
+            Err(error) => failures.push((reason_of(&error), name.clone())),
+        }
+    }
+    if not_run.is_empty() {
+        tracker.finish();
+    }
+
+    // Only a triage of a whole project, with every file of it, says that a file is gone.
+    if request.diff_base.is_none() && left_out.is_empty() && !stopped {
+        for root in whole {
+            let shown_root = shown(&root);
+            let ignored = blocking(move || load_ignored(&root).map(|i| (root, i))).await?;
+            let (root, ignored) = ignored?;
+            let mut gone: BTreeMap<&str, usize> = BTreeMap::new();
+            for entry in ignored.entries() {
+                if fs::symlink_metadata(root.join(&entry.file)).is_err() {
+                    *gone.entry(entry.file.as_str()).or_default() += 1;
+                }
+            }
+            for (file, count) in gone {
+                let (entries, are, they) = if count == 1 {
+                    ("entry", "is", "It stays")
+                } else {
+                    ("entries", "are", "They stay")
+                };
+                notes.push(format!(
+                    "{count} {entries} in {FILE} of {shown_root} {are} for {file}, which no longer exists. {they} there until you remove {}.",
+                    if count == 1 { "it" } else { "them" }
+                ));
+            }
+        }
+    }
+
+    let failed = told_once(failures);
+    if rows.is_empty() && !failed.is_empty() && not_run.is_empty() && nothing_to_change == 0 {
+        let each: Vec<String> = (failed.iter())
+            .map(|f| format!("{}: {}", f.files.join(", "), f.reason))
+            .collect();
+        return Err(AuditError::Triage(format!(
+            "No file could be audited.\n{}",
+            each.join("\n")
+        )));
+    }
+    weakest_first(&mut rows);
+    not_run.sort();
+    let partial = stopped || !not_run.is_empty() || rows.iter().any(|row| row.partial);
+    Ok(TriageReport {
+        files: rows,
+        failed,
+        not_run,
+        left_out,
+        max_files: request.max_files,
+        nothing_to_change,
+        seconds: began.elapsed().as_secs(),
+        partial,
+        diff_base: request.diff_base,
+        notes,
+    })
+}
+
+fn row_of(name: &str, report: &Report) -> TriageRow {
+    TriageRow {
+        file: name.to_string(),
+        run: report.run.clone(),
+        score: report.score,
+        mutants: report.mutants,
+        survived: report.survived,
+        not_reached: report.not_reached,
+        ignored: report.not_scored.ignored,
+        partial: report.partial,
+        worst: report.survivors.first().cloned(),
+    }
+}
+
+/// What the audit of a file had to say that the row does not. The same note from several
+/// files is told once.
+fn take_notes(notes: &mut Vec<String>, report: &Report, name: &str) {
+    let mut add = |note: String| {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    };
+    for note in &report.notes {
+        add(note.clone());
+    }
+    if let Some(path) = &report.sandbox_left_behind {
+        add(copy_is_left(path));
+    }
+    let outdated = report.outdated_ignored.len();
+    if outdated > 0 {
+        let (entries, match_) = if outdated == 1 {
+            ("entry", "matches")
+        } else {
+            ("entries", "match")
+        };
+        add(format!(
+            "{outdated} {entries} in {FILE} for {name} {match_} nothing in it any more."
+        ));
+    }
+}
+
+/// The copy that could not be deleted, when that is what went wrong as well.
+fn copy_left(error: &AuditError) -> Option<&Path> {
+    match error {
+        AuditError::CopyLeft { folder, .. } => Some(folder),
+        AuditError::Noted { error, .. } => copy_left(error),
+        _ => None,
+    }
+}
+
+/// The request for one file, the same as `chaos audit` would make of it.
+fn file_request(request: &TriageRequest, file: &Path, limit: Option<Duration>) -> AuditRequest {
+    AuditRequest {
+        file: file.to_path_buf(),
+        lines: None,
+        diff_base: request.diff_base.clone(),
+        strings: request.strings,
+        max_survivors: None,
+        time_limit: limit,
+        fresh: request.fresh,
+    }
+}
+
+/// An error that concerns the whole project, or the copy that any audit makes, so that no other
+/// file can do better: triage stops.
+fn is_about_the_project(error: &AuditError) -> bool {
+    match error {
+        AuditError::Noted { error, .. } => is_about_the_project(error),
+        AuditError::Ignored(_) | AuditError::Changed(_) | AuditError::Triage(_) => true,
+        AuditError::Setup(error) => matches!(
+            error,
+            SetupError::NoAllowedFolder { .. }
+                | SetupError::OutsideAllowed { .. }
+                | SetupError::BadAllowedFolder { .. }
+                | SetupError::FolderTooWide { .. }
+                | SetupError::BadFile { .. }
+                | SetupError::UserOnlyKey { .. }
+                | SetupError::InvalidValue { .. }
+                | SetupError::CopyFailed { .. }
+                | SetupError::SandboxProblem(_)
+        ),
+        _ => false,
+    }
+}
+
+/// Why a file could not be audited, without its name where the message starts with it, so that
+/// files that failed alike are told once.
+fn reason_of(error: &AuditError) -> String {
+    match error {
+        AuditError::Decode { error, .. } => error.to_string(),
+        AuditError::Find { error, .. } => error.to_string(),
+        AuditError::Read { source, .. } => format!("cannot read it: {source}"),
+        other => other.to_string(),
+    }
+}
+
+/// A file to audit, with what its project says about it.
+struct Planned {
+    file: PathBuf,
+    /// The longest one audit of this project may take.
+    limit: Duration,
+}
+
+struct Found {
+    planned: Vec<Planned>,
+    /// Files named or found that cannot be audited, with the error.
+    failed: Vec<(AuditError, PathBuf)>,
+    /// The project folders that one of the paths holds whole.
+    whole: BTreeSet<PathBuf>,
+}
+
+/// The source files below `paths`, or the changed ones with `diff_base`. A file that is named
+/// is taken as it is. A folder gives its source files, not the tests, `.d.ts` files, hidden
+/// folders, `node_modules`, environments, what `exclude` names or what git ignores.
+fn sources(
+    paths: &[PathBuf],
+    diff_base: Option<&str>,
+    user: &UserSettings,
+) -> Result<Found, AuditError> {
+    let mut named = BTreeSet::new();
+    let mut walked = BTreeSet::new();
+    let mut folders = Vec::new();
+    for path in paths {
+        let (real, boundary) = allowed_folder(path, user)?;
+        if real.is_dir() {
+            let files = match diff_base {
+                Some(base) => changed_files(&real, base)?,
+                None => files_below(&real, &boundary)?,
+            };
+            walked.extend(
+                files
+                    .into_iter()
+                    .filter(|file| looks_like_source(file, &real)),
+            );
+            folders.push(real);
+        } else {
+            match diff_base {
+                Some(base) => {
+                    let parent = real.parent().unwrap_or(&real);
+                    if changed_files(parent, base)?.contains(&real) {
+                        named.insert(real);
+                    }
+                }
+                None => {
+                    named.insert(real);
+                }
+            }
+        }
+    }
+    let mut found = Found {
+        planned: Vec::new(),
+        failed: Vec::new(),
+        whole: BTreeSet::new(),
+    };
+    let mut settings: BTreeMap<PathBuf, Settings> = BTreeMap::new();
+    for file in named.iter().chain(walked.difference(&named)) {
+        let location = match locate(file, user) {
+            Ok(location) => location,
+            Err(error) => {
+                let error = AuditError::Setup(error);
+                if is_about_the_project(&error) {
+                    return Err(error);
+                }
+                found.failed.push((error, file.clone()));
+                continue;
+            }
+        };
+        if !settings.contains_key(&location.root) {
+            settings.insert(location.root.clone(), load_settings(&location.root)?);
+        }
+        let of_project = &settings[&location.root];
+        if !named.contains(file)
+            && is_left_out(file, &location.root, &location.copy_root, of_project)
+        {
+            continue;
+        }
+        if folders
+            .iter()
+            .any(|folder| location.root.starts_with(folder))
+        {
+            found.whole.insert(location.root.clone());
+        }
+        found.planned.push(Planned {
+            file: file.clone(),
+            limit: of_project.time_limit,
+        });
+    }
+    Ok(found)
+}
+
+/// The files below `folder` that git keeps, or every file when it is not in git.
+fn files_below(folder: &Path, boundary: &Path) -> Result<Vec<PathBuf>, AuditError> {
+    let top = git::toplevel(folder, boundary.parent()).filter(|top| top.starts_with(boundary));
+    let Some(top) = top else {
+        let mut files = Vec::new();
+        walk(folder, &mut files);
+        return Ok(files);
+    };
+    let kept = git::kept(&top).map_err(|git::GitFailed(why)| {
+        AuditError::Triage(format!(
+            "git cannot list the files of {}: {why}",
+            top.display()
+        ))
+    })?;
+    Ok(kept
+        .into_iter()
+        .map(|rel| top.join(rel))
+        .filter(|file| file.starts_with(folder))
+        .collect())
+}
+
+/// Every file below `folder`, without entering links or hidden folders.
+fn walk(folder: &Path, files: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let hidden = entry.file_name().as_encoded_bytes().starts_with(b".");
+        if kind.is_dir() && !hidden {
+            walk(&path, files);
+        } else if kind.is_file() {
+            files.push(path);
+        }
+    }
+}
+
+/// Folders whose files are tests, by the custom of pytest, vitest and jest.
+const TEST_FOLDERS: [&str; 3] = ["tests", "test", "__tests__"];
+
+/// Whether a file found below `folder` can be source code, by its path alone: a regular file of
+/// a language Chaos reads, no test, nothing hidden, and not the configuration of a tool.
+fn looks_like_source(file: &Path, folder: &Path) -> bool {
+    let Ok(rel) = file.strip_prefix(folder) else {
+        return false;
+    };
+    let Some(language) = Language::of(file) else {
+        return false;
+    };
+    let is_regular = fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file());
+    let hidden = rel
+        .iter()
+        .any(|part| part.as_encoded_bytes().starts_with(b"."));
+    let in_tests = (rel.parent().into_iter())
+        .flat_map(Path::iter)
+        .any(|part| TEST_FOLDERS.iter().any(|name| part == *name));
+    let stem = file
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let is_config = match language {
+        Language::Python => file.file_name().is_some_and(|name| name == "setup.py"),
+        Language::TypeScript => stem.ends_with(".config"),
+    };
+    is_regular && !hidden && !in_tests && !is_config && !language.is_test_file(file)
+}
+
+/// Whether the project leaves the file out: the copy does not have it, or `tests` names it.
+fn is_left_out(file: &Path, root: &Path, copy_root: &Path, settings: &Settings) -> bool {
+    let Ok(rel) = file.strip_prefix(copy_root) else {
+        return true;
+    };
+    if Rules::new(&settings.exclude).excludes_path(copy_root, rel) {
+        return true;
+    }
+    let tests = settings.tests.iter().flatten();
+    tests
+        .map(|entry| root.join(entry.trim_end_matches('/')))
+        .any(|tests| file.starts_with(tests))
+}
+
+/// Lowest score first, then most missed. A file where no test comes scores 0, so it is among the
+/// first. Files without a score come last.
+fn weakest_first(rows: &mut [TriageRow]) {
+    rows.sort_by_key(|row| {
+        (
+            row.score.is_none(),
+            row.score,
+            Reverse(row.survived + row.not_reached),
+            row.file.clone(),
+        )
+    });
+}
+
+/// With more than `max` files, those with the most mutants. Both lists are in the order of the
+/// names, which is also the order of the audits.
+fn most_mutants_first(mut counted: Vec<(String, usize)>, max: usize) -> (Vec<String>, Vec<String>) {
+    counted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let left_out = counted.split_off(max.min(counted.len()));
+    let names = |list: Vec<(String, usize)>| {
+        let mut names: Vec<String> = list.into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        names
+    };
+    (names(counted), names(left_out))
+}
+
+/// Each reason once, with its files in order.
+fn told_once(failures: Vec<(String, String)>) -> Vec<FailedFile> {
+    let mut by_reason: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (reason, file) in failures {
+        by_reason.entry(reason).or_default().push(file);
+    }
+    by_reason
+        .into_iter()
+        .map(|(reason, mut files)| {
+            files.sort();
+            files.dedup();
+            FailedFile { reason, files }
+        })
+        .collect()
+}
+
+/// The time for the next file: an equal share of what is left, at most what its project allows
+/// one audit.
+fn share(left: Duration, files_left: usize, project_limit: Duration) -> Duration {
+    let files = u32::try_from(files_left.max(1)).unwrap_or(u32::MAX);
+    (left / files).min(project_limit)
+}
+
+/// Turns the progress of each audit into that of the whole triage. `done` never goes back:
+/// each file counts for as many mutants as its list had, and an audit that tests fewer, as it
+/// reuses results, jumps to that number at its end.
+struct Tracker<'a> {
+    planned: Vec<usize>,
+    total: usize,
+    on: &'a (dyn Fn(TriageProgress) + Sync),
+    /// The file being audited, and the mutants done before it.
+    state: Mutex<(usize, usize, usize)>,
+}
+
+impl<'a> Tracker<'a> {
+    fn new(planned: &[usize], on: &'a (dyn Fn(TriageProgress) + Sync)) -> Tracker<'a> {
+        Tracker {
+            planned: planned.to_vec(),
+            total: planned.iter().sum(),
+            on,
+            state: Mutex::new((0, 0, 0)),
+        }
+    }
+
+    fn tell(&self, file: usize, done: usize) {
+        (self.on)(TriageProgress {
+            file: file + 1,
+            files: self.planned.len(),
+            done,
+            total: self.total,
+        });
+    }
+
+    /// The audit of file `index` starts. Whatever the one before did not count is counted now.
+    fn start(&self, index: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let before: usize = self.planned[..index].iter().sum();
+        *state = (index, before, before.max(state.2));
+        let done = state.2;
+        drop(state);
+        self.tell(index, done);
+    }
+
+    fn audit(&self, progress: Progress) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (index, before, last) = *state;
+        let done = (before + progress.done.min(self.planned[index])).max(last);
+        if done == last {
+            return;
+        }
+        state.2 = done;
+        drop(state);
+        self.tell(index, done);
+    }
+
+    /// Every chosen file is done.
+    fn finish(&self) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let index = state.0;
+        let last = state.2;
+        drop(state);
+        if self.total > last {
+            self.tell(index, self.total);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -156,6 +156,9 @@ pub enum AuditError {
     Ignored(#[from] IgnoredError),
     #[error("{0}")]
     Changed(#[from] ChangedError),
+    /// A triage that could not do what it was asked, such as when every file failed.
+    #[error("{0}")]
+    Triage(String),
     #[error("a step of the audit stopped unexpectedly: {0}")]
     Internal(String),
     #[error("{error}. The copy of your project could not be deleted and is still at {}. Delete it by hand.", .folder.display())]
