@@ -1,0 +1,13 @@
+# Test fixtures for release checking
+
+Everything here is for tests only. None of it is a real release key or a real release.
+
+- `test.pub` is a throwaway public key, and `other.pub` a second one, for the case of a
+  signature by another key.
+- `SHA256SUMS` lists `chaos-x86_64-linux` (the fixture asset next to it) and a second, made-up
+  name. `SHA256SUMS.minisig` is its signature by the key in `test.pub`.
+- `other.minisig` is a signature over the same `SHA256SUMS` by the key in `other.pub`.
+
+Both key pairs were generated once with the `minisign` crate in a throwaway program outside the
+repository, and the secret keys were never written to disk. Only the public keys and the signatures
+are committed. To change a fixture, make new keys and sign again the same way.

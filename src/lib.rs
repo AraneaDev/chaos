@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod mutant;
 pub mod project;
 pub mod python;
+pub mod release;
 pub mod report;
 pub mod runs;
 pub mod sandbox;
