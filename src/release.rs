@@ -88,6 +88,23 @@ pub fn key_from(source: Option<&str>) -> Result<PublicKey, ReleaseError> {
     parse_key(source.ok_or(ReleaseError::NoKey)?)
 }
 
+/// The trusted comment of `signature`, once the signature holds over exactly `sums` under `key`.
+/// The comment is covered by the signature, so it is as trustworthy as the listing. Nothing here
+/// accepts an asset: that is `checked`, which calls this first.
+pub fn signed_comment(
+    sums: &[u8],
+    signature: &[u8],
+    key: &PublicKey,
+) -> Result<String, ReleaseError> {
+    let signature = std::str::from_utf8(signature)
+        .map_err(|_| ReleaseError::Signature("it is not text".into()))?;
+    let signature =
+        Signature::decode(signature).map_err(|err| ReleaseError::Signature(err.to_string()))?;
+    key.verify(sums, &signature, false)
+        .map_err(|err| ReleaseError::Signature(err.to_string()))?;
+    Ok(signature.trusted_comment().to_string())
+}
+
 /// Accepts `bytes` as the release asset `asset` only when `signature` holds over exactly
 /// `sums` under `key` and `sums` lists `asset` with the SHA-256 of `bytes`.
 ///
@@ -100,12 +117,7 @@ pub fn checked(
     asset: &str,
     bytes: &[u8],
 ) -> Result<(), ReleaseError> {
-    let signature = std::str::from_utf8(signature)
-        .map_err(|_| ReleaseError::Signature("it is not text".into()))?;
-    let signature =
-        Signature::decode(signature).map_err(|err| ReleaseError::Signature(err.to_string()))?;
-    key.verify(sums, &signature, false)
-        .map_err(|err| ReleaseError::Signature(err.to_string()))?;
+    signed_comment(sums, signature, key)?;
     let sums =
         std::str::from_utf8(sums).map_err(|_| ReleaseError::Listing("it is not text".into()))?;
     let expected = listed(sums, asset)?;

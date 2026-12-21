@@ -5,10 +5,12 @@ use crate::audit::{AuditError, AuditRequest, audit, line_range, list, time_limit
 use crate::config::{UserSettings, load_user_settings};
 use crate::host::{Env, check, report};
 use crate::ignored::ignore;
+use crate::release::{asset_name, release_key};
 use crate::report::{ProgressText, Shown, list_json, list_text};
 use crate::runs::RunId;
 use crate::schedule::Progress;
 use crate::triage::{MAX_FILES, TIME_LIMIT, TriageRequest, max_files, triage};
+use crate::update::{DEFAULT_RELEASE_URL, Outcome, Request as UpdateRequest, self_update};
 use crate::verify::verify;
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
@@ -45,6 +47,15 @@ enum Command {
     Mcp,
     /// Show which languages this machine can run, and with a folder what an audit there uses
     Check(CheckArgs),
+    /// Replace this binary with the newest signed release, when that is newer
+    SelfUpdate(SelfUpdateArgs),
+}
+
+#[derive(clap::Args)]
+struct SelfUpdateArgs {
+    /// Only say whether there is a newer release, and change nothing
+    #[arg(long)]
+    check: bool,
 }
 
 #[derive(clap::Args)]
@@ -209,6 +220,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     Command::Triage(args) => run_triage(args, &user).await,
                     Command::Mcp => run_mcp(user).await,
                     Command::Check(args) => run_check(&args, &user),
+                    Command::SelfUpdate(args) => run_self_update(&args),
                 }
             });
             // A blocked read of stdin must not hold the process up once it is done.
@@ -244,6 +256,59 @@ fn run_check(args: &CheckArgs, user: &UserSettings) -> ExitCode {
         }
     } else {
         report.text()
+    };
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&format!("cannot write the result: {error}")),
+    }
+}
+
+/// Goes online only here, and only after the release key and the binary's place are known.
+fn run_self_update(args: &SelfUpdateArgs) -> ExitCode {
+    let key = match release_key() {
+        Ok(key) => key,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let Some(asset) = asset_name(os, arch) else {
+        return fail(&format!(
+            "there is no release binary for {os} on {arch}. Build Chaos from source to update it."
+        ));
+    };
+    let binary = match std::env::current_exe() {
+        Ok(binary) => binary,
+        Err(error) => return fail(&format!("cannot find this binary: {error}")),
+    };
+    let base_url = std::env::var("CHAOS_RELEASE_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| DEFAULT_RELEASE_URL.to_string());
+    let current = env!("CARGO_PKG_VERSION");
+    let request = UpdateRequest {
+        key: &key,
+        base_url: &base_url,
+        binary: &binary,
+        asset,
+        current,
+        check_only: args.check,
+    };
+    let text = match self_update(&request) {
+        Ok(Outcome::Current { latest }) if latest.to_string() == current => {
+            format!("Chaos {current} is the newest release. Nothing changed.\n")
+        }
+        Ok(Outcome::Current { latest }) => format!(
+            "Chaos {current} is newer than the newest release ({latest}). Nothing changed.\n"
+        ),
+        Ok(Outcome::Available { latest }) => format!(
+            "Chaos {latest} is out, and this is {current}. Run `chaos self-update` to install it.\n"
+        ),
+        Ok(Outcome::Replaced { from, to, path }) => format!(
+            "Chaos at {} is now {to} (was {from}). A `chaos mcp` that is running goes on with \
+             {from} until it is started again.\n",
+            path.display()
+        ),
+        Err(error) => return fail(&error.to_string()),
     };
     let mut out = std::io::stdout().lock();
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {

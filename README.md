@@ -34,6 +34,16 @@ To keep a language off even when it works, name it in your own settings file. `t
 languages_off = ["typescript"]
 ```
 
+## Updating
+
+```text
+chaos self-update [--check]
+```
+
+Chaos never goes online by itself. `chaos self-update` is the one command that does, and only when you run it. It fetches `SHA256SUMS` and its minisign signature from the newest release on GitHub, checks the signature against the release key built into Chaos, and reads the version from the signed comment. Only when that version is newer than yours does it download the binary for your machine, check it against the signed checksum, write it next to the old one and rename it into place. An older or equal release changes nothing, and so does any failed check: the old binary stays as it was. A `chaos mcp` that is running keeps the old binary until it is started again.
+
+`--check` only says whether there is a newer release. A binary that a package manager installed (in `/usr/bin`, a Homebrew folder, the Nix store or a snap) is left alone: update it with that package manager. `CHAOS_RELEASE_URL` points Chaos at another folder of release files, such as a mirror. It has to be https, or http on this machine only. A build without `release/minisign.pub` has no release key, and refuses to update at all.
+
 ## Use
 
 A day with Chaos goes in four steps. `chaos triage` finds the files whose tests miss the most, `chaos audit` shows what the tests of one of them miss, `chaos verify` checks that the tests you then add catch it, and `chaos ignore` sets aside what no test needs to catch. Each has its section below, and the MCP server offers the same four as tools.

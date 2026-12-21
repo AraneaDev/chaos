@@ -214,3 +214,17 @@ fn errors_read_as_sentences_without_em_dashes() {
         assert!(text.ends_with('.'), "{text}");
     }
 }
+
+#[test]
+fn the_trusted_comment_comes_back_only_when_the_signature_holds() {
+    assert_eq!(
+        signed_comment(SUMS, SIG.as_bytes(), &key()).unwrap(),
+        "chaos test fixture"
+    );
+    let mut sums = SUMS.to_vec();
+    sums[0] ^= 1;
+    let err = signed_comment(&sums, SIG.as_bytes(), &key()).unwrap_err();
+    assert!(matches!(err, ReleaseError::Signature(_)), "{err}");
+    let err = signed_comment(SUMS, OTHER_SIG.as_bytes(), &key()).unwrap_err();
+    assert!(matches!(err, ReleaseError::Signature(_)), "{err}");
+}

@@ -11,3 +11,8 @@ Everything here is for tests only. None of it is a real release key or a real re
 Both key pairs were generated once with the `minisign` crate in a throwaway program outside the
 repository, and the secret keys were never written to disk. Only the public keys and the signatures
 are committed. To change a fixture, make new keys and sign again the same way.
+
+`update/` is the release that `tests/update.rs` serves, with its own throwaway key pair made the
+same way. `update.pub` is the key, `chaos-x86_64-linux` the asset and `SHA256SUMS` lists it.
+`SHA256SUMS.minisig` signs that listing with the trusted comment `chaos v2.0.0`, and
+`odd.minisig` signs the same listing with `chaos v2.0.0-rc.1`, a version in a form Chaos refuses.

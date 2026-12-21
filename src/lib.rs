@@ -20,4 +20,5 @@ pub mod schedule;
 pub mod stack;
 pub mod triage;
 pub mod typescript;
+pub mod update;
 pub mod verify;
