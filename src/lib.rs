@@ -17,6 +17,7 @@ pub mod report;
 pub mod runs;
 pub mod sandbox;
 pub mod schedule;
+pub mod setup;
 pub mod stack;
 pub mod triage;
 pub mod typescript;

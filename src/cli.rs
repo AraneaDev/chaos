@@ -9,6 +9,7 @@ use crate::release::{asset_name, release_key};
 use crate::report::{ProgressText, Shown, list_json, list_text};
 use crate::runs::RunId;
 use crate::schedule::Progress;
+use crate::setup::{Answers, Context as SetupContext, SetupOptions, Terminal, setup, uninstall};
 use crate::triage::{MAX_FILES, TIME_LIMIT, TriageRequest, max_files, triage};
 use crate::update::{DEFAULT_RELEASE_URL, Outcome, Request as UpdateRequest, self_update};
 use crate::verify::verify;
@@ -49,6 +50,27 @@ enum Command {
     Check(CheckArgs),
     /// Replace this binary with the newest signed release, when that is newer
     SelfUpdate(SelfUpdateArgs),
+    /// Offer each step that connects Chaos to your clients and settings, and do it on a yes
+    Setup(SetupArgs),
+    /// Undo what `chaos setup` did, and remove the binary it recorded
+    Uninstall(UninstallArgs),
+}
+
+#[derive(clap::Args)]
+struct SetupArgs {
+    /// Yes to every step, without asking
+    #[arg(long, short = 'y')]
+    yes: bool,
+    /// The folder that holds your code, for `allowed_folders` in your settings
+    #[arg(long, value_name = "DIR")]
+    code_folder: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct UninstallArgs {
+    /// Yes to every step, without asking
+    #[arg(long, short = 'y')]
+    yes: bool,
 }
 
 #[derive(clap::Args)]
@@ -204,6 +226,12 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match runtime {
         Ok(runtime) => {
             let code = runtime.block_on(async {
+                // These two work also when the settings file cannot be read.
+                match &cli.command {
+                    Command::Setup(args) => return run_setup(args),
+                    Command::Uninstall(args) => return run_uninstall(args),
+                    _ => {}
+                }
                 let mut user = match user_settings() {
                     Ok(user) => user,
                     Err(error) => return fail(&error),
@@ -221,6 +249,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     Command::Mcp => run_mcp(user).await,
                     Command::Check(args) => run_check(&args, &user),
                     Command::SelfUpdate(args) => run_self_update(&args),
+                    Command::Setup(_) | Command::Uninstall(_) => ExitCode::SUCCESS,
                 }
             });
             // A blocked read of stdin must not hold the process up once it is done.
@@ -314,6 +343,57 @@ fn run_self_update(args: &SelfUpdateArgs) -> ExitCode {
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&format!("cannot write the result: {error}")),
+    }
+}
+
+/// `--yes`, else the terminal when there is one, else nobody to ask.
+fn answers_for<'a>(yes: bool, terminal: &'a mut Terminal) -> Answers<'a> {
+    if yes {
+        Answers::All
+    } else if std::io::stdin().is_terminal() {
+        Answers::Ask(terminal)
+    } else {
+        Answers::Nobody
+    }
+}
+
+fn run_setup(args: &SetupArgs) -> ExitCode {
+    let ctx = match SetupContext::of_this_process() {
+        Ok(ctx) => ctx,
+        Err(error) => return fail(&error),
+    };
+    let mut out = std::io::stdout();
+    // What this machine can run, as every start checks it.
+    let host = user_settings().and_then(|mut user| {
+        let env = Env::of_this_process().map_err(|error| error.to_string())?;
+        user.host = check(&user, &env);
+        Ok(user.host.text())
+    });
+    let _ = match host {
+        Ok(text) => writeln!(out, "This machine:\n{text}"),
+        Err(error) => writeln!(out, "The language check is skipped: {error}\n"),
+    };
+    let mut terminal = Terminal;
+    let mut answers = answers_for(args.yes, &mut terminal);
+    let options = SetupOptions {
+        code_folder: args.code_folder.clone(),
+    };
+    match setup(&ctx, &options, &mut answers, &mut out) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&error),
+    }
+}
+
+fn run_uninstall(args: &UninstallArgs) -> ExitCode {
+    let ctx = match SetupContext::of_this_process() {
+        Ok(ctx) => ctx,
+        Err(error) => return fail(&error),
+    };
+    let mut terminal = Terminal;
+    let mut answers = answers_for(args.yes, &mut terminal);
+    match uninstall(&ctx, &mut answers, &mut std::io::stdout()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&error),
     }
 }
 

@@ -486,38 +486,45 @@ fn default_user_settings(
 }
 
 fn resolve_allowed(file: &Path, entry: &str, home: Option<&Path>) -> Result<PathBuf, SetupError> {
+    allowed_folder(entry, home).map_err(|problem| SetupError::BadAllowedFolder {
+        file: file.to_path_buf(),
+        entry: entry.to_string(),
+        problem,
+    })
+}
+
+/// The real path of one entry of `allowed_folders`, or what is wrong with it.
+pub(crate) fn allowed_folder(entry: &str, home: Option<&Path>) -> Result<PathBuf, String> {
     let expanded = if entry == "~" || entry.starts_with("~/") {
-        let home = home.ok_or_else(|| SetupError::BadAllowedFolder {
-            file: file.to_path_buf(),
-            entry: entry.to_string(),
-            problem: "the home folder is not known".to_string(),
-        })?;
+        let home = home.ok_or_else(|| "the home folder is not known".to_string())?;
         home.join(entry.trim_start_matches('~').trim_start_matches('/'))
     } else {
         PathBuf::from(entry)
     };
     if !expanded.is_absolute() {
-        return Err(SetupError::BadAllowedFolder {
-            file: file.to_path_buf(),
-            entry: entry.to_string(),
-            problem: "write an absolute path, or one that starts with ~/".to_string(),
-        });
+        return Err("write an absolute path, or one that starts with ~/".to_string());
     }
     let real = expanded
         .canonicalize()
-        .map_err(|e| SetupError::BadAllowedFolder {
-            file: file.to_path_buf(),
-            entry: entry.to_string(),
-            problem: format!("the folder cannot be used: {e}"),
-        })?;
+        .map_err(|e| format!("the folder cannot be used: {e}"))?;
     if !real.is_dir() {
-        return Err(SetupError::BadAllowedFolder {
-            file: file.to_path_buf(),
-            entry: entry.to_string(),
-            problem: "it is not a folder".to_string(),
-        });
+        return Err("it is not a folder".to_string());
     }
     Ok(real)
+}
+
+/// A folder that `chaos setup` may write into `allowed_folders`: one `allowed_folder`
+/// accepts, and that is not too wide to allow (`/`, the home folder or a parent of it, a
+/// system temporary folder, another user's folder), with `home` and the home in the user
+/// database both counting.
+pub(crate) fn folder_to_allow(entry: &str, home: &Path) -> Result<PathBuf, String> {
+    let real = allowed_folder(entry, Some(home))?;
+    let homes = [Some(home.to_path_buf()), passwd_home()];
+    let homes: Vec<&Path> = homes.iter().flatten().map(PathBuf::as_path).collect();
+    match WideFolders::with_homes(&homes).why(&real) {
+        Some(why) => Err(why.to_string()),
+        None => Ok(real),
+    }
 }
 
 #[cfg(test)]

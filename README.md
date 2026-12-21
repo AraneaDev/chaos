@@ -34,6 +34,37 @@ To keep a language off even when it works, name it in your own settings file. `t
 languages_off = ["typescript"]
 ```
 
+## Setting up
+
+```text
+chaos setup [--yes] [--code-folder DIR]
+```
+
+`chaos setup` connects Chaos to the MCP clients on this machine and to your settings. It offers each step on its own, prints exactly what that step changes (the file and the entry, or the command line), and does it only when you answer yes. `--yes` answers yes to every step. Without a terminal to ask on and without `--yes` it only shows what it would offer, and changes nothing. A client that is not on this machine is not offered.
+
+- **Claude Code**, when `claude` is on your path. First it offers the Chaos plugin, which registers the MCP server itself: this runs `claude plugin marketplace add AraneaDev/aranea-marketplace` when the marketplace `aranea` is not added yet, and then `claude plugin install chaos@aranea`. When you say no, or the install fails, it offers `claude mcp add --scope user chaos -- <full path>/chaos mcp` instead. The plugin is only in the marketplace from the first release on, so until then its install fails, says so, and the direct registration is the way in.
+- **Claude Desktop**, when its folder is there (`~/Library/Application Support/Claude` on macOS, `$XDG_CONFIG_HOME/Claude` or `~/.config/Claude` on Linux), and **Cursor**, when `~/.cursor` is there. Each gets the entry `"chaos": {"command": "<full path>/chaos", "args": ["mcp"]}` under `mcpServers` in `claude_desktop_config.json` or `~/.cursor/mcp.json`. A missing file or `mcpServers` is made. Every other key keeps its value and its place, and the file as it was is kept next to it as `.bak` (or `.bak.2` and on, so no backup you already have is replaced). A file laid out differently, all on one line for example, is written back with one key per line, and setup says so before it asks. A file that is not valid JSON, comments included, is never rewritten: setup says why and prints the entry for you to add by hand. An entry `chaos` that is there already is left as it is.
+- **Settings**: the MCP server audits only files in the folders that `allowed_folders` names in your own settings file (`$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`). Setup asks for the folder that holds your code, or takes it from `--code-folder`, and adds it to the list. It refuses the same folders the settings file refuses: `/`, your home folder or a folder above it, a system temporary folder and another user's folder. Comments and every other key in the file stay as they are, with a `.bak` of the file as it was. With `--yes` and no `--code-folder` this step is skipped.
+
+Every client is given the full path of the binary that runs setup, with links followed, so a client never depends on your path. When that binary's folder is not on your path, or another `chaos` comes first on it, setup says so and gives the `export PATH=...` line to add to your shell profile.
+
+What setup did is recorded in `installed.json` next to the settings file, as soon as each step is done. Running setup again does not add a second entry. A record from a newer Chaos, or one that cannot be read, stops setup and uninstall with the reason, and is never overwritten.
+
+## Uninstalling
+
+```text
+chaos uninstall [--yes]
+```
+
+`chaos uninstall` undoes what the record says setup did, one step at a time and again only on a yes, and removes the binary last. It only takes away what it can still recognise as its own:
+
+- A JSON entry goes only when it is still exactly what setup wrote. Then an `mcpServers` that setup made goes too when it is empty, and a file that setup made when it is `{}`. The `.bak` files stay.
+- The Claude Code server goes, with `claude mcp remove --scope user chaos`, only when `claude mcp get chaos` still shows this binary. The plugin goes with `claude plugin uninstall chaos@aranea` when it is still installed. The marketplace stays, since other plugins may come from it, and uninstall prints the command that removes it.
+- The folder setup added to `allowed_folders` goes, and the key too when setup made it and it is empty now. A settings file that setup made goes when nothing is left in it.
+- The binary goes only when the record names it, it is still a file in that place, and no package manager owns its folder.
+
+An entry that was changed by hand since, or a file that is no longer valid JSON, is left, and the answer says which and why. Without a record, uninstall removes only the entries that still match what setup writes for this binary, and leaves your settings, the plugin and the binary, with the command for each. A step you say no to stays in the record, for the next `chaos uninstall`.
+
 ## Updating
 
 ```text
