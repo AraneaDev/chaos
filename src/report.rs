@@ -1081,7 +1081,7 @@ pub(crate) fn language_of(file: &str) -> Language {
     Language::of(Path::new(file)).unwrap_or(Language::Python)
 }
 
-fn files(n: usize) -> String {
+pub(crate) fn files(n: usize) -> String {
     let word = if n == 1 { "test file" } else { "test files" };
     format!("{n} {word}")
 }
@@ -1814,6 +1814,7 @@ Survived, worst first (10 of 10 places):
             warm_lanes: 0,
             warm_off: None,
             warm_left_out: Vec::new(),
+            config_above_unused: false,
         };
         let report = Report::build(&Facts {
             file: "a.py".into(),
@@ -1874,6 +1875,7 @@ Survived, worst first (10 of 10 places):
                 warm_lanes: 0,
                 warm_off: None,
                 warm_left_out: Vec::new(),
+                config_above_unused: false,
             }),
         })
     }
@@ -1984,6 +1986,7 @@ Survived, worst first (10 of 10 places):
             warm_lanes: 0,
             warm_off: None,
             warm_left_out: Vec::new(),
+            config_above_unused: false,
         };
         let report = Report::build(&Facts {
             file: "a.py".into(),

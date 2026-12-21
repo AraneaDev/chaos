@@ -524,6 +524,9 @@ mod tests {
             complete: true,
             limit: runs::Limit::default(),
             fingerprint: None,
+            notes: Vec::new(),
+            test_files_left_out: 0,
+            test_files_not_tried: 0,
             mutants: mutants.collect(),
         };
         VerifyReport::empty(&run, "a.py".into())

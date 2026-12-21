@@ -106,16 +106,23 @@ pub async fn test_mutants(
     progress: impl Fn(Progress),
     notes: &mut Vec<String>,
 ) -> Result<Results, Failure> {
+    let (runner, above_unused) = above::choose(ctx, &stop, notes).await?;
     let ctx = &Context {
-        runner: &above::choose(ctx, &stop, notes).await?,
+        runner: &runner,
         ..*ctx
+    };
+    let marked = |results: Result<Results, Failure>| {
+        results.map(|results| Results {
+            config_above_unused: above_unused,
+            ..results
+        })
     };
     let before = notes.len();
     let results = test_source(ctx, stop.clone(), &progress, notes).await;
     if !matches!(results, Err(Failure::BrokenBySwitches { .. }))
         || !ctx.instrumented.is_type_checked()
     {
-        return results;
+        return marked(results);
     }
     // Tests or a setup can build the project with a compiler that checks types. Its lines move
     // when that is turned off, so this is only done when it has to be.
@@ -126,7 +133,7 @@ pub async fn test_mutants(
     let mut other = notes[..before].to_vec();
     let again = test_source(&unchecked, stop, &progress, &mut other).await;
     *notes = other;
-    again
+    marked(again)
 }
 
 async fn test_source(

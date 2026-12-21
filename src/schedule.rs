@@ -89,6 +89,9 @@ pub struct Results {
     pub warm_off: Option<&'static str>,
     /// Packages that such a process did not import, by name.
     pub warm_left_out: Vec<String>,
+    /// A vitest config above the package lists it and was not used, because of the mutants
+    /// that were tested. Another choice of mutants can run the tests of its other projects too.
+    pub config_above_unused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -290,6 +293,7 @@ async fn audit<'a, P: Fn(Progress)>(
             warm_lanes: 0,
             warm_off: None,
             warm_left_out: Vec::new(),
+            config_above_unused: false,
         });
     }
     let began = Instant::now();
@@ -376,6 +380,7 @@ async fn audit<'a, P: Fn(Progress)>(
         warm_lanes: env.warm.lanes(),
         warm_off: env.warm.off_reason(),
         warm_left_out: env.warm.left_out_names(),
+        config_above_unused: false,
     })
 }
 

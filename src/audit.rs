@@ -517,10 +517,15 @@ async fn audit_located(
         strings: settings.strings,
         mutations_off: settings.mutations_off,
         partial: report.partial,
+        // A config above that went unused for these mutants can run more tests for others.
         left_tests_out: report.test_files_left_out > 0
             || report.test_files_not_tried > 0
             || report.still_running.is_some()
-            || !report.unreliable_tests.is_empty(),
+            || !report.unreliable_tests.is_empty()
+            || results.as_ref().is_some_and(|r| r.config_above_unused),
+        notes: report.notes.clone(),
+        test_files_left_out: report.test_files_left_out,
+        test_files_not_tried: report.test_files_not_tried,
         complete: is_whole && !report.partial,
         limit: Limit {
             lines: report.lines.clone(),
@@ -678,8 +683,9 @@ impl Job<'_> {
                 let (source, mutants) = (read.source.clone(), read.found.mutants.clone());
                 blocking(move || earlier_results(&root, &file, &print, &source, &mutants)).await?
             }
-            _ => HashMap::new(),
+            _ => (HashMap::new(), Vec::new()),
         };
+        let (earlier, earlier_runs) = earlier;
         let mut carried = Carried::default();
         let to_test: Vec<Mutant> = (read.chosen.iter())
             .filter(|mutant| {
@@ -690,9 +696,18 @@ impl Job<'_> {
             .cloned()
             .collect();
         check(&stop)?;
+        // The runs the results come from, newest first, as their notes are repeated.
+        let mut carriers: Vec<RunId> = Vec::new();
+        for (id, _) in &carried.reused {
+            let carrier = &earlier[id].carrier;
+            if !carriers.contains(carrier) {
+                carriers.push(carrier.clone());
+            }
+        }
         if to_test.is_empty() {
             // All is known, so there is nothing to copy or run.
             progress(Progress { done: 0, total: 0 });
+            repeat_notes(&earlier_runs, &carriers, notes);
             let results = Results {
                 outcomes: carried.outcomes,
                 ..Results::default()
@@ -742,6 +757,7 @@ impl Job<'_> {
                 left_out.retain(|l| ids.contains(&l.id));
                 left_out.extend(carried.left_out);
                 results.outcomes.extend(carried.outcomes);
+                repeat_notes(&earlier_runs, &carriers, notes);
                 // Saved with the results only when nothing changed while the tests ran.
                 let print = match print {
                     Some(before) => {
@@ -792,29 +808,78 @@ fn fingerprint_of(
 }
 
 /// What earlier runs with this fingerprint measured, by the number each mutant has now.
+/// What earlier runs with this fingerprint measured, by the number each mutant has now, with
+/// those runs.
 fn earlier_results(
     root: &Path,
     file: &Path,
     print: &str,
     source: &str,
     mutants: &[Mutant],
-) -> HashMap<u32, Earlier> {
+) -> (HashMap<u32, Earlier>, Vec<SavedRun>) {
     let runs = runs::earlier(root, file, print);
+    let none = |runs| (HashMap::new(), runs);
     if runs.is_empty() {
-        return HashMap::new();
+        return none(runs);
     }
     let found = reusable(&runs);
     let Some(language) = Language::of(file) else {
-        return HashMap::new();
+        return none(runs);
     };
     // Without keys nothing can be matched, which only costs the tests.
     let Ok(made) = keys(source, file, language, mutants) else {
-        return HashMap::new();
+        return none(runs);
     };
     let matched = mutants.iter().zip(made);
-    matched
+    let by_id = matched
         .filter_map(|(mutant, key)| Some((mutant.id, found.get(&key)?.clone())))
-        .collect()
+        .collect();
+    (by_id, runs)
+}
+
+/// What the runs that results were read from said about the tests, marked as theirs: a test file
+/// that is broken or left out is still named when no test ran this time. Notes that this audit
+/// has itself are left out, and so are those that are already marked.
+fn repeat_notes(runs: &[SavedRun], carriers: &[RunId], notes: &mut Vec<String>) {
+    for run in runs.iter().filter(|run| carriers.contains(&run.id)) {
+        let id = &run.id;
+        let mut theirs: Vec<String> = Vec::new();
+        for note in &run.notes {
+            if notes.contains(note) {
+                continue;
+            }
+            if note.starts_with("From run ") {
+                theirs.push(note.clone());
+            } else {
+                theirs.push(format!("From run {id}: {note}"));
+            }
+        }
+        if run.test_files_left_out > 0 {
+            let n = run.test_files_left_out;
+            let were = if n == 1 { "was" } else { "were" };
+            theirs.push(format!(
+                "From run {id}: {} that can load this file {were} not used.",
+                crate::report::files(n)
+            ));
+        }
+        if run.test_files_not_tried > 0 {
+            let n = run.test_files_not_tried;
+            let (do_not, were) = if n == 1 {
+                ("does not", "was")
+            } else {
+                ("do not", "were")
+            };
+            theirs.push(format!(
+                "From run {id}: {} that {do_not} seem to load this file {were} not tried.",
+                crate::report::files(n)
+            ));
+        }
+        for note in theirs {
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
+    }
 }
 
 /// The results that are used again, as the tests would have given them.
@@ -859,6 +924,9 @@ struct NewRun {
     mutations_off: Vec<Mutator>,
     partial: bool,
     left_tests_out: bool,
+    notes: Vec<String>,
+    test_files_left_out: usize,
+    test_files_not_tried: usize,
     complete: bool,
     limit: Limit,
     fingerprint: Option<String>,
@@ -899,6 +967,9 @@ impl NewRun {
             complete: self.complete,
             limit: self.limit,
             fingerprint: self.fingerprint,
+            notes: self.notes,
+            test_files_left_out: self.test_files_left_out,
+            test_files_not_tried: self.test_files_not_tried,
         };
         runs::save(run)
     }
@@ -1098,6 +1169,57 @@ mod tests {
         let skipped = read.unwrap().found.skipped;
         assert_eq!(skipped.len(), 11);
         assert!(skipped.iter().all(|s| s.line == 2));
+    }
+
+    #[test]
+    fn the_notes_of_a_run_that_results_come_from_are_said_again_as_its_own() {
+        let run = |id: &str, notes: &[&str], left_out, not_tried| SavedRun {
+            version: runs::VERSION,
+            id: id.parse().unwrap(),
+            saved_at: 0,
+            root: "/p".into(),
+            file: "/p/a.ts".into(),
+            strings: false,
+            mutations_off: Vec::new(),
+            partial: false,
+            left_tests_out: false,
+            complete: true,
+            limit: Limit::default(),
+            fingerprint: None,
+            notes: notes.iter().map(|n| n.to_string()).collect(),
+            test_files_left_out: left_out,
+            test_files_not_tried: not_tried,
+            mutants: Vec::new(),
+        };
+        let runs = [
+            run(
+                "bbbbbb",
+                &[
+                    "Copied a.",
+                    "Broken while collecting.",
+                    "From run aaaaaa: Old.",
+                ],
+                2,
+                1,
+            ),
+            run("cccccc", &["Not used."], 0, 0),
+        ];
+        let mut notes = vec!["Copied a.".to_string()];
+        repeat_notes(&runs, &["bbbbbb".parse().unwrap()], &mut notes);
+        assert_eq!(
+            notes,
+            [
+                "Copied a.",
+                "From run bbbbbb: Broken while collecting.",
+                "From run aaaaaa: Old.",
+                "From run bbbbbb: 2 test files that can load this file were not used.",
+                "From run bbbbbb: 1 test file that does not seem to load this file was not tried.",
+            ]
+        );
+        // Said once, also when more results come from the same run.
+        let before = notes.clone();
+        repeat_notes(&runs, &["bbbbbb".parse().unwrap()], &mut notes);
+        assert_eq!(notes, before);
     }
 
     #[test]

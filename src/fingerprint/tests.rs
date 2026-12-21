@@ -52,6 +52,9 @@ fn run(id: &str, results: Vec<SavedResult>) -> SavedRun {
         complete: true,
         limit: Limit::default(),
         fingerprint: Some("f".into()),
+        notes: Vec::new(),
+        test_files_left_out: 0,
+        test_files_not_tried: 0,
         mutants: mutants.collect(),
     }
 }

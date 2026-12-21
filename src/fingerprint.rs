@@ -104,7 +104,10 @@ pub fn fingerprint(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Earlier {
     pub result: SavedResult,
+    /// The run that measured it.
     pub run: RunId,
+    /// The run it was read from, which says what was known of the tests then.
+    pub carrier: RunId,
 }
 
 /// What may stand for a test of each change, from `runs` of the same fingerprint, the newest
@@ -131,6 +134,7 @@ pub(crate) fn reusable(runs: &[SavedRun]) -> HashMap<MutantKey, Earlier> {
                 result: mutant.result.clone(),
                 // The run that measured it, also when this one had it from another.
                 run: mutant.measured_in.clone().unwrap_or_else(|| run.id.clone()),
+                carrier: run.id.clone(),
             };
             found.insert(mutant.key.clone(), earlier);
         }

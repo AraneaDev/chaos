@@ -92,6 +92,13 @@ pub struct SavedRun {
     pub limit: Limit,
     /// What the project was like, for using the results again.
     pub fingerprint: Option<String>,
+    /// What the report said about the project and its tests, so that an audit that uses these
+    /// results again can say it too.
+    pub notes: Vec<String>,
+    /// Test files that could load the file and were not used, and those that do not seem to load
+    /// it and were not tried, as in the report.
+    pub test_files_left_out: usize,
+    pub test_files_not_tried: usize,
     /// Those that the audit was to test, also when it could not.
     pub mutants: Vec<SavedMutant>,
 }
@@ -478,6 +485,9 @@ mod tests {
                 changed_lines: Some(vec![LineRange { from: 4, to: 4 }]),
             },
             fingerprint: None,
+            notes: vec!["A note.".into()],
+            test_files_left_out: 1,
+            test_files_not_tried: 2,
             mutants: mutants.collect(),
         }
     }

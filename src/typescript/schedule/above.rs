@@ -31,12 +31,13 @@ const NAMES: usize = 5;
 /// the package and runs all of its tests as its own config does. Only vitest can tell what a
 /// config lists and what comes of the tests, so it loads each of them in the copy, and runs the
 /// tests of the package there and with its own config. Tells in `notes` which config it is when
-/// there was a choice, and whose tests do not run.
+/// there was a choice, and whose tests do not run. True as well when a config above that lists or
+/// may list the package was not used.
 pub(super) async fn choose(
     ctx: &Context<'_>,
     stop: &CancellationToken,
     notes: &mut Vec<String>,
-) -> Result<Runner, Failure> {
+) -> Result<(Runner, bool), Failure> {
     let shown = |path: &Path| {
         let top = &ctx.project.copy_root;
         path.strip_prefix(top).unwrap_or(path).display().to_string()
@@ -51,6 +52,7 @@ pub(super) async fn choose(
         ..*ctx
     };
     let mut own = None;
+    let mut unused = false;
     for above in above {
         let config = shown(&above.config);
         let higher = Runner {
@@ -64,6 +66,7 @@ pub(super) async fn choose(
         let there = match run_above(ctx, &higher, stop).await? {
             Above::Other => continue,
             Above::Unknown(why) => {
+                unused = true;
                 notes.push(format!(
                     "The vitest config {config} is not used, so if it lists the package \
                      {package}, tests of its other projects did not run. {why}"
@@ -104,6 +107,7 @@ pub(super) async fn choose(
             runner = higher;
             break;
         };
+        unused = true;
         notes.push(format!(
             "The vitest config {config} lists the package {package}, but it is not used: {why}. \
              Set `runner_config` to use it all the same."
@@ -120,7 +124,7 @@ pub(super) async fn choose(
              workspace did not, also when they use this file."
         ));
     }
-    Ok(runner)
+    Ok((runner, unused))
 }
 
 /// What a config above says about the package.
