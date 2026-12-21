@@ -2,13 +2,15 @@
 # Installs Chaos, the mutation testing tool, for the user who runs it. It never asks for root.
 #
 #   curl -fsSL https://github.com/AraneaDev/chaos/releases/latest/download/install.sh | sh
-#   sh install.sh [--dir DIR] [--version vX.Y.Z] [--from-source] [--yes] [--code-folder DIR]
+#   sh install.sh [--dir DIR] [--version vX.Y.Z] [--from-source [--source URL]] [--yes]
+#                 [--code-folder DIR]
 #
 # It downloads the binary for this machine with SHA256SUMS and SHA256SUMS.minisig, and places
 # the binary only when the minisign signature over SHA256SUMS holds under the key below and the
 # binary matches its line in SHA256SUMS. The signature is checked with minisign when it is on
-# the PATH, else with OpenSSL 3. With --from-source it builds Chaos with cargo instead. Then it
-# runs `chaos check` and hands over to `chaos setup`, which asks before every change.
+# the PATH, else with OpenSSL 3. With --from-source it builds Chaos with cargo instead, from
+# the repository or folder that --source names, else from GitHub. Then it runs `chaos check`
+# and hands over to `chaos setup`, which asks before every change.
 #
 # CHAOS_RELEASE_URL, when set, is the folder the three files are fetched from.
 
@@ -44,11 +46,13 @@ fail() {
 }
 
 usage() {
-    say "Usage: install.sh [--dir DIR] [--version vX.Y.Z] [--from-source] [--yes] [--code-folder DIR]"
+    say "Usage: install.sh [--dir DIR] [--version vX.Y.Z] [--from-source [--source URL]] [--yes] [--code-folder DIR]"
     say ""
     say "  --dir DIR          install chaos into DIR (default: ~/.local/bin)"
     say "  --version vX.Y.Z   install that release instead of the newest"
     say "  --from-source      build Chaos with cargo instead of downloading the binary"
+    say "  --source URL       with --from-source: the git repository or local folder to build"
+    say "                     (default: $SOURCE_URL)"
     say "  --yes              answer yes to every setup step"
     say "  --code-folder DIR  the folder that holds your code, passed on to chaos setup"
 }
@@ -282,12 +286,12 @@ build_from_source() {
         fail "building from source needs git, and git is not on your PATH."
     if [ -n "$version" ]; then
         say "Fetching the source of Chaos $version."
-        git clone --quiet --depth 1 --branch "$version" "$SOURCE_URL" "$tmp/src" ||
-            fail "could not fetch the source of Chaos $version from $SOURCE_URL."
+        git clone --quiet --depth 1 --branch "$version" -- "$source" "$tmp/src" ||
+            fail "could not fetch the source of Chaos $version from $source."
     else
         say "Fetching the source of Chaos."
-        git clone --quiet --depth 1 "$SOURCE_URL" "$tmp/src" ||
-            fail "could not fetch the source of Chaos from $SOURCE_URL."
+        git clone --quiet --depth 1 -- "$source" "$tmp/src" ||
+            fail "could not fetch the source of Chaos from $source."
     fi
     say "Building Chaos. This takes a few minutes."
     # Built into the temporary folder and then placed, so cargo writes nothing beside $dir.
@@ -352,6 +356,7 @@ main() {
     from_source=0
     yes=0
     code_folder=""
+    source=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --dir)
@@ -367,6 +372,11 @@ main() {
             --code-folder)
                 [ $# -ge 2 ] || fail "--code-folder needs a folder."
                 code_folder=$2
+                shift 2
+                ;;
+            --source)
+                [ $# -ge 2 ] || fail "--source needs a git repository or a folder."
+                source=$2
                 shift 2
                 ;;
             --from-source)
@@ -387,6 +397,15 @@ main() {
                 ;;
         esac
     done
+    if [ -n "$source" ] && [ "$from_source" = 0 ]; then
+        fail "--source only goes with --from-source."
+    fi
+    if [ -z "$source" ]; then
+        source=$SOURCE_URL
+    elif [ -d "$source" ]; then
+        # git clones a local path without --depth unless it is a file:// URL.
+        source="file://$(CDPATH="" cd -- "$source" && pwd -P)" || fail "cannot open the folder $source."
+    fi
     if [ -n "$version" ] && ! valid_version "$version"; then
         fail "--version takes a release version such as v1.2.3, not '$version'."
     fi

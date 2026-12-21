@@ -839,6 +839,119 @@ fn from_source_without_cargo_says_how_to_get_rust() {
     assert!(server.hits().is_empty());
 }
 
+/// A fake `git` that records its arguments and makes the folder `clone` names, and a fake
+/// `cargo` that records its arguments and puts the stand-in binary where `--root` says.
+fn fake_build_tools(sandbox: &Sandbox) {
+    let log = sandbox.root.path().join("calls");
+    sandbox.fake(
+        "git",
+        &format!(
+            "#!/bin/sh\nprintf 'git %s\\n' \"$*\" >> '{log}'\n\
+             for last; do :; done\nmkdir -p \"$last\"\n",
+            log = log.display()
+        ),
+    );
+    let stand_in = Path::new(FIXTURES).join(ASSET);
+    sandbox.fake(
+        "cargo",
+        &format!(
+            "#!/bin/sh\nprintf 'cargo %s\\n' \"$*\" >> '{log}'\nroot=\"\"\n\
+             while [ $# -gt 0 ]; do [ \"$1\" = --root ] && root=$2; shift; done\n\
+             mkdir -p \"$root/bin\"\ncp '{stand_in}' \"$root/bin/chaos\"\n",
+            log = log.display(),
+            stand_in = stand_in.display()
+        ),
+    );
+}
+
+fn from_source(args: &[&str]) -> (Sandbox, Run) {
+    let sandbox = Sandbox::new();
+    fake_build_tools(&sandbox);
+    // The committed script, with no key: building from source needs none.
+    let path = sandbox.default_path();
+    let run = sandbox.run(Path::new(SCRIPT), "", args, &path);
+    (sandbox, run)
+}
+
+#[test]
+fn from_source_clones_the_github_repository_by_default() {
+    let (sandbox, run) = from_source(&["--from-source", "--yes"]);
+    assert!(run.status, "{}", run.text);
+    let log = sandbox.log();
+    assert!(
+        log[0].starts_with("git clone --quiet --depth 1 -- https://github.com/AraneaDev/chaos "),
+        "{log:?}"
+    );
+    assert!(log[1].starts_with("cargo install --locked"), "{log:?}");
+    assert_eq!(log[2..], ["check", "setup --yes"]);
+    assert!(sandbox.placed());
+}
+
+#[test]
+fn source_takes_a_git_url_as_it_is() {
+    let url = "https://example.invalid/fork/chaos.git";
+    let (sandbox, run) = from_source(&["--from-source", "--source", url, "--yes"]);
+    assert!(run.status, "{}", run.text);
+    assert!(
+        sandbox.log()[0].starts_with(&format!("git clone --quiet --depth 1 -- {url} ")),
+        "{:?}",
+        sandbox.log()
+    );
+}
+
+#[test]
+fn source_takes_a_local_folder_as_a_file_url() {
+    let sandbox = Sandbox::new();
+    fake_build_tools(&sandbox);
+    let checkout = sandbox.root.path().join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    // A path with `..` in it, which the script resolves: git takes a local path only as a URL
+    // when `--depth` is to count.
+    let given = sandbox.root.path().join("tmp/../checkout");
+    let run = sandbox.run(
+        Path::new(SCRIPT),
+        "",
+        &[
+            "--from-source",
+            "--source",
+            given.to_str().unwrap(),
+            "--yes",
+        ],
+        &sandbox.default_path(),
+    );
+    assert!(run.status, "{}", run.text);
+    let real = checkout.canonicalize().unwrap();
+    assert!(
+        sandbox.log()[0].starts_with(&format!(
+            "git clone --quiet --depth 1 -- file://{} ",
+            real.display()
+        )),
+        "{:?}",
+        sandbox.log()
+    );
+    assert!(sandbox.placed());
+}
+
+#[test]
+fn source_without_from_source_is_refused() {
+    let (sandbox, run) = from_source(&["--source", "https://example.invalid/x", "--yes"]);
+    assert!(!run.status, "{}", run.text);
+    assert!(
+        run.text.contains("--source only goes with --from-source"),
+        "{}",
+        run.text
+    );
+    assert!(sandbox.log().is_empty(), "{:?}", sandbox.log());
+}
+
+#[test]
+fn source_needs_a_value() {
+    let (sandbox, run) = from_source(&["--from-source", "--source"]);
+    assert!(!run.status, "{}", run.text);
+    assert!(run.text.contains("--source needs"), "{}", run.text);
+    assert!(sandbox.log().is_empty(), "{:?}", sandbox.log());
+}
+
 /// The PATH advice is the installer's own only when it leaves setup for later, which it does
 /// with no terminal and no `--yes`: setup gives the same advice when it runs. A run with no
 /// terminal needs `setsid`.
