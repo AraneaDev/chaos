@@ -327,6 +327,12 @@ Inputs that are left out come from the project's `chaos.toml`, else the defaults
 - Cancelling a call stops the tests and deletes the copy. So do SIGINT, SIGTERM and SIGHUP, and then the server exits. When the client closes stdin, the call that runs stops at once, without waiting for an answer that nobody would read, and the server exits once its tests have ended and its copy is gone. So a script that talks to the server keeps stdin open until it has every answer it waits for: piping in the requests and closing stdin stops the call before it answers.
 - stdout only carries MCP messages. Anything else goes to stderr.
 
+## The Claude Code plugin
+
+This repository is also a Claude Code plugin: `.claude-plugin/plugin.json`, `.mcp.json` and one skill in `skills/chaos`. The plugin registers the MCP server as `chaos mcp`, by name, since a plugin cannot know where the binary is. So Claude Code must find `chaos` on its path: `install.sh` puts it in `~/.local/bin`, and `chaos setup` says when that folder is not on your path.
+
+The skill teaches an agent the loop of the tools: `triage` to find the weakest files, `audit` on one of them, tests for what survived or was not reached, `verify` on the run, `ignore` with a reason for what no test should catch, and an `audit` with `diffBase` on its own change before it says the work is done. It also says what not to do: weaken or delete tests to raise a score, ignore a change without a reason, or change the code under test when it was not wrong.
+
 ## What is stored where
 
 | Where | What | Written by |
@@ -558,3 +564,12 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - Results can be wrong when tests keep state outside the project, such as a cache or a database.
 - A process in its own session with an emptied environment escapes if its test kills pytest itself.
 - A test file or `conftest.py` cannot be audited. Audit the code it tests instead.
+
+## Making a release
+
+This is how I make a release. The signing key never enters this repository, a workflow or a GitHub secret: GitHub builds the binaries, and the signature is made on the machine that holds the key. How to make and keep the key is in `release/README.md`.
+
+1. Set the version in `Cargo.toml`, commit, and tag it: `git tag vX.Y.Z`.
+2. Push the tag. The release workflow builds the four binaries, writes `SHA256SUMS` and leaves them in a draft release. It signs nothing.
+3. Run `scripts/release.sh vX.Y.Z` (or with `--key PATH` when the key is not `~/.minisign/chaos.key`). It checks the version and the tag, downloads the draft's `SHA256SUMS`, signs it under the trusted comment `chaos vX.Y.Z`, checks that signature against `release/minisign.pub`, and uploads `SHA256SUMS.minisig` and a copy of `install.sh` with the release key filled in. A key inside the repository is refused.
+4. Type the version again when the script asks. Only then is the draft published. Anything else leaves it a draft, with its signature, and you can run the script again.

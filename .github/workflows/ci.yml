@@ -52,3 +52,55 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  # install.sh checks the signature with minisign when it is on the PATH, else with OpenSSL.
+  # The other jobs have no minisign, so this one checks the minisign path for real.
+  install-with-minisign:
+    name: ${{ matrix.os }} / install.sh with minisign
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install minisign
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y minisign
+          else
+            brew install minisign
+          fi
+          echo "CHAOS_TEST_MINISIGN=$(command -v minisign)" >> "$GITHUB_ENV"
+
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - run: cargo test --test install
+
+  # The Linux release binaries are static musl builds.
+  musl:
+    name: ubuntu-latest / musl build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install musl tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Install the pinned Rust toolchain and the musl target
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - run: cargo build --release --target x86_64-unknown-linux-musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc

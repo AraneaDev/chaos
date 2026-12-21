@@ -1,0 +1,19 @@
+{
+  "name": "chaos",
+  "version": "0.1.0",
+  "description": "Mutation testing for Python, TypeScript and JavaScript: find where your tests are weak, add tests that catch what they miss, and check your own change before you call it done.",
+  "author": {
+    "name": "AraneaDev",
+    "url": "https://github.com/AraneaDev"
+  },
+  "homepage": "https://github.com/AraneaDev/chaos",
+  "repository": "https://github.com/AraneaDev/chaos",
+  "license": "MIT",
+  "keywords": [
+    "mutation-testing",
+    "testing",
+    "python",
+    "typescript",
+    "javascript"
+  ]
+}

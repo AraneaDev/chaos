@@ -24,13 +24,24 @@ appears or changes.
 
 ## Sign a release
 
-Sign the exact bytes of the listing, next to the binaries:
+`scripts/release.sh vX.Y.Z` does this for a draft that the release workflow made: it downloads
+`SHA256SUMS`, signs it with the key, checks the signature against `release/minisign.pub`, uploads
+`SHA256SUMS.minisig` and an `install.sh` with the key filled in, and publishes the draft once you
+type the version again. It takes the key from `~/.minisign/chaos.key`, or from `--key PATH`, and
+refuses a key inside this repository.
+
+By hand, it signs the exact bytes of the listing, under the version as trusted comment:
 
 ```sh
-sha256sum chaos-x86_64-linux chaos-aarch64-linux chaos-aarch64-macos chaos-x86_64-macos > SHA256SUMS
-minisign -S -s ~/.minisign/chaos.key -m SHA256SUMS
+minisign -S -s ~/.minisign/chaos.key -m SHA256SUMS -t "chaos vX.Y.Z"
 ```
 
-That writes `SHA256SUMS.minisig`. Upload the binaries, `SHA256SUMS` and `SHA256SUMS.minisig`.
-Chaos accepts prehashed signatures, which is what `minisign -S` writes, and refuses the legacy
-unhashed form.
+That writes `SHA256SUMS.minisig`. Chaos and `install.sh` read the version of a release from that
+trusted comment, so it is exactly `chaos vX.Y.Z`. Chaos accepts prehashed signatures, which is
+what `minisign -S` writes from version 0.10 on, and refuses the legacy unhashed form.
+
+## Keep the key
+
+Keep `~/.minisign/chaos.key` and its password out of every repository, sync folder and CI
+secret. Back it up offline. Without it, no further release can be signed under this public key,
+and a new key means a new `release/minisign.pub` that older binaries do not know.

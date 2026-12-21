@@ -137,6 +137,12 @@ impl Sandbox {
             "sudo",
             &format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n", marker.display()),
         );
+        // The fixture release has the asset for Linux on x86-64, so every machine that runs these
+        // tests looks like one. A test of another platform puts its own `uname` over this one.
+        sandbox.fake(
+            "uname",
+            "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n",
+        );
         sandbox
     }
 
@@ -180,8 +186,31 @@ impl Sandbox {
         path
     }
 
+    /// The fakes, then the system folders. A real `minisign` there is left out, so these tests
+    /// check the OpenSSL path wherever they run; `real_minisign_path` checks the other.
     fn default_path(&self) -> String {
-        format!("{}:/usr/bin:/bin", self.fakes().display())
+        let system = ["/usr/bin", "/bin"];
+        if !system
+            .iter()
+            .any(|dir| Path::new(dir).join("minisign").exists())
+        {
+            return format!("{}:/usr/bin:/bin", self.fakes().display());
+        }
+        let tools = self.root.path().join("system");
+        if !tools.exists() {
+            fs::create_dir_all(&tools).unwrap();
+            for dir in system {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name();
+                    if name == "minisign" || tools.join(&name).symlink_metadata().is_ok() {
+                        continue;
+                    }
+                    std::os::unix::fs::symlink(entry.path(), tools.join(&name)).unwrap();
+                }
+            }
+        }
+        format!("{}:{}", self.fakes().display(), tools.display())
     }
 
     /// Runs `script` with `args`, in a new session where `setsid` is there so it has no
@@ -579,6 +608,69 @@ fn an_openssl_older_than_3_counts_as_none() {
     assert!(!run.status, "{}", run.text);
     assert!(run.text.contains("--from-source"), "{}", run.text);
     assert!(server.hits().is_empty());
+}
+
+/// A PATH with the real minisign that `CHAOS_TEST_MINISIGN` names and no OpenSSL, so only
+/// minisign can let an install through. CI sets it in the job that installs minisign.
+fn real_minisign_path(sandbox: &Sandbox) -> Option<String> {
+    let real = std::env::var_os("CHAOS_TEST_MINISIGN")?;
+    let dir = sandbox.root.path().join("real");
+    fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&real, dir.join("minisign")).unwrap();
+    Some(format!(
+        "{}:{}",
+        dir.display(),
+        path_without_openssl(sandbox)
+    ))
+}
+
+#[test]
+fn the_real_minisign_lets_a_good_release_through_and_stops_a_bad_one() {
+    let sandbox = Sandbox::new();
+    let Some(path) = real_minisign_path(&sandbox) else {
+        eprintln!("skipped: CHAOS_TEST_MINISIGN does not name a minisign");
+        return;
+    };
+    let server = Server::release(&[]);
+    let script = sandbox.script(&test_key());
+    let run = sandbox.run(&script, &server.base(), &["--yes"], &path);
+    assert!(run.status, "{}", run.text);
+    assert_eq!(
+        fs::read(sandbox.dir().join("chaos")).unwrap(),
+        fixture(ASSET)
+    );
+
+    let bad_signature = signature_with(2, |line| {
+        let index = line.len() - 10;
+        let to = if line.as_bytes()[index] == b'A' {
+            'B'
+        } else {
+            'A'
+        };
+        swap_char(line, index, to)
+    });
+    let mut changed_listing = fixture("SHA256SUMS");
+    changed_listing.extend_from_slice(format!("{}  chaos-extra\n", "0".repeat(64)).as_bytes());
+    let refusals = [
+        ("SHA256SUMS.minisig", bad_signature),
+        ("SHA256SUMS", changed_listing),
+        ("SHA256SUMS.minisig", fixture("other.minisig")),
+    ];
+    for (name, body) in refusals {
+        let sandbox = Sandbox::new();
+        let path = real_minisign_path(&sandbox).unwrap();
+        let server = Server::release(&[(name, body)]);
+        let script = sandbox.script(&test_key());
+        let run = sandbox.run(&script, &server.base(), &["--yes"], &path);
+        assert!(
+            !run.status,
+            "{name} should have been refused:\n{}",
+            run.text
+        );
+        assert!(run.text.contains("minisign refused"), "{}", run.text);
+        assert!(!sandbox.placed(), "{}", run.text);
+        assert!(sandbox.log().is_empty(), "{}", run.text);
+    }
 }
 
 #[test]
