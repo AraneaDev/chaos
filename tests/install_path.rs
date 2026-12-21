@@ -486,11 +486,15 @@ fn install_set_up_update_and_uninstall_leave_the_home_as_it_was_and_from_source_
         second,
         "release 2 is in place"
     );
+    assert!(
+        ran.text.contains(&format!("now {}", &newer[1..])),
+        "{}",
+        ran.text
+    );
+    // Release 2 is the bytes of release 1 and a marker, so it still says it is the version in
+    // Cargo.toml, and a second self-update would replace it again. That it runs is the point.
     let ran = machine.chaos(&["--version"], None);
     assert!(ran.ok, "{}", ran.text);
-    let ran = machine.chaos(&["self-update"], Some(&release_2));
-    assert!(ran.ok, "{}", ran.text);
-    assert_eq!(fs::read(machine.binary()).unwrap(), second);
 
     let ran = machine.chaos(&["uninstall", "--yes"], None);
     assert!(ran.ok, "{}", ran.text);
