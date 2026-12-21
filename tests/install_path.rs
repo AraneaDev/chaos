@@ -526,6 +526,22 @@ fn install_set_up_update_and_uninstall_leave_the_home_as_it_was_and_from_source_
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(&real_home).join(".cargo"));
     let built = root.join("built");
+    // A clone without tags, so the installer builds its HEAD, the commit under test, and not
+    // the newest release tag of this checkout.
+    let source = root.join("source");
+    let cloned = Command::new("git")
+        .args(["clone", "--quiet", "--no-tags", "--depth", "1"])
+        .arg(format!("file://{CHECKOUT}"))
+        .arg(&source)
+        .env("HOME", machine.home())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        cloned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cloned.stderr)
+    );
     let path = format!(
         "{}:{}:/usr/bin:/bin",
         root.join("fake").display(),
@@ -534,7 +550,9 @@ fn install_set_up_update_and_uninstall_leave_the_home_as_it_was_and_from_source_
     let mut command = machine.command(Path::new("/bin/sh"), &path);
     command
         .arg(Path::new(CHECKOUT).join("install.sh"))
-        .args(["--from-source", "--source", CHECKOUT, "--dir"])
+        .args(["--from-source", "--source"])
+        .arg(&source)
+        .arg("--dir")
         .arg(&built)
         .env("CARGO_HOME", cargo_home)
         .env("CARGO_NET_OFFLINE", "true")
@@ -546,6 +564,7 @@ fn install_set_up_update_and_uninstall_leave_the_home_as_it_was_and_from_source_
     }
     let ran = machine.run(command, None);
     assert!(ran.ok, "{}", ran.text);
+    assert!(ran.text.contains("built from its HEAD"), "{}", ran.text);
     let mut version = Command::new(built.join("chaos"));
     version.arg("--version").env_clear();
     let output = version.output().unwrap();

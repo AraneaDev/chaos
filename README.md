@@ -26,7 +26,7 @@ The installer never asks for root. It downloads the binary for your machine with
 | `--version vX.Y.Z` | Install that release instead of the newest |
 | `--yes` | Answer yes to every setup step |
 | `--code-folder DIR` | The folder that holds your code, for setup's settings step |
-| `--from-source` | Build Chaos with cargo instead of downloading the binary |
+| `--from-source` | Build Chaos with cargo instead of downloading the binary: the newest release tag `vX.Y.Z` of the source, or the one `--version` names. A local folder without a release tag is built from its HEAD, and the installer says so |
 | `--source URL` | With `--from-source`: the git repository or local folder to build, instead of `https://github.com/AraneaDev/chaos` |
 
 With `curl | sh`, options go after `sh -s --`, as in `sh -s -- --dir ~/bin`.

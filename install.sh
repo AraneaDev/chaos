@@ -9,7 +9,8 @@
 # the binary only when the minisign signature over SHA256SUMS holds under the key below and the
 # binary matches its line in SHA256SUMS. The signature is checked with minisign when it is on
 # the PATH, else with OpenSSL 3. With --from-source it builds Chaos with cargo instead, from
-# the repository or folder that --source names, else from GitHub. Then it runs `chaos check`
+# the newest release tag (or --version) of the repository or folder that --source names, else
+# of GitHub; a local folder without a release tag is built from its HEAD. Then it runs `chaos check`
 # and hands over to `chaos setup`, which asks before every change.
 #
 # CHAOS_RELEASE_URL, when set, is the folder the three files are fetched from.
@@ -311,6 +312,14 @@ place() {
     partial=""
 }
 
+# The newest release tag in the output of `git ls-remote --tags` on stdin. Peeled lines
+# (`^{}`) and pre-releases such as v1.2.0-rc1 are left out.
+newest_tag() {
+    sed -n 's#^[0-9a-f]*[[:space:]][[:space:]]*refs/tags/\(v[0-9.]*\)$#\1#p' |
+        grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' |
+        sort -t . -k 1.2,1n -k 2,2n -k 3,3n | tail -n 1 || true
+}
+
 build_from_source() {
     if ! command -v cargo >/dev/null 2>&1; then
         say "chaos install: building from source needs Rust, and cargo is not on your PATH." >&2
@@ -319,14 +328,22 @@ build_from_source() {
     fi
     command -v git >/dev/null 2>&1 ||
         fail "building from source needs git, and git is not on your PATH."
-    if [ -n "$version" ]; then
-        say "Fetching the source of Chaos $version."
-        git clone --quiet --depth 1 --branch "$version" -- "$source" "$tmp/src" ||
-            fail "could not fetch the source of Chaos $version from $source."
-    else
-        say "Fetching the source of Chaos."
+    tag=$version
+    if [ -z "$tag" ]; then
+        git ls-remote --tags -- "$source" 'refs/tags/v*' >"$tmp/tags" ||
+            fail "could not list the release tags of $source."
+        tag=$(newest_tag <"$tmp/tags")
+    fi
+    if [ -n "$tag" ]; then
+        say "Fetching the source of Chaos $tag."
+        git clone --quiet --depth 1 --branch "$tag" -- "$source" "$tmp/src" ||
+            fail "could not fetch the source of Chaos $tag from $source."
+    elif [ "$local_source" = 1 ]; then
+        say "The folder $source has no release tag vX.Y.Z, so Chaos is built from its HEAD."
         git clone --quiet --depth 1 -- "$source" "$tmp/src" ||
             fail "could not fetch the source of Chaos from $source."
+    else
+        fail "$source has no release tag vX.Y.Z to build. Name a tag with --version, or give a local folder with --source."
     fi
     say "Building Chaos. This takes a few minutes."
     # Built into the temporary folder and then placed, so cargo writes nothing beside $dir.
@@ -435,11 +452,13 @@ main() {
     if [ -n "$source" ] && [ "$from_source" = 0 ]; then
         fail "--source only goes with --from-source."
     fi
+    local_source=0
     if [ -z "$source" ]; then
         source=$SOURCE_URL
     elif [ -d "$source" ]; then
         # git clones a local path without --depth unless it is a file:// URL.
         source="file://$(CDPATH="" cd -- "$source" && pwd -P)" || fail "cannot open the folder $source."
+        local_source=1
     fi
     if [ -n "$version" ] && ! valid_version "$version"; then
         fail "--version takes a release version such as v1.2.3, not '$version'."

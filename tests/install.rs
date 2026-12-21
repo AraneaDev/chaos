@@ -904,12 +904,16 @@ fn from_source_without_cargo_says_how_to_get_rust() {
 /// `cargo` that records its arguments and puts the stand-in binary where `--root` says.
 fn fake_build_tools(sandbox: &Sandbox) {
     let log = sandbox.root.path().join("calls");
+    // `ls-remote` prints the file `tags`, as `git ls-remote --tags` would list the source.
+    let tags = sandbox.root.path().join("tags");
     sandbox.fake(
         "git",
         &format!(
             "#!/bin/sh\nprintf 'git %s\\n' \"$*\" >> '{log}'\n\
+             if [ \"$1\" = ls-remote ]; then cat '{tags}' 2>/dev/null; exit 0; fi\n\
              for last; do :; done\nmkdir -p \"$last\"\n",
-            log = log.display()
+            log = log.display(),
+            tags = tags.display()
         ),
     );
     let stand_in = Path::new(FIXTURES).join(ASSET);
@@ -925,9 +929,20 @@ fn fake_build_tools(sandbox: &Sandbox) {
     );
 }
 
+/// What `git ls-remote --tags` lists for a source with releases: out of order, with a peeled
+/// line, a pre-release and a tag that is no release version.
+const TAGS: &str = "1111111111111111111111111111111111111111\trefs/tags/v1.2.0
+2222222222222222222222222222222222222222\trefs/tags/v1.10.0
+3333333333333333333333333333333333333333\trefs/tags/v1.10.0^{}
+4444444444444444444444444444444444444444\trefs/tags/v1.9.3
+5555555555555555555555555555555555555555\trefs/tags/v2.0.0-rc1
+6666666666666666666666666666666666666666\trefs/tags/v3.0
+";
+
 fn from_source(args: &[&str]) -> (Sandbox, Run) {
     let sandbox = Sandbox::new();
     fake_build_tools(&sandbox);
+    fs::write(sandbox.root.path().join("tags"), TAGS).unwrap();
     // The committed script, with no key: building from source needs none.
     let path = sandbox.default_path();
     let run = sandbox.run(Path::new(SCRIPT), "", args, &path);
@@ -939,13 +954,54 @@ fn from_source_clones_the_github_repository_by_default() {
     let (sandbox, run) = from_source(&["--from-source", "--yes"]);
     assert!(run.status, "{}", run.text);
     let log = sandbox.log();
+    assert_eq!(
+        log[0],
+        "git ls-remote --tags -- https://github.com/AraneaDev/chaos refs/tags/v*"
+    );
+    // The newest release, not the default branch.
     assert!(
-        log[0].starts_with("git clone --quiet --depth 1 -- https://github.com/AraneaDev/chaos "),
+        log[1].starts_with(
+            "git clone --quiet --depth 1 --branch v1.10.0 -- https://github.com/AraneaDev/chaos "
+        ),
         "{log:?}"
     );
-    assert!(log[1].starts_with("cargo install --locked"), "{log:?}");
-    assert_eq!(log[2..], ["check", "setup --yes"]);
+    assert!(run.text.contains("Chaos v1.10.0"), "{}", run.text);
+    assert!(log[2].starts_with("cargo install --locked"), "{log:?}");
+    assert_eq!(log[3..], ["check", "setup --yes"]);
     assert!(sandbox.placed());
+}
+
+#[test]
+fn from_source_with_a_version_clones_that_tag_without_listing() {
+    let (sandbox, run) = from_source(&["--from-source", "--version", "v1.2.0", "--yes"]);
+    assert!(run.status, "{}", run.text);
+    let log = sandbox.log();
+    assert!(
+        log[0].starts_with("git clone --quiet --depth 1 --branch v1.2.0 -- "),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn a_repository_without_a_release_tag_is_refused() {
+    let sandbox = Sandbox::new();
+    fake_build_tools(&sandbox);
+    let url = "https://example.invalid/fork/chaos.git";
+    let run = sandbox.run(
+        Path::new(SCRIPT),
+        "",
+        &["--from-source", "--source", url, "--yes"],
+        &sandbox.default_path(),
+    );
+    assert!(!run.status, "{}", run.text);
+    assert!(run.text.contains("has no release tag"), "{}", run.text);
+    assert!(run.text.contains("--version"), "{}", run.text);
+    assert!(
+        !sandbox.log().iter().any(|line| line.starts_with("git clone")),
+        "{:?}",
+        sandbox.log()
+    );
+    assert!(!sandbox.placed());
 }
 
 #[test]
@@ -954,7 +1010,9 @@ fn source_takes_a_git_url_as_it_is() {
     let (sandbox, run) = from_source(&["--from-source", "--source", url, "--yes"]);
     assert!(run.status, "{}", run.text);
     assert!(
-        sandbox.log()[0].starts_with(&format!("git clone --quiet --depth 1 -- {url} ")),
+        sandbox.log()[1].starts_with(&format!(
+            "git clone --quiet --depth 1 --branch v1.10.0 -- {url} "
+        )),
         "{:?}",
         sandbox.log()
     );
@@ -982,15 +1040,44 @@ fn source_takes_a_local_folder_as_a_file_url() {
     );
     assert!(run.status, "{}", run.text);
     let real = checkout.canonicalize().unwrap();
+    // It has no release tag, so its HEAD is built, and the answer says so.
     assert!(
-        sandbox.log()[0].starts_with(&format!(
+        sandbox.log()[1].starts_with(&format!(
             "git clone --quiet --depth 1 -- file://{} ",
             real.display()
         )),
         "{:?}",
         sandbox.log()
     );
+    assert!(run.text.contains("has no release tag"), "{}", run.text);
+    assert!(run.text.contains("built from its HEAD"), "{}", run.text);
     assert!(sandbox.placed());
+}
+
+#[test]
+fn a_local_folder_with_release_tags_builds_the_newest() {
+    let sandbox = Sandbox::new();
+    fake_build_tools(&sandbox);
+    fs::write(sandbox.root.path().join("tags"), TAGS).unwrap();
+    let checkout = sandbox.root.path().join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let run = sandbox.run(
+        Path::new(SCRIPT),
+        "",
+        &[
+            "--from-source",
+            "--source",
+            checkout.to_str().unwrap(),
+            "--yes",
+        ],
+        &sandbox.default_path(),
+    );
+    assert!(run.status, "{}", run.text);
+    assert!(
+        sandbox.log()[1].starts_with("git clone --quiet --depth 1 --branch v1.10.0 -- file://"),
+        "{:?}",
+        sandbox.log()
+    );
 }
 
 #[test]
