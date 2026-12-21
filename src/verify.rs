@@ -389,6 +389,9 @@ impl Shown for VerifyReport {
         );
         if self.checked() == 0 && self.ignored > 0 {
             out.push_str("No test ran: what that run had missed is ignored now.\n");
+        } else if self.checked() == 0 && self.not_checked > 0 {
+            // Some changes were not measured then, so it cannot be said that nothing was missed.
+            out.push_str("That run had no missed change to check, so no test ran.\n");
         } else if self.checked() == 0 {
             out.push_str("That run had missed nothing, so no test ran.\n");
         } else {
@@ -607,8 +610,17 @@ mod tests {
         assert_eq!(
             report.text(),
             "a.py   run 7f3a2c checked again   0s\n\
-             That run had missed nothing, so no test ran.\n\
+             That run had no missed change to check, so no test ran.\n\
              Not checked: 3 that had no result in that run either.\n"
+        );
+        // Only a run that measured every change can have missed nothing.
+        let report = empty(vec![SavedResult::Killed { test: "t".into() }]);
+        assert!(
+            report
+                .text()
+                .contains("That run had missed nothing, so no test ran."),
+            "{}",
+            report.text()
         );
     }
 
