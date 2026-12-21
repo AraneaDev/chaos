@@ -13,6 +13,8 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd -P)
+# Every gh call names it, so none depends on the folder this runs in or on its git remotes.
+repo="AraneaDev/chaos"
 work=""
 
 cleanup() {
@@ -93,12 +95,12 @@ printf '%s\n' "$pubkey" | grep -Eq '^[A-Za-z0-9+/]+={0,2}$' ||
 [ "$(grep -c '^RELEASE_KEY=""$' "$root/install.sh")" = 1 ] ||
     fail "install.sh does not have exactly one empty RELEASE_KEY line."
 
-draft=$(gh release view "$version" --json isDraft --jq .isDraft) ||
-    fail "there is no release $version on GitHub. Push the tag and wait for the release workflow."
+draft=$(gh release view "$version" -R "$repo" --json isDraft --jq .isDraft) ||
+    fail "there is no release $version in $repo on GitHub. Push the tag and wait for the release workflow."
 [ "$draft" = true ] || fail "the release $version is no draft any more, so it is not signed again."
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/chaos-release.XXXXXX")
-gh release download "$version" --pattern SHA256SUMS --dir "$work" ||
+gh release download "$version" -R "$repo" --pattern SHA256SUMS --dir "$work" ||
     fail "could not download SHA256SUMS of the draft $version."
 for asset in chaos-x86_64-linux chaos-aarch64-linux chaos-aarch64-macos chaos-x86_64-macos; do
     awk -v name="$asset" 'substr($0, 67) == name { found = 1 } END { exit !found }' \
@@ -125,7 +127,7 @@ esac
 awk -v line="RELEASE_KEY=\"$pubkey\"" '$0 == "RELEASE_KEY=\"\"" { print line; next } { print }' \
     "$root/install.sh" >"$work/install.sh"
 
-gh release upload "$version" "$signature" "$work/install.sh" --clobber ||
+gh release upload "$version" -R "$repo" "$signature" "$work/install.sh" --clobber ||
     fail "could not upload the signature and install.sh to the draft $version."
 
 printf 'The draft %s now has its signature and installer.\n' "$version"
@@ -135,5 +137,5 @@ read -r answer || true
 if [ "$answer" != "$version" ]; then
     fail "not published: you typed '$answer', not $version. The draft keeps its signature; run this again to publish."
 fi
-gh release edit "$version" --draft=false || fail "could not publish the draft $version."
+gh release edit "$version" -R "$repo" --draft=false || fail "could not publish the draft $version."
 printf 'Published %s.\n' "$version"

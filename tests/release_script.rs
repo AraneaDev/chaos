@@ -48,8 +48,13 @@ case "$1 $2" in
         cp "$FAKE_SUMS" "$dir/SHA256SUMS" ;;
     "release upload")
         shift 3
-        for f in "$@"; do
-            case "$f" in -*) ;; *) cp "$f" "$FAKE_UPLOADS/" ;; esac
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -R) shift ;;
+                -*) ;;
+                *) cp "$1" "$FAKE_UPLOADS/" ;;
+            esac
+            shift
         done ;;
 esac
 "#;
@@ -200,6 +205,15 @@ impl Release {
     }
 }
 
+/// Every call to gh names the repository, so none of them depends on the folder it runs in.
+fn assert_every_gh_call_names_the_repository(release: &Release) {
+    let gh = release.calls("gh");
+    assert!(!gh.is_empty());
+    for call in &gh {
+        assert!(call.contains(" [-R] [AraneaDev/chaos]"), "{call}");
+    }
+}
+
 fn typed_version() -> String {
     format!("{VERSION}\n")
 }
@@ -264,13 +278,14 @@ fn it_signs_with_the_version_as_trusted_comment_and_publishes_once_the_version_i
     let last = gh.last().unwrap();
     assert_eq!(
         last,
-        &format!("gh [release] [edit] [{VERSION}] [--draft=false]")
+        &format!("gh [release] [edit] [{VERSION}] [-R] [AraneaDev/chaos] [--draft=false]")
     );
     let upload = gh
         .iter()
         .position(|call| call.contains("[upload]"))
         .unwrap();
     assert!(upload < gh.len() - 1);
+    assert_every_gh_call_names_the_repository(&release);
     assert!(!run.text.contains('\u{2014}'));
 }
 
@@ -347,6 +362,7 @@ fn a_wrong_typed_version_does_not_publish() {
     assert!(!run.status, "{}", run.text);
     assert!(!release.published(), "{:?}", release.log());
     assert!(run.text.contains("not published"), "{}", run.text);
+    assert_every_gh_call_names_the_repository(&release);
 
     // Nothing typed at all, as when there is no terminal.
     let release = Release::new();
@@ -393,6 +409,7 @@ fn a_release_that_is_no_draft_is_not_signed_again() {
     let run = release.run(&[VERSION], &typed_version(), &[("FAKE_DRAFT", "false")]);
     assert!(!run.status, "{}", run.text);
     assert!(run.text.contains("draft"), "{}", run.text);
+    assert_every_gh_call_names_the_repository(&release);
     assert!(release.calls("minisign").is_empty(), "{:?}", release.log());
     assert!(!release.published());
 }
