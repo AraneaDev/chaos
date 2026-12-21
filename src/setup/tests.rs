@@ -795,13 +795,24 @@ fn another_chaos_first_on_the_path_gets_the_full_path_in_claude_code_not_the_plu
         text.contains(&format!("that is {}, not {binary}", other.display())),
         "{text}"
     );
-    assert!(!text.contains("so they run this one either way.\n"), "{text}");
-    assert!(text.contains("The Chaos plugin for Claude Code does not"), "{text}");
+    assert!(
+        !text.contains("so they run this one either way.\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("The Chaos plugin for Claude Code does not"),
+        "{text}"
+    );
     let record = machine.record().unwrap();
     assert!(record.steps.contains(&Step::ClaudeCode {
         name: "chaos".to_string()
     }));
-    assert!(!record.steps.iter().any(|step| matches!(step, Step::Plugin { .. })));
+    assert!(
+        !record
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Plugin { .. }))
+    );
 }
 
 #[test]
@@ -830,7 +841,11 @@ fn an_installed_plugin_with_another_chaos_first_gets_no_second_server() {
     let machine = Machine::with_clients();
     machine.another_chaos_first();
     fs::create_dir_all(machine.ctx.home.join("fake-claude")).unwrap();
-    fs::write(machine.ctx.home.join("fake-claude/plugins"), "chaos@aranea\n").unwrap();
+    fs::write(
+        machine.ctx.home.join("fake-claude/plugins"),
+        "chaos@aranea\n",
+    )
+    .unwrap();
     let text = machine.setup(&mut Answers::All, None);
     assert!(
         !machine
@@ -840,7 +855,10 @@ fn an_installed_plugin_with_another_chaos_first_gets_no_second_server() {
         "{text}"
     );
     assert!(text.contains("does not register a second server"), "{text}");
-    assert!(text.contains("claude plugin uninstall chaos@aranea"), "{text}");
+    assert!(
+        text.contains("claude plugin uninstall chaos@aranea"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -956,14 +974,12 @@ fn an_entry_in_a_file_that_is_no_longer_valid_json_is_left() {
 
 /// Whether the record still holds a JSON step for `file`.
 fn record_has_json_step(machine: &Machine, file: &Path) -> bool {
-    machine
-        .record()
-        .is_some_and(|record| {
-            record
-                .steps
-                .iter()
-                .any(|step| matches!(step, Step::JsonEntry { file: f, .. } if f == file))
-        })
+    machine.record().is_some_and(|record| {
+        record
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::JsonEntry { file: f, .. } if f == file))
+    })
 }
 
 #[test]

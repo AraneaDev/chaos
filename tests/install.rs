@@ -997,7 +997,10 @@ fn a_repository_without_a_release_tag_is_refused() {
     assert!(run.text.contains("has no release tag"), "{}", run.text);
     assert!(run.text.contains("--version"), "{}", run.text);
     assert!(
-        !sandbox.log().iter().any(|line| line.starts_with("git clone")),
+        !sandbox
+            .log()
+            .iter()
+            .any(|line| line.starts_with("git clone")),
         "{:?}",
         sandbox.log()
     );

@@ -488,7 +488,11 @@ impl Session<'_, '_> {
     /// What a bare `chaos` on the PATH runs instead of this binary.
     fn bare_chaos_runs(&self, first: Option<&Path>) -> String {
         match first {
-            Some(other) => format!("that is {}, not {}", other.display(), self.ctx.binary.display()),
+            Some(other) => format!(
+                "that is {}, not {}",
+                other.display(),
+                self.ctx.binary.display()
+            ),
             None => "there is none on your PATH".to_string(),
         }
     }
