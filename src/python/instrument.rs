@@ -7,12 +7,12 @@ use super::compiler::Compiler;
 use super::find::is_string_statement;
 use super::parse::{NoStack, is_broken, on_big_stack};
 use crate::mutant::{Mutant, Mutator, Place, Span};
-use ruff_python_ast::token::{TokenKind, Tokens};
+use ruff_python_ast::token::{Token, TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, InterpolatedStringElement, Stmt, StringFlags};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -182,7 +182,23 @@ fn write(
         python_literal(token.as_bytes()),
     );
     let mut edits = vec![header_edit(source, parsed.suite(), parsed.tokens(), header)];
-    edits.extend(mutants.iter().filter_map(|&m| statement_edit(source, m)));
+    let changed = mutants.iter().filter_map(|m| match m.place {
+        Place::Statement { statement } => Some(statement.start),
+        Place::FunctionBody { insert_at } => Some(insert_at),
+        _ => None,
+    });
+    let split = SharedLines::split(source, parsed.suite(), parsed.tokens(), changed.collect());
+    edits.extend(split.iter().map(|(&at, indent)| Edit {
+        span: Span { start: at, end: at },
+        layer: Layer::OwnLine,
+        open: vec![format!("\n{indent}")],
+        close: Vec::new(),
+    }));
+    let indent = |at: usize| match split.get(&at) {
+        Some(indent) => indent,
+        None => indentation(source, at),
+    };
+    edits.extend(mutants.iter().filter_map(|&m| statement_edit(m, indent)));
     edits.extend(chains.into_iter().map(|(span, chain)| switch(span, &chain)));
     edits.sort_by_key(|e| (e.span.start, e.layer, Reverse(e.span.end)));
 
@@ -212,6 +228,7 @@ struct Edit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Layer {
     Header,
+    OwnLine,
     FunctionBody,
     Assignment,
     Guard,
@@ -296,8 +313,79 @@ fn switch(span: Span, chain: &[&Mutant]) -> Edit {
     }
 }
 
-/// The edit for a mutant that is not an expression.
-fn statement_edit(source: &str, m: &Mutant) -> Option<Edit> {
+/// Finds the lines that have to be split, since the switch around a statement needs lines of
+/// its own. Only text is added: Python takes the `;` that then ends a line.
+struct SharedLines<'a> {
+    source: &'a str,
+    tokens: &'a Tokens,
+    /// Where the statements start that change.
+    changed: HashSet<usize>,
+    /// Where a line has to start, with its indentation.
+    split: HashMap<usize, String>,
+}
+
+impl<'a> SharedLines<'a> {
+    fn split(
+        source: &'a str,
+        suite: &'a [Stmt],
+        tokens: &'a Tokens,
+        changed: HashSet<usize>,
+    ) -> HashMap<usize, String> {
+        let mut lines = SharedLines {
+            source,
+            tokens,
+            changed,
+            split: HashMap::new(),
+        };
+        lines.visit_body(suite);
+        lines.split
+    }
+
+    /// The code before `at` on its logical line, the nearest token first.
+    fn before(&self, at: usize) -> impl Iterator<Item = &'a Token> {
+        let before = self.tokens.before(TextSize::try_from(at).unwrap());
+        (before.iter().rev())
+            .take_while(|t| {
+                !matches!(
+                    t.kind(),
+                    TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent
+                )
+            })
+            .filter(|t| !matches!(t.kind(), TokenKind::Comment | TokenKind::NonLogicalNewline))
+    }
+}
+
+impl<'a> Visitor<'a> for SharedLines<'a> {
+    fn visit_body(&mut self, body: &'a [Stmt]) {
+        let starts: Vec<usize> = body.iter().map(|s| s.start().to_usize()).collect();
+        let shares = |_: &usize, at: &usize| self.before(*at).next().is_some();
+        let lines: Vec<&[usize]> = starts.chunk_by(shares).collect();
+        for line in lines {
+            // The body of a compound statement can be on the line of its header.
+            let header = self.before(line[0]).last();
+            let after_header = header.is_some();
+            let alone = line.len() == 1 && !after_header;
+            if alone || !line.iter().any(|at| self.changed.contains(at)) {
+                continue;
+            }
+            let line_start = header.map_or(line[0], |t| t.start().to_usize());
+            let mut indent = indentation(self.source, line_start).to_string();
+            if after_header {
+                indent.push(' ');
+            }
+            let moved = &line[usize::from(!after_header)..];
+            (self.split).extend(moved.iter().map(|&at| (at, indent.clone())));
+        }
+        visitor::walk_body(self, body);
+    }
+
+    // No statement is inside of an expression.
+    fn visit_expr(&mut self, _: &'a ast::Expr) {}
+}
+
+/// The edit for a mutant that is not an expression. `indent` gives the indentation of the
+/// statement that starts somewhere.
+fn statement_edit<'a>(m: &Mutant, indent: impl Fn(usize) -> &'a str) -> Option<Edit> {
     let id = m.id;
     Some(match m.place {
         Place::Expression => return None,
@@ -307,7 +395,7 @@ fn statement_edit(source: &str, m: &Mutant) -> Option<Edit> {
             open: vec![
                 format!("if _chaos_rt.on({id}): "),
                 m.code().to_string(),
-                format!("\n{}else: ", indentation(source, statement.start)),
+                format!("\n{}else: ", indent(statement.start)),
             ],
             close: Vec::new(),
         },
@@ -320,7 +408,7 @@ fn statement_edit(source: &str, m: &Mutant) -> Option<Edit> {
             layer: Layer::FunctionBody,
             open: vec![format!(
                 "if _chaos_rt.on({id}): return\n{}",
-                indentation(source, insert_at)
+                indent(insert_at)
             )],
             close: Vec::new(),
         },

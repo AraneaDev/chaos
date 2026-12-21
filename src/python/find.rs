@@ -65,7 +65,6 @@ fn find_in(
 }
 
 const DEBUG_FIELD: &str = "f-string debug field (`{x=}`)";
-const SHARED_LINE: &str = "shares its line with other code";
 const TOO_DEEP: &str = "nested too deeply for Python";
 const LONG_CHAIN: &str = "one of more than 200 operators in a row";
 const IN_PATTERN: &str = "inside a match pattern";
@@ -515,34 +514,6 @@ impl<'a> Finder<'a> {
         self.skip = before;
     }
 
-    /// True when other code stands before `offset` on its logical line. Looks at the
-    /// previous token, so a backslash continuation counts as the same line.
-    fn code_before(&self, offset: usize) -> bool {
-        let Some(previous) = self
-            .tokens
-            .before(TextSize::try_from(offset).unwrap())
-            .iter()
-            .rev()
-            .find(|t| !matches!(t.kind(), TokenKind::Comment | TokenKind::NonLogicalNewline))
-        else {
-            return false;
-        };
-        !matches!(
-            previous.kind(),
-            TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent
-        )
-    }
-
-    /// True when code, not a comment, follows `offset` on its logical line.
-    fn code_after(&self, offset: usize) -> bool {
-        let next = self
-            .tokens
-            .after(TextSize::try_from(offset).unwrap())
-            .iter()
-            .find(|t| t.kind() != TokenKind::Comment);
-        next.is_some_and(|t| !matches!(t.kind(), TokenKind::Newline | TokenKind::EndOfFile))
-    }
-
     /// True when `range` is wrapped in parentheses of its own.
     fn parenthesized(&self, range: TextRange) -> bool {
         let trivia = |t: &&ruff_python_ast::token::Token| {
@@ -685,10 +656,6 @@ impl<'a> Finder<'a> {
         }
         let body_range = TextRange::new(first.start(), last.end());
         let start = first.start().to_usize();
-        if self.code_before(start) {
-            self.skip_here(Mutator::Block, body_range, SHARED_LINE);
-            return;
-        }
         let original = format!("{} ...", normalise(self.text(first.range())));
         self.emit_full(
             Mutator::Block,
@@ -713,10 +680,6 @@ impl<'a> Finder<'a> {
         };
         let range = stmt.range();
         let start = range.start().to_usize();
-        if self.code_before(start) || self.code_after(range.end().to_usize()) {
-            self.skip_here(Mutator::Assignment, range, SHARED_LINE);
-            return;
-        }
         let word = format!("{}=", stmt.op.as_str());
         let Some(op) = self.operator_between(stmt.target.range(), stmt.value.range(), &[&word])
         else {
@@ -1075,10 +1038,6 @@ impl<'a> Finder<'a> {
     fn loop_jump(&mut self, stmt: &Stmt, from: &str, to: &str) {
         let range = stmt.range();
         let (start, end) = (range.start().to_usize(), range.end().to_usize());
-        if self.code_before(start) || self.code_after(end) {
-            self.skip_here(Mutator::Branch, range, SHARED_LINE);
-            return;
-        }
         // Python 3.14 warns about both, so the one this would write is one more warning in
         // what the file says on that version.
         if self.in_finally {
@@ -2090,8 +2049,10 @@ mod tests {
         assert_eq!(skipped("f'{a + b=}'\n"), [(1, Arithmetic); 11]);
     }
     #[test]
-    fn one_line_body_is_skipped() {
-        assert_eq!(skipped("def f(x): g(x); h(x)\n"), [(1, Block)]);
+    fn one_line_body_is_found() {
+        let src = "def f(x): g(x); h(x)\n";
+        assert_eq!(of(src, Block).len(), 1);
+        assert!(skipped(src).is_empty());
     }
     #[test]
     fn nested_function_names() {
@@ -2323,10 +2284,11 @@ mod tests {
         assert_eq!(m.place, Place::Statement { statement: span });
     }
     #[test]
-    fn augmented_assignment_on_a_shared_line_is_skipped() {
-        let src = "x = 0\ny = 1; x += 1\nif y: x -= 1\n";
-        assert!(none(src, Assignment));
-        assert_eq!(skipped(src), [(2, Assignment), (3, Assignment)]);
+    fn augmented_assignment_on_a_shared_line_is_found() {
+        let src = "x = 0\ny = 1; x += 1\nif y: x -= 1\nx += 1; y = 2\n";
+        let lines: Vec<u32> = of(src, Assignment).iter().map(|m| m.line).collect();
+        assert_eq!(lines, [2, 3, 4]);
+        assert!(skipped(src).is_empty());
     }
     #[test]
     fn trailing_comment_does_not_share_the_line() {
@@ -3852,25 +3814,10 @@ mod tests {
     }
 
     #[test]
-    fn a_backslash_continuation_still_shares_the_logical_line() {
-        let src = "y = 1\nx = 0\nif y: \\\n    x += 1\n";
-        assert!(none(src, Assignment));
-        assert_eq!(skipped(src), [(4, Assignment)]);
-        let src = "def f(x): \\\n    g(x); h(x)\n";
-        assert!(none(src, Block));
-        assert_eq!(skipped(src), [(2, Block)]);
-    }
-
-    #[test]
     fn statements_after_blank_lines_comments_and_dedents_have_their_own_line() {
         let src = "def f(x):\n    if x:\n        x += 1\n\n    # note\n    x -= 1\n";
         assert_eq!(of(src, Assignment).len(), 2);
         assert!(find(src).unwrap().skipped.is_empty());
-    }
-
-    #[test]
-    fn a_semicolon_after_the_statement_shares_the_line() {
-        assert_eq!(skipped("x = 0\nx += 1; y = 2\n"), [(2, Assignment)]);
     }
 
     #[test]
@@ -4004,16 +3951,17 @@ mod tests {
         );
     }
     #[test]
-    fn continue_on_a_shared_line_is_skipped() {
-        let src = "for i in x:\n    if i: continue\n    f(i)\n";
-        assert!(none(src, Branch));
-        assert_eq!(skipped(src), [(2, Branch)]);
-        let src = "for i in x:\n    f(i); continue\n";
-        assert!(none(src, Branch));
-        assert_eq!(skipped(src), [(2, Branch)]);
-        let src = "for i in x:\n    continue; f(i)\n";
-        assert!(none(src, Branch));
-        assert_eq!(skipped(src), [(2, Branch)]);
+    fn continue_on_a_shared_line_is_found() {
+        for src in [
+            "for i in x:\n    if i: continue\n    f(i)\n",
+            "for i in x:\n    f(i); continue\n",
+            "for i in x:\n    continue; f(i)\n",
+        ] {
+            assert_eq!(of(src, Branch).len(), 1, "{src}");
+            assert!(skipped(src).is_empty(), "{src}");
+        }
+        let src = "for i in x:\n    try: f(i)\n    finally: continue\n";
+        assert_eq!(skipped(src), [(3, Branch)]);
     }
     #[test]
     fn continue_that_leaves_a_finally_block_is_skipped() {

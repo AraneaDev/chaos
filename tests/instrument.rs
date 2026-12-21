@@ -52,7 +52,7 @@ def result(name):
     out, error = io.StringIO(), None
     with contextlib.redirect_stdout(out):
         try:
-            exec(code, {"__name__": "__main__", "__file__": name})
+            exec(code, {"__name__": "__main__", "__file__": name, "_chaos_rt": chaos_runtime})
         except Exception as e:
             error = repr(e)
     return out.getvalue(), error
@@ -298,7 +298,11 @@ fn by_hand(src: &str, m: &Mutant) -> String {
         Place::FunctionBody { insert_at } => {
             let line = src[..insert_at].rfind('\n').unwrap() + 1;
             let indent = &src[line..insert_at];
-            format!("{before}return\n{indent}{}", &src[insert_at..])
+            let rest = &src[insert_at..];
+            if !indent.trim().is_empty() {
+                return format!("{before}return; {rest}");
+            }
+            format!("{before}return\n{indent}{rest}")
         }
         Place::MatchCase { guard, colon } => {
             let end = guard.map_or(colon, |g| g.start);
@@ -310,6 +314,22 @@ fn by_hand(src: &str, m: &Mutant) -> String {
             format!("{} if False{}", &src[..end], &src[colon..])
         }
     }
+}
+
+/// Every mutant of `src` does the same switched on as written by hand.
+fn assert_switches_like_by_hand(src: &str) {
+    let all = mutants(src);
+    let dir = TempDir::new().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write("chaos_runtime.py", RUNTIME);
+    write("app.txt", &instrument_in(src, dir.path()).source);
+    for m in &all {
+        write(&format!("{}.txt", m.id), &by_hand(src, m));
+    }
+    write("compare.py", COMPARE);
+    let count = all.len().to_string();
+    let output = python(&dir.path().join("compare.py"), &["0", &count]);
+    assert_eq!(stdout(output, src), format!("{count} compared\n"));
 }
 
 #[test]
@@ -333,17 +353,103 @@ fn every_switch_does_what_its_mutant_says() {
     ] {
         assert!(all.iter().any(|m| m.mutator == wanted), "{wanted:?}");
     }
-    let dir = TempDir::new().unwrap();
-    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
-    write("chaos_runtime.py", RUNTIME);
-    write("app.txt", &instrument_in(SRC, dir.path()).source);
-    for m in &all {
-        write(&format!("{}.txt", m.id), &by_hand(SRC, m));
-    }
-    write("compare.py", COMPARE);
-    let count = all.len().to_string();
-    let output = python(&dir.path().join("compare.py"), &["0", &count]);
-    assert_eq!(stdout(output, SRC), format!("{count} compared\n"));
+    assert_switches_like_by_hand(SRC);
+}
+
+/// Statements that share their line with other code, in every place where they can.
+const SHARED: &str = r#""""Doc."""; import asyncio; total = 0; total += 1
+class C: "Doc."; size = 2; size *= 3
+def one(x): total = x; total += 1; return total
+def doc(x): "Doc."; print("doc", x); return x
+def below(x):
+    "Doc."; print("below", x); return x
+def gen(x): yield x; yield x + 1
+async def agen(): yield 1; yield 2
+def loops(items):
+    n = 0; out = []
+    for i in items:
+        if i == 1: continue
+        elif i == 2: n += 1; continue  # note
+        else: n += 2
+        if i == 5: out.append(n); break
+        out.append(i); n -= 1; out.append(n)
+    else: n += 100
+    for i in items: n += i; continue
+    return out, n
+def tries(a, b):
+    n = 1
+    for i in range(3):
+        try: n *= 2; a / b
+        except ZeroDivisionError: n += 5; continue
+        else: n += 7; continue
+        finally: n += 11
+    with open("/dev/null") as f: n += 1; f.read()
+    return n
+def matches(items):
+    n = 0
+    for i in items:
+        match i:
+            case 1: n += 1; continue
+            case 2 if n: n += 2
+            case _: break
+    return n
+def tabs(items):
+\tn = 0
+\tfor i in items:
+\t\tif i: n += i; continue
+\t\tn -= 9
+\treturn n
+def backslash(x):
+    if x: \
+        x += 1
+    x += 1; \
+      x *= 2
+    return x
+async def collect(): return [i async for i in agen()]
+print(total, C.size, C.__doc__, one(1), doc(2), doc.__doc__, below(3), below.__doc__, list(gen(4)))
+print(asyncio.run(collect()), loops([1, 2, 3, 4]), loops([2, 5, 6]), tries(1, 0), tries(1, 1))
+print(matches([1, 2, 1, 3, 1]), tabs([1, 0, 2]), backslash(0), backslash(1))
+if total: total += 1; print(total)
+"#;
+
+#[test]
+fn a_switch_on_a_shared_line_does_what_its_mutant_says() {
+    let src = SHARED.replace("\\t", "\t");
+    let all = mutants(&src);
+    let made = |mutator: Mutator| all.iter().filter(|m| m.mutator == mutator).count();
+    assert_eq!(made(Mutator::Block), 10);
+    assert_eq!(made(Mutator::Assignment), 21);
+    // Nine jumps and three cases that never match.
+    assert_eq!(made(Mutator::Branch), 12);
+    assert!(instr(&src).left_out.is_empty());
+    assert_eq!(run(&src, 0), run_plain(&src));
+    assert_switches_like_by_hand(&src);
+}
+
+#[test]
+fn a_shared_line_is_split_only_for_a_statement_that_changes() {
+    assert_eq!(
+        body("a; x += b; c  # note\n"),
+        "a; \nif _chaos_rt.on(1): x -= b\nelse: x += b; \nc  # note\n"
+    );
+    assert_eq!(
+        body("if a: x += b\nd; e\n")
+            .lines()
+            .skip(1)
+            .collect::<Vec<_>>(),
+        [" if _chaos_rt.on(4): x -= b", " else: x += b", "d; e"]
+    );
+}
+
+#[test]
+fn lines_of_a_split_line_are_the_original_ones() {
+    let src = "a = 1\nfor i in 1, 2:\n    if i: a += 1; a / 0; continue\n    a = 3\n";
+    assert_eq!(traceback_line(src, 0), 3);
+    let src = "a = 1\nif a: a += 1; b = 2\na = 3\na / 0\n";
+    assert_eq!(traceback_line(src, 0), 4);
+    let i = instr(src);
+    assert_eq!(i.line_map.len(), i.source.lines().count());
+    assert!(i.line_map.is_sorted(), "{:?}", i.line_map);
 }
 
 #[test]

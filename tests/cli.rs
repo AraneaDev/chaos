@@ -1334,22 +1334,24 @@ fn a_still_missed_change_has_its_hint_in_the_data() {
 #[test]
 fn code_that_chaos_skips_now_is_unknown_and_not_gone() {
     let project = Project::priced();
-    let add = "\n\ndef add(a, b):\n    a += b\n    return a\n";
+    let add =
+        "\n\ndef add(a, b):\n    for i in a:\n        if i:\n            continue\n        b(i)\n";
     project.write("price.py", &format!("{PRICE}{add}"));
     let report = audited(&project, &["price.py"]);
-    let shared = add.replace("a += b", "a += b; c = 1");
-    project.write("price.py", &format!("{PRICE}{shared}"));
+    let finally = add.replace("if i:", "try:\n            b()\n        finally:");
+    project.write("price.py", &format!("{PRICE}{finally}"));
     let json = verified(&project, &report, &[]);
     let gone = json["gone"].as_array().unwrap();
-    assert!(gone.iter().all(|m| m["mutator"] != "assignment"), "{json}");
+    assert!(gone.iter().all(|m| m["mutator"] != "branch"), "{json}");
     let unknown = json["unknown"].as_array().unwrap();
-    assert!(!unknown.is_empty(), "{json}");
-    for entry in unknown {
-        assert_eq!(entry["function"], "add");
-        assert_eq!(entry["mutator"], "assignment");
-        let reason = "could not be switched: shares its line with other code";
-        assert_eq!(entry["reason"], reason);
-    }
+    let entry = (unknown.iter()).find(|m| m["mutator"] == "branch");
+    let entry = entry.unwrap_or_else(|| panic!("{json}"));
+    assert_eq!(entry["function"], "add");
+    let reason = entry["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("could not be switched: leaves a finally block"),
+        "{entry}"
+    );
 }
 
 /// Which of two equal changes is which cannot be known, so neither is called gone.
