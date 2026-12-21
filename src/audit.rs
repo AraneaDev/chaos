@@ -526,6 +526,9 @@ async fn audit_located(
         notes: report.notes.clone(),
         test_files_left_out: report.test_files_left_out,
         test_files_not_tried: report.test_files_not_tried,
+        no_test_loads_file: report.no_test_loads_file,
+        unreliable_tests: report.unreliable_tests.clone(),
+        still_running: report.still_running.clone(),
         complete: is_whole && !report.partial,
         limit: Limit {
             lines: report.lines.clone(),
@@ -708,8 +711,10 @@ impl Job<'_> {
             // All is known, so there is nothing to copy or run.
             progress(Progress { done: 0, total: 0 });
             repeat_notes(&earlier_runs, &carriers, notes);
+            // With no test run, what those runs found out about the tests is all there is.
             let results = Results {
                 outcomes: carried.outcomes,
+                no_test_loads_file: no_test_loads_in(&earlier_runs, &carriers),
                 ..Results::default()
             };
             return Ok(Tested {
@@ -837,6 +842,15 @@ fn earlier_results(
     (by_id, runs)
 }
 
+/// Every run that results were read from found that no test loads the file.
+fn no_test_loads_in(runs: &[SavedRun], carriers: &[RunId]) -> bool {
+    let mut theirs = runs
+        .iter()
+        .filter(|run| carriers.contains(&run.id))
+        .peekable();
+    theirs.peek().is_some() && theirs.all(|run| run.no_test_loads_file)
+}
+
 /// What the runs that results were read from said about the tests, marked as theirs: a test file
 /// that is broken or left out is still named when no test ran this time. Notes that this audit
 /// has itself are left out, and so are those that are already marked.
@@ -861,6 +875,15 @@ fn repeat_notes(runs: &[SavedRun], carriers: &[RunId], notes: &mut Vec<String>) 
                 "From run {id}: {} that can load this file {were} not used.",
                 crate::report::files(n)
             ));
+        }
+        if let Some(test) = &run.still_running {
+            theirs.push(format!(
+                "From run {id}: No time for the other test files: {test} was still running."
+            ));
+        }
+        if !run.unreliable_tests.is_empty() {
+            let tests = crate::report::unreliable(&run.unreliable_tests);
+            theirs.push(format!("From run {id}: {tests}"));
         }
         if run.test_files_not_tried > 0 {
             let n = run.test_files_not_tried;
@@ -927,6 +950,9 @@ struct NewRun {
     notes: Vec<String>,
     test_files_left_out: usize,
     test_files_not_tried: usize,
+    no_test_loads_file: bool,
+    unreliable_tests: Vec<String>,
+    still_running: Option<String>,
     complete: bool,
     limit: Limit,
     fingerprint: Option<String>,
@@ -970,6 +996,9 @@ impl NewRun {
             notes: self.notes,
             test_files_left_out: self.test_files_left_out,
             test_files_not_tried: self.test_files_not_tried,
+            no_test_loads_file: self.no_test_loads_file,
+            unreliable_tests: self.unreliable_tests,
+            still_running: self.still_running,
         };
         runs::save(run)
     }
@@ -1189,6 +1218,13 @@ mod tests {
             notes: notes.iter().map(|n| n.to_string()).collect(),
             test_files_left_out: left_out,
             test_files_not_tried: not_tried,
+            no_test_loads_file: id == "cccccc",
+            unreliable_tests: if id == "bbbbbb" {
+                vec!["t1".into(), "t2".into()]
+            } else {
+                Vec::new()
+            },
+            still_running: (id == "bbbbbb").then(|| "slow".to_string()),
             mutants: Vec::new(),
         };
         let runs = [
@@ -1213,6 +1249,8 @@ mod tests {
                 "From run bbbbbb: Broken while collecting.",
                 "From run aaaaaa: Old.",
                 "From run bbbbbb: 2 test files that can load this file were not used.",
+                "From run bbbbbb: No time for the other test files: slow was still running.",
+                "From run bbbbbb: Left out 2 unreliable tests: t1, t2",
                 "From run bbbbbb: 1 test file that does not seem to load this file was not tried.",
             ]
         );
@@ -1220,6 +1258,11 @@ mod tests {
         let before = notes.clone();
         repeat_notes(&runs, &["bbbbbb".parse().unwrap()], &mut notes);
         assert_eq!(notes, before);
+        // Only when each run that results come from found it.
+        let (b, c) = ("bbbbbb".parse().unwrap(), "cccccc".parse().unwrap());
+        assert!(no_test_loads_in(&runs, std::slice::from_ref(&c)));
+        assert!(!no_test_loads_in(&runs, &[b, c]));
+        assert!(!no_test_loads_in(&runs, &[]));
     }
 
     #[test]

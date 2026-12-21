@@ -55,6 +55,9 @@ fn run(id: &str, results: Vec<SavedResult>) -> SavedRun {
         notes: Vec::new(),
         test_files_left_out: 0,
         test_files_not_tried: 0,
+        no_test_loads_file: false,
+        unreliable_tests: Vec::new(),
+        still_running: None,
         mutants: mutants.collect(),
     }
 }

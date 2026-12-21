@@ -99,6 +99,10 @@ pub struct SavedRun {
     /// it and were not tried, as in the report.
     pub test_files_left_out: usize,
     pub test_files_not_tried: usize,
+    /// As in the report.
+    pub no_test_loads_file: bool,
+    pub unreliable_tests: Vec<String>,
+    pub still_running: Option<String>,
     /// Those that the audit was to test, also when it could not.
     pub mutants: Vec<SavedMutant>,
 }
@@ -488,6 +492,9 @@ mod tests {
             notes: vec!["A note.".into()],
             test_files_left_out: 1,
             test_files_not_tried: 2,
+            no_test_loads_file: false,
+            unreliable_tests: vec!["t".into()],
+            still_running: Some("s".into()),
             mutants: mutants.collect(),
         }
     }

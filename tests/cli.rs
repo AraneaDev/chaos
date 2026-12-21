@@ -2848,6 +2848,26 @@ fn a_run_that_ran_out_of_time_lends_only_its_kills() {
     assert_eq!(long["partial"], false, "{long}");
 }
 
+/// An audit that reuses everything says what the run it reused from said: that no test loads the
+/// file, instead of the hint about assertions.
+#[test]
+fn a_reused_report_still_says_that_no_test_loads_the_file() {
+    let project = Project::priced();
+    project.write("tax.py", TAX);
+    let first = reusing(&project, &["tax.py"], &[]);
+    assert_eq!(first["no_test_loads_file"], true, "{first}");
+    let second = reusing(&project, &["tax.py"], &[]);
+    assert_eq!(
+        reused(&second),
+        second["mutants"].as_u64().unwrap(),
+        "{second}"
+    );
+    assert_eq!(second["no_test_loads_file"], true, "{second}");
+    let (code, out, err) = run_reusing(&project, &["audit", "tax.py"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("Nothing was caught"), "{out}");
+}
+
 #[test]
 fn one_broken_file_does_not_stop_the_rest() {
     let project = Project::priced();
