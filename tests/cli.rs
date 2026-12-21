@@ -662,7 +662,7 @@ fn list_leaves_out_what_an_audit_could_not_switch() {
 fn list_as_json_has_the_place_of_each_mutant_and_why_others_are_not_made() {
     let project = Project::priced();
     let deep = "a - ".repeat(150);
-    let source = format!("\"é\"; x = b + c\nif x: x += 1\ny = [{deep}a]\n");
+    let source = format!("\"é\"; x = b + c\nf'{{x + b=}}'\ny = [{deep}a]\n");
     project.write("odd.py", &source);
     let (code, out, err) = run(&project, &["audit", "odd.py", "--list", "--json"]);
     assert_eq!(code, 0, "{err}");
@@ -683,10 +683,10 @@ fn list_as_json_has_the_place_of_each_mutant_and_why_others_are_not_made() {
     let skipped = &json["skipped"][0];
     assert_eq!(
         (&skipped["line"], &skipped["mutator"]),
-        (&2.into(), &"assignment".into())
+        (&2.into(), &"arithmetic".into())
     );
     assert!(
-        skipped["reason"].as_str().unwrap().contains("line"),
+        skipped["reason"].as_str().unwrap().contains("debug field"),
         "{skipped}"
     );
     let left_out = json["left_out"].as_array().unwrap();

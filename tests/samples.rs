@@ -95,10 +95,10 @@ async fn a_class_with_operators_of_its_own_has_survivors_that_no_neighbour_stand
 }
 
 #[tokio::test]
-async fn code_that_shares_its_line_is_listed_as_skipped() {
+async fn code_that_shares_its_line_is_changed_and_a_debug_field_is_listed_as_skipped() {
     let audited = check("shared_lines", "shared.py").await;
-    // Six places. The number at one of them would have had two mutants, the operator eleven.
-    assert_eq!(audited.rows.skipped.len(), 17);
+    // Two places. The number would have had two mutants, the operator eleven.
+    assert_eq!(audited.rows.skipped.len(), 13);
 }
 
 // --- Cases from fixes that Chaos-MCP, the tool before this one, needed ----------------
