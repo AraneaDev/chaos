@@ -131,17 +131,19 @@ price.py   score 86   38 mutants   5 survived    0 not reached   run 6330ef
 Could not be audited:
   broken.py: syntax error on line 1: Expected a parameter or the end of the parameter list
 
+Not audited: 1 file skipped as a test, fixture, configuration or generated code.
+
 Everything about tax.py: chaos audit tax.py. After adding tests: verify e9df50
 ```
 
-- A folder gives its source files: not the tests (by their names, and anything in a `tests`, `test` or `__tests__` folder or in what `tests` in `chaos.toml` names), not `.d.ts` files, `setup.py` or the config files of tools such as `vitest.config.ts`, and nothing in a hidden folder, `node_modules`, a virtual environment, what `exclude` names or what git ignores. A file you name is taken as it is. Files of more than one project can be in one triage.
+- A folder gives its source files. It leaves out the tests and what only serves them: test files by their names, anything in a `tests`, `test`, `__tests__`, `__mocks__`, `__fixtures__`, `fixtures` or `migrations` folder, and what `tests` in `chaos.toml` names. It also leaves out configuration and generated code: `setup.py`, `noxfile.py`, `docs/conf.py`, `*_pb2.py`, `*.config.*`, `*.stories.*`, `*.cy.*`, `*.min.js`, `vitest.setup.*` and `setupTests.*`, and `.d.ts` files. Links, hidden files and folders, `node_modules`, virtual environments, what `exclude` names and what git ignores stay out too. A repository inside the folder, untracked or a submodule, is listed from its own top, so what it ignores, such as its build output, stays out as well, also when the folder is not in git. Every file that is skipped this way is counted in the notes by kind, and a folder that cannot be listed is named there. A file you name is taken as it is. Files of more than one project can be in one triage.
 - `--diff-base main` takes only the files below the paths that changed since `main`, and audits each on its changed lines, as `chaos audit --diff-base` does. Without a path it takes the folder Chaos runs in. With neither a path nor `--diff-base`, triage asks for one of them.
 - `--max-files N` audits at most N files, 25 by default: those with the most changes. The others are named in `left_out`, and the text says how many.
-- `--time-limit SECONDS` is for the whole triage, an hour by default. Each file gets an equal share of the time that is left, and at most the `time_limit` of its project. What a file does not use goes to the files after it. The files that are not reached when the time is up are named in `not_run`, and the result is partial.
-- A file that cannot be audited, such as one with a syntax error or one whose tests fail without any change, is told with its reason, and the others go on. Files that failed for the same reason are told once. When every file failed, the exit code is 1. An error that concerns the whole project, such as a broken `.chaos/ignored.json` or a file outside the allowed folders, stops the triage with exit code 1.
+- `--time-limit SECONDS` is for the whole triage, an hour by default. Each file gets an equal share of the time that is left, and at most the `time_limit` of its project. What a file does not use goes to the files after it. When less than 10 seconds is left for each file, the files that are left are not run. The files that are not reached are named in `not_run`, with the reason in `not_run_reason`, and the result is partial.
+- A file that cannot be audited, such as one with a syntax error or one whose tests fail without any change, is told with its reason, and the others go on. Files that failed for the same reason are told once. When every file failed, the exit code is 1. An error that concerns the whole project, such as a broken `.chaos/ignored.json` or a file outside the allowed folders, stops the triage with exit code 1. When it comes after the first file, the rows so far are still printed, the error is in `error`, the files that are left are in `not_run`, and the result is partial.
 - Ctrl-C stops the audit that is running and deletes its copy, and the triage reports what it has, as partial, with exit code 0.
 - After a triage of a whole project without `--diff-base`, in which no file was left out or not reached, the notes name the entries of `.chaos/ignored.json` for files that no longer exist. They stay in the file until you remove them.
-- Progress counts the mutants of every chosen file: `file 3 of 12, 40 of 62 mutants done`.
+- Progress counts the mutants of every chosen file: `file 3 of 12, 40 of 62 mutants done`. Over MCP it is sent whenever this text changes, so also when the next file starts. Stopping also works while Chaos still looks for the files and counts their mutants.
 
 ## MCP server
 
@@ -173,7 +175,7 @@ There are four tools, `audit`, `verify`, `ignore` and `triage`. The inputs of `a
 
 `verify` takes `runId`, the id from the first line of the audit, and optionally `timeLimit`.
 
-`triage` takes `paths`, a list of files and folders, or `diffBase`, or both, and optionally `maxFiles` (25), `timeLimit` (3600 seconds for the whole triage), `strings` and `fresh`, as the command line does. Its result has `files`, the rows weakest first, each with its `run`, and `failed`, `not_run`, `left_out` and `nothing_to_change`.
+`triage` takes `paths`, a list of files and folders, or `diffBase`, or both, and optionally `maxFiles` (25), `timeLimit` (3600 seconds for the whole triage), `strings` and `fresh`, as the command line does. Its result has `files`, the rows weakest first, each with its `run`, and `failed`, `not_run`, `not_run_reason`, `left_out`, `nothing_to_change` and `error`. With an error after the first file the call is a tool error that still carries this result.
 
 `ignore` takes `runId`, the numbers of the changes in `mutants`, and either `reason` or `remove: true`. It waits for its turn like an audit, so an audit never reads `.chaos/ignored.json` while it is written.
 

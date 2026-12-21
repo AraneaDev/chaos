@@ -1282,7 +1282,8 @@ async fn triage_returns_text_and_structured_data_and_its_progress_never_goes_bac
     let notices = server.notices.0.lock().unwrap();
     let mut last = -1.0;
     for notice in notices.iter() {
-        assert!(notice.progress > last, "progress went back");
+        // The same number again when only the file changes, never less.
+        assert!(notice.progress >= last, "progress went back");
         last = notice.progress;
         assert!(notice.total.is_some_and(|t| t >= notice.progress));
     }
@@ -1294,4 +1295,50 @@ async fn triage_returns_text_and_structured_data_and_its_progress_never_goes_bac
         messages.iter().any(|m| m.starts_with("file 2 of 2, ")),
         "{messages:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_error_after_the_first_file_returns_the_rows_with_the_error() {
+    // As in tests/cli.rs: `tax.py` of a second project, audited first, breaks the ignored file
+    // of the first.
+    let project = Project::priced();
+    let other = project.base().join("other");
+    let file = project.repo.join(".chaos/ignored.json");
+    let write = |rel: &str, text: &str| {
+        let path = other.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
+    );
+    write(
+        "chaos.toml",
+        &format!(
+            "python = {:?}\ntime_limit = 300\n",
+            common::python().display().to_string()
+        ),
+    );
+    write("tax.py", "def tax(amount):\n    return amount * 2\n");
+    write(
+        "tests/test_tax.py",
+        &format!(
+            "from tax import tax\n\n\ndef test_tax():\n    assert tax(2) == 4\n\n\ndef test_breaks():\n    import pathlib\n    p = pathlib.Path({:?})\n    p.parent.mkdir(exist_ok=True)\n    p.write_text('{{ broken')\n",
+            file.display().to_string()
+        ),
+    );
+    let server = Server::start(&project).await;
+    let paths = json!([".", other.display().to_string()]);
+    let result = call_with(&server, triage_call(json!({"paths": paths}))).await;
+    assert_eq!(result["isError"], json!(true), "{result}");
+    let data = &result["structuredContent"];
+    let tax = other.join("tax.py").display().to_string();
+    assert_eq!(data["files"][0]["file"], json!(tax), "{result}");
+    assert_eq!(data["partial"], true, "{result}");
+    assert!(
+        data["error"].as_str().unwrap().contains("ignored.json"),
+        "{result}"
+    );
+    assert!(text_of(&result).contains("ignored.json"), "{result}");
 }

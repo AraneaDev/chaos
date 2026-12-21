@@ -63,13 +63,23 @@ pub struct TriageReport {
     pub partial: bool,
     /// Set when only what changed since this commit was audited, as it was given.
     pub diff_base: Option<String>,
-    /// What you should know, such as entries of `.chaos/ignored.json` for files that are gone.
+    /// Why the files in `not_run` were not run.
+    pub not_run_reason: Option<String>,
+    /// An error that concerns the whole project and stopped the triage after the files above.
+    /// The command then ends with exit code 1, and the tool answers with an error.
+    pub error: Option<String>,
+    /// What you should know, such as what was skipped, or entries of `.chaos/ignored.json` for
+    /// files that are gone.
     pub notes: Vec<String>,
 }
 
 impl Shown for TriageReport {
     fn notes(&self) -> &[String] {
         &self.notes
+    }
+
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     fn text(&self) -> String {
@@ -124,11 +134,16 @@ impl TriageReport {
             );
         }
         if !self.not_run.is_empty() {
-            let _ = writeln!(
+            let why = self.not_run_reason.as_deref().unwrap_or(STOPPED);
+            let _ = write!(
                 after,
-                "Partial: not audited, as the time was up or the triage was stopped: {}. Raise the limit with --time-limit or, over MCP, timeLimit.",
+                "Partial: not audited, as {why}: {}.",
                 self.not_run.join(", ")
             );
+            if why == TIME_UP {
+                after.push_str(" Each file needs at least 10 seconds. Raise the limit with --time-limit or, over MCP, timeLimit.");
+            }
+            after.push('\n');
         } else if self.partial {
             after.push_str(
                 "Partial: an audit stopped before all its results were in, as its row says.\n",
@@ -136,6 +151,12 @@ impl TriageReport {
         }
         for note in &self.notes {
             let _ = writeln!(after, "{note}");
+        }
+        if let Some(error) = &self.error {
+            let _ = writeln!(
+                after,
+                "Stopped by an error that concerns the whole project: {error}"
+            );
         }
         if self.files.is_empty() && self.failed.is_empty() && self.not_run.is_empty() {
             match &self.diff_base {
@@ -313,13 +334,17 @@ pub async fn triage(
 
     let found = blocking({
         let (paths, base, user) = (paths.clone(), request.diff_base.clone(), user.clone());
-        move || sources(&paths, base.as_deref(), &user)
+        let stop = stop.clone();
+        move || sources(&paths, base.as_deref(), &user, &stop)
     })
     .await??;
     let Found {
         planned,
         failed,
         whole,
+        notes: found_notes,
+        stopped: found_stopped,
+        not_reached,
     } = found;
     let mut failures: Vec<(String, String)> = (failed.iter())
         .map(|(error, file)| (reason_of(error), shown(file)))
@@ -329,7 +354,7 @@ pub async fn triage(
     let mut counted = Vec::new();
     let mut nothing_to_change = 0;
     let mut by_name = HashMap::new();
-    let mut not_counted = Vec::new();
+    let mut not_counted: Vec<String> = not_reached.iter().map(|file| shown(file)).collect();
     for planned in planned {
         if stop.is_cancelled() {
             not_counted.push(shown(&planned.file));
@@ -356,17 +381,26 @@ pub async fn triage(
     // One at a time: one copy of a project and its tests at once is what the machine carries.
     let mut rows = Vec::new();
     let mut not_run = not_counted;
-    let mut notes = Vec::new();
-    let mut stopped = stop.is_cancelled();
+    let mut notes = found_notes;
+    let mut stopped = found_stopped || stop.is_cancelled();
+    let mut not_run_reason = stopped.then(|| STOPPED.to_string());
+    let mut error = None;
     for (index, name) in chosen.iter().enumerate() {
         let left = request.time_limit.saturating_sub(began.elapsed());
-        if stop.is_cancelled() || left < Duration::from_secs(1) {
+        let planned = &by_name[name];
+        let limit = share(left, chosen.len() - index, planned.limit);
+        let why = match limit {
+            _ if stop.is_cancelled() => Some(STOPPED),
+            None => Some(TIME_UP),
+            Some(_) => None,
+        };
+        if let Some(why) = why {
             stopped |= stop.is_cancelled();
+            not_run_reason = Some(why.to_string());
             not_run.extend(chosen[index..].iter().cloned());
             break;
         }
-        let planned = &by_name[name];
-        let limit = share(left, chosen.len() - index, planned.limit);
+        let limit = limit.unwrap_or(left);
         tracker.start(index);
         let ask = file_request(&request, &planned.file, Some(limit));
         match audit(ask, user, stop.clone(), |done| tracker.audit(done)).await {
@@ -380,11 +414,19 @@ pub async fn triage(
                     notes.push(copy_is_left(&folder.display().to_string()));
                 }
                 stopped = true;
+                not_run_reason = Some(STOPPED.to_string());
                 not_run.extend(chosen[index..].iter().cloned());
                 break;
             }
-            Err(error) if is_about_the_project(&error) => return Err(error),
-            Err(error) => failures.push((reason_of(&error), name.clone())),
+            // Before any file there is nothing to show, so it is the error alone.
+            Err(fault) if is_about_the_project(&fault) && index == 0 => return Err(fault),
+            Err(fault) if is_about_the_project(&fault) => {
+                error = Some(fault.to_string());
+                not_run_reason = Some(FAULT.to_string());
+                not_run.extend(chosen[index..].iter().cloned());
+                break;
+            }
+            Err(fault) => failures.push((reason_of(&fault), name.clone())),
         }
     }
     if not_run.is_empty() {
@@ -392,7 +434,7 @@ pub async fn triage(
     }
 
     // Only a triage of a whole project, with every file of it, says that a file is gone.
-    if request.diff_base.is_none() && left_out.is_empty() && !stopped {
+    if request.diff_base.is_none() && left_out.is_empty() && !stopped && error.is_none() {
         for root in whole {
             let shown_root = shown(&root);
             let ignored = blocking(move || load_ignored(&root).map(|i| (root, i))).await?;
@@ -418,7 +460,8 @@ pub async fn triage(
     }
 
     let failed = told_once(failures);
-    if rows.is_empty() && !failed.is_empty() && not_run.is_empty() && nothing_to_change == 0 {
+    let all_failed = rows.is_empty() && not_run.is_empty() && nothing_to_change == 0;
+    if all_failed && !failed.is_empty() && error.is_none() {
         let each: Vec<String> = (failed.iter())
             .map(|f| format!("{}: {}", f.files.join(", "), f.reason))
             .collect();
@@ -429,7 +472,8 @@ pub async fn triage(
     }
     weakest_first(&mut rows);
     not_run.sort();
-    let partial = stopped || !not_run.is_empty() || rows.iter().any(|row| row.partial);
+    let partial =
+        stopped || error.is_some() || !not_run.is_empty() || rows.iter().any(|row| row.partial);
     Ok(TriageReport {
         files: rows,
         failed,
@@ -440,9 +484,16 @@ pub async fn triage(
         seconds: began.elapsed().as_secs(),
         partial,
         diff_base: request.diff_base,
+        not_run_reason,
+        error,
         notes,
     })
 }
+
+/// Why files were not run.
+const STOPPED: &str = "the triage was stopped";
+const TIME_UP: &str = "the time was up";
+const FAULT: &str = "an error that concerns the whole project stopped the triage";
 
 fn row_of(name: &str, report: &Report) -> TriageRow {
     TriageRow {
@@ -518,7 +569,6 @@ fn is_about_the_project(error: &AuditError) -> bool {
             SetupError::NoAllowedFolder { .. }
                 | SetupError::OutsideAllowed { .. }
                 | SetupError::BadAllowedFolder { .. }
-                | SetupError::FolderTooWide { .. }
                 | SetupError::BadFile { .. }
                 | SetupError::UserOnlyKey { .. }
                 | SetupError::InvalidValue { .. }
@@ -553,31 +603,100 @@ struct Found {
     failed: Vec<(AuditError, PathBuf)>,
     /// The project folders that one of the paths holds whole.
     whole: BTreeSet<PathBuf>,
+    /// What was skipped, and what could not be listed.
+    notes: Vec<String>,
+    /// The search was stopped: these files were found and not looked at.
+    stopped: bool,
+    not_reached: Vec<PathBuf>,
+}
+
+/// What the search left out, counted by kind, so that no file goes without a word.
+#[derive(Default)]
+struct Skipped {
+    /// Tests, fixtures, configuration and generated code, by their names.
+    by_name: usize,
+    links: usize,
+    hidden: usize,
+    /// Left out as the copy of the project leaves them out, or as `tests` names them.
+    by_project: usize,
+    /// Hidden folders, packages and environments, which are not looked into.
+    folders: usize,
+    /// Folders that could not be listed, with the reason.
+    unlisted: Vec<String>,
+}
+
+impl Skipped {
+    fn notes(&self) -> Vec<String> {
+        let count = |n: usize, one: &str, more: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {more}")),
+        };
+        let parts: Vec<String> = [
+            count(
+                self.by_name,
+                "file skipped as a test, fixture, configuration or generated code",
+                "files skipped as tests, fixtures, configuration or generated code",
+            ),
+            count(self.links, "link", "links"),
+            count(self.hidden, "hidden file", "hidden files"),
+            count(
+                self.by_project,
+                "file the project leaves out",
+                "files the project leaves out",
+            ),
+            count(
+                self.folders,
+                "folder not entered (hidden, packages or environments)",
+                "folders not entered (hidden, packages or environments)",
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut notes = self.unlisted.clone();
+        if !parts.is_empty() {
+            notes.insert(0, format!("Not audited: {}.", parts.join("; ")));
+        }
+        notes
+    }
 }
 
 /// The source files below `paths`, or the changed ones with `diff_base`. A file that is named
 /// is taken as it is. A folder gives its source files, not the tests, `.d.ts` files, hidden
-/// folders, `node_modules`, environments, what `exclude` names or what git ignores.
+/// folders, `node_modules`, environments, what `exclude` names or what git ignores, also in a
+/// repository inside it.
 fn sources(
     paths: &[PathBuf],
     diff_base: Option<&str>,
     user: &UserSettings,
+    stop: &CancellationToken,
 ) -> Result<Found, AuditError> {
     let mut named = BTreeSet::new();
     let mut walked = BTreeSet::new();
     let mut folders = Vec::new();
+    let mut skipped = Skipped::default();
     for path in paths {
+        if stop.is_cancelled() {
+            break;
+        }
         let (real, boundary) = allowed_folder(path, user)?;
         if real.is_dir() {
             let files = match diff_base {
                 Some(base) => changed_files(&real, base)?,
-                None => files_below(&real, &boundary)?,
+                None => files_below(&real, &boundary, &mut skipped, stop),
             };
-            walked.extend(
-                files
-                    .into_iter()
-                    .filter(|file| looks_like_source(file, &real)),
-            );
+            for file in files {
+                match kind_of(&file, &real) {
+                    Kind::Source => {
+                        walked.insert(file);
+                    }
+                    Kind::NoSource => {}
+                    Kind::ByName => skipped.by_name += 1,
+                    Kind::Link => skipped.links += 1,
+                    Kind::Hidden => skipped.hidden += 1,
+                }
+            }
             folders.push(real);
         } else {
             match diff_base {
@@ -597,9 +716,16 @@ fn sources(
         planned: Vec::new(),
         failed: Vec::new(),
         whole: BTreeSet::new(),
+        notes: Vec::new(),
+        stopped: false,
+        not_reached: Vec::new(),
     };
     let mut settings: BTreeMap<PathBuf, Settings> = BTreeMap::new();
     for file in named.iter().chain(walked.difference(&named)) {
+        if stop.is_cancelled() {
+            found.not_reached.push(file.clone());
+            continue;
+        }
         let location = match locate(file, user) {
             Ok(location) => location,
             Err(error) => {
@@ -618,6 +744,7 @@ fn sources(
         if !named.contains(file)
             && is_left_out(file, &location.root, &location.copy_root, of_project)
         {
+            skipped.by_project += 1;
             continue;
         }
         if folders
@@ -631,77 +758,188 @@ fn sources(
             limit: of_project.time_limit,
         });
     }
+    found.notes = skipped.notes();
+    if stop.is_cancelled() {
+        found.stopped = true;
+        found.notes.push(
+            "The triage was stopped while it looked for files, so the files it had not found yet are not named."
+                .to_string(),
+        );
+    }
     Ok(found)
 }
 
-/// The files below `folder` that git keeps, or every file when it is not in git.
-fn files_below(folder: &Path, boundary: &Path) -> Result<Vec<PathBuf>, AuditError> {
+/// The files below `folder`: as git keeps them in a repository, every file outside one. A
+/// repository inside, untracked or a submodule, is listed from its own top the same way.
+fn files_below(
+    folder: &Path,
+    boundary: &Path,
+    skipped: &mut Skipped,
+    stop: &CancellationToken,
+) -> Vec<PathBuf> {
     let top = git::toplevel(folder, boundary.parent()).filter(|top| top.starts_with(boundary));
-    let Some(top) = top else {
-        let mut files = Vec::new();
-        walk(folder, &mut files);
-        return Ok(files);
-    };
-    let kept = git::kept(&top).map_err(|git::GitFailed(why)| {
-        AuditError::Triage(format!(
-            "git cannot list the files of {}: {why}",
-            top.display()
-        ))
-    })?;
-    Ok(kept
-        .into_iter()
-        .map(|rel| top.join(rel))
-        .filter(|file| file.starts_with(folder))
-        .collect())
+    let mut files = Vec::new();
+    match top {
+        Some(top) => listed(&top, folder, &mut files, skipped, stop),
+        None => walk(folder, &mut files, skipped, stop),
+    }
+    files
 }
 
-/// Every file below `folder`, without entering links or hidden folders.
-fn walk(folder: &Path, files: &mut Vec<PathBuf>) {
+/// The files of the repository at `top` below `folder`, as git keeps them, and those of the
+/// repositories inside it.
+fn listed(
+    top: &Path,
+    folder: &Path,
+    files: &mut Vec<PathBuf>,
+    skipped: &mut Skipped,
+    stop: &CancellationToken,
+) {
+    let kept = match git::kept(top) {
+        Ok(kept) => kept,
+        Err(git::GitFailed(why)) => {
+            skipped.unlisted.push(format!(
+                "{} was not looked through, because git cannot list its files: {why}",
+                top.display()
+            ));
+            return;
+        }
+    };
+    for rel in kept {
+        if stop.is_cancelled() {
+            return;
+        }
+        let path = top.join(rel);
+        if !path.starts_with(folder) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            // Tracked, and deleted since.
+            continue;
+        };
+        if !meta.is_dir() {
+            files.push(path);
+        } else if fs::symlink_metadata(path.join(".git")).is_ok() {
+            listed(&path, &path, files, skipped, stop);
+        } else {
+            skipped.unlisted.push(format!(
+                "{} was not looked through: it is a submodule that is not checked out",
+                path.display()
+            ));
+        }
+    }
+}
+
+/// Every file below `folder`, without entering links, hidden folders, packages or environments.
+/// A folder that holds `.git` is listed as git keeps it, so what that repository ignores, such
+/// as its build output, stays out.
+fn walk(folder: &Path, files: &mut Vec<PathBuf>, skipped: &mut Skipped, stop: &CancellationToken) {
     let Ok(entries) = fs::read_dir(folder) else {
+        skipped.unlisted.push(format!(
+            "{} was not looked through, because it cannot be read",
+            folder.display()
+        ));
         return;
     };
-    for entry in entries.flatten() {
+    let rules = Rules::new(&[]);
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        if stop.is_cancelled() {
+            return;
+        }
         let path = entry.path();
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        let hidden = entry.file_name().as_encoded_bytes().starts_with(b".");
-        if kind.is_dir() && !hidden {
-            walk(&path, files);
-        } else if kind.is_file() {
+        let name = entry.file_name();
+        let hidden = name.as_encoded_bytes().starts_with(b".");
+        if kind.is_dir() {
+            if hidden || rules.skips(Path::new(&name), &path, true) {
+                skipped.folders += 1;
+            } else if fs::symlink_metadata(path.join(".git")).is_ok() {
+                listed(&path, &path, files, skipped, stop);
+            } else {
+                walk(&path, files, skipped, stop);
+            }
+        } else {
+            // Files, and links, which the filters count.
             files.push(path);
         }
     }
 }
 
-/// Folders whose files are tests, by the custom of pytest, vitest and jest.
-const TEST_FOLDERS: [&str; 3] = ["tests", "test", "__tests__"];
+/// Folders whose files are tests, test doubles, fixtures or generated, by the custom of pytest,
+/// vitest, jest and Django.
+const NOT_SOURCE_FOLDERS: [&str; 7] = [
+    "tests",
+    "test",
+    "__tests__",
+    "__mocks__",
+    "__fixtures__",
+    "fixtures",
+    "migrations",
+];
 
-/// Whether a file found below `folder` can be source code, by its path alone: a regular file of
-/// a language Chaos reads, no test, nothing hidden, and not the configuration of a tool.
-fn looks_like_source(file: &Path, folder: &Path) -> bool {
-    let Ok(rel) = file.strip_prefix(folder) else {
-        return false;
+/// What a file found below a folder is, by its path alone.
+#[derive(Debug, PartialEq, Eq)]
+enum Kind {
+    Source,
+    /// Not of a language Chaos reads, or types only.
+    NoSource,
+    /// A test, a fixture, the configuration of a tool or generated code.
+    ByName,
+    Link,
+    Hidden,
+}
+
+/// Whether a file found below `folder` can be source code: a regular file of a language Chaos
+/// reads, no test, test double or fixture, nothing hidden, not the configuration of a tool and not
+/// generated.
+fn kind_of(file: &Path, folder: &Path) -> Kind {
+    let (Ok(rel), Some(language)) = (file.strip_prefix(folder), Language::of(file)) else {
+        return Kind::NoSource;
     };
-    let Some(language) = Language::of(file) else {
-        return false;
-    };
-    let is_regular = fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file());
-    let hidden = rel
+    if fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Kind::Link;
+    }
+    if !fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file()) {
+        return Kind::NoSource;
+    }
+    if rel
         .iter()
-        .any(|part| part.as_encoded_bytes().starts_with(b"."));
-    let in_tests = (rel.parent().into_iter())
+        .any(|part| part.as_encoded_bytes().starts_with(b"."))
+    {
+        return Kind::Hidden;
+    }
+    let in_folder = (rel.parent().into_iter())
         .flat_map(Path::iter)
-        .any(|part| TEST_FOLDERS.iter().any(|name| part == *name));
-    let stem = file
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("");
-    let is_config = match language {
-        Language::Python => file.file_name().is_some_and(|name| name == "setup.py"),
-        Language::TypeScript => stem.ends_with(".config"),
+        .any(|part| NOT_SOURCE_FOLDERS.iter().any(|name| part == *name));
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let in_docs = rel
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|p| p == "docs");
+    let by_name = match language {
+        Language::Python => {
+            ["setup.py", "noxfile.py"].contains(&name)
+                || name.ends_with("_pb2.py")
+                || (in_docs && name == "conf.py")
+        }
+        Language::TypeScript => {
+            [".config", ".stories", ".cy", ".min"]
+                .iter()
+                .any(|end| stem.ends_with(end))
+                || stem.starts_with("vitest.setup")
+                || stem == "setupTests"
+        }
     };
-    is_regular && !hidden && !in_tests && !is_config && !language.is_test_file(file)
+    if in_folder || by_name || language.is_test_file(file) {
+        Kind::ByName
+    } else {
+        Kind::Source
+    }
 }
 
 /// Whether the project leaves the file out: the copy does not have it, or `tests` names it.
@@ -762,10 +1000,14 @@ fn told_once(failures: Vec<(String, String)>) -> Vec<FailedFile> {
 
 /// The time for the next file: an equal share of what is left, at most what its project allows
 /// one audit.
-fn share(left: Duration, files_left: usize, project_limit: Duration) -> Duration {
+fn share(left: Duration, files_left: usize, project_limit: Duration) -> Option<Duration> {
     let files = u32::try_from(files_left.max(1)).unwrap_or(u32::MAX);
-    (left / files).min(project_limit)
+    let even = left / files;
+    (even >= MIN_SHARE).then(|| even.min(project_limit))
 }
+
+/// Less than this for each file left, and an audit is mostly its setup: the rest is not run.
+const MIN_SHARE: Duration = Duration::from_secs(10);
 
 /// Turns the progress of each audit into that of the whole triage. `done` never goes back:
 /// each file counts for as many mutants as its list had, and an audit that tests fewer, as it

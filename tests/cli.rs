@@ -2976,3 +2976,80 @@ fn a_cancelled_triage_leaves_no_copy_and_no_process() {
     assert_eq!(project.sandboxes(), 0);
     assert_eq!(processes_in(&project.base()), [0_i32; 0], "processes left");
 }
+
+/// Two projects: `price.py` in the usual one, and `tax.py` in a second one next to it, whose test
+/// breaks `.chaos/ignored.json` of the first. `tax.py` is audited first, as its name is absolute,
+/// so `price.py` then meets an error that concerns its whole project. The name of `tax.py`.
+fn breaks_the_ignored_file() -> (Project, String) {
+    let project = Project::priced();
+    let other = project.base().join("other");
+    let file = project.repo.join(".chaos/ignored.json");
+    let write = |rel: &str, text: &str| {
+        let path = other.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
+    );
+    write(
+        "chaos.toml",
+        &format!(
+            "python = {:?}\ntime_limit = 300\n",
+            common::python().display().to_string()
+        ),
+    );
+    write("tax.py", TAX);
+    write(
+        "tests/test_tax.py",
+        &format!(
+            "from tax import tax\n\n\ndef test_tax():\n    assert tax(2) == 4\n\n\ndef test_breaks():\n    import pathlib\n    p = pathlib.Path({:?})\n    p.parent.mkdir(exist_ok=True)\n    p.write_text('{{ broken')\n",
+            file.display().to_string()
+        ),
+    );
+    let tax = other.join("tax.py").display().to_string();
+    (project, tax)
+}
+
+#[test]
+fn a_project_error_after_the_first_file_keeps_the_rows() {
+    let (project, tax) = breaks_the_ignored_file();
+    let other = project.base().join("other").display().to_string();
+    let (code, report, err) = triage_json(&project, &[".", &other]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(rows(&report), [tax.as_str()], "{report}");
+    assert_eq!(report["partial"], true, "{report}");
+    assert_eq!(
+        report["not_run"],
+        serde_json::json!(["price.py"]),
+        "{report}"
+    );
+    assert!(
+        report["error"].as_str().unwrap().contains("ignored.json"),
+        "{report}"
+    );
+    assert!(err.contains("ignored.json"), "{err}");
+    fs::remove_dir_all(project.repo.join(".chaos")).unwrap();
+    let (code, out, err) = run(&project, &["triage", ".", &other]);
+    assert_eq!(code, 1, "{err}");
+    assert!(out.contains(&format!("{tax}   score")), "{out}");
+    assert!(out.contains("ignored.json"), "{out}");
+}
+
+#[test]
+fn files_without_ten_seconds_each_are_not_run() {
+    let project = Project::priced();
+    project.write("tax.py", TAX);
+    let (code, report, err) = triage_json(&project, &[".", "--time-limit", "15"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        report["not_run"],
+        serde_json::json!(["price.py", "tax.py"]),
+        "{report}"
+    );
+    assert_eq!(report["partial"], true, "{report}");
+    let (_, out, _) = run(&project, &["triage", ".", "--time-limit", "15"]);
+    assert!(out.contains("as the time was up"), "{out}");
+    assert_eq!(project.sandboxes(), 0);
+}

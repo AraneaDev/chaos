@@ -324,7 +324,10 @@ async fn run_and_print<R: Shown, P: ProgressText>(
             };
             let mut out = std::io::stdout().lock();
             match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(()) => match report.error() {
+                    Some(error) => fail(error),
+                    None => ExitCode::SUCCESS,
+                },
                 Err(error) => fail(&format!("cannot write the report: {error}")),
             }
         }

@@ -399,8 +399,12 @@ impl Chaos {
         match result {
             Ok(Ok(report)) => match serde_json::to_value(&report) {
                 Ok(data) => {
-                    let mut result =
-                        CallToolResult::success(vec![ContentBlock::text(report.text())]);
+                    let content = vec![ContentBlock::text(report.text())];
+                    // Part of the work with an error: the result has both.
+                    let mut result = match report.error() {
+                        Some(_) => CallToolResult::error(content),
+                        None => CallToolResult::success(content),
+                    };
                     result.structured_content = Some(data);
                     result
                 }
@@ -493,6 +497,11 @@ fn failure(message: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message)])
 }
 
+/// Whether `progress` says something that the last message sent did not.
+fn is_news(last: Option<&str>, progress: &impl ProgressText) -> bool {
+    progress.total() > 0 && last != Some(progress.text().as_str())
+}
+
 /// Sends the latest progress to the client, at most once per `PROGRESS_INTERVAL`. The audit
 /// only stores a value, so a slow client cannot hold it up.
 fn forward_progress<P: ProgressText>(
@@ -509,8 +518,8 @@ fn forward_progress<P: ProgressText>(
                 let Some(progress) = *latest.borrow() else {
                     return;
                 };
-                if progress.total() > 0 && last_sent != Some(progress.done()) {
-                    last_sent = Some(progress.done());
+                if is_news(last_sent.as_deref(), &progress) {
+                    last_sent = Some(progress.text());
                     let notice =
                         ProgressNotificationParam::new(token.clone(), progress.done() as f64)
                             .with_total(progress.total() as f64)
@@ -641,6 +650,23 @@ pub async fn serve(user: UserSettings) -> Result<(), ServeError> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn progress_is_sent_when_its_text_changes() {
+        use crate::triage::TriageProgress;
+        let first = TriageProgress {
+            file: 1,
+            files: 2,
+            done: 3,
+            total: 5,
+        };
+        let next = TriageProgress { file: 2, ..first };
+        assert!(is_news(None, &first));
+        assert!(!is_news(Some(&first.text()), &first));
+        // The next file starts with the same number done.
+        assert!(is_news(Some(&first.text()), &next));
+        assert!(!is_news(None, &TriageProgress { total: 0, ..first }));
+    }
 
     #[tokio::test]
     async fn the_turn_stays_taken_until_the_work_has_ended() {

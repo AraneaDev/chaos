@@ -33,13 +33,27 @@ impl Folder {
 
     /// The files a triage of the whole folder would audit, relative to it.
     fn sources(&self) -> Vec<String> {
-        let found = sources(std::slice::from_ref(&self.root), None, &self.user()).unwrap();
+        self.found().0
+    }
+
+    /// The same, with the notes of what was skipped.
+    fn found(&self) -> (Vec<String>, Vec<String>) {
+        let stop = CancellationToken::new();
+        let paths = std::slice::from_ref(&self.root);
+        let found = sources(paths, None, &self.user(), &stop).unwrap();
         let mut names: Vec<String> = (found.planned.iter())
             .map(|planned| shown_below(&planned.file, &self.root))
             .collect();
         names.sort();
-        names
+        (names, found.notes)
     }
+}
+
+/// A repository of its own in `dir`, with everything in it committed.
+fn repository(dir: &Path) {
+    test_git(dir, &["init", "-q"]);
+    test_git(dir, &["add", "-A"]);
+    test_git(dir, &["commit", "-q", "-m", "start"]);
 }
 
 fn shown_below(file: &Path, root: &Path) -> String {
@@ -107,11 +121,118 @@ fn tests_and_packages_are_not_audited() {
         "vitest.config.ts",
         "setup.py",
         "README.md",
+        // Test doubles, fixtures, stories, setup of the tests and generated code.
+        "web/__mocks__/api.ts",
+        "web/__fixtures__/cart.ts",
+        "fixtures/data.py",
+        "shop/migrations/0002.py",
+        "web/cart.stories.tsx",
+        "web/cart.cy.ts",
+        "web/vendor.min.js",
+        "proto/shop_pb2.py",
+        "vitest.setup.ts",
+        "web/setupTests.ts",
+        "noxfile.py",
+        "docs/conf.py",
     ] {
         folder.write(rel, "x = 1\n");
     }
     folder.write("env/pyvenv.cfg", "home = /usr\n");
-    assert_eq!(folder.sources(), ["src/shop.py", "web/cart.ts"]);
+    // A source file that is a link is not followed.
+    std::os::unix::fs::symlink(
+        folder.root.join("src/shop.py"),
+        folder.root.join("linked.py"),
+    )
+    .unwrap();
+    let (names, notes) = folder.found();
+    assert_eq!(names, ["src/shop.py", "web/cart.ts"]);
+    // Nothing is dropped without a word: what the filters skip is counted.
+    let notes = notes.join("\n");
+    assert!(
+        notes.contains("23 files skipped as tests, fixtures, configuration or generated code"),
+        "{notes}"
+    );
+    assert!(notes.contains("1 link"), "{notes}");
+    assert!(notes.contains("not entered"), "{notes}");
+}
+
+#[test]
+fn an_untracked_nested_repository_is_listed_from_its_own_top() {
+    let folder = Folder::new();
+    folder.write("pyproject.toml", "");
+    folder.write("src/a.py", "x = 1\n");
+    repository(&folder.root);
+    folder.write("inner/pyproject.toml", "");
+    folder.write("inner/.gitignore", "dist/\n");
+    folder.write("inner/pkg/b.py", "x = 1\n");
+    folder.write("inner/dist/bundle.py", "x = 1\n");
+    repository(&folder.root.join("inner"));
+    assert_eq!(folder.sources(), ["inner/pkg/b.py", "src/a.py"]);
+}
+
+#[test]
+fn a_gitlink_is_listed_from_its_own_top() {
+    let folder = Folder::new();
+    folder.write("pyproject.toml", "");
+    folder.write("src/a.py", "x = 1\n");
+    folder.write("inner/pyproject.toml", "");
+    folder.write("inner/.gitignore", "dist/\n");
+    folder.write("inner/pkg/b.py", "x = 1\n");
+    folder.write("inner/dist/bundle.py", "x = 1\n");
+    let inner = folder.root.join("inner");
+    repository(&inner);
+    // As `git submodule add` records it, without fetching anything: a gitlink to the commit.
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&inner)
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap();
+    test_git(&folder.root, &["init", "-q"]);
+    let cacheinfo = format!("160000,{},inner", head.trim());
+    test_git(
+        &folder.root,
+        &["update-index", "--add", "--cacheinfo", &cacheinfo],
+    );
+    test_git(&folder.root, &["add", "pyproject.toml", "src"]);
+    test_git(&folder.root, &["commit", "-q", "-m", "start"]);
+    assert_eq!(folder.sources(), ["inner/pkg/b.py", "src/a.py"]);
+}
+
+#[test]
+fn outside_git_a_nested_repository_keeps_its_ignored_files_out() {
+    let folder = Folder::new();
+    folder.write("pyproject.toml", "");
+    folder.write("src/a.py", "x = 1\n");
+    folder.write("inner/pyproject.toml", "");
+    folder.write("inner/.gitignore", "dist/\n");
+    folder.write("inner/pkg/b.py", "x = 1\n");
+    folder.write("inner/dist/bundle.py", "x = 1\n");
+    repository(&folder.root.join("inner"));
+    assert_eq!(folder.sources(), ["inner/pkg/b.py", "src/a.py"]);
+}
+
+#[test]
+fn the_walk_stops_when_asked() {
+    let folder = Folder::new();
+    folder.write("pyproject.toml", "");
+    folder.write("src/a.py", "x = 1\n");
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let paths = std::slice::from_ref(&folder.root);
+    let found = sources(paths, None, &folder.user(), &stop).unwrap();
+    assert!(found.stopped);
+    assert!(found.planned.is_empty());
+}
+
+#[test]
+fn a_folder_too_wide_for_one_file_is_a_failure_of_that_file() {
+    let error = AuditError::Setup(SetupError::FolderTooWide {
+        file: PathBuf::from("/tmp/a.py"),
+        folder: PathBuf::from("/tmp"),
+        why: "it is a system temporary folder",
+    });
+    assert!(!is_about_the_project(&error));
 }
 
 #[test]
@@ -172,11 +293,14 @@ fn the_same_failure_is_told_once() {
 fn the_time_is_shared() {
     let s = Duration::from_secs;
     // An equal share of what is left.
-    assert_eq!(share(s(60), 3, s(900)), s(20));
+    assert_eq!(share(s(60), 3, s(900)), Some(s(20)));
     // A file that used only 5 of its 20 seconds leaves 55 for the other two.
-    assert_eq!(share(s(55), 2, s(900)), Duration::from_millis(27_500));
+    assert_eq!(share(s(55), 2, s(900)), Some(Duration::from_millis(27_500)));
     // Never more than the project allows for one audit.
-    assert_eq!(share(s(3600), 2, s(900)), s(900));
+    assert_eq!(share(s(3600), 2, s(900)), Some(s(900)));
+    // Less than 10 seconds for each file left is no share: the rest is not run.
+    assert_eq!(share(s(19), 2, s(900)), None);
+    assert_eq!(share(s(10), 1, s(900)), Some(s(10)));
 }
 
 #[test]

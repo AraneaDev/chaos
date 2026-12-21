@@ -410,6 +410,10 @@ impl ProgressText for Progress {
 pub trait Shown: Serialize {
     fn notes(&self) -> &[String];
     fn text(&self) -> String;
+    /// An error after part of the work: what is done is shown, and it still counts as failed.
+    fn error(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl Shown for Report {
