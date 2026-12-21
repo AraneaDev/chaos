@@ -84,16 +84,51 @@ pick_asset() {
     esac
 }
 
-# curl with HTTPS only, redirects included, except for a server on 127.0.0.1, which the tests use.
-fetch() {
+# Whether $1 is plain http to this machine itself: 127.0.0.1, localhost or [::1], with an
+# optional port and nothing else in the authority, so no user name can hide another host.
+loopback_http() {
     case "$1" in
-        http://127.0.0.1:* | http://127.0.0.1/*)
-            curl -fsSL --proto '=http' "$1" -o "$2"
-            ;;
-        *)
-            curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "$1" -o "$2"
-            ;;
+        http://*) ;;
+        *) return 1 ;;
     esac
+    rest=${1#http://}
+    authority=${rest%%/*}
+    [ "$authority" != "$rest" ] || return 1
+    case "$authority" in
+        *@*) return 1 ;;
+    esac
+    host=$authority
+    case "$authority" in
+        \[::1\]:*) port=${authority#\[::1\]:} host="[::1]" ;;
+        \[::1\]) port="" ;;
+        *:*) port=${authority#*:} host=${authority%%:*} ;;
+        *) port="" ;;
+    esac
+    case "$host" in
+        127.0.0.1 | localhost | "[::1]") ;;
+        *) return 1 ;;
+    esac
+    case "$port" in
+        *[!0-9]*) return 1 ;;
+    esac
+    case "$authority" in
+        *:) return 1 ;;
+    esac
+    return 0
+}
+
+# curl with HTTPS only, redirects included. Plain http only to this machine itself, which the
+# tests use, and then without following any redirect.
+fetch() {
+    if loopback_http "$1"; then
+        curl -fsS --proto '=http' "$1" -o "$2"
+        return
+    fi
+    case "$1" in
+        https://*) ;;
+        *) fail "refusing to download from $1: only https, or plain http to 127.0.0.1, localhost or [::1]." ;;
+    esac
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "$1" -o "$2"
 }
 
 size_of() {

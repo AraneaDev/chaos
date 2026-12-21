@@ -70,6 +70,8 @@ impl Server {
                 let path = text.split(' ').nth(1).unwrap_or("").to_string();
                 seen.lock().unwrap().push(path.clone());
                 let reply = match routes.get(&path) {
+                    // A whole answer of its own, such as a redirect.
+                    Some(raw) if raw.starts_with(b"HTTP/1.1 ") => raw.clone(),
                     Some(body) => {
                         let mut out = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -608,6 +610,65 @@ fn a_missing_file_is_named() {
         &["--yes"],
         "SHA256SUMS.minisig",
     );
+}
+
+#[test]
+fn a_url_that_only_looks_like_loopback_is_refused_before_any_connection() {
+    let sandbox = Sandbox::new();
+    // A curl that only notes that it was called.
+    let marker = sandbox.root.path().join("curl-was-called");
+    sandbox.fake(
+        "curl",
+        &format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", marker.display()),
+    );
+    let script = sandbox.script(&test_key());
+    for base in [
+        "http://127.0.0.1:x@example.invalid/r",
+        "http://localhost@example.invalid/r",
+        "http://127.0.0.1.example.invalid/r",
+        "http://localhost.example.invalid:80/r",
+        "http://example.invalid/r",
+    ] {
+        let run = sandbox.run(&script, base, &["--yes"], &sandbox.default_path());
+        assert!(!run.status, "{base}: it should have refused:\n{}", run.text);
+        assert!(
+            run.text.contains("refusing to download"),
+            "{base}:\n{}",
+            run.text
+        );
+        assert!(
+            !marker.exists(),
+            "{base}: curl was called: {}",
+            fs::read_to_string(&marker).unwrap_or_default()
+        );
+        assert!(!sandbox.placed());
+    }
+}
+
+#[test]
+fn plain_http_follows_no_redirect_to_another_host() {
+    let sandbox = Sandbox::new();
+    let other = Server::release(&[]);
+    let mut routes = HashMap::new();
+    for name in ["SHA256SUMS", "SHA256SUMS.minisig", ASSET] {
+        let to = format!("http://localhost:{}/r/{name}", other.port);
+        let raw = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        routes.insert(format!("/r/{name}"), raw.into_bytes());
+    }
+    let first = Server::start(routes);
+    let script = sandbox.script(&test_key());
+    let run = sandbox.run(&script, &first.base(), &["--yes"], &sandbox.default_path());
+    assert!(!run.status, "it should have refused:\n{}", run.text);
+    assert!(!first.hits().is_empty(), "{}", run.text);
+    assert!(
+        other.hits().is_empty(),
+        "the redirect was followed: {:?}\n{}",
+        other.hits(),
+        run.text
+    );
+    assert!(!sandbox.placed());
 }
 
 #[test]
