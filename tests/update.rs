@@ -382,9 +382,14 @@ fn the_command_refuses_without_a_release_key_and_goes_nowhere() {
     );
     let exe = env!("CARGO_BIN_EXE_chaos");
     let before = fs::read(exe).unwrap();
+    // A home of its own, so the real settings are never read.
+    let home = tempfile::tempdir().unwrap();
     for args in [&["self-update"][..], &["self-update", "--check"][..]] {
         let output = Command::new(exe)
             .args(args)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .current_dir(home.path())
             .env("CHAOS_RELEASE_URL", &base)
             .output()
             .unwrap();
@@ -400,4 +405,40 @@ fn the_command_refuses_without_a_release_key_and_goes_nowhere() {
         other => panic!("something connected: {other:?}"),
     }
     assert_eq!(fs::read(exe).unwrap(), before);
+}
+
+/// A settings file that cannot be read does not stop the update that may fix it: self-update
+/// gets as far as the release key, and still goes nowhere.
+#[test]
+fn the_command_runs_with_a_settings_file_that_cannot_be_read() {
+    if chaos::release::RELEASE_KEY.is_some() {
+        eprintln!("skipped: this build has a release key");
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!(
+        "http://127.0.0.1:{}/r",
+        listener.local_addr().unwrap().port()
+    );
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".config");
+    fs::create_dir_all(config.join("chaos")).unwrap();
+    fs::write(config.join("chaos/config.toml"), "this is [[ not toml\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_chaos"))
+        .args(["self-update", "--check"])
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", &config)
+        .current_dir(home.path())
+        .env("CHAOS_RELEASE_URL", &base)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("release/minisign.pub"), "{stderr}");
+    assert!(!stderr.contains("config.toml"), "{stderr}");
+    match listener.accept() {
+        Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+        other => panic!("something connected: {other:?}"),
+    }
 }

@@ -226,10 +226,12 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     match runtime {
         Ok(runtime) => {
             let code = runtime.block_on(async {
-                // These two work also when the settings file cannot be read.
+                // These work also when the settings file cannot be read, so that an update
+                // that may fix it is never blocked by it.
                 match &cli.command {
                     Command::Setup(args) => return run_setup(args),
                     Command::Uninstall(args) => return run_uninstall(args),
+                    Command::SelfUpdate(args) => return run_self_update(args),
                     _ => {}
                 }
                 let mut user = match user_settings() {
@@ -248,8 +250,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     Command::Triage(args) => run_triage(args, &user).await,
                     Command::Mcp => run_mcp(user).await,
                     Command::Check(args) => run_check(&args, &user),
-                    Command::SelfUpdate(args) => run_self_update(&args),
-                    Command::Setup(_) | Command::Uninstall(_) => ExitCode::SUCCESS,
+                    Command::Setup(_) | Command::Uninstall(_) | Command::SelfUpdate(_) => {
+                        ExitCode::SUCCESS
+                    }
                 }
             });
             // A blocked read of stdin must not hold the process up once it is done.
