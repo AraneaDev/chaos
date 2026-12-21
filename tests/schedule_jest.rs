@@ -80,7 +80,8 @@ impl World {
     fn command(&self) -> std::process::Command {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_chaos"));
         command
-            .args(["audit", "src/price.ts", "--json"])
+            // Every test here is about what happens while the tests run.
+            .args(["audit", "src/price.ts", "--json", "--fresh"])
             .current_dir(&self.repo)
             .env("XDG_CONFIG_HOME", self.base.join("cfg"))
             .env("XDG_CACHE_HOME", self.base.join(".cache"));

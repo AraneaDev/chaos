@@ -205,12 +205,26 @@ fn processes_in(base: &Path) -> Vec<String> {
     text.lines().filter(of_base).map(str::to_string).collect()
 }
 
-/// Runs the program as a person would.
+/// Runs the program as a person would. An audit tests everything again, since these tests are
+/// about what happens while the tests run: those about reuse use `chaos_reusing`.
 fn chaos(world: &World, args: &[&str]) -> (i32, String, String) {
     chaos_with(world, args, |_| {})
 }
 
 fn chaos_with(
+    world: &World,
+    args: &[&str],
+    change: impl FnOnce(&mut std::process::Command),
+) -> (i32, String, String) {
+    match args {
+        ["audit", rest @ ..] if !rest.contains(&"--list") => {
+            chaos_reusing(world, &[&["audit", "--fresh"], rest].concat(), change)
+        }
+        _ => chaos_reusing(world, args, change),
+    }
+}
+
+fn chaos_reusing(
     world: &World,
     args: &[&str],
     change: impl FnOnce(&mut std::process::Command),
@@ -950,6 +964,26 @@ async fn every_note_and_the_message_of_vitest_reach_the_user() {
     assert_eq!(code, 0, "{err}");
     let json: Value = serde_json::from_str(&out).unwrap();
     for notes in [text, json["notes"].to_string()] {
+        assert!(notes.contains("while collecting"), "{notes}");
+        assert!(notes.contains("gone.test.ts"), "{notes}");
+    }
+    // An audit that reuses those results still warns, and names the run the warning is from.
+    let run = json["run"].as_str().unwrap();
+    let (code, text, err) =
+        chaos_reusing(&world, &["audit", "src/price.ts", "--lines", "5"], |_| {});
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = chaos_reusing(&world, &args, |_| {});
+    assert_eq!(code, 0, "{err}");
+    let again: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        again["reused"],
+        json["killed"].as_u64().unwrap()
+            + json["survived"].as_u64().unwrap()
+            + json["not_reached"].as_u64().unwrap(),
+        "{again}"
+    );
+    for notes in [text, again["notes"].to_string()] {
+        assert!(notes.contains(&format!("From run {run}: ")), "{notes}");
         assert!(notes.contains("while collecting"), "{notes}");
         assert!(notes.contains("gone.test.ts"), "{notes}");
     }
@@ -1954,11 +1988,13 @@ async fn a_config_above_is_not_turned_down_for_a_mutant_that_is_not_tested() {
     let world = World::new(4, &files).await;
     let file = "packages/core/src/price.ts";
     let why = "not reach all of the same code there";
+    // The second may not reuse what the first missed: that ran without the tests of the config
+    // above, which the second runs.
     for (args, is_turned_down) in [
         (vec!["audit", file, "--json"], true),
         (vec!["audit", file, "--lines", "1", "--json"], false),
     ] {
-        let (code, out, err) = chaos(&world, &args);
+        let (code, out, err) = chaos_reusing(&world, &args, |_| {});
         assert_eq!(code, 0, "{err}");
         let json: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
