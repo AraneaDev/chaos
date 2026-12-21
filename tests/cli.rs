@@ -2667,6 +2667,8 @@ fn a_file_changed_during_the_audit_is_not_reused() {
     let first = reusing(&project, &["price.py"], &[]);
     let saved = saved_run(&project, first["run"].as_str().unwrap());
     assert_eq!(saved["fingerprint"], serde_json::Value::Null, "{saved}");
+    let why = "This run is not saved for reuse: the project changed while the tests ran.";
+    assert!(first["notes"].to_string().contains(why), "{first}");
     let ran = tests_ran(&project);
     let again = reusing(&project, &["price.py"], &[]);
     assert!(tests_ran(&project) > ran, "{again}");
@@ -2866,6 +2868,28 @@ fn a_reused_report_still_says_that_no_test_loads_the_file() {
     let (code, out, err) = run_reusing(&project, &["audit", "tax.py"]);
     assert_eq!(code, 0, "{err}");
     assert!(!out.contains("Nothing was caught"), "{out}");
+}
+
+/// Without a fingerprint nothing is reused or saved for reuse, and the report says why.
+#[test]
+fn a_project_without_a_fingerprint_says_why_it_reuses_nothing() {
+    let project = Project::priced();
+    let outside = project.base().join("elsewhere");
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, project.repo.join("data")).unwrap();
+    for _ in 0..2 {
+        let report = reusing(&project, &["price.py"], &[]);
+        assert_eq!(reused(&report), 0, "{report}");
+        let notes = report["notes"].to_string();
+        assert!(
+            notes.contains("Results are not reused or saved for reuse"),
+            "{notes}"
+        );
+        assert!(
+            notes.contains("links to a folder outside the project"),
+            "{notes}"
+        );
+    }
 }
 
 #[test]

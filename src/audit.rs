@@ -674,8 +674,21 @@ impl Job<'_> {
                 let (project, settings, runner) =
                     (project.clone(), settings.clone(), runner.clone());
                 let source = read.source.clone();
-                blocking(move || fingerprint_of(&project, &settings, runner.as_ref(), &source))
-                    .await?
+                let taken =
+                    blocking(move || fingerprint_of(&project, &settings, runner.as_ref(), &source))
+                        .await?;
+                match taken {
+                    Ok(print) => Some(print),
+                    Err(why) => {
+                        notes.push(match reuse {
+                            Reuse::Yes => {
+                                format!("Results are not reused or saved for reuse: {why}.")
+                            }
+                            _ => format!("This run is not saved for reuse: {why}."),
+                        });
+                        None
+                    }
+                }
             }
         };
         let earlier = match &print {
@@ -771,7 +784,18 @@ impl Job<'_> {
                         let after = blocking(move || {
                             fingerprint_of(&project, &settings, runner.as_ref(), &source)
                         });
-                        after.await?.filter(|after| *after == before)
+                        let why = match after.await? {
+                            Ok(after) if after == before => None,
+                            Ok(_) => Some("the project changed while the tests ran".to_string()),
+                            Err(why) => Some(why),
+                        };
+                        match why {
+                            None => Some(before),
+                            Some(why) => {
+                                notes.push(format!("This run is not saved for reuse: {why}."));
+                                None
+                            }
+                        }
                     }
                     None => None,
                 };
@@ -796,20 +820,26 @@ impl Job<'_> {
 }
 
 /// The fingerprint of the project, when the file is still the one that was read: else the
-/// mutants are of another file than the one in the fingerprint.
+/// mutants are of another file than the one in the fingerprint. The error is why not, as the end
+/// of a sentence.
 fn fingerprint_of(
     project: &Project,
     settings: &Settings,
     runner: Option<&Runner>,
     source: &str,
-) -> Option<String> {
+) -> Result<String, String> {
     let print = fingerprint(project, settings, runner)?;
-    let bytes = std::fs::read(&project.file).ok()?;
-    let now = match Language::of(&project.file)? {
-        Language::Python => decode_source(&bytes).ok()?,
-        Language::TypeScript => String::from_utf8(bytes).ok()?,
+    let changed = || format!("{} changed while Chaos read it", project.file.display());
+    let bytes = std::fs::read(&project.file).map_err(|_| changed())?;
+    let now = match Language::of(&project.file) {
+        Some(Language::Python) => decode_source(&bytes).ok(),
+        Some(Language::TypeScript) => String::from_utf8(bytes).ok(),
+        None => None,
     };
-    (now == source).then_some(print)
+    match now {
+        Some(now) if now == source => Ok(print),
+        _ => Err(changed()),
+    }
 }
 
 /// What earlier runs with this fingerprint measured, by the number each mutant has now.

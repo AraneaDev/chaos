@@ -72,15 +72,29 @@ for path in sys.path:
     print(path)
 ";
 
-/// Of the project as an audit sees it now. `None` when it cannot be taken, and then nothing is
-/// reused: the copy is over 2 GB, a file cannot be read, or the tests can load code that is not in
-/// the copy and not installed with a version.
+/// Of the project as an audit sees it now. The error says why it cannot be taken, as the end of
+/// a sentence, and then nothing is reused: the copy is over 2 GB, a file cannot be read, or the
+/// tests can load code that is not in the copy and not installed with a version.
 pub fn fingerprint(
     project: &Project,
     settings: &Settings,
     runner: Option<&Runner>,
-) -> Option<String> {
+) -> Result<String, String> {
     let mut print = Print::new();
+    let taken = take(&mut print, project, settings, runner);
+    match taken {
+        Some(()) => Ok(print.finish()),
+        None => Err((print.why.take())
+            .unwrap_or_else(|| "Chaos could not see all that the tests can use".to_string())),
+    }
+}
+
+fn take(
+    print: &mut Print,
+    project: &Project,
+    settings: &Settings,
+    runner: Option<&Runner>,
+) -> Option<()> {
     print.part("chaos");
     print.field(own_program()?);
     print.part("settings");
@@ -100,7 +114,7 @@ pub fn fingerprint(
     }
     print.part("environment");
     print.environment(std::env::vars_os());
-    Some(print.finish())
+    Some(())
 }
 
 /// A result that an earlier run measured, with that run.
@@ -179,13 +193,22 @@ fn own_program() -> Option<&'static [u8]> {
 
 struct Print {
     hash: Sha256,
+    /// Why there is no fingerprint, where that is known: the end of a sentence.
+    why: Option<String>,
 }
 
 impl Print {
     fn new() -> Print {
         Print {
             hash: Sha256::new(),
+            why: None,
         }
+    }
+
+    /// Gives up, for this reason. The first reason is the one that counts.
+    fn cannot(&mut self, why: String) -> Option<()> {
+        self.why.get_or_insert(why);
+        None
     }
 
     /// With its length, so that no two lists of fields give the same bytes.
@@ -207,11 +230,17 @@ impl Print {
     /// The bytes of a regular file, counted into `total`. `None` when it cannot be read or the
     /// total is over the limit.
     fn content(&mut self, path: &Path, total: &mut u64) -> Option<()> {
-        let mut file = fs::File::open(path).ok()?;
-        let meta = file.metadata().ok()?;
+        let unreadable = || format!("{} cannot be read", path.display());
+        let Ok(mut file) = fs::File::open(path) else {
+            return self.cannot(unreadable());
+        };
+        let Ok(meta) = file.metadata() else {
+            return self.cannot(unreadable());
+        };
         *total += meta.len();
         if *total > MOST_BYTES {
-            return None;
+            let most = MOST_BYTES >> 30;
+            return self.cannot(format!("what the tests can read is over {most} GB"));
         }
         self.field(b"content");
         let mut buffer = vec![0u8; 64 * 1024];
@@ -333,7 +362,12 @@ impl Print {
             self.field(text.as_os_str().as_bytes());
             let real = path.canonicalize().ok()?;
             if !real.starts_with(copy_root) && !installed(&real) {
-                return None;
+                return self.cannot(format!(
+                    "the Node package {} lies outside the project, at {}, without a version \
+                     that says when its code changes",
+                    path.display(),
+                    real.display()
+                ));
             }
         }
         let manifest = path.join("package.json");
@@ -408,7 +442,13 @@ impl Print {
                     self.packages(&folder, copy_root)?;
                 }
                 Place::Seen => {}
-                Place::Unseen => return None,
+                Place::Unseen => {
+                    return self.cannot(format!(
+                        "Python loads code from {}, which lies outside the project and is no \
+                         installed package with a version",
+                        folder.display()
+                    ));
+                }
             }
         }
         Some(())
@@ -425,7 +465,10 @@ impl Print {
                 self.content(&path, &mut 0)?;
             }
             if text.ends_with(b".dist-info") && !editable_inside(&path, copy_root) {
-                return None;
+                return self.cannot(format!(
+                    "{} is an editable install of code outside the project",
+                    path.display()
+                ));
             }
         }
         Some(())
@@ -597,7 +640,11 @@ impl Walk<'_> {
             return Some(());
         }
         if real.is_dir() {
-            return None;
+            return print.cannot(format!(
+                "{} links to a folder outside the project, {}",
+                link.display(),
+                real.display()
+            ));
         }
         if real.is_file() {
             return print.content(&real, total);
