@@ -4,17 +4,56 @@ Chaos is a mutation testing tool for Python, TypeScript and JavaScript, written 
 
 It audits one file at a time, also when `chaos triage` goes through several, and runs the tests in a copy. The only file it writes in your project is `.chaos/ignored.json`, through a temporary file beside it, and only through `chaos ignore`.
 
-## Build
+## Install
 
-You need the Rust version in `rust-toolchain.toml`.
+```text
+curl -fsSL https://github.com/AraneaDev/chaos/releases/latest/download/install.sh | sh
+```
+
+That runs a script you have not read. I recommend downloading it first and reading it: it is one POSIX shell file of about 450 lines.
+
+```text
+curl -fsSLO https://github.com/AraneaDev/chaos/releases/latest/download/install.sh
+less install.sh
+sh install.sh
+```
+
+The installer never asks for root. It downloads the binary for your machine with `SHA256SUMS` and `SHA256SUMS.minisig`, and puts it in `~/.local/bin` only when the signature and the checksum both hold (see [The release key](#the-release-key)). Checking needs `minisign` or OpenSSL 3 on your path. Then it runs `chaos check` and hands over to `chaos setup`, which asks on your terminal before each change. Without a terminal and without `--yes`, setup changes nothing, and the installer prints the command to run it later.
+
+| Option | Meaning |
+|---|---|
+| `--dir DIR` | Install into `DIR` instead of `~/.local/bin` |
+| `--version vX.Y.Z` | Install that release instead of the newest |
+| `--yes` | Answer yes to every setup step |
+| `--code-folder DIR` | The folder that holds your code, for setup's settings step |
+| `--from-source` | Build Chaos with cargo instead of downloading the binary |
+| `--source URL` | With `--from-source`: the git repository or local folder to build, instead of `https://github.com/AraneaDev/chaos` |
+
+With `curl | sh`, options go after `sh -s --`, as in `sh -s -- --dir ~/bin`.
+
+Chaos supports Linux and macOS, Python 3.11 to 3.15 with pytest 9, and TypeScript and JavaScript with vitest 4 or 5 or jest 30 on Node 22 or newer. Other versions are refused with a message. There are binaries for Linux on x86-64 and ARM and for macOS on Apple and Intel chips; on any other machine, build from source. I have never run it on a real Mac yet.
+
+### From source
+
+`--from-source` needs git and the Rust version in `rust-toolchain.toml`. To build a checkout yourself:
 
 ```text
 cargo build --release
 ```
 
-The binary is `target/release/chaos`. The examples below type `chaos`, so put it on your path, for example with `cargo install --locked --path .`. An MCP client starts it by that name too, unless you give it the full path.
+The binary is `target/release/chaos`. Put it on your path, for example with `cargo install --locked --path .`, and run `chaos setup`. A build has the release key only when `release/minisign.pub` is in the checkout. Without it, `chaos self-update` refuses to run, so update by building again.
 
-Chaos supports Linux and macOS, Python 3.11 to 3.15 with pytest 9, and TypeScript and JavaScript with vitest 4 or 5 or jest 30 on Node 22 or newer. Other versions are refused with a message. I have never run it on a real Mac yet.
+### The release key
+
+I sign every release on my own machine, with a key that never goes to GitHub. GitHub builds the binaries but cannot sign them. The public half is `release/minisign.pub`, and the same key is in the `install.sh` of each release and built into each binary.
+
+So a binary or `SHA256SUMS` that was changed after I signed it, on GitHub, on a mirror or on the way to you, is refused, and so is a signature by any other key. The version comes from the signed comment, so an old release cannot be passed off as a new one, and `chaos self-update` only ever takes a newer one.
+
+What the key does not protect against:
+
+- A machine of mine that is broken into. Whoever has the key can sign anything, and Chaos accepts it.
+- A first `install.sh` that is not mine. It comes from the same release as the binary, and the key it checks with is in the script itself. Compare its `RELEASE_KEY` line with `release/minisign.pub` in the repository before you run it. From then on the key built into the binary checks every update.
+- A build from source. It checks no signature: you trust the repository and the crates that cargo downloads.
 
 ## What this machine supports
 
@@ -50,6 +89,16 @@ Every client is given the full path of the binary that runs setup, with links fo
 
 What setup did is recorded in `installed.json` next to the settings file, as soon as each step is done. Running setup again does not add a second entry. A record from a newer Chaos, or one that cannot be read, stops setup and uninstall with the reason, and is never overwritten.
 
+## Updating
+
+```text
+chaos self-update [--check]
+```
+
+Chaos never goes online by itself. `chaos self-update` is the one command that does, and only when you run it. It fetches `SHA256SUMS` and its minisign signature from the newest release on GitHub, checks the signature against [the release key](#the-release-key) built into Chaos, and reads the version from the signed comment. Only when that version is newer than yours does it download the binary for your machine, check it against the signed checksum, write it next to the old one and rename it into place. An older or equal release changes nothing, and so does any failed check: the old binary stays as it was. A `chaos mcp` that is running keeps the old binary until it is started again.
+
+`--check` only says whether there is a newer release. A binary that a package manager installed (in `/usr/bin`, a Homebrew folder, the Nix store or a snap) is left alone: update it with that package manager. `CHAOS_RELEASE_URL` points Chaos at another folder of release files, such as a mirror. It has to be https, or http on this machine only. A build without `release/minisign.pub` has no release key, and refuses to update at all.
+
 ## Uninstalling
 
 ```text
@@ -64,16 +113,6 @@ chaos uninstall [--yes]
 - The binary goes last, and only when no step is left to undo, the record names it, it is still a file in that place, and no package manager owns its folder. While a step is left, because you said no or its command failed, the binary stays so that a next `chaos uninstall` can finish. A step for Claude Code stays too when `claude` is not on your path.
 
 An entry that was changed by hand since, or a file that is no longer valid JSON, is left, and the answer says which and why. Without a record, uninstall removes only the entries that still match what setup writes for this binary, and leaves your settings, the plugin and the binary, with the command for each. A step you say no to stays in the record, for the next `chaos uninstall`.
-
-## Updating
-
-```text
-chaos self-update [--check]
-```
-
-Chaos never goes online by itself. `chaos self-update` is the one command that does, and only when you run it. It fetches `SHA256SUMS` and its minisign signature from the newest release on GitHub, checks the signature against the release key built into Chaos, and reads the version from the signed comment. Only when that version is newer than yours does it download the binary for your machine, check it against the signed checksum, write it next to the old one and rename it into place. An older or equal release changes nothing, and so does any failed check: the old binary stays as it was. A `chaos mcp` that is running keeps the old binary until it is started again.
-
-`--check` only says whether there is a newer release. A binary that a package manager installed (in `/usr/bin`, a Homebrew folder, the Nix store or a snap) is left alone: update it with that package manager. `CHAOS_RELEASE_URL` points Chaos at another folder of release files, such as a mirror. It has to be https, or http on this machine only. A build without `release/minisign.pub` has no release key, and refuses to update at all.
 
 ## Use
 
@@ -286,7 +325,7 @@ Everything about tax.py: chaos audit tax.py. After adding tests: verify 2d49f4
 
 ## MCP server
 
-`chaos mcp` offers the four commands and `check` as MCP tools over stdin and stdout, so an AI agent can run the same loop. Add it to your client like any other stdio server. In Claude Code:
+`chaos mcp` offers the four commands and `check` as MCP tools over stdin and stdout, so an AI agent can run the same loop. `chaos setup` adds it to the clients it finds. To add it yourself, give the full path of the binary, or `chaos` when it is on the path your client runs with. In Claude Code:
 
 ```text
 claude mcp add chaos -- chaos mcp
@@ -344,8 +383,11 @@ The skill teaches an agent the loop of the tools: `triage` to find the weakest f
 | `chaos/sandboxes` in the same cache folder | The copies of the project in which the tests run, deleted at the end of each audit, or at the next audit after one was killed | every audit and `verify` |
 | `chaos/locks` in the same cache folder | One empty lock file for each project, so that two `chaos ignore` at once do not overwrite each other | `chaos ignore` |
 | `.chaos/.ignored.json.new` in the project folder | The new `ignored.json` for a moment, until it replaces the old one | `chaos ignore` |
+| `chaos` in `~/.local/bin`, or the folder you chose | The binary | `install.sh`, `chaos self-update` |
+| `installed.json` next to your settings file | What setup did, so uninstall can undo it | `chaos setup`, `chaos uninstall` |
+| The client configurations and your settings file, with a `.bak` of each beside it | The entries described in [Setting up](#setting-up) | `chaos setup`, `chaos uninstall` |
 
-Nothing else is written. Deleting `chaos/runs` loses the runs, so `verify` and `ignore` no longer know their ids, and the next audit tests everything again.
+Nothing else is written, apart from what the Claude Code commands of setup write themselves. Deleting `chaos/runs` loses the runs, so `verify` and `ignore` no longer know their ids, and the next audit tests everything again.
 
 ## Settings
 
