@@ -2780,6 +2780,33 @@ fn triage_puts_the_weakest_file_first() {
     assert!(out.contains("still missed"), "{out}");
 }
 
+/// A row tells how many of its results an earlier audit measured, in the text and the JSON.
+#[test]
+fn a_second_triage_tells_what_it_reused() {
+    let project = Project::priced();
+    project.write("tax.py", TAX);
+    let triage = |args: &[&str]| run_reusing(&project, &[&["triage"], args].concat());
+    let (code, _, err) = triage(&["."]);
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = triage(&[".", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let price = row(&report, "price.py");
+    let measured = ["survived", "not_reached"]
+        .iter()
+        .map(|key| price[key].as_u64().unwrap())
+        .sum::<u64>();
+    let reused = price["reused"].as_u64().unwrap();
+    assert!(reused >= measured && reused > 0, "{report}");
+    let (code, out, err) = triage(&["."]);
+    assert_eq!(code, 0, "{err}");
+    let line = out
+        .lines()
+        .find(|line| line.starts_with("price.py"))
+        .unwrap();
+    assert!(line.contains(&format!("   {reused} reused")), "{out}");
+}
+
 #[test]
 fn one_broken_file_does_not_stop_the_rest() {
     let project = Project::priced();

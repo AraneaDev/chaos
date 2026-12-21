@@ -198,7 +198,7 @@ After adding tests: verify 4725f3
 
 ### `chaos triage`
 
-`chaos triage src` audits the source files below `src`, one after another, and lists them weakest first: the lowest score first, and with equal scores the file with the most changes missed. A file that no test loads scores 0, so it stands among the first. Files without a score stand last. Each file gets the same audit as `chaos audit` would give it, with its own run, so `verify` and `ignore` work with the run of each row. On a project with that `price.py`, a `tax.py` that no test uses and a `broken.py` with a syntax error:
+`chaos triage src` audits the source files below `src`, one after another, and lists them weakest first: the lowest score first, and with equal scores the file with the most changes missed. A file that no test loads scores 0, so it stands among the first. Files without a score stand last. Each file gets the same audit as `chaos audit` would give it, with its own run, so `verify` and `ignore` work with the run of each row. A row that uses results of an earlier audit says how many, as `N reused`, and the JSON has them in `reused`. On a project with that `price.py`, a `tax.py` that no test uses and a `broken.py` with a syntax error:
 
 ```text
 $ chaos triage .

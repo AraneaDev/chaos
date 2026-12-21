@@ -209,6 +209,9 @@ impl TriageReport {
             if row.ignored > 0 {
                 let _ = write!(out, "   {} ignored", row.ignored);
             }
+            if row.reused > 0 {
+                let _ = write!(out, "   {} reused", row.reused);
+            }
             if let Some(run) = &row.run {
                 let _ = write!(out, "   run {run}");
             }
@@ -255,6 +258,8 @@ pub struct TriageRow {
     pub survived: usize,
     pub not_reached: usize,
     pub ignored: usize,
+    /// Results that an earlier audit of the same code and tests measured.
+    pub reused: usize,
     /// The audit stopped before every result was in.
     pub partial: bool,
     /// The worst place with survivors.
@@ -513,6 +518,7 @@ fn row_of(name: &str, report: &Report) -> TriageRow {
         survived: report.survived,
         not_reached: report.not_reached,
         ignored: report.not_scored.ignored,
+        reused: report.reused,
         partial: report.partial,
         worst: report.survivors.first().cloned(),
     }
