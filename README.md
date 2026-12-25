@@ -509,11 +509,11 @@ Chaos cannot audit PHP yet. `chaos audit <file> --list` shows the changes that i
 | `condition` | Every test, comparison, `instanceof` and `&&`, `\|\|`, `and`, `or` or `xor` into `true` and `false`, and so do `array_any` and `array_all`. The test of a loop only becomes `false`. `$a ?: $b` into `$a` and into `$b`. |
 | `boolean`, `number` | As for Python, and `1.0` into `0.0` and back. |
 | `sign` | Each of `-$a`, `+$a` and `~$a` into the other two and into `$a`. A number that a function gives back is negated. |
-| `return` | A returned value into `null` when the type of the function allows that or when there is none, else into `0`, `0.0`, `''`, `false` or `[]`. A function that can only give back an object or never comes back gets no such change. A `return` that has other code after it also goes away. What a returned call does besides giving back a value still happens. |
+| `return` | A returned value into `null` when the type of the function allows that or when there is none, else into `0`, `0.0`, `''`, `false` or `[]`. A function that can only give back an object or never comes back gets no such change. A `return` also goes away where other code can run after it, as in a loop. What a returned call does besides giving back a value still happens. |
 | `call` | A statement that is only a call or a `throw` goes away. A `throw` or `clone` elsewhere becomes what stands behind it. |
 | `block` | The body of a function, method or closure becomes `{}` when its type allows that. |
 | `loop` | `foreach` goes over `[]`, and `break` and `continue` into each other in a loop. |
-| `branch` | A `case` and a `finally` lose their statements. A `case` that shares its statements with another one never matches. |
+| `branch` | A `case` and a `finally` lose their statements. What is in a `finally` also runs only when the `try` ends by itself. A `case` that shares its statements with another one never matches. |
 | `exception` | A `catch` throws again what it caught, when its `try` has several. One with several types leaves each of them out. |
 | `match` | A condition of an arm never matches, and the `default` arm throws an `\UnhandledMatchError`. |
 | `collection` | An array into `[]` and into its first item only, and without its first and without its last one. `...$a` in an array goes away, becomes `$a`, or gives only its first item. `$a . $b` into `$a`, `$b` and `$b . $a`. `yield $k => $v` into `yield $v`. `=>` becomes `>` in a `yield`, and in an array when a property or a method is on one side of it. A variable that a function of type `array` gives back keeps only its first item. |

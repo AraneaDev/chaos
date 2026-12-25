@@ -63,11 +63,25 @@ impl<'t> Finder<'t> {
         }
     }
 
-    /// Walks the body of a loop or a switch.
+    /// Walks the body of a loop or a switch. A loop can always have another round.
     pub(super) fn inside(&mut self, what: Around, walk: impl FnOnce(&mut Self)) {
-        self.around.push(what);
+        let after = self.goes_on;
+        self.around.push((what, after));
+        self.goes_on |= what == Around::Loop;
         walk(self);
+        self.goes_on = after;
         self.around.pop();
+    }
+
+    /// What a `break` or a `continue` is about, with whether something runs behind that.
+    pub(super) fn jumps_to(&self, level: Option<&Expression<'_>>) -> Option<(Around, bool)> {
+        let levels = match level.map(Expression::unparenthesized) {
+            None => 1,
+            Some(Expression::Literal(Literal::Integer(number))) => number.value.unwrap_or(1).max(1),
+            Some(_) => return None,
+        };
+        let index = (self.around.len()).checked_sub(usize::try_from(levels).ok()?)?;
+        Some(self.around[index])
     }
 
     /// `foreach` over nothing. Says whether it goes by reference, so that the value has to stay
@@ -95,16 +109,7 @@ impl<'t> Finder<'t> {
         level: Option<&Expression<'_>>,
         to: &str,
     ) {
-        let levels = match level.map(Expression::unparenthesized) {
-            None => 1,
-            Some(Expression::Literal(Literal::Integer(number))) => number.value.unwrap_or(1).max(1),
-            Some(_) => return,
-        };
-        let target = usize::try_from(levels)
-            .ok()
-            .and_then(|levels| self.around.len().checked_sub(levels))
-            .map(|index| self.around[index]);
-        if target != Some(Around::Loop) {
+        if !matches!(self.jumps_to(level), Some((Around::Loop, _))) {
             return;
         }
         let word = span_of(&word);
@@ -131,8 +136,20 @@ impl<'t> Finder<'t> {
                 ("!$chaosSubject".to_string(), Place::CaseLabel { subject })
             }
         };
+        // Without a `break` a case goes on with the next one.
+        let goes_on: Vec<bool> = {
+            let after = self.goes_on;
+            self.around.push((Around::Switch, after));
+            let mut goes_on = vec![after; cases.len()];
+            for index in (1..cases.len()).rev() {
+                goes_on[index - 1] = (cases[index].statements().iter().rev())
+                    .fold(goes_on[index], |on, inner| self.does_something(inner, on));
+            }
+            self.around.pop();
+            goes_on
+        };
         let mut shares = false;
-        for case in cases {
+        for (case, goes_on) in cases.iter().zip(goes_on) {
             // One of several names of the same code.
             let is_empty = case.statements().is_empty();
             if let Some(value) = case.expression()
@@ -145,9 +162,12 @@ impl<'t> Finder<'t> {
             if let SwitchCase::Expression(case) = case {
                 self.expression(case.expression);
             }
-            self.inside(Around::Switch, |this| match case {
-                SwitchCase::Expression(case) => this.statements(case.statements.nodes),
-                SwitchCase::Default(case) => this.statements(case.statements.nodes),
+            self.inside(Around::Switch, |this| {
+                this.goes_on = goes_on;
+                match case {
+                    SwitchCase::Expression(case) => this.statements(case.statements.nodes),
+                    SwitchCase::Default(case) => this.statements(case.statements.nodes),
+                }
             });
         }
     }
@@ -241,7 +261,10 @@ impl<'t> Finder<'t> {
                 let statement = span_of(&last.block);
                 self.emptied(Mutator::Branch, &last.block, Place::Statement { statement });
             }
+            // The end of a `finally` goes on with what the `try` was at, such as an exception.
+            let after = std::mem::replace(&mut self.goes_on, true);
             self.statements(last.block.statements.nodes);
+            self.goes_on = after;
         }
     }
 

@@ -40,17 +40,20 @@ impl<'t> Finder<'t> {
     // Statements.
 
     pub(super) fn statements(&mut self, all: &'t [Statement<'t>]) {
-        for statement in all {
+        let after = self.goes_on;
+        // What runs after each of them, from the last one back.
+        let mut goes_on = vec![after; all.len()];
+        for index in (1..all.len()).rev() {
+            goes_on[index - 1] = self.does_something(&all[index], goes_on[index]);
+        }
+        for (statement, goes_on) in all.iter().zip(goes_on) {
+            self.goes_on = goes_on;
             self.statement(statement);
         }
+        self.goes_on = after;
     }
 
     pub(super) fn statement(&mut self, it: &'t Statement<'t>) {
-        if let Some(running) = self.running.last_mut()
-            && !it.is_noop()
-        {
-            running.last = span_of(it).start;
-        }
         match it {
             Statement::Namespace(node) => self.statements(node.statements().nodes),
             Statement::Class(node) => {

@@ -57,9 +57,15 @@ pub(super) struct Running<'t> {
     pub by_reference: bool,
     /// Whether it gives back a generator, whose type says nothing about its `return`.
     pub yields: bool,
-    /// Where its last statement so far starts.
-    pub last: usize,
-    given: Vec<(Option<&'t Expression<'t>>, Option<Span>)>,
+    given: Vec<Given<'t>>,
+}
+
+/// A `return` with its value, if it has one. An arrow function has a value and no statement.
+struct Given<'t> {
+    value: Option<&'t Expression<'t>>,
+    statement: Option<Span>,
+    /// Whether something can run after it when it is not there.
+    goes_on: bool,
 }
 
 impl<'t> Running<'t> {
@@ -68,18 +74,49 @@ impl<'t> Running<'t> {
             returns,
             by_reference,
             yields: false,
-            last: 0,
             given: Vec::new(),
         }
     }
 }
 
 impl<'t> Finder<'t> {
+    /// Whether something runs once this statement is reached, when `goes_on` says that about what
+    /// is behind it. Without a `return` in front of it, the code can come here.
+    pub(super) fn does_something(&self, statement: &Statement<'_>, goes_on: bool) -> bool {
+        match statement {
+            Statement::Block(block) => (block.statements.iter().rev())
+                .fold(goes_on, |goes_on, inner| {
+                    self.does_something(inner, goes_on)
+                }),
+            // The same as the end of the function.
+            Statement::Return(node) => (node.value).is_some_and(|value| {
+                !matches!(
+                    value.unparenthesized(),
+                    Expression::Literal(Literal::Null(_))
+                )
+            }),
+            // A `break` goes to what is behind its loop or `switch`, and so does a `continue` in a
+            // `switch`. In a loop that goes to the next round.
+            Statement::Break(node) => self.jumps_to(node.level).is_none_or(|(_, after)| after),
+            Statement::Continue(node) => match self.jumps_to(node.level) {
+                Some((Around::Switch, after)) => after,
+                _ => true,
+            },
+            Statement::Label(_) | Statement::OpeningTag(_) | Statement::ClosingTag(_) => goes_on,
+            other => !other.is_noop() || goes_on,
+        }
+    }
+
     /// Keeps a `return` for the end of its function. An arrow function gives back a value without
     /// a statement.
     pub(super) fn returns(&mut self, value: Option<&'t Expression<'t>>, statement: Option<Span>) {
+        let goes_on = self.goes_on;
         if let Some(running) = self.running.last_mut() {
-            running.given.push((value, statement));
+            running.given.push(Given {
+                value,
+                statement,
+                goes_on,
+            });
         } else if let Some(value) = value {
             // A file gives back a value to whoever includes it.
             self.instead_of(value, "null", Place::Expression);
@@ -93,7 +130,10 @@ impl<'t> Finder<'t> {
         } else {
             running.returns
         };
-        for (value, statement) in running.given {
+        for given in running.given {
+            let Given {
+                value, statement, ..
+            } = given;
             // Nothing can stand around a value that has to stay a reference.
             let place = match statement {
                 Some(statement) if running.by_reference => Place::Statement { statement },
@@ -104,7 +144,7 @@ impl<'t> Finder<'t> {
             }
             // Without it the function goes on, and at its end that would be the same as `null`.
             if let Some(statement) = statement
-                && statement.start < running.last
+                && given.goes_on
             {
                 let place = Place::Statement { statement };
                 self.emit_at(Mutator::Return, statement, ";".to_string(), place);
@@ -235,6 +275,8 @@ mod tests {
             "$x = fn (): int => $a;",
             "class A { public int $b { get { return $a; } } }",
             "class A { public int $b { get => $a; } }",
+            // The value goes into the property.
+            "class A { public int $b { set => $a; } }",
         ] {
             let change = format!("1:{} $a -> 0", src.find("$a").unwrap() + 1);
             assert_eq!(made(src, Return), [change], "{src}");
@@ -293,6 +335,78 @@ mod tests {
         // The closing tag is no part of it.
         let src = "function f() { if ($a) { return ?>b<?php } c(); }";
         assert_eq!(made(src, Return), ["1:26 return -> ;"]);
+    }
+
+    /// The `return` statements that go away, by the number of the one it is.
+    fn go_away(body: &str) -> Vec<usize> {
+        let src = format!("function f() {{ {body} }}");
+        let starts: Vec<usize> = src.match_indices("return").map(|(at, _)| at + 1).collect();
+        (made(&src, Return).iter())
+            .filter(|m| m.ends_with(" -> ;"))
+            .map(|m| m[2..m.find(' ').unwrap()].parse().unwrap())
+            .map(|column: usize| starts.iter().position(|at| *at == column).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_return_in_a_loop_goes_away() {
+        for body in [
+            "foreach ($a as $b) { $b->c(); if ($b->d()) { return; } }",
+            "foreach ($a as $b): return $b; endforeach;",
+            "while ($a) return;",
+            "for (;;) { return; }",
+            "do { if ($a) return; } while ($b);",
+            "while ($a) { switch ($b) { case 1: return; } }",
+            "while ($a) { if ($b) { return; } continue; }",
+        ] {
+            assert_eq!(go_away(body), [0], "{body}");
+        }
+    }
+
+    #[test]
+    fn a_return_that_nothing_can_run_after_stays() {
+        for body in [
+            "if ($a) { return; } else { b(); }",
+            "if ($a): return; elseif ($b): c(); else: d(); endif;",
+            "if ($a) { return; } return;",
+            "if ($a) { return; } return null;",
+            "if ($a) { return; } ; ",
+            "if ($a) { return; } { }",
+            "try { return; } catch (B) { c(); }",
+            "try { return; } finally { c(); }",
+            "while ($a) { b(function () { return; }); }",
+            "switch ($a) { case 1: if ($b) { return; } break; case 2: c(); }",
+            "switch ($a) { case 1: b(); break; default: return; }",
+            "while ($a) { if ($b) { return; } break; }",
+            "while ($a) { switch ($b) { case 1: if ($c) { return; } break 2; } d(); }",
+        ] {
+            assert!(go_away(body).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_return_goes_away_where_something_can_run_after_it() {
+        for (body, gone) in [
+            ("if ($a) { return; } else { b(); } c();", vec![0]),
+            ("try { return; } finally { b(); } c();", vec![0]),
+            // Without it, what the `try` was at goes on.
+            ("try { a(); } finally { return; }", vec![0]),
+            ("switch ($a) { case 1: return; case 2: b(); }", vec![0]),
+            (
+                "switch ($a) { case 1: return; case 2: case 3: b(); }",
+                vec![0],
+            ),
+            (
+                "switch ($a) { case 1: if ($b) return; break; } c();",
+                vec![0],
+            ),
+            ("while ($a) { if ($b) { return; } break; } c();", vec![0]),
+            ("{ return; } b();", vec![0]),
+            ("if ($a) { return; } function b() {}", vec![0]),
+            ("if ($a) { return 1; } return 2;", vec![0]),
+        ] {
+            assert_eq!(go_away(body), gone, "{body}");
+        }
     }
 
     #[test]

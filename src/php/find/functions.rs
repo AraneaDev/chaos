@@ -151,6 +151,8 @@ impl<'t> Finder<'t> {
                 continue;
             };
             let gets = hook.name.value.eq_ignore_ascii_case(b"get");
+            // What a short `set` works out goes into the property.
+            let typed = gets || matches!(body, PropertyHookConcreteBody::Expression(_));
             let body = match body {
                 PropertyHookConcreteBody::Block(body) => Body::Block(body),
                 PropertyHookConcreteBody::Expression(body) => Body::Expression(body.expression),
@@ -159,7 +161,7 @@ impl<'t> Finder<'t> {
                 name: Some(name_of(&hook.name)),
                 attributes: hook.attribute_lists.nodes,
                 parameters: hook.parameter_list.as_ref(),
-                hint: hint.filter(|_| gets),
+                hint: hint.filter(|_| typed),
                 by_reference: hook.ampersand.is_some(),
                 body,
             });
@@ -194,6 +196,7 @@ impl<'t> Finder<'t> {
             .push(Running::new(Returns::of(code.hint), code.by_reference));
         // No jump leaves a function.
         let around = std::mem::take(&mut self.around);
+        let goes_on = std::mem::take(&mut self.goes_on);
         self.apart(|this| match &code.body {
             Body::Block(body) => this.statements(body.statements.nodes),
             Body::Expression(value) => {
@@ -202,6 +205,7 @@ impl<'t> Finder<'t> {
             }
         });
         self.around = around;
+        self.goes_on = goes_on;
         if let Some(running) = self.running.pop() {
             if let Body::Block(body) = &code.body {
                 self.function_body(body, &running);

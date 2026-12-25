@@ -72,8 +72,10 @@ struct Finder<'t> {
     operators: usize,
     /// Set just before the walk goes to an expression.
     role: Role,
-    /// The loops and switches around, the nearest last.
-    around: Vec<Around>,
+    /// The loops and switches around, the nearest last, and `goes_on` for each of them.
+    around: Vec<(Around, bool)>,
+    /// Whether something can still run in this function when the statement at hand is done.
+    goes_on: bool,
     /// The functions around, the nearest last.
     running: Vec<Running<'t>>,
     /// Whether the walk is in code that PHP works out while it reads the file, or only once.
@@ -104,6 +106,7 @@ impl<'t> Finder<'t> {
             operators: 0,
             role: Role::Value,
             around: Vec::new(),
+            goes_on: false,
             running: Vec::new(),
             constant: false,
             noted: HashSet::new(),
