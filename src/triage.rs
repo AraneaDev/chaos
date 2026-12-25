@@ -961,6 +961,10 @@ fn kind_of(file: &Path, folder: &Path) -> Kind {
     let (Ok(rel), Some(language)) = (file.strip_prefix(folder), Language::of(file)) else {
         return Kind::NoSource;
     };
+    // Every PHP file would only get a row that says that it cannot be audited yet.
+    if language == Language::Php {
+        return Kind::NoSource;
+    }
     if fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Kind::Link;
     }
@@ -996,6 +1000,7 @@ fn kind_of(file: &Path, folder: &Path) -> Kind {
                 || stem.starts_with("jest.setup")
                 || stem == "setupTests"
         }
+        Language::Php => false,
     };
     if in_folder || by_name || language.is_test_file(file) {
         Kind::ByName

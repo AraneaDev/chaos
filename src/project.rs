@@ -23,16 +23,19 @@ pub enum Language {
     Python,
     /// JavaScript too: it is read the same way.
     TypeScript,
+    /// Only `--list` knows it so far.
+    Php,
 }
 
 impl Language {
-    pub const ALL: [Language; 2] = [Language::Python, Language::TypeScript];
+    pub const ALL: [Language; 3] = [Language::Python, Language::TypeScript, Language::Php];
 
     /// As `languages_off` and the JSON of `chaos check` name it.
     pub fn key(self) -> &'static str {
         match self {
             Language::Python => "python",
             Language::TypeScript => "typescript",
+            Language::Php => "php",
         }
     }
 
@@ -41,6 +44,7 @@ impl Language {
         match self {
             Language::Python => "Python",
             Language::TypeScript => "TypeScript and JavaScript",
+            Language::Php => "PHP",
         }
     }
 
@@ -52,6 +56,7 @@ impl Language {
             "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => {
                 Some(Language::TypeScript)
             }
+            "php" => Some(Language::Php),
             _ => None,
         }
     }
@@ -67,6 +72,7 @@ impl Language {
                 "tox.ini",
             ],
             Language::TypeScript => &["package.json"],
+            Language::Php => &["composer.json"],
         }
     }
 
@@ -82,6 +88,7 @@ impl Language {
                 let stem = file.file_stem().and_then(|n| n.to_str()).unwrap_or(name);
                 stem.ends_with(".test") || stem.ends_with(".spec")
             }
+            Language::Php => name.ends_with("Test.php"),
         }
     }
 }
@@ -165,6 +172,8 @@ pub enum SetupError {
     BrokenLink(PathBuf),
     #[error("{} is not a Python file, and not a TypeScript or JavaScript file either. Chaos reads files that end in .py, .ts, .tsx, .mts, .cts, .js, .jsx, .mjs or .cjs, but no .d.ts files, which hold only types.", .0.display())]
     UnknownLanguage(PathBuf),
+    #[error("{} cannot be audited: Chaos does not support auditing PHP yet. It can only show the changes that it would make, with `chaos audit <file> --list`.", .0.display())]
+    NoPhpAudit(PathBuf),
     #[error("{0} is a test file. Audit the code it tests instead.")]
     TestFile(String),
     #[error(
@@ -246,7 +255,7 @@ pub enum SetupError {
 /// Why a language is off, without the file, so that triage can tell files alike once.
 pub(crate) fn language_off(language: Language, why: &str) -> String {
     let is = match language {
-        Language::Python => "is",
+        Language::Python | Language::Php => "is",
         Language::TypeScript => "are",
     };
     format!(
@@ -456,7 +465,7 @@ pub(crate) fn locate_folder(
     let root = match (project_file_dir(folder, boundary, names), language) {
         (Some(root), _) => root,
         (None, Language::Python) => folder.to_path_buf(),
-        (None, Language::TypeScript) => return Ok(None),
+        (None, Language::TypeScript | Language::Php) => return Ok(None),
     };
     // A file in the project's own folder, as the file an audit starts from.
     let file = names
@@ -692,6 +701,7 @@ pub fn open_project_with(
             off(true)?;
             (PathBuf::new(), Probe::default())
         }
+        Language::Php => return Err(SetupError::NoPhpAudit(location.file)),
     };
     let mut notes = std::mem::take(&mut location.notes);
     if location.in_git && !nested_repositories_noted(&location, &mut notes) {

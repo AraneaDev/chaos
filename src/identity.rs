@@ -3,7 +3,7 @@
 
 use crate::audit::AuditError;
 use crate::mutant::{Mutant, Mutator, Place, Span};
-use crate::project::Language;
+use crate::project::{Language, SetupError};
 use crate::stack::on_stack;
 use crate::{python, typescript};
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,8 @@ pub fn keys(
             let pieces_of = &|code: &str| typescript::statements::pieces_of(code, path);
             Some(keys_in(source, &mut code, mutants, pieces_of))
         }),
+        // Only an audit, which there is none of yet, gives a change that can be known again.
+        Language::Php => return Err(SetupError::NoPhpAudit(path.to_path_buf()).into()),
     };
     keys?.ok_or_else(|| AuditError::Internal("the file cannot be read again".to_string()))
 }

@@ -17,7 +17,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 
 /// Worst first: the mutators whose survival says most about the tests come first.
-const ORDER: [Mutator; 20] = [
+const ORDER: [Mutator; 23] = [
     Mutator::Condition,
     Mutator::Equality,
     Mutator::Boundary,
@@ -30,6 +30,9 @@ const ORDER: [Mutator; 20] = [
     Mutator::Sign,
     Mutator::Chain,
     Mutator::Regex,
+    Mutator::Cast,
+    Mutator::Unwrap,
+    Mutator::Match,
     Mutator::Call,
     Mutator::Decorator,
     Mutator::Assignment,
@@ -66,6 +69,9 @@ fn hint(mutator: Mutator) -> &'static str {
         Mutator::Sign => "No test tells this value from the changed one.",
         Mutator::Chain => "No test notices when this no longer stops at null or undefined.",
         Mutator::Regex => "No test tells this regular expression from the changed one.",
+        Mutator::Cast => "No test notices when this cast is left out.",
+        Mutator::Unwrap => "No test notices when this function is left out.",
+        Mutator::Match => "No test notices when this arm is never chosen.",
     }
 }
 
@@ -105,7 +111,10 @@ fn typescript_hint(mutant: &Mutant) -> Option<&'static str> {
 pub(crate) fn hint_in(mutant: &Mutant, language: Language) -> &'static str {
     match language {
         Language::Python => hint_of(mutant),
-        Language::TypeScript => typescript_hint(mutant).unwrap_or_else(|| hint_of(mutant)),
+        // What PHP looks like is close enough.
+        Language::TypeScript | Language::Php => {
+            typescript_hint(mutant).unwrap_or_else(|| hint_of(mutant))
+        }
     }
 }
 
@@ -196,6 +205,9 @@ pub(crate) fn name(mutator: Mutator) -> &'static str {
         Mutator::Sign => "sign",
         Mutator::Chain => "chain",
         Mutator::Regex => "regex",
+        Mutator::Cast => "cast",
+        Mutator::Unwrap => "unwrap",
+        Mutator::Match => "match",
     }
 }
 
@@ -898,7 +910,7 @@ pub(crate) fn copy_is_left(path: &str) -> String {
 
 pub(crate) fn no_test_loads(language: Language) -> &'static str {
     match language {
-        Language::Python => "No test loads this file.",
+        Language::Python | Language::Php => "No test loads this file.",
         Language::TypeScript => "None of the tests that ran loads this file.",
     }
 }
@@ -1128,8 +1140,14 @@ mod tests {
         };
         let found = find_mutants(source, &options).unwrap();
         let kinds: BTreeSet<Mutator> = found.mutants.iter().map(|m| m.mutator).collect();
-        // Only TypeScript has these.
-        let others = [Mutator::Chain, Mutator::Regex];
+        // Only TypeScript and PHP have these.
+        let others = [
+            Mutator::Chain,
+            Mutator::Regex,
+            Mutator::Cast,
+            Mutator::Unwrap,
+            Mutator::Match,
+        ];
         assert_eq!(kinds.len() + others.len(), ORDER.len());
         let honest =
             |hint: &str| hint.starts_with("No test notices ") || hint.starts_with("No test tells ");

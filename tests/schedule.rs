@@ -2821,6 +2821,7 @@ fn mutated(source: &str, m: &Mutant) -> String {
             guard: Some(guard), ..
         } => replace(guard.start, guard.end, "False"),
         Place::MatchCase { guard: None, colon } => replace(colon, colon, " if False"),
+        Place::CatchBody { .. } => unreachable!("only PHP has it"),
     }
 }
 

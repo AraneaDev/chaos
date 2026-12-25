@@ -29,6 +29,12 @@ pub enum Mutator {
     Sign,
     Chain,
     Regex,
+    /// PHP only, as the two below.
+    Cast,
+    /// A call becomes what it works on.
+    Unwrap,
+    /// The arms of a `match`.
+    Match,
 }
 
 /// A byte range in the source text, end exclusive.
@@ -45,14 +51,25 @@ pub enum Place {
     Expression,
     /// The span is a whole simple statement: an augmented assignment or a `continue`. In
     /// TypeScript `statement` can also be a block, the `for` whose header is the span, or the
-    /// method of a class whose name is the span, which is then a text.
+    /// method of a class whose name is the span, which is then a text. In PHP it can be a block,
+    /// the `for` whose header is the span, or the `foreach` or `return` whose value is the span
+    /// and has to stay a reference, so that nothing can stand around the value itself.
     Statement { statement: Span },
-    /// The span is a function body, in TypeScript with its braces. `insert_at` is where its first replaced statement starts.
+    /// The span is a function body, in TypeScript and PHP with its braces. `insert_at` is where its first replaced statement starts.
     FunctionBody { insert_at: usize },
     /// The span is the pattern of a `match` case. `guard` is the span of its guard, if it
     /// has one, and `colon` is the offset of the colon that ends the case header. In
-    /// TypeScript the span is a whole `case` of a `switch`, without a guard.
+    /// TypeScript and PHP the span is a whole `case` of a `switch`, without a guard, and in PHP
+    /// the colon can be a semicolon.
     MatchCase { guard: Option<Span>, colon: usize },
+    /// PHP only. The span is the header of a `catch`, and `Mutant::code` is a statement that runs
+    /// first in its block: it goes in at `insert_at`, right after the opening brace. When the
+    /// `catch` names no variable, that code uses `$chaosCaught`, which goes in at `variable_at`,
+    /// right after the last type.
+    CatchBody {
+        insert_at: usize,
+        variable_at: Option<usize>,
+    },
 }
 
 /// See `Mutant::compared`.

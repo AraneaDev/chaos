@@ -298,10 +298,32 @@ fn the_extension_chooses_the_language() {
         assert_eq!(of(&format!("a.b/price.{ext}")), Some(Language::TypeScript));
         assert_eq!(of(&format!("price.d.x.{ext}")), Some(Language::TypeScript));
     }
+    assert_eq!(of("a/Price.php"), Some(Language::Php));
     for name in [
         "a.d.ts", "a.d.mts", "a.d.cts", "a.pyi", "a.json", "a", "ts", ".ts", "a.d",
     ] {
         assert_eq!(of(name), None, "{name}");
+    }
+}
+
+#[test]
+fn a_php_project_is_the_folder_with_its_composer_json() {
+    let f = Fixture::new();
+    f.write("project/composer.json", "{}");
+    f.write("project/src/package.json", "{}");
+    let file = f.write("project/src/Price.php", "");
+    let user = f.allow("project");
+    let location = locate(&file, &user).unwrap();
+    assert_eq!(location.language, Language::Php);
+    assert_eq!(location.root, f.base.join("project"));
+    for (name, is_test) in [
+        ("PriceTest.php", true),
+        ("PriceTests.php", false),
+        ("Test.php", true),
+        ("test_price.php", false),
+    ] {
+        let is_it = Language::Php.is_test_file(Path::new(name));
+        assert_eq!(is_it, is_test, "{name}");
     }
 }
 

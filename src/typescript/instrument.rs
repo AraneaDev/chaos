@@ -540,6 +540,8 @@ fn plan(
                 vec![edit(statement, Layer::Statement, open, "")]
             }
         },
+        // Only PHP has it.
+        Place::CatchBody { .. } => return Err(NOT_FOUND),
         Place::MatchCase { .. } => {
             let case = places.cases.get(&m.span).ok_or(NOT_FOUND)?;
             let first = case.first;

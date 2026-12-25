@@ -19,7 +19,7 @@ use crate::runs::{self, Limit, RunError, RunId, SavedMutant, SavedResult, SavedR
 use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, Results, test_mutants};
 use crate::typescript::runner::{Runner, find_runner};
-use crate::{python, typescript};
+use crate::{php, python, typescript};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -234,6 +234,8 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     let left_out = match language {
         Language::Python => instrument(&source, &found.mutants, "list", Path::new("/"))?.left_out,
         Language::TypeScript => switch_in(&source, &location.file, &found, "list").left_out,
+        // No switches are written yet.
+        Language::Php => Vec::new(),
     };
     let reasons: HashMap<u32, &'static str> = left_out.iter().map(|l| (l.id, l.reason)).collect();
     let (mut mutants, mut left_out) = (Vec::new(), Vec::new());
@@ -306,7 +308,9 @@ fn read_and_find(
     })?;
     let decoded = match language {
         Language::Python => decode_source(&bytes),
-        Language::TypeScript => String::from_utf8(bytes).map_err(|_| DecodeError::Invalid),
+        Language::TypeScript | Language::Php => {
+            String::from_utf8(bytes).map_err(|_| DecodeError::Invalid)
+        }
     };
     let source = decoded.map_err(|error| AuditError::Decode {
         file: file.to_path_buf(),
@@ -357,6 +361,7 @@ pub(crate) fn find_in(
     match language {
         Language::Python => python::find::find_mutants_until(source, &options, time_is_up),
         Language::TypeScript => typescript::find::find_mutants(source, file, &options),
+        Language::Php => php::find::find_mutants(source, file, &options),
     }
     .map_err(|error| {
         let file = file.to_path_buf();
@@ -668,7 +673,8 @@ impl Job<'_> {
         }
 
         let runner = match language {
-            Language::Python => None,
+            // `open_project` refuses PHP.
+            Language::Python | Language::Php => None,
             Language::TypeScript => Some(runner_for(&project, &settings, notes).await?),
         };
         // Before the copy, so that a change after this shows in the one after the tests.
@@ -1056,6 +1062,7 @@ mod tests {
                             .source
                     }
                     Language::TypeScript => switch_in(&read.source, &file, &read.found, "t").source,
+                    Language::Php => unreachable!("not among the files above"),
                 };
                 (source, read.chosen)
             };

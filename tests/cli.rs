@@ -770,6 +770,86 @@ fn a_typescript_file_needs_a_runner_of_its_own() {
 }
 
 #[test]
+fn list_shows_the_mutants_of_a_php_file() {
+    let project = Project::priced();
+    project.write("composer.json", "{}");
+    project.write(
+        "src/Price.php",
+        "<?php\nfunction total(int $a, int $b): int\n{\n    return $a + $b;\n}\n",
+    );
+    let (code, out, err) = run(&project, &["audit", "src/Price.php", "--list"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("src/Price.php   6 mutants, no test run\n"),
+        "{out}"
+    );
+    let expected = [
+        "line 4 arithmetic $a + $b -> $a - $b",
+        "line 4 arithmetic $a + $b -> $a * $b",
+        "line 4 arithmetic $a + $b -> $a / $b",
+        "line 4 arithmetic $a + $b -> $a % $b",
+        "line 4 arithmetic $a + $b -> $a ** $b",
+        "line 4 return $a + $b -> 0",
+    ];
+    assert_eq!(listed(&out), expected);
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[test]
+fn list_of_a_php_file_as_json_has_the_place_of_each_mutant_and_what_is_skipped() {
+    let project = Project::priced();
+    let source = "\u{feff}<?php\r\n$a = \"é😀\"; $b = $a?->c;\r\n\
+                  class D { public function e($f = 1) {} }\r\n";
+    project.write("odd.php", source);
+    project.write("chaos.toml", "mutations_off = [\"cast\"]\nstrings = true\n");
+    let (code, out, err) = run(&project, &["audit", "odd.php", "--list", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["file"], "odd.php");
+    let mutants = json["mutants"].as_array().unwrap();
+    assert_eq!(mutants.len(), 2, "{out}");
+    for m in mutants {
+        let at = |key: &str| m[key].as_u64().unwrap() as usize;
+        assert_eq!(&source[at("start")..at("end")], m["original"], "{m}");
+    }
+    let chain = &mutants[1];
+    assert_eq!((&chain["line"], &chain["column"]), (&2.into(), &17.into()));
+    assert_eq!(chain["mutator"], "chain");
+    assert_eq!(chain["replacement"], "$a->c");
+    let reasons: Vec<_> = (json["skipped"].as_array().unwrap().iter())
+        .map(|s| s["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            "a declaration cannot hold a switch",
+            "PHP reads it before a switch can work",
+        ]
+    );
+}
+
+#[test]
+fn a_php_file_cannot_be_audited_yet() {
+    let project = Project::priced();
+    project.write("price.php", "<?php\n$a = 1;\n");
+    let (code, out, err) = run(&project, &["audit", "price.php"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(
+        err.contains("does not support auditing PHP yet") && err.contains("--list"),
+        "{err}"
+    );
+    assert_eq!(project.sandboxes(), 0);
+    project.write("price.php", "<?php\n$a = ;\n");
+    let (code, _, err) = run(&project, &["audit", "price.php", "--list"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("price.php: syntax error on line 2"), "{err}");
+    project.write("PriceTest.php", "<?php\n");
+    let (code, _, err) = run(&project, &["audit", "PriceTest.php", "--list"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("is a test file"), "{err}");
+}
+
+#[test]
 fn a_file_in_another_language_names_the_ones_that_are_read() {
     let project = Project::priced();
     for name in ["price.d.ts", "price.rb", "price"] {

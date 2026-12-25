@@ -407,7 +407,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `runner_config` | The config file of vitest or jest, relative to `chaos.toml` and inside what is copied | the one of the `test` script, or the one of the vitest workspace |
 | `python` | The interpreter that runs the tests | see below |
 
-The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `exception`, `arithmetic`, `sign`, `call`, `decorator`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`. For TypeScript there are also `chain` and `regex`.
+The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `exception`, `arithmetic`, `sign`, `call`, `decorator`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`. For TypeScript there are also `chain` and `regex`, and for PHP those and `cast`, `unwrap` and `match`.
 
 `boundary` and `equality` put each of the other seven in the place of one of `<`, `<=`, `>`, `>=`, `==`, `!=`, `is` and `is not`, in a chained comparison one operator at a time. `boundary` does so for `<`, `<=`, `>` and `>=`, `equality` for the rest. These survive when no test uses the one value that tells them apart:
 
@@ -495,6 +495,37 @@ A test can start a program or a worker thread that loads the changed file itself
 - The test gives the program an environment of its own without `CHAOS_MUTANT` (so `env: {}`, and not `{ ...process.env, .. }`). It then runs the original code.
 - The program may not read or write files in the cache folder, as with `node --permission`. Without reading it runs the original code, and without writing it cannot tell what it reached.
 - The test reads the changed file and runs its text in a new context with `vm.runInNewContext` and the like. That runs the original code, unless the context gets `process`. A note names test files that look like it.
+
+### PHP
+
+Chaos cannot audit PHP yet. `chaos audit <file> --list` shows the changes that it would make to a `.php` file, and nothing else works: an audit stops with a message that says so, triage passes PHP files over, and `chaos check` does not look for PHP. The project folder is the nearest one with a `composer.json`, else as for Python. A file whose name ends in `Test.php` is a test file. The kinds of change have the same names as for Python and TypeScript:
+
+| Kind | Change |
+|---|---|
+| `arithmetic` | Each of `+`, `-`, `*`, `/`, `%` and `**` into the others, and each of `&`, `\|`, `^`, `<<` and `>>` into the others, with brackets where the new operator needs them. A `+` next to an array is left alone. `round`, `floor` and `ceil` into each other. `bcadd` and the like into the same with plain numbers. |
+| `assignment` | The same for `+=` and the like, which also become `=`. `??=` and `.=` into `=`, and `++` into `--` and back. |
+| `boundary`, `equality` | Each of `<`, `<=`, `>`, `>=`, `==`, `!=`, `===` and `!==` into the others, with the same exceptions as for TypeScript. `$a <=> $b` into `$b <=> $a`, unless the result is only compared with 0 for being the same. `$a == 1` also becomes `$a = 1`. |
+| `logic` | `&&`, `\|\|`, `and`, `or` and `xor` into each other, one operator of a chain at a time. `$a ?? $b` into `$a` and into `$b`, and `!$a` into `$a`. `array_any` and `array_all`, and `min` and `max`, into each other. |
+| `condition` | Every test, comparison, `instanceof` and `&&`, `\|\|`, `and`, `or` or `xor` into `true` and `false`, and so do `array_any` and `array_all`. The test of a loop only becomes `false`. `$a ?: $b` into `$a` and into `$b`. |
+| `boolean`, `number` | As for Python, and `1.0` into `0.0` and back. |
+| `sign` | Each of `-$a`, `+$a` and `~$a` into the other two and into `$a`. A number that a function gives back is negated. |
+| `return` | A returned value into `null` when the type of the function allows that or when there is none, else into `0`, `0.0`, `''`, `false` or `[]`. A function that can only give back an object or never comes back gets no such change. A `return` that has other code after it also goes away. What a returned call does besides giving back a value still happens. |
+| `call` | A statement that is only a call or a `throw` goes away. A `throw` or `clone` elsewhere becomes what stands behind it. |
+| `block` | The body of a function, method or closure becomes `{}` when its type allows that. |
+| `loop` | `foreach` goes over `[]`, and `break` and `continue` into each other in a loop. |
+| `branch` | A `case` and a `finally` lose their statements. A `case` that shares its statements with another one never matches. |
+| `exception` | A `catch` throws again what it caught, when its `try` has several. One with several types leaves each of them out. |
+| `match` | A condition of an arm never matches, and the `default` arm throws an `\UnhandledMatchError`. |
+| `collection` | An array into `[]` and into its first item only, and without its first and without its last one. `...$a` in an array goes away, becomes `$a`, or gives only its first item. `$a . $b` into `$a`, `$b` and `$b . $a`. `yield $k => $v` into `yield $v`. `=>` becomes `>` in a `yield`, and in an array when a property or a method is on one side of it. A variable that a function of type `array` gives back keeps only its first item. |
+| `chain` | `$a?->b` and `$a?->b()` without the question mark. |
+| `cast` | `(int) $a` and the other casts into `$a`. |
+| `unwrap` | Functions such as `trim`, `strtolower`, `array_map` and `array_merge` become what they work on. `array_find`, `array_find_key`, `array_first` and `array_last` become `null`. `mb_strlen` and the like become the function that counts bytes. |
+| `regex` | In a pattern that is written out in a call of a `preg_` function: the same changes as for TypeScript, and each flag goes away. `preg_quote($a)` into `$a`, and a `preg_match` that finds nothing. |
+| `string` | A text into an empty one, and an empty one into a filled one. Off by default, as for Python. |
+
+A function counts only when it is the one of PHP: written with a `\` in front, or without a namespace when the file does not declare or import another one with that name.
+
+Constants, the default values of properties and parameters, the arguments of attributes, the cases of an enum and the first value of a `static` variable are worked out before a change can be switched on, so they are never changed. The list names those of parameters, attributes of functions and `static` variables as skipped. The visibility of methods is not changed either, because a declaration cannot hold a switch: each `public` or `protected` method that could be narrower is listed as skipped too. Chaos reads one file, so that count can include a method that a parent class declares.
 
 ### Compared with Stryker
 

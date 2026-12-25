@@ -20,6 +20,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+/// The languages that Chaos can run the tests of, which are the ones that are checked. PHP joins
+/// them when it can be audited.
+const CHECKED: [Language; 2] = [Language::Python, Language::TypeScript];
+
 /// What this machine can run, one entry per language. Empty when it was not checked.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HostCheck {
@@ -269,6 +273,8 @@ impl Off {
                 "`languages_off` in your own settings file ({file}) turns it off. Take `{}` out of that list to turn it on.",
                 language.key()
             ),
+            // It is not checked, so nothing but the setting turns it off.
+            (_, Language::Php) => "Chaos does not support auditing PHP yet.".to_string(),
             (Off::Missing, Language::Python) => format!(
                 "no `python3` was found on your path. Install Python {PYTHON_RANGE_TEXT}. A project with an interpreter of its own (a .venv or venv folder, an active virtual environment, or `python` in chaos.toml) is still audited with that one. {LOOKS_AGAIN}"
             ),
@@ -411,13 +417,14 @@ pub struct ToolReport {
 impl CheckReport {
     pub fn text(&self) -> String {
         let mut text = String::new();
-        for (report, language) in self.languages.iter().zip(Language::ALL) {
+        for (report, language) in self.languages.iter().zip(CHECKED) {
             let line = match (&report.why, &report.program, &report.version) {
                 (Some(why), _, _) => format!("{}: off. {}", language.name(), capital(why)),
                 (None, Some(program), Some(version)) => {
                     let interpreter = match language {
                         Language::Python => "Python",
                         Language::TypeScript => "Node",
+                        Language::Php => "PHP",
                     };
                     format!(
                         "{}: on, {interpreter} {version} at {program}.",
@@ -431,7 +438,7 @@ impl CheckReport {
         }
         if let Some(folder) = &self.folder {
             text.push_str(&format!("\nAn audit in {} would use:\n", folder.path));
-            for (tool, language) in folder.tools.iter().zip(Language::ALL) {
+            for (tool, language) in folder.tools.iter().zip(CHECKED) {
                 let line = match tool {
                     ToolReport {
                         problem: Some(problem),
@@ -479,7 +486,7 @@ pub fn report(folder: Option<&Path>, user: &UserSettings) -> Result<CheckReport,
         }
         report.folder = Some(FolderReport {
             path: real.display().to_string(),
-            tools: Language::ALL
+            tools: CHECKED
                 .into_iter()
                 .map(|language| tool_in(&real, language, user))
                 .collect(),
@@ -533,6 +540,8 @@ fn tool_in(folder: &Path, language: Language, user: &UserSettings) -> ToolReport
                     runner.node,
                 ))
             }
+            // `open_project` refuses it.
+            Language::Php => Err(SetupError::NoPhpAudit(project.file)),
         }
     });
     match found {

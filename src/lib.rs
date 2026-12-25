@@ -10,6 +10,7 @@ pub mod ignored;
 pub mod limits;
 pub mod mcp;
 pub mod mutant;
+pub mod php;
 pub mod project;
 pub mod python;
 pub mod release;
