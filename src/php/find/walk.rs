@@ -423,6 +423,8 @@ impl<'t> Finder<'t> {
             Expression::Call(_) | Expression::Access(_) | Expression::ArrayAccess(_) => {
                 self.link(it);
             }
+            // Nothing is written to what is called.
+            Expression::Parenthesized(node) => self.expression(node.expression),
             _ => self.variable(it, Spot::Fixed),
         }
     }
@@ -471,6 +473,12 @@ impl<'t> Finder<'t> {
                     }
                 }
                 self.arguments(call.get_argument_list());
+            }
+            // Also when that call stands in brackets.
+            Expression::Parenthesized(node)
+                if place == Spot::Fixed && matches!(it.unparenthesized(), Expression::Call(_)) =>
+            {
+                self.variable(node.expression, place);
             }
             // The name of a function as a text.
             Expression::Literal(_) if place == Spot::Fixed => {}

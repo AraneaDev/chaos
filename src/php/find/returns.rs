@@ -4,6 +4,8 @@ use super::conditions::number_of;
 use super::walk::Spot;
 use super::*;
 
+const REFERENCE: &str = "it has to stay a reference";
+
 /// The type of what a function gives back.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Returns<'t>(Option<&'t Hint<'t>>);
@@ -119,7 +121,7 @@ impl<'t> Finder<'t> {
             });
         } else if let Some(value) = value {
             // A file gives back a value to whoever includes it.
-            self.instead_of(value, "null", Place::Expression);
+            self.instead_of(value, "null", Some(Place::Expression));
         }
     }
 
@@ -136,8 +138,9 @@ impl<'t> Finder<'t> {
             } = given;
             // Nothing can stand around a value that has to stay a reference.
             let place = match statement {
-                Some(statement) if running.by_reference => Place::Statement { statement },
-                _ => Place::Expression,
+                Some(statement) if running.by_reference => Some(Place::Statement { statement }),
+                None if running.by_reference => None,
+                _ => Some(Place::Expression),
             };
             if let (Some(value), Some(instead)) = (value, returns.instead()) {
                 self.instead_of(value, instead, place);
@@ -152,12 +155,19 @@ impl<'t> Finder<'t> {
         }
     }
 
-    fn instead_of(&mut self, value: &Expression<'_>, instead: &str, place: Place) {
+    /// Without a place the change is noted as skipped.
+    fn instead_of(&mut self, value: &Expression<'_>, instead: &str, place: Option<Place>) {
         let value = value.unparenthesized();
         let range = span_of(value);
         if self.text(range).eq_ignore_ascii_case(instead) {
             return;
         }
+        let Some(place) = place else {
+            if self.wanted(Mutator::Return) {
+                self.skip(Mutator::Return, range, REFERENCE);
+            }
+            return;
+        };
         // What a call does besides giving back a value stays, as with Infection. So does what a
         // new object does.
         let acts = matches!(value, Expression::Call(_) | Expression::Instantiation(_));
@@ -418,6 +428,20 @@ mod tests {
         let found = found_in(&format!("<?php\n{src}"), &FindOptions::default());
         let whole = |m: &&Mutant| m.span == mutant.span;
         assert_eq!(found.mutants.iter().filter(whole).count(), 1);
+    }
+
+    /// It has no statement that a switch could choose between.
+    #[test]
+    fn a_reference_without_a_return_is_left_out() {
+        for (src, text) in [
+            ("$x = fn &(array &$q) => $q;", "$q"),
+            ("class A { public $b { &get => $this->c; } }", "$this->c"),
+        ] {
+            assert!(made(src, Return).is_empty(), "{src}");
+            let left_out = (1, text.to_string(), Return, REFERENCE);
+            assert_eq!(skipped(src), [left_out], "{src}");
+        }
+        assert!(skipped("$x = fn &() => null;").is_empty());
     }
 
     #[test]

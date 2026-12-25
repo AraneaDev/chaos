@@ -136,6 +136,24 @@ namespace {
     assert!(found.mutants.len() > 100, "{}", found.mutants.len());
 }
 
+/// What a call gives back can be written to, also in brackets, and a switch around it cannot.
+#[test]
+fn a_call_that_is_written_to_stays() {
+    for src in [
+        "array_first($a)->b = 1;",
+        "(array_first($a))->b = 1;",
+        "(array_first($a))->b['c'] .= 'd';",
+        "unset((array_first($a))->b);",
+        "foreach ((array_first($a)) as &$b) {}",
+        "function &f() { return (array_first($a)); }",
+    ] {
+        assert!(made(src, Mutator::Unwrap).is_empty(), "{src}");
+    }
+    for src in ["$x = (array_first($a))->b;", "(array_first($a))($b);"] {
+        assert_eq!(made(src, Mutator::Unwrap).len(), 1, "{src}");
+    }
+}
+
 /// The parser takes more than PHP does, such as a value for `$this`.
 #[test]
 fn php_compiles_every_change() {
