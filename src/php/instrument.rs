@@ -7,6 +7,7 @@
 //! PHP refuses a whole file for one thing that it does not compile. So a statement is never
 //! written twice: it could have a label or a `static` in it, which a function has once.
 
+mod null_safe;
 mod one_line;
 mod places;
 
@@ -40,6 +41,7 @@ const BREAKS_FILE: &str = "the file cannot be read with it";
 const HAS_LINES: &str = "needs line ends that cannot be written another way";
 const TOO_DEEP: &str = "inside of too many other mutants";
 const IN_ASSERT: &str = "PHP keeps the text of an assert";
+const NAMED_TWICE: &str = "the name of its property would be worked out twice";
 const NOT_FOUND: &str = "not in the source";
 
 /// How many switches go around each other. PHP reads somewhat more than 1600 of them, and what
@@ -164,7 +166,8 @@ enum Layer {
 
 /// How a mutant is written.
 enum Plan {
-    /// Instead of the expression `around`, which is the one that is changed or one around it.
+    /// Instead of the expression `around`: the one that is changed, one around it, or what a
+    /// `?->` in it is on.
     Expression { around: Span, code: String },
     /// First in a `catch`. `variable_at` is where the variable that it uses goes.
     Caught {
@@ -181,7 +184,8 @@ fn plan(source: &str, m: &Mutant, places: &Places) -> Result<Plan, &'static str>
     let text = |span: Span| &source[span.start..span.end];
     // With a switch in it an `assert` that fails would show that, so the switch goes around it.
     let assert = places.assert_around(m.span);
-    if assert.is_some() && m.place != Place::Expression {
+    let is_expression = matches!(m.place, Place::Expression | Place::NullSafe { .. });
+    if assert.is_some() && !is_expression {
         return Err(IN_ASSERT);
     }
     let code = || match (m.mutator, m.code()) {
@@ -198,7 +202,14 @@ fn plan(source: &str, m: &Mutant, places: &Places) -> Result<Plan, &'static str>
         vec![Edit::around(inside, Layer::Block, open, "}")]
     };
     let edits = match m.place {
-        Place::Expression => {
+        Place::NullSafe { arrow } if assert.is_none() => {
+            let parts = places.null_safe.get(&arrow).ok_or(NOT_FOUND)?;
+            return Ok(Plan::Expression {
+                around: parts.receiver,
+                code: parts.code(source)?,
+            });
+        }
+        Place::Expression | Place::NullSafe { .. } => {
             let mut code = code().ok_or(HAS_LINES)?;
             let around = assert.unwrap_or(m.span);
             if around != m.span {

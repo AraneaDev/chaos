@@ -75,6 +75,10 @@ pub enum Place {
         insert_at: usize,
         variable_at: Option<usize>,
     },
+    /// PHP only. The span is a whole chain that loses the question mark of the `?->` at `arrow`.
+    /// A switch goes around what that arrow is on, since PHP can want a reference from the call
+    /// at the end of the chain, and has none when anything stands around that call.
+    NullSafe { arrow: usize },
 }
 
 /// See `Mutant::compared`.

@@ -541,7 +541,9 @@ fn plan(
             }
         },
         // Only PHP has these.
-        Place::CaseLabel { .. } | Place::CatchBody { .. } => return Err(NOT_FOUND),
+        Place::CaseLabel { .. } | Place::CatchBody { .. } | Place::NullSafe { .. } => {
+            return Err(NOT_FOUND);
+        }
         Place::MatchCase { .. } => {
             let case = places.cases.get(&m.span).ok_or(NOT_FOUND)?;
             let first = case.first;

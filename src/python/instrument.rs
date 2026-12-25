@@ -389,7 +389,10 @@ fn statement_edit<'a>(m: &Mutant, indent: impl Fn(usize) -> &'a str) -> Option<E
     let id = m.id;
     Some(match m.place {
         // Only PHP has the last two.
-        Place::Expression | Place::CaseLabel { .. } | Place::CatchBody { .. } => return None,
+        Place::Expression
+        | Place::CaseLabel { .. }
+        | Place::CatchBody { .. }
+        | Place::NullSafe { .. } => return None,
         Place::Statement { statement } => Edit {
             span: statement,
             layer: Layer::Assignment,

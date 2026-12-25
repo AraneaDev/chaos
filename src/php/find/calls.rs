@@ -199,12 +199,18 @@ impl<'t> Finder<'t> {
     }
 
     /// `a?->b` and `a?->b()` without the question mark.
-    pub(super) fn null_safe(&mut self, arrow: Span) {
-        if let Some(whole) = self.chain
+    pub(super) fn null_safe(&mut self, arrow: Span, is_call: bool) {
+        if let Some(Chain { whole, ends }) = self.chain
             && !self.too_long(Mutator::Chain, arrow)
         {
             let text = self.splice(whole, &[(arrow, "->".to_string())]);
-            self.emit(Mutator::Chain, whole, text);
+            // A property that ends a chain is never a reference, and PHP goes on without it.
+            let place = match ends {
+                ChainEnd::Call => Place::NullSafe { arrow: arrow.start },
+                ChainEnd::Value if is_call => Place::NullSafe { arrow: arrow.start },
+                ChainEnd::Value | ChainEnd::Text => Place::Expression,
+            };
+            self.emit_at(Mutator::Chain, whole, text, place);
         }
     }
 

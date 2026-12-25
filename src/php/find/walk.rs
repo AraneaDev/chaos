@@ -340,8 +340,7 @@ impl<'t> Finder<'t> {
                 if let Expression::Call(Call::Function(call)) = it {
                     self.asks(range, call, role);
                 }
-                self.chain = Some(range);
-                self.link(it);
+                self.whole_chain(it);
             }
             Expression::Variable(node) => self.variable_name(node),
             // A list only stands where something is written to.
@@ -374,6 +373,18 @@ impl<'t> Finder<'t> {
         }
     }
 
+    /// A chain from its end, with nothing around it that belongs to it.
+    fn whole_chain(&mut self, it: &'t Expression<'t>) {
+        let ends = match it {
+            Expression::Call(_) => ChainEnd::Call,
+            _ => ChainEnd::Value,
+        };
+        let whole = span_of(it);
+        let around = self.chain.replace(Chain { whole, ends });
+        self.link(it);
+        self.chain = around;
+    }
+
     /// A part of a chain, with the rest of it still to go. What ends one, such as a bracket, is
     /// an expression by itself.
     fn link(&mut self, it: &'t Expression<'t>) {
@@ -383,7 +394,7 @@ impl<'t> Finder<'t> {
                 self.selector(&node.property);
             }
             Expression::Access(Access::NullSafeProperty(node)) => {
-                self.null_safe(span_of(&node.question_mark_arrow));
+                self.null_safe(span_of(&node.question_mark_arrow), false);
                 self.operand(|this| this.link(node.object));
                 self.selector(&node.property);
             }
@@ -406,7 +417,7 @@ impl<'t> Finder<'t> {
                         self.selector(&node.method);
                     }
                     Call::NullSafeMethod(node) => {
-                        self.null_safe(span_of(&node.question_mark_arrow));
+                        self.null_safe(span_of(&node.question_mark_arrow), true);
                         self.operand(|this| this.link(node.object));
                         self.selector(&node.method);
                     }
@@ -466,11 +477,8 @@ impl<'t> Finder<'t> {
             Expression::Call(call) if place == Spot::Fixed => {
                 match call {
                     Call::Function(node) => self.callee(node.function),
-                    Call::Method(MethodCall { object, method, .. })
-                    | Call::NullSafeMethod(NullSafeMethodCall { object, method, .. }) => {
-                        self.expression(object);
-                        self.selector(method);
-                    }
+                    // Nothing that is changed in it goes around all of it.
+                    Call::Method(_) | Call::NullSafeMethod(_) => return self.whole_chain(it),
                     Call::StaticMethod(node) => {
                         self.variable(node.class, place);
                         self.selector(&node.method);
@@ -567,13 +575,17 @@ impl<'t> Finder<'t> {
     /// The code inside a text, where only something that starts with a variable is code. So what
     /// changes the whole of it changes the whole text.
     fn parts(&mut self, text: Span, parts: &'t [StringPart<'t>]) {
+        let in_text = Chain {
+            whole: text,
+            ends: ChainEnd::Text,
+        };
         for part in parts {
             match part {
                 StringPart::Literal(_) => {}
                 StringPart::BracedExpression(part) => {
                     // `${name}` is a name and no code.
                     if !matches!(part.expression, Expression::Variable(_)) {
-                        self.chain = Some(text);
+                        self.chain = Some(in_text);
                         self.link(part.expression);
                         self.chain = None;
                     }
@@ -584,10 +596,14 @@ impl<'t> Finder<'t> {
     }
 
     fn simple_part(&mut self, text: Span, expr: &'t Expression<'t>) {
+        let in_text = Chain {
+            whole: text,
+            ends: ChainEnd::Text,
+        };
         match expr {
             Expression::Access(Access::NullSafeProperty(node)) => {
-                self.chain = Some(text);
-                self.null_safe(span_of(&node.question_mark_arrow));
+                self.chain = Some(in_text);
+                self.null_safe(span_of(&node.question_mark_arrow), false);
                 self.chain = None;
             }
             Expression::ArrayAccess(node) => self.index_in_text(text, node.index),

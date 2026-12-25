@@ -61,6 +61,18 @@ final class ChaosRuntime
         return $value;
     }
 
+    /** What to read a property from instead of from `null`, once that has given its warning. */
+    public static function missing(mixed $value): object
+    {
+        return new self();
+    }
+
+    /** Only for `missing`. */
+    public function __get(string $name): mixed
+    {
+        return null;
+    }
+
     /**
      * What was reached since the last time this was asked.
      *

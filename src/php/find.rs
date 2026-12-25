@@ -57,6 +57,24 @@ const MAX_OPERATORS: usize = 200;
 /// A byte order mark is no part of the first line.
 const BOM: &str = "\u{feff}";
 
+/// The chain that the walk is in, such as `$a?->b->c()`.
+#[derive(Debug, Clone, Copy)]
+struct Chain {
+    /// What is replaced when a part of it changes the whole of it.
+    whole: Span,
+    ends: ChainEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainEnd {
+    /// With a call, which can give back a reference.
+    Call,
+    /// With a property or an item.
+    Value,
+    /// Inside a text, where a switch can only go around all of the text.
+    Text,
+}
+
 struct Finder<'t> {
     source: &'t str,
     comments: Vec<Span>,
@@ -84,7 +102,7 @@ struct Finder<'t> {
     noted: HashSet<(Span, Mutator)>,
     /// The whole chain that the walk is inside of: a `?->` in it skips all that follows, so a
     /// switch goes around all of it. In a text with a chain in it, that is the text.
-    chain: Option<Span>,
+    chain: Option<Chain>,
     /// Of the numbers whose truth alone counts, by where they start, the changes that matter.
     truth_only: HashMap<usize, Steps>,
     /// As in `Mutant`, for the comparison at hand.

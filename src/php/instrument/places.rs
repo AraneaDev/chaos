@@ -1,5 +1,6 @@
 //! What the tree says about where a switch can stand.
 
+use super::null_safe::NullSafe;
 use crate::mutant::Span;
 use crate::php::parse::span_of;
 use mago_syntax::cst::*;
@@ -37,6 +38,8 @@ pub(super) struct Places {
     pub arguments: HashSet<Span>,
     /// Every `assert` with its condition alone, in the order of the source.
     pub asserts: Vec<Span>,
+    /// By where the arrow starts.
+    pub null_safe: HashMap<usize, NullSafe>,
 }
 
 impl Places {
@@ -172,6 +175,24 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Places {
                 _ => {}
             }
         }
+    }
+
+    fn walk_in_null_safe_property_access(
+        &mut self,
+        node: &'ast NullSafePropertyAccess<'arena>,
+        _: &mut (),
+    ) {
+        let at = span_of(&node.question_mark_arrow).start;
+        self.null_safe.insert(at, NullSafe::property(node));
+    }
+
+    fn walk_in_null_safe_method_call(
+        &mut self,
+        node: &'ast NullSafeMethodCall<'arena>,
+        _: &mut (),
+    ) {
+        let at = span_of(&node.question_mark_arrow).start;
+        self.null_safe.insert(at, NullSafe::method(node));
     }
 
     fn walk_in_function_call(&mut self, node: &'ast FunctionCall<'arena>, _: &mut ()) {

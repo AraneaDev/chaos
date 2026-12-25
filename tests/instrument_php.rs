@@ -110,7 +110,7 @@ fn by_hand(source: &str, m: &Mutant) -> String {
     let gone = lines(&source[m.span.start..m.span.end]).saturating_sub(lines(&code));
     code.push_str(&"\n".repeat(gone));
     match m.place {
-        Place::Expression => with(&[(m.span, format!("({code})"))]),
+        Place::Expression | Place::NullSafe { .. } => with(&[(m.span, format!("({code})"))]),
         Place::CaseLabel { subject } => {
             let kept = format!("$chaosSubject = ({})", &source[subject.start..subject.end]);
             with(&[(subject, kept), (m.span, code)])
@@ -293,9 +293,29 @@ const SNIPPETS: &[Snippet] = &[
         "null-safe chains",
         "<?php\nclass A { public ?A $n = null; public $v = 1; function me(): ?A { return $this; } function no(): ?A { return null; } } $a = new A; $a->n = new A; $z = null; function f() { note('evaluated'); return 1; }\nnote($a?->n?->v, $a?->n->n?->v, $z?->x->y(f()), $a?->me()->no()?->me()->v, $z?->a, isset($z?->a), \"{$a?->v}\", $a?->me()?->n?->v . 'x'); $z?->m(f()); $a?->me()->no();",
     ),
+    throws(
+        "null-safe calls that give back a reference",
+        "<?php\nclass A { public $l = [3, 1]; public ?A $n = null; function &g($x = null) { return $this->l; } function me() { return $this; } function no() { return null; } static function &s(A $a) { return $a->l; } }\nfunction add(&$x) { $x[] = 9; } function &pass(array &$x) { return $x; } function say($x) { note('said', $x); return $x; } $a = new A; $a->n = new A; $z = null;\nadd($a?->g()); note($a->l); add($a?->n?->g(say(1))); note($a->n->l); add($a?->me()->n->g()); note($a->n->l); sort($a?->me()?->g()); note($a->l);\nfunction &refs($a) { yield $a?->g(); yield 'k' => $a?->n->g(); } foreach (refs($a) as &$r) { $r[] = 5; } unset($r); note($a);\nfunction &back($a) { return $a?->g(); } $a->n = null;\nforeach ([fn () => add($z?->g(say(2))), fn () => add($a?->n?->g(say(3))), fn () => $a?->n?->no()?->g(say(4)), fn () => $a?->no()?->g()->x(say(5)), fn () => $z?->n->no()?->g(), fn () => back($a), fn () => $a?->n->g()] as $i => $f) { try { note($i, $f()); } catch (Error $e) { note($i, $e->getMessage(), $e->getLine()); } }\n$a?->no()?->g();",
+    ),
+    php(
+        "null-safe receivers",
+        "<?php\nclass M { private $d = []; public $p = 1; function __get($k) { note('get', $k); return $k === 'none' ? null : new M; } function __call($n, $x) { note('call', $n); return $n === 'none' ? null : $this; } function __destruct() { note('gone'); } }\nfunction make($x) { note('made'); return $x ? new M : null; } function name($x) { note('name'); return $x; } $m = new M; $n = 'dyn'; $l = ['m' => $m, 'z' => null]; $bad = 5;\n$t = function (string $what, Closure $f) { try { note($what, is_object($r = $f()) ? get_class($r) : $r); } catch (Error $e) { note($what, $e->getMessage(), $e->getLine()); } unset($r); };\n$t('made', fn () => make(true)?->a()); $t('made null', fn () => make(false)?->a(name('arg'))); $t('magic', fn () => $m->thing?->a()?->p); $t('magic null', fn () => $m->none?->a()); $t('item', fn () => $l['m']?->$n()); $t('item null', fn () => $l['z']?->$n(name('x')));\n$t('named', fn () => $m?->{name('b' . 'c')}()); $t('named null', fn () => $l['z']?->{name('b' . 'c')}(name('y'))); $t('bad name', fn () => $l['z']?->$bad()); $t('undefined', fn () => $u?->a()); $t('undefined property', fn () => $u?->a);\n$t('no object', fn () => $bad?->a()); $t('chain', fn () => make(true)?->none()?->b()?->c()); $t('in brackets', fn () => ($m?->none())?->b()); $t('in a text', fn () => \"{$m?->p} {$m->thing?->p} {$l['z']?->a()}\"); $t('called', fn () => $m?->a()->p); (function () { note($this?->a() === $this); })->call($m); (function () { note($this?->p); })->call($m); $t('gone early', function () { note(make(true)?->a()?->none()?->b()); note('after'); });",
+    ),
+    php(
+        "null-safe properties before a call",
+        "<?php\nclass A { public ?A $n = null; public $o = 'n'; public $l = [1]; function &g() { return $this->l; } } function add(&$x) { $x[] = 2; } $a = new A; $a->n = new A; $a->n->n = new A; $z = null; $k = 'n';\nadd($a?->n->g()); add($a?->n?->n->g()); add($a?->{'n'}->g()); add($a?->$k->g()); note($a); $f = fn (callable $c) => (function () use ($c) { try { note($c()); } catch (Error $e) { note($e->getMessage(), $e->getLine()); } })();\n$f(fn () => $z?->n->g()); $f(fn () => $z?->$k?->g()); $f(fn () => $a?->n->n->n?->n->g()); $f(fn () => $z?->n?->n?->g()); $f(fn () => $z?->{'n'}->n?->g()); $f(fn () => $z?->l[0]); $f(fn () => $u?->n->g());",
+    ),
     php(
         "other calls that give back a reference",
         "<?php\nclass A { public $l = [1, 2]; public static $s = [3]; function &m() { return $this->l; } static function &t() { return self::$s; } } $v = [4]; function &f() { global $v; return $v; } function add(&$x) { $x[] = 9; } $a = new A; $c = function &() use ($a) { return $a->l; };\nadd(f()); add($a->m()); add(A::t()); add($c()); add((f())); add(x: $a->m()); note($v, $a, A::$s); foreach (f() as &$i) { $i++; } unset($i); foreach ($a->m() as &$i) { $i--; } unset($i); note($v, $a);\nfunction &one() { return f(); } function &two($a) { return $a->m(); } function &three() { return A::t(); } add(one()); add(two($a)); add(three()); note($v, $a, A::$s); function &gen($a) { yield f(); yield 1 => $a->m(); yield A::t(); } foreach (gen($a) as &$i) { $i[] = 7; } unset($i); note($v, $a, A::$s);\n$r = &f(); $r[] = 8; $q = [f(), 'k' => $a->m()]; $q[0][] = 1; foreach (f() as $k => $i) { if ($k === 0) { $r[] = 6; } note($i); } note($v, $q); $w = f() ?: 1; $w[] = 2; note($v); [$h] = f(); $h = 0; note($v);",
+    ),
+    php(
+        "places that want a reference",
+        "<?php\nclass A { public ?A $n = null; public $l = [1, 2]; public $active = [5]; function &g() { return $this->l; } static function &s() { static $v = [1]; return $v; } } function add(&$x) { $x[] = 9; } $a = new A; $a->n = new A; $z = null; $o = [new A];\nfunction &back($a) { return $a?->n->g(); } function &twice($a) { return $a?->n?->g(); } foreach ([$a, $z] as $i) { try { $r = &back($i); $r[] = 3; unset($r); $r = &twice($i); note($r); unset($r); } catch (Error $e) { note($e->getMessage()); } } note($a);\nfunction &items($l) { yield array_values($l)[0]; yield 'k' => array_values($l)[0]; yield array_values($l); } foreach (items([[1], [2]]) as &$v) { $v[] = 1; note($v); } unset($v);\n[&$p] = array_values($o)[0]->l; $p = 7; note($o); array_values($o)[0]->l[] = 8; note($o); foreach (array_values($o)[0]->l as &$v) { $v++; } unset($v); note($o);\nassert($a?->n?->g() === [1, 2, 3]); note($a?->active); try { note($z?->active->g()); } catch (Error $e) { note($e->getMessage()); } note([$a?->g(), 'k' => $a?->n->g()], $a?->n::s(), $z?->n::s()?->g());",
+    ),
+    over_lines(
+        "null-safe chains over lines",
+        "<?php\nclass A { public ?A $n = null; public $l = []; function &g($x = 1) { return $this->l; } }\nfunction add(&$x) { $x[] = 1; } $a = new A; $z = null;\nforeach ([fn () => $a\n    ?->n\n    ?->g(\n        2\n    ), fn () => $z\n    ?->n // why\n    ->g(), fn () => add(\n    $a /* here */\n        ?->g()\n)] as $f) {\n    try { note($f()); } catch (Error $e) { note($e->getMessage()); }\n}\nnote($a, __LINE__);",
     ),
     php(
         "assert keeps its text",

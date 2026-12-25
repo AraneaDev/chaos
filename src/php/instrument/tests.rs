@@ -39,6 +39,47 @@ fn an_inner_mutant_stays_reachable_inside_the_original() {
 }
 
 #[test]
+fn a_null_safe_call_stays_the_last_thing_that_is_called() {
+    for (source, expected) in [
+        ("f($a?->g());", "f((@on(2)?($a??$a->g()):($a))?->g());"),
+        (
+            "$x = $a->b?->$n($c);",
+            "$x = (@on(1)?(@value($a->b)??(null)->$n()):($a->b))?->$n($c);",
+        ),
+        (
+            "$x = $a?->b->c();",
+            "$x = (@on(1)?($a??@missing($a->b)):($a))?->b->c();",
+        ),
+        // When there is no `$a`, the second arrow is not reached.
+        (
+            "$x = $a?->b->c?->d();",
+            "$x = (@on(1)?(($chaosReceiver=($a))===null?null:\
+             [$chaosReceiver->b->c,$chaosReceiver=null][0]??(null)->d()):\
+             ((@on(2)?($a??@missing($a->b)):($a))?->b->c))?->d();",
+        ),
+        // No call at the end, so no reference.
+        ("$x = $a?->b;", "$x = (@on(1)?($a->b):($a?->b));"),
+        (
+            "$x = \"$a?->b\";",
+            "$x = (@on(1)?(\"$a->b\"):(\"$a?->b\"));",
+        ),
+    ] {
+        let body = body(source);
+        let body = body.strip_prefix("if(@on(1));else ").unwrap_or(&body);
+        assert_eq!(body, expected, "{source}");
+    }
+}
+
+#[test]
+fn a_property_that_would_be_named_twice_is_left_out() {
+    let source = "<?php $x = $a?->{f()}->g(); $x = $a?->{f()}; $x = $a?->{f()}();";
+    let made = made(source);
+    let reasons: Vec<&str> = made.left_out.iter().map(|l| l.reason).collect();
+    assert_eq!(reasons, [NAMED_TWICE]);
+    assert_eq!(made.switched.len(), 2);
+}
+
+#[test]
 fn each_place_has_its_own_form() {
     for (source, expected) in [
         ("a();", "if(@on(1));else a();"),
