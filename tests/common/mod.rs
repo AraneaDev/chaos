@@ -64,47 +64,95 @@ pub fn jest_modules(major: u32) -> PathBuf {
 /// file in there into a cache outside the repository. `CHAOS_TEST_NODE_MODULES` names another
 /// folder for the cache.
 fn installed(from: &str) -> PathBuf {
+    let files = ["package.json", "package-lock.json"];
+    let folder = installed_once(
+        &format!("typescript/{from}"),
+        files,
+        cache_folder("CHAOS_TEST_NODE_MODULES", "node"),
+        std::process::Command::new("npm").args([
+            "ci",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+        ]),
+    );
+    folder.join("node_modules")
+}
+
+/// A `vendor` with this major version of PHPUnit, from the lock file in `tests/projects/php`.
+/// `CHAOS_TEST_VENDOR` names another folder for the cache. The lock file is for the PHP that this
+/// PHPUnit needs, so an older one can install it and not run it.
+#[allow(dead_code)]
+pub fn phpunit_vendor(major: u32) -> PathBuf {
+    let files = ["composer.json", "composer.lock"];
+    let folder = installed_once(
+        &format!("php/phpunit{major}"),
+        files,
+        cache_folder("CHAOS_TEST_VENDOR", "php"),
+        std::process::Command::new("composer").args([
+            "install",
+            "--no-interaction",
+            "--no-progress",
+            "--no-plugins",
+            "--no-scripts",
+        ]),
+    );
+    folder.join("vendor")
+}
+
+fn cache_folder(variable: &str, name: &str) -> PathBuf {
+    std::env::var_os(variable).map_or_else(
+        || {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            home.join(".cache/chaos-dev").join(name)
+        },
+        PathBuf::from,
+    )
+}
+
+/// The folder in `cache` where `install` has run on `files`, the last of which is the lock file,
+/// of the folder `from` in `tests/projects`.
+fn installed_once(
+    from: &str,
+    files: [&str; 2],
+    cache: PathBuf,
+    install: &mut std::process::Command,
+) -> PathBuf {
     use std::hash::{Hash, Hasher};
-    use std::process::{Command, Stdio};
     static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
 
-    let name = from;
     let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/projects/typescript")
-        .join(name);
-    let lock = std::fs::read(from.join("package-lock.json")).unwrap();
+        .join("tests/projects")
+        .join(from);
+    let name = from.file_name().unwrap().to_string_lossy().into_owned();
+    let lock = std::fs::read(from.join(files[1])).unwrap();
     let mut hasher = std::hash::DefaultHasher::new();
     lock.hash(&mut hasher);
-    let cache = std::env::var_os("CHAOS_TEST_NODE_MODULES").map_or_else(
-        || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/chaos-dev/node"),
-        PathBuf::from,
-    );
     let name = format!("{name}-{:016x}", hasher.finish());
     let folder = cache.join(&name);
     if !folder.exists() {
         // Renamed into place, so that another test program never sees half of it.
         let unfinished = cache.join(format!("{name}.{}", std::process::id()));
         std::fs::create_dir_all(&unfinished).unwrap();
-        for file in ["package.json", "package-lock.json"] {
+        for file in files {
             std::fs::copy(from.join(file), unfinished.join(file)).unwrap();
         }
-        let installed = Command::new("npm")
-            .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        let installed = install
             .current_dir(&unfinished)
-            .stdin(Stdio::null())
+            .stdin(std::process::Stdio::null())
             .output()
-            .expect("npm is needed for the tests with a real test runner");
+            .unwrap_or_else(|error| panic!("{install:?} is needed for these tests: {error}"));
         assert!(
             installed.status.success(),
-            "npm ci: {}",
+            "{install:?}: {}",
             String::from_utf8_lossy(&installed.stderr)
         );
         if std::fs::rename(&unfinished, &folder).is_err() {
             let _ = std::fs::remove_dir_all(&unfinished);
         }
     }
-    folder.join("node_modules")
+    folder
 }
 
 /// Links the packages of `vitest_modules` into `node_modules`. What else is in there comes from a

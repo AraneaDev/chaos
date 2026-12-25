@@ -1,0 +1,12 @@
+{
+    "description": "Only for the tests of Chaos",
+    "require": {
+        "phpunit/phpunit": "^13.0"
+    },
+    "config": {
+        "allow-plugins": false,
+        "platform": {
+            "php": "8.4.1"
+        }
+    }
+}
