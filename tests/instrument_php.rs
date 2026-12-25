@@ -294,6 +294,10 @@ const SNIPPETS: &[Snippet] = &[
         "<?php\nclass A { public ?A $n = null; public $v = 1; function me(): ?A { return $this; } function no(): ?A { return null; } } $a = new A; $a->n = new A; $z = null; function f() { note('evaluated'); return 1; }\nnote($a?->n?->v, $a?->n->n?->v, $z?->x->y(f()), $a?->me()->no()?->me()->v, $z?->a, isset($z?->a), \"{$a?->v}\", $a?->me()?->n?->v . 'x'); $z?->m(f()); $a?->me()->no();",
     ),
     php(
+        "other calls that give back a reference",
+        "<?php\nclass A { public $l = [1, 2]; public static $s = [3]; function &m() { return $this->l; } static function &t() { return self::$s; } } $v = [4]; function &f() { global $v; return $v; } function add(&$x) { $x[] = 9; } $a = new A; $c = function &() use ($a) { return $a->l; };\nadd(f()); add($a->m()); add(A::t()); add($c()); add((f())); add(x: $a->m()); note($v, $a, A::$s); foreach (f() as &$i) { $i++; } unset($i); foreach ($a->m() as &$i) { $i--; } unset($i); note($v, $a);\nfunction &one() { return f(); } function &two($a) { return $a->m(); } function &three() { return A::t(); } add(one()); add(two($a)); add(three()); note($v, $a, A::$s); function &gen($a) { yield f(); yield 1 => $a->m(); yield A::t(); } foreach (gen($a) as &$i) { $i[] = 7; } unset($i); note($v, $a, A::$s);\n$r = &f(); $r[] = 8; $q = [f(), 'k' => $a->m()]; $q[0][] = 1; foreach (f() as $k => $i) { if ($k === 0) { $r[] = 6; } note($i); } note($v, $q); $w = f() ?: 1; $w[] = 2; note($v); [$h] = f(); $h = 0; note($v);",
+    ),
+    php(
         "assert keeps its text",
         "<?php\nfunction f($x) { assert($x > 1 && $x !== 5); return $x + 1; } note(f(2)); try { f(1); } catch (AssertionError $e) { note($e->getMessage(), $e->getLine()); } try { \\assert(!is_int(5)); } catch (AssertionError $e) { note($e->getMessage()); } try { assert(1 > 2, 'own' . 'text'); } catch (AssertionError $e) { note($e->getMessage()); }",
     ),

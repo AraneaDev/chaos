@@ -251,7 +251,11 @@ impl<'t> Finder<'t> {
             Expression::Assignment(node) => {
                 self.assignment(node);
                 self.target(node.lhs);
-                self.expression(node.rhs);
+                if blocks::is_by_reference(node.lhs) {
+                    self.variable(node.rhs, Spot::Fixed);
+                } else {
+                    self.expression(node.rhs);
+                }
             }
             Expression::Conditional(node) => {
                 if let Some(then) = node.then {
@@ -630,15 +634,23 @@ impl<'t> Finder<'t> {
         match node {
             Yield::Value(node) => {
                 if let Some(value) = node.value {
-                    self.expression(value);
+                    self.yielded(value);
                 }
             }
             Yield::Pair(node) => {
                 self.without_key(range, node);
                 self.expression(node.key);
-                self.expression(node.value);
+                self.yielded(node.value);
             }
             Yield::From(node) => self.expression(node.iterator),
+        }
+    }
+
+    fn yielded(&mut self, value: &'t Expression<'t>) {
+        if self.running.last().is_some_and(|it| it.by_reference) {
+            self.variable(value, Spot::Fixed);
+        } else {
+            self.expression(value);
         }
     }
 }

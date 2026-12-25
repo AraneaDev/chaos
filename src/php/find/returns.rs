@@ -171,7 +171,13 @@ impl<'t> Finder<'t> {
         // What a call does besides giving back a value stays, as with Infection. So does what a
         // new object does.
         let acts = matches!(value, Expression::Call(_) | Expression::Instantiation(_));
-        let written = acts.then(|| format!("[{}, {instead}][1]", self.splice(range, &[])));
+        let mut written = acts.then(|| format!("[{}, {instead}][1]", self.splice(range, &[])));
+        // PHP does not compile an item of such a list where it wants a reference.
+        if let Some(written) = &mut written
+            && matches!(place, Place::Statement { .. })
+        {
+            written.push_str(&format!(" ?? {instead}"));
+        }
         let original = normalise(self.text(range));
         self.emit_full(
             Mutator::Return,
@@ -428,6 +434,21 @@ mod tests {
         let found = found_in(&format!("<?php\n{src}"), &FindOptions::default());
         let whole = |m: &&Mutant| m.span == mutant.span;
         assert_eq!(found.mutants.iter().filter(whole).count(), 1);
+        // PHP does not compile this without something behind the list.
+        let mutant = one("function &f(): array { return a(); }", "1:31 a() -> []");
+        assert_eq!(mutant.code(), "[a(), []][1] ?? []");
+    }
+
+    #[test]
+    fn what_a_reference_is_taken_from_stays_as_it_is() {
+        for src in [
+            "function &f($l) { yield array_values($l)[0]; yield 1 => array_values($l)[0]; }",
+            "[&$a] = array_values($l)[0]; $a = [&array_values($l)[0]];",
+        ] {
+            assert!(made(src, Mutator::Unwrap).is_empty(), "{src}");
+        }
+        let src = "function f($l) { yield array_values($l)[0]; }";
+        assert_eq!(made(src, Mutator::Unwrap).len(), 1);
     }
 
     /// It has no statement that a switch could choose between.

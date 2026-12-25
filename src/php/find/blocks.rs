@@ -13,7 +13,7 @@ pub(super) enum Around {
 const NEVER: &str = "never matches";
 
 /// The variable of a `foreach` that is a reference, also inside a list.
-fn is_by_reference(target: &Expression<'_>) -> bool {
+pub(super) fn is_by_reference(target: &Expression<'_>) -> bool {
     let elements = match target {
         Expression::UnaryPrefix(node) => return node.operator.is_reference(),
         Expression::Array(node) => &node.elements,
