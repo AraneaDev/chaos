@@ -1059,7 +1059,7 @@ pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
         mutator: s.mutator,
         reason: s.reason,
     };
-    serde_json::to_string_pretty(&serde_json::json!({
+    serde_json::to_string_pretty(&in_order(serde_json::json!({
         "file": listing.file,
         "mutants": listing.mutants.iter().map(|m| listed(m, None)).collect::<Vec<_>>(),
         "left_out": (listing.left_out.iter())
@@ -1069,7 +1069,15 @@ pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
         "ignored": (listing.ignored.iter())
             .map(|(m, reason)| listed(m, Some(reason)))
             .collect::<Vec<_>>(),
-    }))
+    })))
+}
+
+/// A value with the names in every object in the order of the alphabet. `serde_json` does that
+/// by itself, unless a crate in the program asks it to keep the order they came in, as one below
+/// the parser of PHP does.
+pub(crate) fn in_order(mut value: serde_json::Value) -> serde_json::Value {
+    value.sort_all_objects();
+    value
 }
 
 pub(crate) const SWITCH: &str = "could not be switched";

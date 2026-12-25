@@ -194,7 +194,7 @@ impl Machine {
 }
 
 fn entry(binary: &Path) -> serde_json::Value {
-    serde_json::json!({"command": binary.to_str().unwrap(), "args": ["mcp"]})
+    serde_json::json!({"args": ["mcp"], "command": binary.to_str().unwrap()})
 }
 
 /// Every file below `dir`, with its bytes.

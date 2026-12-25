@@ -204,6 +204,40 @@ fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Whether the names in every object of a value are in the order of the alphabet.
+fn is_in_order(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.keys().is_sorted() && fields.values().all(is_in_order),
+        Value::Array(items) => items.iter().all(is_in_order),
+        _ => true,
+    }
+}
+
+/// Which crates are in the program decides whether `serde_json` keeps names in the order they
+/// came in. What Chaos writes does not change with that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn names_in_schemas_and_data_are_in_order() {
+    let project = Project::priced();
+    let server = Server::start(&project).await;
+    for tool in server.client.list_all_tools().await.unwrap() {
+        let tool = serde_json::to_value(&tool).unwrap();
+        for schema in ["inputSchema", "outputSchema"] {
+            assert!(
+                is_in_order(&tool[schema]),
+                "{}: {}",
+                tool["name"],
+                tool[schema]
+            );
+        }
+    }
+    let request = CallToolRequestParams::new("check").with_arguments(arguments(json!({})));
+    let result = call_with(&server, request).await;
+    assert!(is_in_order(&result["structuredContent"]), "{result}");
+    let result = call(&server, json!({"file": "price.py"})).await;
+    assert!(result["structuredContent"].is_object(), "{result}");
+    assert!(is_in_order(&result["structuredContent"]), "{result}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lists_the_tools_with_their_schemas() {
     let project = Project::priced();

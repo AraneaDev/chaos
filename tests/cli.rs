@@ -668,6 +668,10 @@ fn list_as_json_has_the_place_of_each_mutant_and_why_others_are_not_made() {
     assert_eq!(code, 0, "{err}");
     let json: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(json["file"], "odd.py");
+    // The names are in the order of the alphabet, whatever crates are in the program.
+    for fields in [&json, &json["mutants"][0], &json["skipped"][0]] {
+        assert!(fields.as_object().unwrap().keys().is_sorted(), "{fields}");
+    }
     let mutants = json["mutants"].as_array().unwrap();
     for m in mutants {
         let at = |key: &str| m[key].as_u64().unwrap() as usize;

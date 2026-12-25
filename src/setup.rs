@@ -6,6 +6,7 @@
 
 pub mod clients;
 
+use crate::report::in_order;
 use crate::update::managed_by;
 use clients::{
     Claude, JsonFile, SERVERS, SettingsFile, add_allowed, add_entry, allowed_entries, backup,
@@ -214,7 +215,7 @@ pub struct Splice {
 
 /// The entry every JSON client gets.
 pub fn entry_value(binary: &Path) -> Value {
-    serde_json::json!({"command": binary.to_string_lossy(), "args": ["mcp"]})
+    in_order(serde_json::json!({"command": binary.to_string_lossy(), "args": ["mcp"]}))
 }
 
 /// The record at `path`, `None` when there is none. One from a newer Chaos, or one that

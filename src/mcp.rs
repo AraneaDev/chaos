@@ -9,7 +9,7 @@ use crate::audit::{AuditError, AuditRequest, audit, blocking, line_range, time_l
 use crate::config::UserSettings;
 use crate::host::{CheckReport, report};
 use crate::ignored::{IgnoreReport, ignore};
-use crate::report::{ProgressText, Report, Shown};
+use crate::report::{ProgressText, Report, Shown, in_order};
 use crate::runs::RunId;
 use crate::schedule::Progress;
 use crate::triage::{MAX_FILES, TIME_LIMIT, TriageReport, TriageRequest, max_files, triage};
@@ -279,8 +279,18 @@ impl ServerHandler for Chaos {
         let check = tool(CHECK, CHECK_DESCRIPTION)
             .with_input_schema::<CheckInput>()
             .with_output_schema::<CheckReport>();
+        let mut tools = vec![audit, verify, ignore, triage, check];
+        for tool in &mut tools {
+            let schemas = [Some(&mut tool.input_schema), tool.output_schema.as_mut()];
+            for schema in schemas.into_iter().flatten() {
+                let fields = std::mem::take(Arc::make_mut(schema));
+                if let serde_json::Value::Object(fields) = in_order(fields.into()) {
+                    *schema = Arc::new(fields);
+                }
+            }
+        }
         Ok(ListToolsResult {
-            tools: vec![audit, verify, ignore, triage, check],
+            tools,
             ..Default::default()
         })
     }
@@ -290,7 +300,7 @@ impl ServerHandler for Chaos {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
+        let arguments = in_order(request.arguments.unwrap_or_default().into());
         let result = match request.name.as_ref() {
             AUDIT => {
                 let input = parse_input::<AuditInput>(arguments, &[("file", "x".into())]);
@@ -431,7 +441,7 @@ impl Chaos {
             forwarder.finish().await;
         }
         match result {
-            Ok(Ok(report)) => match serde_json::to_value(&report) {
+            Ok(Ok(report)) => match serde_json::to_value(&report).map(in_order) {
                 Ok(data) => {
                     let content = vec![ContentBlock::text(report.text())];
                     // Part of the work with an error: the result has both.
@@ -528,7 +538,7 @@ fn cancelled() -> String {
 
 /// The answer of the `check` tool, as text and as data.
 fn checked(report: &CheckReport) -> CallToolResult {
-    match serde_json::to_value(report) {
+    match serde_json::to_value(report).map(in_order) {
         Ok(data) => {
             let mut result = CallToolResult::success(vec![ContentBlock::text(report.text())]);
             result.structured_content = Some(data);
