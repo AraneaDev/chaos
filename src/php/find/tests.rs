@@ -189,6 +189,12 @@ function g(int ...$x): \Generator {
     catch (R | \TypeError) { } catch (\Exception $e) { return $e; }
     finally { $h = null; }
 }
+function h(array $a) {
+    try { static $n = 1; if ($n++) goto a; a: $GLOBALS == $a; } catch (R) { static $m = 1; }
+    finally { static $o = 1; b: if ($o++ < 3) goto b; function i() {} }
+    foreach ($a as &$v) { static $p = 1; c: $p++; class D { function __toString() { return 'd'; } } }
+    for (;;) { static $q = 1; d: if ($q++ > 3) break; }
+}
 $i = $j = &$k['l']; $i ??= []; $i['m'] ??= 1 <=> 2; $i['n'][] = clone $j;
 isset($i['a'], $i->b[1 + 1]); empty($i['c']); $x = @$i[~1] ?: 'd';
 $x = match (true) { $i instanceof C, $i > 1 => $j, default => throw new R };

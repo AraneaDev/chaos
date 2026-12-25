@@ -1,0 +1,229 @@
+//! What the text looks like. `tests/instrument_php.rs` runs it.
+
+use super::*;
+use crate::find::FindOptions;
+use crate::php::find::find_mutants;
+
+fn found(source: &str) -> Found {
+    find_mutants(source, Path::new("a.php"), &FindOptions::default()).unwrap()
+}
+
+fn made(source: &str) -> Instrumented {
+    instrument(source, &found(source), "tok", Path::new("/r.php"))
+}
+
+const LOAD: &str = "require_once '/r.php';\\ChaosRuntime::loaded('tok');";
+
+/// The file without what loads the helper, and with a short name for it.
+fn body(source: &str) -> String {
+    let made = made(&format!("<?php\n{source}"));
+    assert_eq!(made.left_out, []);
+    let start = format!("<?php {LOAD}\n");
+    let body = made.source.strip_prefix(&start).unwrap();
+    body.replace("\\ChaosRuntime::", "@")
+}
+
+#[test]
+fn a_switch_keeps_the_original_last() {
+    assert_eq!(
+        body("$x = [1];"),
+        "$x = (@on(1)?([]):([(@on(2)?(1 + 1):(@on(3)?(1 - 1):(1)))]));"
+    );
+}
+
+#[test]
+fn an_inner_mutant_stays_reachable_inside_the_original() {
+    let body = body("$x = trim($a . 2);");
+    let original = body.rsplit_once(":(trim(").unwrap().1;
+    assert!(original.contains("$a . (@on("), "{body}");
+}
+
+#[test]
+fn each_place_has_its_own_form() {
+    for (source, expected) in [
+        ("a();", "if(@on(1));else a();"),
+        (
+            "for (;;) { break; }",
+            "for (;!@on(1);) { if(@on(2))continue;else break; }",
+        ),
+        (
+            "foreach ($a as &$b) {}",
+            "if(@on(1));else foreach ($a as &$b) {}",
+        ),
+        (
+            "function a() { ?>b<?php }",
+            "function a() {if(@on(1));else{ ?>b<?php }}",
+        ),
+        (
+            "switch ($a) { case B: $b = $c; }",
+            "switch ($a) { case B:if(@on(1));else{ $b = $c;} }",
+        ),
+        (
+            "$x = match ($a) { $b => $c };",
+            "$x = match ($a) { (@on(1)?(@nothing()):($b)) => $c };",
+        ),
+        (
+            "switch ($a->b) { case B: case C: }",
+            "switch ((@is(1)?($chaosSubject=($a->b)):((@is(2)?($chaosSubject=($a->b)):($a->b))))) \
+             { case (@on(1)?(!$chaosSubject):(B)): case (@on(2)?(!$chaosSubject):(C)): }",
+        ),
+        (
+            "try { } catch (A|B) { } finally { $a = $b; }",
+            "try {if(@on(3))$chaosEnded=false; if(@on(3))$chaosEnded=true;} \
+             catch (A|B $chaosCaught) {if(@on(1)){if ($chaosCaught instanceof A) { throw $chaosCaught; }}\
+             if(@on(2)){if ($chaosCaught instanceof B) { throw $chaosCaught; }}\
+             unset($chaosCaught); if(@on(3))$chaosEnded=true;} \
+             finally {if(!@on(3)||$chaosEnded){if(@on(4));else{ $a = $b; }}}",
+        ),
+        (
+            "function &f() { return $a; }",
+            "function &f() {if(@on(1));else{ if(@on(2))return null;else return $a; }}",
+        ),
+        (
+            "$x = f(trim($a)[0]);",
+            "$x = f(@value(@on(1)?($a):(trim($a)))[(@on(2)?(0 + 1):(@on(3)?(0 - 1):(0)))]);",
+        ),
+        ("assert($a and 1);", ""),
+    ] {
+        let body = body(source);
+        if expected.is_empty() {
+            // Every copy is an `assert` as somebody would type it.
+            assert!(body.ends_with(":(assert($a and 1))))))));"), "{body}");
+            assert!(body.contains("?(assert(($a or 1))):"), "{body}");
+        } else {
+            assert_eq!(body, expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn the_helper_is_loaded_before_anything_runs() {
+    let html = format!("<?php {LOAD} ?>");
+    for (source, before, text) in [
+        ("<?php\n/** a */\nclass A {}", "<?php", format!(" {LOAD}")),
+        ("<?php", "<?php", format!(" {LOAD}")),
+        ("\u{feff}<?php a();", "\u{feff}<?php", format!(" {LOAD}")),
+        (
+            "#!/bin/php\n<?php\nnamespace A;\nb();",
+            "#!/bin/php\n<?php\nnamespace A;",
+            format!(" {LOAD}"),
+        ),
+        (
+            "<?php\ndeclare(strict_types=1);\n// a\nnamespace B;\n\nc();",
+            "<?php\ndeclare(strict_types=1);\n// a\nnamespace B;",
+            format!(" {LOAD}"),
+        ),
+        (
+            "<?php declare(strict_types=1) ?>\n<?php a();",
+            "<?php declare(strict_types=1) ",
+            format!(";{LOAD}"),
+        ),
+        (
+            "<?php namespace A ?>\n<?php b();",
+            "<?php namespace A ",
+            format!(";{LOAD}"),
+        ),
+        (
+            "<?php ; namespace A { b(); } namespace C { d(); }",
+            "<?php ; namespace A {",
+            format!(" {LOAD}"),
+        ),
+        (
+            "<?php declare(ticks=1) { a(); }",
+            "<?php",
+            format!(" {LOAD}"),
+        ),
+        ("<p>\n<?php a() ?>", "<p>\n<?php", format!(" {LOAD}")),
+        ("<p>\n<?= $a ?>", "<p>\n", html.clone()),
+        ("<?= $a ?>", "", html),
+        ("<p>a</p>", "<p>a</p>", String::new()),
+        ("", "", String::new()),
+    ] {
+        let none = Found {
+            mutants: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let made = instrument(source, &none, "tok", Path::new("/r.php"));
+        let after = source.strip_prefix(before).unwrap();
+        assert_eq!(made.source, format!("{before}{text}{after}"));
+    }
+}
+
+#[test]
+fn a_path_can_have_anything_in_it() {
+    use std::os::unix::ffi::OsStrExt;
+    for (path, expected) in [
+        (&b"/a b/\xc3\xa9.php"[..], "'/a b/\u{e9}.php'"),
+        (b"/it's\\$a", r"'/it\'s\\$a'"),
+        (b"/a\nb", r#""\x2f\x61\x0a\x62""#),
+        (b"/\xff", r#""\x2f\xff""#),
+    ] {
+        let path = Path::new(std::ffi::OsStr::from_bytes(path));
+        let made = instrument("<?php", &found("<?php"), "tok", path);
+        let start = format!("<?php require_once {expected};");
+        assert!(made.source.starts_with(&start), "{}", made.source);
+    }
+}
+
+/// Whether the original comes back when what was put in goes away, with every line in its place.
+fn only_adds(original: &str, made: &str) -> bool {
+    let lines = original.split('\n').count() == made.split('\n').count();
+    let same = original.split('\n').zip(made.split('\n')).all(|(a, b)| {
+        let mut rest = b.bytes();
+        a.bytes().all(|byte| rest.any(|other| other == byte))
+    });
+    lines && same
+}
+
+#[test]
+fn every_line_stays_where_it_is() {
+    let source = "/** first */\nfunction f(\n  $x /* y */\n) {\n  // what\n  $s = \"a\n{$x[1 + 1]}\n\";\n  for (;;) {\n    if ($x && # one\n        $s || !$a) break;\n  }\n  return $x?->b(\n    '𝒳' . 'é',\n    [<<<A\n      c {$x['d']}\n      A, 2],\n  );\n}\n?>\n<p>\n<?= $x\n + 1 ?>\n</p>\n";
+    for start in [
+        "<?php\n",
+        "\u{feff}<?php\n",
+        "#!/bin/php\n<?php\n",
+        "a\n<?php\n",
+    ] {
+        let source = format!("{start}{source}");
+        for source in [source.replace('\n', "\r\n"), source] {
+            let made = made(&source);
+            assert_eq!(made.left_out, [], "{source}");
+            assert!(made.switched.len() > 30);
+            assert!(made.source.starts_with(start.split('\n').next().unwrap()));
+            assert!(only_adds(&source, &made.source), "{}", made.source);
+        }
+    }
+}
+
+#[test]
+fn what_cannot_be_written_costs_no_other() {
+    let source = "<?php\n$x = f(1);\n$y = $x == function () { ?>\na<?php };\nassert((function () { b(); return 1; })());";
+    let found = found(source);
+    let made = made(source);
+    let reasons: Vec<&str> = made.left_out.iter().map(|l| l.reason).collect();
+    assert!(reasons.contains(&HAS_LINES), "{reasons:?}");
+    assert!(reasons.contains(&IN_ASSERT), "{reasons:?}");
+    assert!(made.switched.contains(&1));
+    let mut all = made.switched.clone();
+    all.extend(made.left_out.iter().map(|l| l.id));
+    all.sort_unstable();
+    let ids: Vec<u32> = found.mutants.iter().map(|m| m.id).collect();
+    assert_eq!(all, ids);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_has_no_switches() {
+    let found = found("<?php a();");
+    let made = instrument("<?php a(;", &found, "tok", Path::new("/r.php"));
+    assert_eq!(made.source, "<?php a(;");
+    assert!(made.switched.is_empty());
+    assert_eq!(made.left_out[0].reason, BREAKS_FILE);
+}
+
+#[test]
+fn a_long_chain_loses_its_innermost_switches() {
+    let source = format!("<?php $x = $a{};", " + $b".repeat(210));
+    let made = made(&source);
+    assert!(made.left_out.iter().all(|l| l.reason == TOO_DEEP));
+    assert_eq!(made.switched.len(), MAX_SWITCHES);
+}

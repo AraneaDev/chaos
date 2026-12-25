@@ -1,6 +1,7 @@
 //! What the tests of every family use.
 
 use super::*;
+use crate::php::instrument::{RUNTIME, instrument};
 
 /// The mutants of one kind as `line:column original -> replacement`. `src` is PHP without the
 /// opening tag, which stands on a line of its own before it that does not count.
@@ -45,76 +46,23 @@ pub(super) fn written(file: &str, m: &Mutant) -> String {
     }
 }
 
-/// The file with a switch between the mutant and what was there, in the simplest form that can
-/// do that. `z()` is the switch.
-pub(super) fn switched(file: &str, m: &Mutant) -> String {
-    let around =
-        |span: Span, text: String| format!("{}{text}{}", &file[..span.start], &file[span.end..]);
-    let text = |span: Span| &file[span.start..span.end];
-    match m.place {
-        Place::Expression => around(
-            m.span,
-            format!("(z() ? ({}) : ({}))", m.code(), text(m.span)),
-        ),
-        Place::Statement { statement } => {
-            let before = &file[statement.start..m.span.start];
-            let after = &file[m.span.end..statement.end];
-            let changed = format!("{before}{}{after}", m.code());
-            let original = text(statement);
-            around(
-                statement,
-                format!("{{ if (z()) {{ {changed}; }} else {{ {original}; }} }}"),
-            )
-        }
-        Place::FunctionBody { insert_at } => {
-            let at = Span {
-                start: insert_at,
-                end: insert_at,
-            };
-            around(at, "if (z()) { return; } ".to_string())
-        }
-        Place::MatchCase { colon, .. } => {
-            let body = Span {
-                start: colon + 1,
-                end: m.span.end,
-            };
-            around(body, format!(" if (!z()) {{ {} }}", text(body)))
-        }
-        Place::CaseLabel { subject } => format!(
-            "{}($chaosSubject = ({})){}(z() ? ({}) : ({})){}",
-            &file[..subject.start],
-            text(subject),
-            &file[subject.end..m.span.start],
-            m.code(),
-            text(m.span),
-            &file[m.span.end..]
-        ),
-        Place::CatchBody {
-            insert_at,
-            variable_at,
-        } => {
-            let variable_at = variable_at.unwrap_or(insert_at);
-            let name = if variable_at < insert_at {
-                " $chaosCaught"
-            } else {
-                ""
-            };
-            format!(
-                "{}{name}{} if (z()) {{ {} }}{}",
-                &file[..variable_at],
-                &file[variable_at..insert_at],
-                m.code(),
-                &file[insert_at..]
-            )
-        }
-    }
+/// The file with a switch for each of these, which loads the helper from `runtime`.
+fn switched(file: &str, mutants: &[Mutant], runtime: &Path) -> String {
+    let found = Found {
+        mutants: mutants.to_vec(),
+        skipped: Vec::new(),
+    };
+    let made = instrument(file, &found, "tok", runtime);
+    assert_eq!(made.left_out, [], "{file}");
+    made.source
 }
 
-/// What `php` says, or `None` on a machine without it.
-fn php(args: &[&std::ffi::OsStr]) -> Option<String> {
+/// What `php` says with this mutant switched on, or `None` on a machine without it.
+fn php(args: &[&std::ffi::OsStr], mutant: u32) -> Option<String> {
     let run = std::process::Command::new("php")
         .args(["-n", "-d", "display_errors=1", "-d", "error_reporting=-1"])
         .args(args)
+        .env("CHAOS_MUTANT", mutant.to_string())
         .output();
     match run {
         Ok(output) => {
@@ -129,33 +77,38 @@ fn php(args: &[&std::ffi::OsStr]) -> Option<String> {
     }
 }
 
-/// Lets PHP compile a file with each of these changes, and gives what it does not take. The
-/// parser knows the grammar only, and one change that PHP refuses stops the whole file.
+/// Lets PHP compile a file with each of these changes, and one with all of them, and gives what
+/// it does not take. The parser knows the grammar only, and one change that PHP refuses stops
+/// the whole file.
 pub(super) fn refused_by_php(file: &str, mutants: &[Mutant]) -> Vec<String> {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("original.php");
     std::fs::write(&path, file).unwrap();
-    if let Some(said) = php(&["-l".as_ref(), path.as_os_str()]) {
+    if let Some(said) = php(&["-l".as_ref(), path.as_os_str()], 0) {
         assert!(said.contains("No syntax errors"), "{said}");
     }
+    let mut all: Vec<(String, &[Mutant])> = (mutants.iter())
+        .map(|m| (shown(m.line, m), std::slice::from_ref(m)))
+        .collect();
+    all.push(("all of them".to_string(), mutants));
     let mut refused = Vec::new();
-    for (batch, mutants) in mutants.chunks(200).enumerate() {
-        let paths: Vec<_> = (0..mutants.len())
+    for (batch, chosen) in all.chunks(200).enumerate() {
+        let paths: Vec<_> = (0..chosen.len())
             .map(|index| folder.path().join(format!("{batch}-{index}.php")))
             .collect();
-        for (path, m) in paths.iter().zip(mutants) {
-            std::fs::write(path, switched(file, m)).unwrap();
+        for (path, (_, mutants)) in paths.iter().zip(chosen) {
+            std::fs::write(path, switched(file, mutants, Path::new("/runtime.php"))).unwrap();
         }
         let args = std::iter::once("-l".as_ref()).chain(paths.iter().map(|p| p.as_os_str()));
-        let Some(said) = php(&args.collect::<Vec<_>>()) else {
+        let Some(said) = php(&args.collect::<Vec<_>>(), 0) else {
             return refused;
         };
-        for (path, m) in paths.iter().zip(mutants) {
+        for (path, (what, _)) in paths.iter().zip(chosen) {
             let fine = format!("No syntax errors detected in {}", path.display());
             if !said.lines().any(|line| line == fine) {
                 let about = path.display().to_string();
                 let why = said.lines().find(|line| line.contains(&about));
-                refused.push(format!("{}: {}", shown(m.line, m), why.unwrap_or(&said)));
+                refused.push(format!("{what}: {}", why.unwrap_or(&said)));
             }
         }
     }
@@ -165,10 +118,11 @@ pub(super) fn refused_by_php(file: &str, mutants: &[Mutant]) -> Vec<String> {
 /// What a file writes when it runs with this change switched on.
 pub(super) fn output_with(file: &str, m: &Mutant) -> Option<String> {
     let folder = tempfile::tempdir().unwrap();
+    let runtime = folder.path().join("runtime.php");
+    std::fs::write(&runtime, RUNTIME).unwrap();
     let path = folder.path().join("a.php");
-    let source = format!("{}\nfunction z() {{ return true; }}", switched(file, m));
-    std::fs::write(&path, source).unwrap();
-    php(&[path.as_os_str()])
+    std::fs::write(&path, switched(file, std::slice::from_ref(m), &runtime)).unwrap();
+    php(&[path.as_os_str()], m.id)
 }
 
 fn shown(line: u32, m: &Mutant) -> String {

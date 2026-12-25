@@ -1,0 +1,190 @@
+//! What the tree says about where a switch can stand.
+
+use crate::mutant::Span;
+use crate::php::parse::span_of;
+use mago_syntax::cst::*;
+use mago_syntax::walker::MutWalker;
+use std::collections::{HashMap, HashSet};
+
+/// The parts of a `try` that ends with a `finally`.
+pub(super) struct Finally {
+    /// What is between the braces of the `try` and of each `catch`.
+    pub before: Vec<Span>,
+    /// The same of the `finally` itself.
+    pub last: Span,
+}
+
+/// Where the file can load the helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Opening {
+    /// In PHP code, behind something that is complete.
+    Code(usize),
+    /// In front of the closing tag that ends a statement.
+    Unended(usize),
+    /// In the text in front of a `<?=`.
+    Text(usize),
+}
+
+#[derive(Default)]
+pub(super) struct Places {
+    /// Nothing when there is no code.
+    pub opening: Option<Opening>,
+    /// Where the test of a `for` without one goes, by the span of its header.
+    pub for_tests: HashMap<Span, usize>,
+    /// By the span of the `finally`.
+    pub finals: HashMap<Span, Finally>,
+    /// Calls that stand where PHP can want a reference, or that such a thing is reached through.
+    pub arguments: HashSet<Span>,
+    /// Every `assert` with its condition alone, in the order of the source.
+    pub asserts: Vec<Span>,
+}
+
+impl Places {
+    pub(super) fn of(program: &Program<'_>) -> Self {
+        let mut places = Places {
+            opening: opening(program),
+            ..Places::default()
+        };
+        places.walk_program(program, &mut ());
+        places
+    }
+
+    /// The outermost `assert` around `span`.
+    pub(super) fn assert_around(&self, span: Span) -> Option<Span> {
+        let next = self.asserts.partition_point(|a| a.start <= span.start);
+        let around = *self.asserts.get(next.checked_sub(1)?)?;
+        (span.end <= around.end && span != around).then_some(around)
+    }
+
+    fn argument(&mut self, value: &Expression<'_>) {
+        let mut at = value.unparenthesized();
+        loop {
+            at = match at {
+                Expression::Call(_) => {
+                    self.arguments.insert(span_of(at));
+                    return;
+                }
+                Expression::ArrayAccess(node) => node.array,
+                Expression::Access(Access::Property(node)) => node.object,
+                _ => return,
+            }
+            .unparenthesized();
+        }
+    }
+}
+
+/// Between the braces of a block.
+fn inside(block: &Block<'_>) -> Span {
+    Span {
+        start: span_of(&block.left_brace).end,
+        end: span_of(&block.right_brace).start,
+    }
+}
+
+/// `declare` and `namespace` have to come first, so the helper is loaded behind them. It goes
+/// right behind what is there and not in front of what follows, which can have a comment that
+/// PHP keeps with it.
+fn opening(program: &Program<'_>) -> Option<Opening> {
+    let behind = |terminator: &Terminator<'_>| match terminator {
+        Terminator::ClosingTag(tag) | Terminator::TagPair(tag, ..) => {
+            Opening::Unended(span_of(tag).start)
+        }
+        other => Opening::Code(span_of(other).end),
+    };
+    let mut found = None;
+    for statement in program.statements.nodes {
+        match statement {
+            Statement::OpeningTag(tag) => {
+                let tag = match tag {
+                    OpeningTag::Full(tag) => span_of(tag).start + "<?php".len(),
+                    OpeningTag::Short(tag) => span_of(tag).start + "<?".len(),
+                };
+                found.get_or_insert(Opening::Code(tag));
+            }
+            Statement::Inline(_) | Statement::ClosingTag(_) | Statement::Noop(_) => {}
+            Statement::Declare(node) => match &node.body {
+                DeclareBody::Statement(Statement::Noop(end)) => {
+                    found = Some(Opening::Code(span_of(end).end));
+                }
+                DeclareBody::Statement(Statement::ClosingTag(tag)) => {
+                    found = Some(Opening::Unended(span_of(tag).start));
+                }
+                _ => break,
+            },
+            Statement::Namespace(node) => {
+                found = Some(match &node.body {
+                    NamespaceBody::Implicit(body) => behind(&body.terminator),
+                    NamespaceBody::BraceDelimited(body) => Opening::Code(inside(body).start),
+                });
+                break;
+            }
+            Statement::EchoTag(node) => {
+                found.get_or_insert(Opening::Text(span_of(node).start));
+                break;
+            }
+            _ => break,
+        }
+    }
+    found
+}
+
+impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Places {
+    fn walk_in_for(&mut self, node: &'ast For<'arena>, _: &mut ()) {
+        if node.conditions.is_empty() {
+            let header = Span {
+                start: span_of(&node.r#for).start,
+                end: span_of(&node.right_parenthesis).end,
+            };
+            let at = span_of(&node.conditions_semicolon).start;
+            self.for_tests.insert(header, at);
+        }
+    }
+
+    fn walk_in_try(&mut self, node: &'ast Try<'arena>, _: &mut ()) {
+        if let Some(last) = &node.finally_clause {
+            let caught = node.catch_clauses.iter().map(|clause| &clause.block);
+            let parts = Finally {
+                before: std::iter::once(&node.block)
+                    .chain(caught)
+                    .map(inside)
+                    .collect(),
+                last: inside(&last.block),
+            };
+            self.finals.insert(span_of(last), parts);
+        }
+    }
+
+    fn walk_in_argument_list(&mut self, node: &'ast ArgumentList<'arena>, _: &mut ()) {
+        for argument in node.arguments.iter() {
+            self.argument(argument.value());
+        }
+    }
+
+    fn walk_in_partial_argument_list(
+        &mut self,
+        node: &'ast PartialArgumentList<'arena>,
+        _: &mut (),
+    ) {
+        for argument in node.arguments.iter() {
+            match argument {
+                PartialArgument::Positional(argument) => self.argument(argument.value),
+                PartialArgument::Named(argument) => self.argument(argument.value),
+                _ => {}
+            }
+        }
+    }
+
+    fn walk_in_function_call(&mut self, node: &'ast FunctionCall<'arena>, _: &mut ()) {
+        let Expression::Identifier(name) = node.function else {
+            return;
+        };
+        let name = name.value();
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        let span = span_of(node);
+        let is_inside = self.asserts.last().is_some_and(|last| span.end <= last.end);
+        let is_assert = name.eq_ignore_ascii_case(b"assert");
+        if is_assert && node.argument_list.arguments.len() == 1 && !is_inside {
+            self.asserts.push(span);
+        }
+    }
+}
