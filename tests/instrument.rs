@@ -313,7 +313,7 @@ fn by_hand(src: &str, m: &Mutant) -> String {
             };
             format!("{} if False{}", &src[..end], &src[colon..])
         }
-        Place::CatchBody { .. } => unreachable!("only PHP has it"),
+        Place::CaseLabel { .. } | Place::CatchBody { .. } => unreachable!("only PHP has them"),
     }
 }
 

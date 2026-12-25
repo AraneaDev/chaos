@@ -12,18 +12,6 @@ pub(super) enum Around {
 /// How the report shows a value that never comes.
 const NEVER: &str = "never matches";
 
-/// Whether something can be worked out twice without a trace.
-fn is_plain(expr: &Expression<'_>) -> bool {
-    match expr.unparenthesized() {
-        Expression::Variable(Variable::Direct(_)) => true,
-        Expression::Access(Access::Property(node)) => {
-            node.property.is_identifier() && is_plain(node.object)
-        }
-        Expression::ArrayAccess(node) => is_plain(node.array) && is_plain(node.index),
-        other => other.is_literal(),
-    }
-}
-
 /// The variable of a `foreach` that is a reference, also inside a list.
 fn is_by_reference(target: &Expression<'_>) -> bool {
     let elements = match target {
@@ -49,13 +37,18 @@ fn types<'b, 'a>(hint: &'b Hint<'a>, all: &mut Vec<&'b Hint<'a>>) {
 
 impl<'t> Finder<'t> {
     pub(super) fn emptied(&mut self, mutator: Mutator, block: &Block<'_>, place: Place) {
+        let original = self.shown_block(block);
         let range = span_of(block);
-        let original = if self.text(range).contains('\n') {
+        self.emit_full(mutator, range, original, "{}".to_string(), None, place);
+    }
+
+    fn shown_block(&self, block: &Block<'_>) -> String {
+        let text = self.text(span_of(block));
+        if text.contains('\n') {
             format!("{{ {} }}", self.first_of(block.statements.nodes))
         } else {
-            normalise(self.text(range))
-        };
-        self.emit_full(mutator, range, original, "{}".to_string(), None, place);
+            normalise(text)
+        }
     }
 
     /// The first line of some statements, which says which ones they are. All of them would be
@@ -126,12 +119,17 @@ impl<'t> Finder<'t> {
     pub(super) fn switch(&mut self, node: &'t Switch<'t>) {
         self.expression(node.expression);
         let cases = node.body.cases();
-        // A value that is equal to none that the `switch` can have.
-        let never = match node.expression.unparenthesized() {
-            Expression::Literal(Literal::True(_)) => "false".to_string(),
-            subject if is_plain(subject) => format!("!({})", self.bare(subject)),
-            // Only equal to nothing at all.
-            _ => "[]".to_string(),
+        // PHP compares loosely here, so `true` or `false` is equal to any constant. What is equal
+        // to no subject is the opposite of that subject, which is worked out only once.
+        let (never, place) = match node.expression.unparenthesized() {
+            Expression::Literal(Literal::True(_)) => ("false".to_string(), Place::Expression),
+            subject @ (Expression::Literal(_) | Expression::Variable(Variable::Direct(_))) => {
+                (format!("!({})", self.bare(subject)), Place::Expression)
+            }
+            subject => {
+                let subject = span_of(subject);
+                ("!$chaosSubject".to_string(), Place::CaseLabel { subject })
+            }
         };
         let mut shares = false;
         for case in cases {
@@ -140,7 +138,7 @@ impl<'t> Finder<'t> {
             if let Some(value) = case.expression()
                 && (is_empty || shares)
             {
-                self.never(Mutator::Branch, value, &never);
+                self.never(Mutator::Branch, value, &never, place);
             }
             shares = is_empty;
             self.case(case);
@@ -155,7 +153,7 @@ impl<'t> Finder<'t> {
     }
 
     /// The value that something is compared with becomes one that never comes.
-    fn never(&mut self, mutator: Mutator, value: &Expression<'_>, never: &str) {
+    fn never(&mut self, mutator: Mutator, value: &Expression<'_>, never: &str, place: Place) {
         let range = span_of(value.unparenthesized());
         let original = normalise(self.text(range));
         let shown = if never == "false" { never } else { NEVER };
@@ -165,7 +163,7 @@ impl<'t> Finder<'t> {
             original,
             shown.to_string(),
             (shown != never).then(|| never.to_string()),
-            Place::Expression,
+            place,
         );
     }
 
@@ -211,7 +209,7 @@ impl<'t> Finder<'t> {
             match arm {
                 MatchArm::Expression(arm) => {
                     for condition in arm.conditions.nodes {
-                        self.never(Mutator::Match, condition, never);
+                        self.never(Mutator::Match, condition, never, Place::Expression);
                         self.apart(|this| this.expression(condition));
                     }
                 }
@@ -239,11 +237,35 @@ impl<'t> Finder<'t> {
         }
         if let Some(last) = &node.finally_clause {
             if !last.block.statements.iter().all(Statement::is_noop) {
+                self.unwrapped_finally(node, last);
                 let statement = span_of(&last.block);
                 self.emptied(Mutator::Branch, &last.block, Place::Statement { statement });
             }
             self.statements(last.block.statements.nodes);
         }
+    }
+
+    /// What is in the `finally` stands behind the `try`, so it only runs when that ends by itself.
+    fn unwrapped_finally(&mut self, node: &Try<'_>, last: &TryFinallyClause<'_>) {
+        let range = span_of(last);
+        let shown = self.shown_block(&last.block);
+        let block = self.splice(span_of(&last.block), &[]);
+        // A `try` needs something behind it, and this does what no `try` at all does.
+        let written = if node.catch_clauses.is_empty() {
+            format!("catch (\\Throwable $chaosCaught) {{ throw $chaosCaught; }} {block}")
+        } else {
+            block
+        };
+        self.emit_full(
+            Mutator::Branch,
+            range,
+            format!("finally {shown}"),
+            shown,
+            Some(written),
+            Place::Statement {
+                statement: span_of(node),
+            },
+        );
     }
 
     /// A `catch` throws what it has caught again, all of it when there are several, and each of
@@ -261,7 +283,7 @@ impl<'t> Finder<'t> {
         let name = variable.map_or("$chaosCaught", |variable| self.text(variable));
         let original = normalise(&self.splice(range, &[]));
         let mut changes = Vec::new();
-        if several && !clause.block.statements.iter().all(Statement::is_noop) {
+        if several {
             let rethrow = format!("throw {name};");
             changes.push((format!("{original} {{ {rethrow} }}"), rethrow));
         }
@@ -393,8 +415,9 @@ mod tests {
         );
         for (subject, never) in [
             ("$a", "!($a)"),
-            ("$a->b['c']", "!($a->b['c'])"),
-            ("(f())", "[]"),
+            ("1", "!(1)"),
+            ("$a->b['c']", "!$chaosSubject"),
+            ("(f())", "!$chaosSubject"),
         ] {
             let src = format!("switch ({subject}) {{ case 1: case 2: b(); }}");
             let found = found_in(&format!("<?php\n{src}"), &FindOptions::default());
@@ -404,6 +427,44 @@ mod tests {
         }
         let src = "switch (true) { case $a: case $b: c(); }";
         has(src, Branch, &["1:22 $a -> false", "1:31 $b -> false"]);
+    }
+
+    /// For every kind of value, and with the subject worked out once.
+    #[test]
+    fn a_case_that_never_matches_does_not() {
+        for value in [
+            "null",
+            "true",
+            "false",
+            "0",
+            "1",
+            "-1.5",
+            "NAN",
+            "''",
+            "'0'",
+            "'a'",
+            "[]",
+            "[0]",
+            "new A",
+            "fopen('php://memory', 'r')",
+        ] {
+            for subject in ["$x", "g()", "$y->b", "$z['a']"] {
+                let file = format!(
+                    "<?php\nclass A {{ public $b; }}\n\
+                     function f() {{ return $GLOBALS['x']; }}\n\
+                     function g() {{ echo 'g'; return f(); }}\n\
+                     $x = {value}; $y = new A; $y->b = $x; $z = ['a' => $x];\n\
+                     switch ({subject}) {{ case f(): case !f(): echo 'matches'; }}"
+                );
+                let found = found_in(&file, &FindOptions::default());
+                let mut never = found.mutants.iter().filter(|m| m.replacement == NEVER);
+                let Some(said) = output_with(&file, never.next().unwrap()) else {
+                    return;
+                };
+                let expected = if subject == "g()" { "g" } else { "" };
+                assert_eq!(said, expected, "{subject} is {value}");
+            }
+        }
     }
 
     #[test]
@@ -435,6 +496,7 @@ mod tests {
             [
                 "1:14 catch (A $e) -> catch (A $e) { throw $e; }",
                 "1:36 catch (B) -> catch (B) { throw $chaosCaught; }",
+                "1:55 catch (C $f) -> catch (C $f) { throw $f; }",
             ]
         );
         let named = one(src, "1:14 catch (A $e) -> catch (A $e) { throw $e; }");
@@ -469,9 +531,44 @@ mod tests {
     }
 
     #[test]
+    fn a_finally_runs_only_when_the_try_ends_by_itself() {
+        let src = "try { a(); } catch (B) { c(); } finally { d(); }";
+        has(src, Branch, &["1:33 finally { d(); } -> { d(); }"]);
+        let mutant = one(src, "1:33 finally { d(); } -> { d(); }");
+        let statement = Span {
+            start: 6,
+            end: 6 + src.len(),
+        };
+        assert_eq!(mutant.place, Place::Statement { statement });
+        for (tried, expected) in [
+            ("throw new Exception('t');", "to"),
+            ("return;", ""),
+            ("", "fe"),
+        ] {
+            for catch in ["", "catch (Error) { }"] {
+                let file = format!(
+                    "<?php\nfunction a() {{ try {{ {tried} }} {catch} finally {{ echo 'f'; }} echo 'e'; }}\n\
+                     try {{ a(); }} catch (Exception $e) {{ echo $e->getMessage(), 'o'; }}"
+                );
+                let found = found_in(&file, &FindOptions::default());
+                let unwrapped = (found.mutants.iter())
+                    .find(|m| m.original == "finally { echo 'f'; }")
+                    .unwrap();
+                let Some(said) = output_with(&file, unwrapped) else {
+                    return;
+                };
+                assert_eq!(said, expected, "{tried}");
+            }
+        }
+    }
+
+    #[test]
     fn a_finally_is_emptied() {
         let src = "try { a(); } finally { b(); }";
-        assert_eq!(made(src, Branch), ["1:22 { b(); } -> {}"]);
+        assert_eq!(
+            made(src, Branch),
+            ["1:14 finally { b(); } -> { b(); }", "1:22 { b(); } -> {}"]
+        );
         let statement = Span { start: 27, end: 35 };
         assert_eq!(
             one(src, "1:22 { b(); } -> {}").place,

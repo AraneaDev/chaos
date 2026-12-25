@@ -52,8 +52,9 @@ pub enum Place {
     /// The span is a whole simple statement: an augmented assignment or a `continue`. In
     /// TypeScript `statement` can also be a block, the `for` whose header is the span, or the
     /// method of a class whose name is the span, which is then a text. In PHP it can be a block,
-    /// the `for` whose header is the span, or the `foreach` or `return` whose value is the span
-    /// and has to stay a reference, so that nothing can stand around the value itself.
+    /// the `for` whose header is the span, the `try` whose `finally` is the span, or the
+    /// `foreach` or `return` whose value is the span and has to stay a reference, so that nothing
+    /// can stand around the value itself.
     Statement { statement: Span },
     /// The span is a function body, in TypeScript and PHP with its braces. `insert_at` is where its first replaced statement starts.
     FunctionBody { insert_at: usize },
@@ -62,6 +63,10 @@ pub enum Place {
     /// TypeScript and PHP the span is a whole `case` of a `switch`, without a guard, and in PHP
     /// the colon can be a semicolon.
     MatchCase { guard: Option<Span>, colon: usize },
+    /// PHP only. The span is the value of a `case`, and `Mutant::code` uses `$chaosSubject`. That
+    /// has to get the value of `subject`, what the `switch` is about, which works it out once:
+    /// `switch ($chaosSubject = (subject))`.
+    CaseLabel { subject: Span },
     /// PHP only. The span is the header of a `catch`, and `Mutant::code` is a statement that runs
     /// first in its block: it goes in at `insert_at`, right after the opening brace. When the
     /// `catch` names no variable, that code uses `$chaosCaught`, which goes in at `variable_at`,

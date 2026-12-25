@@ -388,8 +388,8 @@ impl<'a> Visitor<'a> for SharedLines<'a> {
 fn statement_edit<'a>(m: &Mutant, indent: impl Fn(usize) -> &'a str) -> Option<Edit> {
     let id = m.id;
     Some(match m.place {
-        // Only PHP has the last one.
-        Place::Expression | Place::CatchBody { .. } => return None,
+        // Only PHP has the last two.
+        Place::Expression | Place::CaseLabel { .. } | Place::CatchBody { .. } => return None,
         Place::Statement { statement } => Edit {
             span: statement,
             layer: Layer::Assignment,

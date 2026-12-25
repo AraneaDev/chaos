@@ -80,6 +80,15 @@ pub(super) fn switched(file: &str, m: &Mutant) -> String {
             };
             around(body, format!(" if (!z()) {{ {} }}", text(body)))
         }
+        Place::CaseLabel { subject } => format!(
+            "{}($chaosSubject = ({})){}(z() ? ({}) : ({})){}",
+            &file[..subject.start],
+            text(subject),
+            &file[subject.end..m.span.start],
+            m.code(),
+            text(m.span),
+            &file[m.span.end..]
+        ),
         Place::CatchBody {
             insert_at,
             variable_at,
