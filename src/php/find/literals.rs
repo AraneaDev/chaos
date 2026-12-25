@@ -16,6 +16,10 @@ fn is_from_object(expr: &Expression<'_>) -> bool {
     )
 }
 
+fn is_reference(expr: &Expression<'_>) -> bool {
+    matches!(expr, Expression::UnaryPrefix(node) if node.operator.is_reference())
+}
+
 impl<'t> Finder<'t> {
     pub(super) fn literal(&mut self, node: &Literal<'_>) {
         let range = span_of(node);
@@ -61,7 +65,10 @@ impl<'t> Finder<'t> {
             let first = self.splice(span_of(first), &[]);
             self.emit(Mutator::Collection, range, format!("[{first}]"));
             self.item_left_out(range, items, 0);
-            self.item_left_out(range, items, items.len() - 1);
+            // Of two items that leaves the first, which is there already.
+            if items.len() > 2 {
+                self.item_left_out(range, items, items.len() - 1);
+            }
         }
         for (index, item) in items.iter().enumerate() {
             let long = index >= MAX_OPERATORS;
@@ -70,13 +77,15 @@ impl<'t> Finder<'t> {
                     if long {
                         return self.long_list(range);
                     }
-                    if several {
+                    if index > 0 && index < items.len() - 1 {
                         self.item_left_out(range, items, index);
                     }
                     self.spread(range, spread, several);
                 }
                 ArrayElement::KeyValue(pair)
-                    if is_from_object(pair.key) || is_from_object(pair.value) =>
+                    // Nothing can be compared with a reference.
+                    if !is_reference(pair.value)
+                        && (is_from_object(pair.key) || is_from_object(pair.value)) =>
                 {
                     if long {
                         return self.long_list(range);
@@ -165,7 +174,6 @@ mod tests {
                 "1:6 array($a, $b) -> []",
                 "1:6 array($a, $b) -> [$a]",
                 "1:6 array($a, $b) -> array($b)",
-                "1:6 array($a, $b) -> array($a)",
             ]
         );
         assert_eq!(
@@ -175,6 +183,10 @@ mod tests {
                 "1:6 [$a, $b] -> [$a]",
                 "1:6 [$a, $b] -> [$b]",
             ]
+        );
+        assert_eq!(
+            made("$x = [\n  'a' => 1,\n  'b' => 2,\n];", Collection).len(),
+            3
         );
         for src in ["$x = [];", "[$a, $b] = $c;", "list($a, $b) = $c;"] {
             assert!(made(src, Collection).is_empty(), "{src}");
@@ -211,6 +223,28 @@ mod tests {
         assert_eq!(
             made("$x = [$a && $b => $c->d()];", Collection)[1..],
             ["1:6 [$a && $b => $c->d()] -> [($a && $b) > $c->d()]"]
+        );
+    }
+
+    #[test]
+    fn a_spread_of_two_items_goes_away_once() {
+        assert_eq!(
+            made("$x = [$a, ...$b,];", Collection),
+            [
+                "1:6 [$a, ...$b,] -> []",
+                "1:6 [$a, ...$b,] -> [$a]",
+                "1:6 [$a, ...$b,] -> [...$b,]",
+                "1:6 [$a, ...$b,] -> [$a, [...$b][0],]",
+                "1:6 [$a, ...$b,] -> [$a, $b,]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_is_not_compared_with_a_reference() {
+        assert_eq!(
+            made("$x = [$a->b => &$c];", Collection),
+            ["1:6 [$a->b => &$c] -> []"]
         );
     }
 

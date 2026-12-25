@@ -270,7 +270,11 @@ impl<'t> Finder<'t> {
             self.emit(mutator, range, text);
             self.compared = None;
         }
-        if op == "==" && matches!(node.lhs, Expression::Variable(_)) {
+        // PHP does not compile a file that gives `$this` a value.
+        if op == "=="
+            && matches!(node.lhs, Expression::Variable(_))
+            && self.text(span_of(node.lhs)) != "$this"
+        {
             let text = self.typed(node, "=", [false; 2]);
             self.emit(Mutator::Equality, range, text);
         }
@@ -546,6 +550,17 @@ mod tests {
             Logic,
             &["1:6 $a && $b = c() -> $a || ($b = c())"],
         );
+    }
+
+    #[test]
+    fn this_gets_no_value() {
+        let src = "class A { function b($c) { return $this == $c; } }";
+        let made = made(src, Equality);
+        assert!(!made.iter().any(|m| m.contains("$this = $c")), "{made:?}");
+        has("$x = $a == $b;", Equality, &["1:6 $a == $b -> $a = $b"]);
+        let found = found_in(&format!("<?php\n{src}"), &FindOptions::default());
+        let refused = refused_by_php(&format!("<?php\n{src}"), &found.mutants);
+        assert!(refused.is_empty(), "{refused:#?}");
     }
 
     #[test]

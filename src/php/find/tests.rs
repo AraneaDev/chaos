@@ -135,3 +135,72 @@ namespace {
     let found = found_in(&format!("<?php{source}"), &FindOptions::default());
     assert!(found.mutants.len() > 100, "{}", found.mutants.len());
 }
+
+/// The parser takes more than PHP does, such as a value for `$this`.
+#[test]
+fn php_compiles_every_change() {
+    let source = r#"
+namespace A\B;
+use function strlen; use RuntimeException as R;
+abstract class C implements \Countable {
+    private static int $n = 0;
+    public function __construct(protected readonly array $items = [], public ?C $next = null) {}
+    public function equals(self $other): bool { return $this == $other; }
+    public function same($other): bool { return $other == $this || $this === $other; }
+    public function me(): static { return $this; }
+    public function count(): int { return \count($this->items) + (int) self::$n++; }
+    public function &at(int|string $key): mixed { return $this->items[$key]; }
+    public function rows(array &$row): array {
+        return [$this->next->n => &$row, 'a' => $this->count(), ...$row, 3 => &$row[1]];
+    }
+    public function run(iterable $all, ?callable $f = null): void {
+        foreach ($all as $key => &$one) {
+            if ($one?->next?->ok($key) ?? !$f) { return; }
+            ['a' => $a, 'k' => [$b, &$c]] = $one; list(, $d) = $a;
+            $c .= "a{$b['x']}b$d[0]c" . $d . 'e';
+        }
+        unset($one, $a['b']);
+        do { if (!$f) break; else continue; } while ($f($all) && --self::$n > 0 xor true);
+    }
+    public function never(): never { throw new R('a' . 1); }
+}
+function g(int ...$x): \Generator {
+    static $calls = 1 + 1;
+    global $h;
+    try { $y = yield 'a' => -$x[0]; yield from [1, 2]; yield; return $y; }
+    catch (R | \TypeError) { } catch (\Exception $e) { return $e; }
+    finally { $h = null; }
+}
+$i = $j = &$k['l']; $i ??= []; $i['m'] ??= 1 <=> 2; $i['n'][] = clone $j;
+isset($i['a'], $i->b[1 + 1]); empty($i['c']); $x = @$i[~1] ?: 'd';
+$x = match (true) { $i instanceof C, $i > 1 => $j, default => throw new R };
+$x = match ($i) { 1, 2 => 'a', 3 => 'b', default => 'c' };
+switch (g(1)->current()) { case 1: case 2: $x = 1; break; case 3; $x = 2; default: { exit; } }
+switch ($x): case 'a': echo 1, 2; endswitch;
+for ($a = 0, $b = 1; $a < 3, $b <= 4; $a++, --$b): if ($a) continue; endfor;
+for (;;) { while (true) { break 2; } }
+$x = fn (array &$q = [1, 2]): ?int => $q[0] ** -2 % 3 . ' ' . 4;
+$x = function () use (&$x): ?C { return new class extends C { }; };
+$x = static fn () => [...$x, ...[1], 'a' => print 'b'];
+sort($x['a']); preg_match('/^a+(b|c)$/i', "x$x", $m); array_push($x, ...$m); f(b: 1 + 2);
+$x = array_map(strlen(...), array_filter(\array_merge([1], $x))); $x = round($x / 2, 1) | 3 ^ 4 << 5;
+$x = $x and $y or !$z; $x = (object) (array) (string) (float) (bool) $x; $x = -(+$x) - -1;
+$x = <<<T
+  a {$x->b['c']} ${y} $x[d]
+  T . 'e';
+goto end; end: $x = new ($x . 'y')(1); $x = $$y . ${'a' . 'b'} . $x::{'c' . 'd'}(); $x = C::$n[0];
+if ($a): echo 1; elseif ($b): echo 2; else: echo 3; endif
+?><p><?= $x + 1 ?></p><?php $x->y()->z(1)['a'] ?>
+"#;
+    // PHP 8.3 does not have what this one lacks: `C::{..}` is new, `|>` and hooks came later.
+    let source = source.replace("$x::{'c' . 'd'}()", "$x::$y()");
+    let file = format!("<?php{source}");
+    let options = FindOptions {
+        strings: true,
+        ..FindOptions::default()
+    };
+    let found = found_in(&file, &options);
+    assert!(found.mutants.len() > 350, "{}", found.mutants.len());
+    let refused = refused_by_php(&file, &found.mutants);
+    assert!(refused.is_empty(), "{refused:#?}");
+}
