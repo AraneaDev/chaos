@@ -8,7 +8,7 @@ use super::mutants::{Tested, in_own_session, in_shared_session};
 use super::trial::{Ended, Trial};
 use super::{Board, Failure, Progress, reason};
 use crate::mutant::Outcome;
-use crate::python::session::Signal;
+use crate::process::Signal;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 

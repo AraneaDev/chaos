@@ -5,7 +5,7 @@ use super::Work;
 use super::known::Tests;
 use crate::php::instrument::instrument;
 use crate::php::session::{End, JobEnd, Session, runtime_path};
-use crate::python::session::Signal;
+use crate::process::Signal;
 use crate::sandbox::{CopyStates, Sandbox};
 use crate::schedule::Failure;
 use crate::schedule::bounds::Halt;

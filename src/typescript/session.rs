@@ -35,8 +35,9 @@ pub use results::{
 };
 
 use crate::limits::Process;
+use crate::process::{Signal, private_folder, put_file};
 use crate::project::{Project, SetupError};
-use crate::python::session::{self, Signal, private_folder, put_file, still_running};
+use crate::python::session::{self, still_running};
 use crate::sandbox::{Runtime, Sandbox};
 use crate::schedule::signals::sent_by_machines;
 use crate::schedule::{stopped_by, stopped_note};

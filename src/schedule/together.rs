@@ -3,8 +3,8 @@
 
 use super::Failure;
 use super::bounds::Bounds;
+use crate::process::Signal;
 use crate::project::Project;
-use crate::python::session::Signal;
 use crate::sandbox::Sandbox;
 use std::pin::Pin;
 use std::task::Poll;

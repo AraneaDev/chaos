@@ -3,7 +3,7 @@
 
 use super::Work;
 use crate::limits::{Slot, Waiting};
-use crate::python::session::Signal;
+use crate::process::Signal;
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use crate::schedule::Failure;
 use crate::schedule::bounds::{Halt, Run};

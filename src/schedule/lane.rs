@@ -7,10 +7,10 @@ use super::trial::{self, Ended, KnownTest};
 use super::warm::{Plan, why};
 use super::{Context, Failure};
 use crate::limits::Slot;
+use crate::process::Signal;
 use crate::python::instrument::Instrumented;
 use crate::python::session::{
-    Job, JobEnd, LEFT_FILES, Pending, Session, SessionError, Signal, TestResult, Warm, WarmStart,
-    unusable,
+    Job, JobEnd, LEFT_FILES, Pending, Session, SessionError, TestResult, Warm, WarmStart, unusable,
 };
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use std::collections::HashSet;

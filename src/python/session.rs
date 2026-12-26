@@ -7,6 +7,7 @@ mod warm;
 mod wire;
 
 use crate::limits::{Process, Waiting, end_strays, end_tree, without_dumps};
+use crate::process::{Signal, end_with_parent, keep_end, private_folder, put_file};
 use crate::project::{Project, SetupError};
 use crate::python::instrument::Instrumented;
 use crate::sandbox::{JobFolders, Sandbox};
@@ -14,13 +15,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::UnixListener;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
@@ -40,8 +39,6 @@ const PYTHON_FILES: [(&str, &str); 6] = [
 ];
 /// What the plugin writes into the folder of a session with nothing active, for `Warm`.
 const MODULES: &str = "modules.json";
-/// How much of pytest's output is kept for error messages.
-const OUTPUT_LIMIT: usize = 64 * 1024;
 /// How long the project gets to clean up at the end of a session.
 const CLEAN_UP_TIME: Duration = Duration::from_secs(5);
 /// The same when the user has cancelled, who should not have to wait.
@@ -182,14 +179,6 @@ pub struct Unfinished {
     pub lost_process: bool,
     /// The signal that ended the process, when it was one.
     pub signal: Option<Signal>,
-}
-
-/// The signal that ended a process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Signal {
-    Number(i32),
-    /// It has ended, and what waits for it has not told how. So it can have been any signal.
-    Unknown,
 }
 
 /// The status of a process that has ended when nobody knows how. `chaos_warm.py` says it too.
@@ -617,33 +606,6 @@ impl Handle {
     }
 }
 
-/// On Linux the waiting pytest is killed when Chaos dies without cleaning up, for example
-/// by SIGKILL, before the plugin has its connection: from then on the plugin notices the
-/// lost connection itself and ends what it started, so it clears this request. The signal
-/// comes when the thread that started it ends; that is a thread of the runtime, which
-/// lives as long as Chaos does.
-#[cfg(target_os = "linux")]
-pub(crate) fn end_with_parent(command: &mut Command) {
-    let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
-    // SAFETY: between fork and exec the closure only makes the async-signal-safe calls
-    // prctl and getppid, and allocates nothing.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // Chaos may have died before the call above.
-            if libc::getppid() != parent {
-                return Err(io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            Ok(())
-        });
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn end_with_parent(_command: &mut Command) {}
-
 impl Pytest {
     fn start(mut command: Command, folder: &Path) -> io::Result<Pytest> {
         // One pipe for both, so that the text stays in order. Chaos's own output can carry
@@ -779,24 +741,6 @@ fn end_time(stop: &CancellationToken) -> Duration {
     }
 }
 
-/// Reads to the end, so that pytest never blocks on a full pipe, and keeps the last part.
-pub(crate) async fn keep_end(mut pipe: impl AsyncRead + Unpin, kept: Arc<Mutex<Vec<u8>>>) {
-    let mut chunk = vec![0; 8192];
-    while let Ok(count @ 1..) = pipe.read(&mut chunk).await {
-        let mut kept = kept.lock().unwrap();
-        kept.extend_from_slice(&chunk[..count]);
-        let too_many = kept.len().saturating_sub(OUTPUT_LIMIT);
-        kept.drain(..too_many);
-    }
-}
-
-pub(crate) fn private_folder(path: &Path) -> io::Result<()> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-}
-
 /// What `chaos_imports.py` reads.
 #[derive(Serialize)]
 struct PythonConfig<'a> {
@@ -832,18 +776,6 @@ fn prepare(p: &Project, s: &Sandbox, i: &Instrumented, session: &str) -> Result<
         put_file(runtime, name, text, session)?;
     }
     Ok(())
-}
-
-/// Writes a file that other sessions can be reading, unless it is there already.
-pub(crate) fn put_file(runtime: &Path, name: &str, text: &str, session: &str) -> io::Result<()> {
-    let path = runtime.join(name);
-    if std::fs::read(&path).is_ok_and(|old| old == text.as_bytes()) {
-        return Ok(());
-    }
-    // Renamed into place, so that a process that starts now never reads half a file.
-    let unfinished = runtime.join(format!("{name}.{session}"));
-    std::fs::write(&unfinished, text)?;
-    std::fs::rename(&unfinished, &path)
 }
 
 fn pytest_arguments(p: &Project, s: &Sandbox, test_files: &[PathBuf]) -> Vec<std::ffi::OsString> {

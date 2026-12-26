@@ -8,18 +8,17 @@
 
 mod events;
 mod known;
-mod process;
 
 pub use events::{Problem, TestResult, Unfinished};
 
 use crate::limits::{Process, Starved};
 use crate::php::instrument::RUNTIME;
 use crate::php::runner::Runner;
-use crate::python::session::{self, Signal, put_file};
+use crate::process::{Signal, Started, put_file};
+use crate::python::session;
 use crate::sandbox::{Runtime, Sandbox};
 use events::Events;
 use known::{Known, class_of};
-use process::Phpunit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io;
@@ -421,7 +420,7 @@ impl Session {
         missing.into_iter().map(String::from).collect()
     }
 
-    fn start(&mut self, job: &Job) -> Result<(Phpunit, PathBuf), String> {
+    fn start(&mut self, job: &Job) -> Result<(Started, PathBuf), String> {
         let prepare = |error: io::Error| format!("Cannot prepare the run of the tests: {error}");
         // The helper looks for `w-` when it does not know the run.
         let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
@@ -449,7 +448,7 @@ impl Session {
             .env("CHAOS_EVENTS", folder.join(EVENTS));
         // The helper also finds a run by this file.
         std::fs::write(folder.join(EVENTS), "").map_err(prepare)?;
-        let phpunit = Phpunit::start(command, &folder)
+        let phpunit = Started::start(command, &folder)
             .map_err(|error| format!("Cannot start PHP {}: {error}", self.php.display()))?;
         Ok((phpunit, folder))
     }
@@ -576,7 +575,7 @@ enum Ended {
 
 /// Also gives how long others kept it waiting.
 async fn wait(
-    phpunit: &mut Phpunit,
+    phpunit: &mut Started,
     limit: Duration,
     stop: &CancellationToken,
 ) -> (Ended, Duration) {

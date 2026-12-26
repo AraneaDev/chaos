@@ -12,7 +12,8 @@ use super::lane::{Env, Halt, Lane, Open};
 use super::trial::{self, Ended, KnownTest};
 use super::{Board, Failure, Progress, reason};
 use crate::mutant::Outcome;
-use crate::python::session::{Job, Signal};
+use crate::process::Signal;
+use crate::python::session::Job;
 use std::collections::BTreeMap;
 use std::time::Duration;
 

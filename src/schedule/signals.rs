@@ -26,7 +26,7 @@
 //! or does not tell how a session ended, the sessions start anew, which runs the step again in another way. Neither does the final
 //! check of all tests together: when it does not pass, each test is checked alone.
 
-use crate::python::session::Signal;
+use crate::process::Signal;
 
 /// How many starts and jobs of one mutant are run again after a signal stopped them, in all
 /// lanes together. A mutant that stops its process in every job would double its time

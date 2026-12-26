@@ -6,7 +6,7 @@ use super::known::{Tests, Usable};
 use super::lane::{Lane, Ran, Source};
 use crate::mutant::Outcome;
 use crate::php::session::{End, JobEnd};
-use crate::python::session::Signal;
+use crate::process::Signal;
 use crate::schedule::bounds::Halt;
 use crate::schedule::{Failure, STOPPED_BY_SETTING, reason, stopped_note};
 use std::collections::{BTreeSet, VecDeque};

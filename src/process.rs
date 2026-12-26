@@ -1,16 +1,30 @@
-//! The PHPUnit process of a run, and everything it starts.
+//! What the processes that run the tests have in common, in every language: how they are started
+//! and ended, what they print, and the files that Chaos gives them.
 
 use crate::limits::{Process, end_strays, end_tree, tree, without_dumps};
-use crate::python::session::{end_with_parent, keep_end};
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
-pub(super) struct Phpunit {
+/// How much of the output of a process is kept for error messages.
+const OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// The signal that ended a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Signal {
+    Number(i32),
+    /// It has ended, and what waits for it has not told how. So it can have been any signal.
+    Unknown,
+}
+
+/// A process that runs tests, and everything it starts.
+pub(crate) struct Started {
     child: Child,
     /// Also that of its group.
     id: libc::pid_t,
@@ -24,9 +38,9 @@ pub(super) struct Phpunit {
     ended: bool,
 }
 
-impl Phpunit {
+impl Started {
     /// `folder` is that of the run. Must be called on a thread that stays, see `end_with_parent`.
-    pub fn start(mut command: Command, folder: &Path) -> io::Result<Phpunit> {
+    pub fn start(mut command: Command, folder: &Path) -> io::Result<Started> {
         // One pipe for both, so that the text stays in order. Chaos's own output can carry
         // MCP messages, so nothing may end up there.
         let (read, write) = io::pipe()?;
@@ -44,7 +58,7 @@ impl Phpunit {
         let output = Arc::new(Mutex::new(Vec::new()));
         let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(read.into());
         let kept = Arc::clone(&output);
-        let mut phpunit = Phpunit {
+        let mut started = Started {
             leader: Process::with_id(id).into_iter().collect(),
             child,
             id,
@@ -53,9 +67,9 @@ impl Phpunit {
             reader: tokio::spawn(async {}),
             ended: false,
         };
-        // Only now, since dropping `phpunit` ends the process when this fails.
-        phpunit.reader = tokio::spawn(keep_end(pipe?, kept));
-        Ok(phpunit)
+        // Only now, since dropping `started` ends the process when this fails.
+        started.reader = tokio::spawn(keep_end(pipe?, kept));
+        Ok(started)
     }
 
     pub fn id(&self) -> libc::pid_t {
@@ -98,11 +112,68 @@ fn end_all(running: Option<libc::pid_t>, leader: &[Process], folder: &Path) -> V
     end_strays(&left, leader, folder, None)
 }
 
-impl Drop for Phpunit {
+impl Drop for Started {
     fn drop(&mut self) {
         if !self.ended {
             let running = self.child.id().map(|_| self.id);
             end_all(running, &self.leader, &self.folder);
         }
     }
+}
+
+/// On Linux the process is killed when Chaos dies without cleaning up, for example by SIGKILL.
+/// pytest only needs that before the plugin has its connection: from then on the plugin notices
+/// the lost connection itself and ends what it started, so it clears this request. The signal
+/// comes when the thread that started it ends; that is a thread of the runtime, which
+/// lives as long as Chaos does.
+#[cfg(target_os = "linux")]
+pub(crate) fn end_with_parent(command: &mut Command) {
+    let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+    // SAFETY: between fork and exec the closure only makes the async-signal-safe calls
+    // prctl and getppid, and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Chaos may have died before the call above.
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn end_with_parent(_command: &mut Command) {}
+
+/// Reads to the end, so that the process never blocks on a full pipe, and keeps the last part.
+pub(crate) async fn keep_end(mut pipe: impl AsyncRead + Unpin, kept: Arc<Mutex<Vec<u8>>>) {
+    let mut chunk = vec![0; 8192];
+    while let Ok(count @ 1..) = pipe.read(&mut chunk).await {
+        let mut kept = kept.lock().unwrap();
+        kept.extend_from_slice(&chunk[..count]);
+        let too_many = kept.len().saturating_sub(OUTPUT_LIMIT);
+        kept.drain(..too_many);
+    }
+}
+
+pub(crate) fn private_folder(path: &Path) -> io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+/// Writes a file that other sessions can be reading, unless it is there already.
+pub(crate) fn put_file(runtime: &Path, name: &str, text: &str, session: &str) -> io::Result<()> {
+    let path = runtime.join(name);
+    if std::fs::read(&path).is_ok_and(|old| old == text.as_bytes()) {
+        return Ok(());
+    }
+    // Renamed into place, so that a process that starts now never reads half a file.
+    let unfinished = runtime.join(format!("{name}.{session}"));
+    std::fs::write(&unfinished, text)?;
+    std::fs::rename(&unfinished, &path)
 }

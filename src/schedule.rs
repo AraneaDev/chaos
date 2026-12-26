@@ -15,9 +15,10 @@ mod workers;
 use crate::config::Settings;
 use crate::limits::{Machine, Process};
 use crate::mutant::{Mutant, Outcome};
+use crate::process::Signal;
 use crate::project::Project;
 use crate::python::instrument::Instrumented;
-use crate::python::session::{Signal, still_running};
+use crate::python::session::still_running;
 use crate::sandbox::{PutBackError, Sandbox};
 use crate::select::Selection;
 use confirm::{ToConfirm, confirm};
@@ -565,7 +566,7 @@ pub(crate) fn stopped_later_note(stops: &[(Signal, usize)]) -> Option<String> {
 
 /// Why a mutant has no outcome.
 pub(crate) mod reason {
-    use crate::python::session::Signal;
+    use crate::process::Signal;
 
     pub const NO_TEST: &str = "no test that works by itself";
     pub const NO_RESULT: &str = "a test gave no result";

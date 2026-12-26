@@ -1,6 +1,6 @@
 //! Which tests run for a mutant, and what their results say about it. Nothing here runs.
 
-use crate::python::session::Signal;
+use crate::process::Signal;
 use crate::typescript::session::{FirstRun, JobEnd, JobResult, Plan, State, TestId};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};

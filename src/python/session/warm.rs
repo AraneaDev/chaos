@@ -6,9 +6,10 @@
 
 use super::{
     Forked, MODULES, NEXT_SESSION, Pytest, STOPPED_END_TIME, SessionError, end_time, environment,
-    prepare, private_folder,
+    prepare,
 };
 use crate::limits::{Process, Waiting};
+use crate::process::private_folder;
 use crate::project::Project;
 use crate::python::instrument::Instrumented;
 use crate::sandbox::Sandbox;

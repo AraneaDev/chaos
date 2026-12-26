@@ -4,7 +4,8 @@
 use super::reason;
 use super::signals::{Judge, MOST_RERUNS, Verdict};
 use crate::mutant::Outcome;
-use crate::python::session::{JobResult, Signal, TestResult, Unfinished};
+use crate::process::Signal;
+use crate::python::session::{JobResult, TestResult, Unfinished};
 use std::collections::VecDeque;
 use std::time::Duration;
 

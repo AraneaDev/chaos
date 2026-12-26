@@ -2,7 +2,7 @@
 
 use super::SessionError;
 use crate::limits::{end_strays, end_tree, tree, without_dumps};
-use crate::python::session::keep_end;
+use crate::process::keep_end;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

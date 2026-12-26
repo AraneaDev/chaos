@@ -3,11 +3,12 @@
 mod common;
 
 use chaos::mutant::Mutant;
+use chaos::process::Signal;
 use chaos::project::Project;
 use chaos::python::find::{FindOptions, find_mutants};
 use chaos::python::instrument::{Instrumented, instrument};
 use chaos::python::session::{
-    Job, JobEnd, JobResult, Session, SessionError, Signal, TestResult, Unfinished, Warm, WarmStart,
+    Job, JobEnd, JobResult, Session, SessionError, TestResult, Unfinished, Warm, WarmStart,
 };
 use chaos::sandbox::Sandbox;
 use std::collections::BTreeMap;

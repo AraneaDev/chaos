@@ -2,7 +2,7 @@
 
 use super::lane::Lane;
 use super::{Work, close_all};
-use crate::python::session::Signal;
+use crate::process::Signal;
 use crate::schedule::bounds::Halt;
 use crate::schedule::together::{TESTS_CLASH, join_all};
 use crate::schedule::{Failure, stopped_note};
