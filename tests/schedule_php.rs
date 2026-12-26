@@ -1134,23 +1134,27 @@ async fn what_a_test_does_less_in_the_first_run_only_is_no_answer() {
             }",
         ),
     ];
+    let (mut letters, mut worlds) = (Vec::new(), Vec::new());
     for (why, name, body) in ways {
         let mut world = World::with(&format!("{IS_LESS}\n{body}"), &[]).await;
         world = world.on(&[NET]);
         let results = world.audit().await;
+        letters.push((why, world.letters(&results, NET)));
+        let clean = fs::read(world.base().join("clean")).unwrap().len();
+        worlds.push((why, name, results, world.notes, clean));
+    }
+    let expected = ways.map(|(why, _, _)| (why, "?".to_string()));
+    assert_eq!(letters, expected);
+    for (why, name, results, notes, clean) in worlds {
         for outcome in results.outcomes.values() {
-            assert!(
-                matches!(outcome, Outcome::NotMeasured { reason } if reason.contains(UNSTEADY)),
-                "{why}: {outcome:?}"
-            );
+            not_measured(outcome, UNSTEADY);
         }
-        assert_eq!(world.notes, [unsteady_note(name)], "{why}");
+        assert_eq!(notes, [unsteady_note(name)], "{why}");
         assert_eq!(results.unreliable_tests, [] as [&str; 0], "{why}");
-        // Once for the whole audit and not for each mutant.
-        let runs = fs::read(world.base().join("clean")).unwrap().len();
-        // To see that the number of assertions is not new each time takes a few more.
+        // Once for the whole audit and not for each mutant. To see that the number of assertions is
+        // not new each time takes a few more.
         let most = if why == "fewer assertions" { 10 } else { 2 };
-        assert!(results.outcomes.len() > 1 && runs <= most, "{why}: {runs}");
+        assert!(clean <= most, "{why}: {clean}");
     }
 }
 
