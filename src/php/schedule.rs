@@ -13,8 +13,12 @@
 //!   assertions. A test that does less than that has answered too when the mutant is the reason: it
 //!   does the same as in the first run once the mutant is off, beside the same tests, and does less
 //!   again once it is on. All of that counts only when nothing else runs, since a test can also skip
-//!   itself because of what another worker does. When the runs without the mutant are not even like
-//!   each other in the number of assertions, the number says nothing.
+//!   itself because of what another worker does. The number of assertions of a test that makes
+//!   another one in each run says nothing.
+//! - The first run can be the exception itself. So every run without a mutant is compared with an
+//!   earlier one of the same tests, see `steady`, and at the end the first runs of the tests that
+//!   noticed nothing are done once more. A mutant that a test reached which does not do the same in
+//!   each of them has not survived, but is not measured.
 //! - Tests without an answer run again beside others, with the mutant and without it: all of their
 //!   files together, each whole file, and only those of a file. When one of them still has no
 //!   answer, the mutant is not measured.
@@ -26,6 +30,7 @@
 mod first_run;
 mod known;
 mod lane;
+mod steady;
 
 use crate::config::Settings;
 use crate::find::Found;
@@ -33,6 +38,7 @@ use crate::limits::{Machine, worker_count};
 use crate::mutant::{Mutant, Outcome};
 use crate::php::instrument::Instrumented;
 use crate::php::runner::Runner;
+use crate::php::session::End;
 use crate::project::Project;
 use crate::python::select::Selection;
 use crate::python::session::Signal;
@@ -43,15 +49,17 @@ use crate::schedule::together::{
     FIRST_RUN_TOOK_LONG, TESTS_CLASH, copies, fitting_copies, join_all, stopped_beside,
     try_join_all,
 };
+use crate::schedule::trial;
 use crate::schedule::{Failure, Progress, Results, Tally, reason, stopped_later_note};
 use first_run::{Seen, first_run, try_rest};
 use known::{Answer, Defect, Known, Said, Shown, Tests};
-use lane::{Lane, Ran};
+use lane::{Lane, Ran, Source};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use steady::Steady;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
@@ -131,6 +139,15 @@ pub async fn test_mutants(
     results
 }
 
+/// How often tests run at most to see whether their number of assertions is new each time, and how
+/// often when it is the same in all of these. A test that has one of two numbers by chance shows
+/// only one of them in 1 of 128 cases then.
+const NUMBER_RUNS: usize = 16;
+const SAME_NUMBER_RUNS: usize = 8;
+/// How many of these have to be unlike the most usual number. With fewer that one is what the test
+/// does, and the others are when something was in its way.
+const OTHER_NUMBERS: usize = 3;
+
 /// How many test files the note names.
 const NAMED: usize = 3;
 
@@ -204,6 +221,7 @@ async fn audit<'a, P: Fn(Progress)>(
     let began = Instant::now();
     let mut seen = first_run(work, &mut lanes[0], &written, notes).await?;
     let took = began.elapsed();
+    let mut doubts = Doubts::default();
     let known = Known::new(&seen.runs, &seen.unusable());
     let tests_used = known.count();
     let round = Round::new(work, known, tally);
@@ -215,7 +233,7 @@ async fn audit<'a, P: Fn(Progress)>(
     let one_worker_reason =
         more_lanes(&round, &mut lanes, &seen, &tasks, (&before, took), more).await?;
     let workers = lanes.len();
-    let mut checked = round.test_all(&mut lanes, tasks).await?;
+    let mut checked = round.test_all(&mut lanes, tasks, &mut doubts).await?;
     lanes.truncate(1);
     seen.unreliable
         .append(&mut round.unreliable.lock().unwrap());
@@ -243,7 +261,9 @@ async fn audit<'a, P: Fn(Progress)>(
             known.filter(|(_, outcome)| is_open(outcome)).collect()
         };
         let tasks = first.chain(before.keys().copied()).map(Task::new);
-        checked &= round.test_all(&mut lanes, tasks.collect()).await?;
+        checked &= round
+            .test_all(&mut lanes, tasks.collect(), &mut doubts)
+            .await?;
         for (id, before) in before {
             let now = tally.lock().unwrap().get(id).cloned();
             set(id, now.map_or(before.clone(), |now| both(before, now)));
@@ -264,6 +284,13 @@ async fn audit<'a, P: Fn(Progress)>(
             set(id, Outcome::NotMeasured { reason });
         }
     }
+    for &id in &written {
+        let outcome = tally.lock().unwrap().get(id).cloned();
+        if let Some(reason) = outcome.and_then(|outcome| doubts.about(id, &outcome)) {
+            set(id, Outcome::NotMeasured { reason });
+        }
+    }
+    notes.extend(doubts.note());
     notes.extend(stopped_later_note(&work.stops.lock().unwrap()));
     let cut_short = seen.is_cut_short() && unreached.difference(&reached).next().is_some();
     Ok(finish(Results {
@@ -294,6 +321,50 @@ fn both(before: Outcome, now: Outcome) -> Outcome {
         (before, Outcome::Survived { .. }) => before,
         (_, now) => now,
     }
+}
+
+/// What the last look at the tests that noticed nothing has shown.
+#[derive(Default)]
+struct Doubts {
+    /// Tests that do not do the same in every run without a mutant.
+    unsteady: BTreeSet<String>,
+    /// The mutants that these can notice.
+    reached: BTreeSet<u32>,
+    /// Those that a test can notice which was skipped or incomplete, and did not run again.
+    skipped_once: BTreeSet<u32>,
+}
+
+impl Doubts {
+    /// Why a mutant with this outcome is not measured after all.
+    fn about(&self, id: u32, outcome: &Outcome) -> Option<&'static str> {
+        let is_reached = self.reached.contains(&id);
+        match outcome {
+            Outcome::Survived { .. } | Outcome::NotReached if is_reached => Some(reason::UNSTEADY),
+            // That it does less then is not because fewer tests run.
+            outcome if does_less(outcome) && is_reached => Some(reason::UNSTEADY),
+            Outcome::Survived { .. } if self.skipped_once.contains(&id) => {
+                Some(reason::SKIPPED_ONCE)
+            }
+            _ => None,
+        }
+    }
+
+    fn note(&self) -> Option<String> {
+        let names: Vec<&str> = self.unsteady.iter().map(String::as_str).collect();
+        let (n, names) = (names.len(), names.join(", "));
+        let (word, does) = match n {
+            0 => return None,
+            1 => ("test", "does"),
+            _ => ("tests", "do"),
+        };
+        Some(format!(
+            "{n} {word} {does} not do the same in every run without a change: {names}"
+        ))
+    }
+}
+
+fn does_less(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::NotMeasured { reason } if *reason == reason::DOES_LESS)
 }
 
 /// A mutant that has to be tested.
@@ -363,7 +434,7 @@ async fn more_lanes<'a, P: Fn(Progress)>(
     if lanes.len() < 2 {
         return Ok(None);
     }
-    let why_not = side_by_side(&round.known, lanes).await?;
+    let why_not = side_by_side(round, lanes).await?;
     if why_not.is_some() {
         lanes.truncate(1);
     }
@@ -376,11 +447,12 @@ const NO_TIME_BESIDE: &str = "there was no time to see whether the tests can run
 
 /// Why the tests cannot run in all lanes at the same time, `None` when they can. Those that use the
 /// same port or the same file outside of the project cannot, and would kill mutants.
-async fn side_by_side(
-    known: &Known,
-    lanes: &mut [Lane<'_>],
+async fn side_by_side<'a, P: Fn(Progress)>(
+    round: &Round<'a, P>,
+    lanes: &mut [Lane<'a>],
 ) -> Result<Option<&'static str>, Failure> {
-    let passes = async |lane: &mut Lane<'_>| {
+    let known = &round.known;
+    let passes = async |lane: &mut Lane<'a>| {
         for tests in known.all() {
             for tests in known.split(tests, &|tests| lane.fits(tests)) {
                 let ran = match lane.run_known(&tests, None).await {
@@ -395,6 +467,7 @@ async fn side_by_side(
                 if !ran.end.is_clean() {
                     return Ok(Some(TESTS_CLASH));
                 }
+                round.learn(&tests, &ran, lane.others_ran);
             }
         }
         Ok(None)
@@ -432,6 +505,8 @@ enum Tested {
 struct Round<'a, P> {
     work: &'a Work<'a>,
     known: Known,
+    /// Whether the tests do the same in every run without a mutant.
+    steady: Mutex<Steady>,
     tally: &'a Mutex<Tally<P>>,
     /// How tests do without a mutant, which runs once for all lanes.
     checks: Mutex<HashMap<Tests, Arc<OnceCell<Without>>>>,
@@ -445,6 +520,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
     fn new(work: &'a Work<'a>, known: Known, tally: &'a Mutex<Tally<P>>) -> Round<'a, P> {
         Round {
             work,
+            steady: Mutex::new(Steady::new(&known)),
             known,
             tally,
             checks: Mutex::default(),
@@ -457,8 +533,15 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         self.tally.lock().unwrap().set(id, outcome);
     }
 
-    /// Tests all mutants, in all lanes. False when there was no time for the last check.
-    async fn test_all(&self, lanes: &mut [Lane<'a>], tasks: Vec<Task>) -> Result<bool, Failure> {
+    /// Tests all mutants, in all lanes. False when there was no time for the last check of what has
+    /// noticed one.
+    async fn test_all(
+        &self,
+        lanes: &mut [Lane<'a>],
+        tasks: Vec<Task>,
+        doubts: &mut Doubts,
+    ) -> Result<bool, Failure> {
+        let ids: Vec<u32> = tasks.iter().map(|task| task.id).collect();
         let queue = Mutex::new(VecDeque::from(tasks));
         let again = Mutex::new(Vec::new());
         let count = lanes.len();
@@ -507,6 +590,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             };
             self.set(task.id, outcome);
         }
+        self.look_again(&mut lanes[0], &ids, doubts).await?;
         Ok(checked)
     }
 
@@ -757,12 +841,28 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         left.retain(|number| sum.open.contains(number));
         let before = left.clone();
         loop {
-            let answer = |&number: &usize| self.known.answer(number, id, &with, &without);
+            let answer = |&number: &usize| {
+                let steady = self.steady.lock().unwrap();
+                let is_new = steady.is_new(number);
+                self.known.answer(number, id, &with, &without, is_new)
+            };
             left.retain(|number| answer(number) != Answer::Given);
             let is_any = |wanted| left.iter().any(|number| answer(number) == wanted);
             let more = match without.len() {
                 0 if !left.is_empty() => self.without(lane, tests, fresh).await?,
-                1 if is_any(Answer::Unclear) => self.run_without(lane, tests).await?,
+                _ if is_any(Answer::Unclear) => {
+                    if with[0].others_ran || without.iter().any(|shown| shown.others_ran) {
+                        return Ok(Taken::Unsure(reason::DOES_LESS));
+                    }
+                    let unclear = left
+                        .iter()
+                        .filter(|number| answer(number) == Answer::Unclear);
+                    let unclear: BTreeSet<usize> = unclear.copied().collect();
+                    if !self.look_at_numbers(lane, &unclear).await? {
+                        return Ok(Taken::Unsure(reason::DOES_LESS));
+                    }
+                    continue;
+                }
                 _ if with.len() == 1 && is_any(Answer::Once) => {
                     if with[0].others_ran || without.iter().any(|shown| shown.others_ran) {
                         return Ok(Taken::Unsure(reason::DOES_LESS));
@@ -902,11 +1002,116 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         let ran = lane.run_known(tests, None).await?;
         Ok(match ran.stopped_by {
             Some(signal) => Without::Stopped(signal),
-            None if ran.end.is_clean() => {
-                Without::Pass(Arc::new(Shown::of(&ran.end, lane.others_ran)))
-            }
+            None if ran.end.is_clean() => Without::Pass(self.learn(tests, &ran, lane.others_ran)),
             None => Without::Fail,
         })
+    }
+
+    /// Compares a run without a mutant with the ones before.
+    fn learn(&self, tests: &Tests, ran: &Ran, others_ran: bool) -> Arc<Shown> {
+        let shown = Arc::new(Shown::of(&ran.end, others_ran));
+        (self.steady.lock().unwrap()).add(&self.known, tests, &shown);
+        shown
+    }
+
+    /// Finds out which tests in these groups make another number of assertions in each run, once
+    /// for the whole audit. False when other workers were busy, and then nobody knows.
+    async fn look_at_numbers(
+        &self,
+        lane: &mut Lane<'a>,
+        groups: &BTreeSet<usize>,
+    ) -> Result<bool, Halt> {
+        for groups in self.known.by_file(groups) {
+            let tests = self.known.whole_files(&groups);
+            let tests = tests.or_else(|| self.known.only(&groups));
+            // How often each test had which number.
+            let mut seen: BTreeMap<usize, Vec<BTreeMap<Option<u64>, usize>>> = BTreeMap::new();
+            for &group in &groups {
+                let count = self.known.count_of(&[group].into());
+                seen.insert(group, vec![BTreeMap::new(); count]);
+            }
+            let others = |counts: &BTreeMap<Option<u64>, usize>| {
+                counts.values().sum::<usize>() - counts.values().max().copied().unwrap_or(0)
+            };
+            let is_new = |counts: &BTreeMap<_, _>| others(counts) >= OTHER_NUMBERS;
+            for run in 0..NUMBER_RUNS {
+                let Some(tests) = &tests else { break };
+                let is_done = |all: &Vec<BTreeMap<_, _>>| {
+                    let is_same = all.iter().all(|counts| others(counts) == 0);
+                    all.iter().any(is_new) || (run >= SAME_NUMBER_RUNS && is_same)
+                };
+                if seen.values().all(is_done) {
+                    break;
+                }
+                let Without::Pass(shown) = self.run_without(lane, tests).await? else {
+                    break;
+                };
+                if shown.others_ran {
+                    return Ok(false);
+                }
+                for (&group, all) in &mut seen {
+                    let now = self.known.in_run(group, &shown).unwrap_or_default();
+                    for (counts, did) in all.iter_mut().zip(now) {
+                        *counts.entry(did.assertions).or_default() += 1;
+                    }
+                }
+            }
+            let mut steady = self.steady.lock().unwrap();
+            for (group, all) in seen {
+                steady.set_is_new(group, all.iter().map(is_new).collect());
+            }
+        }
+        Ok(true)
+    }
+
+    /// Does the first runs once more that have tests of the mutants in `ids` which nothing noticed,
+    /// now that nothing else runs. Adds to `doubts` what the runs without a mutant do not agree
+    /// about.
+    async fn look_again(
+        &self,
+        lane: &mut Lane<'a>,
+        ids: &[u32],
+        doubts: &mut Doubts,
+    ) -> Result<(), Failure> {
+        let open: BTreeSet<u32> = {
+            let tally = self.tally.lock().unwrap();
+            let is_open = |outcome: &Outcome| {
+                matches!(outcome, Outcome::Survived { .. }) || does_less(outcome)
+            };
+            let ids = ids.iter().copied();
+            ids.filter(|&id| tally.get(id).is_some_and(is_open))
+                .collect()
+        };
+        let mut not_repeated = BTreeSet::new();
+        for tests in self.known.first_runs_of(&open) {
+            if (self.steady.lock().unwrap()).is_repeated(&self.known, &tests) {
+                continue;
+            }
+            let half = || self.work.bounds.left() / 2;
+            let limit = lane.millis(&tests).map_or_else(half, trial::limit);
+            // One that fails now does not keep the others from telling what they do.
+            match lane.run_all(&tests, Source::Changed(None), limit).await {
+                Ok((mut ran, _)) if matches!(ran.end.end, End::Finished { .. }) => {
+                    ran.end.accept_own();
+                    self.learn(&tests, &ran, false);
+                }
+                Err(Halt::Failed(failure)) => return Err(failure),
+                Ok(_) | Err(Halt::Memory | Halt::Deadline) => {
+                    not_repeated.insert(tests);
+                }
+            }
+        }
+        let in_doubt = self.steady.lock().unwrap().in_doubt(&self.known);
+        if let Err(Halt::Failed(failure)) = self.look_at_numbers(lane, &in_doubt).await {
+            return Err(failure);
+        }
+        let (unsteady, reached) = self.steady.lock().unwrap().unsteady(&self.known);
+        doubts.unsteady.extend(unsteady);
+        doubts.reached.extend(reached);
+        for group in self.known.skipped_in(&not_repeated) {
+            doubts.skipped_once.extend(self.known.noticed_by(group));
+        }
+        Ok(())
     }
 
     /// Keeps the time free that `check_again` needs, now that these have noticed a mutant too.

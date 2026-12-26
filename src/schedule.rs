@@ -548,6 +548,9 @@ pub(crate) mod reason {
     pub const ALSO_UNRELIABLE: &str = "also reached by tests that could not be used";
     pub const DOES_LESS: &str =
         "a test that reached it is skipped or does less when fewer tests run";
+    pub const UNSTEADY: &str = "a test that reached it does not do the same in every run";
+    pub const SKIPPED_ONCE: &str =
+        "a test that reached it was skipped or incomplete, and nothing shows whether it always is";
     pub const FAILED_ONCE: &str = "its tests failed once with it and passed the next time";
     pub const ALL_UNRELIABLE: &str = "all tests depend on other tests";
     pub const RINGS_LEFT_OUT: &str =

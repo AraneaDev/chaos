@@ -45,14 +45,15 @@ pub struct Usable {
 
 /// What a test did in a run.
 #[derive(Debug, Clone)]
-struct Did {
-    id: String,
+pub struct Did {
+    pub id: String,
     /// Or it was incomplete, or it never ran because of a test that it needs.
-    skipped: bool,
+    pub skipped: bool,
+    pub failed: bool,
     /// `None` when that is not always the same.
-    assertions: Option<u64>,
+    pub assertions: Option<u64>,
     /// The mutants that it reached itself, as in `TestResult::own`.
-    own: BTreeSet<u32>,
+    pub own: BTreeSet<u32>,
 }
 
 impl Did {
@@ -60,6 +61,7 @@ impl Did {
         Did {
             id: test.id.clone(),
             skipped: test.skipped || test.blocked,
+            failed: !test.passed && !test.blocked,
             assertions: Some(test.assertions),
             own: test.own.iter().copied().collect(),
         }
@@ -83,15 +85,18 @@ impl Did {
         Less {
             skipped: other.skipped && !self.skipped,
             not_reached: self.own.contains(&mutant) && !other.own.contains(&mutant),
-            asserts_other: self.assertions.is_some() && self.assertions != other.assertions,
+            asserts: other
+                .assertions
+                .filter(|_| self.assertions.is_some() && self.assertions != other.assertions),
         }
     }
 
     /// Whether the test says as much about the mutant in a run `with` it as it would have in this
     /// one, which had no mutant. What it did less can be the work of the mutant itself. That is so
-    /// when it does the same less in two runs with it, and not in `without`: runs of the same tests
-    /// without a mutant.
-    fn answer(&self, with: &[&Did], without: &[&Did], mutant: u32) -> Answer {
+    /// when it does the same less in two runs with it, and not in `without`: a run of the same tests
+    /// without a mutant. `is_new` says whether its number of assertions is another one in each run,
+    /// `None` when nobody has looked.
+    fn answer(&self, with: &[&Did], without: &[&Did], mutant: u32, is_new: Option<bool>) -> Answer {
         let less = |did: &&Did| self.less_in(did, mutant);
         let is_as_known = |did: &&Did| less(did) == Less::default();
         if with.iter().any(is_as_known) {
@@ -100,37 +105,52 @@ impl Did {
         let Some(now) = with.first() else {
             return Answer::Missing;
         };
+        // What it means when only the number differs from what it should be.
+        let by_number = match is_new {
+            Some(true) => None,
+            Some(false) => Some(Answer::Missing),
+            None => Some(Answer::Unclear),
+        };
         if !without.iter().any(is_as_known) {
-            let is_only_number = |did: &&Did| {
-                let less = less(did);
-                !less.skipped && !less.not_reached
-            };
-            if !without.iter().chain(with).all(is_only_number) {
+            let is_only_number = |did: &&Did| less(did).but_number() == Less::default();
+            if without.is_empty() || !without.iter().chain(with).all(is_only_number) {
                 return Answer::Missing;
             }
-            match without {
-                [one] if one.assertions != now.assertions => return Answer::Unclear,
-                // Even the same run makes another number each time, so these say nothing.
-                [one, other] if one.assertions != other.assertions => {}
-                _ => return Answer::Missing,
+            if let Some(answer) = by_number {
+                return answer;
             }
         }
-        match with {
-            [_] => Answer::Once,
-            [_, again] if less(again) == less(now) => Answer::Given,
-            _ => Answer::Missing,
+        let [_, again] = with else {
+            return Answer::Once;
+        };
+        let (now, again) = (less(now), less(again));
+        if now == again {
+            Answer::Given
+        } else if now.but_number() == again.but_number() {
+            by_number.unwrap_or(Answer::Given)
+        } else {
+            Answer::Missing
         }
     }
 }
 
 /// What a test did less in one run than in another.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Less {
     skipped: bool,
     /// It did not reach the mutant itself.
     not_reached: bool,
-    /// It made another number of assertions.
-    asserts_other: bool,
+    /// How many assertions it made, when that is another number.
+    asserts: Option<u64>,
+}
+
+impl Less {
+    fn but_number(&self) -> Less {
+        Less {
+            asserts: None,
+            ..self.clone()
+        }
+    }
 }
 
 /// Whether tests tell that they do not notice a mutant.
@@ -140,8 +160,7 @@ pub enum Answer {
     /// They did less with the mutant and not without it. That can be chance, so it counts when it
     /// comes a second time.
     Once,
-    /// They made another number of assertions with the mutant, without it and in the first run. One
-    /// more run without it tells whether that number is ever the same.
+    /// The number of assertions decides, and nobody knows yet whether it is new in each run.
     Unclear,
     Missing,
 }
@@ -171,12 +190,12 @@ fn pairs(tests: &[Did], other: &[Did]) -> Option<Vec<usize>> {
 }
 
 /// The name of a group, and its file.
-type Key = (Option<String>, PathBuf);
+pub type Key = (Option<String>, PathBuf);
 
 /// What the tests did in one run.
 #[derive(Debug, Default)]
 pub struct Shown {
-    tests: BTreeMap<Key, Vec<Did>>,
+    pub tests: BTreeMap<Key, Vec<Did>>,
     /// The mutants that were reached in it, wherever that was.
     reached: BTreeSet<u32>,
     /// Other workers were busy at the same time.
@@ -215,6 +234,11 @@ struct Group {
 pub struct Known {
     /// In the order in which they ran.
     groups: Vec<Group>,
+    /// The name and the file of each group, and the other way around.
+    keys: Vec<Key>,
+    places: BTreeMap<Key, usize>,
+    /// The names of tests that decide nothing.
+    unusable: BTreeSet<String>,
     runs: Vec<Usable>,
     /// Files with tests that cannot be used, or that did not all run.
     not_whole: BTreeSet<PathBuf>,
@@ -223,13 +247,12 @@ pub struct Known {
 }
 
 impl Known {
-    /// `unusable` has the names of tests that decide nothing.
     pub fn new(runs: &[Usable], unusable: &BTreeSet<String>) -> Known {
         let mut known = Known {
             runs: runs.to_vec(),
+            unusable: unusable.clone(),
             ..Known::default()
         };
-        let mut places: BTreeMap<Key, usize> = BTreeMap::new();
         for (run, usable) in runs.iter().enumerate() {
             // It can be in two runs.
             let mut now: BTreeMap<usize, Vec<Did>> = BTreeMap::new();
@@ -244,7 +267,8 @@ impl Known {
                 }
                 *known.file_millis.entry(test.file.clone()).or_default() += test.millis;
                 let key = (test.method.clone(), test.file.clone());
-                let place = *places.entry(key).or_insert_with(|| {
+                let place = *known.places.entry(key.clone()).or_insert_with(|| {
+                    known.keys.push(key);
                     known.groups.push(Group {
                         name: test.method.clone(),
                         file: test.file.clone(),
@@ -294,33 +318,121 @@ impl Known {
         self.groups[number].name.as_ref()
     }
 
+    /// The tests of a group in another run, in the order that they have here. `None` when it does
+    /// not have as many.
+    pub fn in_run(&self, number: usize, shown: &Shown) -> Option<Vec<Did>> {
+        let found = shown.tests.get(&self.keys[number])?;
+        let places = pairs(&self.groups[number].tests, found)?;
+        Some(places.into_iter().map(|at| found[at].clone()).collect())
+    }
+
     /// Whether the runs `with` this mutant, which PHPUnit has accepted, tell that a group does not
-    /// notice it. `without` has runs of the same tests without a mutant. Two of each at most.
+    /// notice it. `without` has the run of the same tests without a mutant. `is_new` says for each
+    /// test whether its number of assertions is another one in each run, when that is known.
     pub fn answer(
         &self,
         number: usize,
         mutant: u32,
         with: &[Shown],
         without: &[Arc<Shown>],
+        is_new: Option<&[bool]>,
     ) -> Answer {
-        let group = &self.groups[number];
-        let key = (group.name.clone(), group.file.clone());
-        // Each test of the first run with the same one in another.
-        let find = |shown: &Shown| -> Option<Vec<Did>> {
-            let found = shown.tests.get(&key)?;
-            let places = pairs(&group.tests, found)?;
-            Some(places.into_iter().map(|at| found[at].clone()).collect())
-        };
         let with = with.iter().filter(|shown| shown.reached.contains(&mutant));
-        let with: Vec<Vec<Did>> = with.filter_map(find).collect();
-        let without: Vec<Vec<Did>> = without.iter().filter_map(|shown| find(shown)).collect();
-        let tests = group.tests.iter().enumerate();
+        let with: Vec<Vec<Did>> = with.filter_map(|run| self.in_run(number, run)).collect();
+        let without = without.iter().filter_map(|run| self.in_run(number, run));
+        let without: Vec<Vec<Did>> = without.collect();
+        let tests = self.groups[number].tests.iter().enumerate();
         let answers = tests.map(|(at, did)| {
             let with: Vec<&Did> = with.iter().map(|all| &all[at]).collect();
             let without: Vec<&Did> = without.iter().map(|all| &all[at]).collect();
-            did.answer(&with, &without, mutant)
+            did.answer(&with, &without, mutant, is_new.map(|all| all[at]))
         });
         answers.max().unwrap_or(Answer::Missing)
+    }
+
+    /// The number of a group, `None` when it cannot be used.
+    pub fn number(&self, key: &Key) -> Option<usize> {
+        self.places.get(key).copied()
+    }
+
+    pub fn key(&self, number: usize) -> &Key {
+        &self.keys[number]
+    }
+
+    pub fn is_unusable(&self, name: &str) -> bool {
+        self.unusable.contains(name)
+    }
+
+    /// What to run to have the tests of a first run once more, with the same ones before each.
+    /// `None` when there is no name to choose them by.
+    fn again(&self, run: usize) -> Option<Tests> {
+        let usable = &self.runs[run];
+        if matches!(usable.end.end, End::Finished { .. }) {
+            return Some(Tests::all_in(&usable.files));
+        }
+        // Those that did not come to their end were the last ones.
+        self.named_of(run)
+    }
+
+    /// Each first run, as `again` and with what the tests did in it.
+    pub fn first_runs(&self) -> impl Iterator<Item = (Tests, Shown)> {
+        let runs = self.runs.iter().enumerate();
+        runs.filter_map(|(number, run)| Some((self.again(number)?, Shown::of(&run.end, false))))
+    }
+
+    /// The first runs that have a test which can notice one of these mutants, as `again`.
+    pub fn first_runs_of(&self, mutants: &BTreeSet<u32>) -> BTreeSet<Tests> {
+        let by_groups = self.groups.iter().filter_map(|group| {
+            let is_of = !group.reached.is_disjoint(mutants);
+            is_of.then_some(group.run)
+        });
+        let runs = self.runs.iter().enumerate();
+        let by_loading = runs.filter_map(|(number, run)| {
+            let mut loading = run.end.loading.iter();
+            loading.any(|id| mutants.contains(id)).then_some(number)
+        });
+        let all = by_groups.chain(by_loading);
+        all.filter_map(|run| self.again(run)).collect()
+    }
+
+    /// The mutants that a group can notice.
+    pub fn noticed_by(&self, number: usize) -> BTreeSet<u32> {
+        let group = &self.groups[number];
+        let runs = self.runs.iter();
+        let runs = runs.filter(|run| run.files.contains(&group.file));
+        let loading = runs.flat_map(|run| &run.end.loading);
+        group.reached.iter().chain(loading).copied().collect()
+    }
+
+    /// The groups in these runs, as `again`, with a test that was skipped or incomplete.
+    pub fn skipped_in(&self, runs: &BTreeSet<Tests>) -> Vec<usize> {
+        let is_skipped = |group: &Group| group.tests.iter().any(|did| did.skipped);
+        let is_wanted = |group: &Group| self.again(group.run).is_some_and(|t| runs.contains(&t));
+        let groups = self.groups.iter().enumerate();
+        let found = groups.filter(|(_, group)| is_skipped(group) && is_wanted(group));
+        found.map(|(number, _)| number).collect()
+    }
+
+    /// The same for every choice of the same tests in the same order.
+    pub fn same(&self, tests: &Tests) -> Tests {
+        let Some(mut methods) = tests.methods.clone() else {
+            return tests.clone();
+        };
+        let mut groups = self.groups.iter();
+        let is_whole = tests
+            .files
+            .iter()
+            .all(|file| !self.not_whole.contains(file))
+            && groups.all(|group| !tests.files.contains(&group.file) || is_in(tests, group));
+        if is_whole {
+            return Tests::all_in(&tests.files);
+        }
+        methods.sort_unstable();
+        methods.dedup();
+        Tests {
+            files: tests.files.clone(),
+            methods: Some(methods),
+        }
     }
 
     /// All tests in the files of these groups, in the order in which they ran first. Without the
@@ -402,15 +514,16 @@ impl Known {
                 all.push(Tests::all_in(&run.files));
                 continue;
             }
-            let groups = self.groups.iter();
-            let named: Vec<&Group> = groups
-                .filter(|group| group.run == number && group.name.is_some())
-                .collect();
-            if !named.is_empty() {
-                all.push(self.of(&named));
-            }
+            all.extend(self.named_of(number));
         }
         all
+    }
+
+    /// The tests of a run that have a name and can be used.
+    fn named_of(&self, run: usize) -> Option<Tests> {
+        let groups = self.groups.iter().enumerate();
+        let of_run = groups.filter(|(_, group)| group.run == run);
+        self.only(&of_run.map(|(number, _)| number).collect())
     }
 
     fn of(&self, named: &[&Group]) -> Tests {
@@ -617,12 +730,12 @@ impl Defect {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::php::session::{Problem, TestResult, Unfinished};
     use std::time::Duration;
 
-    fn test(id: &str, reached: &[u32], millis: u64) -> TestResult {
+    pub fn test(id: &str, reached: &[u32], millis: u64) -> TestResult {
         let method = id.split('#').next().unwrap().to_string();
         let class = method.split("::").next().unwrap().to_string();
         TestResult {
@@ -645,7 +758,7 @@ mod tests {
         }
     }
 
-    fn end(tests: Vec<TestResult>, loading: &[u32]) -> JobEnd {
+    pub fn end(tests: Vec<TestResult>, loading: &[u32]) -> JobEnd {
         JobEnd {
             end: End::Finished { code: 0 },
             tests,
@@ -796,11 +909,13 @@ mod tests {
             change(&mut tests);
             end(tests, &[1])
         };
-        let answer = |with: &[&JobEnd], without: &[&JobEnd]| {
+        let ask = |with: &[&JobEnd], without: &[&JobEnd], is_new: Option<&[bool]>| {
             let with: Vec<Shown> = with.iter().map(|end| Shown::of(end, false)).collect();
             let without = without.iter().map(|end| Arc::new(Shown::of(end, false)));
-            known.answer(0, 1, &with, &without.collect::<Vec<_>>())
+            known.answer(0, 1, &with, &without.collect::<Vec<_>>(), is_new)
         };
+        let answer =
+            |with: &[&JobEnd], without: &[&JobEnd]| ask(with, without, Some(&[false, false]));
         let same = run(&|_| {});
         assert_eq!(answer(&[&same], &[]), Answer::Given);
         let asserts = |count: u64| run(&|tests| tests[0].assertions = count);
@@ -826,14 +941,26 @@ mod tests {
         // The same test did less in another way.
         let skips = run(&|tests| tests[0].skipped = true);
         assert_eq!(answer(&[&skips, &ways[1]], &[&same]), Answer::Missing);
-        // Another number in each run.
+        // Another number of assertions in each run, or not.
         let (now, one, other) = (asserts(2), asserts(3), asserts(4));
-        assert_eq!(answer(&[&now], &[&one]), Answer::Unclear);
-        assert_eq!(answer(&[&now], &[&one, &other]), Answer::Once);
-        assert_eq!(answer(&[&now, &other], &[&one, &other]), Answer::Given);
-        assert_eq!(answer(&[&now, &ways[1]], &[&one, &other]), Answer::Missing);
-        // Fewer tests make another number, and the mutant one more.
-        assert_eq!(answer(&[&now], &[&one, &one]), Answer::Missing);
+        let is_new: Option<&[bool]> = Some(&[true, false]);
+        for (without, with) in [(&one, &other), (&now, &now), (&same, &other)] {
+            let is_as_known = std::ptr::eq(without, &same);
+            let first = [Answer::Unclear, Answer::Once][usize::from(is_as_known)];
+            assert_eq!(ask(&[&now], &[without], None), first);
+            assert_eq!(ask(&[&now], &[without], is_new), Answer::Once);
+            assert_eq!(ask(&[&now, with], &[without], is_new), Answer::Given);
+            assert_eq!(answer(&[&now, with], &[without]), Answer::Missing);
+        }
+        assert_eq!(ask(&[&now, &other], &[&same], None), Answer::Unclear);
+        assert_eq!(
+            ask(&[&now, &ways[1]], &[&one], is_new),
+            Answer::Missing,
+            "the reach says something all the same"
+        );
+        // That one is about the other data set.
+        let fewer = run(&|tests| tests[1].assertions = 0);
+        assert_eq!(ask(&[&fewer], &[&fewer], is_new), Answer::Missing);
         // The names of data sets are new, in the same order.
         let renamed = run(&|tests| {
             tests[0].id = "A::one#1".to_string();
@@ -854,7 +981,7 @@ mod tests {
         end.not_run = vec!["A::one".to_string()];
         assert_eq!(known.said(all, &end), Said::Clean);
         let shown = Shown::of(&end, false);
-        assert_eq!(known.answer(0, 1, &[shown], &[]), Answer::Missing);
+        assert_eq!(known.answer(0, 1, &[shown], &[], None), Answer::Missing);
         end.tests.clear();
         assert_eq!(known.said(all, &end), Said::Open(reason::NO_RESULT));
     }

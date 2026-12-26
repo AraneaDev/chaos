@@ -1076,6 +1076,252 @@ async fn a_skip_because_another_worker_has_the_lock_is_not_the_work_of_the_mutan
     assert_eq!(world.letters(&results, NET), "K", "{results:#?}");
 }
 
+// The first run is one run like the others.
+
+/// For tests that do less in the first run and in every run with a mutant, as when another program
+/// has a lock at those moments. `clean` gets a line for each run without a mutant.
+const IS_LESS: &str = "
+    private static function isLess(int $net): bool {
+        if ($net !== 2) { return true; }
+        file_put_contents('OUTSIDE/clean', '.', FILE_APPEND);
+        return filesize('OUTSIDE/clean') === 1;
+    }";
+
+const UNSTEADY: &str = "does not do the same in every run";
+
+fn unsteady_note(name: &str) -> String {
+    format!("1 test does not do the same in every run without a change: Tests\\ATest::{name}")
+}
+
+#[tokio::test]
+async fn what_a_test_does_less_in_the_first_run_only_is_no_answer() {
+    let ways = [
+        (
+            "skipped",
+            "testB",
+            "public function testB(): void {
+                $net = Price::net(3);
+                if (self::isLess($net)) { self::markTestSkipped('in use'); }
+                self::assertSame(2, $net);
+            }",
+        ),
+        (
+            "incomplete",
+            "testB",
+            "public function testB(): void {
+                $net = Price::net(3);
+                if (self::isLess($net)) { self::markTestIncomplete('in use'); }
+                self::assertSame(2, $net);
+            }",
+        ),
+        (
+            "fewer assertions",
+            "testB",
+            "public function testB(): void {
+                $net = Price::net(3);
+                self::assertTrue(true);
+                if (!self::isLess($net)) { self::assertSame(2, $net); }
+            }",
+        ),
+        (
+            "no reach of its own",
+            "testC",
+            "private static int $net = 2;
+            public function testB(): void { self::$net = Price::net(3); self::assertTrue(true); }
+            public function testC(): void {
+                if (self::isLess(self::$net)) { self::assertTrue(true); return; }
+                self::assertSame(2, Price::net(3));
+            }",
+        ),
+    ];
+    for (why, name, body) in ways {
+        let mut world = World::with(&format!("{IS_LESS}\n{body}"), &[]).await;
+        world = world.on(&[NET]);
+        let results = world.audit().await;
+        for outcome in results.outcomes.values() {
+            assert!(
+                matches!(outcome, Outcome::NotMeasured { reason } if reason.contains(UNSTEADY)),
+                "{why}: {outcome:?}"
+            );
+        }
+        assert_eq!(world.notes, [unsteady_note(name)], "{why}");
+        assert_eq!(results.unreliable_tests, [] as [&str; 0], "{why}");
+        // Once for the whole audit and not for each mutant.
+        let runs = fs::read(world.base().join("clean")).unwrap().len();
+        // To see that the number of assertions is not new each time takes a few more.
+        let most = if why == "fewer assertions" { 10 } else { 2 };
+        assert!(results.outcomes.len() > 1 && runs <= most, "{why}: {runs}");
+    }
+}
+
+/// Most runs make 2 assertions, the first and now and then a later one only 1.
+#[tokio::test]
+async fn a_number_of_assertions_that_is_less_now_and_then_is_not_new_each_time() {
+    let body = "public function testB(): void {
+        $net = Price::net(3);
+        self::assertTrue(true);
+        if ($net !== 2) { return; }
+        file_put_contents('OUTSIDE/clean', '.', FILE_APPEND);
+        if (filesize('OUTSIDE/clean') % 8 !== 1) { self::assertSame(2, $net); }
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    not_measured(world.outcome(&results, NET, PLUS), UNSTEADY);
+    assert_eq!(world.notes, [unsteady_note("testB")]);
+}
+
+/// Later it does not get to the mutant any more, with one or without.
+#[tokio::test]
+async fn a_test_that_reaches_a_mutant_in_the_first_run_only_does_not_do_the_same() {
+    let body = "
+    public function testB(): void { self::assertIsInt(Price::net(3)); }
+    public function testC(): void {
+        if (!file_exists('OUTSIDE/once')) { touch('OUTSIDE/once'); Price::net(3); }
+        self::assertTrue(true);
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    not_measured(world.outcome(&results, NET, PLUS), UNSTEADY);
+    assert_eq!(world.notes, [unsteady_note("testC")]);
+}
+
+/// `testB` never ran in the first run, so nothing says that it reaches the mutant.
+#[tokio::test]
+async fn a_test_that_waited_for_a_skipped_one_in_the_first_run_can_still_notice_it() {
+    let body = "
+    public function testA(): void { self::assertIsInt(Price::net(3)); }
+    public function testNeed(): void {
+        if (!file_exists('OUTSIDE/once')) { touch('OUTSIDE/once'); self::markTestSkipped('in use'); }
+        self::assertTrue(true);
+    }
+    #[Depends('testNeed')]
+    public function testB(): void { self::assertSame(2, Price::net(3)); }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    not_measured(world.outcome(&results, NET, PLUS), UNSTEADY);
+}
+
+#[tokio::test]
+async fn a_kill_counts_also_when_its_test_skipped_itself_in_the_first_run() {
+    let body = "public function testB(): void {
+        $net = Price::net(3);
+        if (!file_exists('OUTSIDE/once')) { touch('OUTSIDE/once'); self::markTestSkipped('in use'); }
+        self::assertSame(2, $net);
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(world.letters(&results, NET), "K", "{results:#?}");
+}
+
+/// No test here notices a mutant, and each does the same in every run, in its own way.
+#[tokio::test]
+async fn a_test_that_is_always_like_that_leaves_its_mutants_survived() {
+    let clean = "if ($net === 2) { file_put_contents('OUTSIDE/clean', '.', FILE_APPEND); }";
+    let number = "file_put_contents('OUTSIDE/all', '.', FILE_APPEND); clearstatcache();
+            $run = filesize('OUTSIDE/all');";
+    let ways = [
+        (
+            "always skipped",
+            "self::markTestSkipped('later');".to_string(),
+        ),
+        (
+            "always incomplete",
+            "self::markTestIncomplete('later');".to_string(),
+        ),
+        (
+            "another number each time",
+            format!("{number} foreach (range(1, $run) as $n) {{ self::assertIsInt($n); }}"),
+        ),
+        (
+            "one of two numbers",
+            format!(
+                "{number} foreach (range(0, intdiv($run, 2) % 2) as $n) {{ self::assertIsInt($n); }}"
+            ),
+        ),
+    ];
+    for (why, rest) in ways {
+        let body =
+            format!("public function testB(): void {{ $net = Price::net(3); {clean} {rest} }}");
+        let mut world = World::with(&body, &[]).await.on(&[NET]);
+        let results = world.audit().await;
+        assert_eq!(world.letters(&results, NET), "S", "{why}: {results:#?}");
+        assert_eq!(world.notes, [] as [&str; 0], "{why}");
+        if why.starts_with("always") {
+            // The first run, and one more for all mutants together.
+            let runs = fs::read(world.base().join("clean")).unwrap().len();
+            assert_eq!(runs, 2, "{why}");
+        }
+    }
+}
+
+/// Alone it rightly does less, which says nothing about whether it does the same in every run.
+#[tokio::test]
+async fn a_test_that_needs_its_neighbour_is_not_one_that_changes() {
+    let body = "
+    private static bool $ready = false;
+    public function testA(): void { self::$ready = true; self::assertTrue(true); }
+    public function testB(): void {
+        if (!self::$ready) { self::markTestSkipped('needs testA'); }
+        self::assertIsInt(Price::net(3));
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
+    assert_eq!(world.notes, [] as [&str; 0]);
+}
+
+/// Without a mutant it makes 5 assertions in every run, and with one 3 and 2 in turn.
+#[tokio::test]
+async fn another_number_of_assertions_each_time_with_the_mutant_is_not_the_same_difference() {
+    let body = "public function testB(): void {
+        $count = 5;
+        if (Price::net(3) !== 2) {
+            file_put_contents('OUTSIDE/with', '.', FILE_APPEND);
+            clearstatcache();
+            $count = 2 + filesize('OUTSIDE/with') % 2;
+        }
+        foreach (range(1, $count) as $n) { self::assertIsInt($n); }
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(world.letters(&results, NET), "?", "{results:#?}");
+}
+
+/// The process ends in the last look, so nothing tells whether the test always skips itself.
+#[tokio::test]
+async fn a_skip_that_could_not_be_looked_at_again_is_no_answer() {
+    let body = "public function testB(): void {
+        if (Price::net(3) === 2) {
+            file_put_contents('OUTSIDE/clean', '.', FILE_APPEND);
+            if (filesize('OUTSIDE/clean') > 1) { exit(0); }
+        }
+        self::markTestSkipped('later');
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    not_measured(world.outcome(&results, NET, PLUS), "skipped or incomplete");
+}
+
+/// Another program had the lock in the first run, and has it again whenever a mutant is on.
+#[tokio::test]
+async fn a_test_that_did_less_in_the_first_run_is_found_with_several_workers() {
+    let body = "
+    public function testBoth(): void {
+        $seen = [Price::total(1, 2), Price::net(3)];
+        file_put_contents('OUTSIDE/all', '.', FILE_APPEND);
+        if ($seen !== [3, 2] || filesize('OUTSIDE/all') === 1) { self::markTestSkipped('in use'); }
+        self::assertSame([3, 2], $seen);
+    }";
+    let mut world = World::with(body, &[]).await.on(&[TOTAL, NET]);
+    world.settings.workers = Some(2);
+    let results = world.audit().await;
+    assert_eq!(results.workers, 2);
+    for line in [TOTAL, NET] {
+        assert_eq!(world.letters(&results, line), "?", "{results:#?}");
+    }
+    assert_eq!(world.notes, [unsteady_note("testBoth")]);
+}
+
 // Who is at fault.
 
 #[tokio::test]
