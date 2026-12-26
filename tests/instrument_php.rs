@@ -326,6 +326,10 @@ const SNIPPETS: &[Snippet] = &[
         "<?PHP\ndeclare(strict_types=1); note(1 + 2); function f() { ?>a<?PHP\n} f(); f() ?><?PHP note(2);",
     ),
     php(
+        "a yield where a reference is wanted",
+        "<?php\nfunction add(&$x) { $x = 1; note($x); } function g() { add(yield 'k' => 1); add((yield 'l' => 2)); add(yield 3); add(x: yield 'm' => 4); note(yield 'n' => 5); } $g = g(); while ($g->valid()) { note($g->key(), $g->current()); $g->send(9); } class A {} function rest() { add(new A); } rest();",
+    ),
+    php(
         "assert keeps its text",
         "<?php\nfunction f($x) { assert($x > 1 && $x !== 5); return $x + 1; } note(f(2)); try { f(1); } catch (AssertionError $e) { note($e->getMessage(), $e->getLine()); } try { \\assert(!is_int(5)); } catch (AssertionError $e) { note($e->getMessage()); } try { assert(1 > 2, 'own' . 'text'); } catch (AssertionError $e) { note($e->getMessage()); }",
     ),

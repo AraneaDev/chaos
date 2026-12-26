@@ -34,7 +34,7 @@ pub(super) struct Places {
     pub for_tests: HashMap<Span, usize>,
     /// By the span of the `finally`.
     pub finals: HashMap<Span, Finally>,
-    /// Calls that stand where PHP can want a reference, or that such a thing is reached through.
+    /// Calls and `yield`s that stand where PHP can want a reference, or that such a thing is reached through.
     pub arguments: HashSet<Span>,
     /// Every `assert` with its condition alone, in the order of the source.
     pub asserts: Vec<Span>,
@@ -63,7 +63,8 @@ impl Places {
         let mut at = value.unparenthesized();
         loop {
             at = match at {
-                Expression::Call(_) => {
+                // PHP takes these where it wants a reference, with a notice for most of them.
+                Expression::Call(_) | Expression::Yield(_) => {
                     self.arguments.insert(span_of(at));
                     return;
                 }
