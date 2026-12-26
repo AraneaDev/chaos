@@ -1,6 +1,6 @@
 ---
 name: chaos
-description: "Use for mutation testing of Python, TypeScript or JavaScript with the Chaos MCP server: to measure test strength, to answer \"are my tests good enough\", to find which files have the weakest tests, and after changing code, to check that your own change is tested before you say the work is done."
+description: "Use for mutation testing of Python, TypeScript, JavaScript or PHP with the Chaos MCP server: to measure test strength, to answer \"are my tests good enough\", to find which files have the weakest tests, and after changing code, to check that your own change is tested before you say the work is done."
 ---
 
 # Chaos
@@ -24,8 +24,8 @@ A score is only worth something when the tests earned it.
 ## Before the first audit
 
 Call `check` when an audit is refused because a language is off, or on a new machine. Give it a
-`folder` to see what an audit there would use: pytest and its interpreter, or vitest or jest and
-its Node. Do what its answer says to install or change, then ask the user to restart the server:
+`folder` to see what an audit there would use: pytest and its interpreter, vitest or jest and
+its Node, or PHPUnit and its PHP. Do what its answer says to install or change, then ask the user to restart the server:
 the machine is checked once, when the server starts.
 
 ## The loop
