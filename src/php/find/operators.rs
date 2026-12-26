@@ -255,6 +255,17 @@ fn assignments_for(op: &str, value: &Expression<'_>) -> Vec<String> {
         .collect()
 }
 
+/// A constant, also one of a class. It can be null, but is hardly ever meant to be.
+fn is_constant(it: &Expression<'_>) -> bool {
+    match it.unparenthesized() {
+        Expression::ConstantAccess(_) => true,
+        Expression::Access(Access::ClassConstant(node)) => {
+            matches!(node.constant, ClassLikeConstantSelector::Identifier(_)) && !acts(node.class)
+        }
+        _ => false,
+    }
+}
+
 impl<'t> Finder<'t> {
     pub(super) fn binary(&mut self, it: &'t Expression<'t>, node: &'t Binary<'t>, role: Role) {
         let range = span_of(node);
@@ -265,7 +276,11 @@ impl<'t> Finder<'t> {
             "??" => self.coalesce(range, node),
             "&&" | "and" | "||" | "or" | "xor" => {
                 self.logical(range, node, op);
-                self.constants(range, role, still_runs);
+                if op != "xor" && role == Role::Unused && acts(node.lhs) {
+                    self.only_first(range, node);
+                } else {
+                    self.constants(range, role, still_runs);
+                }
                 match op {
                     "&&" | "and" => sides = [Role::AndSide; 2],
                     "||" | "or" => sides = [Role::OrSide; 2],
@@ -287,11 +302,7 @@ impl<'t> Finder<'t> {
                 }
             }
             "instanceof" => {
-                if op != "xor" && role == Role::Unused && acts(node.lhs) {
-                    self.only_first(range, node);
-                } else {
-                    self.constants(range, role, still_runs);
-                }
+                self.constants(range, role, still_runs);
                 if matches!(role, Role::Value | Role::Zero) {
                     self.turned_around(it);
                 }
@@ -468,6 +479,14 @@ impl<'t> Finder<'t> {
         format!("{test} ? {} : {test}", self.side(node.r#else, least))
     }
 
+    /// A row that nothing uses, without its last side. What is in front of that still runs.
+    fn only_first(&mut self, range: Span, node: &Binary<'_>) {
+        if !self.too_long(Mutator::Condition, range) {
+            let text = self.bare(node.lhs);
+            self.emit(Mutator::Condition, range, text);
+        }
+    }
+
     fn coalesce(&mut self, range: Span, node: &Binary<'_>) {
         if self.too_long(Mutator::Logic, range) {
             return;
@@ -479,14 +498,6 @@ impl<'t> Finder<'t> {
         if let Some(text) = self.swapped(node) {
             self.emit(Mutator::Logic, range, text);
         }
-    /// A row that nothing uses, without its last side. What is in front of that still runs.
-    fn only_first(&mut self, range: Span, node: &Binary<'_>) {
-        if !self.too_long(Mutator::Condition, range) {
-            let text = self.bare(node.lhs);
-            self.emit(Mutator::Condition, range, text);
-        }
-    }
-
     }
 
     /// `b ?? a`, and `b ?? a ?? c` for `a ?? b ?? c`. Nothing when that is what one of the
@@ -496,7 +507,7 @@ impl<'t> Finder<'t> {
             Expression::Binary(inner) if operator_of(inner) == "??" => (inner.lhs, Some(inner.rhs)),
             _ => (node.rhs, None),
         };
-        if is_null(node.lhs) || is_null(second) || is_never_null(second) {
+        if is_null(node.lhs) || is_null(second) || is_never_null(second) || is_constant(second) {
             return None;
         }
         let least = binds("??");
@@ -923,7 +934,7 @@ mod tests {
     fn the_sides_of_a_coalesce_change_places() {
         for (src, expected) in [
             ("$a ?? $b", "$b ?? $a"),
-            ("$a['b'] /* c */ ?? A::B", "A::B ?? $a['b']"),
+            ("$a['b'] /* c */ ?? A::$b", "A::$b ?? $a['b']"),
             ("$a ?? ($b = 1)", "($b = 1) ?? $a"),
             ("$a ?? $b = c()", "($b = c()) ?? $a"),
             ("$a ?? ($b ? 1 : null)", "($b ? 1 : null) ?? $a"),
@@ -939,7 +950,7 @@ mod tests {
         assert_eq!(swapped("$x = $a ?? $b ?? 1;"), ["$b ?? 1", "$b ?? $a ?? 1"]);
     }
 
-    /// What is never null hides the other side, which is the change to that side alone, and null
+    /// What is as good as never null hides the other side, which is the change to that side alone, and null
     /// itself hides nothing.
     #[test]
     fn sides_that_give_no_other_value_do_not_change_places() {
@@ -961,6 +972,12 @@ mod tests {
             "new A",
             "clone $b",
             "A::class",
+            // These can be null, but hardly ever are.
+            "B",
+            "\\A\\B",
+            "A::B",
+            "static::B",
+            "(self::B)",
             "fn () => 1",
             "function () {}",
             "throw $b",
