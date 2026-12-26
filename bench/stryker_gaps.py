@@ -87,9 +87,11 @@ class Helper:
             command, cwd=os.path.dirname(modules), stdin=subprocess.PIPE, stdout=subprocess.PIPE
         )
 
+    def question(self, name, source, listing):
+        return {"name": os.path.basename(name), "source": source, "listing": listing}
+
     def compare(self, name, source, listing):
-        question = {"name": os.path.basename(name), "source": source, "listing": listing}
-        self.process.stdin.write(json.dumps(question).encode() + b"\n")
+        self.process.stdin.write(json.dumps(self.question(name, source, listing)).encode() + b"\n")
         self.process.stdin.flush()
         answer = self.process.stdout.readline()
         if not answer:
@@ -102,10 +104,10 @@ class Helper:
         self.process.wait()
 
 
-def chaos_list(chaos, file):
+def chaos_list(chaos, file, *options):
     """What Chaos says it would change, or None and the error it gives."""
     folder, name = os.path.split(os.path.abspath(file))
-    command = [chaos, "audit", name, "--list", "--json", "--strings"]
+    command = [chaos, "audit", name, "--list", "--json", *options]
     try:
         done = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=LIST_SECONDS)
     except subprocess.TimeoutExpired:
@@ -153,19 +155,23 @@ class Total:
                 yield f"        Chaos makes: {change}"
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+def argument_parser(about):
+    parser = argparse.ArgumentParser(description=about.split("\n\n")[0])
     parser.add_argument("--chaos", default="chaos", help="the chaos program")
     parser.add_argument("--quiet", action="store_true", help="only print what all files together have")
     parser.add_argument("files", nargs="+")
-    options = parser.parse_args()
+    return parser
+
+
+def compare_files(options, helper, *list_options):
+    """Prints what is missing in each file, and at the end what all of them had. Gives the exit
+    code."""
     chaos = os.path.abspath(options.chaos) if "/" in options.chaos else options.chaos
-    helper = Helper(instrumenter())
     total = Total()
     for file in options.files:
         with open(file, "rb") as opened:
             source = opened.read().decode()
-        listing, refused = chaos_list(chaos, file)
+        listing, refused = chaos_list(chaos, file, *list_options)
         answer = helper.compare(file, source, listing)
         if "error" in answer:
             total.not_compared.append(file)
@@ -181,6 +187,11 @@ def main():
     helper.close()
     print("\n".join(total.lines()), file=sys.stderr)
     return 1 if total.kinds or total.not_compared else 0
+
+
+def main():
+    options = argument_parser(__doc__).parse_args()
+    return compare_files(options, Helper(instrumenter()), "--strings")
 
 
 if __name__ == "__main__":

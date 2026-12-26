@@ -222,12 +222,13 @@ def chaos_verdicts(listing, report):
     return found
 
 
-def line_groups(stryker, chaos):
-    """The lines by which tool has a mutant there that survived or that no test reached."""
+def line_groups(stryker, chaos, name="stryker"):
+    """The lines by which tool has a mutant there that survived or that no test reached. `name` is
+    that of the other tool."""
     of_stryker = {m["line"] for m in stryker if m["verdict"] in ("Survived", "NoCoverage")}
     of_chaos = {m["line"] for m in chaos if m["verdict"] in ("survived", "not reached")}
     return {
-        "only_stryker": sorted(of_stryker - of_chaos),
+        f"only_{name}": sorted(of_stryker - of_chaos),
         "both": sorted(of_stryker & of_chaos),
         "only_chaos": sorted(of_chaos - of_stryker),
     }
@@ -541,6 +542,21 @@ def new_copy(args, work, name):
     return dest
 
 
+def configure_chaos(copies, more=""):
+    """The settings of Chaos for its copy, `k`: the user's own configuration does not count."""
+    config = os.path.join(copies.work, "cfg", "chaos")
+    os.makedirs(config)
+    with open(os.path.join(config, "config.toml"), "w") as f:
+        f.write(f"allowed_folders = {shared.toml_list([os.path.join(copies.work, 'k')])}\n")
+        f.write("allow_project_commands = true\n")
+    settings = (
+        f"tests = {shared.toml_list(copies.tests)}\n"
+        f"workers = {copies.args.workers}\nstrings = false\ntime_limit = 86400\n"
+        f"max_survivors = {shared.SURVIVOR_LIMIT}\n{more}"
+    )
+    shared.write_file(copies.work, os.path.join(copies.chaos, "chaos.toml"), settings)
+
+
 class Copies:
     """The copy of each tool. They are made once, since neither tool changes what it copies."""
 
@@ -565,19 +581,10 @@ class Copies:
         self.prepare_stryker()
 
     def prepare_chaos(self):
-        config = os.path.join(self.work, "cfg", "chaos")
-        os.makedirs(config)
-        with open(os.path.join(config, "config.toml"), "w") as f:
-            f.write(f"allowed_folders = {shared.toml_list([os.path.join(self.work, 'k')])}\n")
-            f.write("allow_project_commands = true\n")
-        settings = (
-            f"tests = {shared.toml_list(self.tests)}\n"
-            f"workers = {self.args.workers}\nstrings = false\ntime_limit = 86400\n"
-            f'max_survivors = {shared.SURVIVOR_LIMIT}\nrunner = "{self.runner}"\n'
-        )
+        settings = f'runner = "{self.runner}"\n'
         if self.script.config:
             settings += f"runner_config = {shared.toml_string(self.script.config)}\n"
-        shared.write_file(self.work, os.path.join(self.chaos, "chaos.toml"), settings)
+        configure_chaos(self, settings)
 
     def prepare_stryker(self):
         # A `node_modules` of its own in the one of the project: Stryker finds its packages in
@@ -618,7 +625,7 @@ def ask_chaos(args, copies, *options):
     return code, answer, err, seconds
 
 
-def run_chaos(args, copies):
+def run_chaos(args, copies, problems_of=chaos_problems):
     code, report, err, seconds = ask_chaos(args, copies)
     run = {"seconds": seconds, "problems": []}
     if report is None:
@@ -628,7 +635,7 @@ def run_chaos(args, copies):
     run["report"] = report
     run["counts"] = shared.chaos_counts(report)
     run["mutants"] = chaos_verdicts(listing, report)
-    run["problems"] += chaos_problems(report, len(copies.tests), args.workers)
+    run["problems"] += problems_of(report, len(copies.tests), args.workers)
     missed = sum(m["verdict"] in ("survived", "not reached") for m in run["mutants"])
     if missed != run["counts"]["survived"]:
         run["problems"].append("the list of Chaos does not have every survivor of its report")
@@ -695,19 +702,20 @@ def probe(args, copies, line):
 # --- The comparison and its output ----------------------------------------------------------
 
 
-def compare(chaos_runs, stryker_runs):
+def compare(chaos_runs, stryker_runs, other="stryker"):
+    """`other` is the name of the tool that Chaos is compared with, and of its keys in the result."""
     result = {"counts": True}
-    for name, runs, ident in (("chaos", chaos_runs, change_id), ("stryker", stryker_runs, stryker_id)):
+    for name, runs, ident in (("chaos", chaos_runs, change_id), (other, stryker_runs, stryker_id)):
         tool = shared.summarize_tool(runs)
         result[name] = tool
         result["counts"] &= bool(runs) and not any(run["problems"] for run in runs)
         tool["differences"] = differences([r["mutants"] for r in runs if "mutants" in r], ident)
         if tool["middle"]:
             tool["per_mutant"] = shared.per_mutant(tool["middle_seconds"], tool["middle"]["counts"]["tested"])
-    chaos, stryker = result["chaos"]["middle"], result["stryker"]["middle"]
+    chaos, stryker = result["chaos"]["middle"], result[other]["middle"]
     if chaos and stryker:
-        result["groups"] = line_groups(stryker["mutants"], chaos["mutants"])
-        result["time_of_chaos_to_stryker"] = chaos["seconds"] / stryker["seconds"]
+        result["groups"] = line_groups(stryker["mutants"], chaos["mutants"], other)
+        result[f"time_of_chaos_to_{other}"] = chaos["seconds"] / stryker["seconds"]
     return result
 
 
@@ -717,26 +725,21 @@ def mutant_line(m):
     return f"{m['mutator']}: {m['original'][:120]}  ->  {m['replacement'][:120]}  ({m['verdict']}{seconds}{static})"
 
 
-TITLES = (
-    ("only_stryker", "Only Stryker has a survivor"),
-    ("both", "Both have a survivor"),
-    ("only_chaos", "Only Chaos has a survivor"),
-)
-
-
-def render(header, result, chaos_runs, stryker_runs):
-    out = ["Comparison of Chaos and Stryker", *(f"  {k}: {v}" for k, v in header.items()), ""]
+def render(header, result, chaos_runs, stryker_runs, other="stryker"):
+    title = other.capitalize()
+    only = f"only_{other}"
+    out = [f"Comparison of Chaos and {title}", *(f"  {k}: {v}" for k, v in header.items()), ""]
     add = out.append
     if not result["counts"]:
         problems = []
-        for name, runs in (("Chaos", chaos_runs), ("Stryker", stryker_runs)):
+        for name, runs in (("Chaos", chaos_runs), (title, stryker_runs)):
             for number, run in enumerate(runs, 1):
                 problems += [f"  {name} run {number}: {p}" for p in run["problems"]]
         problems += [f"  {p}" for p in result.get("setup_problems", [])]
         if result.get("incomplete"):
             problems.append(f"  incomplete: {result['incomplete']}")
         shared.banner(out, ["THIS RESULT DOES NOT COUNT. Problems:", *problems])
-    for name in ("chaos", "stryker"):
+    for name in ("chaos", other):
         tool = result[name]
         add(name.capitalize())
         times = ", ".join(map(shared.fmt_seconds, tool["seconds_per_run"]))
@@ -759,27 +762,27 @@ def render(header, result, chaos_runs, stryker_runs):
     groups = result.get("groups")
     if not groups:
         return "\n".join(out) + "\n"
-    add(f"Chaos took {result['time_of_chaos_to_stryker']:.2f} times as long as Stryker (middle runs)")
+    add(f"Chaos took {result[f'time_of_chaos_to_{other}']:.2f} times as long as {title} (middle runs)")
     add("")
     add("Lines with a mutant that survived or that no test reached, from the middle runs.")
     add("A mutant counts for the line it starts on.")
-    chaos, stryker = result["chaos"]["middle"]["mutants"], result["stryker"]["middle"]["mutants"]
-    for group, title in TITLES:
+    chaos, stryker = result["chaos"]["middle"]["mutants"], result[other]["middle"]["mutants"]
+    for group, whose in ((only, f"Only {title} has"), ("both", "Both have"), ("only_chaos", "Only Chaos has")):
         add("")
-        add(f"{title}: {len(groups[group])} lines")
+        add(f"{whose} a survivor: {len(groups[group])} lines")
         for line in groups[group]:
             add(f"  line {line}")
             for m in (m for m in stryker if m["line"] == line):
                 if group != "only_chaos" or m["verdict"] not in CAUGHT:
-                    add(f"    Stryker {mutant_line(m)}")
-                if group == "only_stryker" and m["verdict"] not in CAUGHT:
+                    add(f"    {title} {mutant_line(m)}")
+                if group == only and m["verdict"] not in CAUGHT:
                     missed, others = inside(m, chaos)
                     if others:
                         add(f"      on the other lines in it, Chaos has {others} mutants that did not survive")
                     for other in missed:
                         add(f"      on line {other['line']} in it, Chaos {mutant_line(other)}")
             for m in (m for m in chaos if m["line"] == line):
-                if group == "only_stryker" or "caught" not in m["verdict"]:
+                if group == only or "caught" not in m["verdict"]:
                     add(f"    Chaos {mutant_line(m)}")
             alone = result.get("line_probes", {}).get(line)
             if alone and "error" in alone:
@@ -787,35 +790,39 @@ def render(header, result, chaos_runs, stryker_runs):
             elif alone:
                 said = ", ".join(f"{alone[k]} {k.replace('_', ' ')}" for k in ("killed", "timed_out", "survived", "not_reached", "skipped"))
                 add(f"    Chaos on this line alone: {said}")
+    out += result.get("notes", [])
     return "\n".join(out) + "\n"
 
 
-def write_results(base, header, result, chaos_runs, stryker_runs):
-    text = render(header, result, chaos_runs, stryker_runs)
+def write_results(base, header, result, chaos_runs, stryker_runs, other="stryker"):
+    text = render(header, result, chaos_runs, stryker_runs, other)
     with open(base + ".txt", "w") as f:
         f.write(text)
     with open(base + ".json", "w") as f:
-        runs = {"chaos_runs": chaos_runs, "stryker_runs": stryker_runs}
-        slim = {**result, **{k: {a: b for a, b in result[k].items() if a != "middle"} for k in ("chaos", "stryker")}}
+        runs = {"chaos_runs": chaos_runs, f"{other}_runs": stryker_runs}
+        slim = {**result, **{k: {a: b for a, b in result[k].items() if a != "middle"} for k in ("chaos", other)}}
         json.dump({"header": header, **slim, **runs}, f, indent=1)
         f.write("\n")
     return text
 
 
-def parse_args(argv):
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+def argument_parser(about):
+    """What this script and compare_php.py both take."""
+    parser = argparse.ArgumentParser(description=about.split("\n\n")[0])
     parser.add_argument("project", help="the project folder, never written to")
     parser.add_argument("file", help="the audited file, relative to the project folder")
     parser.add_argument("--tests", nargs="+", required=True, help="test files, relative to the project folder")
     parser.add_argument("--keep-every", type=int, default=1, metavar="N", help="keep test functions 1, N+1, 2N+1 and so on in each test file, in the copies only (default 1, all)")
     parser.add_argument("--runs", type=int, default=3, help="runs per tool (default 3)")
     parser.add_argument("--workers", type=int, default=2, help="workers of each tool (default 2)")
-    parser.add_argument("--runner", choices=list(RUNNERS), help="the test runner (default: the one that is installed)")
-    parser.add_argument("--runner-config", "--vitest-config", help="the config file of the test runner, relative to the package of the file")
     parser.add_argument("--chaos", required=True, help="the Chaos binary (a release build)")
     parser.add_argument("--out", required=True, help="folder for the results")
     parser.add_argument("--tmp-base", default="/tmp", help="where the short temporary folder goes (default /tmp)")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def checked(parser, args):
+    """The arguments with full paths, or an end with what is wrong."""
     for name in ("runs", "keep_every", "workers"):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be 1 or more")
@@ -830,6 +837,16 @@ def parse_args(argv):
             parser.error(f"{each} is not relative to the project folder")
         if not os.path.isfile(os.path.join(args.project, each)):
             parser.error(f"{each} is no file in {args.project}")
+    if len(os.path.realpath(args.tmp_base)) > shared.MAX_TMP_BASE:
+        parser.error(f"--tmp-base is longer than {shared.MAX_TMP_BASE} characters, Chaos's socket path would be too long")
+    return args
+
+
+def parse_args(argv):
+    parser = argument_parser(__doc__)
+    parser.add_argument("--runner", choices=list(RUNNERS), help="the test runner (default: the one that is installed)")
+    parser.add_argument("--runner-config", "--vitest-config", help="the config file of the test runner, relative to the package of the file")
+    args = checked(parser, parser.parse_args(argv))
     args.config = None
     if args.runner_config:
         # Relative to the folder of the package, as the runner itself reads it there.
@@ -841,13 +858,14 @@ def parse_args(argv):
             parser.error(f"{config} is no file in {args.project}")
         args.runner_config = os.path.relpath(config, package or ".")
         args.config = config
-    if len(os.path.realpath(args.tmp_base)) > shared.MAX_TMP_BASE:
-        parser.error(f"--tmp-base is longer than {shared.MAX_TMP_BASE} characters, Chaos's socket path would be too long")
     return args
 
 
 def main(argv=None):
-    args = parse_args(sys.argv[1:] if argv is None else argv)
+    return in_copies(parse_args(sys.argv[1:] if argv is None else argv), run_all)
+
+
+def in_copies(args, run_all):
     if not os.access(args.chaos, os.X_OK):
         raise SetupError(f"{args.chaos} is not a program")
     # SIGTERM ends the comparison the same way Ctrl-C does, so the copies are deleted.
@@ -877,31 +895,44 @@ def run_all(args, work):
         "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         **shared.selection_header(args.keep_every, selection),
     }
+    return take_turns(args, copies, header, {"chaos": run_chaos, "stryker": run_stryker})
+
+
+def take_turns(args, copies, header, tools, add_to=lambda result: None):
+    """Runs both tools as often as asked and writes the results. `tools` has how to run each, first
+    Chaos, and `add_to` adds to a result what only one of the comparisons has."""
+    _, other = tools
+
+    def results():
+        result = compare(*runs.values(), other)
+        add_to(result)
+        return result
+
     keep = f"-keep{args.keep_every}" if args.keep_every > 1 else ""
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     base = os.path.join(args.out, f"compare-{os.path.basename(args.file)}{keep}-{stamp}")
-    runs = {"chaos": [], "stryker": []}
+    runs = {"chaos": [], other: []}
     try:
         for number in range(1, args.runs + 1):
-            for name, run in (("chaos", run_chaos), ("stryker", run_stryker)):
+            for name, run in tools.items():
                 print(f"run {number} of {args.runs}: {name}", file=sys.stderr, flush=True)
                 runs[name].append(watched(lambda run=run: run(args, copies), name.capitalize()))
     except BaseException as error:
-        result = compare(*runs.values())
+        result = results()
         result.update(counts=False, incomplete=type(error).__name__)
         shared.note_change(args, result)
-        write_results(base, header, result, *runs.values())
+        write_results(base, header, result, *runs.values(), other)
         raise
-    result = compare(*runs.values())
+    result = results()
     shared.note_change(args, result)
     # The result is on disk before the extra runs start, so a failing one cannot cost it.
-    write_results(base, header, result, *runs.values())
+    write_results(base, header, result, *runs.values(), other)
     result["line_probes"] = {
         line: shared.guarded_probe(lambda line=line: probe(args, copies, line))
-        for line in result.get("groups", {}).get("only_stryker", [])
+        for line in result.get("groups", {}).get(f"only_{other}", [])
     }
     shared.note_change(args, result)
-    sys.stdout.write(write_results(base, header, result, *runs.values()))
+    sys.stdout.write(write_results(base, header, result, *runs.values(), other))
     print(f"written: {base}.txt and {base}.json", file=sys.stderr)
     return 0 if result["counts"] else 2
 
