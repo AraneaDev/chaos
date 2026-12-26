@@ -659,7 +659,16 @@ async fn a_mutant_that_only_a_phpt_file_reaches_is_tested() {
 
 /// Ways in which `testB` or what it needs does less without `testA`, which does not reach the
 /// mutants. None of them fails. The project notices the mutants in its own run.
-const DOES_LESS: [(&str, &str); 7] = [
+const DOES_LESS: [(&str, &str); 8] = [
+    (
+        "asserts less, and with the mutant even less",
+        "public function testB(): void {
+            $net = Price::net(3);
+            self::assertIsInt($net);
+            if (self::$ready) { self::assertIsInt($net); self::assertSame(2, $net); }
+            elseif ($net === 2) { self::assertTrue(true); }
+        }",
+    ),
     (
         "skips itself",
         "public function testB(): void {

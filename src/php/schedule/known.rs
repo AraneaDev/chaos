@@ -5,6 +5,7 @@ use crate::schedule::reason;
 use crate::schedule::trial::speed;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Tests that run together.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -90,20 +91,33 @@ impl Did {
 
     /// Whether the test says as much about the mutant in the run `now` as it would have in this
     /// one, which had no mutant. What it did less can be the work of the mutant itself, and that is
-    /// so when it does not in `without`: the same tests as `now` without a mutant.
-    fn is_answered_by(&self, now: &Did, without: Option<&Did>, mutant: u32) -> bool {
+    /// so when it does not in `without`: runs of the same tests as `now` without a mutant.
+    fn answer(&self, now: &Did, without: &[&Did], mutant: u32) -> Answer {
         let is_same = |did: &Did| self.is_matched_by(did, mutant) && self.asserts_like(did);
-        if is_same(now) {
-            return true;
+        if is_same(now) || without.iter().any(|did| is_same(did)) {
+            return Answer::Given;
         }
-        without.is_some_and(|without| {
-            // Three runs with three numbers: these say nothing.
-            let varies = self.is_matched_by(now, mutant)
-                && self.is_matched_by(without, mutant)
-                && now.assertions != without.assertions;
-            is_same(without) || varies
-        })
+        let others = || without.iter().copied().chain([now]);
+        if !others().all(|did| self.is_matched_by(did, mutant)) {
+            return Answer::Missing;
+        }
+        match without {
+            [one] if one.assertions != now.assertions => Answer::Unclear,
+            // Even the same run makes another number each time, so these say nothing.
+            [one, other] if one.assertions != other.assertions => Answer::Given,
+            _ => Answer::Missing,
+        }
     }
+}
+
+/// Whether tests tell that they do not notice a mutant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Answer {
+    Given,
+    /// They made another number of assertions with the mutant, without it and in the first run. One
+    /// more run without it tells whether that number is ever the same.
+    Unclear,
+    Missing,
 }
 
 /// Which place in `other` each of `tests` has: that of the same id, and for those without one the
@@ -252,14 +266,14 @@ impl Known {
     }
 
     /// Whether the run `now` with this mutant, which PHPUnit has accepted, tells that a group does
-    /// not notice it. `without` is the run of the same tests without a mutant.
-    pub fn has_answered(
+    /// not notice it. `without` has runs of the same tests without a mutant, two at most.
+    pub fn answer(
         &self,
         number: usize,
         mutant: u32,
         now: &Shown,
-        without: Option<&Shown>,
-    ) -> bool {
+        without: &[Arc<Shown>],
+    ) -> Answer {
         let group = &self.groups[number];
         let key = (group.name.clone(), group.file.clone());
         // Each test of the first run with the same one in another.
@@ -269,14 +283,15 @@ impl Known {
             Some(places.into_iter().map(|at| found[at].clone()).collect())
         };
         let Some(now) = find(now).filter(|_| now.reached.contains(&mutant)) else {
-            return false;
+            return Answer::Missing;
         };
-        let without = without.and_then(find);
-        let mut tests = group.tests.iter().enumerate();
-        tests.all(|(at, did)| {
-            let without = without.as_ref().map(|all| &all[at]);
-            did.is_answered_by(&now[at], without, mutant)
-        })
+        let without: Vec<Vec<Did>> = without.iter().filter_map(|shown| find(shown)).collect();
+        let tests = group.tests.iter().enumerate();
+        let answers = tests.map(|(at, did)| {
+            let without: Vec<&Did> = without.iter().map(|all| &all[at]).collect();
+            did.answer(&now[at], &without, mutant)
+        });
+        answers.max().unwrap_or(Answer::Missing)
     }
 
     /// All tests in the files of these groups, in the order in which they ran first. Without the
@@ -517,7 +532,7 @@ fn is_in(tests: &Tests, group: &Group) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Said {
     /// PHPUnit accepts the run, and has told of all of them. What each of them did is up to
-    /// `Known::has_answered`.
+    /// `Known::answer`.
     Clean,
     /// Nothing has failed, but the run does not tell that all of them pass.
     Open(&'static str),
@@ -750,11 +765,14 @@ mod tests {
         let run = |change: &dyn Fn(&mut Vec<TestResult>)| {
             let mut tests = tests.clone();
             change(&mut tests);
-            Shown::of(&end(tests, &[1]))
+            Arc::new(Shown::of(&end(tests, &[1])))
         };
-        let answers = |now: &Shown, without| known.has_answered(0, 1, now, without);
+        let answer = |now: &Shown, without: &[&Arc<Shown>]| {
+            let without: Vec<Arc<Shown>> = without.iter().copied().cloned().collect();
+            known.answer(0, 1, now, &without)
+        };
         let same = run(&|_| {});
-        assert!(answers(&same, None));
+        assert_eq!(answer(&same, &[]), Answer::Given);
         let asserts = |count: u64| run(&|tests| tests[0].assertions = count);
         let ways = [
             run(&|tests| tests[1].skipped = true),
@@ -767,23 +785,24 @@ mod tests {
             asserts(0),
         ];
         for less in &ways {
-            assert!(!answers(less, None), "{less:?}");
-            assert!(!answers(less, Some(less)), "{less:?}");
-            assert!(answers(less, Some(&same)), "{less:?}");
+            assert_eq!(answer(less, &[]), Answer::Missing, "{less:?}");
+            assert_eq!(answer(less, &[less]), Answer::Missing, "{less:?}");
+            assert_eq!(answer(less, &[&same]), Answer::Given, "{less:?}");
         }
         // Another number in each run.
-        let other = asserts(3);
-        assert!(answers(&asserts(2), Some(&other)));
+        let (now, one, other) = (asserts(2), asserts(3), asserts(4));
+        assert_eq!(answer(&now, &[&one]), Answer::Unclear);
+        assert_eq!(answer(&now, &[&one, &other]), Answer::Given);
+        // Fewer tests make another number, and the mutant one more.
+        assert_eq!(answer(&now, &[&one, &one]), Answer::Missing);
         // The names of data sets are new, in the same order.
-        assert!(answers(
-            &run(&|tests| {
-                tests[0].id = "A::one#1".to_string();
-                tests[1].id = "A::one#2".to_string();
-            }),
-            None
-        ));
+        let renamed = run(&|tests| {
+            tests[0].id = "A::one#1".to_string();
+            tests[1].id = "A::one#2".to_string();
+        });
+        assert_eq!(answer(&renamed, &[]), Answer::Given);
         let elsewhere = Shown::of(&end(vec![test("B::one", &[1], 1)], &[]));
-        assert!(!answers(&elsewhere, None));
+        assert_eq!(answer(&elsewhere, &[]), Answer::Missing);
     }
 
     #[test]
@@ -795,7 +814,7 @@ mod tests {
         let mut end = end(vec![blocked], &[1]);
         end.not_run = vec!["A::one".to_string()];
         assert_eq!(known.said(all, &end), Said::Clean);
-        assert!(!known.has_answered(0, 1, &Shown::of(&end), None));
+        assert_eq!(known.answer(0, 1, &Shown::of(&end), &[]), Answer::Missing);
         end.tests.clear();
         assert_eq!(known.said(all, &end), Said::Open(reason::NO_RESULT));
     }

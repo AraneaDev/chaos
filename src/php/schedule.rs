@@ -11,7 +11,8 @@
 //!   PHPUnit accepts. Each data set is a test. In that run it was not skipped or incomplete, unless
 //!   it always is, it reached the mutant itself if it did so in the first run, and it made as many
 //!   assertions. A test that does less than that has answered too when it does the same as in the
-//!   first run once the mutant is off, beside the same tests: then the mutant is the reason.
+//!   first run once the mutant is off, beside the same tests: then the mutant is the reason. When
+//!   that run is not even like itself in the number of assertions, the number says nothing.
 //! - Tests without an answer run again beside others, with the mutant and without it: all of their
 //!   files together, each whole file, and only those of a file. When one of them still has no
 //!   answer, the mutant is not measured.
@@ -42,7 +43,7 @@ use crate::schedule::together::{
 };
 use crate::schedule::{Failure, Progress, Results, Tally, reason, stopped_later_note};
 use first_run::{Seen, first_run, try_rest};
-use known::{Defect, Known, Said, Shown, Tests};
+use known::{Answer, Defect, Known, Said, Shown, Tests};
 use lane::{Lane, Ran};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -737,14 +738,19 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         let mut left = self.known.numbers(tests);
         left.retain(|number| sum.open.contains(number));
         let before = left.clone();
-        left.retain(|&number| !self.known.has_answered(number, id, &now, None));
-        if !left.is_empty() {
-            match self.without(lane, tests, alone).await? {
-                Without::Pass(without) => {
-                    let without = Some(&*without);
-                    left.retain(|&number| !self.known.has_answered(number, id, &now, without));
-                }
-                Without::Fail => {}
+        let mut without: Vec<Arc<Shown>> = Vec::new();
+        loop {
+            let answer = |&number: &usize| self.known.answer(number, id, &now, &without);
+            left.retain(|number| answer(number) != Answer::Given);
+            let is_unclear = left.iter().any(|number| answer(number) == Answer::Unclear);
+            let more = match without.len() {
+                0 if !left.is_empty() => self.without(lane, tests, alone).await?,
+                1 if is_unclear => self.run_without(lane, tests).await?,
+                _ => break,
+            };
+            match more {
+                Without::Pass(shown) => without.push(shown),
+                Without::Fail => break,
                 Without::Stopped(signal) => {
                     return Ok(Some(Tested::Unsure(reason::stopped(signal))));
                 }
