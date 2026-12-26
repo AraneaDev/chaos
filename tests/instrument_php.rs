@@ -587,9 +587,19 @@ fn php_compiles_the_deepest_switches() {
         let source = format!("<?php $x = {code};");
         let made = instrument(&source, &found(&source), "tok", Path::new("/runtime.php"));
         assert_eq!(!made.left_out.is_empty(), too_deep, "{name}");
-        assert!(made.switched.len() > 900, "{name}");
+        // Of the labels all or none have a switch.
+        assert!(
+            made.switched.len() > 900 || made.left_out.len() == 2500,
+            "{name}"
+        );
         (PathBuf::from(name), made.source)
+    let labels = |count: usize| {
+        let labels: String = (0..count).map(|at| format!(" case 'c{at}':")).collect();
+        format!("0; switch (strtolower($a)) {{{labels} f(); }}")
+    };
     })
+        ("labels that share their code", labels(990), false),
+        ("more labels than PHP can read", labels(2500), true),
     .collect();
     let refused = refused(With::Local, &files);
     assert!(refused.is_empty(), "{refused:#?}");

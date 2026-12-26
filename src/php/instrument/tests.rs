@@ -339,3 +339,18 @@ fn a_long_chain_loses_its_innermost_switches() {
     assert!(made.left_out.iter().all(|l| l.reason == TOO_DEEP));
     assert_eq!(made.switched.len(), MAX_SWITCHES);
 }
+
+/// Each label that shares its code puts a switch around the subject.
+#[test]
+fn too_many_labels_on_one_subject_are_left_out() {
+    let source = |labels: usize| {
+        let labels: String = (0..labels).map(|at| format!(" case $a[{at}]:")).collect();
+        format!("<?php switch (f($x)) {{{labels} g(); }}")
+    };
+    assert_eq!(made(&source(MAX_SWITCHES)).left_out, []);
+    let made = made(&source(MAX_SWITCHES + 1));
+    assert_eq!(made.left_out.len(), MAX_SWITCHES + 1);
+    assert!(made.left_out.iter().all(|l| l.reason == TOO_DEEP));
+    assert!(!made.source.contains("chaosSubject"));
+    assert!(!made.switched.is_empty());
+}

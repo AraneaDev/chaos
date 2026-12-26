@@ -317,17 +317,21 @@ fn unwrapped_finally(on: &str, parts: &places::Finally) -> Vec<Edit> {
 
 /// Takes out the expressions that have too many switches around them.
 fn leave_out_deep(plans: &mut Vec<(u32, Plan)>, left_out: &mut Vec<LeftOut>) {
-    let mut spans: BTreeMap<(usize, Reverse<usize>), usize> = BTreeMap::new();
-    for (_, plan) in plans.iter() {
-        if let Plan::Expression { around, .. } = plan {
-            *spans
-                .entry((around.start, Reverse(around.end)))
-                .or_default() += 1;
-        }
+    // The subject of a `switch` goes around the expression that it is.
+    let place = |plan: &Plan| match plan {
+        Plan::Expression { around, .. } => Some((around.start, Reverse(around.end), true)),
+        Plan::Edits(edits) => (edits.iter())
+            .find(|edit| edit.layer == Layer::Subject)
+            .map(|edit| (edit.span.start, Reverse(edit.span.end), false)),
+        Plan::Caught { .. } => None,
+    };
+    let mut spans: BTreeMap<(usize, Reverse<usize>, bool), usize> = BTreeMap::new();
+    for at in plans.iter().filter_map(|(_, plan)| place(plan)) {
+        *spans.entry(at).or_default() += 1;
     }
     // Where each expression around ends, and how many switches there are up to it.
     let mut around: Vec<(usize, usize)> = Vec::new();
-    spans.retain(|&(start, Reverse(end)), count| {
+    spans.retain(|&(start, Reverse(end), _), count| {
         while around.pop_if(|(outer, _)| *outer <= start).is_some() {}
         let all = *count + around.last().map_or(0, |(_, before)| *before);
         let deep = all > MAX_SWITCHES;
@@ -337,8 +341,7 @@ fn leave_out_deep(plans: &mut Vec<(u32, Plan)>, left_out: &mut Vec<LeftOut>) {
         deep
     });
     plans.retain(|(id, plan)| {
-        let deep = matches!(plan, Plan::Expression { around, .. }
-            if spans.contains_key(&(around.start, Reverse(around.end))));
+        let deep = place(plan).is_some_and(|at| spans.contains_key(&at));
         if deep {
             let reason = TOO_DEEP;
             left_out.push(LeftOut { id: *id, reason });
