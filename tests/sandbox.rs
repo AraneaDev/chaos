@@ -1532,3 +1532,184 @@ fn package_stores_are_not_copied() {
     assert!(!copy.join(".yarn/cache").exists());
     assert!(copy.join(".yarn/plugins/p.cjs").exists());
 }
+
+/// Every place that a path in `folder` leads to, through all links. Each real folder is entered
+/// once, so links in a circle end.
+fn reachable(folder: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut found = vec![];
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            let Some(real) = real(path.clone()) else {
+                continue;
+            };
+            if real.is_dir() && seen.insert(real.clone()) {
+                pending.push(path.clone());
+            }
+            found.push((path, real));
+        }
+    }
+    found
+}
+
+/// A PHP project as Composer leaves it: its own package `acme/pkg` linked, and `acme/out` linked
+/// from a folder next to the project.
+fn php_project(w: &World) -> Project {
+    w.write("repo/composer.json", "{}");
+    w.write("repo/src/Price.php", "<?php\n");
+    w.write("repo/packages/pkg/src/A.php", "<?php // pkg\n");
+    w.write("out/src/B.php", "<?php // out\n");
+    w.write("out/bin/run", "#!/usr/bin/env php\n");
+    w.write("repo/vendor/composer/installed.json", "{\"packages\": []}");
+    w.write("repo/vendor/autoload.php", "<?php\n");
+    fs::create_dir_all(w.base.join("repo/vendor/acme")).unwrap();
+    fs::create_dir_all(w.base.join("repo/vendor/bin")).unwrap();
+    let link = |to: &str, at: &str| symlink(to, w.base.join(at)).unwrap();
+    link("../../packages/pkg/", "repo/vendor/acme/pkg");
+    link("../../../out/", "repo/vendor/acme/out");
+    link("../acme/out/bin/run", "repo/vendor/bin/run");
+    w.project("repo", "repo/src/Price.php")
+}
+
+fn assert_nothing_leads_to(sandbox: &Sandbox, places: &[PathBuf]) {
+    for (path, real) in reachable(sandbox.root()) {
+        for place in places {
+            assert!(!real.starts_with(place), "{path:?} leads to {real:?}");
+        }
+    }
+}
+
+#[test]
+fn a_linked_package_of_a_php_project_is_the_one_in_the_copy() {
+    let w = World::new();
+    let project = php_project(&w);
+    let absolute = w.repo().join("vendor/acme/absolute");
+    symlink(w.repo().join("packages/pkg"), absolute).unwrap();
+    let before = fingerprint(&w.base);
+    let sandbox = w.create(&project, &[]);
+    let package = sandbox.root().join("packages/pkg").canonicalize().unwrap();
+    for link in ["pkg", "absolute"] {
+        let link = sandbox.root().join("vendor/acme").join(link);
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(link.canonicalize().unwrap(), package);
+    }
+    // So a changed file is the one that is reached through `vendor`.
+    let original = w.repo().join("packages/pkg/src/A.php");
+    sandbox.replace_file(&original, "<?php // new\n").unwrap();
+    let through = sandbox.root().join("vendor/acme/pkg/src/A.php");
+    assert_eq!(fs::read_to_string(through).unwrap(), "<?php // new\n");
+    assert_nothing_leads_to(&sandbox, &[w.repo(), w.base.join("out")]);
+    drop(sandbox);
+    fs::remove_dir_all(&w.cache).unwrap();
+    assert_eq!(fingerprint(&w.base), before);
+}
+
+#[test]
+fn a_php_package_outside_the_project_becomes_a_real_folder() {
+    let w = World::new();
+    let project = php_project(&w);
+    // What the package has of its own that the project does not use, or that leads elsewhere.
+    w.write("out/vendor/composer/installed.json", "{}");
+    w.write("out/vendor/x/y.php", "<?php\n");
+    w.write("out/.git/HEAD", "ref\n");
+    symlink("src/B.php", w.base.join("out/B.php")).unwrap();
+    symlink("..", w.base.join("out/up")).unwrap();
+    symlink(".", w.base.join("out/self")).unwrap();
+    symlink(w.repo().join("src"), w.base.join("out/app")).unwrap();
+    // The same package twice stays one, and so does what links into it.
+    symlink("../../../out", w.repo().join("vendor/acme/again")).unwrap();
+    fs::create_dir_all(w.repo().join("public")).unwrap();
+    symlink("../vendor/acme/out/src", w.repo().join("public/rel")).unwrap();
+    let absolute = w.repo().join("vendor/acme/out/src");
+    symlink(absolute, w.repo().join("public/abs")).unwrap();
+
+    let sandbox = w.create(&project, &[]);
+    let root = sandbox.root().canonicalize().unwrap();
+    let real_of = |rel: &str| root.join(rel).canonicalize().unwrap();
+    let vendor = root.join("vendor/acme");
+    let names: Vec<_> = ["again", "out"]
+        .iter()
+        .filter(|name| {
+            !fs::symlink_metadata(vendor.join(name))
+                .unwrap()
+                .is_symlink()
+        })
+        .collect();
+    assert_eq!(names.len(), 1, "one real folder and one link to it");
+    assert_eq!(real_of("vendor/acme/again"), real_of("vendor/acme/out"));
+    let package = real_of("vendor/acme/out");
+    assert!(package.starts_with(&root));
+    let text = fs::read_to_string(package.join("src/B.php")).unwrap();
+    assert_eq!(text, "<?php // out\n");
+    for gone in ["vendor", ".git", "up"] {
+        let there = fs::symlink_metadata(package.join(gone));
+        assert!(there.is_err(), "{gone}");
+    }
+    assert_eq!(real_of("vendor/acme/out/B.php"), package.join("src/B.php"));
+    assert_eq!(real_of("vendor/acme/out/self"), package);
+    assert_eq!(real_of("vendor/acme/out/app"), root.join("src"));
+    assert_eq!(real_of("vendor/bin/run"), package.join("bin/run"));
+    assert_eq!(real_of("public/rel"), package.join("src"));
+    assert_eq!(real_of("public/abs"), package.join("src"));
+    assert_nothing_leads_to(&sandbox, &[w.repo(), w.base.join("out")]);
+
+    // What a test changes there is put back from the package itself.
+    fs::write(package.join("src/B.php"), "changed").unwrap();
+    sandbox.states().put_back_copied().unwrap();
+    let text = fs::read_to_string(package.join("src/B.php")).unwrap();
+    assert_eq!(text, "<?php // out\n");
+    let original = fs::read_to_string(w.base.join("out/src/B.php")).unwrap();
+    assert_eq!(original, "<?php // out\n");
+}
+
+/// A library with a demo application in it, which links to the library around it.
+#[test]
+fn a_php_package_that_holds_the_project_is_copied_once() {
+    let w = World::new();
+    let mut project = php_project(&w);
+    w.write("repo/lib.php", "<?php\n");
+    w.write("repo/demo/composer.json", "{}");
+    let file = w.write("repo/demo/src/Demo.php", "<?php\n");
+    w.write("repo/demo/vendor/composer/installed.json", "{}");
+    fs::create_dir_all(w.repo().join("demo/vendor/acme")).unwrap();
+    symlink("../../..", w.repo().join("demo/vendor/acme/lib")).unwrap();
+    symlink("../..", w.repo().join("demo/src/around")).unwrap();
+    project.copy_root = w.repo().join("demo");
+    project.root = project.copy_root.clone();
+    project.file = file;
+    let sandbox = w.create(&project, &[]);
+    let root = sandbox.root().canonicalize().unwrap();
+    let library = root.join("vendor/acme/lib");
+    assert!(library.join("lib.php").is_file());
+    assert!(!library.is_symlink());
+    assert_eq!(library.join("demo").canonicalize().unwrap(), root);
+    assert_nothing_leads_to(&sandbox, &[w.repo()]);
+}
+
+#[test]
+fn a_php_package_that_is_left_out_of_the_copy_is_still_in_vendor() {
+    let w = World::new();
+    let project = php_project(&w);
+    w.write("repo/node_modules/tool/x.js", "x");
+    symlink("node_modules/tool", w.repo().join("tool")).unwrap();
+    let sandbox = w.create(&project, &["packages"]);
+    let package = sandbox.root().join("vendor/acme/pkg");
+    assert!(!sandbox.root().join("packages").exists());
+    assert!(!package.is_symlink());
+    assert!(package.join("src/A.php").is_file());
+    // Not in the copy, so nothing is there either.
+    assert!(!sandbox.root().join("tool").exists());
+    assert_nothing_leads_to(&sandbox, &[w.repo()]);
+}
+
+#[test]
+fn a_php_package_never_makes_chaos_copy_a_folder_that_is_too_wide() {
+    let w = World::new();
+    let project = php_project(&w);
+    symlink("/tmp", w.repo().join("vendor/acme/all")).unwrap();
+    let error = w.try_create(&project, &[]).err().unwrap().to_string();
+    assert!(error.contains("vendor/acme/all"), "{error}");
+    assert!(error.contains("system temporary folder"), "{error}");
+}

@@ -1,15 +1,16 @@
 //! When two audits saw the same project, so that the results of one can stand for the other.
 //!
 //! A fingerprint holds whatever can change a result: every file of the copy, the settings, the
-//! interpreter or Node with the runner, the installed packages, Chaos itself and the environment.
+//! interpreter, Node or PHP with the runner, the installed packages, Chaos itself and the environment.
 //! When in doubt something is in it: a needless test costs time, a wrong result costs trust.
 
 use crate::config::Settings;
 use crate::identity::MutantKey;
 use crate::ignored;
+use crate::php;
 use crate::project::{Language, Project, ask};
 use crate::runs::{RunId, SavedResult, SavedRun};
-use crate::sandbox::{Choice, Copied, Rules, cache_folder, own_places};
+use crate::sandbox::{Choice, Copied, PhpLink, Rules, cache_folder, own_places, package_has};
 use crate::typescript::runner::Runner;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -80,8 +81,33 @@ pub fn fingerprint(
     settings: &Settings,
     runner: Option<&Runner>,
 ) -> Result<String, String> {
+    let tests = runner.map_or(Tests::Pytest, Tests::Node);
+    fingerprint_with(project, settings, tests)
+}
+
+/// As `fingerprint`, for a PHP project.
+pub fn fingerprint_php(
+    project: &Project,
+    settings: &Settings,
+    runner: &php::runner::Runner,
+) -> Result<String, String> {
+    fingerprint_with(project, settings, Tests::Php(runner))
+}
+
+/// What runs the tests.
+enum Tests<'a> {
+    Pytest,
+    Node(&'a Runner),
+    Php(&'a php::runner::Runner),
+}
+
+fn fingerprint_with(
+    project: &Project,
+    settings: &Settings,
+    tests: Tests,
+) -> Result<String, String> {
     let mut print = Print::new();
-    let taken = take(&mut print, project, settings, runner);
+    let taken = take(&mut print, project, settings, tests);
     match taken {
         Some(()) => Ok(print.finish()),
         None => Err((print.why.take())
@@ -89,12 +115,7 @@ pub fn fingerprint(
     }
 }
 
-fn take(
-    print: &mut Print,
-    project: &Project,
-    settings: &Settings,
-    runner: Option<&Runner>,
-) -> Option<()> {
+fn take(print: &mut Print, project: &Project, settings: &Settings, tests: Tests) -> Option<()> {
     print.part("chaos");
     print.field(own_program()?);
     print.part("settings");
@@ -108,9 +129,10 @@ fn take(
     let copy_root = project.copy_root.canonicalize().ok()?;
     let node = Language::of(&project.file) == Some(Language::TypeScript);
     print.files(project, &copy_root, &settings, node)?;
-    match runner {
-        Some(runner) => print.node(runner, &copy_root)?,
-        None => print.python(project, &copy_root)?,
+    match tests {
+        Tests::Pytest => print.python(project, &copy_root)?,
+        Tests::Node(runner) => print.node(runner, &copy_root)?,
+        Tests::Php(runner) => print.php(runner)?,
     }
     print.part("environment");
     print.environment(std::env::vars_os());
@@ -300,6 +322,7 @@ impl Print {
         let walk = Walk {
             choice: &choice,
             copy_root,
+            php: Language::of(&project.file) == Some(Language::Php),
             ignored: root.join(ignored::FILE),
         };
         self.part("files");
@@ -399,6 +422,30 @@ impl Print {
     fn names(&mut self, folder: &Path) -> Option<()> {
         for (name, _) in sorted(folder)? {
             self.field(name.as_bytes());
+        }
+        Some(())
+    }
+
+    /// Of a PHP project: PHP with its extensions and the content of its settings files, PHPUnit and
+    /// the `composer.lock`. The packages are in `files` already.
+    fn php(&mut self, runner: &php::runner::Runner) -> Option<()> {
+        self.part("php");
+        self.program(&runner.php)?;
+        self.field(format!("{runner:?}").as_bytes());
+        let php = match php::runner::ask_php(&runner.php, Duration::from_secs(60)) {
+            Ok(php) => php,
+            Err(error) => return self.cannot(error.to_string().trim_end_matches('.').to_string()),
+        };
+        self.field(format!("{} {:?}", php.version_text, php.extensions).as_bytes());
+        for file in &php.ini_files {
+            self.field(file.as_os_str().as_bytes());
+            self.content(file, &mut 0)?;
+        }
+        // Also when `exclude` keeps it out of the copy.
+        self.part("lock");
+        let lock = runner.root.join("composer.lock");
+        if lock.is_file() {
+            self.content(&lock, &mut 0)?;
         }
         Some(())
     }
@@ -584,6 +631,8 @@ impl Places<'_> {
 struct Walk<'a> {
     choice: &'a Choice<'a>,
     copy_root: &'a Path,
+    /// Whether the links are judged as in the copy of a PHP project.
+    php: bool,
     /// `.chaos/ignored.json` of the project, which is left out.
     ignored: PathBuf,
 }
@@ -617,7 +666,16 @@ impl Walk<'_> {
             if kind.is_symlink() {
                 print.field(b"link");
                 print.field(fs::read_link(&path).ok()?.as_os_str().as_bytes());
-                self.outside(print, &path, total)?;
+                let php = (self.php).then(|| PhpLink::of(self.choice, self.copy_root, &path));
+                match php {
+                    Some(PhpLink::Package(real)) => {
+                        print.field(b"package");
+                        self.package(print, &real, &real, &rel, total)?;
+                    }
+                    // What it goes on to is counted where that is.
+                    Some(PhpLink::Through(_) | PhpLink::LeftOut) => {}
+                    Some(PhpLink::Other) | None => self.outside(print, &path, total)?,
+                }
             } else if kind.is_dir() {
                 print.field(b"folder");
                 self.folder(print, &path, &rel, total)?;
@@ -625,6 +683,40 @@ impl Walk<'_> {
                 print.content(&path, total)?;
             }
             // The copy has no sockets, pipes or devices.
+        }
+        Some(())
+    }
+
+    /// The files of the PHP package at `top` that the copy has in `vendor`.
+    fn package(
+        &self,
+        print: &mut Print,
+        top: &Path,
+        folder: &Path,
+        rel: &Path,
+        total: &mut u64,
+    ) -> Option<()> {
+        for (name, path) in sorted(folder)? {
+            let rel = rel.join(&name);
+            let meta = fs::symlink_metadata(&path).ok()?;
+            let kind = meta.file_type();
+            if path == self.copy_root || !package_has(self.choice, &path, &rel, kind) {
+                continue;
+            }
+            print.field(rel.as_os_str().as_bytes());
+            print.field(&(meta.mode() & 0o777).to_le_bytes());
+            if kind.is_symlink() {
+                print.field(b"link");
+                print.field(fs::read_link(&path).ok()?.as_os_str().as_bytes());
+                if !path.canonicalize().is_ok_and(|real| real.starts_with(top)) {
+                    self.outside(print, &path, total)?;
+                }
+            } else if kind.is_dir() {
+                print.field(b"folder");
+                self.package(print, top, &path, &rel, total)?;
+            } else if kind.is_file() {
+                print.content(&path, total)?;
+            }
         }
         Some(())
     }

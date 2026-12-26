@@ -359,3 +359,105 @@ fn an_editable_install_outside_the_copy_is_not_seen() {
     url(&folder.root.with_file_name("other"));
     assert_eq!(print.packages(&site, &folder.root), None);
 }
+
+/// A PHP project with a package linked from outside, and a PHP that answers from a file.
+struct PhpFolder {
+    folder: Folder,
+    base: PathBuf,
+}
+
+impl PhpFolder {
+    fn new() -> PhpFolder {
+        let folder = Folder::new();
+        let base = folder.root.parent().unwrap().to_path_buf();
+        let f = PhpFolder { folder, base };
+        f.write("p/composer.json", "{}");
+        f.write("p/composer.lock", "1");
+        f.write("p/vendor/composer/installed.json", "{}");
+        f.write("p/src/Price.php", "<?php\n");
+        f.write("out/src/B.php", "<?php\n");
+        fs::create_dir_all(f.base.join("p/vendor/acme")).unwrap();
+        std::os::unix::fs::symlink("../../../out", f.base.join("p/vendor/acme/out")).unwrap();
+        fs::create_dir_all(f.base.join("bin")).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_php.sh");
+        std::os::unix::fs::symlink(script, f.base.join("bin/php")).unwrap();
+        f.write("php.ini", "memory_limit=1G\n");
+        f.answer("8.3.6", "6.0");
+        f
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        self.folder.write(&format!("../{rel}"), text);
+    }
+
+    fn answer(&self, version: &str, redis: &str) {
+        let (php, ini) = (self.base.join("bin/php"), self.base.join("php.ini"));
+        let answer = format!(
+            "chaos-php\n{version}\n{{\"binary\": \"{}\", \"ini\": \"{}\", \"more\": \"\", \"extensions\": {{\"redis\": \"{redis}\"}}}}\n",
+            php.display(),
+            ini.display()
+        );
+        self.write("bin/php.answer", &answer);
+    }
+
+    fn take(&self, exclude: &[&str]) -> Result<String, String> {
+        let root = self.folder.root.clone();
+        let project = Project {
+            file: root.join("src/Price.php"),
+            copy_root: root.clone(),
+            root: root.clone(),
+            python: PathBuf::new(),
+            python_version: (0, 0),
+            pytest_version: (0, 0),
+            plugins: Vec::new(),
+            notes: Vec::new(),
+        };
+        let runner = php::runner::Runner {
+            php: self.base.join("bin/php"),
+            php_version: (8, 3),
+            phpunit: root.join("vendor/phpunit/phpunit/phpunit"),
+            phpunit_version: (12, 5, 51),
+            config: None,
+            root,
+        };
+        let settings = Settings {
+            exclude: exclude.iter().map(|e| e.to_string()).collect(),
+            ..Settings::default()
+        };
+        fingerprint_php(&project, &settings, &runner)
+    }
+}
+
+#[test]
+fn what_php_runs_with_counts() {
+    let f = PhpFolder::new();
+    let mut last = f.take(&[]).unwrap();
+    assert_eq!(f.take(&[]).unwrap(), last);
+    let mut differs = |what: &str| {
+        let now = f.take(&[]).unwrap();
+        assert_ne!(now, last, "{what}");
+        last = now;
+    };
+    f.answer("8.3.7", "6.0");
+    differs("the version of PHP");
+    f.answer("8.3.7", "6.1");
+    differs("an extension");
+    f.write("php.ini", "memory_limit=2G\n");
+    differs("the php.ini");
+    f.write("p/composer.lock", "2");
+    differs("composer.lock");
+    f.write("out/src/B.php", "<?php // new\n");
+    differs("a package from outside, which is copied");
+    // The copy does not have this.
+    f.write("out/vendor/composer/installed.json", "{}");
+    f.write("out/vendor/x.php", "<?php\n");
+    assert_eq!(f.take(&[]).unwrap(), last);
+}
+
+#[test]
+fn a_composer_lock_that_is_not_copied_counts_too() {
+    let f = PhpFolder::new();
+    let before = f.take(&["composer.lock"]).unwrap();
+    f.write("p/composer.lock", "2");
+    assert_ne!(f.take(&["composer.lock"]).unwrap(), before);
+}

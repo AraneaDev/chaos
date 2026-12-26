@@ -5,6 +5,8 @@ mod common;
 use chaos::config::{Settings, UserSettings};
 use chaos::project::{locate, open_project};
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use tempfile::TempDir;
 
 #[test]
@@ -460,4 +462,188 @@ fn a_large_copy_is_named_after_its_biggest_folders() {
         .expect("a note above the limit");
     assert!(note.contains("data (3 MB)"), "{note}");
     assert!(note.contains("small ("), "{note}");
+}
+
+/// Every file below `dir` with its content or the text of a link, sorted.
+fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = vec![];
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(folder) = stack.pop() {
+        for entry in fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_symlink() {
+                let text = fs::read_link(&path).unwrap();
+                found.push((path, text.into_os_string().into_encoded_bytes()));
+            } else if path.is_dir() {
+                stack.push(path);
+            } else {
+                let content = fs::read(&path).unwrap();
+                found.push((path, content));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn php_user(allowed: PathBuf) -> UserSettings {
+    UserSettings {
+        allowed_folders: vec![allowed],
+        allow_project_commands: false,
+        languages_off: vec![],
+        host: chaos::host::HostCheck::default(),
+    }
+}
+
+const LOAD: &str = r#"
+require 'vendor/autoload.php';
+echo (new Acme\Pkg\Price())->isHigh(11) ? 'high' : 'low', "\n";
+echo Acme\Out\Rate::NOW, "\n";
+// As a test of the package itself does. A second copy of it would be declared twice.
+require_once 'packages/pkg/src/helpers.php';
+echo pkg_help(), "\n";
+echo json_encode(ChaosRuntime::tokens()), "\n";
+echo json_encode(ChaosRuntime::reached()), "\n";
+echo implode("\n", get_included_files()), "\n";
+"#;
+
+/// With what Composer really makes of path repositories, one in the project and one next to it.
+#[test]
+fn php_loads_the_changed_class_of_a_linked_package_from_the_copy() {
+    let w = GitWorld::new();
+    w.write(
+        "repo/composer.json",
+        r#"{
+            "name": "acme/app",
+            "repositories": [
+                {"type": "path", "url": "packages/*"},
+                {"type": "path", "url": "../out"},
+                {"packagist.org": false}
+            ],
+            "require": {"acme/pkg": "*", "acme/out": "*"}
+        }"#,
+    );
+    let price = "<?php\nnamespace Acme\\Pkg;\nclass Price\n{\n    public function isHigh(int $price): bool\n    {\n        return $price > 10;\n    }\n}\n";
+    w.write(
+        "repo/packages/pkg/composer.json",
+        r#"{"name": "acme/pkg", "version": "1.0.0",
+            "autoload": {"psr-4": {"Acme\\Pkg\\": "src/"}, "files": ["src/helpers.php"]}}"#,
+    );
+    w.write("repo/packages/pkg/src/Price.php", price);
+    w.write(
+        "repo/packages/pkg/src/helpers.php",
+        "<?php\nfunction pkg_help(): string { return 'help'; }\n",
+    );
+    w.write(
+        "out/composer.json",
+        r#"{"name": "acme/out", "version": "1.0.0",
+            "autoload": {"psr-4": {"Acme\\Out\\": "src/"}}}"#,
+    );
+    w.write(
+        "out/src/Rate.php",
+        "<?php\nnamespace Acme\\Out;\nclass Rate { const NOW = 'rate'; }\n",
+    );
+    let repo = w.base.join("repo");
+    let composer = Command::new("composer")
+        .args(["install", "--no-interaction", "--no-progress"])
+        .current_dir(&repo)
+        .env("COMPOSER_HOME", w.base.join("home"))
+        .env("COMPOSER_CACHE_DIR", w.base.join("home/cache"))
+        .output()
+        .expect("composer is needed for this test");
+    assert!(
+        composer.status.success(),
+        "{}",
+        String::from_utf8_lossy(&composer.stderr)
+    );
+    for package in ["pkg", "out"] {
+        assert!(repo.join("vendor/acme").join(package).is_symlink());
+    }
+    // PHPUnit does not run here, so its own package is enough.
+    let phpunit = "phpunit/phpunit/phpunit";
+    let vendor = common::phpunit_vendor(12);
+    fs::create_dir_all(repo.join("vendor/phpunit/phpunit")).unwrap();
+    fs::copy(vendor.join(phpunit), repo.join("vendor").join(phpunit)).unwrap();
+    let read = |vendor: &Path| -> serde_json::Value {
+        let file = vendor.join("composer/installed.json");
+        serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
+    };
+    let mut installed = read(&repo.join("vendor"));
+    let packages = read(&vendor)["packages"].as_array().unwrap().clone();
+    let package = packages
+        .into_iter()
+        .find(|p| p["name"] == "phpunit/phpunit");
+    let list = installed["packages"].as_array_mut().unwrap();
+    list.push(package.unwrap());
+    w.write(
+        "repo/vendor/composer/installed.json",
+        &installed.to_string(),
+    );
+    let before = (contents(&repo), contents(&w.base.join("out")));
+
+    // The widest folder that is needed: the package alone has no PHPUnit.
+    let user = php_user(repo.clone());
+    let file = repo.join("packages/pkg/src/Price.php");
+    let settings = Settings::default();
+    let project = open_project(locate(&file, &user).unwrap(), &settings, &user).unwrap();
+    let runner = chaos::php::runner::find_runner(&project, &settings).unwrap();
+    assert_eq!(runner.root, repo);
+    assert_eq!(runner.phpunit_version.0, 12);
+    let sandbox = chaos::sandbox::Sandbox::create_in(&project, &[], &w.base.join("k")).unwrap();
+    let options = chaos::find::FindOptions::default();
+    let found = chaos::php::find::find_mutants(price, &file, &options).unwrap();
+    let runtime = sandbox.runtime_dir().join("chaos_runtime.php");
+    let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/php/php/chaos_runtime.php");
+    fs::copy(helper, &runtime).unwrap();
+    let changed =
+        chaos::php::instrument::instrument(price, &found, "the-token-of-the-copy", &runtime);
+    assert!(!changed.switched.is_empty());
+    sandbox.replace_file(&file, &changed.source).unwrap();
+
+    let output = Command::new(&runner.php)
+        .args(["-r", LOAD])
+        .current_dir(sandbox.path_of(&runner.root))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let shown = format!("{text}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{shown}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[..3], ["high", "rate", "help"], "{shown}");
+    assert_eq!(lines[3], "[\"the-token-of-the-copy\"]", "{shown}");
+    assert_ne!(lines[4], "[]", "{shown}");
+    let place = w.base.join("k/chaos/sandboxes");
+    let loaded = &lines[5..];
+    assert!(loaded.iter().any(|f| f.ends_with("pkg/src/Price.php")));
+    assert!(loaded.iter().any(|f| f.ends_with("out/src/Rate.php")));
+    for file in loaded.iter().filter(|file| file.starts_with('/')) {
+        assert!(Path::new(file).starts_with(&place), "{shown}");
+    }
+    let after = (contents(&repo), contents(&w.base.join("out")));
+    assert!(before == after, "the project has changed");
+}
+
+/// A repository is what is copied. A PHPUnit above it stays out, and the person hears where it is.
+#[test]
+fn a_phpunit_above_the_git_repository_is_named_and_not_copied() {
+    let w = GitWorld::new();
+    w.write("repo/composer.json", "{}");
+    w.write("repo/vendor/phpunit/phpunit/phpunit", "<?php\n");
+    w.write("repo/pkg/composer.json", "{}");
+    w.write("repo/pkg/src/A.php", "<?php\n");
+    let pkg = w.base.join("repo/pkg");
+    common::git(&pkg, &["init", "-q"]);
+    common::git(&pkg, &["add", "-A"]);
+    common::git(&pkg, &["commit", "-q", "-m", "start"]);
+    let user = php_user(w.base.join("repo"));
+    let location = locate(&pkg.join("src/A.php"), &user).unwrap();
+    let error = open_project(location, &Settings::default(), &user);
+    let error = error.unwrap_err().to_string();
+    let above = w.base.join("repo").display().to_string();
+    assert!(
+        error.contains(&format!("is installed in {above}, which is not copied")),
+        "{error}"
+    );
+    assert!(error.contains("git repository"), "{error}");
+    assert!(error.contains("composer require --dev"), "{error}");
 }
