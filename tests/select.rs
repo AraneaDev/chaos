@@ -1,12 +1,17 @@
 //! Checks the choice of test files against what Python really does: each test file of a
 //! project runs on its own under real pytest, and the audited file counts as loaded when it
 //! is in `sys.modules` afterwards. Every test file that loads it must be in a ring.
+//!
+//! The same for PHP and PHPUnit, with the files that PHP says it has loaded.
 
 mod common;
 
 use chaos::config::Settings;
-use chaos::project::Project;
-use chaos::python::select::select_tests;
+use chaos::php;
+use chaos::php::runner::find_runner;
+use chaos::project::{Project, SetupError};
+use chaos::python::select::{Selection, select_tests};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -456,4 +461,276 @@ fn every_test_file_that_really_loads_the_file_is_in_a_ring() {
     }
     println!("{table}");
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+// PHP.
+
+struct PhpProject {
+    repo: PathBuf,
+    _dir: TempDir,
+}
+
+impl PhpProject {
+    fn new(files: &[(&str, &str)]) -> PhpProject {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().canonicalize().unwrap().join("repo");
+        common::php::write(&repo, files);
+        PhpProject { repo, _dir: dir }
+    }
+
+    fn select(&self, audited: &str, settings: &Settings) -> Result<Selection, SetupError> {
+        let project = common::php::open(&self.repo.join(audited), &self.repo, settings);
+        let runner = find_runner(&project, settings).unwrap();
+        php::select::select_tests(&project, settings, &runner)
+    }
+
+    fn short(&self, files: &[PathBuf]) -> Vec<String> {
+        let short = |file: &PathBuf| file.strip_prefix(&self.repo).unwrap().display().to_string();
+        files.iter().map(short).collect()
+    }
+
+    /// In the project itself, which these tests do not change.
+    fn phpunit(&self, arguments: &[&str]) -> String {
+        let output = Command::new("php")
+            .args(["-d", "auto_prepend_file="])
+            .arg("vendor/phpunit/phpunit/phpunit")
+            .arg("--do-not-cache-result")
+            .args(arguments)
+            .current_dir(&self.repo)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    }
+}
+
+/// A class with one test.
+fn php_test(name: &str, body: &str) -> String {
+    format!(
+        "<?php\nnamespace Tests;\nuse PHPUnit\\Framework\\TestCase;\n\
+         class {name} extends TestCase {{ {body} \
+         public function testIt(): void {{ {} self::assertTrue(true); }} }}\n",
+        if body.contains("function make") {
+            "$this->make();"
+        } else {
+            ""
+        }
+    )
+}
+
+#[test]
+fn every_php_test_file_that_loads_the_audited_file_is_chosen() {
+    let make = |code: &str| format!("private function make(): void {{ {code} }}");
+    let tests = [
+        ("DirectTest", make("new \\App\\Price();")),
+        ("CartTest", make("(new \\App\\Cart())->price();")),
+        (
+            "HelperTest",
+            "use \\Tests\\MakesPrices;".to_string() + &make("$this->price();"),
+        ),
+        (
+            "PathTest",
+            make("require_once dirname(__DIR__) . '/src/Price.php';"),
+        ),
+        ("NameTest", make("$name = 'App\\\\Price'; new $name();")),
+        ("StaticTest", make("\\App\\Shop::open();")),
+        ("OtherTest", String::new()),
+        (
+            "HiddenTest",
+            make("$name = 'App\\\\Pri' . 'ce'; new $name();"),
+        ),
+    ];
+    let tests: Vec<(String, String)> = (tests.iter())
+        .map(|(name, body)| (format!("tests/{name}.php"), php_test(name, body)))
+        .collect();
+    let config = common::php::config("", "");
+    let mut files = vec![
+        ("phpunit.xml", &*config),
+        ("bootstrap.php", common::php::BOOTSTRAP),
+        ("src/Price.php", "<?php\nnamespace App;\nclass Price {}\n"),
+        (
+            "src/Cart.php",
+            "<?php\nnamespace App;\nclass Cart { function price(): Price { return new Price(); } }\n",
+        ),
+        (
+            "src/Shop.php",
+            "<?php\nnamespace App;\nclass Shop { static function open(): void { (new Cart())->price(); } }\n",
+        ),
+        (
+            "tests/MakesPrices.php",
+            "<?php\nnamespace Tests;\ntrait MakesPrices { function price() { return new \\App\\Price(); } }\n",
+        ),
+        // Runs with each test file, and tells whether it has loaded the audited one.
+        (
+            "tell.php",
+            "<?php register_shutdown_function(static function () { echo \"\\nLOADED \", \
+             (int) in_array(__DIR__ . '/src/Price.php', get_included_files(), true), \"\\n\"; });",
+        ),
+    ];
+    files.extend(tests.iter().map(|(name, text)| (&**name, &**text)));
+    let project = PhpProject::new(&files);
+    let selection = project
+        .select("src/Price.php", &Settings::default())
+        .unwrap();
+    let chosen: BTreeSet<String> = (selection.rings.iter())
+        .flat_map(|ring| project.short(ring))
+        .collect();
+    let rest = project.short(&selection.rest);
+
+    let mut loading = BTreeSet::new();
+    // The bootstrap file of the config is the one that finds classes.
+    let both = format!(
+        "{}\nrequire __DIR__ . '/tell.php';\n",
+        common::php::BOOTSTRAP
+    );
+    fs::write(project.repo.join("bootstrap.php"), both).unwrap();
+    for (name, _) in &tests {
+        let said = project.phpunit(&[name]);
+        assert!(said.contains("OK (1 test"), "{name}: {said}");
+        if said.contains("LOADED 1") {
+            loading.insert(name.clone());
+        }
+    }
+    // No text of the program has that name, so nothing says that it is needed.
+    assert!(loading.remove("tests/HiddenTest.php"));
+    assert_eq!(chosen, loading);
+    assert_eq!(rest, ["tests/HiddenTest.php", "tests/OtherTest.php"]);
+    assert!(!selection.fallback && !selection.fixed);
+    let first = ["DirectTest", "NameTest", "PathTest"].map(|name| format!("tests/{name}.php"));
+    assert_eq!(project.short(&selection.rings[0]), first);
+}
+
+/// Files with tests in several folders, of which each config takes others.
+const SUITES: [(&str, &str); 7] = [
+    ("tests/unit/ATest.php", "ATest"),
+    ("tests/unit/deep/BTest.php", "BTest"),
+    ("tests/unit/SkipTest.php", "SkipTest"),
+    ("tests/slow/SlowTest.php", "SlowTest"),
+    ("tests/odd/check_one.php", "check_one"),
+    ("tests/odd/Two.spec.php", "Two"),
+    ("more/OneTest.php", "OneTest"),
+];
+
+#[test]
+fn the_php_test_files_are_those_that_phpunit_takes() {
+    let tests: Vec<_> = SUITES
+        .map(|(file, class)| (file, php_test(class, "")))
+        .into();
+    let mut files = vec![("src/a.php", "<?php\nfunction a() { return 1; }\n")];
+    files.extend(tests.iter().map(|(file, text)| (*file, &**text)));
+    let project = PhpProject::new(&files);
+    let configs = [
+        (
+            "",
+            "<testsuite name=\"a\"><directory>tests</directory></testsuite>",
+        ),
+        (
+            "",
+            "<testsuite name=\"a\"><directory>tests/unit</directory><exclude>tests/unit/SkipTest.php</exclude></testsuite>\
+             <testsuite name=\"b\"><directory>./tests/slow</directory><file>more/OneTest.php</file></testsuite>",
+        ),
+        (
+            "defaultTestSuite=\"b,c\"",
+            "<testsuite name=\"a\"><directory>tests</directory></testsuite>\
+             <testsuite name=\"b\"><directory suffix=\".php\" prefix=\"check_\">tests/odd</directory></testsuite>\
+             <testsuite name=\"c\"><directory suffix=\".spec.php\">tests/odd</directory></testsuite>",
+        ),
+        (
+            "",
+            "<testsuite name=\"a\"><directory>tests/*/deep</directory>\
+             <directory phpVersion=\"99.0\">tests/slow</directory>\
+             <directory phpVersion=\"8.0\" phpVersionOperator=\">=\">more</directory></testsuite>",
+        ),
+        (
+            "",
+            "<testsuite name=\"a\"><directory>tests</directory><exclude>tests/unit</exclude></testsuite>\
+             <testsuite name=\"b\"><directory>tests/slow</directory></testsuite>",
+        ),
+    ];
+    for (attributes, suites) in configs {
+        // A folder of its own for the config makes its paths something else than those of the root.
+        let config = format!("<phpunit {attributes}><testsuites>{suites}</testsuites></phpunit>");
+        fs::write(project.repo.join("phpunit.xml"), config).unwrap();
+        let listed = project.phpunit(&["--list-test-files"]);
+        let listed: BTreeSet<String> = (listed.lines())
+            .filter_map(|line| line.trim().strip_prefix("- "))
+            .map(|file| project.short(&[PathBuf::from(file)]).remove(0))
+            .collect();
+        let selection = project.select("src/a.php", &Settings::default()).unwrap();
+        assert!(selection.fallback);
+        let chosen: BTreeSet<String> = project.short(&selection.rings[0]).into_iter().collect();
+        assert!(
+            !listed.is_empty() && chosen == listed,
+            "{suites}\n{chosen:?}\n{listed:?}"
+        );
+    }
+
+    // Without a config these are the names that PHPUnit takes in a folder that it is given.
+    fs::remove_file(project.repo.join("phpunit.xml")).unwrap();
+    let selection = project.select("src/a.php", &Settings::default()).unwrap();
+    let chosen = project.short(&selection.rings[0]);
+    let usual = [
+        "more/OneTest.php",
+        "tests/slow/SlowTest.php",
+        "tests/unit/ATest.php",
+        "tests/unit/SkipTest.php",
+        "tests/unit/deep/BTest.php",
+    ];
+    assert_eq!(chosen, usual);
+}
+
+#[test]
+fn the_setting_tests_names_php_test_files() {
+    let tests: Vec<_> = SUITES
+        .map(|(file, class)| (file, php_test(class, "")))
+        .into();
+    let mut files = vec![("src/a.php", "<?php\nfunction a() { return 1; }\n")];
+    files.extend(tests.iter().map(|(file, text)| (*file, &**text)));
+    let project = PhpProject::new(&files);
+    let select = |entries: &[&str]| {
+        let settings = Settings {
+            tests: Some(entries.iter().map(|entry| entry.to_string()).collect()),
+            ..Settings::default()
+        };
+        project.select("src/a.php", &settings)
+    };
+    let selection = select(&["more", "tests/odd/check_one.php", "tests/*/A*"]).unwrap();
+    assert!(selection.fixed && selection.rest.is_empty());
+    let expected = [
+        "more/OneTest.php",
+        "tests/odd/check_one.php",
+        "tests/unit/ATest.php",
+    ];
+    assert_eq!(project.short(&selection.rings[0]), expected);
+    let error = select(&["nowhere"]).unwrap_err().to_string();
+    assert!(error.contains("`nowhere` matches nothing"), "{error}");
+}
+
+#[test]
+fn a_php_project_without_tests_or_with_a_wrong_config_is_an_error() {
+    let project = PhpProject::new(&[("src/a.php", "<?php\nfunction a() { return 1; }\n")]);
+    let error = || {
+        let error = project.select("src/a.php", &Settings::default());
+        error.unwrap_err().to_string()
+    };
+    assert!(error().contains("no config for PHPUnit"), "{}", error());
+    fs::create_dir(project.repo.join("tests")).unwrap();
+    let config = |text: &str| fs::write(project.repo.join("phpunit.xml"), text).unwrap();
+    config(
+        "<phpunit><testsuites><testsuite name=\"a\"><directory>tests</directory></testsuite></testsuites></phpunit>",
+    );
+    let said = error();
+    assert!(
+        said.contains("phpunit.xml") && said.contains("have none"),
+        "{said}"
+    );
+    config("<phpunit><testsuites>");
+    let said = error();
+    assert!(
+        said.contains("Cannot find out which tests PHPUnit runs with"),
+        "{said}"
+    );
+    assert!(
+        said.contains("phpunit.xml") && !said.contains("Stack trace"),
+        "{said}"
+    );
 }

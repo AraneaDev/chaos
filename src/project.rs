@@ -154,6 +154,23 @@ pub enum SetupError {
         .names.join(", ")
     )]
     NoTestFile { folder: PathBuf, names: Vec<String> },
+    #[error(
+        "Chaos finds no test file. {}. A file with another name counts when `tests` in chaos.toml names it.",
+        .config.as_ref().map_or_else(
+            || format!("There is no config for PHPUnit, so it looks in {} for names that end in Test.php or .phpt", .folder.display()),
+            |config| format!("The test suites in {} that PHPUnit runs by default have none that is copied", config.display()),
+        )
+    )]
+    NoPhpTestFile {
+        folder: PathBuf,
+        config: Option<PathBuf>,
+    },
+    #[error("Cannot find out which tests PHPUnit runs{}: {detail}", .config.as_ref().map_or(String::new(), |config| format!(" with {}", config.display())))]
+    PhpunitConfig {
+        config: Option<PathBuf>,
+        /// What PHPUnit says about it.
+        detail: String,
+    },
     #[error("{}: allowed_folders entry `{entry}`: {problem}.", .file.display())]
     BadAllowedFolder {
         file: PathBuf,
@@ -1071,7 +1088,7 @@ struct Reader {
     done: mpsc::Receiver<()>,
 }
 
-fn read_capped<R: Read + Send + 'static>(pipe: Option<R>) -> Reader {
+fn read_capped<R: Read + Send + 'static>(pipe: Option<R>, cap: usize) -> Reader {
     let text = Arc::new(Mutex::new(Vec::new()));
     let (sender, done) = mpsc::channel();
     let kept = Arc::clone(&text);
@@ -1083,7 +1100,7 @@ fn read_capped<R: Read + Send + 'static>(pipe: Option<R>) -> Reader {
                     break;
                 }
                 let mut kept = kept.lock().unwrap();
-                let room = OUTPUT_CAP.saturating_sub(kept.len());
+                let room = cap.saturating_sub(kept.len());
                 kept.extend_from_slice(&chunk[..n.min(room)]);
             }
         }
@@ -1138,6 +1155,16 @@ pub(crate) fn ask(
     program: &Path,
     timeout: Duration,
 ) -> Result<Answer, SetupError> {
+    ask_for_up_to(OUTPUT_CAP, command, program, timeout)
+}
+
+/// As `ask`, for an answer of at most `cap` bytes.
+pub(crate) fn ask_for_up_to(
+    cap: usize,
+    command: &mut Command,
+    program: &Path,
+    timeout: Duration,
+) -> Result<Answer, SetupError> {
     let mut child = command
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
@@ -1150,8 +1177,8 @@ pub(crate) fn ask(
             source,
         })?;
     let pid = child.id();
-    let out = read_capped(child.stdout.take());
-    let err = read_capped(child.stderr.take());
+    let out = read_capped(child.stdout.take(), cap);
+    let err = read_capped(child.stderr.take(), cap);
     let deadline = Instant::now() + timeout;
     let timed_out = || SetupError::InterpreterTimeout {
         program: program.to_path_buf(),

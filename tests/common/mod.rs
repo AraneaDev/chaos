@@ -5,6 +5,8 @@ use std::path::PathBuf;
 #[allow(dead_code)]
 pub mod expected;
 #[allow(dead_code)]
+pub mod php;
+#[allow(dead_code)]
 pub mod project;
 #[allow(dead_code)]
 pub mod sample;
