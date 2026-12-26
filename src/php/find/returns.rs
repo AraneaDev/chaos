@@ -65,6 +65,9 @@ impl<'t> Returns<'t> {
     }
 }
 
+/// What is left of a generator that has every `yield` in the value it gives back.
+const NO_YIELD: &str = "yield from []";
+
 /// A function that the walk is in.
 pub(super) struct Running<'t> {
     pub returns: Returns<'t>,
@@ -161,9 +164,10 @@ impl<'t> Finder<'t> {
                 let range = span_of(value);
                 let is_own = |at: &&usize| range.start <= **at && **at < range.end;
                 let own = running.yields.iter().filter(is_own).count();
-                // The original is still there with the switch on, so it stays a generator.
-                let is_all = own > 0 && own == running.yields.len();
-                let instead = if is_all { "yield from []" } else { instead };
+                // The original is still there with the switch on, so it stays a generator. PHP does
+                // not compile a `yield from` in one that gives references.
+                let is_all = own > 0 && own == running.yields.len() && !running.by_reference;
+                let instead = if is_all { NO_YIELD } else { instead };
                 // Taking the `return` away is a change of its own where something comes after it.
                 let is_empty_text = instead == "''"
                     && is_same(value.unparenthesized(), self.bare(value).as_str(), instead);
@@ -219,7 +223,8 @@ impl<'t> Finder<'t> {
         };
         // What it does besides giving back a value stays, as in a condition and with Infection.
         let still_runs = match value {
-            Expression::Call(_) | Expression::Instantiation(_) => true,
+            // The text of a generator that gives nothing would not be true with a `yield` kept.
+            Expression::Call(_) | Expression::Instantiation(_) => instead != NO_YIELD,
             // Behind these nothing would be given back, so nothing would change.
             Expression::Throw(_)
             | Expression::Construct(Construct::Exit(_) | Construct::Die(_)) => false,
@@ -494,11 +499,18 @@ mod tests {
                 "function f() { yield $a; return yield $b; }",
                 "1:33 yield $b -> null",
             ),
+            (
+                "function f() { return g(yield 7); }",
+                "1:23 g(yield 7) -> yield from []",
+            ),
         ] {
             let mutant = one(src, expected);
             let (_, instead) = expected.split_once(" -> ").unwrap();
             assert_eq!(mutant.code(), instead, "{src}");
         }
+        // PHP does not compile a `yield from` here.
+        let src = "function &f() { return yield $a; }";
+        assert_eq!(made(src, Return), ["1:24 yield $a -> null"]);
     }
 
     #[test]

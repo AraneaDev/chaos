@@ -95,7 +95,7 @@ final class ChaosExtension implements Extension, Tracer
     /** A project can have these all the time. Then they say nothing about a mutant. */
     private const array GIVEN = ['deprecation', 'notice', 'phpunit_deprecation', 'phpunit_notice'];
 
-    /** The settings that say what a run fails on. The first three are not for PHPUnit 12. */
+    /** The settings that end a run before all tests have had their turn. */
     private const array STOPS = [
         'stopOnDefect',
         'stopOnError',
@@ -108,6 +108,7 @@ final class ChaosExtension implements Extension, Tracer
         'stopOnSkipped',
     ];
 
+    /** The settings that say what a run fails on. The first three are not for PHPUnit 12. */
     private const array SETTINGS = [
         'self_deprecation' => 'SelfDeprecation',
         'direct_deprecation' => 'DirectDeprecation',
