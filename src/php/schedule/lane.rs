@@ -18,8 +18,6 @@ use std::time::Duration;
 const NO_LIMIT: Duration = Duration::from_secs(2 * 86_400);
 
 pub struct Lane<'a> {
-    /// 0 for the one that the audit begins with.
-    number: usize,
     work: &'a Work<'a>,
     sandbox: &'a Sandbox,
     session: Session,
@@ -46,6 +44,7 @@ pub enum Source {
 }
 
 impl<'a> Lane<'a> {
+    /// `number` is 0 for the one that the audit begins with.
     pub fn new(
         work: &'a Work<'a>,
         number: usize,
@@ -56,17 +55,12 @@ impl<'a> Lane<'a> {
             text: format!("Cannot prepare the copy of the project: {error}"),
         })?;
         Ok(Lane {
-            number,
             work,
             sandbox,
             session: Session::new(ctx.runner, sandbox, number),
             changed: instrument(ctx.source, ctx.found, ctx.token, &runtime).source,
             others_ran: false,
         })
-    }
-
-    pub fn number(&self) -> usize {
-        self.number
     }
 
     /// Takes over what a run without a mutant has told of the tests in it.

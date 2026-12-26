@@ -5,6 +5,7 @@ mod confirm;
 mod first_run;
 mod lane;
 mod mutants;
+pub(crate) mod queue;
 mod rest;
 pub(crate) mod signals;
 pub(crate) mod together;

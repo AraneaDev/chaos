@@ -54,10 +54,10 @@ use crate::process::Signal;
 use crate::project::Project;
 use crate::sandbox::Sandbox;
 use crate::schedule::bounds::{Bounds, Halt};
-use crate::schedule::signals::MOST_RERUNS;
+use crate::schedule::queue::{Task, both, drain};
 use crate::schedule::together::{
     FIRST_RUN_TOOK_LONG, NO_MEMORY_BESIDE, NO_TIME_BESIDE, TESTS_CLASH, copies, fitting_copies,
-    join_all, stopped_beside, try_join_all,
+    join_all, stopped_beside,
 };
 use crate::schedule::{Failure, Progress, Results, Tally, reason, stopped_later_note};
 use crate::select::Selection;
@@ -66,9 +66,8 @@ use doubts::Doubts;
 use first_run::{Seen, first_run, try_rest};
 use known::{Defect, Known, Said, Shown, Tests};
 use lane::{Lane, Ran};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use steady::Steady;
@@ -338,43 +337,12 @@ async fn audit<'a, P: Fn(Progress)>(
     }))
 }
 
-/// The outcome of a mutant that was tested with some tests, which did not notice it, and then with
-/// others.
-fn both(before: Outcome, now: Outcome) -> Outcome {
-    match (before, now) {
-        (Outcome::Survived { tests_run: some }, Outcome::Survived { tests_run: others }) => {
-            Outcome::Survived {
-                tests_run: some + others,
-            }
-        }
-        // The first tests still say nothing.
-        (before, Outcome::Survived { .. }) => before,
-        (_, now) => now,
-    }
-}
-
 impl<P: Fn(Progress)> Tally<P> {
     /// Whole files can still notice one that has survived.
     fn set_or_wait(&mut self, id: u32, outcome: Outcome) {
         match outcome {
             Outcome::Survived { .. } => self.set_for_now(id, outcome),
             _ => self.set(id, outcome),
-        }
-    }
-}
-
-/// A mutant that has to be tested.
-struct Task {
-    id: u32,
-    /// How often its runs can still be done again after a signal, in all lanes together.
-    reruns_left: AtomicUsize,
-}
-
-impl Task {
-    fn new(id: u32) -> Task {
-        Task {
-            id,
-            reruns_left: AtomicUsize::new(MOST_RERUNS),
         }
     }
 }
@@ -549,20 +517,15 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
     /// Tests all mutants, in all lanes. False when there was no time for the last check of what has
     /// noticed one.
     async fn test_all(&self, lanes: &mut [Lane<'a>], tasks: Vec<Task>) -> Result<bool, Failure> {
-        let queue = Mutex::new(VecDeque::from(tasks));
         let again = Mutex::new(Vec::new());
         let count = lanes.len();
-        let test = async |lane: &mut Lane<'a>| -> Result<(), Failure> {
-            loop {
-                // Every time there were too many for the memory one worker less goes on.
-                let number = lane.number();
-                if number > 0 && number + self.work.bounds.watch.too_many() >= count {
-                    return Ok(());
-                }
-                let Some(task) = queue.lock().unwrap().pop_front() else {
-                    return Ok(());
-                };
-                match self.test(lane, &task, false).await {
+        // Every time there were too many for the memory one worker less goes on.
+        let stays =
+            |number: usize| number == 0 || number + self.work.bounds.watch.too_many() < count;
+        drain(lanes, tasks, stays, |lane, task: Task| {
+            let again = &again;
+            async move {
+                match self.test(&mut *lane, &task, false).await {
                     Ok(Tested::Outcome(outcome)) => self.set(task.id, outcome),
                     Ok(Tested::Killed { outcome, by }) => {
                         self.set(task.id, outcome);
@@ -576,10 +539,10 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                     }
                     Err(Halt::Failed(failure)) => return Err(failure),
                 }
+                Ok(lane)
             }
-        };
-        let all = lanes.iter_mut().map(|lane| Box::pin(test(lane))).collect();
-        try_join_all(all).await?;
+        })
+        .await?;
         let checked = self.check_again(&mut lanes[0], &again).await?;
         let mut again = again.into_inner().unwrap();
         again.sort_by_key(|task| task.id);
