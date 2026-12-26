@@ -268,8 +268,18 @@ fn another_version_of_phpunit_is_refused() {
         assert!(error.contains("PHPUnit 12 and 13"), "{error}");
         assert!(error.contains("PHP 8.3 to 8.6"), "{error}");
     }
+    let error = f.error();
+    assert!(
+        error.contains("composer require --dev phpunit/phpunit:^12 --with-all-dependencies"),
+        "{error}"
+    );
+    assert!(error.contains(&f.base.join("repo").display().to_string()));
     f.install("repo/vendor", "v12.5.x-dev");
     assert_eq!(f.find().unwrap().phpunit_version, (12, 5, 0));
+    for branch in ["12.x-dev", "12"] {
+        f.install("repo/vendor", branch);
+        assert_eq!(f.find().unwrap().phpunit_version, (12, 0, 0), "{branch}");
+    }
     // As the first Composer wrote it.
     f.installed(
         "repo/vendor",
@@ -293,6 +303,8 @@ fn runners_on_top_of_phpunit_are_refused_by_name() {
         );
         let error = f.error();
         assert!(error.contains(&format!("has {name} installed")), "{error}");
+        let remove = format!("composer remove --dev {package}");
+        assert!(error.contains(&remove), "{error}");
     }
 }
 
@@ -355,11 +367,25 @@ fn what_stands_in_front_of_php_is_passed_over_unless_php_needs_it() {
     let more = "{\"redis\": \"6.0\"}";
     let wrapper = f.php_that_is("wrapper", "fake_node.sh", "8.3.6", &real, more);
     assert_eq!(f.find_from(&f.path(&["wrapper"])).unwrap().php, wrapper);
+    let set = "[], \"settings\": \"another memory_limit\"";
+    let wrapper = f.php_that_is("sets", "fake_node.sh", "8.3.6", &real, set);
+    assert_eq!(f.find_from(&f.path(&["sets"])).unwrap().php, wrapper);
     // One that runs PHP in a container.
     let nowhere = Path::new("/nowhere/bin/php");
     f.php_that_is("docker", "fake_node.sh", "8.3.6", nowhere, "[]");
     let error = f.find_from(&f.path(&["docker"])).unwrap_err().to_string();
     assert!(error.contains("/nowhere/bin/php"), "{error}");
+}
+
+/// With the real PHP: `-d memory_limit=77M` shows in nothing but that setting.
+#[test]
+fn a_real_php_keeps_the_settings_that_a_wrapper_gives_it() {
+    let f = Fixture::new();
+    let wrapper = f.base.join("wrapper/php");
+    fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+    let script = "tests/fixtures/php_with_settings.sh";
+    symlink(Path::new(env!("CARGO_MANIFEST_DIR")).join(script), &wrapper).unwrap();
+    assert_eq!(f.find_from(&f.path(&["wrapper"])).unwrap().php, wrapper);
 }
 
 #[test]
@@ -417,4 +443,41 @@ fn a_phpunit_above_the_copy_widens_it_when_allowed() {
     let project = f.open(file, &["repo/packages"]).unwrap();
     assert_eq!(project.copy_root, repo.join("packages/pkg"));
     assert!(project.notes.is_empty(), "{:?}", project.notes);
+}
+
+#[test]
+fn what_exclude_keeps_out_of_the_copy_is_named() {
+    let f = Fixture::new();
+    f.write("repo/build/phpunit.xml", "<phpunit/>");
+    let find = |exclude: &str, config: Option<&str>| {
+        let settings = Settings {
+            exclude: vec![exclude.to_string()],
+            runner_config: config.map(PathBuf::from),
+            ..Settings::default()
+        };
+        let project = f.project("repo", "repo/src/Price.php");
+        let source = f.path(&["bin"]);
+        find_runner_with(&project, &settings, &source, Duration::from_secs(20))
+    };
+    let set = Some("build/phpunit.xml");
+    for (exclude, config, named) in [
+        ("vendor", None, "repo/vendor/phpunit/phpunit/phpunit"),
+        (
+            "phpunit/phpunit",
+            None,
+            "repo/vendor/phpunit/phpunit/phpunit",
+        ),
+        ("composer", None, "repo/vendor/composer"),
+        ("build", set, "repo/build/phpunit.xml"),
+    ] {
+        let error = find(exclude, config).unwrap_err().to_string();
+        assert!(error.contains(named), "{exclude}: {error}");
+        assert!(error.contains("`exclude`"), "{error}");
+        assert!(error.contains("repo/chaos.toml"), "{error}");
+        assert!(error.contains(&format!("[{exclude}]")), "{error}");
+    }
+    assert!(find("build", None).is_ok());
+    f.write("repo/phpunit.xml", "<phpunit/>");
+    let error = find("phpunit.xml", None).unwrap_err().to_string();
+    assert!(error.contains("repo/phpunit.xml"), "{error}");
 }

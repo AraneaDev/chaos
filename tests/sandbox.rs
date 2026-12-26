@@ -1712,4 +1712,98 @@ fn a_php_package_never_makes_chaos_copy_a_folder_that_is_too_wide() {
     let error = w.try_create(&project, &[]).err().unwrap().to_string();
     assert!(error.contains("vendor/acme/all"), "{error}");
     assert!(error.contains("system temporary folder"), "{error}");
+    assert!(error.contains("\"symlink\": false"), "{error}");
+}
+
+/// A package in `ext` that leads back to the project in more than one way.
+fn package_with_ways_back(w: &World) {
+    w.write("ext/foo/composer.json", "{}");
+    w.write("ext/foo/src/helpers.php", "<?php // foo\n");
+    w.write("ext/foo/vendor/composer/installed.json", "{}");
+    fs::create_dir_all(w.base.join("ext/foo/vendor/acme")).unwrap();
+    symlink(w.repo(), w.base.join("ext/foo/vendor/acme/app")).unwrap();
+    symlink("../../repo/src", w.base.join("ext/foo/app")).unwrap();
+}
+
+/// All these places in the copy are the same real file, in the copy, and nothing leads out.
+fn assert_one_package(w: &World, sandbox: &Sandbox, places: &[&str]) {
+    let root = sandbox.root().canonicalize().unwrap();
+    let first = root.join(places[0]).canonicalize().unwrap();
+    assert!(first.starts_with(&root), "{first:?}");
+    for place in places {
+        assert_eq!(root.join(place).canonicalize().unwrap(), first, "{place}");
+    }
+    assert_nothing_leads_to(sandbox, &[w.repo(), w.base.join("ext"), w.base.join("out")]);
+}
+
+/// `packages/*` where one of the packages is a link itself. Composer links to its real place.
+#[test]
+fn a_php_package_folder_that_is_a_link_is_the_one_in_vendor() {
+    let w = World::new();
+    let project = php_project(&w);
+    package_with_ways_back(&w);
+    symlink("../../ext/foo", w.repo().join("packages/foo")).unwrap();
+    symlink("../../../ext/foo/", w.repo().join("vendor/acme/foo")).unwrap();
+    // Into the package, to it from another package, and to a folder around both.
+    symlink("../ext/foo/src", w.repo().join("sources")).unwrap();
+    symlink("../ext/foo", w.base.join("out/foo")).unwrap();
+    symlink("../ext", w.repo().join("all")).unwrap();
+    let before = fingerprint(&w.base);
+    let sandbox = w.create(&project, &[]);
+    assert_one_package(
+        &w,
+        &sandbox,
+        &[
+            "vendor/acme/foo/src/helpers.php",
+            "packages/foo/src/helpers.php",
+            "sources/helpers.php",
+            "vendor/acme/out/foo/src/helpers.php",
+        ],
+    );
+    let app = sandbox.root().join("vendor/acme/foo/app/Price.php");
+    assert_eq!(fs::read_to_string(app).unwrap(), "<?php\n");
+    drop(sandbox);
+    fs::remove_dir_all(&w.cache).unwrap();
+    assert_eq!(fingerprint(&w.base), before);
+}
+
+#[test]
+fn a_php_package_behind_a_chain_of_links_is_in_the_copy() {
+    let w = World::new();
+    let project = php_project(&w);
+    package_with_ways_back(&w);
+    let absolute = w.base.join("ext/foo");
+    symlink(absolute, w.repo().join("packages/foo")).unwrap();
+    symlink("../../packages/foo", w.repo().join("vendor/acme/foo")).unwrap();
+    let sandbox = w.create(&project, &[]);
+    let places = [
+        "vendor/acme/foo/src/helpers.php",
+        "packages/foo/src/helpers.php",
+    ];
+    assert_one_package(&w, &sandbox, &places);
+
+    // The way goes through a link that the copy does not have.
+    let w = World::new();
+    let project = php_project(&w);
+    package_with_ways_back(&w);
+    symlink("../ext", w.repo().join("ext")).unwrap();
+    symlink("../../ext/foo", w.repo().join("vendor/acme/foo")).unwrap();
+    let sandbox = w.create(&project, &[]);
+    assert_one_package(&w, &sandbox, &["vendor/acme/foo/src/helpers.php"]);
+}
+
+/// Nothing in `vendor` names it, so it is a package by its `composer.json`.
+#[test]
+fn a_php_package_in_another_package_is_copied_once() {
+    let w = World::new();
+    let project = php_project(&w);
+    package_with_ways_back(&w);
+    w.write("ext/composer.json", "{}");
+    w.write("ext/top.php", "<?php\n");
+    symlink("../ext", w.repo().join("all")).unwrap();
+    symlink("../../../ext/foo", w.repo().join("vendor/acme/foo")).unwrap();
+    let sandbox = w.create(&project, &[]);
+    assert!(sandbox.root().join("all/top.php").is_file());
+    let places = ["vendor/acme/foo/src/helpers.php", "all/foo/src/helpers.php"];
+    assert_one_package(&w, &sandbox, &places);
 }

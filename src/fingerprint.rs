@@ -10,7 +10,9 @@ use crate::ignored;
 use crate::php;
 use crate::project::{Language, Project, ask};
 use crate::runs::{RunId, SavedResult, SavedRun};
-use crate::sandbox::{Choice, Copied, PhpLink, Rules, cache_folder, own_places, package_has};
+use crate::sandbox::{
+    Choice, Copied, Packages, PhpLink, Rules, cache_folder, own_places, package_has,
+};
 use crate::typescript::runner::Runner;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -322,7 +324,8 @@ impl Print {
         let walk = Walk {
             choice: &choice,
             copy_root,
-            php: Language::of(&project.file) == Some(Language::Php),
+            packages: (Language::of(&project.file) == Some(Language::Php))
+                .then(|| Packages::find(&choice, copy_root)),
             ignored: root.join(ignored::FILE),
         };
         self.part("files");
@@ -426,7 +429,7 @@ impl Print {
         Some(())
     }
 
-    /// Of a PHP project: PHP with its extensions and the content of its settings files, PHPUnit and
+    /// Of a PHP project: PHP with its extensions, its settings and the content of its ini files, PHPUnit and
     /// the `composer.lock`. The packages are in `files` already.
     fn php(&mut self, runner: &php::runner::Runner) -> Option<()> {
         self.part("php");
@@ -436,7 +439,9 @@ impl Print {
             Ok(php) => php,
             Err(error) => return self.cannot(error.to_string().trim_end_matches('.').to_string()),
         };
-        self.field(format!("{} {:?}", php.version_text, php.extensions).as_bytes());
+        self.field(
+            format!("{} {:?} {}", php.version_text, php.extensions, php.settings).as_bytes(),
+        );
         for file in &php.ini_files {
             self.field(file.as_os_str().as_bytes());
             self.content(file, &mut 0)?;
@@ -631,8 +636,8 @@ impl Places<'_> {
 struct Walk<'a> {
     choice: &'a Choice<'a>,
     copy_root: &'a Path,
-    /// Whether the links are judged as in the copy of a PHP project.
-    php: bool,
+    /// What the links of a PHP project lead to, `None` for any other project.
+    packages: Option<Packages>,
     /// `.chaos/ignored.json` of the project, which is left out.
     ignored: PathBuf,
 }
@@ -666,15 +671,9 @@ impl Walk<'_> {
             if kind.is_symlink() {
                 print.field(b"link");
                 print.field(fs::read_link(&path).ok()?.as_os_str().as_bytes());
-                let php = (self.php).then(|| PhpLink::of(self.choice, self.copy_root, &path));
-                match php {
-                    Some(PhpLink::Package(real)) => {
-                        print.field(b"package");
-                        self.package(print, &real, &real, &rel, total)?;
-                    }
-                    // What it goes on to is counted where that is.
-                    Some(PhpLink::Through(_) | PhpLink::LeftOut) => {}
-                    Some(PhpLink::Other) | None => self.outside(print, &path, total)?,
+                match &self.packages {
+                    Some(packages) => self.php_link(print, packages, &path, &rel, total)?,
+                    None => self.outside(print, &path, total)?,
                 }
             } else if kind.is_dir() {
                 print.field(b"folder");
@@ -687,11 +686,31 @@ impl Walk<'_> {
         Some(())
     }
 
-    /// The files of the PHP package at `top` that the copy has in `vendor`.
+    /// What the copy has for a link of a PHP project.
+    fn php_link(
+        &self,
+        print: &mut Print,
+        packages: &Packages,
+        path: &Path,
+        rel: &Path,
+        total: &mut u64,
+    ) -> Option<()> {
+        match packages.link(path, rel) {
+            PhpLink::Package(real) => {
+                print.field(b"package");
+                self.package(print, packages, &real, rel, total)
+            }
+            // What is there is counted where it is.
+            PhpLink::Inside(_) | PhpLink::LeftOut | PhpLink::AsItIs => Some(()),
+            PhpLink::Outside(_) => self.outside(print, path, total),
+        }
+    }
+
+    /// The files of a PHP package that the copy has in the place of a link.
     fn package(
         &self,
         print: &mut Print,
-        top: &Path,
+        packages: &Packages,
         folder: &Path,
         rel: &Path,
         total: &mut u64,
@@ -700,7 +719,7 @@ impl Walk<'_> {
             let rel = rel.join(&name);
             let meta = fs::symlink_metadata(&path).ok()?;
             let kind = meta.file_type();
-            if path == self.copy_root || !package_has(self.choice, &path, &rel, kind) {
+            if packages.starts_at(&path).is_some() || !package_has(self.choice, &path, &rel, kind) {
                 continue;
             }
             print.field(rel.as_os_str().as_bytes());
@@ -708,12 +727,10 @@ impl Walk<'_> {
             if kind.is_symlink() {
                 print.field(b"link");
                 print.field(fs::read_link(&path).ok()?.as_os_str().as_bytes());
-                if !path.canonicalize().is_ok_and(|real| real.starts_with(top)) {
-                    self.outside(print, &path, total)?;
-                }
+                self.php_link(print, packages, &path, &rel, total)?;
             } else if kind.is_dir() {
                 print.field(b"folder");
-                self.package(print, top, &path, &rel, total)?;
+                self.package(print, packages, &path, &rel, total)?;
             } else if kind.is_file() {
                 print.content(&path, total)?;
             }

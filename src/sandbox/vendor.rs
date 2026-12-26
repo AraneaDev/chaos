@@ -1,19 +1,22 @@
-//! The `vendor` of a PHP project in the copy.
+//! The packages that a PHP project links to, in the copy.
 //!
 //! Composer installs a package from a folder (a path repository) as a link to that folder. PHP
-//! loads code by its real place, so such a link must never lead out of the copy: the original
-//! would load, without the mutants, and a test could write to it.
+//! loads code by its real place, so no link in the copy may lead to the project or to a package
+//! that is copied: the original would load, without the mutants, and a test could write to it.
+//!
+//! So first all links of the project are looked at, to find the packages that are not copied
+//! anyway. Each gets one place in the copy, that of the first link to it in `vendor`, else of the
+//! first link. Then every link is judged by its real place:
 //!
 //! | The link leads to | In the copy |
 //! |---|---|
-//! | a place that is copied | a link to that place in the copy |
-//! | a package outside the copy, or left out of it | a real folder with the files of the package |
-//! | a place that another path in the copy leads to | a link to that path |
-//! | a folder around the project | nothing, unless it is a package |
+//! | such a package, and this is its place | a real folder with the files of the package |
+//! | the project or such a package, or into one | a link to the matching place in the copy |
+//! | a folder around one of them | nothing |
 //! | anywhere else | a link to that place |
 //!
-//! A package that is copied anyway is not copied again into `vendor`: with two files for the same
-//! functions, PHP stops because they are declared twice.
+//! No package is in the copy twice: with two files for the same functions, PHP stops because they
+//! are declared twice.
 
 use super::remove::c_string;
 use super::restore::{Holds, Node, Stamp};
@@ -23,11 +26,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
 
 /// Whether Composer has installed packages in this folder, whatever its name.
 fn is_vendor(folder: &Path) -> bool {
     folder.join("composer/installed.json").is_file()
+}
+
+/// Whether this is `vendor/name/package`, or `vendor/name` as a whole.
+fn is_in_vendor(path: &Path) -> bool {
+    path.ancestors().skip(1).take(2).any(is_vendor)
 }
 
 /// What the copy of a PHP project has in the place of a link.
@@ -35,49 +42,133 @@ fn is_vendor(folder: &Path) -> bool {
 pub(crate) enum PhpLink {
     /// The files of the package at this real place.
     Package(PathBuf),
-    /// A link to the place in the copy that the link names, given relative to the copy. From
-    /// there another link goes on.
-    Through(PathBuf),
-    /// Nothing: it leads to a folder around the project.
+    /// A link to this place, relative to the copy.
+    Inside(PathBuf),
+    /// A link to this real place outside the project.
+    Outside(PathBuf),
+    /// The same link: it goes round in a circle.
+    AsItIs,
+    /// Nothing: it leads to a folder around the project or a package.
     LeftOut,
-    /// What a copied link becomes in any project.
-    Other,
 }
 
-impl PhpLink {
-    /// For the link at `path` in the project at `copy_root`.
-    pub(crate) fn of(choice: &Choice, copy_root: &Path, path: &Path) -> PhpLink {
-        let Some(real) = resolve_loose(path) else {
-            return PhpLink::Other;
+/// The project and the packages that are copied into it, by their real places.
+pub(crate) struct Packages {
+    copy_root: PathBuf,
+    /// Where each is in the copy, relative to it. That of the project is empty.
+    places: BTreeMap<PathBuf, PathBuf>,
+}
+
+impl Packages {
+    /// Looks at every link that the copy of the project at `copy_root` would have.
+    pub(crate) fn find(choice: &Choice, copy_root: &Path) -> Packages {
+        let mut found = Packages {
+            copy_root: copy_root.to_path_buf(),
+            places: BTreeMap::from([(copy_root.to_path_buf(), PathBuf::new())]),
         };
-        let is_copied = |rel: &Path| {
-            !choice.rules.excludes_path(copy_root, rel)
-                && !copy_root.join(rel).starts_with(choice.sandboxes)
-        };
-        let inside = relative_to(&real, copy_root);
-        if inside.as_deref().is_some_and(is_copied) {
-            return PhpLink::Other;
-        }
-        let parent = path.parent().unwrap_or(Path::new("/"));
-        if let Ok(text) = fs::read_link(path) {
-            let named = crate::typescript::runner::without_dots(&parent.join(text));
-            if let Some(rel) = relative_to(&named, copy_root)
-                && is_copied(&rel)
-                && named != path
-                && resolve_loose(&named).as_ref() == Some(&real)
+        found.look_in(choice, copy_root, Path::new(""));
+        found
+    }
+
+    /// What cannot be read is told about when it is copied.
+    fn look_in(&mut self, choice: &Choice, folder: &Path, rel: &Path) {
+        let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+        let mut names: Vec<_> = entries.map(|entry| entry.file_name()).collect();
+        names.sort();
+        for name in names {
+            let (path, rel) = (folder.join(&name), rel.join(&name));
+            let Ok(kind) = fs::symlink_metadata(&path).map(|meta| meta.file_type()) else {
+                continue;
+            };
+            if !(kind.is_dir() || kind.is_symlink()) || choice.of(&path, &rel, kind) != Copied::Yes
             {
-                return PhpLink::Through(rel);
+                continue;
+            }
+            if kind.is_dir() {
+                self.look_in(choice, &path, &rel);
+            } else if let Some(real) = self.package_at(choice, &path) {
+                let is_better = |known: &PathBuf| {
+                    !is_in_vendor(&self.copy_root.join(known)) && is_in_vendor(&path)
+                };
+                if self.places.get(&real).is_none_or(is_better) {
+                    self.places.insert(real, rel);
+                }
             }
         }
-        // `vendor/name/package`, or `vendor/name` as a whole.
-        let in_vendor = path.ancestors().skip(1).take(2).any(is_vendor);
-        if in_vendor && real.is_dir() {
+    }
+
+    /// The real place of the package that the link at `path` leads to, when it is not copied
+    /// anyway. Outside `vendor` a folder with a `composer.json` is one.
+    fn package_at(&self, choice: &Choice, path: &Path) -> Option<PathBuf> {
+        let real = resolve_loose(path).filter(|real| real.is_dir())?;
+        let in_vendor = is_in_vendor(path);
+        let is_package = match relative_to(&real, &self.copy_root) {
+            Some(rel) => {
+                let is_copied = !choice.rules.excludes_path(&self.copy_root, &rel)
+                    && !real.starts_with(choice.sandboxes);
+                in_vendor && !is_copied
+            }
+            None => in_vendor || real.join("composer.json").is_file(),
+        };
+        is_package.then_some(real)
+    }
+
+    /// The packages that come from outside the project: the link to each, and its real place.
+    pub(crate) fn outside(&self) -> impl Iterator<Item = (PathBuf, &Path)> {
+        let places = self.places.iter();
+        places
+            .filter(|(real, _)| !real.starts_with(&self.copy_root))
+            .map(|(real, place)| (self.copy_root.join(place), real.as_path()))
+    }
+
+    /// An error for a package folder that holds far more than a package.
+    pub(crate) fn check(&self) -> Result<(), SetupError> {
+        let wide = WideFolders::of_this_process();
+        for (link, real) in self.outside() {
+            if let Some(why) = wide.why_shared(real) {
+                return Err(SetupError::SandboxProblem(format!(
+                    "{} is a link to {}, and Chaos never copies that folder, because {why}. Remove the link. When Composer made it, first give the path repository in composer.json `\"options\": {{\"symlink\": false}}` and run `composer update` for that package, so that it is installed as a copy.",
+                    link.display(),
+                    real.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the copy has the project or package that starts at this real place.
+    pub(crate) fn starts_at(&self, real: &Path) -> Option<&Path> {
+        self.places.get(real).map(PathBuf::as_path)
+    }
+
+    /// Where the copy has this real place, `None` when it is in none of them.
+    fn place_of(&self, real: &Path) -> Option<PathBuf> {
+        // The nearest, since a package can hold the project or another package.
+        real.ancestors().find_map(|top| {
+            let place = self.places.get(top)?;
+            let rest = relative_to(real, top)?;
+            Some(match rest.as_os_str().is_empty() {
+                true => place.clone(),
+                false => place.join(rest),
+            })
+        })
+    }
+
+    /// For the link at `path`, which is `rel` in the copy.
+    pub(crate) fn link(&self, path: &Path, rel: &Path) -> PhpLink {
+        let Some(real) = resolve_loose(path) else {
+            return PhpLink::AsItIs;
+        };
+        if self.starts_at(&real) == Some(rel) {
             return PhpLink::Package(real);
         }
-        if copy_root.starts_with(&real) && inside.is_none() {
+        if let Some(place) = self.place_of(&real) {
+            return PhpLink::Inside(place);
+        }
+        if self.places.keys().any(|top| top.starts_with(&real)) {
             return PhpLink::LeftOut;
         }
-        PhpLink::Other
+        PhpLink::Outside(real)
     }
 }
 
@@ -88,39 +179,25 @@ pub(crate) fn package_has(choice: &Choice, path: &Path, rel: &Path, kind: fs::Fi
 }
 
 impl Copier<'_> {
-    /// Makes what the copy of a PHP project has for the link at `src`.
+    /// Makes what the copy of a PHP project has for the link at `src`, in the project or in one
+    /// of its packages.
     pub(super) fn copy_php_link(
         &self,
+        packages: &Packages,
         src: &Path,
         dst: &Path,
         rel: &Path,
     ) -> Result<Option<Node>, SetupError> {
-        match PhpLink::of(&self.choice(), self.copy_root, src) {
-            PhpLink::Other => self.copy_link(src, dst, rel).map(Some),
-            PhpLink::LeftOut => Ok(None),
-            PhpLink::Through(place) => {
-                let from = rel.parent().unwrap_or(Path::new(""));
-                self.php_link(&relative_path(from, &place), dst).map(Some)
-            }
+        let text = match packages.link(src, rel) {
             PhpLink::Package(real) => {
-                if let Some(why) = WideFolders::of_this_process().why_shared(&real) {
-                    return Err(SetupError::SandboxProblem(format!(
-                        "{} is a link to {}, and Chaos never copies that folder, because {why}.",
-                        src.display(),
-                        real.display()
-                    )));
-                }
-                let first = {
-                    let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
-                    let first = made.entry(real.clone());
-                    first.or_insert_with(|| dst.to_path_buf()).clone()
-                };
-                if first != dst {
-                    return self.php_link(&first, dst).map(Some);
-                }
-                self.copy_package(&real, &real, dst, rel).map(Some)
+                return self.copy_package(packages, &real, dst, rel).map(Some);
             }
-        }
+            PhpLink::LeftOut => return Ok(None),
+            PhpLink::Inside(place) => text_to(rel, &place),
+            PhpLink::Outside(real) => real,
+            PhpLink::AsItIs => fs::read_link(src).map_err(|e| self.failed(src, e))?,
+        };
+        self.php_link(&text, dst).map(Some)
     }
 
     fn php_link(&self, text: &Path, dst: &Path) -> Result<Node, SetupError> {
@@ -131,10 +208,10 @@ impl Copier<'_> {
         Ok(Node { stamp, holds })
     }
 
-    /// The folder `src` of the package at `top`. No link is followed, so this ends.
+    /// The folder `src` of a package. No link is followed, so this ends.
     fn copy_package(
         &self,
-        top: &Path,
+        packages: &Packages,
         src: &Path,
         dst: &Path,
         rel: &Path,
@@ -151,18 +228,15 @@ impl Copier<'_> {
             let rel = rel.join(entry.file_name());
             let target = dst.join(entry.file_name());
             let kind = entry.file_type().map_err(|e| self.failed(&path, e))?;
-            let node = if path == self.copy_root {
-                // The package holds the project itself.
-                Some(self.php_link(self.dest_root, &target)?)
+            let node = if let Some(place) = packages.starts_at(&path) {
+                // The package holds the project itself, or another package.
+                Some(self.php_link(&text_to(&rel, place), &target)?)
             } else if !package_has(&self.choice(), &path, &rel, kind) {
                 None
             } else if kind.is_symlink() {
-                match self.package_link(top, &path)? {
-                    Some(text) => Some(self.php_link(&text, &target)?),
-                    None => None,
-                }
+                self.copy_php_link(packages, &path, &target, &rel)?
             } else if kind.is_dir() {
-                Some(self.copy_package(top, &path, &target, &rel)?)
+                Some(self.copy_package(packages, &path, &target, &rel)?)
             } else if kind.is_file() {
                 let node =
                     copy_file(&path, &target, &self.written).map_err(|e| self.failed(&path, e))?;
@@ -181,23 +255,9 @@ impl Copier<'_> {
         let holds = Holds::Folder(children);
         Ok(Node { stamp, holds })
     }
+}
 
-    /// The text of a link in the package at `top`, `None` for one that leads to a folder around
-    /// the package or the project.
-    fn package_link(&self, top: &Path, src: &Path) -> Result<Option<PathBuf>, SetupError> {
-        let Some(real) = resolve_loose(src) else {
-            return fs::read_link(src)
-                .map(Some)
-                .map_err(|e| self.failed(src, e));
-        };
-        if let Some(place) = relative_to(&real, self.copy_root) {
-            return Ok(Some(self.dest_root.join(place)));
-        }
-        let from = src.parent().and_then(|parent| relative_to(parent, top));
-        if let (Some(from), Some(place)) = (from, relative_to(&real, top)) {
-            return Ok(Some(relative_path(&from, &place)));
-        }
-        let is_around = self.copy_root.starts_with(&real) || top.starts_with(&real);
-        Ok((!is_around).then_some(real))
-    }
+/// The text of a link at `rel` in the copy to `place` there.
+fn text_to(rel: &Path, place: &Path) -> PathBuf {
+    relative_path(rel.parent().unwrap_or(Path::new("")), place)
 }

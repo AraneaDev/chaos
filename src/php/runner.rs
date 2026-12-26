@@ -6,6 +6,7 @@
 
 use crate::config::{Settings, load_user_php};
 use crate::project::{Project, SetupError, ask, php_supported};
+use crate::sandbox::Rules;
 use crate::typescript::runner::{can_run, folders_around, read_json, stays_outside, without_dots};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -62,6 +63,8 @@ fn find_runner_with(
 ) -> Result<Runner, SetupError> {
     let set = set_config(project, settings)?;
     let place = place(project, set.is_some())?;
+    let config = set.or_else(|| config_in(&place.root));
+    check_copied(project, settings, &place, config.as_deref())?;
     let (text, phpunit_version) = phpunit_version(&place)?;
     let inside = folders_around(&project.copy_root, &[".git", "composer.json"]);
     let php = find_php(&inside, source, timeout)?;
@@ -79,7 +82,7 @@ fn find_runner_with(
         php_version: php.version,
         phpunit: script_in(&place.vendor),
         phpunit_version,
-        config: set.or_else(|| config_in(&place.root)),
+        config,
         root: place.root,
     })
 }
@@ -102,6 +105,36 @@ fn set_config(project: &Project, settings: &Settings) -> Result<Option<PathBuf>,
             set.display()
         ),
     })
+}
+
+/// An error when `exclude` keeps something out of the copy that the tests cannot start without.
+fn check_copied(
+    project: &Project,
+    settings: &Settings,
+    place: &Place,
+    config: Option<&Path>,
+) -> Result<(), SetupError> {
+    let rules = Rules::new(&settings.exclude);
+    let top = &project.copy_root;
+    let is_left_out = |path: &Path| {
+        let real = path.canonicalize().unwrap_or_default();
+        let mut inside = [path, &real]
+            .into_iter()
+            .filter_map(|p| p.strip_prefix(top).ok());
+        inside.any(|rel| rules.excludes_path(top, rel))
+    };
+    let script = script_in(&place.vendor);
+    // What `vendor/autoload.php` loads.
+    let composer = place.vendor.join("composer");
+    let needed = [Some(script.as_path()), Some(&composer), config];
+    match needed.into_iter().flatten().find(|path| is_left_out(path)) {
+        None => Ok(()),
+        Some(path) => Err(SetupError::Excluded {
+            path: path.to_path_buf(),
+            settings: project.root.join("chaos.toml"),
+            exclude: settings.exclude.join(", "),
+        }),
+    }
 }
 
 fn config_in(folder: &Path) -> Option<PathBuf> {
@@ -237,7 +270,11 @@ fn phpunit_version(place: &Place) -> Result<(String, (u32, u32, u32)), SetupErro
         ("codeception/codeception", "Codeception"),
     ] {
         if version_of(package).is_some() {
-            return Err(SetupError::OtherPhpRunner { folder, name });
+            return Err(SetupError::OtherPhpRunner {
+                folder,
+                name,
+                package,
+            });
         }
     }
     let text = version_of("phpunit/phpunit").filter(|text| !text.is_empty());
@@ -251,7 +288,8 @@ fn phpunit_version(place: &Place) -> Result<(String, (u32, u32, u32)), SetupErro
     }
 }
 
-/// `12.5.51`, `v12.5.51`, `13.0.0-RC1` and `12.5.x-dev`, which has no third number.
+/// `12.5.51`, `v12.5.51` and `13.0.0-RC1`. The branches `12.5.x-dev` and `12.x-dev` have fewer
+/// numbers, and then the second is 0.
 fn numbers(text: &str) -> Option<(u32, u32, Option<u32>)> {
     let mut parts = text.strip_prefix('v').unwrap_or(text).splitn(3, '.');
     let mut number = || -> Option<u32> {
@@ -259,7 +297,7 @@ fn numbers(text: &str) -> Option<(u32, u32, Option<u32>)> {
         let end = part.find(|c: char| !c.is_ascii_digit());
         part[..end.unwrap_or(part.len())].parse().ok()
     };
-    Some((number()?, number()?, number()))
+    Some((number()?, number().unwrap_or(0), number()))
 }
 
 /// The PHP of the user's own settings file, else the first on the path that the project has no
@@ -313,6 +351,8 @@ pub(crate) struct Php {
     pub ini_files: Vec<PathBuf>,
     /// Each loaded extension with its version.
     pub extensions: BTreeMap<String, String>,
+    /// Stands for the values of all settings, wherever they were set.
+    pub settings: String,
 }
 
 impl Php {
@@ -320,6 +360,7 @@ impl Php {
         self.version_text == other.version_text
             && self.ini_files == other.ini_files
             && self.extensions == other.extensions
+            && self.settings == other.settings
     }
 }
 
@@ -339,20 +380,14 @@ echo json_encode(array(
     'ini' => (string) php_ini_loaded_file(),
     'more' => (string) php_ini_scanned_files(),
     'extensions' => $extensions,
+    'settings' => md5(serialize(ini_get_all(null, false))),
 )), \"\\n\";
 ";
 
-/// Asks PHP for all of it in one process. A file that the `php.ini` runs before each script is
-/// left out: it is code, and says nothing about PHP.
+/// Asks PHP for all of it in one process, without settings of our own, which would hide the ones
+/// it has. With `-r` no file runs that `auto_prepend_file` names.
 pub(crate) fn ask_php(program: &Path, timeout: Duration) -> Result<Php, SetupError> {
     let mut command = Command::new(program);
-    for setting in [
-        "auto_prepend_file=",
-        "auto_append_file=",
-        "display_errors=stderr",
-    ] {
-        command.args(["-d", setting]);
-    }
     command.args(["-r", QUESTION]);
     let answer = ask(&mut command, program, timeout)?;
     let failed = |detail: &str| SetupError::InterpreterFailed {
@@ -400,6 +435,7 @@ pub(crate) fn ask_php(program: &Path, timeout: Duration) -> Result<Php, SetupErr
         extensions: extensions
             .map(|(name, version)| (name.clone(), version.as_str().unwrap_or("").to_string()))
             .collect(),
+        settings: text("settings").to_string(),
     })
 }
 

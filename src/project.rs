@@ -7,6 +7,7 @@ use crate::config::{Settings, UserSettings};
 use crate::host::Off;
 use crate::limits::stop_tree;
 use crate::php;
+use crate::sandbox::{Choice, Packages, Rules, cache_folder, own_places};
 use crate::typescript::workspace;
 use std::fs;
 use std::io::Read;
@@ -268,7 +269,22 @@ pub enum SetupError {
         why: String,
         fix: String,
     },
-    #[error("{} has PHPUnit {found}, which is not supported. {SUPPORTED_PHP}.", .folder.display())]
+    #[error(
+        "The project uses a package from a folder that Chaos may not copy: {packages}. To allow it, let this line take the place of `allowed_folders` in your own settings file ({USER_FILE}): {line}"
+    )]
+    PackagesNotAllowed {
+        /// Each link and where it leads.
+        packages: String,
+        /// With the folders that are allowed now.
+        line: String,
+    },
+    #[error("{} is needed to run the tests, but it is not copied, because of `exclude` in {}: [{exclude}]. Take out what matches it.", .path.display(), .settings.display())]
+    Excluded {
+        path: PathBuf,
+        settings: PathBuf,
+        exclude: String,
+    },
+    #[error("{} has PHPUnit {found}, which is not supported. {SUPPORTED_PHP}. Run `composer require --dev phpunit/phpunit:^12 --with-all-dependencies` there to install a supported one.", .folder.display())]
     UnsupportedPhpunit { folder: PathBuf, found: String },
     #[error("{} has PHPUnit {phpunit}, which needs PHP 8.4 or newer, and {} is PHP {found}. Set `php` to the path of a newer one in your own settings file ({USER_FILE}).", .folder.display(), .php.display())]
     PhpTooOldForPhpunit {
@@ -277,8 +293,12 @@ pub enum SetupError {
         php: PathBuf,
         found: String,
     },
-    #[error("{} has {name} installed, which Chaos does not support: its tests do not run with PHPUnit alone. {SUPPORTED_PHP}.", .folder.display())]
-    OtherPhpRunner { folder: PathBuf, name: &'static str },
+    #[error("{} has {name} installed, which Chaos does not support: its tests do not run with PHPUnit alone. {SUPPORTED_PHP}. When the tests do not need {name}, run `composer remove --dev {package}` there, and then `composer require --dev phpunit/phpunit:^12 --with-all-dependencies`.", .folder.display())]
+    OtherPhpRunner {
+        folder: PathBuf,
+        name: &'static str,
+        package: &'static str,
+    },
     #[error("The packages of {} are in {}, which leads to {}. That is outside {}, the folder that Chaos copies, and Composer would load the code of the original project from there. Install them in the project itself.", .folder.display(), .vendor.display(), .real.display(), .top.display())]
     VendorOutside {
         folder: PathBuf,
@@ -764,6 +784,7 @@ pub fn open_project_with(
     }
     if location.language == Language::Php {
         widen_to_phpunit(&mut location, user, &mut notes)?;
+        check_packages(&location.copy_root, settings, user, &mut notes)?;
     }
     Ok(Project {
         copy_root: location.copy_root,
@@ -850,6 +871,54 @@ fn widen_to_phpunit(
         found,
         why,
         fix,
+    })
+}
+
+/// A project does not decide which folders Chaos copies, so a package that it links to from
+/// outside has to be in an allowed folder too.
+fn check_packages(
+    copy_root: &Path,
+    settings: &Settings,
+    user: &UserSettings,
+    notes: &mut Vec<String>,
+) -> Result<(), SetupError> {
+    let cache = cache_folder().map_err(SetupError::SandboxProblem)?;
+    let (sandboxes, runs) = own_places(&cache);
+    let choice = Choice {
+        rules: &Rules::new(&settings.exclude),
+        node: false,
+        sandboxes: &sandboxes,
+        runs: &runs,
+    };
+    let packages = Packages::find(&choice, copy_root);
+    packages.check()?;
+    let allowed = allowed_folders(user);
+    let mut refused = vec![];
+    for (link, real) in packages.outside() {
+        if widest_around(&allowed, real).is_none() {
+            refused.push((link, real));
+            continue;
+        }
+        notes.push(format!(
+            "{} is copied too, because {} links to that package.",
+            real.display(),
+            link.display()
+        ));
+    }
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let shown = refused
+        .iter()
+        .map(|(link, real)| format!("{} links to {}", link.display(), real.display()));
+    let folders = (allowed.iter().map(PathBuf::as_path)).chain(refused.iter().map(|(_, r)| *r));
+    let folders = folders.map(|f| toml::Value::from(f.display().to_string()).to_string());
+    Err(SetupError::PackagesNotAllowed {
+        packages: shown.collect::<Vec<_>>().join(", and "),
+        line: format!(
+            "allowed_folders = [{}]",
+            folders.collect::<Vec<_>>().join(", ")
+        ),
     })
 }
 

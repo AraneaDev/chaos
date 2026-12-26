@@ -498,7 +498,7 @@ A test can start a program or a worker thread that loads the changed file itself
 
 ### PHP
 
-Chaos cannot audit PHP yet. `chaos audit <file> --list` shows the changes that it would make to a `.php` file, and nothing else works: an audit stops with a message that says so, and triage passes PHP files over. `chaos check` tells which PHP and, for a folder, which PHPUnit (12 or 13) it finds, or why it finds none. The project folder is the nearest one with a `composer.json`, else as for Python. A file whose name ends in `Test.php` is a test file. The kinds of change have the same names as for Python and TypeScript:
+Chaos cannot audit PHP yet. `chaos audit <file> --list` shows the changes that it would make to a `.php` file, and nothing else works: an audit stops with a message that says so, and triage passes PHP files over. `chaos check` tells which PHP and, for a folder, which PHPUnit (12 or 13) it finds, or why it finds none. A package that the project links to from outside, as Composer does for a path repository, has to be copied for an audit. So its folder must be in `allowed_folders` too, or the project is refused with a message that gives the line to set. The project folder is the nearest one with a `composer.json`, else as for Python. A file whose name ends in `Test.php` is a test file. The kinds of change have the same names as for Python and TypeScript:
 
 | Kind | Change |
 |---|---|
@@ -601,7 +601,7 @@ php = "/usr/bin/php8.4"
 languages_off = []
 ```
 
-Without `allowed_folders`, Chaos only allows the git root of the folder you start it in, or that folder itself outside git.
+Without `allowed_folders`, Chaos only allows the git root of the folder you start it in, or that folder itself outside git. A link in a PHP project to a package in another folder does not change that.
 
 Some folders hold far more than one project, so Chaos never copies everything below them and never allows them by default: `/`, your home folder and the folders above it (both `$HOME` and the home in the user database, when they differ), the system temporary folders (`/tmp`, `/var/tmp`, `$TMPDIR`) and folders of another user. A `.git` only counts when git itself accepts it as a repository. When the repository or the folder with the project file is one of those wide folders, Chaos copies only the folder of the audited file and says so in the report and on stderr.
 

@@ -37,7 +37,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-pub(crate) use vendor::{PhpLink, package_has};
+pub(crate) use vendor::{Packages, PhpLink, package_has};
 
 /// Never copied, wherever they are in the project. A virtual environment (a folder with
 /// `pyvenv.cfg`, whatever its name) and a build folder (`target` with a `CACHEDIR.TAG`) are
@@ -213,14 +213,27 @@ impl Sandbox {
             .map_err(|e| problem(format!("cannot open {}: {e}", sandbox.runtime.display())))?;
         sandbox.opened_runtime = Some(runtime);
         let is_node = Language::of(&project.file) == Some(Language::TypeScript);
+        let runs = sandboxes.with_file_name(RUNS_DIR);
+        let packages = (Language::of(&project.file) == Some(Language::Php)).then(|| {
+            let choice = Choice {
+                rules: &rules,
+                node: false,
+                sandboxes: &sandboxes,
+                runs: &runs,
+            };
+            Packages::find(&choice, &copy_root)
+        });
+        if let Some(packages) = &packages {
+            packages.check()?;
+        }
         let copier = Copier {
             copy_root: &copy_root,
             dest_root: &sandbox.copy,
             rules: &rules,
             sandboxes: &sandboxes,
-            runs: sandboxes.with_file_name(RUNS_DIR),
+            runs,
             node: is_node,
-            php: Language::of(&project.file) == Some(Language::Php),
+            packages,
             made: Mutex::new(BTreeMap::new()),
             own_code: if is_node {
                 OwnCode::of(&copy_root)
@@ -576,10 +589,9 @@ struct Copier<'a> {
     runs: PathBuf,
     /// Whether the tests run in Node and need `node_modules`.
     node: bool,
-    /// Whether PHP runs them, for which the links are judged in `vendor.rs`.
-    php: bool,
-    /// The real folders made for what `node_modules` or `vendor` leads to, by the place they
-    /// stand for.
+    /// What the links of a PHP project lead to, `None` for any other project.
+    packages: Option<Packages>,
+    /// The real folders made for what `node_modules` leads to, by the place they stand for.
     made: Mutex<BTreeMap<PathBuf, PathBuf>>,
     own_code: OwnCode,
     /// Bytes that were copied and not shared with the original.
@@ -764,10 +776,11 @@ impl Copier<'_> {
                     continue;
                 }
             }
-            let node = if kind.is_symlink() && self.php {
-                self.copy_php_link(&path, &target, &rel)?
-            } else if kind.is_symlink() {
-                Some(self.copy_link(&path, &target, &rel)?)
+            let node = if kind.is_symlink() {
+                match &self.packages {
+                    Some(packages) => self.copy_php_link(packages, &path, &target, &rel)?,
+                    None => Some(self.copy_link(&path, &target, &rel)?),
+                }
             } else if kind.is_dir() {
                 let meta = entry.metadata().map_err(|e| self.failed(&path, e))?;
                 Some(self.copy_dir(&path, &target, &rel, &meta)?)
@@ -805,8 +818,7 @@ impl Copier<'_> {
     /// What the copy of a link points to. A link to a place in the project points to the
     /// matching place in the copy, also when nothing is there, so a write through it cannot
     /// reach the original. Only a virtual environment and `node_modules` are used from where
-    /// they are, and the latter only when the copy has none of its own; in a PHP project not
-    /// even those, since nothing in its copy may lead back to it. A link to somewhere
+    /// they are, and the latter only when the copy has none of its own. A link to somewhere
     /// else keeps pointing to the same real place, which for a relative link means an
     /// absolute path, since the relative one would not resolve after the move.
     fn link_text(&self, src: &Path, text: &Path, parent_rel: &Path) -> PathBuf {
@@ -814,12 +826,9 @@ impl Copier<'_> {
         let Some(real) = resolve_loose(src) else {
             return text.to_path_buf();
         };
-        let inside = relative_to(&real, self.copy_root).filter(|rel| {
-            let is_used_there = (!self.node && in_modules(rel))
-                || self.in_virtual_environment(rel)
-                || real.starts_with(self.sandboxes);
-            self.php || !is_used_there
-        });
+        let inside = relative_to(&real, self.copy_root)
+            .filter(|rel| self.node || !in_modules(rel))
+            .filter(|rel| !self.in_virtual_environment(rel) && !real.starts_with(self.sandboxes));
         match inside {
             Some(target_rel) if text.is_relative() => relative_path(parent_rel, &target_rel),
             Some(target_rel) => self.dest_root.join(target_rel),

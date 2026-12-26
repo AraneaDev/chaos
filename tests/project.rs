@@ -582,7 +582,10 @@ fn php_loads_the_changed_class_of_a_linked_package_from_the_copy() {
     let before = (contents(&repo), contents(&w.base.join("out")));
 
     // The widest folder that is needed: the package alone has no PHPUnit.
-    let user = php_user(repo.clone());
+    let user = UserSettings {
+        allowed_folders: vec![repo.clone(), w.base.join("out")],
+        ..php_user(repo.clone())
+    };
     let file = repo.join("packages/pkg/src/Price.php");
     let settings = Settings::default();
     let project = open_project(locate(&file, &user).unwrap(), &settings, &user).unwrap();
@@ -646,4 +649,69 @@ fn a_phpunit_above_the_git_repository_is_named_and_not_copied() {
     );
     assert!(error.contains("git repository"), "{error}");
     assert!(error.contains("composer require --dev"), "{error}");
+}
+
+/// A package next to the repository, linked in `vendor`, and what opening the project says.
+fn open_with_outside_package(
+    allowed: impl Fn(&GitWorld) -> UserSettings,
+) -> (GitWorld, Result<chaos::project::Project, String>) {
+    let w = GitWorld::new();
+    w.write("repo/composer.json", "{}");
+    w.write("repo/src/A.php", "<?php\n");
+    w.write("repo/vendor/composer/installed.json", "{}");
+    w.write("repo/vendor/phpunit/phpunit/phpunit", "<?php\n");
+    w.write("out/composer.json", "{}");
+    let repo = w.base.join("repo");
+    fs::create_dir_all(repo.join("vendor/acme")).unwrap();
+    std::os::unix::fs::symlink("../../../out", repo.join("vendor/acme/out")).unwrap();
+    common::git(&repo, &["init", "-q"]);
+    common::git(&repo, &["add", "-A"]);
+    common::git(&repo, &["commit", "-q", "-m", "start"]);
+    let user = allowed(&w);
+    let location = locate(&repo.join("src/A.php"), &user).unwrap();
+    let opened = open_project(location, &Settings::default(), &user);
+    let opened = opened.map_err(|error| error.to_string());
+    (w, opened)
+}
+
+#[test]
+fn a_php_package_from_a_folder_that_is_not_allowed_is_refused() {
+    // Set to the repository alone, and not set at all, which allows its git root.
+    let set = |w: &GitWorld| php_user(w.base.join("repo"));
+    let not_set = |w: &GitWorld| {
+        let (start, home) = (w.base.join("repo/src"), w.base.join("home"));
+        chaos::config::load_user_settings_at(&start, &w.base.join("absent"), Some(&home)).unwrap()
+    };
+    for allowed in [&set as &dyn Fn(&GitWorld) -> UserSettings, &not_set] {
+        let (w, opened) = open_with_outside_package(allowed);
+        let error = opened.unwrap_err();
+        let place = |name: &str| w.base.join(name).display().to_string();
+        assert!(error.contains(&place("repo/vendor/acme/out")), "{error}");
+        // The whole line, so that the repository stays allowed.
+        let line = format!(
+            "allowed_folders = [\"{}\", \"{}\"]",
+            place("repo"),
+            place("out")
+        );
+        assert!(error.contains(&line), "{error}");
+        assert!(error.contains("your own settings file"), "{error}");
+
+        // Written as it says, it works.
+        w.write("config.toml", &line);
+        let config = w.base.join("config.toml");
+        let user = chaos::config::load_user_settings_at(&w.base, &config, None).unwrap();
+        let location = locate(&w.base.join("repo/src/A.php"), &user).unwrap();
+        assert!(open_project(location, &Settings::default(), &user).is_ok());
+    }
+}
+
+#[test]
+fn a_php_package_that_is_copied_from_elsewhere_is_told() {
+    let (w, opened) = open_with_outside_package(|w| php_user(w.base.clone()));
+    let notes = opened.unwrap().notes.join("\n");
+    let place = |name: &str| w.base.join(name).display().to_string();
+    assert!(
+        notes.contains(&place("repo/vendor/acme/out")) && notes.contains(&place("out")),
+        "{notes}"
+    );
 }

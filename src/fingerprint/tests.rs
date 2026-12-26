@@ -391,9 +391,13 @@ impl PhpFolder {
     }
 
     fn answer(&self, version: &str, redis: &str) {
+        self.answer_with(version, redis, "a");
+    }
+
+    fn answer_with(&self, version: &str, redis: &str, settings: &str) {
         let (php, ini) = (self.base.join("bin/php"), self.base.join("php.ini"));
         let answer = format!(
-            "chaos-php\n{version}\n{{\"binary\": \"{}\", \"ini\": \"{}\", \"more\": \"\", \"extensions\": {{\"redis\": \"{redis}\"}}}}\n",
+            "chaos-php\n{version}\n{{\"binary\": \"{}\", \"ini\": \"{}\", \"more\": \"\", \"settings\": \"{settings}\", \"extensions\": {{\"redis\": \"{redis}\"}}}}\n",
             php.display(),
             ini.display()
         );
@@ -442,6 +446,8 @@ fn what_php_runs_with_counts() {
     differs("the version of PHP");
     f.answer("8.3.7", "6.1");
     differs("an extension");
+    f.answer_with("8.3.7", "6.1", "b");
+    differs("a setting that a wrapper gives");
     f.write("php.ini", "memory_limit=2G\n");
     differs("the php.ini");
     f.write("p/composer.lock", "2");
