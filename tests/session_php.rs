@@ -729,18 +729,27 @@ async fn an_endless_loop_is_stopped_and_keeps_what_was_reached() {
     kept(&world, &end);
 }
 
+/// Whether this process has not ended. The images of PHP have no `ps`, and macOS has no `/proc`.
 fn runs(pid: &str) -> bool {
-    let state = fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
-    state.is_ok_and(|text| !text.contains(") Z "))
+    if Path::new("/proc/self/stat").exists() {
+        let state = fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+        return state.is_ok_and(|text| !text.contains(") Z "));
+    }
+    let mut ps = Command::new("ps");
+    let output = ps.args(["-o", "stat=", "-p", pid.trim()]).output().unwrap();
+    let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 /// Starts processes that would go on for five minutes: one in the group of PHPUnit, one below
-/// that, and one in a group of its own without an environment.
+/// that, and one in a group of its own without an environment. That one is PHP, since macOS has no
+/// program `setsid`.
 const HANGS: &str = r#"
     public function testHangs(): void {
         $sleep = 'echo $$ >> pids; exec sleep 300';
         $one = proc_open(['sh', '-c', "($sleep) & $sleep"], [], $pipes);
-        $two = proc_open(['setsid', 'sh', '-c', $sleep], [], $pipes, null, ['PATH' => getenv('PATH')]);
+        $alone = 'posix_setsid(); fwrite(fopen("pids", "a"), getmypid() . "\n"); sleep(300);';
+        $two = proc_open([PHP_BINARY, '-r', $alone], [], $pipes, null, ['PATH' => getenv('PATH')]);
         total(1, 2);
         END
     }"#;
@@ -796,6 +805,9 @@ async fn cancelling_and_dropping_end_everything() {
                 assert!(began.elapsed() < LIMIT, "they have not started");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            // Else it says nothing that none runs afterwards.
+            let started = fs::read_to_string(&pids).unwrap();
+            assert!(started.lines().all(runs), "{started}");
         };
         let run = session.run(&job, LIMIT, stop.clone());
         if drops {
