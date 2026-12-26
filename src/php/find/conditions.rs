@@ -706,6 +706,43 @@ mod tests {
         );
     }
 
+    /// `false` would leave the left side out too, and a test that sees that says nothing of the
+    /// other one.
+    #[test]
+    fn what_a_statement_does_first_stays() {
+        assert_eq!(
+            made("a($b) || f();", Condition),
+            ["1:1 a($b) || f() -> a($b)", "1:1 a($b) -> !a($b)"]
+        );
+        assert_eq!(
+            made("($a = b()) and f();", Condition),
+            [
+                "1:1 ($a = b()) and f() -> $a = b()",
+                "1:2 $a = b() -> !($a = b())"
+            ]
+        );
+        assert_eq!(
+            made("a() || b() || f();", Condition),
+            [
+                "1:1 a() || b() || f() -> a() || b()",
+                "1:1 a() || b() || f() -> !a() || !b() || f()",
+                "1:1 a() || b() -> false",
+                "1:1 a() -> !a()",
+                "1:8 b() -> !b()",
+            ]
+        );
+        // The left side of the row in the brackets, which is not used either.
+        assert_eq!(
+            made("$a && (b() || f());", Condition),
+            [
+                "1:1 $a && (b() || f()) -> false",
+                "1:1 $a -> !$a",
+                "1:8 b() || f() -> b()",
+                "1:8 b() -> !b()",
+            ]
+        );
+    }
+
     #[test]
     fn a_long_chain_in_a_test_is_left_out_once_it_does_something() {
         let deep = format!("{}a(){}", "(".repeat(210), " ? 1 : 2)".repeat(210));

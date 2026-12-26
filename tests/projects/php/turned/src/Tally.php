@@ -39,4 +39,9 @@ final class Tally
 
         return $isNew;
     }
+
+    public function store(string $name): void
+    {
+        $this->add($name) || array_pop($this->seen);
+    }
 }

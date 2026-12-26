@@ -24,6 +24,15 @@ final class TallyTest extends TestCase
         self::assertSame(['a'], $tally->seen);
     }
 
+    /** Never the same one twice, so nothing shows what happens then. */
+    public function testStore(): void
+    {
+        $tally = new Tally();
+        $tally->store('a');
+
+        self::assertSame(['a'], $tally->seen);
+    }
+
     /** Never both, so nothing shows which one goes first. */
     public function testEither(): void
     {

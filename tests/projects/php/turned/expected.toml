@@ -113,14 +113,14 @@ mutator = "return"
 replacement = "null"
 outcome = "killed"
 
-# no test looks at the answer
 [[mutant]]
 file = "src/Tally.php"
 line = 37
 mutator = "logic"
 replacement = "in_array($name, $this->seen, true)"
-outcome = "survived"
+outcome = "killed"
 
+# no test has a value of another type
 [[mutant]]
 file = "src/Tally.php"
 line = 37
@@ -133,7 +133,43 @@ file = "src/Tally.php"
 line = 40
 mutator = "return"
 replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 44
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 45
+mutator = "logic"
+replacement = "$this->add($name) && array_pop($this->seen)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 45
+mutator = "logic"
+replacement = "$this->add($name) xor array_pop($this->seen)"
+outcome = "killed"
+
+# the call stays, and no test stores the same one twice
+[[mutant]]
+file = "src/Tally.php"
+line = 45
+mutator = "condition"
+replacement = "$this->add($name)"
 outcome = "survived"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 45
+mutator = "condition"
+replacement = "!$this->add($name)"
+outcome = "killed"
 
 [[skipped]]
 file = "src/Tally.php"
@@ -150,5 +186,11 @@ reason = "a declaration cannot hold a switch"
 [[skipped]]
 file = "src/Tally.php"
 line = 30
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Tally.php"
+line = 43
 mutator = "call"
 reason = "a declaration cannot hold a switch"

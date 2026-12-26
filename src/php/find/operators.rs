@@ -287,7 +287,11 @@ impl<'t> Finder<'t> {
                 }
             }
             "instanceof" => {
-                self.constants(range, role, still_runs);
+                if op != "xor" && role == Role::Unused && acts(node.lhs) {
+                    self.only_first(range, node);
+                } else {
+                    self.constants(range, role, still_runs);
+                }
                 if matches!(role, Role::Value | Role::Zero) {
                     self.turned_around(it);
                 }
@@ -475,6 +479,14 @@ impl<'t> Finder<'t> {
         if let Some(text) = self.swapped(node) {
             self.emit(Mutator::Logic, range, text);
         }
+    /// A row that nothing uses, without its last side. What is in front of that still runs.
+    fn only_first(&mut self, range: Span, node: &Binary<'_>) {
+        if !self.too_long(Mutator::Condition, range) {
+            let text = self.bare(node.lhs);
+            self.emit(Mutator::Condition, range, text);
+        }
+    }
+
     }
 
     /// `b ?? a`, and `b ?? a ?? c` for `a ?? b ?? c`. Nothing when that is what one of the

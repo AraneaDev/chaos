@@ -301,6 +301,10 @@ const SNIPPETS: &[Snippet] = &[
         "<?php\nfunction f($x) { note($x); return $x; } class A { public $v = 1; } $a = new A; $n = 0; foreach (['a', 1, 'b', null, $a] as $i) { if (is_string($i)) { $n++; } if ($i instanceof A || $i === null) { $n += 10; } if (!is_int($i) && $i && !($i instanceof A)) { $n += 100; } note($i ?: 'none', $i ? 'some' : 'nothing', $n > 2 && !is_null($i) && ($i === 'b' || f($n)), is_int($i) or $i, is_int($i) xor $i); } note($n);\n$n && f(1); $n || f(2); f(0) and f(3) or f(4); !$n && $a && f(5); f(6) && ($n = 0); f(7) or note('no'); note($n); $l = [1, 2, 0, 3]; while ($k = array_shift($l)) { note($k); } do { note($l); } while (array_pop($l) && $l); for ($l = [1, 1]; $l; array_pop($l)) { note(count($l)); } $o = f(0) ?: f(8) ?: f(9); note($o, ($p = f(0)) ?: $p, !($n && f(1)), !(f(1) && f(2)) || f(3), $n and throw new Exception('x'));",
     ),
     php(
+        "rows that are statements",
+        "<?php\nfunction f($x) { note($x); return $x; } $a = null; f(1) || f(2); f(0) or f(3); f(4) && f(0) && f(5); ($a = f(6)) and f(7); note($a); $a = f(0) or f(8); note($a); $a && f(9); $a || (f(1) && f(2)); f(0) || f('') || f(3);",
+    ),
+    php(
         "sides that change places",
         "<?php\nfunction f($x) { note($x); return $x; } class A { public ?A $n = null; public $v = 1; const C = 2; const D = null; } $a = new A; $l = ['x' => 1, 'n' => null]; $u = null; $w = 3;\nnote($l['x'] ?? $w, $l['n'] ?? $w, $l['no'] ?? $w, $none ?? $w, $w ?? $none, $none ?? $u, $u ?? $none, $a->n?->v ?? $a->v, $a->v ?? $a->n?->v, $a->gone->v ?? A::C, $l['x'] ?? A::D, A::C ?? f(1), f(null) ?? f(2), f(3) ?? f(4));\nnote($l['n'] ?? $l['no'] ?? $w, $l['x'] ?? $u ?? $w, $l['x'] ?? $w ?? 9, ($l['n'] ?? $w) ?? $l['x'], $l['no'] ?? ($l['x'] ?? $w), $u ?? $q = f(5), $q, $u ?? ($w ? null : 1), $w > 2 ? $u ?? $w : 0); function g() { yield 0; return $none ?? yield 1; } note(iterator_to_array(g(), false)); $f = fn () => $a->n ?? $w; note($f()); foreach ($u ?? $l as $k => $i) { note($k); }",
     ),
