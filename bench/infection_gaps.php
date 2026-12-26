@@ -30,6 +30,9 @@ use Infection\TestFramework\Tracing\Trace\LineRangeCalculator;
 use Infection\TestFramework\Tracing\Trace\Trace;
 use Infection\TestFramework\Tracing\Tracer;
 use PhpParser\Error;
+use PhpParser\NodeTraverser;
+use PhpParser\NodeVisitor\CloningVisitor;
+use PhpParser\NodeVisitorAbstract;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Expr\BinaryOp;
@@ -289,7 +292,7 @@ final class Canonical
             $node instanceof BinaryOp\Coalesce && self::isConstant($node->left, 'null') => self::expression($node->right),
             $node instanceof Expr\Ternary => self::chosen($node),
             $node instanceof Expr\Match_ => self::matched($node),
-            $node instanceof Expr\UnaryMinus, $node instanceof BinaryOp\Plus, $node instanceof BinaryOp\Minus => self::number($node),
+            $node instanceof Expr\UnaryMinus, $node instanceof Expr\UnaryPlus, $node instanceof BinaryOp\Plus, $node instanceof BinaryOp\Minus => self::number($node),
             $node instanceof Expr\Closure => self::parts(self::closed($node)),
             $node instanceof Expr\FuncCall && $node->name instanceof Node\Name => 'call(' . self::global($node->name) . ',' . self::list($node->args) . ')',
             $node instanceof Expr\ConstFetch => 'constant(' . self::global($node->name) . ')',
@@ -336,14 +339,24 @@ final class Canonical
         if ($node->if === null) {
             return 'or-else(' . self::expression($node->cond) . ',' . self::expression($node->else) . ')';
         }
-        $else = self::expression($node->else);
-        $if = self::expression($node->if);
-        if (self::expression($node->cond) === "Expr_BinaryOp_Greater(call(count,Arg({$else})),int(1))"
+        // `!a ? b : c` is `a ? c : b`.
+        [$test, $if, $else] = [$node->cond, $node->if, $node->else];
+        while ($positive = match (true) {
+            $test instanceof Expr\BooleanNot => $test->expr,
+            $test instanceof BinaryOp\NotIdentical => new BinaryOp\Identical($test->left, $test->right),
+            $test instanceof BinaryOp\NotEqual => new BinaryOp\Equal($test->left, $test->right),
+            default => null,
+        }) {
+            [$test, $if, $else] = [$positive, $else, $if];
+        }
+        $else = self::expression($else);
+        $if = self::expression($if);
+        if (self::expression($test) === "Expr_BinaryOp_Greater(call(count,Arg({$else})),int(1))"
             && $if === "call(array_slice,Arg({$else}),Arg(int(0)),Arg(int(1)),Arg(constant(true)))") {
             return $if;
         }
 
-        return 'choose(' . self::truth($node->cond) . ",{$if},{$else})";
+        return 'choose(' . self::truth($test) . ",{$if},{$else})";
     }
 
     /** Chaos writes `\NAN`, which equals nothing, for a condition that is never chosen, or `false`
@@ -387,6 +400,9 @@ final class Canonical
             $value = self::value($node->expr);
 
             return $value === null ? null : -$value;
+        }
+        if ($node instanceof Expr\UnaryPlus) {
+            return self::value($node->expr);
         }
         if (!$node instanceof BinaryOp\Plus && !$node instanceof BinaryOp\Minus) {
             return null;
@@ -703,7 +719,19 @@ function infection_changes(string $path): array
     );
     $mutators = (new MutatorFactory())->create((new MutatorResolver())->resolve(['@default' => true]), false);
 
-    return iterator_to_array($generator->generate(new SplFileInfo($path), false, $mutators), false);
+    // A comment that keeps Infection from some code is taken out of a copy, with its length kept.
+    $source = file_get_contents($path);
+    if (!str_contains($source, IGNORE)) {
+        return iterator_to_array($generator->generate(new SplFileInfo($path), false, $mutators), false);
+    }
+    $copy = tempnam(sys_get_temp_dir(), 'gaps');
+    try {
+        file_put_contents($copy, str_replace(IGNORE, strtr(IGNORE, '-', '_'), $source));
+
+        return iterator_to_array($generator->generate(new SplFileInfo($copy), false, $mutators), false);
+    } finally {
+        unlink($copy);
+    }
 }
 
 /** Whether PHP itself takes the program. The parser says nothing of what only the compiler refuses. */
@@ -725,18 +753,14 @@ function compiles(File $file, Node $node, Node|array|null $replacement): bool
 
 // --- What Chaos does otherwise on purpose --------------------------------------------------
 
+const IGNORE = '@infection-ignore-all';
 const EFFECTS = [
     Expr\Assign::class, Expr\AssignRef::class, Expr\AssignOp::class, Expr\PreInc::class, Expr\PreDec::class,
     Expr\PostInc::class, Expr\PostDec::class, Expr\Include_::class, Expr\Eval_::class, Expr\Exit_::class,
     Expr\Yield_::class, Expr\YieldFrom::class, Expr\Throw_::class, Expr\New_::class, Expr\Print_::class,
     Expr\ShellExec::class, Expr\MethodCall::class, Expr\NullsafeMethodCall::class, Expr\StaticCall::class,
+    Expr\FuncCall::class,
 ];
-// Functions of PHP that only give something back.
-const CALM = '/^(is_\w+|str\w*|mb_(str|substr|check)\w*|substr\w*|array_\w+|ctype_\w+|count|in_array|l?trim|rtrim'
-    . '|implode|explode|min|max|abs|round|floor|ceil|intdiv|intval|floatval|boolval|preg_(match|quote|grep|split|replace)\w*'
-    . '|file_exists|function_exists|method_exists|property_exists|get_(object_vars|debug_type|class)|gettype|sprintf'
-    . '|json_encode|ucfirst|lcfirst|ucwords|ord|chr|bin2hex|hash|hash_equals|md5|basename|dirname|range|iterator_count)$/';
-
 /** Whether working this out can do more than give a value. Then a change that no longer does it
  * can be noticed where another change of the same place is not. */
 function has_effect(Node $node): bool
@@ -744,19 +768,6 @@ function has_effect(Node $node): bool
     foreach (EFFECTS as $class) {
         if ($node instanceof $class) {
             return true;
-        }
-    }
-    if ($node instanceof Expr\FuncCall) {
-        $name = $node->name instanceof Node\Name ? strtolower($node->name->getLast()) : '';
-        if (!preg_match(CALM, $name) || !function_exists($name)) {
-            return true;
-        }
-        $parameters = (new ReflectionFunction($name))->getParameters();
-        foreach (array_keys($node->args) as $at) {
-            $parameter = $parameters[min($at, count($parameters) - 1)] ?? null;
-            if ($parameter?->isPassedByReference() && !$parameter->canBePassedByValue()) {
-                return true;
-            }
         }
     }
     foreach ($node->getSubNodeNames() as $name) {
@@ -802,32 +813,19 @@ function exception(File $file, Part $part, Mutation $mutation, Node $node, array
 {
     $always = static fn (Expr $test, string $outcome): bool => is_made_always($file, $part, $test, $outcome);
     $made = static fn (Node $at, Node|array|null $new): bool => isset($part->made[$file->replaced($part, $at, $new)]);
-    $turned = 'a test that is turned around, which Chaos makes always true and always false';
+    $new = $mutation->getMutatedNode()->unwrap();
+    if ($new instanceof Expr\Ternary && $node instanceof Expr\Ternary && $node->if !== null) {
+        // The two values swapped are the test turned around.
+        $new = new Expr\Ternary(new Expr\BooleanNot($node->cond), $node->if, $node->else);
+    }
+    $opposite = with_opposite_order($new);
+    if ($opposite !== null && $made($node, $opposite)) {
+        return 'a comparison that is turned around, for which Chaos has the opposite sign';
+    }
     switch ($mutation->getMutatorName()) {
-        case 'IfNegation':
-        case 'ElseIfNegation':
-            if ($node->cond instanceof BinaryOp && ($opposite = opposite_order($node->cond)) && $made($node->cond, $opposite)) {
-                return 'a comparison that is turned around, for which Chaos has the opposite sign';
-            }
-
-            return $always($node->cond, 'true') && $always($node->cond, 'false') ? $turned : null;
-        case 'Ternary':
-            if ($node->if === null) {
-                return $made($node, $node->cond) ? 'the sides of `?:` swapped, which Chaos makes the left side' : null;
-            }
-
-            return $always($node->cond, 'true') && $always($node->cond, 'false') ? $turned : null;
-        case 'InstanceOf_':
-            return $always($node, 'true') && $always($node, 'false') ? $turned : null;
-        // Where `a && b` is true, no side can be false: with sides turned around it is false there.
-        case 'LogicalAndNegation':
-        case 'LogicalAndAllSubExprNegation':
-        case 'LogicalAndSingleSubExprNegation':
-            return $always($node, 'false') ? 'sides of `&&` turned around, which Chaos makes always false' : null;
-        case 'LogicalOrNegation':
-        case 'LogicalOrAllSubExprNegation':
-        case 'LogicalOrSingleSubExprNegation':
-            return $always($node, 'true') ? 'sides of `||` turned around, which Chaos makes always true' : null;
+        case 'While_':
+        case 'DoWhile':
+            return $always($node->cond, 'false') ? 'the test of a loop left out, which Chaos makes always false' : null;
         case 'Coalesce':
             return is_never_null($node->right) && $made($node, $node->right)
                 ? 'the sides of `??` swapped, which Chaos makes the right side' : null;
@@ -844,15 +842,22 @@ function exception(File $file, Part $part, Mutation $mutation, Node $node, array
             $start = $node->expr->getStartFilePos();
             $end = $node->expr->getEndFilePos() + 1;
             foreach ($listing['mutants'] as $each) {
-                if ([$each['mutator'], $each['start'], $each['end']] === ['return', $start, $end] && must_return($file, $node)) {
+                $changesIt = in_array($each['mutator'], ['return', 'number', 'boolean'], true) && [$each['start'], $each['end']] === [$start, $end];
+                if ($changesIt && must_return($file, $node)) {
                     return 'the last `return` removed, for which PHP throws an error, and Chaos changes its value';
                 }
             }
 
             return null;
+        case 'MatchArmRemoval':
+            $gone = removed_condition($node, $mutation->getMutatedNode()->unwrap());
+
+            return $gone !== null && $always($gone, 'false')
+                ? 'a condition of `match (true)` removed, which Chaos makes always false' : null;
         case 'Throw_':
             // An exception that is made and not thrown. Making it does nothing that shows.
             $isCalm = $node->expr instanceof Expr\New_ && $node->expr->class instanceof Node\Name
+                && is_of_php($node->expr->class)
                 && !array_filter($node->expr->args, has_effect(...));
 
             return $isCalm && $made($file->around($node), []) ? 'a `throw` left out, with which Chaos leaves out what it throws' : null;
@@ -875,6 +880,14 @@ function exception(File $file, Part $part, Mutation $mutation, Node $node, array
     }
 }
 
+/** Whether PHP itself makes the objects of this class, so that nothing of a project runs. */
+function is_of_php(Node\Name $name): bool
+{
+    $class = ($name->getAttribute('resolvedName') ?? $name)->toString();
+
+    return class_exists($class) && ((new ReflectionClass($class))->getConstructor()?->isInternal() ?? true);
+}
+
 /** Whether the function around cannot come to its end without a `return`. */
 function must_return(File $file, Node $node): bool
 {
@@ -889,6 +902,23 @@ function must_return(File $file, Node $node): bool
     $name = $type instanceof Node\Name || $type instanceof Node\Identifier ? strtolower($type instanceof Node\Name ? $type->getLast() : $type->name) : '';
 
     return $type !== null && !in_array($name, ['void', 'never', 'generator', 'iterator', 'traversable', 'iterable'], true);
+}
+
+/** The condition of `match (true)` that is not there any more. */
+function removed_condition(Expr\Match_ $before, Expr\Match_ $after): ?Expr
+{
+    if (!$before->cond instanceof Expr\ConstFetch || $before->cond->name->toLowerString() !== 'true') {
+        return null;
+    }
+    $all = static fn (Expr\Match_ $node): array => array_merge(...array_map(static fn (Node\MatchArm $arm): array => $arm->conds ?? [], $node->arms));
+    $left = $all($after);
+    foreach ($all($before) as $condition) {
+        if (!in_array($condition, $left, true)) {
+            return $condition;
+        }
+    }
+
+    return null;
 }
 
 function removed_catch(Stmt\TryCatch $before, Stmt\TryCatch $after): int
@@ -921,17 +951,35 @@ function is_caught_later(Stmt\TryCatch $node, int $at): bool
     return false;
 }
 
-/** `a > b` for `a <= b`. They only differ for what has no order, such as NAN. */
-function opposite_order(BinaryOp $node): ?BinaryOp
+/** The same with `a <= b` for each `!(a > b)`, or null when it has none. They only differ for what
+ * has no order, such as NAN. */
+function with_opposite_order(Node|array|int $node): ?Node
 {
-    $opposite = [
-        BinaryOp\Greater::class => BinaryOp\SmallerOrEqual::class,
-        BinaryOp\SmallerOrEqual::class => BinaryOp\Greater::class,
-        BinaryOp\Smaller::class => BinaryOp\GreaterOrEqual::class,
-        BinaryOp\GreaterOrEqual::class => BinaryOp\Smaller::class,
-    ][$node::class] ?? null;
+    if (!$node instanceof Node) {
+        return null;
+    }
+    $visitor = new class extends NodeVisitorAbstract {
+        public bool $found = false;
 
-    return $opposite === null ? null : new $opposite($node->left, $node->right);
+        public function leaveNode(Node $node): ?Node
+        {
+            $class = $node instanceof Expr\BooleanNot ? [
+                BinaryOp\Greater::class => BinaryOp\SmallerOrEqual::class,
+                BinaryOp\SmallerOrEqual::class => BinaryOp\Greater::class,
+                BinaryOp\Smaller::class => BinaryOp\GreaterOrEqual::class,
+                BinaryOp\GreaterOrEqual::class => BinaryOp\Smaller::class,
+            ][$node->expr::class] ?? null : null;
+            if ($class === null) {
+                return null;
+            }
+            $this->found = true;
+
+            return new $class($node->expr->left, $node->expr->right);
+        }
+    };
+    [$changed] = (new NodeTraverser(new CloningVisitor(), $visitor))->traverse([$node]);
+
+    return $visitor->found ? $changed : null;
 }
 
 /** What Chaos says itself that it does not do here. */

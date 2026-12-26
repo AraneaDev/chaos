@@ -82,6 +82,7 @@ class Gaps(unittest.TestCase):
             ("switch ($a) { case $c: case $b: f($a); }", ("$c", "!($a)"), ("$b", "!($a)"), ("f($a);", ";")),
             ("try { $a; } finally { f($b); }", ("finally { f($b); }", "{ f($b); }", "branch"), ("{ f($b); }", "{}"), ("f($b);", ";")),
             ("$x = $a ?? null;", ("$a ?? null", "$a")),
+            ("<?php class T { private function f() { return -2; } }", ("-2", "+2"), ("-2", "-3"), ("-2", "-1"), ("return -2;", ";")),
             ("foreach ($a as $b) {}", ("$a", "[]")),
         ]:
             self.assertEqual(self.missing(source, *made), [], source)
@@ -94,6 +95,13 @@ class Gaps(unittest.TestCase):
         first = change(whole(source), "catch (A $e)", "throw $e;", "exception", replacement="catch (A $e) { throw")
         self.assertEqual(self.missing(source, first, last), ["CatchBlockRemoval"])
 
+    def test_a_condition_of_a_match_that_still_runs(self):
+        source = "$x = match (true) { $a->b() => $c, default => $d };"
+        for written, missing in [("[$a->b(), false][1]", []), ("[$a->c(), false][1]", ["MatchArmRemoval"])]:
+            made = change(whole(source), "$a->b()", written, "match")
+            other = change(whole(source), "$d", "throw new \\UnhandledMatchError()", "match")
+            self.assertEqual([m for m in self.missing(source, made, other) if m == "MatchArmRemoval"], missing)
+
     def test_other_programs_are_not_the_same(self):
         for source, *made in [
             ("$x = $a + $b; $y = $a + $b;", ("$a + $b", "$a - $b")),
@@ -102,50 +110,68 @@ class Gaps(unittest.TestCase):
         ]:
             self.assertEqual(len(self.missing(source, *made)), 1, source)
 
-    def test_a_test_that_is_turned_around_is_excused_by_both_outcomes(self):
-        both = [("$a", "true"), ("$a", "false")]
-        source = "if ($a) { $b; }"
-        self.assertEqual(self.excused(source, *both), ["a test that is turned around, which Chaos makes always true and always false"])
-        self.assertEqual(self.missing(source, *both), [])
-        for one in both:
-            self.assertEqual(self.missing(source, one), ["IfNegation"])
+    def test_a_test_that_is_turned_around_is_only_there_when_it_is_made(self):
+        # In a loop each constant can be noticed where this is not.
+        for source, test, missing in [
+            ("if ($a) { $b; }", "$a", "IfNegation"),
+            ("if ($a) { $b; } elseif ($c) { $b; }", "$c", "ElseIfNegation"),
+            ("$x = $a ? $b : $c;", "$a", "Ternary"),
+            ("$x = $a instanceof B;", "$a instanceof B", "InstanceOf_"),
+        ]:
+            constants = [(test, "true"), (test, "false")]
+            self.assertIn(missing, self.missing(source, *constants), source)
+            self.assertNotIn(missing, self.missing(source, *constants, (test, f"!({test})")), source)
 
-    def test_a_test_that_does_something_must_still_do_it(self):
-        for test in ("f($b)", "$b->c()", "A::b()", "preg_match($b, $c, $d)", "strlen(f($b))"):
-            source = f"if ({test}) {{ $b; }}"
-            both = [change(whole(source), test, value, "condition") for value in ("true", "false")]
-            self.assertIn("IfNegation", self.missing(source, *both), test)
-            both = [change(whole(source), test, f"[{test}, {value}][1]", "condition") for value in ("true", "false")]
-            self.assertNotIn("IfNegation", self.missing(source, *both), test)
-        for test in ("strlen($b)", "$b->c", "isset($b[1])", "preg_match($b, $c)", "\\is_int($b)"):
-            source = f"if ({test}) {{ $b; }}"
-            both = [change(whole(source), test, value, "condition") for value in ("true", "false")]
-            self.assertNotIn("IfNegation", self.missing(source, *both), test)
-
-    def test_sides_that_are_turned_around_need_the_outcome_that_fits(self):
-        for sign, fits, other in (("&&", "false", "true"), ("||", "true", "false")):
+    def test_sides_that_are_turned_around(self):
+        for sign, name in (("&&", "LogicalAnd"), ("||", "LogicalOr")):
             source = f"$x = $a {sign} $b;"
-            swapped = (f"$a {sign} $b", f"$a {'||' if sign == '&&' else '&&'} $b")
-            self.assertEqual(self.missing(source, swapped, (f"$a {sign} $b", fits)), [], sign)
-            self.assertEqual(len(self.missing(source, swapped, (f"$a {sign} $b", other))), 4, sign)
+            whole_test = f"$a {sign} $b"
+            made = [
+                (whole_test, f"$a {'||' if sign == '&&' else '&&'} $b"), (whole_test, "true"), (whole_test, "false"),
+                (whole_test, f"!({whole_test})"), (whole_test, f"!$a {sign} !$b"), ("$a", "!$a"), ("$b", "!$b"),
+            ]  # fmt: skip
+            self.assertEqual(self.missing(source, *made), [], sign)
+            kinds = [f"{name}{kind}Negation" for kind in ("", "AllSubExpr", "SingleSubExpr", "SingleSubExpr")]
+            for at, kind in enumerate(kinds):
+                left = [each for index, each in enumerate(made) if index != at + 3]
+                self.assertEqual(self.missing(source, *left), [kind], sign)
+
+    def test_a_loop_must_still_do_what_its_test_does(self):
+        for source, name in (("while (f($b)) { $b; }", "While_"), ("do { $b; } while (f($b));", "DoWhile")):
+            self.assertIn(name, self.missing(source, ("f($b)", "[g($b), false][1]")))
+            self.assertNotIn(name, self.missing(source, ("f($b)", "[f($b), false][1]")))
+            self.assertNotIn(name, self.missing(source, ("f($b)", "false")))
+
+    def test_a_comment_that_keeps_infection_out_does_nothing(self):
+        source = "<?php class T { /** @infection-ignore-all */ private function f() { return $a + $b; } }"
+        self.assertIn("Plus", self.missing(source))
 
     def test_swapped_sides(self):
         self.assertEqual(self.missing("$x = $a ?? 1;", ("$a ?? 1", "1"), ("1", "2"), ("1", "0")), [])
         self.assertEqual(self.missing("$x = $a ?? $b;", ("$a ?? $b", "$b")), ["Coalesce"])
-        self.assertEqual(self.missing("$x = $a ?: $b;", ("$a ?: $b", "$a")), [])
-        self.assertEqual(self.missing("$x = $a ?: $b;", ("$a ?: $b", "$b")), ["Ternary"])
-        self.assertEqual(self.missing("$x = $a ? $b : $c;", ("$a", "true"), ("$a", "false")), [])
+        sides = [("$a ?: $b", "$a"), ("$a ?: $b", "$b")]
+        self.assertEqual(self.missing("$x = $a ?: $b;", *sides), ["Ternary"])
+        self.assertEqual(self.missing("$x = $a ?: $b;", ("$a ?: $b", "$a ? $b : $a")), [])
 
     def test_an_order_that_is_turned_around(self):
         source = "if ($a > $b) { $c; }"
         self.assertEqual(self.missing(source, ("$a > $b", "$a <= $b"), ("$a > $b", "$a >= $b")), [])
         self.assertEqual(self.missing(source, ("$a > $b", "$a < $b"), ("$a > $b", "$a <= $b")), ["GreaterThan"])
+        both = "$a > $b && $c"
+        made = [(both, f"!({both})"), ("$c", "!$c")]
+        found = [name for name in self.missing(f"$x = {both};", *made) if "Negation" in name]
+        self.assertEqual(found, ["LogicalAndAllSubExprNegation"])
+        found = [name for name in self.missing(f"$x = {both};", *made, (both, "$a <= $b && !$c")) if "Negation" in name]
+        self.assertEqual(found, [])
+        source = "$x = $a > $b ? $c : $d;"
+        self.assertNotIn("Ternary", self.missing(source, ("$a > $b", "$a <= $b")))
+        self.assertIn("Ternary", self.missing(source, ("$a > $b", "$a < $b")))
 
     def test_a_last_return_is_only_excused_where_nothing_runs_after_it(self):
         made = ("g($a)", "[g($a), null][1]")
         self.assertEqual(self.missing("<?php class T { private function f($a) { return g($a); } }", made), [])
         source = "<?php class T { private function f($a) { if ($a) { return g($a); } h(); } }"
-        made = [made, ("h();", ";"), change(source, "$a", "true", nth=1), change(source, "$a", "false", nth=1)]
+        made = [made, ("h();", ";"), change(source, "$a", "true", nth=1), change(source, "$a", "!$a", nth=1)]
         self.assertEqual(self.missing(source, *made), ["ReturnRemoval"])
 
     def test_a_last_return_of_a_declared_type_is_excused_by_a_change_of_its_value(self):
@@ -220,7 +246,7 @@ class Texts(unittest.TestCase):
     def test_every_exception_is_explained(self):
         with open(infection_gaps.HELPER) as opened:
             helper = opened.read()
-        body = helper[helper.index("function exception(") : helper.index("function opposite_order(")]
+        body = helper[helper.index("function exception(") : helper.index("function is_of_php(")]
         reasons = re.findall(r"'((?:a|the|sides) [^'\n]+)'", body)
         self.assertGreater(len(reasons), 4)
         about = " ".join(infection_gaps.__doc__.split())

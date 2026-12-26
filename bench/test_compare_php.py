@@ -46,8 +46,11 @@ class Reading(unittest.TestCase):
             (source.replace(" c,\n", " c,\n x\n"), (5, 5)),
             (source.replace("match", "x"), (2, 2)),
             (source, None),
+            (source.replace(" b,", "\n b,\n\n"), None),
         ]:
             self.assertEqual(compare.changed_lines(source, after), lines, after)
+        apart = "match {\n\n b,\n\n c,\n\n d\n}\n"
+        self.assertEqual(compare.changed_lines(apart, "match {\n b,\n d\n}\n"), (5, 5))
         each = entry(2, "MatchArmRemoval")
         each["mutator"].update(originalSourceCode=source, mutatedSourceCode=source.replace(" c,\n", ""))
         [found] = compare.infection_mutants({"escaped": [each]})

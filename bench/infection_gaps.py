@@ -4,7 +4,8 @@
 
 Nothing is tested: both tools only list their changes. Those of Infection come from its own
 generator, version 0.35.8, with its default mutators. The config of a project is not read, so
-what it leaves out counts here, and so does what no test reaches. Infection is taken from the
+what it leaves out counts here, and so does what no test reaches or `@infection-ignore-all` in
+the source keeps out. Infection is taken from the
 `vendor` folder of the project of the file, or from the one that `--vendor` names. It is never
 installed. As in a run of Infection the classes of the file are loaded, through Composer or else
 from the file itself, so only compare code that you trust.
@@ -16,16 +17,10 @@ unless it changes nothing, does not compile, or is one of these:
 
 - An exception. Each holds only where Chaos has a change of the same place that no test catches
   either when none catches that of Infection, so that a weak spot is found all the same.
-  "a test that is turned around, which Chaos makes always true and always false": what a test
-  sees of either outcome, it also sees when both are turned around. When working out the test
-  does something, such as a call of a method, Chaos must still do that: `[f(), true][1]`.
-  "sides of `&&` turned around, which Chaos makes always false" and "sides of `||` turned
-  around, which Chaos makes always true": where `$a && $b` is true, both sides are, and with
-  one, all or the whole turned around it is false there. The same condition holds.
   "a comparison that is turned around, for which Chaos has the opposite sign": `!($a > $b)` and
   `$a <= $b` only differ for what has no order, such as NAN.
-  "the sides of `?:` swapped, which Chaos makes the left side": that differs from the code only
-  where the left side counts as false, and there both give it.
+  "the test of a loop left out, which Chaos makes always false": Chaos still works it out once,
+  as in `[f(), false][1]`, so it does no less than the change of Infection leaves.
   "the sides of `??` swapped, which Chaos makes the right side": only where the right side is
   never null, since then both give it whenever the left side is there.
   "the last `return` removed, which Chaos makes null while the call in it stays": without it
@@ -33,8 +28,10 @@ unless it changes nothing, does not compile, or is one of these:
   "the last `return` removed, for which PHP throws an error, and Chaos changes its value": of a
   function with a declared type. Each test that comes there sees the error, unless something in
   between catches it, and Chaos tells of the place by the value.
+  "a condition of `match (true)` removed, which Chaos makes always false": it is never chosen
+  either way, and Chaos still works it out.
   "a `throw` left out, with which Chaos leaves out what it throws": Infection still makes the
-  exception. Only where no part of making it can do something else.
+  exception. Only where that does nothing else: no call in it, and the constructor is one of PHP.
   "a `catch` removed, for which Chaos throws again what no later one catches": only where the
   classes are known and no object is of both.
   "a `protected` method that nothing outside of its class can use": in a final class without a

@@ -28,6 +28,9 @@ At the end the survivors of Infection are counted for each of its mutators, with
 a line where Chaos has one too. A line where only the visibility of a method survived is no miss:
 Chaos skips and counts those on purpose.
 
+What `@infection-ignore-all` in the source keeps from Infection is changed all the same, and how
+many mutants count as caught because PHP itself stopped is told.
+
 The exit code is 0 when the result counts, 2 when it does not and 1 when nothing could run. That
 some mutants of Chaos are not measured is told with the reasons, and the result still counts.
 """
@@ -67,6 +70,8 @@ VERDICTS = {
 }
 # These change a part of what starts further up, where Chaos names the line of the part itself.
 PARTS = ("MatchArmRemoval", "SharedCaseRemoval", "CatchBlockRemoval", "UnwrapFinally")
+# A comment with this keeps Infection from a class, a method or a statement.
+IGNORE = "@infection-ignore-all"
 VISIBILITY = ("PublicVisibility", "ProtectedVisibility")
 
 
@@ -117,8 +122,11 @@ def diff_sides(diff):
 
 
 def changed_lines(before, after):
-    """The first and the last line of a source that a change is on, or None."""
-    before, after = before.splitlines(), after.splitlines()
+    """The first and the last line of a source that a change is on, or None. Empty lines do not
+    count: Infection writes a `match` that lost an arm without those that were in it."""
+    numbered = [(at, line) for at, line in enumerate(before.splitlines(), 1) if line.strip()]
+    before = [line for _, line in numbered]
+    after = [line for line in after.splitlines() if line.strip()]
     same = 0
     while same < min(len(before), len(after)) and before[same] == after[same]:
         same += 1
@@ -128,7 +136,7 @@ def changed_lines(before, after):
     while end < min(len(before), len(after)) - same and before[-1 - end] == after[-1 - end]:
         end += 1
     first = min(same + 1, len(before))
-    return first, max(first, len(before) - end)
+    return numbered[first - 1][0], numbered[max(first, len(before) - end) - 1][0]
 
 
 def infection_mutants(report):
@@ -215,6 +223,9 @@ def add_mutators(result):
         lines = f", not on {', '.join(map(str, counts['lines']))}" if counts["lines"] else ""
         notes.append(f"  {name}: {counts['survived']}, {counts['also']} too{lines}")
     missed = ", ".join(map(str, result["missed_lines"])) or "none"
+    errors = result["infection"]["middle"].get("errored")
+    if errors:
+        notes += ["", f"Infection counts {errors} mutants as caught because PHP stopped with an error, or was stopped"]
     result["notes"] = [*notes, "", f"Lines that Chaos misses, without those of a visibility alone: {missed}"]
 
 
@@ -279,8 +290,16 @@ class Copies:
         other.configure_chaos(self)
         self.infection = new_copy(args, work, "r")
         self.report = os.path.join(work, "infection.json")
+        self.heed_all(os.path.join(self.infection, args.file))
         config = infection_config(args.file, self.report, args.timeout)
         shared.write_file(work, os.path.join(self.infection, CONFIG), json.dumps(config, indent=1))
+
+    def heed_all(self, path):
+        """Lets Infection change what a comment in the source keeps from it."""
+        with open(path, encoding="utf-8", newline="") as opened:
+            source = opened.read()
+        if IGNORE in source:
+            shared.write_file(self.infection, path, source.replace(IGNORE, IGNORE.replace("-", "_")))
 
 
 # --- One run of each tool -------------------------------------------------------------------
@@ -313,6 +332,7 @@ def run_infection(args, copies):
     with open(copies.report) as opened:
         report = json.load(opened)
     run["mutants"] = infection_mutants(report)
+    run["errored"] = len(report.get("errored", []))
     run["counts"] = other.stryker_counts(run["mutants"])
     run["problems"] += infection_problems(report, run["mutants"])
     return run
