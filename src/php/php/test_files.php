@@ -24,6 +24,7 @@ declare(strict_types=1);
     }
     $suites = [];
     $wanted = [];
+    $excluded = [];
     if ($config !== '') {
         $loader = new ReflectionClass(PHPUnit\TextUI\XmlConfiguration\Loader::class);
         // Later releases tell it where its warnings go.
@@ -42,12 +43,28 @@ declare(strict_types=1);
         }
         $wanted = $settings->hasDefaultTestSuite() ? explode(',', $settings->defaultTestSuite()) : [];
         $suites = $loaded->testSuite();
+        foreach ($loaded->groups()->exclude()->asArray() as $group) {
+            $excluded[] = $group->name();
+        }
     }
     $fits = static fn (object $entry): bool => version_compare(
         PHP_VERSION,
         $entry->phpVersion(),
         $entry->phpVersionOperator()->asString(),
     );
+    // All tests of an entry are in its groups, and by its path alone a file has none of them. The
+    // first entry with a file counts.
+    $seen = [];
+    $add = static function (object $entry, array $files) use (&$answer, &$seen, $excluded): void {
+        // Not in all releases of PHPUnit 12.
+        $groups = method_exists($entry, 'groups') ? $entry->groups() : [];
+        foreach ($files as $file) {
+            if (!isset($seen[$file]) && array_intersect($groups, $excluded) === []) {
+                $answer['files'][] = $file;
+            }
+            $seen[$file] = true;
+        }
+    };
     foreach ($suites as $suite) {
         $answer['suites'] = true;
         if ($wanted !== [] && !in_array($suite->name(), $wanted, true)) {
@@ -56,7 +73,7 @@ declare(strict_types=1);
         $exclude = array_map(static fn ($file) => $file->path(), $suite->exclude()->asArray());
         foreach ($suite->directories() as $directory) {
             if ($fits($directory)) {
-                array_push($answer['files'], ...$iterator->getFilesAsArray(
+                $add($directory, $iterator->getFilesAsArray(
                     $directory->path(),
                     $directory->suffix(),
                     $directory->prefix(),
@@ -66,7 +83,7 @@ declare(strict_types=1);
         }
         foreach ($suite->files() as $file) {
             if ($fits($file)) {
-                $answer['files'][] = $file->path();
+                $add($file, [$file->path()]);
             }
         }
     }

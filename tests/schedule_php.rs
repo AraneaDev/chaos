@@ -1638,6 +1638,31 @@ async fn a_whole_file_that_there_was_no_time_for_leaves_a_survivor() {
     assert!(results.partial);
 }
 
+/// The groups are those of the folder and of the file in the config, and no test names one.
+#[tokio::test]
+async fn a_file_in_a_group_that_the_project_leaves_out_is_not_run() {
+    let config = "<phpunit bootstrap=\"bootstrap.php\"><testsuites><testsuite name=\"all\">\
+                  <directory>tests/fast</directory><directory groups=\"slow\">tests/slow</directory>\
+                  <file groups=\"other,slow\">tests/OneTest.php</file>\
+                  </testsuite></testsuites>\
+                  <groups><exclude><group>slow</group></exclude></groups></phpunit>";
+    let good = class(
+        "ATest",
+        "public function testNet(): void { self::assertSame(2, Price::net(3)); }",
+    );
+    let bad = "public function testNet(): void { self::assertSame(9, Price::net(3)); }";
+    let files = [
+        ("phpunit.xml", config),
+        ("tests/fast/ATest.php", &*good),
+        ("tests/slow/BTest.php", &*class("BTest", bad)),
+        ("tests/OneTest.php", &*class("OneTest", bad)),
+    ];
+    let mut world = World::new(&files).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(world.letters(&results, NET), "K", "{results:#?}");
+    assert_eq!(results.files_used, 1);
+}
+
 /// `BTest` reaches other code of the audited file, and leaves a line for each run.
 #[tokio::test]
 async fn other_test_files_run_with_a_survivor_only_when_the_audited_file_has_statics() {
