@@ -645,6 +645,12 @@ fn the_php_test_files_are_those_that_phpunit_takes() {
             "<testsuite name=\"a\"><directory>tests</directory><exclude>tests/unit</exclude></testsuite>\
              <testsuite name=\"b\"><directory>tests/slow</directory></testsuite>",
         ),
+        // PHPUnit does not resolve the path of a file.
+        (
+            "",
+            "<testsuite name=\"a\"><directory>more/../tests/slow</directory>\
+             <file>tests/../more/OneTest.php</file></testsuite>",
+        ),
     ];
     for (attributes, suites) in configs {
         // A folder of its own for the config makes its paths something else than those of the root.
@@ -653,7 +659,7 @@ fn the_php_test_files_are_those_that_phpunit_takes() {
         let listed = project.phpunit(&["--list-test-files"]);
         let listed: BTreeSet<String> = (listed.lines())
             .filter_map(|line| line.trim().strip_prefix("- "))
-            .map(|file| project.short(&[PathBuf::from(file)]).remove(0))
+            .map(|file| project.short(&[fs::canonicalize(file).unwrap()]).remove(0))
             .collect();
         let selection = project.select("src/a.php", &Settings::default()).unwrap();
         assert!(selection.fallback);
@@ -676,6 +682,41 @@ fn the_php_test_files_are_those_that_phpunit_takes() {
         "tests/unit/deep/BTest.php",
     ];
     assert_eq!(chosen, usual);
+}
+
+/// One outside of the project, which a link leads to as well, one that `exclude` leaves out of the copy, and none at all.
+#[test]
+fn php_test_files_that_cannot_be_used_are_named() {
+    let test = php_test("ATest", "");
+    let project = PhpProject::new(&[
+        ("src/a.php", "<?php\nfunction a() { return 1; }\n"),
+        ("tests/ATest.php", &test),
+        ("old/OldTest.php", &php_test("OldTest", "")),
+    ]);
+    let away = tempfile::tempdir().unwrap();
+    let away = away.path().canonicalize().unwrap().join("AwayTest.php");
+    fs::write(&away, php_test("AwayTest", "")).unwrap();
+    std::os::unix::fs::symlink(&away, project.repo.join("tests/LinkTest.php")).unwrap();
+    let config = format!(
+        "<phpunit><testsuites><testsuite name=\"a\"><directory>tests</directory>\
+         <directory>old</directory><file>{}</file><file>gone/../GoneTest.php</file>\
+         </testsuite></testsuites></phpunit>",
+        away.display()
+    );
+    fs::write(project.repo.join("phpunit.xml"), config).unwrap();
+    let settings = Settings {
+        exclude: vec!["old".into()],
+        ..Settings::default()
+    };
+    let selection = project.select("src/a.php", &settings).unwrap();
+    assert_eq!(project.short(&selection.rings[0]), ["tests/ATest.php"]);
+    let expected: BTreeSet<PathBuf> = [
+        away,
+        project.repo.join("gone/../GoneTest.php"),
+        project.repo.join("old/OldTest.php"),
+    ]
+    .into();
+    assert_eq!(BTreeSet::from_iter(selection.unusable), expected);
 }
 
 #[test]

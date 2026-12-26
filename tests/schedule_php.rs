@@ -605,6 +605,30 @@ async fn the_next_ring_runs_when_only_an_unreliable_test_has_reached_a_mutant() 
     killed_by(world.outcome(&results, NET, PLUS), "Tests\\BTest::testShop");
 }
 
+/// PHPUnit runs this one, but it is not in the copy.
+#[tokio::test]
+async fn a_test_file_that_cannot_be_used_is_told() {
+    let config = php::config("", "").replace(
+        "</testsuite>",
+        "<file>../away/AwayTest.php</file></testsuite>",
+    );
+    let away = class(
+        "AwayTest",
+        "public function testNet(): void { self::assertSame(2, Price::net(3)); }",
+    );
+    let files = [("phpunit.xml", &*config), ("../away/AwayTest.php", &*away)];
+    let mut world = World::with(USUAL, &files).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(letter(world.outcome(&results, NET, PLUS)), 'S');
+    let [note] = &world.notes[..] else {
+        panic!("{:?}", world.notes)
+    };
+    assert!(
+        note.contains("1 test file") && note.contains("away/AwayTest.php"),
+        "{note}"
+    );
+}
+
 /// `testB` alone does not see what the mutant does to `testA`.
 #[tokio::test]
 async fn tests_can_notice_a_mutant_together() {

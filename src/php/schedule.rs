@@ -38,6 +38,7 @@ use first_run::{Seen, first_run, try_rest};
 use known::{Defect, Known, Said, Tests};
 use lane::{Lane, Ran};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -103,6 +104,7 @@ pub async fn test_mutants(
     };
     let more: OnceLock<Vec<Sandbox>> = OnceLock::new();
     let tally = Mutex::new(Tally::new(ctx.mutants.len(), progress));
+    notes.extend(unusable_note(&ctx.selection.unusable, &ctx.project.root));
     let results = {
         let testing = audit(&work, &more, &tally, notes);
         tokio::select! {
@@ -117,6 +119,36 @@ pub async fn test_mutants(
         return Err(Failure::Cancelled);
     }
     results
+}
+
+/// How many test files the note names.
+const NAMED: usize = 3;
+
+/// Tells which test files PHPUnit runs in the project and not here.
+fn unusable_note(files: &[PathBuf], root: &Path) -> Option<String> {
+    let names = files.iter().take(NAMED);
+    let names = names.map(|file| {
+        file.strip_prefix(root)
+            .unwrap_or(file)
+            .display()
+            .to_string()
+    });
+    let names = names.collect::<Vec<_>>().join(", ");
+    let word = match files.len() {
+        0 => return None,
+        1 => "file",
+        _ => "files",
+    };
+    let more = match files.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Some(format!(
+        "PHPUnit also takes {} test {word} that Chaos cannot use, such as one outside of the project \
+         or one that `exclude` names: {names}{more}. A change that only such a test notices counts \
+         as missed.",
+        files.len()
+    ))
 }
 
 async fn audit<'a, P: Fn(Progress)>(
@@ -659,7 +691,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 Said::Defect(defect) => {
                     Together::Tested(killed(&defect, defect.is_hang, tests.clone()))
                 }
-                Said::Clean(_) => Together::Clean(run.ran),
+                Said::Clean(_) => Together::Clean(Box::new(run.ran)),
                 Said::Open(reason) => Together::Open(reason),
                 Said::Nothing => Together::Tested(Tested::Unsure(reason::NO_JOB)),
             });
@@ -806,7 +838,7 @@ enum Together {
     Fails,
     /// They notice it, or nobody knows.
     Tested(Tested),
-    Clean(Ran),
+    Clean(Box<Ran>),
     Open(&'static str),
 }
 

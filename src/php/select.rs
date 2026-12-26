@@ -60,8 +60,10 @@ pub fn select_tests(
             fixed: true,
             fallback: false,
             rest: Vec::new(),
+            unusable: Vec::new(),
         });
     }
+    let mut unusable: Vec<PathBuf> = Vec::new();
     // Without test suites PHPUnit takes what it is told to, and by itself only these names.
     let mut tests: Vec<usize> = if !told.suites {
         let below = |file: &PathBuf| file.starts_with(&runner.root) && is_test(file);
@@ -69,10 +71,15 @@ pub fn select_tests(
             .filter(|&file| below(&all.files[file]))
             .collect()
     } else {
-        let files = told.files.iter();
-        files
-            .filter_map(|file| all.index.get(file).copied())
-            .collect()
+        let place = |file: &PathBuf| {
+            let found = all.index.get(file).copied();
+            found.or_else(|| all.index.get(&file.canonicalize().ok()?).copied())
+        };
+        let (found, missing) = (told.files.iter()).partition::<Vec<_>, _>(|f| place(f).is_some());
+        unusable.extend(missing.into_iter().cloned());
+        unusable.sort_unstable();
+        unusable.dedup();
+        found.into_iter().filter_map(place).collect()
     };
     tests.sort_unstable();
     tests.dedup();
@@ -83,7 +90,10 @@ pub fn select_tests(
         });
     }
     let graph = Graph::of(&all, &told);
-    Ok(graph.selection(&tests, all.index[&project.file]))
+    Ok(Selection {
+        unusable,
+        ..graph.selection(&tests, all.index[&project.file])
+    })
 }
 
 /// What the entries of the setting `tests` name.
@@ -227,6 +237,7 @@ impl<'a> Graph<'a> {
                 fixed: false,
                 fallback: true,
                 rest: Vec::new(),
+                unusable: Vec::new(),
             };
         }
         // PHPUnit may still take a file that cannot be read here, so it comes last.
@@ -239,6 +250,7 @@ impl<'a> Graph<'a> {
             fixed: false,
             fallback: false,
             rest: paths(rest),
+            unusable: Vec::new(),
         }
     }
 

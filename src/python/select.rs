@@ -43,6 +43,8 @@ pub struct Selection {
     /// them last, and only for mutants that are still unreached. Empty after a fallback,
     /// which has taken every test file already, and with the `tests` setting.
     pub rest: Vec<PathBuf>,
+    /// Test files that the runner takes and Chaos cannot run. Only known for PHP.
+    pub unusable: Vec<PathBuf>,
 }
 
 impl Selection {
@@ -76,6 +78,7 @@ pub fn select_tests(project: &Project, settings: &Settings) -> Result<Selection,
             fixed: false,
             fallback: false,
             rest: Vec::new(),
+            unusable: Vec::new(),
         });
     };
     let manifest = read_manifest(&project.root);
@@ -149,6 +152,7 @@ pub fn select_tests(project: &Project, settings: &Settings) -> Result<Selection,
             fixed: false,
             fallback: true,
             rest: Vec::new(),
+            unusable: Vec::new(),
         });
     }
     let mut rings: Vec<Vec<PathBuf>> = by_distance.into_values().collect();
@@ -171,6 +175,7 @@ pub fn select_tests(project: &Project, settings: &Settings) -> Result<Selection,
         fixed: false,
         fallback: false,
         rest,
+        unusable: Vec::new(),
     })
 }
 
@@ -209,6 +214,7 @@ fn fixed(
         fixed: true,
         fallback: false,
         rest: Vec::new(),
+        unusable: Vec::new(),
     })
 }
 

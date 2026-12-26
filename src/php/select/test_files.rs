@@ -3,7 +3,7 @@
 use crate::php::runner::Runner;
 use crate::project::{SetupError, ask_for_up_to};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -17,7 +17,8 @@ const OUTPUT_CAP: usize = 64 * 1024 * 1024;
 pub(super) struct TestFiles {
     /// The config has test suites.
     pub suites: bool,
-    /// Those of the test suites that run by default, by their real places.
+    /// Those of the test suites that run by default, by the real places of their folders. The file
+    /// itself can be a link.
     pub files: Vec<PathBuf>,
     /// The files that are loaded for every test, by Composer and as bootstrap file.
     pub before: Vec<PathBuf>,
@@ -54,5 +55,18 @@ pub(super) fn ask(runner: &Runner) -> Result<TestFiles, SetupError> {
     }
     let mut lines = answer.stdout.lines().skip_while(|line| *line != MARK);
     let json = lines.nth(1).unwrap_or("");
-    serde_json::from_str(json).map_err(|_| failed("PHP gave an unexpected answer"))
+    let mut told: TestFiles =
+        serde_json::from_str(json).map_err(|_| failed("PHP gave an unexpected answer"))?;
+    // PHPUnit puts the path of a file behind the folder of the config as it is written.
+    for file in &mut told.files {
+        if let Some(real) = in_real_folder(file) {
+            *file = real;
+        }
+    }
+    Ok(told)
+}
+
+fn in_real_folder(file: &Path) -> Option<PathBuf> {
+    let folder = file.parent()?.canonicalize().ok()?;
+    Some(folder.join(file.file_name()?))
 }
