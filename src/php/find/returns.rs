@@ -138,7 +138,8 @@ impl<'t> Finder<'t> {
     }
 
     /// Makes the changes of every `return` of a function, now that all of it is known.
-    pub(super) fn at_its_end(&mut self, running: Running<'t>) {
+    pub(super) fn at_its_end(&mut self, running: Running<'t>, body_end: usize) {
+        let must_return = !running.yields && !running.returns.is_nothing();
         let returns = if running.yields {
             Returns(None)
         } else {
@@ -154,6 +155,7 @@ impl<'t> Finder<'t> {
                 None if running.by_reference => None,
                 _ => Some(Place::Expression),
             };
+            let before = self.mutants.len();
             if let (Some(value), Some(instead)) = (value, returns.instead()) {
                 // Taking the `return` away is a change of its own where something comes after it.
                 let is_empty_text = instead == "''"
@@ -165,8 +167,20 @@ impl<'t> Finder<'t> {
                 }
             }
             // Without it the function goes on, and at its end that would be the same as `null`.
+            // With a type PHP throws an error there, which is a change where the value has none.
+            let has_other = self.mutants.len() > before
+                || value.is_some_and(|value| {
+                    let value = value.unparenthesized();
+                    matches!(value, Expression::Literal(literal) if !matches!(literal, Literal::Null(_)))
+                });
+            let is_missed = |statement: Span| {
+                let behind = &self.source[statement.end..body_end];
+                must_return
+                    && !has_other
+                    && behind.contains(|c: char| c != '}' && !c.is_whitespace())
+            };
             if let Some(statement) = statement
-                && given.goes_on
+                && (given.goes_on || is_missed(statement))
             {
                 let place = Place::Statement { statement };
                 self.emit_at(Mutator::Return, statement, ";".to_string(), place);
@@ -335,6 +349,52 @@ mod tests {
         };
         let src = "<?php\nfunction f(): string { return ''; }";
         assert_eq!(found_in(src, &strings).mutants.len(), 1);
+    }
+
+    /// Without it PHP throws an error, since the function has a type.
+    #[test]
+    fn a_last_return_without_another_value_goes_away_in_front_of_other_code() {
+        for (hint, value, gone) in [
+            ("?A", "null", true),
+            ("array", "[]", true),
+            ("A", "$b", true),
+            ("self", "new A()", true),
+            // These have another change.
+            ("?A", "$b", false),
+            ("string", "''", false),
+            ("int", "0", false),
+            ("bool", "true", false),
+        ] {
+            let there = |body: &str| {
+                let src = format!("function f(): {hint} {{ {body} }}");
+                made(&src, Return).iter().any(|m| m.ends_with(" -> ;"))
+            };
+            let last = format!("return {value};");
+            assert_eq!(
+                there(&format!("try {{ {last} }} catch (B) {{ c(); }}")),
+                gone,
+                "{hint}"
+            );
+            assert_eq!(
+                there(&format!("if ($a) {{ {last} }} else {{ c(); }}")),
+                gone,
+                "{hint}"
+            );
+            assert!(!there(&last), "{hint}");
+            assert!(
+                !there(&format!("try {{ c(); }} catch (B) {{ {last} }}")),
+                "{hint}"
+            );
+        }
+        let src = "function f(): \\Generator { try { return null; } finally { yield 1; } }";
+        assert!(made(src, Return).is_empty());
+        assert!(
+            made(
+                "function f() { if ($a) { return null; } else { c(); } }",
+                Return
+            )
+            .is_empty()
+        );
     }
 
     #[test]

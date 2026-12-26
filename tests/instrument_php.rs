@@ -305,6 +305,10 @@ const SNIPPETS: &[Snippet] = &[
         "<?php\nfunction f($x) { note($x); return $x; } class A { public ?A $n = null; public $v = 1; const C = 2; const D = null; } $a = new A; $l = ['x' => 1, 'n' => null]; $u = null; $w = 3;\nnote($l['x'] ?? $w, $l['n'] ?? $w, $l['no'] ?? $w, $none ?? $w, $w ?? $none, $none ?? $u, $u ?? $none, $a->n?->v ?? $a->v, $a->v ?? $a->n?->v, $a->gone->v ?? A::C, $l['x'] ?? A::D, A::C ?? f(1), f(null) ?? f(2), f(3) ?? f(4));\nnote($l['n'] ?? $l['no'] ?? $w, $l['x'] ?? $u ?? $w, $l['x'] ?? $w ?? 9, ($l['n'] ?? $w) ?? $l['x'], $l['no'] ?? ($l['x'] ?? $w), $u ?? $q = f(5), $q, $u ?? ($w ? null : 1), $w > 2 ? $u ?? $w : 0); function g() { yield 0; return $none ?? yield 1; } note(iterator_to_array(g(), false)); $f = fn () => $a->n ?? $w; note($f()); foreach ($u ?? $l as $k => $i) { note($k); }",
     ),
     php(
+        "a last return of a type in front of other code",
+        "<?php\nfunction a($x): ?int { try { if ($x) { return null; } else { note('b'); } return 1; } finally { note('c'); } } function b($x): array { if ($x) { return []; } else { note('d'); return [1]; } } note(b(0)); foreach ([fn () => a(1), fn () => a(0), fn () => b(1)] as $f) { try { note($f()); } catch (TypeError $e) { note($e->getMessage()); } }",
+    ),
+    php(
         "an empty text at the end",
         "<?php\nfunction a(): string { return ''; } function b($x): string { try { if ($x) { throw new Exception; } return 'b'; } catch (Exception) { return \"\"; } finally { note('f'); } } function c(): string|false { return ''; } function &d(): string { return ''; } note(a(), b(0), b(1), c(), @d());",
     ),

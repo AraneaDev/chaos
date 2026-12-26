@@ -207,10 +207,14 @@ impl<'t> Finder<'t> {
         self.around = around;
         self.goes_on = goes_on;
         if let Some(running) = self.running.pop() {
+            let body_end = match &code.body {
+                Body::Block(body) => span_of(*body).end,
+                Body::Expression(value) => span_of(*value).end,
+            };
             if let Body::Block(body) = &code.body {
                 self.function_body(body, &running);
             }
-            self.at_its_end(running);
+            self.at_its_end(running, body_end);
         }
         if named {
             self.scope.pop();
