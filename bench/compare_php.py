@@ -69,7 +69,7 @@ VERDICTS = {
     "ignored": "Ignored",
 }
 # These change a part of what starts further up, where Chaos names the line of the part itself.
-PARTS = ("MatchArmRemoval", "SharedCaseRemoval", "CatchBlockRemoval", "UnwrapFinally")
+PARTS = ("MatchArmRemoval", "SharedCaseRemoval", "CatchBlockRemoval", "UnwrapFinally", "DoWhile")
 # A comment with this keeps Infection from a class, a method or a statement.
 IGNORE = "@infection-ignore-all"
 VISIBILITY = ("PublicVisibility", "ProtectedVisibility")
@@ -139,6 +139,41 @@ def changed_lines(before, after):
     return numbered[first - 1][0], numbered[max(first, len(before) - end) - 1][0]
 
 
+def without_brackets(code):
+    """Code with nothing in its texts and brackets."""
+    code = re.sub(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*\"""", "''", code)
+    count = 1
+    while count:
+        code, count = re.subn(r"\([^()]*\)|\[[^\[\]]*\]|\{[^{}]*\}", "_", code)
+    return code
+
+
+def only_turns_the_outcome(source, line, original, replacement):
+    """Whether a change puts a `!` in front of a row of `&&` or `||` that is a statement, or in
+    front of its last side. Nothing uses the outcome, so the program stays the same."""
+    before = [each.strip() for each in source.splitlines()[: line - 1] if each.strip()]
+    if before and not before[-1].endswith((";", "{", "}", ":", "*/", "<?php")):
+        return False
+    row, code = re.fullmatch(r"(.*);", original), without_brackets(original)
+    # What a `return` or an assignment does with it is a use.
+    used = r"(return|echo|print|yield|throw|fn|static|include|require|include_once|require_once)\b"
+    joins = list(re.finditer(r"&&|\|\||\b(?:and|or)\b", code, re.I))
+    if not row or not joins or re.search(r"[;{}?]", code[:-1]) or re.match(used, code, re.I):
+        return False
+    if re.search(r"(?<![=!<>])=(?![=>])", code[: joins[0].start()]):
+        return False
+    if replacement == f"!({row[1]});":
+        return True
+    for join in re.finditer(r"&&|\|\||\b(?:and|or)\b", row[1], re.I):
+        head, last = row[1][: join.end()], row[1][join.end() :].strip()
+        is_last = without_brackets(head).count("(") == 0 and not re.search(
+            r"&&|\|\||\b(?:and|or)\b", without_brackets(last), re.I
+        )
+        if is_last and replacement in (f"{head} !{last};", f"{head} !({last});"):
+            return True
+    return False
+
+
 def infection_mutants(report):
     """Every mutant of the JSON report of Infection."""
     found = []
@@ -159,6 +194,8 @@ def infection_mutants(report):
                     "original": original,
                     "replacement": replacement,
                     "verdict": verdict,
+                    "same": of["mutatorName"].endswith("Negation")
+                    and only_turns_the_outcome(of["originalSourceCode"], line, original, replacement),
                 }
             )
     return sorted(found, key=lambda m: (m["line"], m["mutator"], m["replacement"]))
@@ -203,10 +240,11 @@ def by_mutator(infection, chaos):
 
 
 def missed_lines(infection, groups):
-    """The lines where only Infection has a survivor, without those that only have a visibility."""
+    """The lines where only Infection has a survivor, without those that only have a visibility or
+    a change that leaves the program the same."""
     kinds = collections.defaultdict(set)
     for m in infection:
-        if m["verdict"] in ("Survived", "NoCoverage"):
+        if m["verdict"] in ("Survived", "NoCoverage") and not m.get("same"):
             kinds[m["line"]].add(m["mutator"])
     return [line for line in groups["only_infection"] if kinds[line] - set(VISIBILITY)]
 
@@ -226,7 +264,7 @@ def add_mutators(result):
     errors = result["infection"]["middle"].get("errored")
     if errors:
         notes += ["", f"Infection counts {errors} mutants as caught because PHP stopped with an error, or was stopped"]
-    result["notes"] = [*notes, "", f"Lines that Chaos misses, without those of a visibility alone: {missed}"]
+    result["notes"] = [*notes, "", f"Lines that Chaos misses, without those of a visibility or an unused outcome alone: {missed}"]
 
 
 # --- The copies -----------------------------------------------------------------------------

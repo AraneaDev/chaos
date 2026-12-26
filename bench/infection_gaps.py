@@ -23,6 +23,10 @@ unless it changes nothing, does not compile, or is one of these:
   as in `[f(), false][1]`, so it does no less than the change of Infection leaves.
   "the sides of `??` swapped, which Chaos makes the right side": only where the right side is
   never null, since then both give it whenever the left side is there.
+  "a constant put first in `??`, which Chaos makes the right side": the same, unless the constant
+  is null, which it hardly ever is.
+  "the outcome turned around of a row that is a statement, which nothing uses": the whole of
+  `$a && f();` or its last side. It only counts where the rest is as before or as Chaos has it.
   "the last `return` removed, which Chaos makes null while the call in it stays": without it
   the function gives null as well, and does less.
   "the last `return` removed, for which PHP throws an error, and Chaos changes its value": of a

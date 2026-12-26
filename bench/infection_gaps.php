@@ -807,6 +807,33 @@ function is_never_null(Expr $node): bool
         || ($node instanceof Expr\ConstFetch && in_array($node->name->toLowerString(), ['true', 'false'], true));
 }
 
+function is_constant(Expr $node): bool
+{
+    return ($node instanceof Expr\ConstFetch && $node->name->toLowerString() !== 'null')
+        || ($node instanceof Expr\ClassConstFetch && $node->name instanceof Node\Identifier && !has_effect($node->class));
+}
+
+/** A row after a negation, with its last side as it was before and no `!` around the whole. In a
+ * statement neither of them shows. */
+function with_last_side_of(Expr $after, Expr $before): Expr
+{
+    $isRow = $before instanceof BinaryOp\BooleanAnd || $before instanceof BinaryOp\BooleanOr
+        || $before instanceof BinaryOp\LogicalAnd || $before instanceof BinaryOp\LogicalOr;
+    if (!$isRow) {
+        return $before;
+    }
+    while ($after instanceof Expr\BooleanNot) {
+        $after = $after->expr;
+    }
+    if ($after::class !== $before::class) {
+        return $after;
+    }
+    $again = clone $after;
+    $again->right = with_last_side_of($after->right, $before->right);
+
+    return $again;
+}
+
 /** Each of these holds only where Chaos makes a change of the same place that no test can catch
  * when none catches that of Infection. */
 function exception(File $file, Part $part, Mutation $mutation, Node $node, array $listing): ?string
@@ -822,13 +849,29 @@ function exception(File $file, Part $part, Mutation $mutation, Node $node, array
     if ($opposite !== null && $made($node, $opposite)) {
         return 'a comparison that is turned around, for which Chaos has the opposite sign';
     }
+    if ($new instanceof Expr && str_ends_with($mutation->getMutatorName(), 'Negation') && $file->around($node) instanceof Stmt\Expression) {
+        $plain = with_last_side_of($new, $node);
+        if ($made($node, $plain) || $file->replaced($part, $node, $plain) === $file->replaced($part, $node, $node)) {
+            return 'the outcome turned around of a row that is a statement, which nothing uses';
+        }
+    }
     switch ($mutation->getMutatorName()) {
+        case 'For_':
+            // Only the last of several counts.
+            $test = $node->cond[array_key_last($node->cond) ?? 0] ?? null;
+
+            return $test !== null && $always($test, 'false') ? 'the test of a loop left out, which Chaos makes always false' : null;
         case 'While_':
         case 'DoWhile':
             return $always($node->cond, 'false') ? 'the test of a loop left out, which Chaos makes always false' : null;
         case 'Coalesce':
-            return is_never_null($node->right) && $made($node, $node->right)
-                ? 'the sides of `??` swapped, which Chaos makes the right side' : null;
+            if (is_never_null($node->right) && $made($node, $node->right)) {
+                return 'the sides of `??` swapped, which Chaos makes the right side';
+            }
+            $second = $node->right instanceof BinaryOp\Coalesce ? $node->right->left : $node->right;
+
+            return is_constant($second) && $made($node, $node->right)
+                ? 'a constant put first in `??`, which Chaos makes the right side' : null;
         case 'ReturnRemoval':
             $nothing = new Stmt\Return_(constant_node('null'));
             $isLast = $file->replaced($part, $node, []) === $file->replaced($part, $node, $nothing);

@@ -59,6 +59,47 @@ class Reading(unittest.TestCase):
         each["mutator"]["mutatorName"] = "ArrayItemRemoval"
         self.assertEqual(compare.infection_mutants({"escaped": [each]})[0]["line"], 2)
 
+    def test_the_test_of_a_do_loop_has_its_own_line(self):
+        source = "<?php\ndo {\n    f();\n} while ($a);\n"
+        each = entry(2, "DoWhile")
+        each["mutator"].update(originalSourceCode=source, mutatedSourceCode=source.replace("$a", "false"))
+        [found] = compare.infection_mutants({"escaped": [each]})
+        self.assertEqual((found["line"], found["end_line"]), (4, 4))
+
+    def test_an_outcome_that_nothing_uses(self):
+        def same(original, replacement, before="<?php\n"):
+            line = before.count("\n") + 1
+            return compare.only_turns_the_outcome(before + original, line, original, replacement)
+
+        for original, replacement in [
+            ("$a && f();", "!($a && f());"),
+            ("$a && f();", "$a && !f();"),
+            ("$a || $b || f($c && 1);", "$a || $b || !f($c && 1);"),
+            ("$a == 1 and f(') or (');", "$a == 1 and !f(') or (');"),
+            ("$a or ($b && f());", "$a or !($b && f());"),
+        ]:
+            self.assertTrue(same(original, replacement), replacement)
+        for original, replacement in [
+            ("$a && f();", "!$a && f();"),
+            ("$a && f();", "!$a && !f();"),
+            ("$a || $b || f();", "$a || !$b || f();"),
+            ("$x = $a && f();", "$x = $a && !f();"),
+            ("return $a && f();", "return $a && !f();"),
+            ("return $a && f();", "!(return $a && f());"),
+            ("if ($a && f()) {", "if ($a && !f()) {"),
+            ("g($a && f());", "g($a && !f());"),
+            ("$a ? $b : $c && f();", "$a ? $b : $c && !f();"),
+        ]:
+            self.assertFalse(same(original, replacement), replacement)
+        # The rest of a statement that starts further up.
+        self.assertFalse(same("$a && f();", "$a && !f();", "<?php\n$x = $b ||\n"))
+        each = entry(2, "LogicalAndNegation", "@@ @@\n-$a && f();\n+!($a && f());\n")
+        each["mutator"].update(originalSourceCode="<?php\n$a && f();\n")
+        [found] = compare.infection_mutants({"escaped": [each]})
+        groups = {"only_infection": [2]}
+        self.assertEqual(compare.missed_lines([found], groups), [])
+        self.assertEqual(compare.missed_lines([found, mutant(2, "Survived")], groups), [2])
+
     def test_an_error_of_php_is_caught(self):
         counts = compare_typescript.stryker_counts(compare.infection_mutants({"errored": [entry(1, "Plus")]}))
         self.assertEqual((counts["tested"], counts["caught"], counts["other"]), (1, 1, {}))
@@ -127,7 +168,7 @@ class Groups(unittest.TestCase):
         text = compare_typescript.render({}, result, [chaos], [run], "infection")
         self.assertIn("Comparison of Chaos and Infection", text)
         self.assertIn("Only Infection has a survivor: 1 lines", text)
-        self.assertIn("Lines that Chaos misses, without those of a visibility alone: 2", text)
+        self.assertIn("Lines that Chaos misses, without those of a visibility or an unused outcome alone: 2", text)
         self.assertNotIn("Stryker", text)
 
 

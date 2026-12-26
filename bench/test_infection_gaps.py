@@ -142,6 +142,28 @@ class Gaps(unittest.TestCase):
             self.assertNotIn(name, self.missing(source, ("f($b)", "[f($b), false][1]")))
             self.assertNotIn(name, self.missing(source, ("f($b)", "false")))
 
+    def test_a_for_loop_must_still_do_what_its_last_test_does(self):
+        source = "for (; g(), f($b);) { $b; }"
+        self.assertIn("For_", self.missing(source, ("g()", "[g(), false][1]")))
+        self.assertNotIn("For_", self.missing(source, ("f($b)", "[f($b), false][1]")))
+        self.assertIn("For_", self.missing("for (;;) { $b; }"))
+
+    def test_only_the_first_sides_of_a_row_count_in_a_statement(self):
+        for sign in ("&&", "||"):
+            row, first = f"$a {sign} $b {sign} f()", f"!$a {sign} !$b {sign} f()"
+            made = [("$a", "!$a"), ("$b", "!$b"), (row, first)]
+            found = [name for name in self.missing(f"{row};", *made) if "Negation" in name]
+            self.assertEqual(found, [], sign)
+            found = [name for name in self.missing(f"{row};", *made[:2]) if "Negation" in name]
+            self.assertEqual(len(found), 1, sign)
+            self.assertIn("AllSubExpr", found[0])
+            found = [name for name in self.missing(f"{row};", *made[1:]) if "Negation" in name]
+            self.assertEqual(len(found), 1, sign)
+            self.assertIn("SingleSubExpr", found[0])
+        # Here the outcome is used.
+        used = [name for name in self.missing("$x = $a && f();", ("$a", "!$a")) if "Negation" in name]
+        self.assertEqual(len(used), 3)
+
     def test_a_comment_that_keeps_infection_out_does_nothing(self):
         source = "<?php class T { /** @infection-ignore-all */ private function f() { return $a + $b; } }"
         self.assertIn("Plus", self.missing(source))
@@ -149,6 +171,11 @@ class Gaps(unittest.TestCase):
     def test_swapped_sides(self):
         self.assertEqual(self.missing("$x = $a ?? 1;", ("$a ?? 1", "1"), ("1", "2"), ("1", "0")), [])
         self.assertEqual(self.missing("$x = $a ?? $b;", ("$a ?? $b", "$b")), ["Coalesce"])
+        for constant in ("B", "\\A\\B", "A::B", "static::B"):
+            source = f"$x = $a ?? {constant};"
+            self.assertEqual(self.missing(source, (f"$a ?? {constant}", constant)), [], constant)
+            self.assertEqual(self.missing(source, (f"$a ?? {constant}", "$a")), ["Coalesce"], constant)
+        self.assertEqual(self.missing("$x = $a ?? A::$b;", ("$a ?? A::$b", "A::$b")), ["Coalesce"])
         sides = [("$a ?: $b", "$a"), ("$a ?: $b", "$b")]
         self.assertEqual(self.missing("$x = $a ?: $b;", *sides), ["Ternary"])
         self.assertEqual(self.missing("$x = $a ?: $b;", ("$a ?: $b", "$a ? $b : $a")), [])
