@@ -158,7 +158,7 @@ After adding tests: verify 504a5a
 - `--max-survivors N` shows at most N places with survivors. The rest are counted. Changes of one kind at one place that survived are one entry.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
 - `--fresh` tests every change again, also those that an earlier audit of the same code and tests measured. See below.
-- `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit, and those that `.chaos/ignored.json` sets aside are listed apart with their reason. Nothing is copied and no test runs. It also reads TypeScript and JavaScript files, see below. With `--json` each mutant has the bytes of the file it replaces and what is written there. For TypeScript and JavaScript that text has no brackets around the whole, and an expression can need them once it stands in the file: `b && c` in `a || b && c` becomes `b ?? c`, which is only valid as `(b ?? c)`. Also, the places that were skipped or left out have their reason.
+- `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit, and those that `.chaos/ignored.json` sets aside are listed apart with their reason. Nothing is copied and no test runs. It also reads TypeScript, JavaScript and PHP files, see below. With `--json` each mutant has the bytes of the file it replaces and what is written there. For these languages that text has no brackets around the whole, and an expression can need them once it stands in the file: `b && c` in `a || b && c` becomes `b ?? c`, which is only valid as `(b ?? c)`. Also, the places that were skipped or left out have their reason.
 - `--json` prints the same numbers as structured output, with the changes of an entry in `replacements` and the number of each in `numbers`. It also lists the mutants that no test reaches (`not_reached_mutants`, with number, line, function, mutator and the change), which the text only counts.
 
 Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends. The processes of vitest and jest end within a few seconds. The copy stays until the next audit.
@@ -184,7 +184,7 @@ The report only claims what was measured. The line under a place says what no te
 
 ### Reusing earlier results
 
-An audit uses the results of earlier ones where nothing that could change them has changed: the file, every other file that goes into the copy except `.chaos/ignored.json`, the settings apart from `time_limit` and `max_survivors`, the interpreter or Node and their versions, the runner and its version, the installed packages, Chaos itself, and the environment variables, apart from those that differ from one terminal to the next (`TERM`, `COLUMNS` and the like). A change that was caught is used from any such run. One that survived or that no test reached is used only from a run that did not stop early, ran every test file that could load the file, and used every vitest config above the package that lists it. A run that ran out of time counts as one that stopped early, so a triage, which gives each file a share of its time, and a later audit with more time can use each other's results. A time-out, and whatever said nothing about the tests, is tested again. A run of `--lines` or `--diff-base` helps a later audit of the whole file this way, and ignoring a change costs the others nothing. When everything is known, nothing is copied and no test runs. The report says how many results come from an earlier audit, with the run that measured them, and the JSON has the number of each in `reused_from`. What that run said about the tests is said again in the notes, marked as from that run: a test file that broke while collecting, one missing from `tests`, test files left out or not tried, unreliable tests, a test that was still running, and which config ran the tests. When every result is reused, `no_test_loads_file` is what those runs found. The counts `test_files_used`, `test_files_left_out` and `test_files_not_tried`, and `unreliable_tests` and `still_running`, are those of this audit's own tests, so with every result reused they are 0 or empty. `verify` never uses earlier results. A run is used again only when the project was the same before the copy and after the tests: a file that changes during the audit makes it a run that nothing reuses.
+An audit uses the results of earlier ones where nothing that could change them has changed: the file, every other file that goes into the copy except `.chaos/ignored.json`, the settings apart from `time_limit` and `max_survivors`, the interpreter, Node or PHP and its version, the runner and its version, the installed packages, Chaos itself, and the environment variables, apart from those that differ from one terminal to the next (`TERM`, `COLUMNS` and the like). A change that was caught is used from any such run. One that survived or that no test reached is used only from a run that did not stop early, ran every test file that could load the file, and used every vitest config above the package that lists it. A run that ran out of time counts as one that stopped early, so a triage, which gives each file a share of its time, and a later audit with more time can use each other's results. A time-out, and whatever said nothing about the tests, is tested again. A run of `--lines` or `--diff-base` helps a later audit of the whole file this way, and ignoring a change costs the others nothing. When everything is known, nothing is copied and no test runs. The report says how many results come from an earlier audit, with the run that measured them, and the JSON has the number of each in `reused_from`. What that run said about the tests is said again in the notes, marked as from that run: a test file that broke while collecting, one missing from `tests`, test files left out or not tried, unreliable tests, a test that was still running, and which config ran the tests. When every result is reused, `no_test_loads_file` is what those runs found. The counts `test_files_used`, `test_files_left_out` and `test_files_not_tried`, and `unreliable_tests` and `still_running`, are those of this audit's own tests, so with every result reused they are 0 or empty. `verify` never uses earlier results. A run is used again only when the project was the same before the copy and after the tests: a file that changes during the audit makes it a run that nothing reuses.
 
 With the test of `discount(100)` added and change #22 ignored, as the sections below show, an audit of `price.py` tests the 37 changes that are left. A second audit straight after it, with nothing changed, tests none of them:
 
@@ -343,7 +343,7 @@ There are five tools, `audit`, `verify`, `ignore`, `triage` and `check`. The inp
 
 | Input | Meaning |
 |---|---|
-| `file` | The Python, TypeScript or JavaScript file to audit. Required. |
+| `file` | The Python, TypeScript, JavaScript or PHP file to audit. Required. |
 | `lines` | `{"start": 10, "end": 40}`. Both start at 1, and `end` is not before `start`. |
 | `diffBase` | A commit, such as `"main"`: only the lines that changed since then, as `--diff-base`. |
 | `strings` | Also change string literals. |
@@ -357,7 +357,7 @@ There are five tools, `audit`, `verify`, `ignore`, `triage` and `check`. The inp
 
 `ignore` takes `runId`, the numbers of the changes in `mutants`, and either `reason` or `remove: true`. It waits for its turn like an audit, so an audit never reads `.chaos/ignored.json` while it is written.
 
-`check` takes an optional `folder` and answers what `chaos check --json` prints. The machine is checked once, when the server starts, and the server writes the result to stderr. Every audit of that server goes by it, so restart the server after you install Python or Node.
+`check` takes an optional `folder` and answers what `chaos check --json` prints. The machine is checked once, when the server starts, and the server writes the result to stderr. Every audit of that server goes by it, so restart the server after you install Python, Node or PHP.
 
 Inputs that are left out come from the project's `chaos.toml`, else the defaults: no string changes, 20 places with survivors, 900 seconds. Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
 
@@ -378,7 +378,7 @@ The skill teaches an agent the loop of the tools: `triage` to find the weakest f
 |---|---|---|
 | `.chaos/ignored.json` in the project folder | The changes set aside, with their reasons. Meant to be committed. | `chaos ignore` only |
 | `chaos.toml` in the project root | The settings of the project, see below | you |
-| `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml` | Your own settings: the allowed folders, project commands and Node, see [What is copied](#what-is-copied) | you |
+| `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml` | Your own settings: the allowed folders, project commands, Node and PHP, see [What is copied](#what-is-copied) | you |
 | `chaos/runs` in `$XDG_CACHE_HOME`, else `~/.cache` | One file per run, readable only by you: the changes with their numbers and results, and the fingerprint that reuse compares. `verify` and `ignore` read them. The last 200, or fewer when they take more than 500 MB together. | every audit, unless its report says why it has no run |
 | `chaos/sandboxes` in the same cache folder | The copies of the project in which the tests run, deleted at the end of each audit, or at the next audit after one was killed | every audit and `verify` |
 | `chaos/locks` in the same cache folder | One empty lock file for each project, so that two `chaos ignore` at once do not overwrite each other | `chaos ignore` |
@@ -396,7 +396,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | Key | Meaning | Default |
 |---|---|---|
 | `exclude` | Paths that are not copied and not used as tests | none |
-| `tests` | Test files and folders to run, instead of choosing the test files that import the audited file. Patterns such as `tests/test_*.py` work for Python only | chosen from imports |
+| `tests` | Test files and folders to run, instead of choosing the test files that lead to the audited file. Patterns such as `tests/test_*.py` work for Python and PHP only | chosen from imports |
 | `strings` | Change string literals | `false` |
 | `mutations_off` | Kinds of change to skip, such as `"number"` or `"call"` | none |
 | `time_limit` | Seconds for the whole audit, 1 to 86400 | 900 |
@@ -404,7 +404,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `memory_limit` | Megabytes that all workers together may use, which limits how many run at once | none |
 | `max_survivors` | How many places with survivors are shown | 20 |
 | `runner` | The test runner: `"pytest"`, `"phpunit"`, or `"vitest"` or `"jest"` for TypeScript and JavaScript. A name of another language is ignored | found in the project |
-| `runner_config` | The config file of vitest or jest, relative to `chaos.toml` and inside what is copied | the one of the `test` script, or the one of the vitest workspace |
+| `runner_config` | The config file of vitest, jest or PHPUnit, relative to `chaos.toml` and inside what is copied | the one of the `test` script or of the vitest workspace; for PHPUnit the one it finds itself |
 | `python` | The interpreter that runs the tests | see below |
 
 The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `exception`, `arithmetic`, `sign`, `call`, `decorator`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`. For TypeScript there are also `chain` and `regex`, and for PHP those and `cast`, `unwrap` and `match`.
@@ -498,7 +498,17 @@ A test can start a program or a worker thread that loads the changed file itself
 
 ### PHP
 
-Chaos audits a `.php` file with PHP 8.3 to 8.6 and the PHPUnit 12 or 13 that Composer has installed for the project. The tests are those of the test suites in your PHPUnit config, and its settings are kept: a change counts as caught when PHPUnit itself would not accept the run. A deprecation or notice that is there without any change does not count, also when your config does not accept it, and a note names it. `chaos check` tells which PHP and, for a folder, which PHPUnit it finds, or why it finds none. A package that the project links to from outside, as Composer does for a path repository, has to be copied for an audit. So its folder must be in `allowed_folders` too, or the project is refused with a message that gives the line to set. The project folder is the nearest one with a `composer.json`, else as for Python. A file whose name ends in `Test.php` is a test file. The kinds of change have the same names as for Python and TypeScript:
+Chaos audits a `.php` file with PHP 8.3 to 8.6 and the PHPUnit 12 or 13 that Composer has installed in the `vendor` folder of the project. PHPUnit 13 needs PHP 8.4 or newer. When there is no `vendor` yet, run `composer install` first. You install nothing else, in the project or in PHP: Chaos needs no Xdebug or PCOV. `chaos check` tells which PHP and, for a folder, which PHPUnit it finds, or why it finds none. Then an audit goes as for the other languages:
+
+```text
+chaos audit src/Price.php
+```
+
+A project with Pest or Codeception installed is refused, also when all of its own tests are plain PHPUnit, because PHPUnit alone would pass over the tests of the other two without a word. When your tests do not need the package, the message says how to remove it.
+
+The settings in your PHPUnit config are kept: a change counts as caught when PHPUnit itself would not accept the run. So a change that only makes a test risky is caught with `failOnRisky` and survives without it. A deprecation or notice that is there without any change does not count, also when your config does not accept it, and a note names it.
+
+The kinds of change have the same names as for Python and TypeScript:
 
 | Kind | Change |
 |---|---|
@@ -525,7 +535,41 @@ Chaos audits a `.php` file with PHP 8.3 to 8.6 and the PHPUnit 12 or 13 that Com
 
 A function counts only when it is the one of PHP: written with a `\` in front, or without a namespace when the file does not declare or import another one with that name.
 
-Constants, the default values of properties and parameters, the arguments of attributes, the cases of an enum and the first value of a `static` variable are worked out before a change can be switched on, so they are never changed. The list names those of parameters, attributes of functions and `static` variables as skipped. The visibility of methods is not changed either, because a declaration cannot hold a switch: each `public` or `protected` method that could be narrower is listed as skipped too. Chaos reads one file, so that count can include a method that a parent class declares.
+What is left alone:
+
+- Constants, the default values of properties and parameters, the arguments of attributes, the cases of an enum and the first value of a `static` variable. PHP works them out before a change can be switched on. The list names those of parameters, attributes of functions and `static` variables as skipped.
+- The visibility of methods, because a declaration cannot hold a switch. Each `public` or `protected` method that could be narrower is skipped and counted. Chaos reads one file, so that count can include a method that a parent class declares.
+
+#### Which tests run
+
+The test files are those of the test suites in your PHPUnit config, which is the `phpunit.xml`, `phpunit.dist.xml` or `phpunit.xml.dist` in the folder where the tests run. To use another one, name it in `runner_config`. Without test suites every file whose name ends in `Test.php` is one. Chaos reads all PHP files of the project for the names of the classes they declare and use, and for the paths in them, and runs the test files that lead to the audited file, the closest first. The others only run when there is a change that none of these reach, and the report says how many were not tried. With `tests` in `chaos.toml` exactly the files you name run. After that first run, each change gets a new PHPUnit process with the tests that reach it.
+
+The project folder is the nearest one with a `composer.json`, else as for Python, and `chaos.toml` stands there. In a repository with several packages, the tests run from the nearest folder above the file that has PHPUnit in its `vendor`, or that has a PHPUnit config of its own while a folder above it has PHPUnit. So a package with its own `phpunit.xml` is tested with its own tests only, and a package without one with the tests of the folder that has PHPUnit.
+
+A package that Composer has linked into `vendor` from a folder in the same repository, as it does for a path repository, is audited in its own folder, and the tests use the copy of it. A package that is linked from outside what Chaos copies has to be copied too. So its folder must be in `allowed_folders`, or the project is refused with a message that gives the line to set. The report names what was copied that way.
+
+#### When a change is not measured
+
+A change is reported as not measured, and does not count for the score, when the tests that reach it give no answer that Chaos can rely on. The report counts these changes by their reason. In PHP it is mostly one of these:
+
+- **A test needs others.** Chaos runs only the tests that reach a change. A test that passes only after another one, because that one has filled something or left it behind, is tried again with its whole file. When it still fails, or needs a test in another file, it cannot say anything about the change, and the report names it as unreliable. Let the test make what it needs in `setUp`, or name the test it needs with `#[Depends]`, which Chaos follows.
+- **A test does something else from run to run.** It skips itself now and then, or only sometimes reaches the change. The report names such a test. When it catches a change, that counts. When it does not, nobody knows whether it would have the next time. Give random input a fixed seed, and do not let the test depend on the clock, a server or a lock.
+- **A test starts PHP with an environment of its own.** That process then does not know which change is switched on. Give it the variables of the test as well, such as `[...getenv(), 'APP_ENV' => 'test']`.
+
+### Compared with Infection
+
+This is about Infection 0.35.8 with its default settings, as its code has it.
+
+| | Chaos | Infection |
+|---|---|---|
+| What is changed | One file at a time | Every file in the `source` of its config |
+| What it needs | PHPUnit | PHPUnit and a way to measure coverage: Xdebug, PCOV or phpdbg |
+| Comparison | `>` becomes each of the other comparisons | `>` becomes `>=` and `<=` |
+| Calculation | `+` becomes each of `-`, `*`, `/`, `%` and `**` | `+` becomes `-` |
+| Visibility of methods | Skipped and counted | `public` becomes `protected`, `protected` becomes `private` |
+| Tests that do not give the same answer each time | Tried again, and the change is not measured when that does not help | One run decides |
+| Time for one change | 3 times the usual time and 2 seconds | 10 seconds |
+| Switching changes off | By kind, with `mutations_off`, or one at a time with `chaos ignore` | Also with an `@infection-ignore-all` comment |
 
 ### Compared with Stryker
 
@@ -591,6 +635,8 @@ The copy root is the project folder, or the git repository around it when git tr
 
 For TypeScript and JavaScript the copy gets its own `node_modules` folders. They hold a link to each installed package, so the packages are used where they are, and the packages of your own workspace are those of the copy. Own code in a `node_modules` folder, such as a fixture, is copied: what git tracks, or outside git what is in a `node_modules` without a `package.json` next to it. The caches `.cache`, `.vite`, `.vite-temp`, `.vitest`, `.vitest-cache` and `.experimental-vitest-cache` in it are left out, and so are the stores `.pnpm-store` and `.yarn/cache`. Outside git, a package of a workspace is copied with the whole workspace, as far as `allowed_folders` permits.
 
+For PHP the `vendor` folder is copied with the rest, since Composer would load the original project through a link to it. A link in it to a package in the same repository leads to the copy of that package. Outside git, when only a folder above the project has PHPUnit, everything from that folder down is copied, as far as `allowed_folders` permits, and a note says so.
+
 Five settings cannot be set in a project, because a project must not decide what Chaos may copy or run. They go in `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`:
 
 ```toml
@@ -610,10 +656,10 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - Tests run as normal programs, so only audit code you trust. A project's own `.venv/bin/python` is started without asking. The copy keeps tests from changing your project by accident; it does not stop a test that means harm. For code you do not trust, run Chaos in a container or a virtual machine.
 - A virtual environment in the project is used where it is, not copied, and so are the packages in `node_modules`. A test that writes into either changes the original. New files next to those packages, such as a cache, stay in the copy.
 - Links inside an installed package are not looked for, since that would mean reading all packages. When one leads into your project, a test that goes through it reaches the original. That holds for a link to your source in a package (`node_modules/x/src`), for one in a `node_modules` below a subfolder of a package, and for a package outside the project that links back to your source. An installed package that imports a package of your workspace gets the original too.
-- A link in the project that leads outside the copy still points at the real place. A test that writes through it changes what is there.
+- A link in the project that leads outside the copy still points at the real place. A test that writes through it changes what is there. For PHP, when the tests load the original of the audited file through such a link instead of the copy, the audit stops and says so.
 - With vitest on Linux, a test that writes to a file of the project through a hard link outside the project can give a wrong "survived", because Chaos does not see that change and can use what was compiled before it.
 - Tests that use a fixed port can get in each other's way when several changes are tested at once. When they fail that way, Chaos uses one worker. When they do not, because a test gets its answer from the server of another worker, a change can wrongly survive. Set `workers = 1` for such tests.
-- The tests see the paths of the copy. For TypeScript and JavaScript, a test that expects the full path of your project fails without any change and is left out, and a transformer, resolver or plugin of your own that looks at full paths gets those of the copy.
+- The tests see the paths of the copy. For PHP, a test that expects the full path of your project fails without any change, and that stops the audit. For TypeScript and JavaScript such a test is left out, and a transformer, resolver or plugin of your own that looks at full paths gets those of the copy.
 - A TypeScript or JavaScript project with a global setup, or with a test that always fails, can take several times longer to audit, because many changes then get a new session of the runner.
 - In a vitest workspace, tests are compared by name to choose the config. A test whose name is another one each time, with a random part or a full path, counts as lost there, and then the config of the package is used. Of two cases of `test.each` whose names only differ in digits, one can stand in for another that is lost. The same test on random data can make the choice differ between two audits. When the system stops the process that loads the config above, that config is not used, and the report says so. Set `runner_config` in such a project.
 - The copies live in `$XDG_CACHE_HOME/chaos/sandboxes`, else `~/.cache/chaos/sandboxes`, and are deleted at the end. Every worker has its own copy, so a 1 GB project with four workers needs about 4 GB there, less on a file system that shares blocks between copies. Chaos makes no extra copies once less than 512 MB would be left.
@@ -627,6 +673,9 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - A test that fails at random can give a false kill.
 - For PHP, the tests that reach a change are tried with it first. When none of them catches it, all tests in their files run with it once, so a test that uses what an earlier one in the same file left behind, such as a filled static property, can still catch it. That does not go from one test file to another: a change that only shows in what a test in another file left behind can wrongly be reported as not caught. The same goes for a file with a test that cannot be used.
 - For PHP, the test files that use the audited file are found by the names of classes and by `require`. A test that gets there in another way, such as through a container or a class name that is put together while it runs, is only tried when there is a change that no other test reaches. The report says how many test files were not tried. A web server that was already running before the tests uses the original file, so what a test does through it is not seen.
+- For PHP, a test that skips itself at random can do so in both runs with a change and not in the run without it that is made in between. The change is then reported as survived, though nothing was tested. Another program that holds what the test waits for, such as a lock or a port, can do the same.
+- For PHP, an error from a `match` or an array that is written over several lines can name another line of it than in your file. A test that expects the exact line of such an error can fail on the copy, and so can a test that reads the source of the audited file. The audit then stops and names the test.
+- The config that PHPUnit 13.5 writes makes PHPUnit fail its own run when `memory_limit` in PHP is not -1, as in the official Docker images. The audit then stops with that message. Set `memory_limit` to -1, or take `warnWhenPhpIsNotConfiguredForDevelopment` out of the config.
 - For TypeScript and JavaScript only the tests of the nearest package run, unless a vitest config above it lists the package as a project and runs all of its tests too. Otherwise the tests of other packages in a workspace do not run, and the report says so. Tests that run in a browser or only check types are left out too.
 - Tests that fail without any change are left out for TypeScript and JavaScript, and the report names them. A change that only they would notice survives or is not measured. For Python and PHP such a test stops the audit.
 - The copy of the project has no `.git`. A vitest test that asks git for the history or the status of the project fails there without any change, so it is not used, and the report names the file.
