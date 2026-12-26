@@ -423,6 +423,8 @@ impl PhpFolder {
             phpunit_version: (12, 5, 51),
             config: None,
             root,
+            said: php::runner::ask_php(&self.base.join("bin/php"), Duration::from_secs(20))
+                .unwrap(),
         };
         let settings = Settings {
             exclude: exclude.iter().map(|e| e.to_string()).collect(),

@@ -497,6 +497,7 @@ fn a_relative_home_is_not_used_for_the_user_file() {
 fn the_runner_can_be_chosen() {
     for (name, expected) in [
         ("pytest", None),
+        ("phpunit", None),
         ("vitest", Some(RunnerKind::Vitest)),
         ("jest", Some(RunnerKind::Jest)),
     ] {
@@ -505,7 +506,7 @@ fn the_runner_can_be_chosen() {
     }
     let message = error_of("runner = \"mocha\"\n");
     assert!(
-        message.contains("\"pytest\", \"vitest\" or \"jest\""),
+        message.contains("\"pytest\", \"vitest\", \"jest\" or \"phpunit\""),
         "{message}"
     );
 }

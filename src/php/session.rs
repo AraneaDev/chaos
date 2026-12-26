@@ -11,10 +11,10 @@ mod process;
 
 pub use events::{Problem, TestResult, Unfinished};
 
-use crate::limits::Starved;
+use crate::limits::{Process, Starved};
 use crate::php::instrument::RUNTIME;
 use crate::php::runner::Runner;
-use crate::python::session::{self, Signal, put_file, still_running};
+use crate::python::session::{self, Signal, put_file};
 use crate::sandbox::{Runtime, Sandbox};
 use events::Events;
 use known::{Known, class_of};
@@ -134,6 +134,8 @@ pub enum End {
     TimedOut,
     /// It was cancelled.
     Stopped,
+    /// These processes of the tests could not be ended. They can change the next results.
+    StillRunning { processes: Vec<Process> },
     /// The run says nothing about the tests: it could not be done.
     Failed { reason: String },
 }
@@ -326,9 +328,7 @@ impl Session {
         let end = if left.is_empty() {
             how(ended, &events, &output)
         } else {
-            End::Failed {
-                reason: still_running(&left),
-            }
+            End::StillRunning { processes: left }
         };
         let mut end = self.job_end(end, events, output, starved);
         let elapsed = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);

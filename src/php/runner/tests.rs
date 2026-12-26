@@ -150,6 +150,7 @@ fn the_runner_of_a_project_is_found() {
             phpunit_version: (12, 5, 51),
             config: None,
             root: repo.clone(),
+            said: runner.said.clone(),
         }
     );
     // One process, started outside the project.

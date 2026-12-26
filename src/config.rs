@@ -22,7 +22,7 @@ pub struct Settings {
     pub max_survivors: usize,
     pub python: Option<PathBuf>,
     /// For TypeScript and JavaScript. `None` when the project does not say, and for
-    /// `"pytest"`, the only runner there is for Python.
+    /// `"pytest"` and `"phpunit"`, the only runners there are for Python and PHP.
     pub runner: Option<RunnerKind>,
     /// The config file of that runner, relative to the folder of `chaos.toml`. `None` for
     /// the one that the `test` script uses.
@@ -228,11 +228,11 @@ pub fn load_settings(project_root: &Path) -> Result<Settings, SetupError> {
     }
     settings.runner_config = raw.runner_config;
     settings.runner = match raw.runner.as_deref() {
-        None | Some("pytest") => None,
+        None | Some("pytest" | "phpunit") => None,
         Some("vitest") => Some(RunnerKind::Vitest),
         Some("jest") => Some(RunnerKind::Jest),
         Some(_) => {
-            let allowed = "\"pytest\", \"vitest\" or \"jest\"";
+            let allowed = "\"pytest\", \"vitest\", \"jest\" or \"phpunit\"";
             return Err(invalid(&file, "runner", allowed));
         }
     };

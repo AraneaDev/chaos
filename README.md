@@ -403,7 +403,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `workers` | At most how many mutants are tested at once; free memory and cores can lower it | chosen from free memory and cores |
 | `memory_limit` | Megabytes that all workers together may use, which limits how many run at once | none |
 | `max_survivors` | How many places with survivors are shown | 20 |
-| `runner` | The test runner: `"pytest"`, or `"vitest"` or `"jest"` for TypeScript and JavaScript. A name of the other language is ignored | found in the project |
+| `runner` | The test runner: `"pytest"`, `"phpunit"`, or `"vitest"` or `"jest"` for TypeScript and JavaScript. A name of another language is ignored | found in the project |
 | `runner_config` | The config file of vitest or jest, relative to `chaos.toml` and inside what is copied | the one of the `test` script, or the one of the vitest workspace |
 | `python` | The interpreter that runs the tests | see below |
 

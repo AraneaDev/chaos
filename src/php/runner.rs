@@ -29,6 +29,8 @@ pub struct Runner {
     pub config: Option<PathBuf>,
     /// Where the tests run from. PHPUnit can be installed in a folder above it.
     pub root: PathBuf,
+    /// What this PHP has said about itself, for the fingerprint.
+    pub(crate) said: Php,
 }
 
 /// In the order in which PHPUnit looks for them itself.
@@ -78,6 +80,7 @@ fn find_runner_with(
         });
     }
     Ok(Runner {
+        said: php.clone(),
         php: php.program,
         php_version: php.version,
         phpunit: script_in(&place.vendor),

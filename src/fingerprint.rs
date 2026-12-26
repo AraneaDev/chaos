@@ -434,15 +434,9 @@ impl Print {
     fn php(&mut self, runner: &php::runner::Runner) -> Option<()> {
         self.part("php");
         self.program(&runner.php)?;
+        // With what PHP said about itself: its version, extensions and settings.
         self.field(format!("{runner:?}").as_bytes());
-        let php = match php::runner::ask_php(&runner.php, Duration::from_secs(60)) {
-            Ok(php) => php,
-            Err(error) => return self.cannot(error.to_string().trim_end_matches('.').to_string()),
-        };
-        self.field(
-            format!("{} {:?} {}", php.version_text, php.extensions, php.settings).as_bytes(),
-        );
-        for file in &php.ini_files {
+        for file in &runner.said.ini_files {
             self.field(file.as_os_str().as_bytes());
             self.content(file, &mut 0)?;
         }
