@@ -25,12 +25,12 @@
 //! - When every mutant has an answer, the whole files of the tests that reached one that has survived
 //!   run once with it, if they have more tests. One of those can see what a test before it has
 //!   worked out and kept. When the audited file has statics, that can also be a test in another
-//!   file, so all files that reach anything in it run then. They can also keep the mutant from being
-//!   reached, and then only the files of the tests that reached it run. Files that do not pass
-//!   together without the mutant run by themselves, and one that does not pass then says nothing. A
-//!   defect has to come three times, since it can be about a test that has nothing to do with the
-//!   mutant. When there is no time for this, the mutant has still survived, and the report is
-//!   partial.
+//!   file, so all files that reach anything in it run then. They can also keep a test from
+//!   reaching the mutant, and then its own file runs too. Files that do not pass together without
+//!   the mutant run by themselves, and one that does not pass then says nothing. A defect has to
+//!   come three times, since it can be about a test that has nothing to do with the mutant, and not
+//!   from a test that does not do the same in every run. When this cannot be done or confirmed, the
+//!   mutant has still survived, and the report is partial.
 //! - A hang while other workers were busy counts when it comes back, and else the mutant is tested
 //!   again when nothing else runs.
 //! - At the end the tests that killed run once more without a mutant. What went wrong since is the
@@ -164,8 +164,8 @@ const DEFECTS: usize = 3;
 /// How many test files the note names.
 const NAMED: usize = 3;
 
-/// Tells which test files PHPUnit runs in the project and not here.
-fn unusable_note(files: &[PathBuf], root: &Path) -> Option<String> {
+/// The first of these files, and how many more there are.
+fn named(files: &[PathBuf], root: &Path) -> String {
     let names = files.iter().take(NAMED);
     let names = names.map(|file| {
         file.strip_prefix(root)
@@ -174,18 +174,23 @@ fn unusable_note(files: &[PathBuf], root: &Path) -> Option<String> {
             .to_string()
     });
     let names = names.collect::<Vec<_>>().join(", ");
+    match files.len().saturating_sub(NAMED) {
+        0 => names,
+        more => format!("{names} and {more} more"),
+    }
+}
+
+/// Tells which test files PHPUnit runs in the project and not here.
+fn unusable_note(files: &[PathBuf], root: &Path) -> Option<String> {
     let word = match files.len() {
         0 => return None,
         1 => "file",
         _ => "files",
     };
-    let more = match files.len().saturating_sub(NAMED) {
-        0 => String::new(),
-        more => format!(" and {more} more"),
-    };
+    let names = named(files, root);
     Some(format!(
         "PHPUnit also takes {} test {word} that Chaos cannot use, such as one outside of the project \
-         or one that `exclude` names: {names}{more}. A change that only such a test notices counts \
+         or one that `exclude` names: {names}. A change that only such a test notices counts \
          as missed.",
         files.len()
     ))
@@ -199,7 +204,7 @@ async fn audit<'a, P: Fn(Progress)>(
 ) -> Result<Results, Failure> {
     let ctx = work.ctx;
     let selection = ctx.selection;
-    let set = |id, outcome| tally.lock().unwrap().set(id, outcome);
+    let set = |id, outcome| tally.lock().unwrap().set_or_wait(id, outcome);
     let mut written: BTreeSet<u32> = ctx.mutants.iter().map(|m| m.id).collect();
     for left_out in &ctx.instrumented.left_out {
         if written.remove(&left_out.id) {
@@ -295,7 +300,11 @@ async fn audit<'a, P: Fn(Progress)>(
     // This can take the longest, and only looks for more than is known already.
     let known = Known::new(&seen.runs, &seen.unusable());
     let whole = Round::after(rounds, known);
-    checked &= whole.try_whole_files(&mut lanes[0]).await?;
+    let mut left = whole
+        .try_whole_files(&mut lanes[0], &doubts.unsteady)
+        .await?;
+    checked &= !left.is_late;
+    tally.lock().unwrap().settle_all();
     for &id in &seen.no_answer {
         let survived = matches!(
             tally.lock().unwrap().get(id),
@@ -313,6 +322,14 @@ async fn audit<'a, P: Fn(Progress)>(
         }
     }
     notes.extend(doubts.note());
+    let has_left = !left.notes(&ctx.project.root).is_empty();
+    // Those that PHPUnit stopped have a note of their own.
+    let runs = seen.runs.iter().filter(|run| run.end.stopped_early);
+    for file in runs.flat_map(|run| &run.files) {
+        left.failing.remove(file);
+    }
+    notes.extend(left.notes(&ctx.project.root));
+    notes.extend(std::mem::take(&mut seen.stopped));
     notes.extend(stopped_later_note(&work.stops.lock().unwrap()));
     let cut_short = seen.is_cut_short() && unreached.difference(&reached).next().is_some();
     Ok(finish(Results {
@@ -323,7 +340,8 @@ async fn audit<'a, P: Fn(Progress)>(
         no_test_loads_file: !seen.loaded && seen.knows_all(),
         still_running: seen.still_running,
         unreliable_tests: seen.unreliable.into_iter().collect(),
-        partial: !checked || cut_short,
+        partial: !checked || cut_short || has_left,
+        has_other_reason: checked && !cut_short && has_left,
         workers,
         one_worker_reason,
         ..Results::default()
@@ -342,6 +360,16 @@ fn both(before: Outcome, now: Outcome) -> Outcome {
         // The first tests still say nothing.
         (before, Outcome::Survived { .. }) => before,
         (_, now) => now,
+    }
+}
+
+impl<P: Fn(Progress)> Tally<P> {
+    /// Whole files can still notice one that has survived.
+    fn set_or_wait(&mut self, id: u32, outcome: Outcome) {
+        match outcome {
+            Outcome::Survived { .. } => self.set_for_now(id, outcome),
+            _ => self.set(id, outcome),
+        }
     }
 }
 
@@ -382,6 +410,71 @@ impl Doubts {
         Some(format!(
             "{n} {word} {does} not do the same in every run without a change: {names}"
         ))
+    }
+}
+
+/// What the runs of whole files could not find out.
+#[derive(Default)]
+struct Left {
+    /// There was no time for all of it.
+    is_late: bool,
+    /// Some did not fit in the memory.
+    has_no_memory: bool,
+    /// Files that do not pass as a whole without a mutant.
+    failing: BTreeSet<PathBuf>,
+    /// The mutants that they noticed, and that nothing showed again.
+    not_passing: BTreeSet<u32>,
+    /// The mutants that a test noticed which does not do the same in every run.
+    unsteady: BTreeSet<u32>,
+}
+
+impl Left {
+    fn add(&mut self, other: Left) {
+        self.is_late |= other.is_late;
+        self.has_no_memory |= other.has_no_memory;
+        self.failing.extend(other.failing);
+        self.not_passing.extend(other.not_passing);
+        self.unsteady.extend(other.unsteady);
+    }
+
+    /// Each reason but the time, which the report has a line for.
+    fn notes(&self, root: &Path) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.has_no_memory {
+            notes.push(
+                "Some changes that survived were not tried with whole test files: there was not \
+                 enough memory."
+                    .to_string(),
+            );
+        }
+        if !self.failing.is_empty() {
+            let files: Vec<PathBuf> = self.failing.iter().cloned().collect();
+            notes.push(format!(
+                "Some changes that survived were not tried with whole test files, which do not \
+                 pass that way without a change: {}.",
+                named(&files, root)
+            ));
+        }
+        let mut not_confirmed = |mutants: &BTreeSet<u32>, why: &str| {
+            let (n, word, with) = match mutants.len() {
+                0 => return,
+                1 => (1, "change is", "it"),
+                n => (n, "changes are", "them"),
+            };
+            notes.push(format!(
+                "{n} {word} not counted as caught, although whole test files failed with {with}: \
+                 {why}."
+            ));
+        };
+        not_confirmed(
+            &self.not_passing,
+            "after that they did not pass without a change",
+        );
+        not_confirmed(
+            &self.unsteady,
+            "the test that did so does not do the same in every run without a change",
+        );
+        notes
     }
 }
 
@@ -573,7 +666,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
     }
 
     fn set(&self, id: u32, outcome: Outcome) {
-        self.tally.lock().unwrap().set(id, outcome);
+        self.tally.lock().unwrap().set_or_wait(id, outcome);
     }
 
     /// Tests all mutants, in all lanes. False when there was no time for the last check of what has
@@ -798,31 +891,40 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         Ok(None)
     }
 
-    /// Runs whole files with each mutant that has survived, now that nothing else runs. False when
-    /// there was no time for all of it, and what is not done leaves a mutant as it was.
-    async fn try_whole_files(&self, lane: &mut Lane<'a>) -> Result<bool, Failure> {
+    /// Runs whole files with each mutant that has survived, now that nothing else runs. What cannot
+    /// be done leaves a mutant as it was, and is in the answer. `unsteady` has the tests that do not
+    /// do the same in every run, so that these notice nothing.
+    async fn try_whole_files(
+        &self,
+        lane: &mut Lane<'a>,
+        unsteady: &BTreeSet<String>,
+    ) -> Result<Left, Failure> {
         // The files between which statics of the audited file can keep a value.
         let has_statics = self.work.ctx.instrumented.has_statics;
         let keeping = has_statics.then(|| self.known.files_that_reach()).flatten();
+        let whole = WholeFiles { keeping, unsteady };
         let survived = std::mem::take(&mut *self.survived.lock().unwrap());
         let mut before = BTreeMap::new();
-        let mut in_time = true;
+        let mut left = Left::default();
         for (id, ran) in survived {
             let outcome = self.tally.lock().unwrap().get(id).cloned();
             let Some(outcome @ Outcome::Survived { .. }) = outcome else {
                 continue;
             };
             let task = Task::new(id);
+            let mut now = Left::default();
             let mut tested = self
-                .with_their_neighbours(lane, &task, keeping.as_ref(), &ran)
+                .with_their_neighbours(lane, &task, &whole, &ran, &mut now)
                 .await;
             if matches!(tested, Ok(Some(Tested::Unsure(_)))) {
+                now = Left::default();
                 tested = self
-                    .with_their_neighbours(lane, &task, keeping.as_ref(), &ran)
+                    .with_their_neighbours(lane, &task, &whole, &ran, &mut now)
                     .await;
             }
             match tested {
-                Ok(None) | Err(Halt::Memory) => {}
+                Ok(None) => left.add(now),
+                Err(Halt::Memory) => left.has_no_memory = true,
                 Ok(Some(Tested::Outcome(outcome))) => self.set(id, outcome),
                 Ok(Some(Tested::Unsure(reason))) => self.set(id, Outcome::NotMeasured { reason }),
                 Ok(Some(Tested::Killed { outcome: now, by })) => {
@@ -832,39 +934,43 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                     before.insert(id, outcome);
                 }
                 Err(Halt::Deadline) => {
-                    in_time = false;
+                    left.is_late = true;
                     break;
                 }
                 Err(Halt::Failed(failure)) => return Err(failure),
             }
+            self.tally.lock().unwrap().settle(id);
         }
         let again = Mutex::new(Vec::new());
-        in_time &= self.check_again(lane, &again).await?;
-        // These files do not pass without it any more, or there was no time to see that.
-        let mut taken_back: BTreeSet<u32> =
-            again.into_inner().unwrap().iter().map(|t| t.id).collect();
+        left.is_late |= !self.check_again(lane, &again).await?;
+        let again = again.into_inner().unwrap();
+        left.not_passing = again.iter().map(|task| task.id).collect();
+        // There was no time to see whether these pass without it.
         let is_open = |id: &u32| {
             let tally = self.tally.lock().unwrap();
             matches!(tally.get(*id), Some(Outcome::NotMeasured { .. }))
         };
-        taken_back.extend(before.keys().copied().filter(is_open));
-        for id in taken_back {
-            self.set(id, before[&id].clone());
+        let open: Vec<u32> = before.keys().copied().filter(is_open).collect();
+        for id in left.not_passing.iter().chain(&open) {
+            self.set(*id, before[id].clone());
         }
-        Ok(in_time)
+        Ok(left)
     }
 
     /// Runs the whole files of the tests that reached a mutant, which none of these has noticed: a
-    /// test beside them can use what one of them has worked out. With `keeping` these files run
-    /// together first, since a value can be kept from one to another. `ran` has what PHPUnit has
-    /// accepted before. `None` when nothing new comes of it.
+    /// test beside them can use what one of them has worked out. With `WholeFiles::keeping` these
+    /// files run together first, since a value can be kept from one to another. `ran` has what
+    /// PHPUnit has accepted before. `None` when nothing new comes of it, and `left` then has what
+    /// could not be found out.
     async fn with_their_neighbours(
         &self,
         lane: &mut Lane<'a>,
         task: &Task,
-        keeping: Option<&Tests>,
+        whole: &WholeFiles<'_>,
         ran: &[Tests],
+        left: &mut Left,
     ) -> Result<Option<Tested>, Halt> {
+        let keeping = whole.keeping.as_ref();
         let reached_by = self.known.reached_by(task.id);
         if reached_by.is_empty() {
             return Ok(None);
@@ -892,17 +998,41 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             }
             let of_each = tests.files.iter().map(by_itself);
             match self.noticed_each_time(lane, task, &tests).await? {
+                Whole::Tested(Tested::Killed { outcome, .. }) if whole.is_unsteady(&outcome) => {
+                    left.unsteady.insert(task.id);
+                    ways.extend(of_each);
+                }
                 Whole::Tested(tested) => return Ok(Some(tested)),
                 Whole::Lost => has_lost = true,
-                Whole::Accepted { reached: true } => {}
-                // Another file can have kept them from getting to it.
-                Whole::Accepted { reached: false } => match &own {
-                    Some(own) if Some(&tests) == keeping && tests != *own => {
-                        ways.push_back(own.clone());
+                // One that did not get to it can have been kept from that by another file.
+                Whole::Accepted { reached_in } => {
+                    let own_files = own.iter().flat_map(|own| &own.files);
+                    let missing: Vec<&PathBuf> = own_files
+                        .clone()
+                        .filter(|file| !reached_in.contains(*file))
+                        .collect();
+                    match &own {
+                        Some(own)
+                            if Some(&tests) == keeping
+                                && tests != *own
+                                && missing.len() == own.files.len() =>
+                        {
+                            ways.push_back(own.clone());
+                        }
+                        _ => ways.extend(missing.into_iter().map(by_itself)),
                     }
-                    _ => ways.extend(of_each),
-                },
-                Whole::Unusable => ways.extend(of_each),
+                }
+                Whole::NoMemory => {
+                    left.has_no_memory = true;
+                    ways.extend(of_each);
+                }
+                Whole::Fails => {
+                    // Else each of them tells by itself, and nothing is kept between them.
+                    if tests.files.len() == 1 || Some(&tests) == keeping {
+                        left.failing.extend(tests.files.iter().cloned());
+                    }
+                    ways.extend(of_each);
+                }
             }
             tried.push(tests);
         }
@@ -919,17 +1049,15 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
     ) -> Result<Whole, Halt> {
         match self.without(lane, tests, false).await {
             Ok(Without::Pass(_)) => {}
-            // Files that never fit say nothing.
-            Ok(Without::Fail | Without::Stopped(_)) | Err(Halt::Memory) => {
-                return Ok(Whole::Unusable);
-            }
+            Ok(Without::Fail | Without::Stopped(_)) => return Ok(Whole::Fails),
+            Err(Halt::Memory) => return Ok(Whole::NoMemory),
             Err(halt) => return Err(halt),
         }
         for number in 1..=DEFECTS {
             let run = match self.run(lane, task, tests).await {
                 Ok(Ok(run)) => run,
                 Ok(Err(reason)) => return Ok(Whole::Tested(Tested::Unsure(reason))),
-                Err(Halt::Memory) => return Ok(Whole::Unusable),
+                Err(Halt::Memory) => return Ok(Whole::NoMemory),
                 Err(halt) => return Err(halt),
             };
             match run.said {
@@ -939,8 +1067,15 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 _ if run.ran.end.lost.contains(&task.id) => return Ok(Whole::Lost),
                 // PHPUnit accepts it, also when the mutant changes which tests there are.
                 Said::Clean | Said::Open(_) => {
-                    let reached = run.reached;
-                    return Ok(Whole::Accepted { reached });
+                    let end = &run.ran.end;
+                    let reached_in = if end.loading.contains(&task.id) {
+                        tests.files.iter().cloned().collect()
+                    } else {
+                        let tests = end.tests.iter();
+                        let reaching = tests.filter(|test| test.reached.contains(&task.id));
+                        reaching.map(|test| test.file.clone()).collect()
+                    };
+                    return Ok(Whole::Accepted { reached_in });
                 }
             }
         }
@@ -1400,19 +1535,39 @@ enum Together {
     Open(&'static str),
 }
 
+/// How to run whole files, for all mutants.
+struct WholeFiles<'t> {
+    /// The files between which statics of the audited file can keep a value.
+    keeping: Option<Tests>,
+    /// The tests that do not do the same in every run without a mutant.
+    unsteady: &'t BTreeSet<String>,
+}
+
+impl WholeFiles<'_> {
+    /// Whether it is the work of a test that can do so without the mutant.
+    fn is_unsteady(&self, outcome: &Outcome) -> bool {
+        let Outcome::Killed { test } = outcome else {
+            return false;
+        };
+        let method = test.split_once('#').map_or(&**test, |(method, _)| method);
+        self.unsteady.contains(test) || self.unsteady.contains(method)
+    }
+}
+
 /// What whole files say about a mutant that the tests which reached it do not notice.
 enum Whole {
     /// They notice it, or nobody knows.
     Tested(Tested),
     /// They do not.
     Accepted {
-        /// Whether they got to it at all.
-        reached: bool,
+        /// The files with a test that got to it.
+        reached_in: BTreeSet<PathBuf>,
     },
     /// They do not, and a process reached it without having it on.
     Lost,
-    /// They do not pass without it, or cannot run.
-    Unusable,
+    /// They do not pass without it.
+    Fails,
+    NoMemory,
 }
 
 /// What a run with a mutant says.

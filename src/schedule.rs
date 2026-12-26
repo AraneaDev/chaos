@@ -74,6 +74,8 @@ pub struct Results {
     pub still_running: Option<String>,
     /// The time was up before every mutant was tested.
     pub partial: bool,
+    /// It is partial for another reason than the time, which a note tells.
+    pub has_other_reason: bool,
     /// How many mutants were tested at once, at the most.
     pub workers: usize,
     /// Why that was only one, when the tests were the reason.
@@ -286,6 +288,7 @@ async fn audit<'a, P: Fn(Progress)>(
             no_test_loads_file: false,
             still_running: None,
             partial: !written.is_empty(),
+            has_other_reason: false,
             workers: 1,
             one_worker_reason: None,
             confirm_jobs: 0,
@@ -373,6 +376,7 @@ async fn audit<'a, P: Fn(Progress)>(
         no_test_loads_file,
         still_running: seen.still_running,
         partial,
+        has_other_reason: false,
         workers,
         one_worker_reason,
         confirm_jobs: board.confirm_jobs(),
@@ -398,9 +402,14 @@ struct State<P> {
     running: BTreeMap<usize, u64>,
 }
 
+/// How a note starts that tells that PHPUnit did not run all tests, by a setting of the project.
+pub(crate) const STOPPED_BY_SETTING: &str = "PHPUnit stopped at";
+
 /// The outcomes so far. Tells how far it is after every new one.
 pub(crate) struct Tally<P> {
     outcomes: BTreeMap<u32, Outcome>,
+    /// Those that are not done yet, although they have an outcome.
+    unsettled: BTreeSet<u32>,
     total: usize,
     progress: P,
 }
@@ -410,6 +419,7 @@ impl<P: Fn(Progress)> Tally<P> {
         progress(Progress { done: 0, total });
         Tally {
             outcomes: BTreeMap::new(),
+            unsettled: BTreeSet::new(),
             total,
             progress,
         }
@@ -421,8 +431,33 @@ impl<P: Fn(Progress)> Tally<P> {
 
     pub fn set(&mut self, id: u32, outcome: Outcome) {
         self.outcomes.insert(id, outcome);
+        self.unsettled.remove(&id);
+        self.tell();
+    }
+
+    /// An outcome that something still has to be done for. It counts as done after `settle`.
+    pub fn set_for_now(&mut self, id: u32, outcome: Outcome) {
+        self.outcomes.insert(id, outcome);
+        self.unsettled.insert(id);
+        self.tell();
+    }
+
+    pub fn settle(&mut self, id: u32) {
+        if self.unsettled.remove(&id) {
+            self.tell();
+        }
+    }
+
+    pub fn settle_all(&mut self) {
+        if !self.unsettled.is_empty() {
+            self.unsettled.clear();
+            self.tell();
+        }
+    }
+
+    fn tell(&self) {
         (self.progress)(Progress {
-            done: self.outcomes.len(),
+            done: self.outcomes.len() - self.unsettled.len(),
             total: self.total,
         });
     }

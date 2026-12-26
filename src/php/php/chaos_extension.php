@@ -96,6 +96,18 @@ final class ChaosExtension implements Extension, Tracer
     private const array GIVEN = ['deprecation', 'notice', 'phpunit_deprecation', 'phpunit_notice'];
 
     /** The settings that say what a run fails on. The first three are not for PHPUnit 12. */
+    private const array STOPS = [
+        'stopOnDefect',
+        'stopOnError',
+        'stopOnFailure',
+        'stopOnWarning',
+        'stopOnRisky',
+        'stopOnDeprecation',
+        'stopOnNotice',
+        'stopOnIncomplete',
+        'stopOnSkipped',
+    ];
+
     private const array SETTINGS = [
         'self_deprecation' => 'SelfDeprecation',
         'direct_deprecation' => 'DirectDeprecation',
@@ -121,6 +133,9 @@ final class ChaosExtension implements Extension, Tracer
 
     /** @var array<string, bool> */
     private array $failsOn = ['error' => true];
+
+    /** @var list<string> The settings that make PHPUnit stop before the end, as in its config. */
+    private array $stopsOn = [];
 
     /** The test that runs. */
     private ?string $test = null;
@@ -163,6 +178,11 @@ final class ChaosExtension implements Extension, Tracer
         foreach (self::SETTINGS as $kind => $setting) {
             $this->failsOn[$kind] = self::isSet($configuration, $setting);
         }
+        foreach (self::STOPS as $setting) {
+            if (method_exists($configuration, $setting) && $configuration->{$setting}()) {
+                $this->stopsOn[] = $setting;
+            }
+        }
         $facade->registerTracer($this);
         ChaosRuntime::event(['event' => 'ready', 'fails_on' => array_keys(array_filter($this->failsOn))]);
     }
@@ -195,7 +215,7 @@ final class ChaosExtension implements Extension, Tracer
 
     private function executionAborted(TestRunner\ExecutionAborted $event): void
     {
-        ChaosRuntime::event(['event' => 'aborted']);
+        ChaosRuntime::event(['event' => 'aborted', 'by' => $this->stopsOn]);
     }
 
     private function executionFinished(TestRunner\ExecutionFinished $event): void

@@ -13,8 +13,9 @@ use chaos::php::schedule::{Context, test_mutants};
 use chaos::php::select::select_tests;
 use chaos::php::session::runtime_path;
 use chaos::sandbox::Sandbox;
-use chaos::schedule::{Failure, Results};
+use chaos::schedule::{Failure, Progress, Results};
 use common::php;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,9 @@ struct World {
     repo: PathBuf,
     settings: Settings,
     notes: Vec<String>,
+    /// How many mutants were done, each time that was told, with the length of the file `whole`
+    /// outside of the project then.
+    progress: RefCell<Vec<(usize, u64)>>,
     /// All that are in the audited file.
     mutants: Vec<Mutant>,
     /// Only the mutants on these lines are tested, all when it is empty.
@@ -103,6 +107,7 @@ impl World {
                 ..Settings::default()
             },
             notes: Vec::new(),
+            progress: RefCell::default(),
             mutants: Vec::new(),
             lines: Vec::new(),
             file: "src/Price.php",
@@ -163,7 +168,12 @@ impl World {
                 ..Machine::now()
             },
         };
-        let results = test_mutants(&context, stop.clone(), |_| {}, &mut self.notes).await;
+        let whole = base.join("whole");
+        let progress = |progress: Progress| {
+            let length = fs::metadata(&whole).map_or(0, |of| of.len());
+            self.progress.borrow_mut().push((progress.done, length));
+        };
+        let results = test_mutants(&context, stop.clone(), progress, &mut self.notes).await;
         drop(sandbox);
         let left = fs::read_dir(base.join(".cache/chaos/sandboxes")).unwrap();
         let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();
@@ -1636,6 +1646,200 @@ async fn a_whole_file_that_there_was_no_time_for_leaves_a_survivor() {
     assert!(letters.len() >= 4, "{letters}");
     assert_eq!(letters, "S".repeat(letters.len()), "{results:#?}");
     assert!(results.partial);
+}
+
+/// `ATest` reaches the mutants too, and then puts the right value there. `BTest` reaches them only
+/// when that has not happened, and it had a first run of its own.
+#[tokio::test]
+async fn a_file_that_another_one_keeps_from_the_mutant_runs_by_itself() {
+    let kept = KEPT.replace(
+        "    public static function rates",
+        "    public static function set(array $all): int { self::$all = $all; return 1 + 1; }\n    public static function rates",
+    );
+    let shop = "<?php
+namespace App;
+final class Shop {
+    public static function rate(int $a): int { return Price::rate($a); }
+    public static function set(): int { return Price::set([2 => 5, 3 => 21]); }
+}
+";
+    let first = class(
+        "ATest",
+        "public function testRates(): void { self::assertIsArray(Price::rates()); }
+        public function testSet(): void { (new \\ReflectionProperty(Price::class, 'all'))->setValue(null, [2 => 5, 3 => 21]); self::assertTrue(true); }",
+    );
+    let through = class(
+        "BTest",
+        "public function testTwo(): void { self::assertSame(5, Shop::rate(2)); }
+        public function testThree(): void { self::assertSame(21, Shop::rate(3)); }
+        public function testSet(): void { self::assertSame(2, Shop::set()); }",
+    )
+    .replace("use App\\Price", "use App\\Shop");
+    let files = [
+        ("src/Price.php", &*kept),
+        ("src/Shop.php", shop),
+        ("tests/ATest.php", &*first),
+        ("tests/BTest.php", &*through),
+    ];
+    let mut world = World::new(&files).await.on(&[RATES, RATES + 1]);
+    let results = world.audit().await;
+    let outcome = world.outcome(&results, RATES + 1, WRONG_RATE);
+    killed_by(outcome, "Tests\\BTest::testThree");
+}
+
+/// `testC` passes in the first run and not in the next one of the whole file.
+#[tokio::test]
+async fn a_whole_file_that_does_not_pass_is_told() {
+    let body = "
+    public function testB(): void { self::assertIsInt(Price::net(3)); }
+    public function testC(): void {
+        file_put_contents('OUTSIDE/runs', '.', FILE_APPEND);
+        self::assertSame(1, filesize('OUTSIDE/runs'));
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
+    assert!(results.partial && results.has_other_reason, "{results:#?}");
+    let told = "Some changes that survived were not tried with whole test files, which do not pass \
+                that way without a change: tests/ATest.php.";
+    assert!(
+        world.notes.iter().any(|note| note == told),
+        "{:?}",
+        world.notes
+    );
+}
+
+/// The whole file fails with a mutant every time, and without one from the third run on: after the
+/// first run and the last look.
+#[tokio::test]
+async fn a_whole_file_that_does_not_pass_afterwards_takes_the_kill_back() {
+    let body = "
+    private static int $net = 2;
+    public function testB(): void { self::$net = Price::net(3); self::assertIsInt(self::$net); }
+    public function testC(): void {
+        self::assertSame(2, self::$net);
+        file_put_contents('OUTSIDE/clean', '.', FILE_APPEND);
+        self::assertLessThan(3, filesize('OUTSIDE/clean'));
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
+    assert!(results.partial && results.has_other_reason, "{results:#?}");
+    let told = "not counted as caught, although whole test files failed with";
+    let is_told = |note: &String| note.contains(told) && note.contains("after that");
+    assert!(world.notes.iter().any(is_told), "{:?}", world.notes);
+}
+
+/// `testC` is skipped in the second run without a mutant, and sees every mutant in `net`.
+#[tokio::test]
+async fn a_test_that_does_not_do_the_same_each_time_does_not_notice_a_mutant() {
+    let body = "
+    private static int $net = 2;
+    public function testB(): void { self::$net = Price::net(3); self::assertIsInt(self::$net); }
+    public function testC(): void {
+        self::assertSame(2, self::$net);
+        file_put_contents('OUTSIDE/clean', '.', FILE_APPEND);
+        if (filesize('OUTSIDE/clean') === 2) { self::markTestSkipped('now'); }
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
+    assert!(results.partial && results.has_other_reason, "{results:#?}");
+    let told = "the test that did so does not do the same in every run without a change.";
+    let is_told = |note: &String| note.ends_with(told);
+    assert!(world.notes.iter().any(is_told), "{:?}", world.notes);
+}
+
+/// `testC` leaves a mark in each run of the whole file with a mutant.
+#[tokio::test]
+async fn a_survivor_is_done_when_its_whole_file_has_run() {
+    let body = "
+    public function testB(): void { self::assertIsInt(Price::net(3)); }
+    public function testC(): void {
+        if ((int) getenv('CHAOS_MUTANT') > 0) { file_put_contents('OUTSIDE/whole', '.', FILE_APPEND); }
+        self::assertTrue(true);
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
+    let all = results.outcomes.len();
+    assert!(all > 1);
+    let progress = world.progress.borrow();
+    let of_step = progress.iter().filter(|(_, whole)| *whole > 0);
+    let of_step: Vec<(usize, u64)> = of_step.copied().collect();
+    let expected: Vec<(usize, u64)> = (1..=all).map(|n| (n, n as u64)).collect();
+    assert_eq!(of_step, expected, "{progress:?}");
+    assert!(progress.iter().all(|(done, whole)| *done as u64 <= *whole));
+}
+
+const NO_EMPTY_RUN: &str = "<groups><exclude><group>slow</group></exclude></groups>";
+
+/// All tests in the first file are in a group that the project leaves out, and it accepts no run
+/// without a test.
+#[tokio::test]
+async fn a_ring_without_a_test_does_not_end_the_audit() {
+    let config = php::config("failOnEmptyTestSuite=\"true\"", NO_EMPTY_RUN);
+    let slow = "#[\\PHPUnit\\Framework\\Attributes\\Group('slow')]
+    public function testNet(): void { self::assertSame(2, Price::net(3)); }";
+    let shop = "<?php
+namespace App;
+final class Shop { public static function net(int $a): int { return Price::net($a); } }
+";
+    let empty = class("ATest", slow);
+    let through = class(
+        "BTest",
+        "public function testNet(): void { self::assertSame(2, Shop::net(3)); }",
+    )
+    .replace("use App\\Price", "use App\\Shop");
+    let through = &*through;
+    let direct = class(
+        "ATest",
+        "public function testTotal(): void { self::assertSame(3, Price::total(1, 2)); }",
+    );
+    let last = class("BTest", slow)
+        .replace("use App\\Price", "use App\\Shop")
+        .replace("Price::net", "Shop::net");
+    // The first ring has no test, and then the second one.
+    for (first, second, line) in [(&*empty, through, NET), (&*direct, &*last, TOTAL)] {
+        let files = [
+            ("phpunit.xml", &*config),
+            ("src/Shop.php", shop),
+            ("tests/ATest.php", first),
+            ("tests/BTest.php", second),
+        ];
+        let mut world = World::new(&files).await;
+        let results = world.audit().await;
+        assert_eq!(world.letters(&results, line), "K", "{results:#?}");
+    }
+
+    let files = [("phpunit.xml", &*config), ("tests/ATest.php", &*empty)];
+    let mut world = World::new(&files).await;
+    let failure = world.try_audit(&CancellationToken::new()).await;
+    let failure = failure.unwrap_err().to_string();
+    assert!(failure.contains("PHPUnit has run no test"), "{failure}");
+}
+
+/// PHPUnit accepts the run, and `testNet` never runs.
+#[tokio::test]
+async fn a_setting_that_stops_phpunit_is_told() {
+    let body = "public function testWeak(): void { self::assertIsInt(Price::net(3)); }
+    public function testSkip(): void { self::markTestSkipped('later'); }
+    public function testNet(): void { self::assertSame(2, Price::net(3)); }";
+    for (setting, told) in [
+        ("stopOnSkipped=\"true\"", true),
+        // It has nothing to stop at.
+        ("stopOnFailure=\"true\"", false),
+    ] {
+        let config = php::config(setting, "");
+        let mut world = World::with(body, &[("phpunit.xml", &config)]).await;
+        world.audit().await;
+        let note = "PHPUnit stopped at Tests\\ATest::testSkip because of `stopOnSkipped`, so the \
+                    tests after it did not run.";
+        let is_told = world.notes.iter().any(|n| n == note);
+        assert_eq!(is_told, told, "{setting}: {:?}", world.notes);
+        // The stop is the reason, and not that the file does not pass.
+        assert!(!world.notes.iter().any(|n| n.contains("do not pass")));
+    }
 }
 
 /// The groups are those of the folder and of the file in the config, and no test names one.

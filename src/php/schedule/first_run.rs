@@ -8,7 +8,7 @@ use crate::mutant::Outcome;
 use crate::php::session::{End, JobEnd};
 use crate::python::session::Signal;
 use crate::schedule::bounds::Halt;
-use crate::schedule::{Failure, reason, stopped_note};
+use crate::schedule::{Failure, STOPPED_BY_SETTING, reason, stopped_note};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -47,6 +47,8 @@ pub struct Seen {
     files_cut_short: bool,
     /// One of these was stopped, with the reason for a mutant that nothing has reached.
     files_stopped: Option<&'static str>,
+    /// What to tell when PHPUnit stopped before the end by a setting of the project.
+    pub stopped: BTreeSet<String>,
 }
 
 impl Seen {
@@ -144,6 +146,9 @@ impl Seen {
         }
         self.loaded |= end.tokens.iter().any(|token| token == work.ctx.token);
         self.lost |= end.lost_process;
+        if end.stopped_early {
+            self.stopped.extend(stopped_by_setting(end));
+        }
         Ok(())
     }
 }
@@ -160,12 +165,18 @@ pub async fn first_run(
     let until = Instant::now() + work.bounds.left().min(work.ctx.settings.time_limit) / 2;
     let is_late = || Instant::now() >= until;
     let mut before: Vec<PathBuf> = Vec::new();
+    let mut has_test = false;
+    let mut no_test = None;
     for (number, ring) in work.ctx.selection.rings.iter().enumerate() {
         if wanted.is_subset(&seen.reached()) || (number > 0 && is_late()) {
             return Ok(seen);
         }
         let mut files = ring.clone();
         let mut run = run(lane, &files, Source::Changed(None), until, notes).await?;
+        // The next ring can have one.
+        if run.end.is_empty {
+            no_test = no_test.or(Some(run.end.output.clone()));
+        }
         if number > 0 && run.end.end != End::TimedOut && !failing(&run.end).is_empty() && !is_late()
         {
             // These can need a test of an earlier ring.
@@ -188,13 +199,28 @@ pub async fn first_run(
         if !failing(&end).is_empty() {
             end = settle(lane, &mut seen, &files, run, until, notes).await?;
         }
+        has_test |= !end.tests.is_empty();
         lane.know(&end);
         seen.take(work, &files, end)?;
         seen.files_used += ring.len();
         before.extend(ring.iter().cloned());
     }
+    if let Some(output) = no_test.filter(|_| !has_test) {
+        let text = format!("PHPUnit has run no test:\n{output}");
+        return Err(Failure::Runner { text });
+    }
     seen.all_rings_ran = true;
     Ok(seen)
+}
+
+/// What to tell of a run that PHPUnit has stopped, when a setting of the project did that.
+fn stopped_by_setting(end: &JobEnd) -> Option<String> {
+    let last = &end.tests.last()?.id;
+    let settings: Vec<String> = end.stopped_by.iter().map(|s| format!("`{s}`")).collect();
+    let settings = (!settings.is_empty()).then(|| settings.join(" or "))?;
+    Some(format!(
+        "{STOPPED_BY_SETTING} {last} because of {settings}, so the tests after it did not run."
+    ))
 }
 
 /// Leaves out the tests of the class that did not come to its end. Gives what they reached.
@@ -234,6 +260,9 @@ async fn run(
         Err(Halt::Memory) => return Err(Failure::NotEnoughMemory { running: None }),
         Err(Halt::Failed(failure)) => return Err(failure),
     };
+    if ran.end.is_empty {
+        ran.end.end = End::Finished { code: 0 };
+    }
     if let End::Failed { reason } = ran.end.end {
         return Err(Failure::Runner { text: reason });
     }

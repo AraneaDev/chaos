@@ -7,7 +7,7 @@ use crate::ignored::{Entry, FILE, IgnoredChange};
 use crate::mutant::{Mutant, Mutator, Outcome, RAISES, Skipped};
 use crate::project::Language;
 use crate::python::instrument::{LeftOut, NOT_VALID};
-use crate::schedule::{Progress, Results, reason};
+use crate::schedule::{Progress, Results, STOPPED_BY_SETTING, reason};
 use crate::typescript::instrument::BREAKS_FILE;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -788,7 +788,11 @@ impl Report {
         }
         if self.no_test_loads_file {
             let _ = writeln!(out, "{}", no_test_loads(language_of(&self.file)));
-        } else if self.killed + self.timed_out == 0 && self.score.is_some() {
+        } else if self.killed + self.timed_out == 0
+            && self.score.is_some()
+            // Then a note has the cause.
+            && !(self.notes.iter()).any(|note| note.starts_with(STOPPED_BY_SETTING))
+        {
             out.push_str(
                 "Nothing was caught. Check that the tests assert something. The setup can be the cause too: tests that do not reach this code, or a copy of the project that lacks a file they need.\n",
             );
@@ -916,7 +920,7 @@ pub(crate) fn stopped_at_time_limit(results: &Results) -> bool {
     });
     match not_run.next() {
         // Then what is missing are the last checks, for which there was no time.
-        None => results.partial,
+        None => results.partial && !results.has_other_reason,
         Some(first) => first == reason::TIME_UP || not_run.any(|r| r == reason::TIME_UP),
     }
 }
@@ -1806,6 +1810,32 @@ Survived, worst first (10 of 10 places):
         assert!(text.contains("The setup can be the cause"), "{text}");
     }
 
+    #[test]
+    fn a_stop_by_a_setting_is_the_cause_when_nothing_was_caught() {
+        let mut report = full();
+        report.killed = 0;
+        report.timed_out = 0;
+        report.score = Some(0);
+        let note = format!("{STOPPED_BY_SETTING} T::testA because of `stopOnSkipped`.");
+        report.notes = vec![note.clone()];
+        let text = report.text();
+        assert!(!text.contains("Nothing was caught."), "{text}");
+        assert!(text.contains(&note), "{text}");
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["notes"][0], note);
+    }
+
+    #[test]
+    fn a_partial_result_is_not_always_because_of_the_time() {
+        let mut results = Results {
+            partial: true,
+            ..Results::default()
+        };
+        assert!(stopped_at_time_limit(&results));
+        results.has_other_reason = true;
+        assert!(!stopped_at_time_limit(&results));
+    }
+
     fn mutant(id: u32, mutator: Mutator, line: u32) -> Mutant {
         Mutant {
             id,
@@ -1857,6 +1887,7 @@ Survived, worst first (10 of 10 places):
             no_test_loads_file: false,
             still_running: None,
             partial: false,
+            has_other_reason: false,
             workers: 1,
             one_worker_reason: None,
             confirm_jobs: 0,
@@ -1918,6 +1949,7 @@ Survived, worst first (10 of 10 places):
                 no_test_loads_file: false,
                 still_running: None,
                 partial: false,
+                has_other_reason: false,
                 workers: 1,
                 one_worker_reason: None,
                 confirm_jobs: 0,
@@ -2029,6 +2061,7 @@ Survived, worst first (10 of 10 places):
             no_test_loads_file: false,
             still_running: None,
             partial: false,
+            has_other_reason: false,
             workers: 1,
             one_worker_reason: None,
             confirm_jobs: 0,

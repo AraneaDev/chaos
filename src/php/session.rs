@@ -120,6 +120,12 @@ pub struct JobEnd {
     /// PHPUnit has left tests out: it stopped at a failure or, by a setting of the project, at
     /// something else. When nothing has failed, this run tells nothing about a mutant.
     pub stopped_early: bool,
+    /// The settings that can have made it stop, such as `stopOnSkipped`: those of the project, and
+    /// with `Job::stop_on_defect` also those of Chaos.
+    pub stopped_by: Vec<String>,
+    /// No test ran and nothing went wrong, but the project does not accept a run without a test.
+    /// Then `end` is `Failed`.
+    pub is_empty: bool,
     /// What makes a run fail in this project, for `Session::know`.
     pub fails_on: Vec<String>,
     /// The end of what PHPUnit and the tests have printed. It can have secrets of the project in
@@ -162,6 +168,8 @@ impl JobEnd {
             lost_process: false,
             lost: Vec::new(),
             stopped_early: false,
+            stopped_by: Vec::new(),
+            is_empty: false,
             fails_on: Vec::new(),
             output: String::new(),
             starved: Duration::ZERO,
@@ -523,6 +531,12 @@ impl Session {
         if let Some(id) = unfinished.as_mut().and_then(|test| test.id.as_mut()) {
             name_in(id);
         }
+        // Without the extension nobody knows whether PHPUnit got to the tests.
+        let is_empty = matches!(end, End::Failed { .. })
+            && events.ready
+            && events.code == Some(1)
+            && tests.is_empty()
+            && problems.is_empty();
         let mut end = JobEnd {
             tests,
             unfinished,
@@ -533,6 +547,8 @@ impl Session {
             lost_process: events.lost_process,
             lost: events.lost.into_iter().collect(),
             stopped_early: events.aborted,
+            stopped_by: events.aborted_by,
+            is_empty,
             fails_on: events.fails_on,
             output,
             starved,

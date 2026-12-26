@@ -791,6 +791,8 @@ pub mod tests {
             lost_process: false,
             lost: vec![],
             stopped_early: false,
+            stopped_by: vec![],
+            is_empty: false,
             fails_on: vec![],
             output: String::new(),
             starved: Duration::ZERO,

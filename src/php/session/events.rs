@@ -12,7 +12,7 @@
 //!
 //! The extension writes these, only in the process of PHPUnit itself:
 //!
-//! - `ready` with `fails_on`, `started` before the first test, `aborted` when PHPUnit stops early,
+//! - `ready` with `fails_on`, `started` before the first test, `aborted` with `by` when PHPUnit stops early,
 //!   `outside` with the files that were loaded from outside of the copy, and `finished` with the
 //!   exit `code`.
 //! - `process` when PHPUnit starts a process of its own. That one writes `process_outside` when it
@@ -47,7 +47,10 @@ enum Event {
         fails_on: Vec<String>,
     },
     Started,
-    Aborted,
+    Aborted {
+        #[serde(default)]
+        by: Vec<String>,
+    },
     Outside {
         files: Vec<PathBuf>,
     },
@@ -164,6 +167,8 @@ pub(super) struct Events {
     pub ready: bool,
     pub started: bool,
     pub aborted: bool,
+    /// The settings that can have done that.
+    pub aborted_by: Vec<String>,
     /// The tests are over, and PHPUnit only has to tell about them.
     pub done: bool,
     pub code: Option<i32>,
@@ -291,7 +296,10 @@ impl Reader {
                 events.fails_on = fails_on;
             }
             Event::Started => events.started = true,
-            Event::Aborted => events.aborted = true,
+            Event::Aborted { by } => {
+                events.aborted = true;
+                events.aborted_by = by;
+            }
             Event::Outside { files } => {
                 events.done = true;
                 self.outside.extend(files);
