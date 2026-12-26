@@ -22,12 +22,15 @@
 //! - Tests without an answer run again beside others, with the mutant and without it: all of their
 //!   files together, each whole file, and only those of a file. When one of them still has no
 //!   answer, the mutant is not measured.
-//! - Before a mutant has survived, the whole files of the tests that reached it run once with it, if
-//!   they have more tests. One of those can see what a test before it has worked out and kept. When
-//!   the audited file has statics, that can also be a test in another file, so all files that reach
-//!   anything in it run then. Files that do not pass together without the mutant run by themselves,
-//!   and one that does not pass then says nothing. A defect has to come twice, since it can be
-//!   about a test that has nothing to do with the mutant.
+//! - When every mutant has an answer, the whole files of the tests that reached one that has survived
+//!   run once with it, if they have more tests. One of those can see what a test before it has
+//!   worked out and kept. When the audited file has statics, that can also be a test in another
+//!   file, so all files that reach anything in it run then. They can also keep the mutant from being
+//!   reached, and then only the files of the tests that reached it run. Files that do not pass
+//!   together without the mutant run by themselves, and one that does not pass then says nothing. A
+//!   defect has to come three times, since it can be about a test that has nothing to do with the
+//!   mutant. When there is no time for this, the mutant has still survived, and the report is
+//!   partial.
 //! - A hang while other workers were busy counts when it comes back, and else the mutant is tested
 //!   again when nothing else runs.
 //! - At the end the tests that killed run once more without a mutant. What went wrong since is the
@@ -154,6 +157,10 @@ const SAME_NUMBER_RUNS: usize = 8;
 /// does, and the others are when something was in its way.
 const OTHER_NUMBERS: usize = 3;
 
+/// How often whole files have to notice a mutant that the tests which reached it do not. A test
+/// beside these can fail now and then by itself.
+const DEFECTS: usize = 3;
+
 /// How many test files the note names.
 const NAMED: usize = 3;
 
@@ -227,15 +234,9 @@ async fn audit<'a, P: Fn(Progress)>(
     let began = Instant::now();
     let mut seen = first_run(work, &mut lanes[0], &written, notes).await?;
     let took = began.elapsed();
-    // The files between which statics of the audited file can keep a value.
-    let keeping_in = |known: &Known| {
-        let has_statics = ctx.instrumented.has_statics;
-        has_statics.then(|| known.files_that_reach()).flatten()
-    };
     let known = Known::new(&seen.runs, &seen.unusable());
     let tests_used = known.count();
-    let keeping = keeping_in(&known);
-    let round = Round::new(work, known, keeping, tally);
+    let round = Round::new(work, known, tally);
     let reached = round.known.reached();
     let tasks: Vec<Task> = written
         .intersection(&reached)
@@ -256,8 +257,7 @@ async fn audit<'a, P: Fn(Progress)>(
     let mut last = None;
     if seen.runs.len() > runs {
         let known = Known::new(&seen.runs[runs..], &seen.unusable());
-        let keeping = keeping_in(&Known::new(&seen.runs, &seen.unusable()));
-        let round = Round::new(work, known, keeping, tally);
+        let round = Round::new(work, known, tally);
         reached = round.known.reached();
         // Those that nothing has noticed so far too, after the ones without any result.
         let first = unreached.intersection(&reached).copied();
@@ -286,6 +286,16 @@ async fn audit<'a, P: Fn(Progress)>(
     for &id in unreached.difference(&reached) {
         set(id, seen.unreached(id));
     }
+    // After the files that are tried last, which need the time more.
+    let mut doubts = Doubts::default();
+    let rounds: Vec<_> = [Some(round), last].into_iter().flatten().collect();
+    for round in &rounds {
+        checked &= round.look_again(&mut lanes[0], &mut doubts).await?;
+    }
+    // This can take the longest, and only looks for more than is known already.
+    let known = Known::new(&seen.runs, &seen.unusable());
+    let whole = Round::after(rounds, known);
+    checked &= whole.try_whole_files(&mut lanes[0]).await?;
     for &id in &seen.no_answer {
         let survived = matches!(
             tally.lock().unwrap().get(id),
@@ -295,11 +305,6 @@ async fn audit<'a, P: Fn(Progress)>(
             let reason = reason::ALSO_UNRELIABLE;
             set(id, Outcome::NotMeasured { reason });
         }
-    }
-    // After the files that are tried last, which need the time more.
-    let mut doubts = Doubts::default();
-    for round in [Some(round), last].into_iter().flatten() {
-        checked &= round.look_again(&mut lanes[0], &mut doubts).await?;
     }
     for &id in &written {
         let outcome = tally.lock().unwrap().get(id).cloned();
@@ -522,9 +527,6 @@ enum Tested {
 struct Round<'a, P> {
     work: &'a Work<'a>,
     known: Known,
-    /// The files that run together for a mutant that no test has noticed, when a value can be kept
-    /// from one to another. Those of the rounds before too.
-    keeping: Option<Tests>,
     /// Whether the tests do the same in every run without a mutant.
     steady: Mutex<Steady>,
     tally: &'a Mutex<Tally<P>>,
@@ -534,25 +536,40 @@ struct Round<'a, P> {
     kills: Mutex<Vec<(Tests, Task)>>,
     /// Tests that fail alone, with a mutant and without it.
     unreliable: Mutex<BTreeSet<String>>,
+    /// The tests of each run that PHPUnit has accepted, for the mutants that have survived.
+    survived: Mutex<BTreeMap<u32, Vec<Tests>>>,
 }
 
 impl<'a, P: Fn(Progress)> Round<'a, P> {
-    fn new(
-        work: &'a Work<'a>,
-        known: Known,
-        keeping: Option<Tests>,
-        tally: &'a Mutex<Tally<P>>,
-    ) -> Round<'a, P> {
+    fn new(work: &'a Work<'a>, known: Known, tally: &'a Mutex<Tally<P>>) -> Round<'a, P> {
         Round {
             work,
             steady: Mutex::new(Steady::new(&known)),
-            keeping,
             known,
             tally,
             checks: Mutex::default(),
             kills: Mutex::default(),
             unreliable: Mutex::default(),
+            survived: Mutex::default(),
         }
+    }
+
+    /// One that goes on with what these have found. `known` has the tests of all of them.
+    fn after(rounds: Vec<Round<'a, P>>, known: Known) -> Round<'a, P> {
+        let all = Round::new(rounds[0].work, known, rounds[0].tally);
+        for round in rounds {
+            // What fails can have failed because other lanes were busy.
+            let passes =
+                |cell: &Arc<OnceCell<Without>>| matches!(cell.get(), Some(Without::Pass(_)));
+            let checks = round.checks.into_inner().unwrap().into_iter();
+            let mut kept = all.checks.lock().unwrap();
+            kept.extend(checks.filter(|(_, cell)| passes(cell)));
+            let mut survived = all.survived.lock().unwrap();
+            for (id, ran) in round.survived.into_inner().unwrap() {
+                survived.entry(id).or_default().extend(ran);
+            }
+        }
+        all
     }
 
     fn set(&self, id: u32, outcome: Outcome) {
@@ -630,12 +647,10 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         }
         Ok(match sum.no_answer {
             None if sum.has_answer => {
-                match self.with_their_neighbours(lane, task, alone, &sum).await? {
-                    Some(tested) => tested,
-                    None => Tested::Outcome(Outcome::Survived {
-                        tests_run: sum.tests_run,
-                    }),
-                }
+                self.survived.lock().unwrap().insert(task.id, sum.ran);
+                Tested::Outcome(Outcome::Survived {
+                    tests_run: sum.tests_run,
+                })
             }
             // Tests that need another file fail in every run.
             Some(NoAnswer::Fails) => {
@@ -783,95 +798,153 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         Ok(None)
     }
 
+    /// Runs whole files with each mutant that has survived, now that nothing else runs. False when
+    /// there was no time for all of it, and what is not done leaves a mutant as it was.
+    async fn try_whole_files(&self, lane: &mut Lane<'a>) -> Result<bool, Failure> {
+        // The files between which statics of the audited file can keep a value.
+        let has_statics = self.work.ctx.instrumented.has_statics;
+        let keeping = has_statics.then(|| self.known.files_that_reach()).flatten();
+        let survived = std::mem::take(&mut *self.survived.lock().unwrap());
+        let mut before = BTreeMap::new();
+        let mut in_time = true;
+        for (id, ran) in survived {
+            let outcome = self.tally.lock().unwrap().get(id).cloned();
+            let Some(outcome @ Outcome::Survived { .. }) = outcome else {
+                continue;
+            };
+            let task = Task::new(id);
+            let mut tested = self
+                .with_their_neighbours(lane, &task, keeping.as_ref(), &ran)
+                .await;
+            if matches!(tested, Ok(Some(Tested::Unsure(_)))) {
+                tested = self
+                    .with_their_neighbours(lane, &task, keeping.as_ref(), &ran)
+                    .await;
+            }
+            match tested {
+                Ok(None) | Err(Halt::Memory) => {}
+                Ok(Some(Tested::Outcome(outcome))) => self.set(id, outcome),
+                Ok(Some(Tested::Unsure(reason))) => self.set(id, Outcome::NotMeasured { reason }),
+                Ok(Some(Tested::Killed { outcome: now, by })) => {
+                    self.set(id, now);
+                    self.keep_time_for(lane, &by);
+                    self.kills.lock().unwrap().push((by, task));
+                    before.insert(id, outcome);
+                }
+                Err(Halt::Deadline) => {
+                    in_time = false;
+                    break;
+                }
+                Err(Halt::Failed(failure)) => return Err(failure),
+            }
+        }
+        let again = Mutex::new(Vec::new());
+        in_time &= self.check_again(lane, &again).await?;
+        // These files do not pass without it any more, or there was no time to see that.
+        let mut taken_back: BTreeSet<u32> =
+            again.into_inner().unwrap().iter().map(|t| t.id).collect();
+        let is_open = |id: &u32| {
+            let tally = self.tally.lock().unwrap();
+            matches!(tally.get(*id), Some(Outcome::NotMeasured { .. }))
+        };
+        taken_back.extend(before.keys().copied().filter(is_open));
+        for id in taken_back {
+            self.set(id, before[&id].clone());
+        }
+        Ok(in_time)
+    }
+
     /// Runs the whole files of the tests that reached a mutant, which none of these has noticed: a
-    /// test beside them can use what one of them has worked out. `None` when nothing new comes of
-    /// it.
+    /// test beside them can use what one of them has worked out. With `keeping` these files run
+    /// together first, since a value can be kept from one to another. `ran` has what PHPUnit has
+    /// accepted before. `None` when nothing new comes of it.
     async fn with_their_neighbours(
         &self,
         lane: &mut Lane<'a>,
         task: &Task,
-        alone: bool,
-        sum: &Sum,
+        keeping: Option<&Tests>,
+        ran: &[Tests],
     ) -> Result<Option<Tested>, Halt> {
         let reached_by = self.known.reached_by(task.id);
         if reached_by.is_empty() {
             return Ok(None);
         }
         let own = self.known.whole_files(&reached_by);
-        let Some(together) = self.keeping.clone().or(own) else {
-            return Ok(None);
-        };
         let by_itself = |file: &PathBuf| Tests::all_in(std::slice::from_ref(file));
         let has_run = |file: &PathBuf| {
             let all = self.known.numbers(&by_itself(file));
-            let mut ran = sum.ran.iter().map(|ran| self.known.numbers(ran));
+            let mut ran = ran.iter().map(|ran| self.known.numbers(ran));
             !all.is_empty() && ran.any(|ran| all.is_subset(&ran))
         };
-        let is_done = match self.keeping {
-            // The order of the files matters then.
-            Some(_) if together.files.len() > 1 => {
-                let mut ran = sum.ran.iter();
-                ran.any(|ran| self.known.same(ran) == together)
+        // The order of the files matters when they keep something.
+        let is_done = |tests: &Tests| match keeping {
+            Some(keeping) if tests == keeping && tests.files.len() > 1 => {
+                ran.iter().any(|ran| self.known.same(ran) == *tests)
             }
-            _ => together.files.iter().all(has_run),
+            _ => tests.files.iter().all(has_run),
         };
-        if is_done {
-            return Ok(None);
-        }
-        let mut ways = VecDeque::from([together.clone()]);
+        let mut ways: VecDeque<Tests> = keeping.or(own.as_ref()).cloned().into_iter().collect();
+        let mut tried: Vec<Tests> = Vec::new();
         let mut has_lost = false;
         while let Some(tests) = ways.pop_front() {
-            match self.noticed_twice(lane, task, &tests, alone).await? {
+            if tried.contains(&tests) || is_done(&tests) {
+                continue;
+            }
+            let of_each = tests.files.iter().map(by_itself);
+            match self.noticed_each_time(lane, task, &tests).await? {
                 Whole::Tested(tested) => return Ok(Some(tested)),
                 Whole::Lost => has_lost = true,
-                Whole::Accepted => {}
-                Whole::Unusable if tests == together && tests.files.len() > 1 => {
-                    let left = tests.files.iter().filter(|file| !has_run(file));
-                    ways.extend(left.map(by_itself));
-                }
-                Whole::Unusable => {}
+                Whole::Accepted { reached: true } => {}
+                // Another file can have kept them from getting to it.
+                Whole::Accepted { reached: false } => match &own {
+                    Some(own) if Some(&tests) == keeping && tests != *own => {
+                        ways.push_back(own.clone());
+                    }
+                    _ => ways.extend(of_each),
+                },
+                Whole::Unusable => ways.extend(of_each),
             }
+            tried.push(tests);
         }
         let reason = reason::LOST_PROCESS;
         Ok(has_lost.then_some(Tested::Outcome(Outcome::NotMeasured { reason })))
     }
 
-    /// Whether whole files notice a mutant in two runs, and pass without it.
-    async fn noticed_twice(
+    /// Whether whole files notice a mutant in each of `DEFECTS` runs, and pass without it.
+    async fn noticed_each_time(
         &self,
         lane: &mut Lane<'a>,
         task: &Task,
         tests: &Tests,
-        alone: bool,
     ) -> Result<Whole, Halt> {
-        // Files that never fit say nothing.
-        let or_unusable = |halt| match halt {
-            Halt::Memory if alone => Ok(Whole::Unusable),
-            halt => Err(halt),
-        };
-        match self.without(lane, tests, alone).await {
+        match self.without(lane, tests, false).await {
             Ok(Without::Pass(_)) => {}
-            Ok(Without::Stopped(signal)) if !alone => {
-                return Ok(Whole::Tested(Tested::Unsure(reason::stopped(signal))));
+            // Files that never fit say nothing.
+            Ok(Without::Fail | Without::Stopped(_)) | Err(Halt::Memory) => {
+                return Ok(Whole::Unusable);
             }
-            Ok(Without::Fail | Without::Stopped(_)) => return Ok(Whole::Unusable),
-            Err(halt) => return or_unusable(halt),
+            Err(halt) => return Err(halt),
         }
-        for is_second in [false, true] {
-            match self.with_passing(lane, task, tests).await {
-                Ok(Together::Tested(Tested::Killed { .. })) if !is_second => {}
-                Ok(Together::Tested(tested)) => return Ok(Whole::Tested(tested)),
-                Ok(Together::Clean(run)) if run.ran.end.lost.contains(&task.id) => {
-                    return Ok(Whole::Lost);
-                }
+        for number in 1..=DEFECTS {
+            let run = match self.run(lane, task, tests).await {
+                Ok(Ok(run)) => run,
+                Ok(Err(reason)) => return Ok(Whole::Tested(Tested::Unsure(reason))),
+                Err(Halt::Memory) => return Ok(Whole::Unusable),
+                Err(halt) => return Err(halt),
+            };
+            match run.said {
+                Said::Defect(_) if run.reached && number < DEFECTS => {}
+                Said::Defect(_) => return Ok(Whole::Tested(run.noticed_by(tests))),
+                Said::Nothing => return Ok(Whole::Tested(Tested::Unsure(reason::NO_JOB))),
+                _ if run.ran.end.lost.contains(&task.id) => return Ok(Whole::Lost),
                 // PHPUnit accepts it, also when the mutant changes which tests there are.
-                Ok(Together::Clean(_) | Together::Open(_) | Together::Fails) => {
-                    return Ok(Whole::Accepted);
+                Said::Clean | Said::Open(_) => {
+                    let reached = run.reached;
+                    return Ok(Whole::Accepted { reached });
                 }
-                Err(halt) => return or_unusable(halt),
             }
         }
-        unreachable!("the second time does not go on")
+        unreachable!("the last time does not go on")
     }
 
     /// Tests a mutant with the groups in `Sum::open`, which have not answered yet, each time beside
@@ -1214,8 +1287,13 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             // One that fails now does not keep the others from telling what they do.
             match lane.run_all(&tests, Source::Changed(None), limit).await {
                 Ok((mut ran, _)) if matches!(ran.end.end, End::Finished { .. }) => {
+                    let is_clean = ran.end.is_clean();
                     ran.end.accept_own();
-                    self.learn(&tests, &ran, false);
+                    let shown = self.learn(&tests, &ran, false);
+                    if is_clean {
+                        let passes = Arc::new(OnceCell::from(Without::Pass(shown)));
+                        self.checks.lock().unwrap().insert(tests, passes);
+                    }
                 }
                 Err(Halt::Failed(failure)) => return Err(failure),
                 Ok(_) | Err(Halt::Memory | Halt::Deadline) => {
@@ -1327,7 +1405,10 @@ enum Whole {
     /// They notice it, or nobody knows.
     Tested(Tested),
     /// They do not.
-    Accepted,
+    Accepted {
+        /// Whether they got to it at all.
+        reached: bool,
+    },
     /// They do not, and a process reached it without having it on.
     Lost,
     /// They do not pass without it, or cannot run.

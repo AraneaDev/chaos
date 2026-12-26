@@ -15,7 +15,7 @@ use chaos::php::session::runtime_path;
 use chaos::sandbox::Sandbox;
 use chaos::schedule::{Failure, Results};
 use common::php;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -1476,6 +1476,168 @@ async fn a_neighbour_that_fails_once_does_not_notice_a_mutant() {
     assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
 }
 
+/// Twice is still chance: with this one the whole file fails in two runs with the same mutant.
+#[tokio::test]
+async fn a_neighbour_that_fails_twice_does_not_notice_a_mutant() {
+    let body = "
+    private static int $net = 2;
+    public function testB(): void { self::$net = Price::net(3); self::assertIsInt(self::$net); }
+    public function testC(): void {
+        if (self::$net !== 2 && (int) @filesize('OUTSIDE/fails') < 2) {
+            file_put_contents('OUTSIDE/fails', '.', FILE_APPEND);
+            self::fail();
+        }
+        self::assertTrue(true);
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(fs::read(world.base().join("fails")).unwrap().len(), 2);
+    assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
+}
+
+/// `ATest` leaves a value behind, so `BTest` does not get to the mutants when it runs after that.
+/// Nothing in `BTest` names the audited class, so it had a first run of its own.
+#[tokio::test]
+async fn a_value_that_another_file_sets_does_not_hide_a_mutant() {
+    let kept = KEPT.replace(
+        "    public static function rates",
+        "    public static function set(array $all): void { self::$all = $all; }\n    public static function rates",
+    );
+    let shop = "<?php
+namespace App;
+final class Shop { public static function rate(int $a): int { return Price::rate($a); } }
+";
+    let sets = class(
+        "ATest",
+        "public function testSet(): void { Price::set([2 => 5, 3 => 21]); self::assertSame(5, Price::rate(2)); }",
+    );
+    let through = rate_test("BTest")
+        .replace("use App\\Price", "use App\\Shop")
+        .replace("Price::", "Shop::");
+    let files = [
+        ("src/Price.php", &*kept),
+        ("src/Shop.php", shop),
+        ("tests/ATest.php", &*sets),
+        ("tests/BTest.php", &*through),
+    ];
+    let mut world = World::new(&files).await.on(&[RATES + 1]);
+    let results = world.audit().await;
+    let outcome = world.outcome(&results, RATES + 1, WRONG_RATE);
+    killed_by(outcome, "Tests\\BTest::testThree");
+}
+
+/// `BTest`, which only runs after the others: `CLASS` in it is code that no search can follow to the
+/// audited class.
+fn tried_last(body: &str) -> String {
+    let start = "$class = 'App' . chr(92) . 'Pri' . 'ce';";
+    format!(
+        "<?php
+namespace Tests;
+final class BTest extends \\PHPUnit\\Framework\\TestCase {{
+{}
+}}
+",
+        body.replace("CLASS", start)
+    )
+}
+
+/// `UNUSED` is one line lower in it.
+fn with_static() -> String {
+    PRICE.replace(
+        "    public static function unused",
+        "    public static int $count = 0;\n    public static function unused",
+    )
+}
+
+/// `testC` starts a program without its environment once a mutant has changed a value. `ATest` ran
+/// in an earlier round than the mutant was reached.
+#[tokio::test]
+async fn a_program_that_loses_the_mutant_is_seen_beside_files_of_an_earlier_round() {
+    let first = class(
+        "ATest",
+        "public function testTotal(): void { self::assertSame(3, Price::total(1, 2)); }",
+    );
+    let last = tried_last(
+        "    private static int $unused = 4;
+    public function testB(): void {
+        CLASS
+        self::$unused = $class::unused(2);
+        self::assertIsInt(self::$unused);
+    }
+    public function testC(): void {
+        if (self::$unused !== 4) {
+            $code = 'require \"' . dirname(__DIR__) . '/bootstrap.php\"; echo App\\Price::unused(2);';
+            shell_exec('env -i ' . escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg($code));
+        }
+        self::assertTrue(true);
+    }",
+    );
+    let files = [
+        ("src/Price.php", &*with_static()),
+        ("tests/ATest.php", &*first),
+        ("tests/BTest.php", &*last),
+    ];
+    let mut world = World::new(&files).await.on(&[UNUSED + 1]);
+    let results = world.audit().await;
+    let outcome = world.outcome(&results, UNUSED + 1, "$a / 2");
+    not_measured(outcome, "Chaos cannot switch mutants on");
+}
+
+/// Each test leaves a line with the mutant that is on, and only whole files have `testOther`.
+#[tokio::test]
+async fn whole_files_run_when_every_mutant_has_had_its_first_run() {
+    let note = "file_put_contents('OUTSIDE/runs', getenv('CHAOS_MUTANT') . ' ' . $this->name() . PHP_EOL, FILE_APPEND);";
+    let first = class(
+        "ATest",
+        &"public function testTotal(): void { NOTE self::assertIsInt(Price::total(1, 2)); }
+        public function testNet(): void { NOTE self::assertIsInt(Price::net(3)); }
+        public function testOther(): void { NOTE self::assertTrue(true); }"
+            .replace("NOTE", note),
+    );
+    let last = tried_last(
+        &"    public function testUnused(): void { NOTE CLASS self::assertIsNumeric($class::unused(2)); }"
+            .replace("NOTE", note),
+    );
+    let files = [
+        ("src/Price.php", &*with_static()),
+        ("tests/ATest.php", &*first),
+        ("tests/BTest.php", &*last),
+    ];
+    let mut world = World::new(&files).await.on(&[TOTAL, NET, UNUSED + 1]);
+    let results = world.audit().await;
+    let letters: String = results.outcomes.values().map(letter).collect();
+    assert_eq!(letters, "S".repeat(letters.len()), "{results:#?}");
+    let text = fs::read_to_string(world.base().join("runs")).unwrap();
+    let ran: Vec<(u32, &str)> = text
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter_map(|(id, name)| Some((id.parse().ok()?, name)))
+        .filter(|(id, _)| *id > 0)
+        .collect();
+    let whole = ran.iter().position(|(_, name)| *name == "testOther");
+    let before: BTreeSet<u32> = ran[..whole.unwrap()].iter().map(|(id, _)| *id).collect();
+    assert!(before.iter().eq(results.outcomes.keys()), "{text}");
+}
+
+/// The runs of the whole file take longer together than there is time.
+#[tokio::test]
+async fn a_whole_file_that_there_was_no_time_for_leaves_a_survivor() {
+    let body = "
+    public function testTotal(): void { self::assertIsInt(Price::total(1, 2)); }
+    public function testNet(): void { self::assertIsInt(Price::net(3)); }
+    public function testOther(): void {
+        sleep((int) getenv('CHAOS_MUTANT') > 0 ? 3 : 1);
+        self::assertTrue(true);
+    }";
+    let mut world = World::with(body, &[]).await.on(&[TOTAL, NET]);
+    world.settings.time_limit = Duration::from_secs(12);
+    let results = world.audit().await;
+    let letters: String = results.outcomes.values().map(letter).collect();
+    assert!(letters.len() >= 4, "{letters}");
+    assert_eq!(letters, "S".repeat(letters.len()), "{results:#?}");
+    assert!(results.partial);
+}
+
 /// `BTest` reaches other code of the audited file, and leaves a line for each run.
 #[tokio::test]
 async fn other_test_files_run_with_a_survivor_only_when_the_audited_file_has_statics() {
@@ -1491,10 +1653,7 @@ async fn other_test_files_run_with_a_survivor_only_when_the_audited_file_has_sta
             self::assertSame(3, Price::total(1, 2));
         }",
     );
-    let statics = PRICE.replace(
-        "    public static function unused",
-        "    public static int $count = 0;\n    public static function unused",
-    );
+    let statics = with_static();
     for (source, for_each) in [(PRICE, 0), (&*statics, 1)] {
         let files = [
             ("src/Price.php", source),
