@@ -15,6 +15,17 @@ pub(super) struct Finally {
     pub last: Span,
 }
 
+/// A `match` without a `default` that PHP looks up in a table: an error when it finds nothing has
+/// the line of the subject. With a switch in what it looks for there is no table, and then the
+/// error has the line of the last arm.
+pub(super) struct Table {
+    pub subject: Span,
+    /// Behind the opening brace.
+    pub first_arm: usize,
+    /// What it looks for.
+    pub keys: Vec<Span>,
+}
+
 /// Where the file can load the helper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Opening {
@@ -38,6 +49,7 @@ pub(super) struct Places {
     pub arguments: HashSet<Span>,
     /// Every `assert` with its condition alone, in the order of the source.
     pub asserts: Vec<Span>,
+    pub tables: Vec<Table>,
     /// By where the arrow starts.
     pub null_safe: HashMap<usize, NullSafe>,
 }
@@ -74,6 +86,21 @@ impl Places {
             }
             .unparenthesized();
         }
+    }
+}
+
+/// Whether PHP can look this up in a table, as far as the text shows: a constant can be a number
+/// as well.
+fn is_key(it: &Expression<'_>) -> bool {
+    match it.unparenthesized() {
+        Expression::Literal(Literal::Integer(_) | Literal::String(_)) => true,
+        Expression::UnaryPrefix(node) => {
+            matches!(
+                node.operator,
+                UnaryPrefixOperator::Negation(_) | UnaryPrefixOperator::Plus(_)
+            ) && matches!(node.operand, Expression::Literal(Literal::Integer(_)))
+        }
+        _ => false,
     }
 }
 
@@ -176,6 +203,27 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Places {
                 _ => {}
             }
         }
+    }
+
+    fn walk_in_match(&mut self, node: &'ast Match<'arena>, _: &mut ()) {
+        let mut keys = Vec::new();
+        for arm in node.arms.iter() {
+            match arm {
+                MatchArm::Expression(arm) if arm.conditions.iter().all(|it| is_key(it)) => {
+                    keys.extend(arm.conditions.iter().map(|it| span_of(*it)));
+                }
+                _ => return,
+            }
+        }
+        // PHP makes no table for one.
+        if keys.len() < 2 {
+            return;
+        }
+        self.tables.push(Table {
+            subject: span_of(node.expression),
+            first_arm: span_of(&node.left_brace).end,
+            keys,
+        });
     }
 
     fn walk_in_null_safe_property_access(

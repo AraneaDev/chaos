@@ -23,10 +23,20 @@ struct Snippet {
     source: &'static str,
     /// Whether the original itself can end with an exception.
     throws: bool,
-    /// Whether lines are compared. A copy stands on one line, so what is thrown further down in
-    /// an expression of several lines has another one.
+    /// Whether a change is compared with its lines. A copy stands on one line, so what is thrown
+    /// further down in an expression of several lines has another one. With every switch off the
+    /// lines always count, see `OTHER_LINES`.
     lines: bool,
 }
+
+/// Snippets where an error can have another line with every switch off. These do need to have one,
+/// and no others can.
+const OTHER_LINES: &[&str] = &[
+    "a match over lines with a table that is worked out",
+    "a match over lines about something over lines",
+    "a literal array over lines",
+    "literal arrays with an error over lines",
+];
 
 const fn php(name: &'static str, source: &'static str) -> Snippet {
     Snippet {
@@ -150,6 +160,7 @@ fn compare(with: With, snippets: &[Snippet]) -> u64 {
                 "switched": made.source,
                 "throws": s.throws,
                 "lines": s.lines,
+                "other_lines": OTHER_LINES.contains(&s.name),
                 "mutants": mutants,
             })
         })
@@ -316,6 +327,38 @@ const SNIPPETS: &[Snippet] = &[
     over_lines(
         "null-safe chains over lines",
         "<?php\nclass A { public ?A $n = null; public $l = []; function &g($x = 1) { return $this->l; } }\nfunction add(&$x) { $x[] = 1; } $a = new A; $z = null;\nforeach ([fn () => $a\n    ?->n\n    ?->g(\n        2\n    ), fn () => $z\n    ?->n // why\n    ->g(), fn () => add(\n    $a /* here */\n        ?->g()\n)] as $f) {\n    try { note($f()); } catch (Error $e) { note($e->getMessage()); }\n}\nnote($a, __LINE__);",
+    ),
+    over_lines(
+        "a match over lines",
+        "<?php\nfunction m($x) { return match ($x) {\n    1 => 'a',\n    2, -3 => 'b',\n    'k' => 'c', }; }\nforeach ([1, 2, -3, 'k', 4, 'no', 1.5, null, [1], new ArrayObject] as $x) { tried(fn () => m($x)); }\nclass D { function __destruct() { note('gone'); } }\ntried(fn () => match (new D) {\n    1 => 2,\n    2 => 3 }); note('after');\ntried(fn () => match (m(1)) { 'b' => 1,\n    'c' => match (5) {\n        6 => 7 } });\ntried(fn () => match (m(2)) { 'a' => 1,\n    'b' => match (5) {\n        6 => 7,\n        8 => 9 } });\ntried(fn () => match ($u) {\n    1 => 2 }); note(__LINE__);",
+    ),
+    over_lines(
+        "a match over lines without a table",
+        "<?php\ntried(fn () => match (true) {\n    m() === 1 => 'a',\n    m() > 5 => 'b' }); function m() { return 2; }\nconst C = 3; tried(fn () => match (4) {\n    C => 'a',\n    2 => 'b' }); tried(fn () => match (4) {\n    1.5 => 'a',\n    null => 'b' });\ntried(fn () => match (4) {\n    1 => 'a',\n    default => match (3) {\n    1 => 2 } });",
+    ),
+    over_lines(
+        "a match over lines with a table that is worked out",
+        "<?php\nclass A { const B = 1; const C = 2; function f($x) { return match ($x) {\n    self::B => 'a',\n    self::C => 'b' }; } }\ntried(fn () => (new A)->f(3)); tried(fn () => (new A)->f(1)); tried(fn () => match (4) {\n    1 => 'a',\n    1 + 1 => 'b' });",
+    ),
+    over_lines(
+        "a match over lines about something over lines",
+        "<?php\ntried(fn () => match (abs(\n    -5\n)) {\n    1 => 'a',\n    2 => 'b' });",
+    ),
+    over_lines(
+        "a literal array over lines",
+        "<?php\ntried(fn () => strlen([\n    1,\n    2,\n]));",
+    ),
+    over_lines(
+        "calls over lines",
+        "<?php\nfunction f(int $a, $b = 0) { return intdiv($a, $b); } class A { public int $p = 1; function g($a) { throw new Exception('g' . $a); } } $a = new A; $z = null;\ntried(fn () => f(\n    1,\n    0\n)); tried(fn () => f(\n    'a' . 'b',\n    1 + 2\n)); tried(fn () => intdiv(\n    1,\n    0\n)); tried(fn () => $a->g(\n    1\n)); tried(fn () => $z->g(\n    1,\n    2\n));\ntried(fn () => f(\n    [\n        1,\n    ],\n    2)); tried(function () { throw new Exception(\n    'a'\n    . 'b'\n); }); tried(fn () => new A(\n    1 + 1\n) instanceof A); tried(fn () => nope(\n    1\n)); tried(fn () => $u[\n    1\n]);\ntried(fn () => $a->nope(\n    [1,\n    2])); tried(fn () => max(\n    [\n    ]\n)); tried(fn () => array_chunk(\n    [1],\n    0\n)); note(__LINE__);",
+    ),
+    over_lines(
+        "operators over lines",
+        "<?php\nclass A { public int $p = 1; } $a = new A; $n = 0; $l = ['a' => 1];\ntried(fn () => 5\n    % $n); tried(fn () => 5 +\n    $n -\n    $u); tried(fn () => $l\n    + 1); tried(fn () => 1 <<\n    (0\n    - 1)); tried(fn () => $l[\n    'b'\n]); tried(fn () => 'a'\n    . $l\n    . 'b'); tried(fn () => $n\n    ? 1\n    : $u);\ntried(fn () => $n === 0 &&\n    $u); tried(function () use ($a) { $a->p =\n    'x'\n    . 'y'; }); tried(function (): int { return 'x'\n    . 'y'; }); tried(function () use ($n) { $n[\n    1\n] = 2; return $n; }); note(__LINE__);",
+    ),
+    over_lines(
+        "literal arrays with an error over lines",
+        "<?php\nclass A { public int $p = 1; } $a = new A;\ntried(function () use ($a) { $a->p = [\n    1,\n    2\n]; }); tried(function (): int { return [\n    1,\n    2\n]; }); tried(fn () => [\n    1,\n    2\n] + 1); tried(fn () => [\n    1,\n    2\n][5]);",
     ),
     php(
         "an opening tag in capitals",

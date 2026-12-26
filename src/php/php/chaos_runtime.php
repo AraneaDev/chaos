@@ -16,6 +16,8 @@ final class ChaosRuntime
     /** @var array<string, true> */
     private static array $loaded = [];
 
+    private static mixed $subject = null;
+
     private function __construct()
     {
     }
@@ -58,6 +60,21 @@ final class ChaosRuntime
      */
     public static function value(mixed $value): mixed
     {
+        return $value;
+    }
+
+    /** Keeps what a `match` is about, for an arm that throws what PHP throws without one. */
+    public static function subject(mixed $value): mixed
+    {
+        return self::$subject = $value;
+    }
+
+    /** What `subject` got, which is not kept any longer. */
+    public static function unmatched(): mixed
+    {
+        $value = self::$subject;
+        self::$subject = null;
+
         return $value;
     }
 

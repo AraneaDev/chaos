@@ -33,18 +33,21 @@ $tell = function (string $what) use (&$wrong): void {
     echo $what, "\n";
 };
 foreach (json_decode(file_get_contents(__DIR__ . '/cases.json'), true) as $case) {
-    $text = function (array $run) use ($case): string {
-        $all = implode("\n    ", [$run['end'], $run['out'], ...$run['log']]);
-
-        return $case['lines'] ? $all : preg_replace('/ @\d+/', '', $all);
-    };
+    $with_lines = fn (array $run): string => implode("\n    ", [$run['end'], $run['out'], ...$run['log']]);
+    $without = fn (array $run): string => preg_replace('/ @\d+/', '', $with_lines($run));
+    $text = $case['lines'] ? $with_lines : $without;
     $original = run($case['source'], 0);
     if (!$case['throws'] && !str_starts_with($original['end'], 'value')) {
         $tell("{$case['name']}: the snippet itself ends with {$original['end']}");
     }
     $off = run($case['switched'], 0);
-    if ($text($original) !== $text($off)) {
-        $tell("{$case['name']}: with every switch off\n  {$text($original)}\n  {$text($off)}");
+    // Without a switch that is on, the lines have to be the same as well.
+    $same = $with_lines($original) === $with_lines($off);
+    if ($without($original) !== $without($off) || (!$same && !$case['other_lines'])) {
+        $tell("{$case['name']}: with every switch off\n  {$with_lines($original)}\n  {$with_lines($off)}");
+    }
+    if ($same && $case['other_lines']) {
+        $tell("{$case['name']}: it has the lines of the original, so it is no exception");
     }
     if ($off['tokens'] !== ['tok']) {
         $tell("{$case['name']}: the file did not say that it was loaded");

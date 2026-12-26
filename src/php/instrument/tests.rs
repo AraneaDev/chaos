@@ -80,6 +80,22 @@ fn a_property_that_would_be_named_twice_is_left_out() {
 }
 
 #[test]
+fn a_match_over_lines_keeps_the_line_of_its_error() {
+    let source = "$x = match ($a) {\n1 => 2,\n3 => 4 };";
+    let start = "$x = match (@subject($a)) {default=>match(@unmatched()){},\n(@on(";
+    assert!(body(source).starts_with(start), "{}", body(source));
+    for source in [
+        "$x = match ($a) {1 => 2, 3 => 4 };",
+        // No table, and so no other line.
+        "$x = match ($a) {\n1 => 2 };",
+        "$x = match ($a) {\n1 => 2,\nf() => 4 };",
+        "$x = match ($a) {\n1 => 2,\n3 => 4,\ndefault => 5 };",
+    ] {
+        assert!(!body(source).contains("@subject"), "{source}");
+    }
+}
+
+#[test]
 fn each_place_has_its_own_form() {
     for (source, expected) in [
         ("a();", "if(@on(1));else a();"),

@@ -19,7 +19,7 @@ use crate::stack::on_stack;
 use one_line::one_line;
 use places::{Opening, Places};
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// The helper that the switches ask, as the file that `runtime` has to name.
@@ -90,6 +90,7 @@ fn instrument_in(
         .map(|at| opening(at, token, runtime))
         .collect();
     edits.extend(edits_of(&plans, &places));
+    edits.extend(on_the_same_line(source, &plans, &places));
     Ok(Instrumented {
         source: written(source, edits),
         switched: plans.iter().map(|(id, _)| *id).collect(),
@@ -370,8 +371,45 @@ fn edits_of(plans: &[(u32, Plan)], places: &Places) -> Vec<Edit> {
     edits
 }
 
+/// Gives the error of a `match` that finds nothing the line that it has without switches, with a
+/// `default` that is another `match` of the same value. What a table is made of has no other
+/// code in it, so nothing can come between keeping the value and reading it.
+///
+/// The line stays another one when a key is worked out, as `self::A` or `1 + 1`, since a constant
+/// can also be what no table is made for, and when the subject itself goes over several lines.
+fn on_the_same_line(source: &str, plans: &[(u32, Plan)], places: &Places) -> Vec<Edit> {
+    let switched: BTreeSet<(usize, usize)> = (plans.iter())
+        .filter_map(|(_, plan)| match plan {
+            Plan::Expression { around, .. } => Some((around.start, around.end)),
+            _ => None,
+        })
+        .collect();
+    let has_switch = |key: &Span| {
+        (switched.range((key.start, 0)..))
+            .next()
+            .is_some_and(|s| s.1 <= key.end)
+    };
+    let mut edits = Vec::new();
+    for table in &places.tables {
+        let is_longer = (table.keys.last())
+            .is_some_and(|last| source[table.first_arm..last.start].contains('\n'));
+        if is_longer && table.keys.iter().any(has_switch) {
+            let open = "\\ChaosRuntime::subject(".to_string();
+            edits.push(Edit::around(table.subject, Layer::Subject, open, ")"));
+            let arm = "default=>match(\\ChaosRuntime::unmatched()){},".to_string();
+            edits.push(Edit::at(table.first_arm, Layer::Block, arm));
+        }
+    }
+    edits
+}
+
 /// The switches of one expression, with the original last. Where PHP can want a reference it
 /// takes a call and refuses what is worked out, so that is what all of it becomes there.
+///
+/// One thing is different with every switch off. PHP works out a literal array while it
+/// compiles, and not when there is a switch in it. An error about an array over several lines as
+/// a whole, such as `strlen([...])` or a `return` of the wrong type, then has the line of the
+/// last switch in it and not the first one: PHP takes the line of what it compiled last.
 fn switch(span: Span, codes: &[(u32, &str)], is_argument: bool) -> Edit {
     let mut open = String::new();
     if is_argument {

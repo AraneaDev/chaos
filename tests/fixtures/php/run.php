@@ -63,6 +63,16 @@ function note(mixed ...$values): void
     Run::$log[] = implode(', ', array_map(Run::show(...), $values));
 }
 
+/** Notes what it gives back, or what it throws with the line. */
+function tried(Closure $what): void
+{
+    try {
+        note($what());
+    } catch (Throwable $e) {
+        note(get_class($e) . " {$e->getMessage()} @{$e->getLine()}");
+    }
+}
+
 ob_start();
 register_shutdown_function(Run::finish(...), dirname($argv[1]));
 set_error_handler(static function (int $level, string $message, string $file, int $line): bool {
