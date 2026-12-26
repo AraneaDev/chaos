@@ -928,6 +928,23 @@ async fn a_value_that_is_kept_for_the_next_tests_does_not_cost_the_result() {
     }
 }
 
+/// The first run with a mutant hangs while the other lane works. Nothing is wrong with the test.
+#[tokio::test]
+async fn a_hang_beside_other_workers_that_does_not_come_back_is_tried_again() {
+    let body = "
+    public function testNet(): void {
+        if (Price::net(3) !== 2 && !file_exists('OUTSIDE/once')) { touch('OUTSIDE/once'); sleep(60); }
+        self::assertTrue(true);
+    }
+    public function testTotal(): void { usleep(300000); self::assertIsInt(Price::total(1, 2)); }";
+    let mut world = World::with(body, &[]).await.on(&[TOTAL, NET]);
+    world.settings.workers = Some(2);
+    let results = world.audit().await;
+    assert_eq!(results.workers, 2);
+    assert!(world.base().join("once").exists());
+    assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
+}
+
 // Who is at fault.
 
 #[tokio::test]

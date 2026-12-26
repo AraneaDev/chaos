@@ -15,6 +15,8 @@
 //! - Tests without an answer run again beside others, with the mutant and without it: all of their
 //!   files together, each whole file, and only those of a file. When one of them still has no
 //!   answer, the mutant is not measured.
+//! - A hang while other workers were busy counts when it comes back, and else the mutant is tested
+//!   again when nothing else runs.
 //! - At the end the tests that killed run once more without a mutant. What went wrong since is the
 //!   work of something outside of the project, and those mutants are tested again.
 
@@ -581,13 +583,17 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             let suspects = self.known.suspects(&tests, &defect);
             let mut found = Some((defect.clone(), run.reached));
             // Work of the other lanes can have kept it from its end.
-            if suspects != tests || (defect.is_hang && lane.others_ran) {
+            let hangs_beside = defect.is_hang && lane.others_ran;
+            if suspects != tests || hangs_beside {
                 let alone = match self.run(lane, task, &suspects).await? {
                     Ok(run) => run,
                     Err(unsure) => return Ok(Some(unsure)),
                 };
                 found = match alone.said {
                     Said::Defect(defect) => Some((defect, alone.reached)),
+                    Said::Clean | Said::Open(_) if hangs_beside => {
+                        return Ok(Some(Tested::Unsure(reason::BUSY)));
+                    }
                     Said::Clean => None,
                     Said::Open(reason) => {
                         sum.why_not.get_or_insert(reason);
@@ -780,6 +786,8 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                     Together::Tested(killed(defect, defect.is_hang, tests.clone()))
                 }
                 Said::Nothing => Together::Tested(Tested::Unsure(reason::NO_JOB)),
+                // The hang did not come back.
+                _ if is_last => Together::Tested(Tested::Unsure(reason::BUSY)),
                 Said::Clean => Together::Clean(Box::new(run)),
                 Said::Open(reason) => Together::Open(reason),
             });
