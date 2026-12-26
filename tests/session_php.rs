@@ -893,6 +893,66 @@ async fn random_order_is_kept() {
     assert!(end.output.contains("Random Seed"), "{}", end.output);
 }
 
+/// PHPUnit takes the time for it, so a run in another second would have another order. A failure
+/// by the order alone would then look like the work of a mutant.
+#[tokio::test]
+async fn random_order_is_the_same_in_every_run() {
+    let body: String = (0..12)
+        .map(|n| {
+            format!(
+                "    public function test{n}(): void {{ self::assertSame(1, net(2)); echo '<', mt_rand(), '>'; }}\n"
+            )
+        })
+        .collect();
+    // Nothing that the seed brings along may count against a run.
+    let strict = "failOnAllIssues=\"true\" beStrictAboutOutputDuringTests=\"false\"";
+    // The two releases do not know the same names.
+    let both = ["defects,random", "random,defects"][major() as usize - 12];
+    for order in ["random", both] {
+        let config = config(&format!("executionOrder=\"{order}\" {strict}"), "");
+        let files = [
+            ("tests/ATest.php", &*class("ATest", &body)),
+            ("phpunit.xml", &*config),
+        ];
+        let world = World::with(&files).await;
+        let first = world.first().await;
+        accepted(&first);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let next = world.first().await;
+        accepted(&next);
+        assert_eq!(ids(&first), ids(&next), "{order}");
+        let mut sorted = ids(&first);
+        sorted.sort_unstable();
+        assert_ne!(ids(&first), sorted, "{order}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_told_about_the_order_when_it_is_not_random() {
+    let body = "public function testOne(): void {
+        file_put_contents(__DIR__ . '/../own.txt', implode(' ', $_SERVER['argv']) . mt_rand() . \"\\n\", FILE_APPEND);
+        self::assertSame(1, net(2));
+    }";
+    for order in [
+        "",
+        "executionOrder=\"reverse\"",
+        "executionOrder=\"defects\"",
+    ] {
+        let files = [
+            ("tests/ATest.php", &*class("ATest", body)),
+            ("phpunit.xml", &*config(order, "")),
+        ];
+        let world = World::with(&files).await;
+        accepted(&world.first().await);
+        let own = fs::read_to_string(world.put("own.txt")).unwrap();
+        accepted(&world.first().await);
+        let next = fs::read_to_string(world.put("own.txt")).unwrap();
+        assert!(!own.contains("random") && !own.contains("order"), "{own}");
+        // The numbers of the project stay random too.
+        assert_ne!(own.lines().last(), next.lines().last(), "{order}");
+    }
+}
+
 #[tokio::test]
 async fn process_isolation_is_kept() {
     let body = "

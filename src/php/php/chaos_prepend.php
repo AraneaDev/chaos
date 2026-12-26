@@ -20,6 +20,30 @@ require_once __DIR__ . '/chaos_runtime.php';
             require_once $file;
         }
         require_once __DIR__ . '/chaos_extension.php';
+        // A project that runs its tests in a random order gets the same one in every run. PHPUnit
+        // would take the time as the seed, and another order can make a test fail by itself.
+        $given = $_SERVER['argv'] ?? [];
+        $at = array_search('--configuration', $given, true);
+        $config = $at === false ? false : @file_get_contents($given[$at + 1] ?? '');
+        $before = libxml_use_internal_errors(true);
+        $document = new DOMDocument();
+        if (is_string($config) && $config !== '' && $document->loadXML($config)) {
+            $orders = explode(',', (string) $document->documentElement?->getAttribute('executionOrder'));
+            // The last one counts. These say something else than the order.
+            $orders = array_diff(array_map(trim(...), $orders), ['defects', 'depends', 'no-depends']);
+            if (end($orders) === 'random') {
+                // The old option wants to hear about the order too, and later releases of PHPUnit 13
+                // warn about it.
+                $options = (string) @file_get_contents("{$phpunit}/src/TextUI/Configuration/Cli/Builder.php");
+                $seed = str_contains($options, "'random-seed=")
+                    ? ['--random-seed', '1']
+                    : ['--random-order', '--random-order-seed', '1'];
+                array_splice($_SERVER['argv'], $at, 0, $seed);
+            }
+        }
+        libxml_clear_errors();
+        libxml_use_internal_errors($before);
+        error_clear_last();
 
         return;
     }
