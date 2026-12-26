@@ -616,7 +616,9 @@ def chaos_env(args, work):
 
 def ask_chaos(args, copies, *options):
     """`(code, answer or None, stderr, seconds)` of `chaos audit FILE --json`."""
-    command = [args.chaos, "audit", copies.file, "--json", "--fresh", *options]
+    # A list tests nothing, so there Chaos refuses it.
+    fresh = [] if "--list" in options else ["--fresh"]
+    command = [args.chaos, "audit", copies.file, "--json", *fresh, *options]
     code, out, err, seconds = shared.run_process(command, copies.chaos, chaos_env(args, copies.work))
     try:
         answer = json.loads(out) if code == 0 else None
