@@ -906,10 +906,10 @@ async fn random_order_is_the_same_in_every_run() {
         .collect();
     // Nothing that the seed brings along may count against a run.
     let strict = "failOnPhpunitWarning=\"true\" beStrictAboutOutputDuringTests=\"false\"";
-    // PHPUnit 13 has no order with `depends`, and warns about `defects` as Chaos runs it.
+    // Those that the release does not warn about by itself.
     let orders: &[&str] = match major() {
         12 => &["random", "depends,random", "defects,random"],
-        _ => &["random"],
+        _ => &["random", "random,defects"],
     };
     for order in orders {
         let config = config(&format!("executionOrder=\"{order}\" {strict}"), "");
@@ -928,6 +928,44 @@ async fn random_order_is_the_same_in_every_run() {
         let mut sorted = ids(&first);
         sorted.sort_unstable();
         assert_ne!(ids(&first), sorted, "{order}");
+    }
+}
+
+/// What PHPUnit warns about counts in most projects: its own default config is this strict. And
+/// what failed in one run may not come first in the next.
+#[tokio::test]
+async fn an_order_by_defects_works_and_no_run_knows_another() {
+    let body = "
+    public function testOne(): void { self::assertSame(1, net(2)); }
+    public function testTwo(): void { self::assertFileDoesNotExist(__DIR__ . '/../fail'); }";
+    let orders: &[&str] = match major() {
+        12 => &["defects", "depends,defects", "defects,random"],
+        _ => &["defects", "reverse,defects", "random,defects"],
+    };
+    for order in orders {
+        let strict = "cacheDirectory=\".cache/own\" failOnWarning=\"true\" failOnPhpunitWarning=\"true\" failOnPhpunitDeprecation=\"true\"";
+        let config = config(&format!("executionOrder=\"{order}\" {strict}"), "");
+        let files = [
+            ("tests/ATest.php", &*class("ATest", body)),
+            ("phpunit.xml", &*config),
+        ];
+        let world = World::with(&files).await;
+        let mut session = world.session();
+        let first = session.run(&Job::default(), LIMIT, stop()).await;
+        accepted(&first);
+        assert!(first.gives().is_empty(), "{order}: {first:#?}");
+        assert!(!first.output.contains("PHPUnit Warnings"), "{first:#?}");
+        assert!(!first.output.contains("PHPUnit Deprecations"), "{first:#?}");
+        fs::write(world.put("fail"), "").unwrap();
+        let failed = session.run(&Job::default(), LIMIT, stop()).await;
+        assert!(failed.has_failed(), "{order}: {failed:#?}");
+        fs::remove_file(world.put("fail")).unwrap();
+        let next = session.run(&Job::default(), LIMIT, stop()).await;
+        accepted(&next);
+        assert_eq!(ids(&first), ids(&next), "{order}");
+        for own in [".cache", ".phpunit.cache", ".phpunit.result.cache"] {
+            assert!(!world.put(own).exists(), "{order}: {own}");
+        }
     }
 }
 

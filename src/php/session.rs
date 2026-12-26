@@ -3,7 +3,8 @@
 //! PHP starts fast, so every run has a process of its own, and its mutant is on from the first
 //! line of the project's bootstrap file. `php/chaos_prepend.php` runs before PHPUnit and loads the
 //! helper and an extension, which write down what happens. The settings of the project stay as
-//! they are, but for logs, coverage and the cache of results, which nobody reads in the copy.
+//! they are, but for logs and coverage, which nobody reads in the copy, and the cache folder: each
+//! run has an empty one, so what failed in one run does not come first in the next.
 
 mod events;
 mod known;
@@ -44,6 +45,8 @@ const FILES: [(&str, &str); 3] = [
 const EXTENSION: &str = "ChaosExtension";
 /// The file in the folder of a run that `chaos_runtime.php` writes to and looks for.
 const EVENTS: &str = "events";
+/// The folder in the folder of a run where PHPUnit keeps what it wants to know the next time.
+const CACHE: &str = "cache";
 /// How often to look whether others keep the run from going on.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// The most bytes in a pattern for `--filter`. PHP refuses one that takes more than 64 KB when it
@@ -412,21 +415,21 @@ impl Session {
 
     fn start(&mut self, job: &Job) -> Result<(Phpunit, PathBuf), String> {
         let prepare = |error: io::Error| format!("Cannot prepare the run of the tests: {error}");
-        let arguments = self.arguments(job)?;
+        // The helper looks for `w-` when it does not know the run.
+        let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+        let name = format!("w-{}-{run}", self.worker);
+        let folder = self.runtime_path.join(&name);
+        let arguments = self.arguments(job, &folder.join(CACHE))?;
         self.runtime.check().map_err(prepare)?;
         if let Some(before) = self.folder.take() {
             // One that stays costs only room, until the sandbox is deleted.
             let _ = self.runtime.remove(&before);
         }
-        // The helper looks for `w-` when it does not know the run.
-        let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
-        let name = format!("w-{}-{run}", self.worker);
         for (file, text) in FILES {
             put_file(&self.runtime_path, file, text, &name).map_err(prepare)?;
         }
         let made = self.runtime.session_folder(&name).map_err(prepare)?;
-        self.folder = Some(name.clone());
-        let folder = self.runtime_path.join(name);
+        self.folder = Some(name);
         let mut command = Command::new(&self.php);
         command
             .args(arguments)
@@ -443,7 +446,9 @@ impl Session {
         Ok((phpunit, folder))
     }
 
-    fn arguments(&self, job: &Job) -> Result<Vec<OsString>, String> {
+    /// None of these may make PHPUnit warn about something that it is silent about in the project's
+    /// own run: a project can refuse a run for that.
+    fn arguments(&self, job: &Job, cache: &Path) -> Result<Vec<OsString>, String> {
         let prepend = self.runtime_path.join(PREPEND);
         // In a setting of PHP these mean something else, and there is no way to write them.
         let special = |byte: &u8| b"\"\\$\n\r".contains(byte);
@@ -462,8 +467,9 @@ impl Session {
             Some(config) => arguments.extend(["--configuration".into(), config.into()]),
             None => arguments.push("--no-configuration".into()),
         }
-        let fixed = ["--no-coverage", "--do-not-cache-result", "--no-logging"];
-        arguments.extend(fixed.map(OsString::from));
+        arguments.extend(["--no-coverage", "--no-logging"].map(OsString::from));
+        // Without any cache PHPUnit 13 warns about the order `defects`, which its own config has.
+        arguments.extend(["--cache-directory".into(), cache.into()]);
         arguments.extend(["--extension", EXTENSION].map(OsString::from));
         if job.stop_on_defect {
             arguments.extend(stops(&self.fails_on, &self.given).map(OsString::from));

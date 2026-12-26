@@ -331,6 +331,53 @@ async fn tests_can_run_in_any_order_and_in_processes_of_their_own() {
     }
 }
 
+/// The settings of the config that `phpunit --generate-configuration` writes, with another order.
+fn usual_config(order: &str) -> String {
+    let (schema, more) = match php::major() {
+        12 => ("12.5", ""),
+        _ => ("13.5", "warnWhenPhpIsNotConfiguredForDevelopment=\"true\""),
+    };
+    // PHPUnit 13 refuses its own config with less memory, as many machines have it.
+    format!(
+        "<phpunit xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+         xsi:noNamespaceSchemaLocation=\"https://schema.phpunit.de/{schema}/phpunit.xsd\" \
+         {more} failOnWarning=\"true\" failOnRisky=\"true\" failOnPhpunitDeprecation=\"true\" \
+         displayDetailsOnPhpunitDeprecations=\"true\" beStrictAboutOutputDuringTests=\"true\" \
+         beStrictAboutCoverageMetadata=\"true\" requireCoverageMetadata=\"true\" {order} \
+         cacheDirectory=\".phpunit.cache\" bootstrap=\"bootstrap.php\">\
+         <php><ini name=\"memory_limit\" value=\"-1\"/></php>\
+         <testsuites><testsuite name=\"default\"><directory>tests</directory></testsuite></testsuites>\
+         <source restrictWarnings=\"true\" restrictNotices=\"true\" ignoreIndirectDeprecations=\"true\">\
+         <include><directory>src</directory></include></source></phpunit>"
+    )
+}
+
+/// Most projects start from that config, and it has the order `defects`.
+#[tokio::test]
+async fn the_config_that_phpunit_writes_gives_the_same_as_one_without_an_order() {
+    let covers = "#[\\PHPUnit\\Framework\\Attributes\\CoversClass(Price::class)]\nfinal class";
+    let test = class("ATest", USUAL).replace("final class", covers);
+    let orders: &[&str] = match php::major() {
+        12 => &["defects", "depends,defects", "defects,random"],
+        _ => &["defects", "reverse,defects", "random,defects"],
+    };
+    let orders = orders
+        .iter()
+        .map(|order| format!("executionOrder=\"{order}\""));
+    let mut usual = None;
+    for order in std::iter::once(String::new()).chain(orders) {
+        let config = usual_config(&order);
+        let files = [("phpunit.xml", &*config), ("tests/ATest.php", &*test)];
+        let mut world = World::new(&files).await;
+        let results = world.audit().await;
+        assert_eq!(world.notes, [] as [&str; 0], "{order}");
+        assert_eq!(world.letters(&results, TOTAL), "K", "{order}");
+        assert_eq!(world.letters(&results, NET), "S", "{order}");
+        let outcomes = results.outcomes;
+        assert_eq!(usual.get_or_insert(outcomes.clone()), &outcomes, "{order}");
+    }
+}
+
 #[tokio::test]
 async fn an_extension_of_the_project_goes_on_working() {
     let extension = "<?php
