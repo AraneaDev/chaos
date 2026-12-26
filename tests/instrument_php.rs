@@ -199,9 +199,11 @@ fn property_hooks_do_the_same() {
 }
 
 #[test]
-#[ignore = "needs Docker with php:8.5-cli"]
+#[ignore = "needs Docker with php:8.5-cli and php:8.6-cli"]
 fn the_pipe_operator_does_the_same() {
-    assert!(compare(With::Docker("8.5"), PIPES) > 20);
+    for version in ["8.5", "8.6"] {
+        assert!(compare(With::Docker(version), PIPES) > 20);
+    }
 }
 
 /// What the other versions make of the snippets for all of them.
@@ -500,6 +502,10 @@ fn files_in(folder: &Path, all: &mut Vec<PathBuf>) {
             all.push(path);
         }
     }
+    php(
+        "operators behind a void",
+        "<?php\nfunction f($x) { note($x); return $x; } (void) f(1) && f(2); (void)f(0)||f(3)||f(4); ( VOID ) f(1) + f(2) * 3; (void) f(null) ?? f(5); (void) f(6) ? f(7) : f(8); (void) f(9) ?: f(10); (void) f(1) > 2 and f(3); (void) !f(0); (void) $a = f(1) + 1; note($a); (void) /* c */ f(2) . 'b'; (void) (f(1) xor f(0)); (void) f('ab') |> strrev(...); (void) f(new ArrayObject([3]))?->count(); (void) -f(2) <=> f(1);\nfor ((void) f(1) && f(2), $i = 0; $i < 2; $i++, (void) f($i) || f(3)) { (void)\n f(4) &&\n f(5); }",
+    ),
 }
 
 /// What `php -l` does not take of `files`, each in a file of its own.

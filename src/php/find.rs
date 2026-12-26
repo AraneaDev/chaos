@@ -149,8 +149,14 @@ impl<'t> Finder<'t> {
 
     /// The text of `range` with `edits` applied and comments removed.
     fn splice(&self, range: Span, edits: &[(Span, String)]) -> String {
-        let mut changes: Vec<(Span, &str)> =
-            edits.iter().map(|(r, text)| (*r, text.as_str())).collect();
+        let range = self.behind_void(range);
+        let behind = |edit: &Span| Span {
+            start: edit.start.max(range.start),
+            end: edit.end.max(range.start),
+        };
+        let mut changes: Vec<(Span, &str)> = (edits.iter())
+            .map(|(r, text)| (behind(r), text.as_str()))
+            .collect();
         let first = self.comments.partition_point(|c| c.start < range.start);
         changes.extend(
             (self.comments[first..].iter())
@@ -172,6 +178,32 @@ impl<'t> Finder<'t> {
         }
         out.push_str(&self.source[at..range.end]);
         out
+    }
+
+    /// `range` without the `(void)` that it starts with. For PHP that is part of the statement and
+    /// not of the first operand behind it, so changes start behind it.
+    fn behind_void(&self, range: Span) -> Span {
+        let blanks = |text: &'t str| text.trim_start_matches([' ', '\t']);
+        let behind = (self.text(range).strip_prefix('('))
+            .map(blanks)
+            .and_then(|rest| rest.split_at_checked("void".len()))
+            .filter(|(void, _)| void.eq_ignore_ascii_case("void"))
+            .and_then(|(_, rest)| blanks(rest).strip_prefix(')'));
+        let Some(mut rest) = behind.map(str::trim_start) else {
+            return range;
+        };
+        let start = |rest: &str| range.end - rest.len();
+        let first = self.comments.partition_point(|c| c.start < start(rest));
+        for comment in &self.comments[first..] {
+            if comment.start != start(rest) {
+                break;
+            }
+            rest = self.source[comment.end..range.end].trim_start();
+        }
+        Span {
+            start: start(rest),
+            ..range
+        }
     }
 
     /// A comment keeps what stands around it apart.
@@ -249,6 +281,10 @@ impl<'t> Finder<'t> {
     }
 
     fn emit_at(&mut self, mutator: Mutator, range: Span, replacement: String, place: Place) {
+        let range = match place {
+            Place::Expression => self.behind_void(range),
+            _ => range,
+        };
         let original = normalise(self.text(range));
         self.emit_full(mutator, range, original, replacement, None, place);
     }
@@ -264,6 +300,10 @@ impl<'t> Finder<'t> {
         written: Option<String>,
         place: Place,
     ) {
+        let range = match place {
+            Place::Expression => self.behind_void(range),
+            _ => range,
+        };
         if !self.wanted(mutator) || replacement == self.text(range) {
             return;
         }

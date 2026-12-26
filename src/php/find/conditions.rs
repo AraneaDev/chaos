@@ -126,7 +126,7 @@ impl<'t> Finder<'t> {
     /// depends on it is not what a test sees: `[f(), true][1]`, shown as `true`.
     fn always(&mut self, range: Span, value: &str, still_runs: bool) {
         let written = still_runs.then(|| self.kept(range, value));
-        let original = normalise(self.text(range));
+        let original = normalise(self.text(self.behind_void(range)));
         let value = value.to_string();
         let place = Place::Expression;
         self.emit_full(Mutator::Condition, range, original, value, written, place);
@@ -214,7 +214,7 @@ impl<'t> Finder<'t> {
         let right = self.bare(node.r#else);
         let condition = span_of(node.condition.unparenthesized());
         let written = acts(node.condition).then(|| self.kept(condition, &right));
-        let original = normalise(self.text(range));
+        let original = normalise(self.text(self.behind_void(range)));
         let place = Place::Expression;
         self.emit_full(Mutator::Condition, range, original, right, written, place);
         let text = self.other_side(node);
@@ -708,6 +708,26 @@ mod tests {
 
     /// `false` would leave the left side out too, and a test that sees that says nothing of the
     /// other one.
+    /// For PHP it is part of the statement, and nothing can stand in front of it.
+    #[test]
+    fn a_change_starts_behind_a_void() {
+        assert_eq!(
+            made("(void) $a && f();", Condition),
+            ["1:8 $a && f() -> false", "1:8 $a -> !$a"]
+        );
+        assert_eq!(
+            made("( VOID )/* c */ a() || f();", Condition),
+            ["1:17 a() || f() -> a()", "1:17 a() -> !a()"]
+        );
+        assert_eq!(
+            made("for ((void) $a && f(); ; ) {}", Condition)[..2],
+            [
+                "1:1 for ((void) $a && f(); ; ) -> for ((void) $a && f(); false; )",
+                "1:13 $a && f() -> true"
+            ]
+        );
+    }
+
     #[test]
     fn what_a_statement_does_first_stays() {
         assert_eq!(
