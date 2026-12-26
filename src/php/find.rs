@@ -18,7 +18,7 @@ mod returns;
 mod testing;
 mod walk;
 
-use super::parse::{Arena, STACK_BYTES, parse, span_of};
+use super::parse::{Arena, STACK_BYTES, before_opening_tag, parse, span_of};
 use crate::find::{FindError, FindOptions, Found, LineStarts, line_starts, normalise, numbered};
 use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
@@ -186,10 +186,8 @@ impl<'t> Finder<'t> {
         let start = statement.start;
         let text = |end: usize| self.source[start..end].trim_end();
         let mut all = text(statement.end);
-        for open in ["<?php", "<?="] {
-            if let Some(before) = all.strip_suffix(open) {
-                all = before.trim_end().trim_end_matches(';').trim_end();
-            }
+        if let Some(before) = before_opening_tag(all).or_else(|| all.strip_suffix("<?=")) {
+            all = before.trim_end().trim_end_matches(';').trim_end();
         }
         let Some(before) = all.strip_suffix("?>") else {
             return statement;

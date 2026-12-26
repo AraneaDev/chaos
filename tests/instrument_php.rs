@@ -318,6 +318,14 @@ const SNIPPETS: &[Snippet] = &[
         "<?php\nclass A { public ?A $n = null; public $l = []; function &g($x = 1) { return $this->l; } }\nfunction add(&$x) { $x[] = 1; } $a = new A; $z = null;\nforeach ([fn () => $a\n    ?->n\n    ?->g(\n        2\n    ), fn () => $z\n    ?->n // why\n    ->g(), fn () => add(\n    $a /* here */\n        ?->g()\n)] as $f) {\n    try { note($f()); } catch (Error $e) { note($e->getMessage()); }\n}\nnote($a, __LINE__);",
     ),
     php(
+        "an opening tag in capitals",
+        "<h1>\n  a</h1>\n<?PHP $x = 2; if ($x > 1): ?>\n<p><?= $x + 1 ?></p>\n<?PHP note(__LINE__); else: ?>no<?Php endif ?>\n<?php switch ($x) { case 1: ?>one<?PHP\ncase 2: note('two'); ?>two<?pHP\n} note(1) ?>in<?PHP\nfunction f() { ?>in f<?PHP } f() ?>\nend <?PHP note(1) ?>\n",
+    ),
+    php(
+        "an opening tag in capitals at the start",
+        "<?PHP\ndeclare(strict_types=1); note(1 + 2); function f() { ?>a<?PHP\n} f(); f() ?><?PHP note(2);",
+    ),
+    php(
         "assert keeps its text",
         "<?php\nfunction f($x) { assert($x > 1 && $x !== 5); return $x + 1; } note(f(2)); try { f(1); } catch (AssertionError $e) { note($e->getMessage(), $e->getLine()); } try { \\assert(!is_int(5)); } catch (AssertionError $e) { note($e->getMessage()); } try { assert(1 > 2, 'own' . 'text'); } catch (AssertionError $e) { note($e->getMessage()); }",
     ),

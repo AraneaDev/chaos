@@ -44,6 +44,13 @@ pub fn span_of(node: &impl HasSpan) -> Span {
     }
 }
 
+/// What stands before the `<?php` that `text` ends with. PHP takes that in capitals as well.
+pub fn before_opening_tag(text: &str) -> Option<&str> {
+    const TAG: &str = "<?php";
+    let (before, tag) = text.split_at_checked(text.len().checked_sub(TAG.len())?)?;
+    tag.eq_ignore_ascii_case(TAG).then_some(before)
+}
+
 /// Parses `source`, refusing what is nested too deep and every file with a syntax error. Call
 /// it on a thread made with `STACK_BYTES`.
 pub fn parse<'a>(arena: &'a Arena, source: &str) -> Result<Parsed<'a>, FindError> {

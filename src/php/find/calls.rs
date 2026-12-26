@@ -358,6 +358,7 @@ mod tests {
             "a() ?><p><?php b() ?>",
             "a() // c ?><p><?php b() /* d */ ?>",
             "a() ?><?php b() ?><?= $c ?>",
+            "a() ?><?PHP b() ?><?Php $c ?>",
         ] {
             assert_eq!(made(src, Call)[0], "1:1 a() -> ;", "{src}");
             assert!(made(src, Call)[1].ends_with(" b() -> ;"), "{src}");

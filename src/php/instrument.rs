@@ -11,7 +11,7 @@ mod null_safe;
 mod one_line;
 mod places;
 
-use super::parse::{Arena, STACK_BYTES, parse};
+use super::parse::{Arena, STACK_BYTES, before_opening_tag, parse};
 use crate::find::Found;
 use crate::mutant::{Mutant, Mutator, Place, Span};
 pub use crate::python::instrument::LeftOut;
@@ -412,7 +412,7 @@ fn written(source: &str, mut edits: Vec<Edit>) -> String {
 
 /// Adds `text`, with a space behind an opening tag, which is none without it.
 fn put(out: &mut String, text: &str) {
-    if !text.is_empty() && !text.starts_with(' ') && out.ends_with("<?php") {
+    if !text.is_empty() && !text.starts_with(' ') && before_opening_tag(out).is_some() {
         out.push(' ');
     }
     out.push_str(text);
