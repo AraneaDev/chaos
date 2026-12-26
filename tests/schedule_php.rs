@@ -157,7 +157,11 @@ impl World {
             selection: &selection,
             settings: &self.settings,
             deadline: Instant::now() + self.settings.time_limit,
-            machine: &Machine::now,
+            // One lane less than cores is used, and a container can have a single one.
+            machine: &|| Machine {
+                cores: 4,
+                ..Machine::now()
+            },
         };
         let results = test_mutants(&context, stop.clone(), |_| {}, &mut self.notes).await;
         drop(sandbox);
@@ -232,13 +236,22 @@ fn files_in(folder: &Path) -> BTreeMap<PathBuf, SystemTime> {
     found
 }
 
-/// Processes that have this folder in their command.
+/// The commands of processes that have this folder in them. The images of PHP have no `ps`.
 fn processes_in(base: &Path) -> Vec<String> {
-    let mut ps = std::process::Command::new("ps");
-    let output = ps.args(["-eo", "pid=,args="]).output().unwrap();
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let of_base = |line: &&str| line.contains(base.to_str().unwrap()) && !line.contains(" ps ");
-    text.lines().filter(of_base).map(str::to_string).collect()
+    let mut all: Vec<String> = Vec::new();
+    if let Ok(processes) = fs::read_dir("/proc") {
+        let commands = processes.map(|process| process.unwrap().path().join("cmdline"));
+        // One that has ended since has none.
+        let texts = commands.filter_map(|command| fs::read(command).ok());
+        all.extend(texts.map(|text| String::from_utf8_lossy(&text).replace('\0', " ")));
+    } else {
+        let mut ps = std::process::Command::new("ps");
+        let output = ps.args(["-axo", "args="]).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        all.extend(text.lines().map(str::to_string));
+    }
+    all.retain(|command| command.contains(base.to_str().unwrap()));
+    all
 }
 
 const MINUS: &str = "$a - $b";
@@ -637,6 +650,25 @@ final class BTest extends \\PHPUnit\\Framework\\TestCase {
     let results = world.audit().await;
     assert_eq!(world.letters(&results, UNUSED), "?");
     assert_eq!(results.other_files_not_tried, 1);
+}
+
+/// `NET` has survived by then, and that file runs because of `UNUSED`.
+#[tokio::test]
+async fn a_file_that_is_tried_last_can_also_notice_what_has_survived() {
+    let hidden = "<?php
+namespace Tests;
+final class BTest extends \\PHPUnit\\Framework\\TestCase {
+    public function testBoth(): void {
+        $class = 'App' . chr(92) . 'Pri' . 'ce';
+        self::assertSame(6, $class::unused(2) + $class::net(3));
+        self::assertIsInt($class::total(1, 1));
+    }
+}";
+    let mut world = World::with(USUAL, &[("tests/BTest.php", hidden)]).await;
+    let results = world.audit().await;
+    killed_by(world.outcome(&results, NET, PLUS), "Tests\\BTest::testBoth");
+    let total = world.outcome(&results, TOTAL, MINUS);
+    killed_by(total, "Tests\\ATest::testTotal");
 }
 
 #[tokio::test]

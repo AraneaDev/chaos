@@ -92,7 +92,9 @@ impl<'a> Lane<'a> {
         mutant: Option<(u32, &AtomicUsize)>,
     ) -> Result<Ran, Halt> {
         let id = mutant.map(|(id, _)| id);
-        let limit = limit(self.millis(tests).unwrap_or(0));
+        // Too long a limit costs time, and too short a one would count as a mutant that hangs.
+        let half = || self.work.bounds.left() / 2;
+        let limit = self.millis(tests).map_or_else(half, limit);
         let mut job = tests.job(id);
         job.stop_on_defect = true;
         let mut judge = match mutant {

@@ -35,7 +35,7 @@ use crate::schedule::{Failure, Progress, Results, Tally, reason, stopped_later_n
 use first_run::{Seen, first_run, try_rest};
 use known::{Known, Said, Tests};
 use lane::{Lane, Ran};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -184,8 +184,26 @@ async fn audit<'a, P: Fn(Progress)>(
         let known = Known::new(&seen.runs[runs..], &seen.unusable());
         let round = Round::new(work, known, tally);
         reached = round.known.reached();
-        let tasks = unreached.intersection(&reached).map(|&id| Task::new(id));
+        // Those that nothing has noticed so far too, after the ones without any result.
+        let first = unreached.intersection(&reached).copied();
+        let before: BTreeMap<u32, Outcome> = {
+            let tally = tally.lock().unwrap();
+            let of = |&id: &u32| Some((id, tally.get(id)?.clone()));
+            let is_open = |outcome: &Outcome| {
+                matches!(
+                    outcome,
+                    Outcome::Survived { .. } | Outcome::NotMeasured { .. }
+                )
+            };
+            let known = written.intersection(&reached).filter_map(of);
+            known.filter(|(_, outcome)| is_open(outcome)).collect()
+        };
+        let tasks = first.chain(before.keys().copied()).map(Task::new);
         checked &= round.test_all(&mut lanes, tasks.collect()).await?;
+        for (id, before) in before {
+            let now = tally.lock().unwrap().get(id).cloned();
+            set(id, now.map_or(before.clone(), |now| both(before, now)));
+        }
         seen.unreliable
             .append(&mut round.unreliable.lock().unwrap());
     }
@@ -207,6 +225,21 @@ async fn audit<'a, P: Fn(Progress)>(
         one_worker_reason,
         ..Results::default()
     }))
+}
+
+/// The outcome of a mutant that was tested with some tests, which did not notice it, and then with
+/// others.
+fn both(before: Outcome, now: Outcome) -> Outcome {
+    match (before, now) {
+        (Outcome::Survived { tests_run: some }, Outcome::Survived { tests_run: others }) => {
+            Outcome::Survived {
+                tests_run: some + others,
+            }
+        }
+        // The first tests still say nothing.
+        (before, Outcome::Survived { .. }) => before,
+        (_, now) => now,
+    }
 }
 
 /// A mutant that has to be tested.
