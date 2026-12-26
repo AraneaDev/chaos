@@ -25,6 +25,7 @@ use blocks::{Around, gives_values};
 use calls::dot_after;
 use conditions::{Role, Steps, is_signed_number};
 use literals::{is_named, is_string, looks_up_name};
+use operators::side_role;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -77,6 +78,8 @@ struct Finder<'s> {
     operators: usize,
     /// Set just before the walk goes to an expression.
     role: Role,
+    /// The same, for an expression whose value goes nowhere, so all that counts is what it does.
+    unused: bool,
     /// The loops and switches around, the nearest last.
     around: Vec<Around>,
     /// Whether the class at hand gives values to its fields.
@@ -107,6 +110,7 @@ impl<'s> Finder<'s> {
             name: None,
             operators: 0,
             role: Role::Value,
+            unused: false,
             around: Vec::new(),
             class_gives_values: false,
             kept_body: None,
@@ -338,17 +342,33 @@ fn key_name(key: &PropertyKey<'_>) -> Option<String> {
 impl<'a> Visit<'a> for Finder<'_> {
     fn visit_expression(&mut self, it: &Expression<'a>) {
         let role = std::mem::take(&mut self.role);
+        let unused = std::mem::take(&mut self.unused);
+        let is_value = role == Role::Value && !unused;
         match it {
             // Brackets change nothing about what an expression is for.
-            Expression::ParenthesizedExpression(_) => self.role = role,
-            Expression::LogicalExpression(node) => self.constants(node.span, role),
+            Expression::ParenthesizedExpression(_) => {
+                self.role = role;
+                self.unused = unused;
+            }
+            Expression::LogicalExpression(node) => {
+                self.constants(node.span, role);
+                self.sides_turned_around(it, node, role, unused);
+                self.unused = unused;
+            }
+            Expression::ConditionalExpression(_) | Expression::SequenceExpression(_) => {
+                self.unused = unused;
+            }
             Expression::BinaryExpression(node)
                 if node.operator.is_compare()
                     || node.operator.is_equality()
                     || node.operator.is_relational() =>
             {
                 self.constants(node.span, role);
+                if is_value && node.operator.is_relational() {
+                    self.turned_around(it);
+                }
             }
+            Expression::PrivateInExpression(_) if is_value => self.turned_around(it),
             _ => {}
         }
         walk::walk_expression(self, it);
@@ -360,14 +380,11 @@ impl<'a> Visit<'a> for Finder<'_> {
     }
 
     fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
+        let unused = std::mem::take(&mut self.unused);
         self.logical(it);
-        let role = match it.operator {
-            LogicalOperator::Or => Role::OrSide,
-            LogicalOperator::And => Role::AndSide,
-            LogicalOperator::Coalesce => Role::Value,
-        };
-        for side in [&it.left, &it.right] {
-            self.role = role;
+        for (side, unused) in [(&it.left, false), (&it.right, unused)] {
+            self.role = side_role(it.operator);
+            self.unused = unused;
             self.operand(|this| this.visit_expression(side));
         }
     }
@@ -375,6 +392,10 @@ impl<'a> Visit<'a> for Finder<'_> {
     fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
         self.unary(it);
         self.not(it);
+        if it.operator.is_not() {
+            self.role = Role::Negated;
+        }
+        self.unused = it.operator.is_void();
         self.operand(|this| walk::walk_unary_expression(this, it));
     }
 
@@ -401,9 +422,20 @@ impl<'a> Visit<'a> for Finder<'_> {
     }
 
     fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
+        let unused = std::mem::take(&mut self.unused);
         self.tested(&it.test, false);
-        self.visit_expression(&it.consequent);
-        self.visit_expression(&it.alternate);
+        for branch in [&it.consequent, &it.alternate] {
+            self.unused = unused;
+            self.visit_expression(branch);
+        }
+    }
+
+    fn visit_sequence_expression(&mut self, it: &SequenceExpression<'a>) {
+        let unused = std::mem::take(&mut self.unused);
+        for (index, expression) in it.expressions.iter().enumerate() {
+            self.unused = unused || index + 1 < it.expressions.len();
+            self.visit_expression(expression);
+        }
     }
 
     fn visit_while_statement(&mut self, it: &WhileStatement<'a>) {
@@ -433,12 +465,14 @@ impl<'a> Visit<'a> for Finder<'_> {
             self.endless_for(it);
         }
         if let Some(init) = &it.init {
+            self.unused = init.as_expression().is_some();
             self.visit_for_statement_init(init);
         }
         if let Some(test) = &it.test {
             self.tested(test, true);
         }
         if let Some(update) = &it.update {
+            self.unused = true;
             self.visit_expression(update);
         }
         self.inside(Around::Loop, |this| this.visit_statement(&it.body));
@@ -468,6 +502,7 @@ impl<'a> Visit<'a> for Finder<'_> {
         // A number or a text by itself is thrown away, so changing it changes nothing.
         if !is_signed_number(&it.expression) && !is_string(&it.expression) {
             self.lone_call(it);
+            self.unused = true;
             walk::walk_expression_statement(self, it);
         }
     }

@@ -139,6 +139,14 @@ mutator = "condition"
 replacement = "false"
 outcome = "killed"
 
+# the first seat is taken
+[[mutant]]
+file = "src/orders.ts"
+line = 6
+mutator = "condition"
+replacement = "!taken[index]"
+outcome = "killed"
+
 # the first seat is free
 [[mutant]]
 file = "src/orders.ts"
@@ -480,6 +488,54 @@ file = "src/orders.ts"
 line = 33
 mutator = "condition"
 replacement = "false"
+outcome = "killed"
+
+# the first call is true
+[[mutant]]
+file = "src/orders.ts"
+line = 33
+mutator = "condition"
+replacement = "!((member && !closed) || invited)"
+outcome = "killed"
+
+# the second call is false
+[[mutant]]
+file = "src/orders.ts"
+line = 33
+mutator = "condition"
+replacement = "!(member && !closed) || !invited"
+outcome = "killed"
+
+# the first call is true
+[[mutant]]
+file = "src/orders.ts"
+line = 33
+mutator = "condition"
+replacement = "!(member && !closed)"
+outcome = "killed"
+
+# the first call is true
+[[mutant]]
+file = "src/orders.ts"
+line = 33
+mutator = "condition"
+replacement = "!member && closed"
+outcome = "killed"
+
+# the first call is true
+[[mutant]]
+file = "src/orders.ts"
+line = 33
+mutator = "condition"
+replacement = "!member"
+outcome = "killed"
+
+# the second call is false
+[[mutant]]
+file = "src/orders.ts"
+line = 33
+mutator = "condition"
+replacement = "!invited"
 outcome = "killed"
 
 # no test has a member while it is closed, or a guest while it is open

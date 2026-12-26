@@ -348,6 +348,10 @@ fn a_switch_does_what_the_change_does() {
             "class keys",
             "class A { 'a'() { return 1; } static 'b'() { return 2; } get 'c'() { return 3; } async 'd'() {} *'e'() { yield 1; } ['f']() { return 6; } } const p = A.prototype; log(Object.getOwnPropertyNames(p).sort(), Object.getOwnPropertyNames(A).sort());",
         ),
+        js(
+            "conditions",
+            "const t = (v) => (log(v), v); class A { #p = 1; static has(o) { return #p in o; } } function f(a, b) { let c; if (c = a) log('set', c); if (a, b) log('last'); if (a ? b : 1) log('chosen'); if (a ?? b) log('there'); if (a?.length) log('long'); if (a + b) log('sum'); if (!a && !(c = b) && t(c) !== 2) log('none'); a && t('ran'); a || b || t('late'); for (a && t('start'); c--; b && t('next')) log(c); return [a && t(b), a || t(b) || 5, !(a && b), a instanceof A, A.has(Object(a))]; }\nfor (const a of [0, 'x', null, new A()]) for (const b of [0, 2]) log(f(a, b)); (async () => { if (await t(0)) log('yes'); else log('no'); do log('once'); while (await t(0)); })(); function* g() { while (yield 1) log('on'); } const i = g(); log(i.next(), i.next(1), i.next(0));",
+        ),
         js("throws", "log(1 + 1); null.x;"),
         js("value at the end", "1 + 1; let a = 2; a * 4;"),
         js(

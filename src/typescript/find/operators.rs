@@ -1,5 +1,6 @@
 //! Operators: `arithmetic`, `boundary`, `equality`, `logic`, `assignment` and `sign`.
 
+use super::conditions::is_constant;
 use super::*;
 
 /// The operators that take each other's place.
@@ -40,10 +41,17 @@ fn expr_binds(expr: &Expression<'_>) -> u8 {
         Expression::UnaryExpression(_)
         | Expression::AwaitExpression(_)
         | Expression::TSTypeAssertion(_) => SIGN_BINDS,
+        Expression::ConditionalExpression(_)
+        | Expression::AssignmentExpression(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::YieldExpression(_)
+        | Expression::SequenceExpression(_) => LOOSE_BINDS,
         _ => ATOM_BINDS,
     }
 }
 
+/// What never is an operand without brackets.
+const LOOSE_BINDS: u8 = 0;
 const SIGN_BINDS: u8 = 12;
 const ATOM_BINDS: u8 = 13;
 
@@ -141,6 +149,32 @@ fn is_nothing(expr: &Expression<'_>) -> bool {
         Expression::NullLiteral(_) => true,
         Expression::Identifier(name) => name.name == "undefined",
         _ => false,
+    }
+}
+
+/// Whether this is a row of `&&` or `||` itself, the one that a side with this role is in.
+fn is_row(expr: &Expression<'_>, role: Role) -> bool {
+    matches!(expr.without_parentheses(), Expression::LogicalExpression(node)
+        if side_role(node.operator) == role && role != Role::Value)
+}
+
+/// The sides of a row such as `a && b && c`, with or without brackets in it.
+fn row_of<'e, 'a>(expr: &'e Expression<'a>, role: Role, all: &mut Vec<&'e Expression<'a>>) {
+    match expr.without_parentheses() {
+        Expression::LogicalExpression(node) if is_row(expr, role) => {
+            row_of(&node.left, role, all);
+            row_of(&node.right, role, all);
+        }
+        _ => all.push(expr),
+    }
+}
+
+/// What the sides of this operator are for.
+pub(super) fn side_role(op: LogicalOperator) -> Role {
+    match op {
+        LogicalOperator::Or => Role::OrSide,
+        LogicalOperator::And => Role::AndSide,
+        LogicalOperator::Coalesce => Role::Value,
     }
 }
 
@@ -265,6 +299,68 @@ impl Finder<'_> {
             if let Some(text) = self.typed(node.span, sides, op, new, loose) {
                 self.emit(Mutator::Logic, node.span, text);
             }
+        }
+    }
+
+    /// A `!` in front of the whole of a row of `&&` or of `||`, of each side and of all sides.
+    /// When the value is `unused`, that of what comes last is not used either.
+    pub(super) fn sides_turned_around(
+        &mut self,
+        it: &Expression<'_>,
+        node: &LogicalExpression<'_>,
+        role: Role,
+        unused: bool,
+    ) {
+        if node.operator.is_coalesce() {
+            return;
+        }
+        let side_role = side_role(node.operator);
+        for side in [&node.left, &node.right]
+            .into_iter()
+            .take(if unused { 1 } else { 2 })
+        {
+            if !is_row(side, side_role) {
+                self.turned_around(side);
+            }
+        }
+        if role == side_role {
+            return;
+        }
+        if role == Role::Value && !unused {
+            self.turned_around(it);
+        }
+        let mut row = Vec::new();
+        row_of(it, side_role, &mut row);
+        if unused {
+            row.pop();
+        }
+        let edits: Vec<(Range, String)> = (row.into_iter())
+            .filter(|side| !is_constant(side))
+            .map(|side| (side.span(), self.opposite(side)))
+            .collect();
+        // With one of them it is that side alone.
+        if edits.len() > 1 && self.operators <= MAX_OPERATORS {
+            let text = self.splice(node.span, &edits);
+            self.emit(Mutator::Condition, node.span, text);
+        }
+    }
+
+    /// `!x`, or `x` when it is that already. What a `!` stands in front of needs no brackets.
+    fn opposite(&self, side: &Expression<'_>) -> String {
+        match side.without_parentheses() {
+            Expression::UnaryExpression(node) if node.operator.is_not() => {
+                self.splice(node.argument.span(), &[])
+            }
+            other => self.negation(other),
+        }
+    }
+
+    pub(super) fn negation(&self, it: &Expression<'_>) -> String {
+        let text = self.splice(it.span(), &[]);
+        if expr_binds(it) < SIGN_BINDS {
+            format!("!({text})")
+        } else {
+            format!("!{text}")
         }
     }
 

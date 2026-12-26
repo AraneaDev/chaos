@@ -92,6 +92,14 @@ mutator = "condition"
 replacement = "false"
 outcome = "killed"
 
+# the first is not refused
+[[mutant]]
+file = "src/checkout.ts"
+line = 5
+mutator = "condition"
+replacement = "!receipt.ok"
+outcome = "killed"
+
 # never loaded
 [[mutant]]
 file = "src/gateway.ts"

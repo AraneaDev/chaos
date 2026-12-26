@@ -466,7 +466,7 @@ Chaos tests changes in TypeScript and JavaScript with the vitest 4 or 5 or the j
 | `assignment` | The same for `+=` and the like, `&&=`, `\|\|=` and `??=` into each other, and `++` into `--` and back. A `+=` of a text is left alone. |
 | `boundary`, `equality` | Each of `<`, `<=`, `>`, `>=`, `==`, `!=`, `===` and `!==` into the others. Next to a number, a text or a boolean, comparing with and without the type mostly says the same, so only one of the two is made. Next to `null` and `undefined` nothing becomes an order. |
 | `logic` | `&&`, `\|\|` and `??` into each other, one operator of a chain at a time, and `!a` into `a`. Methods into their counterpart: `some` and `every`, `min` and `max`, `startsWith` and `endsWith`, `trimStart` and `trimEnd`, the ones for upper and lower case, and pairs of `Date` setters. |
-| `condition` | Every test, comparison and `&&`, `\|\|` or `??` into `true` and `false`. The test of a loop only becomes `false`, and `for (;;)` becomes `for (;false;)`. |
+| `condition` | Every test, comparison and `&&`, `\|\|` or `??` into `true` and `false`. The test of a loop never becomes `true`, and `for (;;)` becomes `for (;false;)`. A `!` goes in front of a test, of `in` and `instanceof`, of a row of `&&` or `\|\|`, of each side of it and of all sides at once, but not where another change does the same, as `!==` does for `===`. Where nothing uses the value of a row, as in the statement `ready && start();`, no `!` goes in front of the whole row or of its last side. |
 | `boolean`, `number` | As for Python. |
 | `sign` | Each of `-a`, `+a` and `~a` into the other two and into `a`. |
 | `return` | A returned value into `undefined`, also in `() => a`. Such a function with parameters or an `async` also becomes `() => undefined` as a whole. |
@@ -584,6 +584,7 @@ This is about Stryker 10.2 with its default settings, as its code and the descri
 | What is changed | One file at a time | Every file that the setting `mutate` names |
 | Text in the code | Only with `--strings` or `strings = true` | Changed by default |
 | Comparison | `a < b` becomes each of the other comparisons, and so does `a === b` | `<` becomes `<=` and `>=`, `===` becomes `!==` |
+| Conditions | Also turned around with a `!` | Only `true` and `false` |
 | Calculation | `+` becomes each of `-`, `*`, `/`, `%` and `**` | `+` becomes `-` |
 | Tests that fail without any change | Left out and named in the report | The run stops |
 | Tests for one change | All tests of the files that reach it | The tests that cover it |

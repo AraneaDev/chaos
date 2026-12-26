@@ -4,7 +4,7 @@
 
 use crate::audit::Listing;
 use crate::ignored::{Entry, FILE, IgnoredChange};
-use crate::mutant::{Mutant, Mutator, Outcome, RAISES, Skipped};
+use crate::mutant::{Mutant, Mutator, Outcome, Place, RAISES, Skipped};
 use crate::project::Language;
 use crate::schedule::{Progress, Results, STOPPED_BY_SETTING, reason};
 use crate::switches::{LeftOut, NOT_VALID};
@@ -85,6 +85,14 @@ fn typescript_hint(mutant: &Mutant) -> Option<&'static str> {
     Some(match mutant.mutator {
         Mutator::Condition if replacement == "true" => {
             "No test notices when this condition is always true."
+        }
+        // One side or all of them can lose their own `!`.
+        Mutator::Condition
+            if mutant.place == Place::Expression
+                && replacement != "false"
+                && (replacement.contains('!') || original.contains('!')) =>
+        {
+            "No test notices when this condition is turned around."
         }
         // The test of a loop that has none becomes one.
         Mutator::Condition => "No test notices when this condition is always false.",
@@ -2109,6 +2117,9 @@ Survived, worst first (10 of 10 places):
         let test = "!a && b.some((x) => x)";
         assert!(hint(test, "true").contains("always true"));
         assert!(hint(test, "false").contains("always false"));
+        assert!(hint(test, "!(!a && b.some((x) => x))").contains("turned around"));
+        assert!(hint(test, "a && !b.some((x) => x)").contains("turned around"));
+        assert!(hint("a", "!a").contains("turned around"));
         assert!(hint(test, "!a || b.some((x) => x)").contains("`&&`"));
         assert!(hint("b.some((x) => x)", "b.every((x) => x)").contains("this call"));
         assert!(hint("!a", "a").contains("`!` is left out"));
@@ -2137,6 +2148,7 @@ Survived, worst first (10 of 10 places):
         };
         assert!(hint("$b?->c()", "$b->c()").ends_with("stops at null."));
         assert!(hint("!$a", "$a").contains("`!` is left out"));
+        assert!(hint("$b?->c()", "!$b?->c()").contains("turned around"));
         assert!(hint("$a ?? $b", "$a").contains("this logic"));
         assert!(hint("[1, 2]", "[]").contains("is empty"));
         assert!(hint("[1, 2]", "[1]").contains("this value"));
