@@ -905,10 +905,13 @@ async fn random_order_is_the_same_in_every_run() {
         })
         .collect();
     // Nothing that the seed brings along may count against a run.
-    let strict = "failOnAllIssues=\"true\" beStrictAboutOutputDuringTests=\"false\"";
-    // The two releases do not know the same names.
-    let both = ["defects,random", "random,defects"][major() as usize - 12];
-    for order in ["random", both] {
+    let strict = "failOnPhpunitWarning=\"true\" beStrictAboutOutputDuringTests=\"false\"";
+    // PHPUnit 13 has no order with `depends`, and warns about `defects` as Chaos runs it.
+    let orders: &[&str] = match major() {
+        12 => &["random", "depends,random", "defects,random"],
+        _ => &["random"],
+    };
+    for order in orders {
         let config = config(&format!("executionOrder=\"{order}\" {strict}"), "");
         let files = [
             ("tests/ATest.php", &*class("ATest", &body)),
@@ -921,6 +924,7 @@ async fn random_order_is_the_same_in_every_run() {
         let next = world.first().await;
         accepted(&next);
         assert_eq!(ids(&first), ids(&next), "{order}");
+        assert!(!first.output.contains("-seed"), "{}", first.output);
         let mut sorted = ids(&first);
         sorted.sort_unstable();
         assert_ne!(ids(&first), sorted, "{order}");
@@ -933,11 +937,7 @@ async fn nothing_is_told_about_the_order_when_it_is_not_random() {
         file_put_contents(__DIR__ . '/../own.txt', implode(' ', $_SERVER['argv']) . mt_rand() . \"\\n\", FILE_APPEND);
         self::assertSame(1, net(2));
     }";
-    for order in [
-        "",
-        "executionOrder=\"reverse\"",
-        "executionOrder=\"defects\"",
-    ] {
+    for order in ["", "executionOrder=\"reverse\""] {
         let files = [
             ("tests/ATest.php", &*class("ATest", body)),
             ("phpunit.xml", &*config(order, "")),

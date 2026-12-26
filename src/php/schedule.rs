@@ -576,6 +576,9 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 }
                 Said::Open(reason) => {
                     sum.why_not.get_or_insert(*reason);
+                    if !in_doubt {
+                        return Ok(None);
+                    }
                     break;
                 }
                 Said::Nothing => return Ok(Some(Tested::Unsure(reason::NO_JOB))),
@@ -637,8 +640,6 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 }
                 Together::Fails => {}
             }
-        } else if sum.why_not.is_some() {
-            return Ok(None);
         }
         if let Some(tested) = self.in_other_ways(lane, task, &all, alone, sum).await? {
             return Ok(Some(tested));
