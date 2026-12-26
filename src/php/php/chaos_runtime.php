@@ -62,7 +62,7 @@ final class ChaosRuntime
                 $state->reached = [];
             }
         }
-        if (!isset($state->reached[$id])) {
+        if (!($state->reached[$id] ?? false)) {
             self::note($id);
         }
 
@@ -190,7 +190,8 @@ final class ChaosRuntime
         return $state ??= (object) [
             // The mutant that is switched on, 0 for none.
             'active' => 0,
-            // The mutants and tokens that are written down, as keys.
+            // The mutants and tokens that are written down, as keys. A mutant has `false` as long as
+            // only the loading of the audited file has reached it.
             'reached' => [],
             'loaded' => [],
             'subject' => null,
@@ -212,11 +213,18 @@ final class ChaosRuntime
     private static function note(int $id): void
     {
         $state = self::state();
-        $state->reached[$id] = true;
         $more = $state->lost ? ',"lost":true' : '';
-        if ($state->loads && self::isLoading()) {
+        $isLoading = $state->loads && self::isLoading();
+        if ($isLoading) {
+            if (isset($state->reached[$id])) {
+                return;
+            }
             $more .= ',"loading":true';
+            if ($state->own === getmypid()) {
+                $more .= ',"once":true';
+            }
         }
+        $state->reached[$id] = !$isLoading;
         self::write("{\"event\":\"reached\",\"id\":{$id}{$more}}");
     }
 

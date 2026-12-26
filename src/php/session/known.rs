@@ -280,6 +280,8 @@ mod tests {
             class_millis: 100,
             depends: depends.iter().map(|name| name.to_string()).collect(),
             reached: Vec::new(),
+            own: Vec::new(),
+            assertions: 1,
         }
     }
 

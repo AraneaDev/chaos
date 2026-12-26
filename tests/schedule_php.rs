@@ -655,6 +655,279 @@ async fn a_mutant_that_only_a_phpt_file_reaches_is_tested() {
     assert_eq!(letter(world.outcome(&results, TOTAL, MINUS)), 'K');
 }
 
+// Every test that reached a mutant has to do again what it did in the first run.
+
+/// Ways in which `testB` or what it needs does less without `testA`, which does not reach the
+/// mutants. None of them fails. The project notices the mutants in its own run.
+const DOES_LESS: [(&str, &str); 7] = [
+    (
+        "skips itself",
+        "public function testB(): void {
+            if (!self::$ready) { self::markTestSkipped('needs testA'); }
+            self::assertSame(2, Price::net(3));
+        }",
+    ),
+    (
+        "is incomplete",
+        "public function testB(): void {
+            $net = Price::net(3);
+            if (!self::$ready) { self::markTestIncomplete('needs testA'); }
+            self::assertSame(2, $net);
+        }",
+    ),
+    (
+        "does not reach it",
+        "public function testB(): void {
+            foreach (self::$ready ? [3] : [] as $n) { self::assertSame(2, Price::net($n)); }
+            self::assertIsBool(self::$ready);
+        }",
+    ),
+    (
+        "reaches it and asserts less",
+        "public function testB(): void {
+            self::assertIsInt(Price::net(1));
+            foreach (self::$ready ? [3] : [] as $n) { self::assertSame(2, Price::net($n)); }
+        }",
+    ),
+    (
+        "one data set skips itself",
+        "public static function rows(): array { return ['one' => [1], 'two' => [3]]; }
+        #[DataProvider('rows')]
+        public function testB(int $n): void {
+            if ($n === 3 && !self::$ready) { self::markTestSkipped('needs testA'); }
+            self::assertSame($n === 3 ? 2 : Price::net(1), Price::net($n));
+        }",
+    ),
+    (
+        "another data set reaches it",
+        "public static function rows(): array { return ['one' => [1], 'two' => [2]]; }
+        #[DataProvider('rows')]
+        public function testB(int $n): void {
+            if (($n === 1) === self::$ready) { self::assertSame($n === 1 ? 2 : Price::net(3), Price::net(3)); }
+            self::assertTrue(true);
+        }",
+    ),
+    (
+        "what it needs skips itself",
+        "public function testNeed(): void {
+            if (!self::$ready) { self::markTestSkipped('needs testA'); }
+            self::assertTrue(true);
+        }
+        #[Depends('testNeed')]
+        public function testB(): void { self::assertSame(2, Price::net(3)); }",
+    ),
+];
+
+#[tokio::test]
+async fn a_test_that_does_less_when_fewer_run_has_not_answered() {
+    // Alone nothing reaches the mutant any more, and with `testC` the run still does.
+    let beside = "public function testC(): void { self::assertIsInt(Price::net(3)); }";
+    for (why, body) in DOES_LESS {
+        for beside in ["", beside] {
+            let body = format!(
+                "
+    private static bool $ready = false;
+    public function testA(): void {{ self::$ready = true; self::assertTrue(true); }}
+    {body}
+    {beside}"
+            );
+            let mut world = World::with(&body, &[]).await.on(&[NET]);
+            let results = world.audit().await;
+            let outcome = world.outcome(&results, NET, PLUS);
+            assert!(
+                matches!(outcome, Outcome::Killed { test } if test.starts_with("Tests\\ATest::testB")),
+                "{why}, {beside:?}: {outcome:?}"
+            );
+            assert_eq!(results.unreliable_tests, [] as [&str; 0], "{why}");
+        }
+    }
+}
+
+/// What `BTest` needs is in another file, so its whole file does not help.
+#[tokio::test]
+async fn a_mutant_is_not_measured_when_a_test_does_less_in_every_run() {
+    let state =
+        "<?php\nnamespace Tests;\nfinal class State { public static bool $ready = false; }\n";
+    let first = class(
+        "ATest",
+        "public function testReady(): void { State::$ready = true; self::assertTrue(true); }",
+    );
+    let weak = class(
+        "CTest",
+        "public function testType(): void { self::assertIsInt(Price::net(3)); }",
+    );
+    for body in [
+        "if (!State::$ready) { self::markTestSkipped('needs ATest'); } self::assertSame(2, Price::net(3));",
+        "if (State::$ready) { self::assertSame(2, Price::net(3)); } self::assertTrue(true);",
+    ] {
+        let needs = class(
+            "BTest",
+            &format!("public function testNet(): void {{ {body} }}"),
+        );
+        let files = [
+            ("tests/State.php", state),
+            ("tests/ATest.php", &*first),
+            ("tests/BTest.php", &*needs),
+            ("tests/CTest.php", &*weak),
+        ];
+        let mut world = World::new(&files).await.on(&[NET]);
+        let results = world.audit().await;
+        not_measured(world.outcome(&results, NET, PLUS), "when fewer tests run");
+        assert_eq!(results.unreliable_tests, [] as [&str; 0]);
+    }
+}
+
+/// PHPUnit accepts the run of the project then, so nothing notices the mutant.
+#[tokio::test]
+async fn a_test_that_does_less_because_of_the_mutant_has_answered() {
+    let ways = [
+        "public function testB(): void {
+            if (Price::net(3) !== 2) { self::markTestSkipped('no net'); }
+            self::assertTrue(true);
+        }",
+        "public function testB(): void {
+            if (Price::net(3) !== 2) { self::markTestSkipped('no net'); }
+            self::assertTrue(true);
+        }
+        #[Depends('testB')]
+        public function testC(): void { self::assertIsInt(Price::net(3)); }",
+        "private static int $net = 0;
+        public function testB(): void { self::$net = Price::net(3); self::assertIsInt(self::$net); }
+        public function testC(): void { self::assertIsInt(self::$net === 2 ? Price::net(3) : 0); }",
+        "public function testB(): void {
+            if (Price::net(3) === 2) { self::assertTrue(true); }
+            self::assertTrue(true);
+        }",
+    ];
+    for body in ways {
+        let mut world = World::with(body, &[]).await.on(&[NET]);
+        let results = world.audit().await;
+        let outcome = world.outcome(&results, NET, PLUS);
+        assert_eq!(letter(outcome), 'S', "{body}: {outcome:?}");
+    }
+}
+
+/// Nothing here depends on what else runs, and no test notices a mutant.
+#[tokio::test]
+async fn a_mutant_that_no_test_notices_has_survived_however_it_was_reached() {
+    let bodies = [
+        (
+            "data sets with a new name in each run",
+            "public static function rows(): array { return [uniqid('a', true) => [1], uniqid('b', true) => [2]]; }
+            #[DataProvider('rows')]
+            public function testB(int $n): void { self::assertIsInt($n === 1 ? Price::net($n) : 1); }",
+        ),
+        (
+            "through what it needs",
+            "public function testA(): int { self::assertTrue(true); return Price::net(3); }
+            #[Depends('testA')]
+            public function testB(int $net): void { self::assertIsInt($net); }
+            #[Depends('testB')]
+            public function testC(): void { self::assertTrue(true); }",
+        ),
+        (
+            "in a process of its own",
+            "#[\\PHPUnit\\Framework\\Attributes\\RunInSeparateProcess]
+            public function testB(): void { self::assertIsInt(Price::net(3)); }
+            public function testC(): void { self::assertIsInt(Price::net(3)); }",
+        ),
+        (
+            "in a data provider",
+            "public static function rows(): array { return [[Price::net(3)], [1]]; }
+            #[DataProvider('rows')]
+            public function testB(int $n): void { self::assertIsInt($n); }
+            public function testC(): void { self::assertIsInt(Price::net(3)); }",
+        ),
+        (
+            "in a fixture",
+            "public static function setUpBeforeClass(): void { Price::net(3); }
+            public function testB(): void { self::assertTrue(true); }
+            public function testC(): void { self::assertIsInt(Price::net(3)); }",
+        ),
+        (
+            "only once in a process",
+            "private static ?int $net = null;
+            protected function setUp(): void { self::$net ??= Price::net(3); }
+            public function testB(): void { usleep(30000); self::assertIsInt(self::$net); }
+            public function testC(): void { self::assertIsInt(self::$net); }",
+        ),
+        (
+            "by a program that it starts",
+            "private function net(): string {
+                $code = 'require \"' . dirname(__DIR__) . '/bootstrap.php\"; echo App\\Price::net(3);';
+                return (string) shell_exec(escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg($code));
+            }
+            public function testB(): void { self::assertIsNumeric($this->net()); }
+            public function testC(): void { self::assertIsNumeric($this->net()); }",
+        ),
+        (
+            "by a test that always skips itself afterwards",
+            "public function testB(): void { Price::net(3); self::markTestSkipped('later'); }
+            public function testC(): void { self::assertIsInt(Price::net(3)); }",
+        ),
+        (
+            "with another number of assertions each time",
+            "public function testB(): void {
+                Price::net(3);
+                foreach (range(0, hrtime(true) % 9973) as $n) { self::assertIsInt($n); }
+            }",
+        ),
+    ];
+    for (how, body) in bodies {
+        for setting in ["", "executionOrder=\"random\"", "processIsolation=\"true\""] {
+            let config = php::config(setting, "");
+            let mut world = World::with(body, &[("phpunit.xml", &config)]).await;
+            world = world.on(&[NET]);
+            let results = world.audit().await;
+            let outcome = world.outcome(&results, NET, PLUS);
+            assert_eq!(letter(outcome), 'S', "{how}, {setting}: {outcome:?}");
+        }
+    }
+}
+
+/// Only the first of these tests in a process gets to the mutant. `BTest` is in the second ring, so
+/// that is another one in each run. The file that takes long runs last with a mutant.
+#[tokio::test]
+async fn a_value_that_is_kept_for_the_next_tests_does_not_cost_the_result() {
+    let price = PRICE.replace(
+        "    public static function unused",
+        "    private static ?int $kept = null;
+    public static function kept(): int { return self::$kept ??= self::rate(4); }
+    private static function rate(int $a): int { return $a - 1; }
+    public static function unused",
+    );
+    let shop = "<?php\nnamespace App;\nfinal class Shop { public static function kept(): int { return Price::kept(); } }\n";
+    let test = |name: &str, more: &str| {
+        let body = format!(
+            "public function testOne(): void {{ {more} self::assertIsInt(Price::kept()); }}
+            public function testTwo(): void {{ self::assertIsInt(Price::kept()); self::assertIsInt(Price::net(3)); }}"
+        );
+        class(name, &body)
+    };
+    let later = test("BTest", "")
+        .replace("use App\\Price;\n", "")
+        .replace("Price::kept", "\\App\\Shop::kept")
+        .replace("self::assertIsInt(Price::net(3));", "");
+    let (slow, quick) = (test("ATest", "sleep(2);"), test("CTest", ""));
+    for order in ["", "executionOrder=\"random\""] {
+        let config = php::config(order, "");
+        let files = [
+            ("phpunit.xml", &*config),
+            ("src/Price.php", &*price),
+            ("src/Shop.php", shop),
+            ("tests/ATest.php", &*slow),
+            ("tests/BTest.php", &*later),
+            ("tests/CTest.php", &*quick),
+        ];
+        // `unused` keeps the first ring from being enough.
+        let mut world = World::new(&files).await.on(&[NET, 9, 10]);
+        let results = world.audit().await;
+        assert_eq!(world.letters(&results, 9), "S", "{order}: {results:#?}");
+        assert_eq!(world.letters(&results, NET), "S", "{order}: {results:#?}");
+        assert_eq!(results.files_used, 3);
+    }
+}
+
 // Who is at fault.
 
 #[tokio::test]

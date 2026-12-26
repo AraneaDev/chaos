@@ -546,6 +546,8 @@ pub(crate) mod reason {
     pub const OTHER_TESTS: &str = "it changes which tests there are";
     pub const UNRELIABLE: &str = "only reached by tests that could not be used";
     pub const ALSO_UNRELIABLE: &str = "also reached by tests that could not be used";
+    pub const DOES_LESS: &str =
+        "a test that reached it is skipped or does less when fewer tests run";
     pub const FAILED_ONCE: &str = "its tests failed once with it and passed the next time";
     pub const ALL_UNRELIABLE: &str = "all tests depend on other tests";
     pub const RINGS_LEFT_OUT: &str =

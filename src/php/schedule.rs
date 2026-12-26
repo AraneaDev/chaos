@@ -6,10 +6,15 @@
 //!   tests of that run.
 //! - What notices a mutant is confirmed. It has to do so alone, and pass alone without the mutant.
 //!   When it does not, it depends on other tests, and the next ones can still notice it. When none
-//!   of these does, the tests that ran together count, if they pass without the mutant, and else
-//!   the whole files of those without an answer.
-//! - It has survived only when every test that reached it has given an answer: it ran, passed, and
-//!   the mutant was reached again.
+//!   of these does, the tests that ran together count, if they pass without the mutant.
+//! - It has survived only when every test that has to run with it has given an answer, in a run that
+//!   PHPUnit accepts. Each data set is a test. In that run it was not skipped or incomplete, unless
+//!   it always is, it reached the mutant itself if it did so in the first run, and it made as many
+//!   assertions. A test that does less than that has answered too when it does the same as in the
+//!   first run once the mutant is off, beside the same tests: then the mutant is the reason.
+//! - Tests without an answer run again beside others, with the mutant and without it: all of their
+//!   files together, each whole file, and only those of a file. When one of them still has no
+//!   answer, the mutant is not measured.
 //! - At the end the tests that killed run once more without a mutant. What went wrong since is the
 //!   work of something outside of the project, and those mutants are tested again.
 
@@ -35,7 +40,7 @@ use crate::schedule::together::{
 };
 use crate::schedule::{Failure, Progress, Results, Tally, reason, stopped_later_note};
 use first_run::{Seen, first_run, try_rest};
-use known::{Defect, Known, Said, Tests};
+use known::{Defect, Known, Said, Shown, Tests};
 use lane::{Lane, Ran};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -396,9 +401,10 @@ async fn side_by_side(
 }
 
 /// How tests do without a mutant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum Without {
-    Pass,
+    /// With what they did.
+    Pass(Arc<Shown>),
     Fail,
     /// Nobody knows, because of this signal.
     Stopped(Signal),
@@ -511,16 +517,28 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 return Ok(tested);
             }
         }
-        let unreliable = sum.no_answer.then_some(match sum.reached {
-            true => reason::ALSO_UNRELIABLE,
-            false => reason::UNRELIABLE,
-        });
-        Ok(match sum.why_not.or(unreliable) {
-            None if sum.reached => Tested::Outcome(Outcome::Survived {
+        if let Some(reason) = sum.why_not {
+            return Ok(Tested::Outcome(Outcome::NotMeasured { reason }));
+        }
+        Ok(match sum.no_answer {
+            None if sum.has_answer => Tested::Outcome(Outcome::Survived {
                 tests_run: sum.tests_run,
             }),
-            None => Tested::Unsure(reason::NOT_REACHED_AGAIN),
-            Some(reason) => Tested::Outcome(Outcome::NotMeasured { reason }),
+            // Tests that need another file fail in every run.
+            Some(NoAnswer::Fails) => {
+                let reason = match sum.has_answer {
+                    true => reason::ALSO_UNRELIABLE,
+                    false => reason::UNRELIABLE,
+                };
+                Tested::Outcome(Outcome::NotMeasured { reason })
+            }
+            Some(NoAnswer::DoesLess) if sum.reached => match sum.others_ran {
+                true => Tested::Unsure(reason::DOES_LESS),
+                false => Tested::Outcome(Outcome::NotMeasured {
+                    reason: reason::DOES_LESS,
+                }),
+            },
+            _ => Tested::Unsure(reason::NOT_REACHED_AGAIN),
         })
     }
 
@@ -534,25 +552,28 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         alone: bool,
         sum: &mut Sum,
     ) -> Result<Option<Tested>, Halt> {
+        sum.open = self.known.numbers(&all);
         let mut left = Some(all.clone());
         // Something has failed that says nothing by itself.
         let mut in_doubt = false;
-        let mut clean = None;
         // Tests that fail alone without the mutant too.
-        let mut dependent: Vec<String> = Vec::new();
+        let mut dependent: BTreeSet<String> = BTreeSet::new();
         while let Some(tests) = left.take() {
             let run = match self.run(lane, task, &tests).await? {
                 Ok(run) => run,
                 Err(unsure) => return Ok(Some(unsure)),
             };
-            let defect = match run.said {
-                Said::Defect(defect) => defect,
-                Said::Clean(count) => {
-                    clean = Some((tests, count, run.ran));
+            let defect = match &run.said {
+                Said::Defect(defect) => defect.clone(),
+                Said::Clean => {
+                    let unsure = self.take_answers(lane, task, &tests, &run, alone, sum);
+                    if let Some(unsure) = unsure.await? {
+                        return Ok(Some(unsure));
+                    }
                     break;
                 }
                 Said::Open(reason) => {
-                    sum.why_not.get_or_insert(reason);
+                    sum.why_not.get_or_insert(*reason);
                     break;
                 }
                 Said::Nothing => return Ok(Some(Tested::Unsure(reason::NO_JOB))),
@@ -567,7 +588,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 };
                 found = match alone.said {
                     Said::Defect(defect) => Some((defect, alone.reached)),
-                    Said::Clean(_) => None,
+                    Said::Clean => None,
                     Said::Open(reason) => {
                         sum.why_not.get_or_insert(reason);
                         None
@@ -577,10 +598,10 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             }
             if let Some((found, reached)) = found {
                 match self.without(lane, &suspects, alone).await? {
-                    Without::Pass if !reached => {
+                    Without::Pass(_) if !reached => {
                         return Ok(Some(Tested::Unsure(reason::OTHER_CAUSE)));
                     }
-                    Without::Pass => {
+                    Without::Pass(_) => {
                         return Ok(Some(killed(&defect, found.is_hang, suspects)));
                     }
                     Without::Fail => {
@@ -595,70 +616,137 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             in_doubt = true;
             left = self.known.without(&tests, &suspects);
         }
-        let mut answered = None;
-        let mut count = 0;
-        if let Some((tests, tests_run, ran)) = clean {
-            sum.add(tests_run, &ran, task.id);
-            answered = Some(tests);
-            count = tests_run;
-        }
-        if !in_doubt {
+        if in_doubt {
+            // Together they can still notice it, such as when one leaves something for the next.
+            match self.with_and_without(lane, task, &all, alone).await? {
+                Together::Tested(tested) => return Ok(Some(tested)),
+                Together::Clean(_) => {
+                    // They failed with it before, and nothing explains that.
+                    sum.why_not.get_or_insert(reason::FAILED_ONCE);
+                    return Ok(None);
+                }
+                Together::Open(reason) => {
+                    sum.why_not.get_or_insert(reason);
+                    return Ok(None);
+                }
+                Together::Fails => {}
+            }
+        } else if sum.why_not.is_some() {
             return Ok(None);
         }
-        // Together they can still notice it, such as when one leaves something for the next.
-        match self.with_and_without(lane, task, &all, alone).await? {
-            Together::Tested(tested) => return Ok(Some(tested)),
-            Together::Clean(ran) => {
-                // They failed with it before, and nothing explains that.
-                sum.why_not.get_or_insert(reason::FAILED_ONCE);
-                sum.add(0, &ran, task.id);
-                return Ok(None);
-            }
-            Together::Open(reason) => {
-                sum.why_not.get_or_insert(reason);
-                return Ok(None);
-            }
-            Together::Fails => {}
+        if let Some(tested) = self.in_other_ways(lane, task, &all, alone, sum).await? {
+            return Ok(Some(tested));
         }
-        // They can need a test of their file that does not reach the mutant.
-        let (files, is_all) = self.known.files_without_answer(&all, answered.as_ref());
-        let whole = Tests::all_in(&files);
-        let mut has_answer = false;
-        if !files.is_empty() && whole != all {
-            match self.with_and_without(lane, task, &whole, alone).await? {
+        let names: Vec<&String> = sum
+            .open
+            .iter()
+            .filter_map(|&n| self.known.name_of(n))
+            .collect();
+        let failing: Vec<&String> = (names.into_iter())
+            .filter(|name| dependent.contains(*name))
+            .collect();
+        if !failing.is_empty() {
+            sum.no_answer = Some(NoAnswer::Fails);
+            let mut unreliable = self.unreliable.lock().unwrap();
+            unreliable.extend(failing.into_iter().cloned());
+        } else if !sum.open.is_empty() {
+            sum.no_answer.get_or_insert(NoAnswer::DoesLess);
+        }
+        Ok(None)
+    }
+
+    /// Tests a mutant with the groups in `Sum::open`, which have not answered yet, each time beside
+    /// other tests than in `all`. They can need a test of their file that does not reach the
+    /// mutant, or do less because another test did it for them. `Some` when one notices it, and
+    /// else `sum` keeps those without an answer.
+    async fn in_other_ways(
+        &self,
+        lane: &mut Lane<'a>,
+        task: &Task,
+        all: &Tests,
+        alone: bool,
+        sum: &mut Sum,
+    ) -> Result<Option<Tested>, Halt> {
+        let mut tried = vec![all.clone()];
+        let together = self.known.whole_files(&sum.open);
+        let mut ways: VecDeque<(Option<Tests>, BTreeSet<usize>)> =
+            VecDeque::from([(together, sum.open.clone())]);
+        for file in self.known.by_file(&sum.open) {
+            ways.push_back((self.known.whole_files(&file), file.clone()));
+            ways.push_back((None, file));
+        }
+        while let Some((tests, wanted)) = ways.pop_front() {
+            let wanted: BTreeSet<usize> = wanted.intersection(&sum.open).copied().collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            let Some(tests) = tests.or_else(|| self.known.only(&wanted)) else {
+                continue;
+            };
+            if tried.contains(&tests) {
+                continue;
+            }
+            match self.with_and_without(lane, task, &tests, alone).await? {
                 Together::Tested(tested) => return Ok(Some(tested)),
-                Together::Clean(ran) => {
-                    has_answer = is_all;
-                    if !ran.end.reached().contains(&task.id) {
-                        sum.why_not.get_or_insert(reason::NOT_REACHED_AGAIN);
+                Together::Clean(run) => {
+                    let unsure = self.take_answers(lane, task, &tests, &run, alone, sum);
+                    if let Some(unsure) = unsure.await? {
+                        return Ok(Some(unsure));
                     }
-                    sum.add(
-                        self.known.count_in(&all).saturating_sub(count),
-                        &ran,
-                        task.id,
-                    );
                 }
                 Together::Open(reason) => {
                     sum.why_not.get_or_insert(reason);
                 }
-                // One of these can still notice it.
-                Together::Fails if files.len() > 1 => {
-                    for file in &files {
-                        let file = Tests::all_in(std::slice::from_ref(file));
-                        if let Together::Tested(tested) =
-                            self.with_and_without(lane, task, &file, alone).await?
-                        {
-                            return Ok(Some(tested));
-                        }
-                    }
-                }
                 Together::Fails => {}
             }
+            tried.push(tests);
         }
-        if !has_answer {
-            sum.no_answer = true;
-            self.unreliable.lock().unwrap().extend(dependent);
+        Ok(None)
+    }
+
+    /// Takes the groups out of `Sum::open` that say by this run that they do not notice the mutant.
+    /// PHPUnit has accepted it. The same tests run without the mutant only when one of them did
+    /// something else than in the first run, to see whether that is the work of the mutant. `Some`
+    /// when nobody knows.
+    async fn take_answers(
+        &self,
+        lane: &mut Lane<'a>,
+        task: &Task,
+        tests: &Tests,
+        run: &Run,
+        alone: bool,
+        sum: &mut Sum,
+    ) -> Result<Option<Tested>, Halt> {
+        let id = task.id;
+        sum.others_ran |= lane.others_ran;
+        if run.ran.end.lost.contains(&id) {
+            sum.why_not.get_or_insert(reason::LOST_PROCESS);
         }
+        if !run.reached {
+            return Ok(None);
+        }
+        sum.reached = true;
+        let now = Shown::of(&run.ran.end);
+        let mut left = self.known.numbers(tests);
+        left.retain(|number| sum.open.contains(number));
+        let before = left.clone();
+        left.retain(|&number| !self.known.has_answered(number, id, &now, None));
+        if !left.is_empty() {
+            match self.without(lane, tests, alone).await? {
+                Without::Pass(without) => {
+                    let without = Some(&*without);
+                    left.retain(|&number| !self.known.has_answered(number, id, &now, without));
+                }
+                Without::Fail => {}
+                Without::Stopped(signal) => {
+                    return Ok(Some(Tested::Unsure(reason::stopped(signal))));
+                }
+            }
+        }
+        let answered: BTreeSet<usize> = before.difference(&left).copied().collect();
+        sum.has_answer |= !answered.is_empty();
+        sum.tests_run += self.known.count_of(&answered);
+        sum.open.retain(|number| !answered.contains(number));
         Ok(None)
     }
 
@@ -671,7 +759,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         alone: bool,
     ) -> Result<Together, Halt> {
         match self.without(lane, tests, alone).await? {
-            Without::Pass => {}
+            Without::Pass(_) => {}
             Without::Fail => return Ok(Together::Fails),
             Without::Stopped(signal) => {
                 return Ok(Together::Tested(Tested::Unsure(reason::stopped(signal))));
@@ -683,17 +771,17 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 Ok(run) => run,
                 Err(unsure) => return Ok(Together::Tested(unsure)),
             };
-            return Ok(match run.said {
+            return Ok(match &run.said {
                 Said::Defect(defect) if defect.is_hang && lane.others_ran && !is_last => continue,
                 Said::Defect(_) if !run.reached => {
                     Together::Tested(Tested::Unsure(reason::OTHER_CAUSE))
                 }
                 Said::Defect(defect) => {
-                    Together::Tested(killed(&defect, defect.is_hang, tests.clone()))
+                    Together::Tested(killed(defect, defect.is_hang, tests.clone()))
                 }
-                Said::Clean(_) => Together::Clean(Box::new(run.ran)),
-                Said::Open(reason) => Together::Open(reason),
                 Said::Nothing => Together::Tested(Tested::Unsure(reason::NO_JOB)),
+                Said::Clean => Together::Clean(Box::new(run)),
+                Said::Open(reason) => Together::Open(reason),
             });
         }
         unreachable!("the last time does not go on")
@@ -717,10 +805,9 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             return Err(Halt::Failed(Failure::OtherCopyLoaded { path }));
         }
         let said = self.known.said(tests, end);
-        if matches!(said, Said::Clean(_)) && !end.tokens.iter().any(|t| t == ctx.token) {
-            return Ok(Err(Tested::Unsure(reason::NOT_REACHED_AGAIN)));
-        }
-        let reached = end.reached().contains(&task.id);
+        // Without the token it was another copy of the file.
+        let is_there = end.tokens.iter().any(|token| token == ctx.token);
+        let reached = is_there && end.reached().contains(&task.id);
         Ok(Ok(Run { ran, said, reached }))
     }
 
@@ -747,7 +834,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         };
         cell.get_or_try_init(check)
             .await
-            .copied()
+            .cloned()
             .or_else(|not_kept| not_kept)
     }
 
@@ -755,7 +842,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         let ran = lane.run_known(tests, None).await?;
         Ok(match ran.stopped_by {
             Some(signal) => Without::Stopped(signal),
-            None if ran.end.is_clean() => Without::Pass,
+            None if ran.end.is_clean() => Without::Pass(Arc::new(Shown::of(&ran.end))),
             None => Without::Fail,
         })
     }
@@ -785,7 +872,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         for tests in joined(kills.iter().map(|(tests, _)| tests)) {
             for tests in self.known.split(tests, &|tests| lane.fits(tests)) {
                 all_pass &= match self.run_without(lane, &tests).await {
-                    Ok(without) => without == Without::Pass,
+                    Ok(without) => matches!(without, Without::Pass(_)),
                     Err(Halt::Failed(failure)) => return Err(failure),
                     Err(Halt::Memory | Halt::Deadline) => false,
                 };
@@ -800,7 +887,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             let passes = match results.get(&by) {
                 Some(passes) => *passes,
                 None => match self.run_without(lane, &by).await {
-                    Ok(without) => without == Without::Pass,
+                    Ok(without) => matches!(without, Without::Pass(_)),
                     Err(Halt::Memory) => false,
                     Err(Halt::Failed(failure)) => return Err(failure),
                     Err(Halt::Deadline) => {
@@ -838,7 +925,7 @@ enum Together {
     Fails,
     /// They notice it, or nobody knows.
     Tested(Tested),
-    Clean(Box<Ran>),
+    Clean(Box<Run>),
     Open(&'static str),
 }
 
@@ -850,27 +937,30 @@ struct Run {
     reached: bool,
 }
 
+/// Why a test has not answered.
+enum NoAnswer {
+    /// It fails without the mutant too.
+    Fails,
+    /// It passes, and does less than in the first run.
+    DoesLess,
+}
+
 /// What the runs of a mutant say together, while none has noticed it.
 #[derive(Default)]
 struct Sum {
     tests_run: usize,
+    /// The groups that have not answered yet, of the tests that run now.
+    open: BTreeSet<usize>,
+    /// A test has answered.
+    has_answer: bool,
     /// It was reached in a run that passed.
     reached: bool,
     /// Why it cannot be said that it has survived.
     why_not: Option<&'static str>,
     /// A test that reached it does not say whether it notices it.
-    no_answer: bool,
-}
-
-impl Sum {
-    /// `ran` has passed, with `count` tests that have an answer by it.
-    fn add(&mut self, count: usize, ran: &Ran, mutant: u32) {
-        self.tests_run += count;
-        self.reached |= ran.end.reached().contains(&mutant);
-        if ran.end.lost.contains(&mutant) {
-            self.why_not.get_or_insert(reason::LOST_PROCESS);
-        }
-    }
+    no_answer: Option<NoAnswer>,
+    /// Other lanes were busy at the same time.
+    others_ran: bool,
 }
 
 /// All these in as few runs as possible: those that are chosen by name in one, and each other as it

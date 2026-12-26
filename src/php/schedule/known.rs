@@ -1,9 +1,9 @@
 //! Which tests there are, which of them can notice a mutant, and what a run of them says.
 
-use crate::php::session::{End, Job, JobEnd};
+use crate::php::session::{End, Job, JobEnd, TestResult};
 use crate::schedule::reason;
 use crate::schedule::trial::speed;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 /// Tests that run together.
@@ -42,6 +42,119 @@ pub struct Usable {
     pub is_whole: bool,
 }
 
+/// What a test did in a run.
+#[derive(Debug, Clone)]
+struct Did {
+    id: String,
+    /// Or it was incomplete, or it never ran because of a test that it needs.
+    skipped: bool,
+    /// `None` when that is not always the same.
+    assertions: Option<u64>,
+    /// The mutants that it reached itself, as in `TestResult::own`.
+    own: BTreeSet<u32>,
+}
+
+impl Did {
+    fn of(test: &TestResult) -> Did {
+        Did {
+            id: test.id.clone(),
+            skipped: test.skipped || test.blocked,
+            assertions: Some(test.assertions),
+            own: test.own.iter().copied().collect(),
+        }
+    }
+
+    /// Adds what the same test did in another run without a mutant.
+    fn add(&mut self, other: &Did) {
+        self.own.extend(&other.own);
+        self.assertions = match (self.skipped, other.skipped) {
+            (true, false) => other.assertions,
+            (false, true) => self.assertions,
+            _ => self
+                .assertions
+                .filter(|_| self.assertions == other.assertions),
+        };
+        self.skipped &= other.skipped;
+    }
+
+    /// Whether `other` came as far as this one: it was not skipped, unless this one was, and it
+    /// reached the mutant itself if this one did.
+    fn is_matched_by(&self, other: &Did, mutant: u32) -> bool {
+        (self.skipped || !other.skipped)
+            && (!self.own.contains(&mutant) || other.own.contains(&mutant))
+    }
+
+    fn asserts_like(&self, other: &Did) -> bool {
+        self.assertions.is_none() || self.assertions == other.assertions
+    }
+
+    /// Whether the test says as much about the mutant in the run `now` as it would have in this
+    /// one, which had no mutant. What it did less can be the work of the mutant itself, and that is
+    /// so when it does not in `without`: the same tests as `now` without a mutant.
+    fn is_answered_by(&self, now: &Did, without: Option<&Did>, mutant: u32) -> bool {
+        let is_same = |did: &Did| self.is_matched_by(did, mutant) && self.asserts_like(did);
+        if is_same(now) {
+            return true;
+        }
+        without.is_some_and(|without| {
+            // Three runs with three numbers: these say nothing.
+            let varies = self.is_matched_by(now, mutant)
+                && self.is_matched_by(without, mutant)
+                && now.assertions != without.assertions;
+            is_same(without) || varies
+        })
+    }
+}
+
+/// Which place in `other` each of `tests` has: that of the same id, and for those without one the
+/// next that is left, since names of data sets can be new in each run. `None` when there are more
+/// or fewer.
+fn pairs(tests: &[Did], other: &[Did]) -> Option<Vec<usize>> {
+    if tests.len() != other.len() {
+        return None;
+    }
+    let mut places: BTreeMap<&str, VecDeque<usize>> = BTreeMap::new();
+    for (place, did) in other.iter().enumerate() {
+        places.entry(&did.id).or_default().push_back(place);
+    }
+    let by_id = tests
+        .iter()
+        .map(|did| places.get_mut(&*did.id)?.pop_front());
+    let by_id: Vec<Option<usize>> = by_id.collect();
+    let mut left: Vec<usize> = places.into_values().flatten().collect();
+    left.sort_unstable();
+    let mut left = left.into_iter();
+    by_id
+        .into_iter()
+        .map(|place| place.or_else(|| left.next()))
+        .collect()
+}
+
+/// The name of a group, and its file.
+type Key = (Option<String>, PathBuf);
+
+/// What the tests did in one run.
+#[derive(Debug, Default)]
+pub struct Shown {
+    tests: BTreeMap<Key, Vec<Did>>,
+    /// The mutants that were reached in it, wherever that was.
+    reached: BTreeSet<u32>,
+}
+
+impl Shown {
+    pub fn of(end: &JobEnd) -> Shown {
+        let mut shown = Shown {
+            reached: end.reached(),
+            ..Shown::default()
+        };
+        for test in &end.tests {
+            let key = (test.method.clone(), test.file.clone());
+            shown.tests.entry(key).or_default().push(Did::of(test));
+        }
+        shown
+    }
+}
+
 /// All data sets of a method, or all tests of a file that have no name to choose them by.
 #[derive(Debug, Default)]
 struct Group {
@@ -49,7 +162,7 @@ struct Group {
     file: PathBuf,
     /// The first run that has it.
     run: usize,
-    count: usize,
+    tests: Vec<Did>,
     reached: BTreeSet<u32>,
     depends: Vec<String>,
 }
@@ -73,10 +186,10 @@ impl Known {
             runs: runs.to_vec(),
             ..Known::default()
         };
-        let mut places: BTreeMap<(Option<String>, PathBuf), usize> = BTreeMap::new();
+        let mut places: BTreeMap<Key, usize> = BTreeMap::new();
         for (run, usable) in runs.iter().enumerate() {
             // It can be in two runs.
-            let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut now: BTreeMap<usize, Vec<Did>> = BTreeMap::new();
             if !matches!(usable.end.end, End::Finished { .. }) {
                 known.not_whole.extend(usable.files.iter().cloned());
             }
@@ -99,10 +212,18 @@ impl Known {
                     known.groups.len() - 1
                 });
                 known.groups[place].reached.extend(&test.reached);
-                *counts.entry(place).or_default() += 1;
+                now.entry(place).or_default().push(Did::of(test));
             }
-            for (place, count) in counts {
-                known.groups[place].count = count;
+            for (place, now) in now {
+                let tests = &mut known.groups[place].tests;
+                match pairs(tests, &now) {
+                    Some(places) => {
+                        for (did, place) in tests.iter_mut().zip(places) {
+                            did.add(&now[place]);
+                        }
+                    }
+                    None => *tests = now,
+                }
             }
         }
         known
@@ -110,38 +231,82 @@ impl Known {
 
     /// How many tests can be used.
     pub fn count(&self) -> usize {
-        self.groups.iter().map(|group| group.count).sum()
+        self.groups.iter().map(|group| group.tests.len()).sum()
     }
 
-    /// The same, of these only.
-    pub fn count_in(&self, tests: &Tests) -> usize {
-        self.named(tests).map(|group| group.count).sum()
+    /// The numbers of the groups that `tests` has.
+    pub fn numbers(&self, tests: &Tests) -> BTreeSet<usize> {
+        let groups = self.groups.iter().enumerate();
+        let is_in = |(_, group): &(usize, &Group)| is_in(tests, group);
+        groups.filter(is_in).map(|(number, _)| number).collect()
     }
 
-    /// The files of those in `tests` that are not in `answered`, in the order in which they ran
-    /// first. False when one of them cannot run as a whole. It is then left out.
-    pub fn files_without_answer(
+    /// How many tests are in these groups.
+    pub fn count_of(&self, numbers: &BTreeSet<usize>) -> usize {
+        numbers.iter().map(|&n| self.groups[n].tests.len()).sum()
+    }
+
+    /// The name to choose a group by.
+    pub fn name_of(&self, number: usize) -> Option<&String> {
+        self.groups[number].name.as_ref()
+    }
+
+    /// Whether the run `now` with this mutant, which PHPUnit has accepted, tells that a group does
+    /// not notice it. `without` is the run of the same tests without a mutant.
+    pub fn has_answered(
         &self,
-        tests: &Tests,
-        answered: Option<&Tests>,
-    ) -> (Vec<PathBuf>, bool) {
-        let has_answer = |group: &Group| {
-            let methods = answered.and_then(|tests| tests.methods.as_ref());
-            let name = group.name.as_ref();
-            name.is_some_and(|name| methods.is_some_and(|all| all.contains(name)))
+        number: usize,
+        mutant: u32,
+        now: &Shown,
+        without: Option<&Shown>,
+    ) -> bool {
+        let group = &self.groups[number];
+        let key = (group.name.clone(), group.file.clone());
+        // Each test of the first run with the same one in another.
+        let find = |shown: &Shown| -> Option<Vec<Did>> {
+            let found = shown.tests.get(&key)?;
+            let places = pairs(&group.tests, found)?;
+            Some(places.into_iter().map(|at| found[at].clone()).collect())
         };
-        let open: BTreeSet<&PathBuf> = (self.named(tests))
-            .filter(|group| !has_answer(group))
-            .map(|group| &group.file)
-            .collect();
+        let Some(now) = find(now).filter(|_| now.reached.contains(&mutant)) else {
+            return false;
+        };
+        let without = without.and_then(find);
+        let mut tests = group.tests.iter().enumerate();
+        tests.all(|(at, did)| {
+            let without = without.as_ref().map(|all| &all[at]);
+            did.is_answered_by(&now[at], without, mutant)
+        })
+    }
+
+    /// All tests in the files of these groups, in the order in which they ran first. Without the
+    /// files that cannot run as a whole, and `None` when no other is left.
+    pub fn whole_files(&self, numbers: &BTreeSet<usize>) -> Option<Tests> {
+        let open: BTreeSet<&PathBuf> = numbers.iter().map(|&n| &self.groups[n].file).collect();
         let mut files: Vec<PathBuf> = Vec::new();
         for file in self.runs.iter().flat_map(|run| &run.files) {
             if open.contains(file) && !self.not_whole.contains(file) && !files.contains(file) {
                 files.push(file.clone());
             }
         }
-        let is_all = files.len() == open.len();
-        (files, is_all)
+        (!files.is_empty()).then(|| Tests::all_in(&files))
+    }
+
+    /// These groups, those of each file by themselves.
+    pub fn by_file(&self, numbers: &BTreeSet<usize>) -> Vec<BTreeSet<usize>> {
+        let mut files: BTreeMap<&PathBuf, BTreeSet<usize>> = BTreeMap::new();
+        for &number in numbers {
+            let file = &self.groups[number].file;
+            files.entry(file).or_default().insert(number);
+        }
+        files.into_values().collect()
+    }
+
+    /// Only the tests of these groups, `None` when there is no name to choose them by.
+    pub fn only(&self, numbers: &BTreeSet<usize>) -> Option<Tests> {
+        let groups = numbers.iter().map(|&n| &self.groups[n]);
+        let named: Vec<&Group> = groups.filter(|group| group.name.is_some()).collect();
+        (!named.is_empty()).then(|| self.of(&named))
     }
 
     /// Every mutant that one of the tests can notice.
@@ -220,12 +385,7 @@ impl Known {
     }
 
     fn named<'k>(&'k self, tests: &'k Tests) -> impl Iterator<Item = &'k Group> {
-        let is_in = |group: &&Group| match (&tests.methods, &group.name) {
-            (Some(methods), Some(name)) => methods.contains(name),
-            (Some(_), None) => false,
-            (None, _) => tests.files.contains(&group.file),
-        };
-        self.groups.iter().filter(is_in)
+        self.groups.iter().filter(|group| is_in(tests, group))
     }
 
     /// Half of these each time until one run can take them.
@@ -308,39 +468,57 @@ impl Known {
         if let Some(defect) = Defect::of(end) {
             return Said::Defect(defect);
         }
+        // One that waits for a test that was skipped has not run, but PHPUnit accepts that.
+        let blocked = end.tests.iter().filter(|test| test.blocked);
+        let blocked: BTreeSet<&String> = blocked
+            .map(|test| test.method.as_ref().unwrap_or(&test.id))
+            .collect();
         match &end.end {
-            End::Finished { .. } if !end.is_clean() => return Said::Open(reason::NO_RESULT),
+            End::Finished { .. }
+                if end.stopped_early || !end.not_run.iter().all(|name| blocked.contains(name)) =>
+            {
+                return Said::Open(reason::NO_RESULT);
+            }
             End::Finished { .. } => {}
             _ => return Said::Nothing,
         }
         // Names of data sets can be new in each run, but not how many there are.
         let mut counts: BTreeMap<(Option<&String>, &PathBuf), usize> = BTreeMap::new();
-        for test in end.tests.iter().filter(|test| !test.blocked) {
+        for test in &end.tests {
             let key = (test.method.as_ref(), &test.file);
             *counts.entry(key).or_default() += 1;
         }
-        let mut expected = 0;
         for group in self.named(tests) {
             let key = (group.name.as_ref(), &group.file);
-            if counts.get(&key).copied().unwrap_or(0) != group.count {
+            if counts.get(&key).copied().unwrap_or(0) != group.tests.len() {
                 return Said::Open(reason::OTHER_TESTS);
             }
-            expected += group.count;
         }
-        let is_known = |(name, file): &(Option<&String>, &PathBuf)| {
-            (self.groups.iter()).any(|g| g.name.as_ref() == *name && g.file == **file)
+        let is_known = |test: &TestResult| {
+            let mut groups = self.groups.iter();
+            test.blocked || groups.any(|g| g.name == test.method && g.file == test.file)
         };
-        if tests.methods.is_none() && !counts.keys().all(is_known) {
+        if tests.methods.is_none() && !end.tests.iter().all(is_known) {
             return Said::Open(reason::OTHER_TESTS);
         }
-        Said::Clean(expected)
+        Said::Clean
+    }
+}
+
+/// Whether a group is one of `tests`.
+fn is_in(tests: &Tests, group: &Group) -> bool {
+    match (&tests.methods, &group.name) {
+        (Some(methods), Some(name)) => methods.contains(name),
+        (Some(_), None) => false,
+        (None, _) => tests.files.contains(&group.file),
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Said {
-    /// All of them ran and PHPUnit accepts the run. How many there were.
-    Clean(usize),
+    /// PHPUnit accepts the run, and has told of all of them. What each of them did is up to
+    /// `Known::has_answered`.
+    Clean,
     /// Nothing has failed, but the run does not tell that all of them pass.
     Open(&'static str),
     /// It could not be done.
@@ -418,6 +596,8 @@ mod tests {
             class_millis: 0,
             depends: vec![],
             reached: reached.to_vec(),
+            own: reached.to_vec(),
+            assertions: 1,
         }
     }
 
@@ -511,7 +691,7 @@ mod tests {
             Said::Defect(defect) => (known.suspects(all, &defect), defect.is_hang),
             other => panic!("{other:?}"),
         };
-        assert_eq!(said(&|_| {}), Said::Clean(3));
+        assert_eq!(said(&|_| {}), Said::Clean);
         let one = chosen(&["/A.php"], &["A::one"]);
         assert_eq!(suspects(&|end| end.tests[0].passed = false).0, one);
         // What needs it cannot run without it.
@@ -558,8 +738,65 @@ mod tests {
         // Another name for a data set is no other test.
         let mut renamed = tests;
         renamed[1].id = "A::one#7".to_string();
-        assert_eq!(known.said(all, &end(renamed, &[])), Said::Clean(2));
+        assert_eq!(known.said(all, &end(renamed, &[])), Said::Clean);
         let split = known.split(all.clone(), &|_| false);
         assert_eq!(split, vec![all.clone()]);
+    }
+
+    #[test]
+    fn a_test_has_answered_when_it_did_the_same_or_the_mutant_is_the_reason() {
+        let tests = vec![test("A::one#x", &[1], 1), test("A::one#y", &[], 1)];
+        let known = known(tests.clone(), &[], true);
+        let run = |change: &dyn Fn(&mut Vec<TestResult>)| {
+            let mut tests = tests.clone();
+            change(&mut tests);
+            Shown::of(&end(tests, &[1]))
+        };
+        let answers = |now: &Shown, without| known.has_answered(0, 1, now, without);
+        let same = run(&|_| {});
+        assert!(answers(&same, None));
+        let asserts = |count: u64| run(&|tests| tests[0].assertions = count);
+        let ways = [
+            run(&|tests| tests[1].skipped = true),
+            run(&|tests| tests[0].own.clear()),
+            // Another data set reached it, so it is not about how many do.
+            run(&|tests| {
+                tests[0].own.clear();
+                tests[1].own = vec![1];
+            }),
+            asserts(0),
+        ];
+        for less in &ways {
+            assert!(!answers(less, None), "{less:?}");
+            assert!(!answers(less, Some(less)), "{less:?}");
+            assert!(answers(less, Some(&same)), "{less:?}");
+        }
+        // Another number in each run.
+        let other = asserts(3);
+        assert!(answers(&asserts(2), Some(&other)));
+        // The names of data sets are new, in the same order.
+        assert!(answers(
+            &run(&|tests| {
+                tests[0].id = "A::one#1".to_string();
+                tests[1].id = "A::one#2".to_string();
+            }),
+            None
+        ));
+        let elsewhere = Shown::of(&end(vec![test("B::one", &[1], 1)], &[]));
+        assert!(!answers(&elsewhere, None));
+    }
+
+    #[test]
+    fn a_test_that_waits_for_a_skipped_one_is_accepted_and_has_not_answered() {
+        let known = known(vec![test("A::one", &[1], 1)], &[], true);
+        let all = &known.for_mutant(1)[0];
+        let mut blocked = test("A::one", &[], 0);
+        (blocked.blocked, blocked.skipped) = (true, true);
+        let mut end = end(vec![blocked], &[1]);
+        end.not_run = vec!["A::one".to_string()];
+        assert_eq!(known.said(all, &end), Said::Clean);
+        assert!(!known.has_answered(0, 1, &Shown::of(&end), None));
+        end.tests.clear();
+        assert_eq!(known.said(all, &end), Said::Open(reason::NO_RESULT));
     }
 }

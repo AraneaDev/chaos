@@ -153,6 +153,9 @@ final class ChaosExtension implements Extension, Tracer
 
     private string $message = '';
 
+    /** How many assertions the test made. */
+    private int $assertions = 0;
+
     public function bootstrap(Configuration $configuration, Facade $facade, ParameterCollection $parameters): void
     {
         $this->process = getmypid();
@@ -312,6 +315,7 @@ final class ChaosExtension implements Extension, Tracer
     private function testFinished(Tests\Finished $event): void
     {
         $this->open($event->test());
+        $this->assertions = $event->numberOfAssertionsPerformed();
         $this->close();
     }
 
@@ -415,6 +419,7 @@ final class ChaosExtension implements Extension, Tracer
         $this->blocked = false;
         $this->issues = [];
         $this->message = '';
+        $this->assertions = 0;
         $told = ['event' => 'test', 'id' => $this->test, 'file' => $test->file()];
         if ($test instanceof TestMethod) {
             $method = "{$test->className()}::{$test->methodName()}";
@@ -449,6 +454,7 @@ final class ChaosExtension implements Extension, Tracer
             'gives' => array_keys($this->gives),
             'only_gives' => $this->gives !== [] && !$this->failed,
             'millis' => intdiv($took, 1_000_000),
+            'assertions' => $this->assertions,
         ]);
         ChaosRuntime::turn();
     }

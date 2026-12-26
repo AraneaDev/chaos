@@ -5,7 +5,9 @@
 //! - `{"event": "loaded", "token"}`, once for each process.
 //! - `{"event": "reached", "id"}`, once for each mutant and test. With `"lost": true` the process
 //!   did not know its run, and so had no mutant on. With `"loading": true` the audited file was
-//!   being loaded, for the first test that needs it.
+//!   being loaded, for the first test that needs it, and a mutant that the test then reaches by
+//!   itself comes once more. With `"once": true` too, that was in the process of PHPUnit, where
+//!   any other test could have been the first.
 //! - `{"event": "lost"}` when such a process starts.
 //!
 //! The extension writes these, only in the process of PHPUnit itself:
@@ -37,6 +39,8 @@ enum Event {
         lost: bool,
         #[serde(default)]
         loading: bool,
+        #[serde(default)]
+        once: bool,
     },
     Lost,
     Ready {
@@ -77,6 +81,8 @@ enum Event {
         #[serde(default)]
         only_gives: bool,
         millis: u64,
+        #[serde(default)]
+        assertions: u64,
     },
     Problem {
         place: String,
@@ -126,6 +132,11 @@ pub struct TestResult {
     /// The mutants it reached, also through the fixture of its class, in processes that it started
     /// and in the tests that it needs, directly or not. In id order. Nothing when it is `blocked`.
     pub reached: Vec<u32>,
+    /// Those of `reached` that belong to this test. The others were only reached because it was the
+    /// first in the process that needed the audited file.
+    pub own: Vec<u32>,
+    /// How many assertions PHPUnit has counted, 0 when it was skipped before it began.
+    pub assertions: u64,
 }
 
 /// A failure that is not of one test.
@@ -173,13 +184,42 @@ struct Class {
     /// Where they begin in `Events::tests`.
     from: usize,
     /// What was reached while none of them ran, as by `setUpBeforeClass`.
-    shared: BTreeSet<u32>,
+    shared: Reach,
 }
 
 /// A test that has not ended.
 struct Running {
     test: TestResult,
-    reached: BTreeSet<u32>,
+    reached: Reach,
+}
+
+/// Mutants, each with whether it belongs to the test, as in `TestResult::own`.
+#[derive(Debug, Clone, Default)]
+struct Reach(BTreeMap<u32, bool>);
+
+impl Reach {
+    fn insert(&mut self, id: u32, is_own: bool) {
+        *self.0.entry(id).or_default() |= is_own;
+    }
+
+    fn extend(&mut self, other: &Reach) {
+        for (&id, &is_own) in &other.0 {
+            self.insert(id, is_own);
+        }
+    }
+
+    fn of(test: &TestResult) -> Reach {
+        let mut all = Reach::default();
+        test.reached.iter().for_each(|&id| all.insert(id, false));
+        test.own.iter().for_each(|&id| all.insert(id, true));
+        all
+    }
+
+    fn give_to(&self, test: &mut TestResult) {
+        test.reached = self.0.keys().copied().collect();
+        let own = self.0.iter().filter(|(_, is_own)| **is_own);
+        test.own = own.map(|(&id, _)| id).collect();
+    }
 }
 
 #[derive(Default)]
@@ -188,7 +228,7 @@ struct Reader {
     class: Option<Class>,
     running: Option<Running>,
     /// What the process for the next test has reached.
-    child: Option<BTreeSet<u32>>,
+    child: Option<Reach>,
     /// The files from outside that the processes of PHPUnit have told so far.
     outside: BTreeSet<PathBuf>,
     /// A process has started and not told its files.
@@ -226,14 +266,24 @@ impl Reader {
             Event::Loaded { token } => {
                 events.tokens.insert(token);
             }
-            Event::Reached { id, lost, loading } => {
+            Event::Reached {
+                id,
+                lost,
+                loading,
+                once,
+            } => {
                 if lost {
                     events.lost.insert(id);
                 }
                 if loading {
                     events.loading.insert(id);
                 }
-                self.place().insert(id);
+                match self.place() {
+                    Some(place) => place.insert(id, !(loading && once)),
+                    None => {
+                        self.events.loading.insert(id);
+                    }
+                }
             }
             Event::Lost => events.lost_process = true,
             Event::Ready { fails_on } => {
@@ -262,11 +312,11 @@ impl Reader {
                 self.end_class(0);
                 self.class = Some(Class {
                     from: self.events.tests.len(),
-                    shared: BTreeSet::new(),
+                    shared: Reach::default(),
                 });
             }
             Event::ClassEnd { millis } => self.end_class(millis),
-            Event::Child => self.child = Some(BTreeSet::new()),
+            Event::Child => self.child = Some(Reach::default()),
             Event::Test {
                 id,
                 method,
@@ -282,6 +332,7 @@ impl Reader {
                 gives,
                 only_gives,
                 millis,
+                assertions,
             } => {
                 let Some(Running { mut test, reached }) = self.running.take() else {
                     return;
@@ -298,7 +349,8 @@ impl Reader {
                     test.message = message;
                 }
                 test.millis += millis;
-                test.reached = reached.into_iter().collect();
+                test.assertions = assertions;
+                reached.give_to(&mut test);
                 self.events.tests.push(test);
             }
             Event::Problem {
@@ -313,16 +365,14 @@ impl Reader {
         }
     }
 
-    /// Where a mutant belongs that is reached now.
-    fn place(&mut self) -> &mut BTreeSet<u32> {
+    /// Where a mutant belongs that is reached now, `None` when that is no test and no class.
+    fn place(&mut self) -> Option<&mut Reach> {
         if let Some(running) = &mut self.running {
-            &mut running.reached
+            Some(&mut running.reached)
         } else if let Some(child) = &mut self.child {
-            child
-        } else if let Some(class) = &mut self.class {
-            &mut class.shared
+            Some(child)
         } else {
-            &mut self.events.loading
+            self.class.as_mut().map(|class| &mut class.shared)
         }
     }
 
@@ -334,7 +384,7 @@ impl Reader {
         let again = tests.len() > from && tests.last().is_some_and(|last| last.id == id);
         let test = match tests.pop_if(|_| again) {
             Some(before) => {
-                reached.extend(&before.reached);
+                reached.extend(&Reach::of(&before));
                 before
             }
             None => TestResult {
@@ -352,6 +402,8 @@ impl Reader {
                 class_millis: 0,
                 depends,
                 reached: Vec::new(),
+                own: Vec::new(),
+                assertions: 0,
             },
         };
         self.running = Some(Running { test, reached });
@@ -361,13 +413,13 @@ impl Reader {
     fn end_class(&mut self, millis: u64) {
         let child = self.child.take().unwrap_or_default();
         let Some(mut class) = self.class.take() else {
-            self.events.loading.extend(child);
+            self.events.loading.extend(child.0.keys());
             return;
         };
-        class.shared.extend(child);
+        class.shared.extend(&child);
         let tests = &mut self.events.tests[class.from..];
         if tests.iter().all(|test| test.blocked) {
-            self.events.loading.extend(class.shared);
+            self.events.loading.extend(class.shared.0.keys());
             return;
         }
         for test in tests {
@@ -375,11 +427,12 @@ impl Reader {
             // It never runs, so it cannot tell anything about a mutant.
             if test.blocked {
                 test.reached.clear();
+                test.own.clear();
                 continue;
             }
             let mut all = class.shared.clone();
-            all.extend(&test.reached);
-            test.reached = all.into_iter().collect();
+            all.extend(&Reach::of(test));
+            all.give_to(test);
         }
     }
 
@@ -387,15 +440,15 @@ impl Reader {
         if self.events.started && !self.events.done {
             let shared = self.class.as_ref().map(|class| class.shared.clone());
             let mut reached = shared.unwrap_or_default();
-            reached.extend(self.child.iter().flatten());
+            self.child.iter().for_each(|child| reached.extend(child));
             let mut id = None;
             if let Some(running) = self.running.take() {
-                reached.extend(running.reached);
+                reached.extend(&running.reached);
                 id = Some(running.test.id);
             }
             self.events.unfinished = Some(Unfinished {
                 id,
-                reached: reached.into_iter().collect(),
+                reached: reached.0.into_keys().collect(),
             });
         }
         self.end_class(0);
@@ -409,24 +462,25 @@ impl Reader {
         if tests.iter().all(|test| test.depends.is_empty()) {
             return;
         }
-        let mut own: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+        let mut own: BTreeMap<&str, Reach> = BTreeMap::new();
         for test in tests.iter() {
-            own.entry(test.name()).or_default().extend(&test.reached);
+            own.entry(test.name()).or_default().extend(&Reach::of(test));
         }
         let all = Dependencies::of(tests.iter().map(|test| (test.name(), &*test.depends)));
-        let mut reached: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut reached: BTreeMap<String, Reach> = BTreeMap::new();
         let runs = |test: &&TestResult| !test.depends.is_empty() && !test.blocked;
         for test in tests.iter().filter(runs) {
             if !reached.contains_key(test.name()) {
                 let needed = all.with([test.name()]);
-                let ids = needed.iter().filter_map(|name| own.get(name)).flatten();
-                let ids: BTreeSet<u32> = ids.copied().collect();
-                reached.insert(test.name().to_string(), ids.into_iter().collect());
+                let mut all = Reach::default();
+                let needed = needed.iter().filter_map(|name| own.get(name));
+                needed.for_each(|ids| all.extend(ids));
+                reached.insert(test.name().to_string(), all);
             }
         }
         for test in tests.iter_mut().filter(|test| !test.blocked) {
             if let Some(ids) = reached.get(test.name()) {
-                test.reached.clone_from(ids);
+                ids.give_to(test);
             }
         }
     }
@@ -477,6 +531,20 @@ mod tests {
         assert_eq!(events.loading, BTreeSet::from([1, 6]));
         assert_eq!((events.unfinished, events.code), (None, Some(0)));
         assert!(!events.lost_process);
+    }
+
+    #[test]
+    fn a_test_that_only_loads_the_file_for_all_has_not_reached_it_itself() {
+        let loading = |id: u32, more: &str| {
+            format!(r#"{{"event":"reached","id":{id},"loading":true{more}}}"#)
+        };
+        let (one, two) = (loading(1, r#","once":true"#), loading(2, r#","once":true"#));
+        // This was in a process of the test alone.
+        let three = loading(3, "");
+        let events = read(&[TEST, &one, &two, &three, &reached(2), PASSED]);
+        assert_eq!(events.tests[0].reached, [1, 2, 3]);
+        assert_eq!(events.tests[0].own, [2, 3]);
+        assert_eq!(events.loading, BTreeSet::from([1, 2, 3]));
     }
 
     #[test]
