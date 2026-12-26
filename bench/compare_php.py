@@ -139,6 +139,14 @@ def changed_lines(before, after):
     return numbered[first - 1][0], numbered[max(first, len(before) - end) - 1][0]
 
 
+def line_of_the_test(source, line):
+    """Where the test of a loop starts, when its `while (` stands alone on `line`."""
+    lines = source.splitlines()
+    while line < len(lines) and re.search(r"(^|\bwhile\s*\(?|^\()$", lines[line - 1].strip(), re.I):
+        line += 1
+    return line
+
+
 def without_brackets(code):
     """Code with nothing in its texts and brackets."""
     code = re.sub(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*\"""", "''", code)
@@ -148,30 +156,48 @@ def without_brackets(code):
     return code
 
 
+JOIN = r"&&|\|\||\b(?:and|or)\b"
+
+
+def ends_a_statement(lines):
+    """Whether a new statement can start after these lines. The `:` of a `? :` ends none."""
+    if not lines or lines[-1].endswith((";", "{", "}", "*/", "<?php")):
+        return True
+    if re.fullmatch(r"(case|if|elseif|while|for|foreach|switch)\b[^?]*:|(default|else)\s*:", lines[-1], re.I):
+        return True
+    return re.fullmatch(r"\w+\s*:", lines[-1]) is not None and ends_a_statement(lines[:-1])
+
+
+def last_sides_turned(row):
+    """A row with a `!` in front of its last side, in each way to write it. When that side is a row
+    in brackets, also with one in front of its last side."""
+    found = []
+    for join in re.finditer(JOIN, row, re.I):
+        head, last = row[: join.end()], row[join.end() :].strip()
+        if "(" in without_brackets(head) or re.search(JOIN, without_brackets(last), re.I):
+            continue
+        found += [f"{head} !{last}", f"{head} !({last})"]
+        if last.startswith("(") and without_brackets(last) == "_":
+            found += [f"{head} ({inner})" for inner in last_sides_turned(last[1:-1])]
+    return found
+
+
 def only_turns_the_outcome(source, line, original, replacement):
     """Whether a change puts a `!` in front of a row of `&&` or `||` that is a statement, or in
     front of its last side. Nothing uses the outcome, so the program stays the same."""
-    before = [each.strip() for each in source.splitlines()[: line - 1] if each.strip()]
-    if before and not before[-1].endswith((";", "{", "}", ":", "*/", "<?php")):
+    if not ends_a_statement([each.strip() for each in source.splitlines()[: line - 1] if each.strip()]):
         return False
     row, code = re.fullmatch(r"(.*);", original), without_brackets(original)
-    # What a `return` or an assignment does with it is a use.
-    used = r"(return|echo|print|yield|throw|fn|static|include|require|include_once|require_once)\b"
-    joins = list(re.finditer(r"&&|\|\||\b(?:and|or)\b", code, re.I))
-    if not row or not joins or re.search(r"[;{}?]", code[:-1]) or re.match(used, code, re.I):
+    joins = list(re.finditer(JOIN, code, re.I))
+    if not row or not joins or re.search(r"[;{}?]", code[:-1]):
         return False
-    if re.search(r"(?<![=!<>])=(?![=>])", code[: joins[0].start()]):
+    # What a `return` or an assignment does with it is a use. One that is in the last side itself
+    # does not see the change.
+    before = code[: joins[-1].start()]
+    used = r"(?<![$\w>:])(return|echo|print|yield|throw|exit|die|fn|static|include|require|include_once|require_once)\b"
+    if re.search(used, before, re.I) or re.search(r"(?<![=!<>])=(?![=>])", before):
         return False
-    if replacement == f"!({row[1]});":
-        return True
-    for join in re.finditer(r"&&|\|\||\b(?:and|or)\b", row[1], re.I):
-        head, last = row[1][: join.end()], row[1][join.end() :].strip()
-        is_last = without_brackets(head).count("(") == 0 and not re.search(
-            r"&&|\|\||\b(?:and|or)\b", without_brackets(last), re.I
-        )
-        if is_last and replacement in (f"{head} !{last};", f"{head} !({last});"):
-            return True
-    return False
+    return replacement == f"!({row[1]});" or replacement[:-1] in last_sides_turned(row[1])
 
 
 def infection_mutants(report):
@@ -185,6 +211,9 @@ def infection_mutants(report):
             if of["mutatorName"] in PARTS:
                 lines = changed_lines(of["originalSourceCode"], of["mutatedSourceCode"])
                 line, end_line = lines or (line, end_line)
+            if of["mutatorName"] == "DoWhile":
+                line = line_of_the_test(of["originalSourceCode"], line)
+                end_line = max(line, end_line)
             found.append(
                 {
                     "line": line,

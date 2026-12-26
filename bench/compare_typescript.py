@@ -781,8 +781,8 @@ def render(header, result, chaos_runs, stryker_runs, other="stryker"):
                     missed, others = inside(m, chaos)
                     if others:
                         add(f"      on the other lines in it, Chaos has {others} mutants that did not survive")
-                    for other in missed:
-                        add(f"      on line {other['line']} in it, Chaos {mutant_line(other)}")
+                    for each in missed:
+                        add(f"      on line {each['line']} in it, Chaos {mutant_line(each)}")
             for m in (m for m in chaos if m["line"] == line):
                 if group == only or "caught" not in m["verdict"]:
                     add(f"    Chaos {mutant_line(m)}")

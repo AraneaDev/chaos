@@ -813,13 +813,28 @@ function is_constant(Expr $node): bool
         || ($node instanceof Expr\ClassConstFetch && $node->name instanceof Node\Identifier && !has_effect($node->class));
 }
 
+function is_row(Node $node): bool
+{
+    return $node instanceof BinaryOp\BooleanAnd || $node instanceof BinaryOp\BooleanOr
+        || $node instanceof BinaryOp\LogicalAnd || $node instanceof BinaryOp\LogicalOr;
+}
+
+/** Whether this is a statement, or the last side of a row that is one. */
+function is_outcome_unused(File $file, Node $node): bool
+{
+    $around = $file->around($node);
+    while (is_row($around) && $around->right === $node) {
+        [$node, $around] = [$around, $file->around($around)];
+    }
+
+    return $around instanceof Stmt\Expression;
+}
+
 /** A row after a negation, with its last side as it was before and no `!` around the whole. In a
  * statement neither of them shows. */
 function with_last_side_of(Expr $after, Expr $before): Expr
 {
-    $isRow = $before instanceof BinaryOp\BooleanAnd || $before instanceof BinaryOp\BooleanOr
-        || $before instanceof BinaryOp\LogicalAnd || $before instanceof BinaryOp\LogicalOr;
-    if (!$isRow) {
+    if (!is_row($before)) {
         return $before;
     }
     while ($after instanceof Expr\BooleanNot) {
@@ -849,7 +864,7 @@ function exception(File $file, Part $part, Mutation $mutation, Node $node, array
     if ($opposite !== null && $made($node, $opposite)) {
         return 'a comparison that is turned around, for which Chaos has the opposite sign';
     }
-    if ($new instanceof Expr && str_ends_with($mutation->getMutatorName(), 'Negation') && $file->around($node) instanceof Stmt\Expression) {
+    if ($new instanceof Expr && str_ends_with($mutation->getMutatorName(), 'Negation') && is_outcome_unused($file, $node)) {
         $plain = with_last_side_of($new, $node);
         if ($made($node, $plain) || $file->replaced($part, $node, $plain) === $file->replaced($part, $node, $node)) {
             return 'the outcome turned around of a row that is a statement, which nothing uses';

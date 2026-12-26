@@ -65,6 +65,13 @@ class Reading(unittest.TestCase):
         each["mutator"].update(originalSourceCode=source, mutatedSourceCode=source.replace("$a", "false"))
         [found] = compare.infection_mutants({"escaped": [each]})
         self.assertEqual((found["line"], found["end_line"]), (4, 4))
+        source = "<?php\ndo {\n    f();\n} while (\n\n    $a\n    && $b\n);\ng();\n"
+        for after in ("} while (false);\ng();\n", "} while (\n\n    false\n);\ng();\n"):
+            after = source[: source.index("} while")] + after
+            each["mutator"].update(originalSourceCode=source, mutatedSourceCode=after)
+            [found] = compare.infection_mutants({"escaped": [each]})
+            self.assertEqual(found["line"], 6, after)
+            self.assertIn(found["end_line"], (7, 8), after)
 
     def test_an_outcome_that_nothing_uses(self):
         def same(original, replacement, before="<?php\n"):
@@ -77,6 +84,10 @@ class Reading(unittest.TestCase):
             ("$a || $b || f($c && 1);", "$a || $b || !f($c && 1);"),
             ("$a == 1 and f(') or (');", "$a == 1 and !f(') or (');"),
             ("$a or ($b && f());", "$a or !($b && f());"),
+            ("$a && (b() || f());", "$a && (b() || !f());"),
+            ("$a && (b() || ($c and f(1)));", "$a && (b() || ($c and !f(1)));"),
+            ("$a or die('no');", "$a or !die('no');"),
+            ("case 6: $a || f();", "case 6: $a || !f();"),
         ]:
             self.assertTrue(same(original, replacement), replacement)
         for original, replacement in [
@@ -89,10 +100,21 @@ class Reading(unittest.TestCase):
             ("if ($a && f()) {", "if ($a && !f()) {"),
             ("g($a && f());", "g($a && !f());"),
             ("$a ? $b : $c && f();", "$a ? $b : $c && !f();"),
+            ("$a && (b() || f());", "$a && (!b() || f());"),
+            ("($a && b()) || f();", "($a && !b()) || f();"),
+            ("$a && g(b() || f());", "$a && g(b() || !f());"),
+            ("if ($x) return $a && $b;", "if ($x) return $a && !$b;"),
+            ("case 6: return $a || $b;", "case 6: return $a || !$b;"),
+            ("else return $a || $b;", "else return $a || !$b;"),
+            ("exit $a && $b;", "exit $a && !$b;"),
+            ("$a && $x = $b && $c;", "$a && $x = $b && !$c;"),
         ]:
             self.assertFalse(same(original, replacement), replacement)
         # The rest of a statement that starts further up.
-        self.assertFalse(same("$a && f();", "$a && !f();", "<?php\n$x = $b ||\n"))
+        for before in ("$x = $b ||\n", "$x = $b ?\n1 :\n", "$x = $b\n? 1 :\n", "$x = $b ?\nA :\n"):
+            self.assertFalse(same("$a && f();", "$a && !f();", "<?php\n" + before), before)
+        for before in ("case A::B:\n", "default:\n", "again:\n", "if ($b):\n", "else:\n"):
+            self.assertTrue(same("$a && f();", "$a && !f();", "<?php\n" + before), before)
         each = entry(2, "LogicalAndNegation", "@@ @@\n-$a && f();\n+!($a && f());\n")
         each["mutator"].update(originalSourceCode="<?php\n$a && f();\n")
         [found] = compare.infection_mutants({"escaped": [each]})

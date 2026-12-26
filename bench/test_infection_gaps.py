@@ -160,7 +160,15 @@ class Gaps(unittest.TestCase):
             found = [name for name in self.missing(f"{row};", *made[1:]) if "Negation" in name]
             self.assertEqual(len(found), 1, sign)
             self.assertIn("SingleSubExpr", found[0])
+        # Of a row in the last side only its last side counts for nothing.
+        made = [("$a", "!$a"), ("b()", "!b()"), ("b() || f()", "!b() || !f()")]
+        found = [name for name in self.missing("$a && (b() || f());", *made) if "Negation" in name]
+        self.assertEqual(found, [])
+        found = [name for name in self.missing("$a && (b() || f());", made[0], made[2]) if "Negation" in name]
+        self.assertEqual(len(found), 1)
         # Here the outcome is used.
+        found = [name for name in self.missing("(b() || f()) && $a;", ("b()", "!b()")) if "Negation" in name]
+        self.assertIn("LogicalOrNegation", " ".join(found))
         used = [name for name in self.missing("$x = $a && f();", ("$a", "!$a")) if "Negation" in name]
         self.assertEqual(len(used), 3)
 
