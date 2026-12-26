@@ -112,7 +112,7 @@ pub struct TestResult {
     /// ends in `::class` stands for all tests of that class.
     pub depends: Vec<String>,
     /// The mutants it reached, also through the fixture of its class, in processes that it started
-    /// and in the tests that it needs, directly or not. In id order.
+    /// and in the tests that it needs, directly or not. In id order. Nothing when it is `blocked`.
     pub reached: Vec<u32>,
 }
 
@@ -181,6 +181,14 @@ struct Reader {
     waits: bool,
     /// One never did.
     is_silent: bool,
+}
+
+impl TestResult {
+    /// What another test calls it in `depends`, also when it has no method to choose it by.
+    fn name(&self) -> &str {
+        let id = self.id.split_once('#').map_or(&*self.id, |(name, _)| name);
+        self.method.as_deref().unwrap_or(id)
+    }
 }
 
 impl Events {
@@ -328,12 +336,17 @@ impl Reader {
         };
         class.shared.extend(child);
         let tests = &mut self.events.tests[class.from..];
-        if tests.is_empty() {
+        if tests.iter().all(|test| test.blocked) {
             self.events.loading.extend(class.shared);
             return;
         }
         for test in tests {
             test.class_millis = millis;
+            // It never runs, so it cannot tell anything about a mutant.
+            if test.blocked {
+                test.reached.clear();
+                continue;
+            }
             let mut all = class.shared.clone();
             all.extend(&test.reached);
             test.reached = all.into_iter().collect();
@@ -368,25 +381,21 @@ impl Reader {
         }
         let mut own: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
         for test in tests.iter() {
-            let method = test.method.as_deref().unwrap_or(&test.id);
-            own.entry(method).or_default().extend(&test.reached);
+            own.entry(test.name()).or_default().extend(&test.reached);
         }
-        let names = tests
-            .iter()
-            .filter_map(|test| Some((test.method.as_deref()?, &*test.depends)));
-        let all = Dependencies::of(names);
+        let all = Dependencies::of(tests.iter().map(|test| (test.name(), &*test.depends)));
         let mut reached: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-        for test in tests.iter().filter(|test| !test.depends.is_empty()) {
-            let Some(method) = &test.method else { continue };
-            if !reached.contains_key(method) {
-                let needed = all.with([method.as_str()]);
+        let runs = |test: &&TestResult| !test.depends.is_empty() && !test.blocked;
+        for test in tests.iter().filter(runs) {
+            if !reached.contains_key(test.name()) {
+                let needed = all.with([test.name()]);
                 let ids = needed.iter().filter_map(|name| own.get(name)).flatten();
                 let ids: BTreeSet<u32> = ids.copied().collect();
-                reached.insert(method.clone(), ids.into_iter().collect());
+                reached.insert(test.name().to_string(), ids.into_iter().collect());
             }
         }
-        for test in tests {
-            if let Some(ids) = test.method.as_ref().and_then(|method| reached.get(method)) {
+        for test in tests.iter_mut().filter(|test| !test.blocked) {
+            if let Some(ids) = reached.get(test.name()) {
                 test.reached.clone_from(ids);
             }
         }
@@ -465,6 +474,45 @@ mod tests {
         ]);
         let found: Vec<_> = events.tests.iter().map(|t| &t.reached[..]).collect();
         assert_eq!(found, [&[1][..], &[1], &[1, 2], &[1, 2]]);
+    }
+
+    /// Such as one whose name is not UTF-8.
+    #[test]
+    fn what_a_test_without_a_method_needs_counts_for_it() {
+        let last = TEST
+            .replace(r#""method":"A::b""#, r#""depends":["A::b"]"#)
+            .replace("A::b\",\"depends", "A::caf\u{fffd}#one\",\"depends");
+        let events = read(&[TEST, &reached(1), PASSED, &last, &reached(2), PASSED]);
+        assert_eq!(events.tests[1].method, None);
+        assert_eq!(events.tests[1].id, "A::caf\u{fffd}#one");
+        assert_eq!(events.tests[1].reached, [1, 2]);
+    }
+
+    #[test]
+    fn a_blocked_test_has_reached_nothing() {
+        let blocked = TEST.replace("A::b\"", "A::never\"").replace('}', "");
+        let blocked = format!(r#"{blocked},"depends":["A::b"]}}"#);
+        let waits = PASSED.replace(r#""blocked":false"#, r#""blocked":true"#);
+        let class = r#"{"event":"class","name":"A"}"#;
+        let end = r#"{"event":"class_end","millis":0}"#;
+        let events = read(&[
+            class,
+            &reached(1),
+            TEST,
+            &reached(2),
+            PASSED,
+            &blocked,
+            &waits,
+            end,
+        ]);
+        assert_eq!(events.tests[0].reached, [1, 2]);
+        assert_eq!(
+            (events.tests[1].blocked, &*events.tests[1].reached),
+            (true, &[][..])
+        );
+        // The fixture can still fail when no test of the class runs.
+        let events = read(&[class, &reached(1), &blocked, &waits, end]);
+        assert_eq!(events.loading, BTreeSet::from([1]));
     }
 
     #[test]

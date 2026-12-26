@@ -202,7 +202,7 @@ final class ChaosRuntime
             'turn' => 0,
             // The process of PHPUnit itself, once its tests run.
             'own' => 0,
-            // The audited file was loaded since the last turn.
+            // The audited file was loaded, in PHPUnit's own process since the last turn.
             'loads' => false,
             // The environment does not say which run this belongs to.
             'lost' => false,
@@ -214,15 +214,15 @@ final class ChaosRuntime
         $state = self::state();
         $state->reached[$id] = true;
         $more = $state->lost ? ',"lost":true' : '';
-        if ($state->loads && $state->own === getmypid() && self::isLoading()) {
+        if ($state->loads && self::isLoading()) {
             $more .= ',"loading":true';
         }
         self::write("{\"event\":\"reached\",\"id\":{$id}{$more}}");
     }
 
     /**
-     * Whether the audited file is being loaded. That happens once, for the first test that needs
-     * it, and every later test works with what came out of it.
+     * Whether the audited file is being loaded. That happens once in a process, for the first test
+     * that needs it, and every later test works with what came out of it.
      */
     private static function isLoading(): bool
     {

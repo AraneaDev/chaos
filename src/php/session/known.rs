@@ -222,6 +222,9 @@ impl Known {
 
     /// How long the tests of `job` took, with all that PHPUnit does around them.
     pub fn millis(&self, job: &Job) -> Result<u64, String> {
+        if self.methods.is_empty() && self.unnamed.is_empty() {
+            return Err("No earlier run has told how long the tests take".to_string());
+        }
         let chosen = self.choose(job)?;
         let in_files = |file: &Path| {
             chosen.files.is_empty() || chosen.files.iter().any(|chosen| file.starts_with(chosen))
@@ -357,5 +360,14 @@ mod tests {
         assert_eq!(time(&[], Some(&["D::d"])), 1000 + 10 + 100);
         assert_eq!(time(&[], Some(&["B::b"])), 1000 + 5 * 10 + 4 * 100);
         assert_eq!(time(&["/t/D.php"], None), 1000 + 2 * 10 + 100);
+    }
+
+    /// A limit that is far too short would make every mutant a time-out.
+    #[test]
+    fn the_time_is_not_known_before_a_run() {
+        for job in [Job::default(), job(&["/t/D.php"], None)] {
+            let error = Known::default().millis(&job).unwrap_err();
+            assert!(error.contains("No earlier run"), "{error}");
+        }
     }
 }

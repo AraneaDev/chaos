@@ -519,6 +519,43 @@ async fn a_process_that_outlives_a_test_tells_it_for_each() {
     assert!(!test(&end, "ATest::testNone").reached.contains(&total));
 }
 
+/// What the top of a file did in such a process stays for the tests after it.
+#[tokio::test]
+async fn a_process_that_outlives_a_test_tells_what_the_top_of_a_file_reached() {
+    let source = "<?php
+define('WEEKS', weeks(52));
+function weeks(int $n): int { return $n + 1; }
+";
+    let body = r#"
+    private static $process;
+    private static array $pipes = [];
+    public static function setUpBeforeClass(): void {
+        $code = 'while (fgets(STDIN) !== false) { require_once $argv[1]; echo WEEKS, "\n"; }';
+        $command = [PHP_BINARY, '-r', $code, dirname(__DIR__) . '/src/weeks.php'];
+        self::$process = proc_open($command, [['pipe', 'r'], ['pipe', 'w']], self::$pipes);
+    }
+    public static function tearDownAfterClass(): void {
+        array_map(fclose(...), self::$pipes);
+        proc_close(self::$process);
+    }
+    private static function ask(): int {
+        fwrite(self::$pipes[0], "\n");
+        return (int) fgets(self::$pipes[1]);
+    }
+    public function testFirst(): void { self::assertGreaterThan(1, self::ask()); }
+    public function testSecond(): void { self::assertSame(53, self::ask()); }"#;
+    let tests =
+        class("ATest", body).replace("require_once dirname(__DIR__) . '/src/price.php';", "");
+    let files = [("tests/ATest.php", &*tests)];
+    let world = World::with_source("src/weeks.php", source, &files).await;
+    let end = world.first().await;
+    accepted(&end);
+    let weeks = world.on_line(3, "$n - 1");
+    assert!(end.loading.contains(&weeks), "{end:#?}");
+    let end = world.run(&with(weeks)).await;
+    assert_eq!(failed(&end), ["ATest::testSecond"]);
+}
+
 /// A fork begins with what PHPUnit's own process has written down.
 #[tokio::test]
 async fn a_fork_that_outlives_a_test_tells_it_for_each() {
@@ -1266,7 +1303,10 @@ async fn a_name_that_is_not_text_cannot_be_chosen() {
     assert!(end.is_clean(), "{end:#?}");
     let methods: Vec<_> = end.tests.iter().map(|t| t.method.as_deref()).collect();
     assert_eq!(methods, [None, None, Some("ATest::testUsual")]);
-    assert!(end.tests[0].reached.contains(&world.total()));
+    // The second one needs the first.
+    for test in &end.tests[..2] {
+        assert!(test.reached.contains(&world.total()), "{test:#?}");
+    }
 }
 
 // How long a run takes.
