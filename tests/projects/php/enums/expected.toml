@@ -86,6 +86,13 @@ mutator = "logic"
 replacement = "self::START"
 outcome = "killed"
 
+[[mutant]]
+file = "src/Signal.php"
+line = 26
+mutator = "logic"
+replacement = "self::START ?? self::tryFrom($text)"
+outcome = "killed"
+
 [[skipped]]
 file = "src/Signal.php"
 line = 15

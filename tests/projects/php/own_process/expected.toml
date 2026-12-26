@@ -107,6 +107,13 @@ mutator = "number"
 replacement = "0 - 1"
 outcome = "killed"
 
+[[mutant]]
+file = "src/Greeter.php"
+line = 16
+mutator = "condition"
+replacement = "!$rude"
+outcome = "killed"
+
 # its process has an empty environment, so no change is on in it and nothing is known
 [[mutant]]
 file = "src/Greeter.php"

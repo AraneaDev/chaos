@@ -21,6 +21,13 @@ mutator = "exception"
 replacement = "catch (\\InvalidArgumentException $error)"
 outcome = "survived"
 
+[[mutant]]
+file = "src/Archive.php"
+line = 19
+mutator = "return"
+replacement = "'Changed the text!'"
+outcome = "killed"
+
 # no test looks for the line of the finally
 [[mutant]]
 file = "src/Archive.php"

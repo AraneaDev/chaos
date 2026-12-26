@@ -1,0 +1,154 @@
+[[mutant]]
+file = "src/Tally.php"
+line = 15
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 15
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 16
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 17
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 17
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# as many words as other values
+[[mutant]]
+file = "src/Tally.php"
+line = 17
+mutator = "condition"
+replacement = "!is_string($value)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 18
+mutator = "assignment"
+replacement = "$count--"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 22
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 27
+mutator = "return"
+replacement = "''"
+outcome = "killed"
+
+# the call stays, and no test looks at the answer
+[[mutant]]
+file = "src/Tally.php"
+line = 27
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 27
+mutator = "condition"
+replacement = "false"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 27
+mutator = "condition"
+replacement = "!$this->add($name)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 32
+mutator = "logic"
+replacement = "$own"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 32
+mutator = "logic"
+replacement = "$other"
+outcome = "killed"
+
+# no test has both
+[[mutant]]
+file = "src/Tally.php"
+line = 32
+mutator = "logic"
+replacement = "$other ?? $own"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 32
+mutator = "return"
+replacement = "null"
+outcome = "killed"
+
+# no test looks at the answer
+[[mutant]]
+file = "src/Tally.php"
+line = 37
+mutator = "logic"
+replacement = "in_array($name, $this->seen, true)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 37
+mutator = "boolean"
+replacement = "false"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Tally.php"
+line = 40
+mutator = "return"
+replacement = "false"
+outcome = "survived"
+
+[[skipped]]
+file = "src/Tally.php"
+line = 13
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Tally.php"
+line = 25
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Tally.php"
+line = 30
+mutator = "call"
+reason = "a declaration cannot hold a switch"

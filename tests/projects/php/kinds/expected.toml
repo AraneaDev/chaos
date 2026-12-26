@@ -284,6 +284,27 @@ mutator = "logic"
 replacement = "$paid"
 outcome = "killed"
 
+[[mutant]]
+file = "src/Harvest.php"
+line = 33
+mutator = "condition"
+replacement = "!($dry && !$paid)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 33
+mutator = "condition"
+replacement = "!$dry && $paid"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 33
+mutator = "condition"
+replacement = "!$dry"
+outcome = "killed"
+
 [[skipped]]
 file = "src/Harvest.php"
 line = 9

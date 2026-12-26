@@ -244,6 +244,21 @@ mutator = "number"
 replacement = "0 - 1"
 outcome = "killed"
 
+[[mutant]]
+file = "src/Leap.php"
+line = 11
+mutator = "condition"
+replacement = "!($year % 4 === 0 && $year % 100 !== 0)"
+outcome = "killed"
+
+# only the leap year shows it
+[[mutant]]
+file = "src/Leap.php"
+line = 11
+mutator = "condition"
+replacement = "!($year % 4 === 0) && !($year % 100 !== 0)"
+outcome = "killed"
+
 [[skipped]]
 file = "src/Leap.php"
 line = 9

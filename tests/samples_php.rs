@@ -205,6 +205,13 @@ async fn catch_with_two_types_and_finally() {
     check("recovery", "src/Archive.php").await;
 }
 
+/// In a loop a test sees both outcomes of a condition and not that it is turned around. The call in
+/// a condition runs whatever takes its place.
+#[tokio::test]
+async fn conditions_that_are_turned_around() {
+    check("turned", "src/Tally.php").await;
+}
+
 #[tokio::test]
 async fn a_whole_class_on_one_line() {
     check("shared_lines", "src/Knot.php").await;
