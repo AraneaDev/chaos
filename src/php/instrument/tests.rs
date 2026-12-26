@@ -147,7 +147,7 @@ fn each_place_has_its_own_form() {
         let body = body(source);
         if expected.is_empty() {
             // Every copy is an `assert` as somebody would type it.
-            assert!(body.ends_with(":(assert($a and 1))))))));"), "{body}");
+            assert!(body.ends_with(":(assert($a and 1))))))))));"), "{body}");
             assert!(body.contains("?(assert(($a or 1))):"), "{body}");
         } else {
             assert_eq!(body, expected, "{source}");
