@@ -60,6 +60,8 @@ pub struct Known {
     /// In the order in which they ran.
     groups: Vec<Group>,
     runs: Vec<Usable>,
+    /// Files with tests that cannot be used, or that did not all run.
+    not_whole: BTreeSet<PathBuf>,
     /// How long all tests of a file took.
     file_millis: BTreeMap<PathBuf, u64>,
 }
@@ -75,9 +77,13 @@ impl Known {
         for (run, usable) in runs.iter().enumerate() {
             // It can be in two runs.
             let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+            if !matches!(usable.end.end, End::Finished { .. }) {
+                known.not_whole.extend(usable.files.iter().cloned());
+            }
             for test in &usable.end.tests {
                 let name = test.method.as_ref().unwrap_or(&test.id);
                 if test.blocked || unusable.contains(name) {
+                    known.not_whole.insert(test.file.clone());
                     continue;
                 }
                 *known.file_millis.entry(test.file.clone()).or_default() += test.millis;
@@ -105,6 +111,37 @@ impl Known {
     /// How many tests can be used.
     pub fn count(&self) -> usize {
         self.groups.iter().map(|group| group.count).sum()
+    }
+
+    /// The same, of these only.
+    pub fn count_in(&self, tests: &Tests) -> usize {
+        self.named(tests).map(|group| group.count).sum()
+    }
+
+    /// The files of those in `tests` that are not in `answered`, in the order in which they ran
+    /// first. False when one of them cannot run as a whole. It is then left out.
+    pub fn files_without_answer(
+        &self,
+        tests: &Tests,
+        answered: Option<&Tests>,
+    ) -> (Vec<PathBuf>, bool) {
+        let has_answer = |group: &Group| {
+            let methods = answered.and_then(|tests| tests.methods.as_ref());
+            let name = group.name.as_ref();
+            name.is_some_and(|name| methods.is_some_and(|all| all.contains(name)))
+        };
+        let open: BTreeSet<&PathBuf> = (self.named(tests))
+            .filter(|group| !has_answer(group))
+            .map(|group| &group.file)
+            .collect();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for file in self.runs.iter().flat_map(|run| &run.files) {
+            if open.contains(file) && !self.not_whole.contains(file) && !files.contains(file) {
+                files.push(file.clone());
+            }
+        }
+        let is_all = files.len() == open.len();
+        (files, is_all)
     }
 
     /// Every mutant that one of the tests can notice.

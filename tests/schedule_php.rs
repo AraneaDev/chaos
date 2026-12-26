@@ -254,6 +254,16 @@ fn processes_in(base: &Path) -> Vec<String> {
     all
 }
 
+/// It fails in the first run only.
+const FAILS_FIRST: &str = "
+    public function testNet(): void {
+        $file = 'OUTSIDE/count';
+        $count = (int) @file_get_contents($file);
+        file_put_contents($file, (string) ($count + 1));
+        self::assertNotSame(0, $count);
+        self::assertSame(2, Price::net(3));
+    }";
+
 const MINUS: &str = "$a - $b";
 const PLUS: &str = "$a + 1";
 
@@ -455,26 +465,123 @@ async fn a_test_runs_with_what_it_depends_on() {
     );
 }
 
-/// `testB` only passes after `testA`, which does not reach the mutant. So it says nothing alone.
-#[tokio::test]
-async fn a_test_that_depends_on_others_decides_nothing() {
-    let body = "
+const AFTER_A: &str = "
     private static bool $ready = false;
     public function testA(): void { self::$ready = true; self::assertTrue(true); }
-    public function testB(): void { self::assertTrue(self::$ready); self::assertSame(2, Price::net(3)); }
-    public function testC(): void { self::assertIsInt(Price::net(3)); }
-    public function testD(): void { self::assertTrue(self::$ready); self::assertSame(3, Price::total(1, 2)); }";
-    let mut world = World::with(body, &[]).await.on(&[TOTAL, NET]);
+    public function testC(): void { self::assertIsInt(Price::net(3)); }";
+
+/// `testB` and `testD` only pass after `testA`, which does not reach the mutants. The project
+/// notices these mutants in its own run, so Chaos has to as well.
+#[tokio::test]
+async fn a_test_that_needs_others_of_its_file_runs_with_the_whole_file() {
+    let body = format!(
+        "{AFTER_A}
+    public function testB(): void {{ self::assertTrue(self::$ready); self::assertSame(2, Price::net(3)); }}
+    public function testD(): void {{ self::assertTrue(self::$ready); self::assertSame(3, Price::total(1, 2)); }}"
+    );
+    let mut world = World::with(&body, &[]).await.on(&[TOTAL, NET]);
     let results = world.audit().await;
-    let survived = Outcome::Survived { tests_run: 1 };
+    killed_by(world.outcome(&results, NET, PLUS), "Tests\\ATest::testB");
+    killed_by(world.outcome(&results, TOTAL, MINUS), "Tests\\ATest::testD");
+    assert_eq!(results.unreliable_tests, [] as [&str; 0]);
+}
+
+#[tokio::test]
+async fn a_whole_file_that_passes_is_an_answer() {
+    let body = format!(
+        "{AFTER_A}
+    public function testB(): void {{ self::assertTrue(self::$ready); self::assertIsInt(Price::net(3)); }}"
+    );
+    let mut world = World::with(&body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    let survived = Outcome::Survived { tests_run: 2 };
     assert_eq!(world.outcome(&results, NET, PLUS), &survived);
-    let outcome = world.outcome(&results, TOTAL, MINUS);
+    assert_eq!(results.unreliable_tests, [] as [&str; 0]);
+}
+
+#[track_caller]
+fn not_measured(outcome: &Outcome, why: &str) {
     assert!(
-        matches!(outcome, Outcome::NotMeasured { reason } if reason.contains("could not be used")),
+        matches!(outcome, Outcome::NotMeasured { reason } if reason.contains(why)),
         "{outcome:?}"
     );
-    let names = ["Tests\\ATest::testB", "Tests\\ATest::testD"];
-    assert_eq!(results.unreliable_tests, names);
+}
+
+/// `BTest` needs what `ATest` leaves behind, so its own file does not help.
+#[tokio::test]
+async fn a_mutant_is_not_measured_when_a_test_that_reached_it_gives_no_answer() {
+    let state =
+        "<?php\nnamespace Tests;\nfinal class State { public static bool $ready = false; }\n";
+    let first = class(
+        "ATest",
+        "public function testTotal(): void { State::$ready = true; self::assertSame(3, Price::total(1, 2)); }",
+    );
+    let needs = class(
+        "BTest",
+        "public function testNet(): void { self::assertTrue(State::$ready); self::assertSame(2, Price::net(3)); }",
+    );
+    let weak = class(
+        "CTest",
+        "public function testType(): void { self::assertIsInt(Price::net(3)); }",
+    );
+    let files = [
+        ("tests/State.php", state),
+        ("tests/ATest.php", &*first),
+        ("tests/BTest.php", &*needs),
+        ("tests/CTest.php", &*weak),
+    ];
+    let mut world = World::new(&files).await.on(&[TOTAL, NET]);
+    let results = world.audit().await;
+    not_measured(world.outcome(&results, NET, PLUS), "could not be used");
+    assert_eq!(results.unreliable_tests, ["Tests\\BTest::testNet"]);
+    // Another test that notices a mutant decides as before.
+    assert_eq!(letter(world.outcome(&results, TOTAL, MINUS)), 'K');
+}
+
+/// With the mutant `testB` gets a second data set after its first run.
+#[tokio::test]
+async fn a_test_that_changes_when_it_runs_alone_keeps_its_reason() {
+    let body = "
+    public static function rows(): array { return file_exists('OUTSIDE/flag') ? [[1], [2]] : [[1]]; }
+    #[DataProvider('rows')]
+    public function testB(int $n): void {
+        $net = Price::net(3);
+        if ($net !== 2 && !file_exists('OUTSIDE/flag')) { touch('OUTSIDE/flag'); self::fail(); }
+        self::assertGreaterThan(0, $n);
+    }
+    public function testC(): void { Price::net(3); self::assertFileDoesNotExist('OUTSIDE/flag'); }
+    public function testD(): void { self::assertIsInt(Price::net(3)); }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    // The first mutant that is tested.
+    let first = results.outcomes.values().next().unwrap();
+    not_measured(first, "which tests");
+}
+
+#[tokio::test]
+async fn a_failure_that_does_not_come_back_is_no_answer() {
+    let body = "
+    public function testB(): void {
+        if (Price::net(3) !== 2 && !file_exists('OUTSIDE/once')) { touch('OUTSIDE/once'); self::fail(); }
+        self::assertTrue(true);
+    }
+    public function testC(): void { self::assertIsInt(Price::net(3)); }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    let first = results.outcomes.values().next().unwrap();
+    not_measured(first, "failed once");
+}
+
+#[tokio::test]
+async fn a_test_that_failed_in_the_first_run_leaves_its_mutants_without_an_answer() {
+    let body = format!(
+        "{FAILS_FIRST}
+    public function testC(): void {{ self::assertIsInt(Price::net(3)); }}"
+    );
+    let mut world = World::with(&body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(results.unreliable_tests, ["Tests\\ATest::testNet"]);
+    not_measured(world.outcome(&results, NET, PLUS), "could not be used");
 }
 
 /// `testB` alone does not see what the mutant does to `testA`.

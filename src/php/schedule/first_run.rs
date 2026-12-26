@@ -30,6 +30,9 @@ pub struct Seen {
     failing: BTreeSet<String>,
     /// What only tests that cannot be used have reached.
     unusably_reached: BTreeSet<u32>,
+    /// What such tests have reached, also when others did too. These cannot survive, since a test
+    /// that could have noticed them has given no answer.
+    pub no_answer: BTreeSet<u32>,
     /// The audited file was loaded.
     pub loaded: bool,
     /// A process could not be measured, so there may be more that was reached.
@@ -98,8 +101,14 @@ impl Seen {
             test.passed && !unusable.contains(name)
         };
         let (usable, not) = (end.tests.iter()).partition::<Vec<_>, _>(is_usable);
-        let not = not.iter().flat_map(|test| &test.reached);
-        self.unusably_reached.extend(not.copied());
+        let not: Vec<_> = not.into_iter().filter(|test| !test.blocked).collect();
+        let reached = not.iter().flat_map(|test| &test.reached);
+        self.unusably_reached.extend(reached.clone());
+        self.no_answer.extend(reached);
+        if !not.is_empty() {
+            // Any test can notice these.
+            self.no_answer.extend(&end.loading);
+        }
         let usable = !usable.is_empty();
         if usable {
             self.runs.push(Usable {
@@ -159,7 +168,8 @@ pub async fn first_run(
             }
             let running = run.end.unfinished.as_ref();
             seen.still_running = running.and_then(|test| test.id.clone());
-            keep_finished(&mut run.end);
+            let of_running = keep_finished(&mut run.end);
+            seen.no_answer.extend(of_running);
             lane.know(&run.end);
             seen.take(work, &files, run.end)?;
             return Ok(seen);
@@ -177,15 +187,24 @@ pub async fn first_run(
     Ok(seen)
 }
 
-/// Leaves out the tests of the class that did not come to its end.
-fn keep_finished(end: &mut JobEnd) {
+/// Leaves out the tests of the class that did not come to its end. Gives what they reached.
+fn keep_finished(end: &mut JobEnd) -> BTreeSet<u32> {
     let class = |id: &str| id.rsplit_once("::").map(|(class, _)| class.to_string());
     let running = end.unfinished.as_ref().and_then(|test| test.id.as_ref());
     let running = running.and_then(|id| class(id.split('#').next()?));
+    let mut reached: BTreeSet<u32> = (end.unfinished.iter())
+        .flat_map(|test| test.reached.iter().copied())
+        .chain(end.loading.iter().copied())
+        .collect();
     end.tests.retain(|test| {
         let own = test.method.as_deref().and_then(class);
-        test.passed && (own.is_none() || own != running)
+        let is_kept = test.passed && (own.is_none() || own != running);
+        if !is_kept {
+            reached.extend(&test.reached);
+        }
+        is_kept
     });
+    reached
 }
 
 /// Runs these files without a mutant, up to `until`. What the project always has of deprecations
@@ -336,6 +355,17 @@ async fn settle(
         let names = tests.map(|test| test.method.as_ref().unwrap_or(&test.id).clone());
         seen.unreliable.extend(names);
     }
+    let is_out = |test: &&crate::php::session::TestResult| {
+        let name = test.method.as_ref().unwrap_or(&test.id);
+        seen.unreliable.contains(name)
+    };
+    let not_used = first.end.tests.iter().filter(is_out);
+    let running = first.end.unfinished.iter().flat_map(|test| &test.reached);
+    let by_them: BTreeSet<u32> = (not_used.flat_map(|test| &test.reached))
+        .chain(running)
+        .copied()
+        .collect();
+    seen.no_answer.extend(by_them);
     let by_first = first.end.reached();
     seen.unusably_reached.extend(by_first);
     Ok(again.end)
@@ -366,6 +396,7 @@ pub async fn try_rest(
             .run_all(&tests, Source::Changed(None), limit)
             .await
             .map(|(ran, _)| ran);
+        let mut reached = BTreeSet::new();
         let why_not = match ran {
             Ok(Ran {
                 mut end,
@@ -381,7 +412,8 @@ pub async fn try_rest(
             Err(Halt::Memory) => WhyNot::Stopped(reason::OTHERS_NO_MEMORY),
             Ok(ran) => {
                 seen.note(work, &ran.end)?;
-                seen.unusably_reached.extend(ran.end.reached());
+                reached = ran.end.reached();
+                seen.unusably_reached.extend(&reached);
                 WhyNot::of(&ran.end, ran.stopped_by)
             }
         };
@@ -393,6 +425,7 @@ pub async fn try_rest(
             continue;
         }
         seen.files_not_tried += 1;
+        seen.no_answer.append(&mut reached);
         match why_not {
             WhyNot::Slow => seen.files_cut_short = true,
             WhyNot::Stopped(reason) => seen.files_stopped = Some(reason),
