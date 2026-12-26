@@ -656,7 +656,7 @@ impl<'t> Finder<'t> {
 
     fn r#yield(&mut self, range: Span, node: &'t Yield<'t>) {
         if let Some(running) = self.running.last_mut() {
-            running.yields = true;
+            running.yields.push(range.start);
         }
         match node {
             Yield::Value(node) => {

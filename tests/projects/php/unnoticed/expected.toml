@@ -48,13 +48,13 @@ mutator = "arithmetic"
 replacement = "self::half($pages) ** 1"
 outcome = "survived"
 
-# without half nothing throws: 0 and not 1
+# half is still called and throws, and the catch gives 1
 [[mutant]]
 file = "src/Inbox.php"
 line = 22
 mutator = "return"
 replacement = "0"
-outcome = "killed"
+outcome = "survived"
 
 # half throws before PHP gets to this number
 [[mutant]]

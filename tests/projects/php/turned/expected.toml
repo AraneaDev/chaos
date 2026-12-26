@@ -55,14 +55,14 @@ mutator = "return"
 replacement = "0"
 outcome = "killed"
 
+# the call stays, and no test looks at the answer
 [[mutant]]
 file = "src/Tally.php"
 line = 27
 mutator = "return"
 replacement = "''"
-outcome = "killed"
+outcome = "survived"
 
-# the call stays, and no test looks at the answer
 [[mutant]]
 file = "src/Tally.php"
 line = 27

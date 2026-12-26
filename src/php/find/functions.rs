@@ -225,7 +225,7 @@ impl<'t> Finder<'t> {
     /// the function still gives back a generator, without anything in it.
     fn function_body(&mut self, body: &Block<'_>, running: &Running<'_>) {
         let first = (body.statements.iter()).find(|statement| !statement.is_noop());
-        let allowed = running.yields || running.returns.is_nothing();
+        let allowed = !running.yields.is_empty() || running.returns.is_nothing();
         if let Some(first) = first.filter(|_| allowed) {
             let insert_at = span_of(first).start;
             self.emptied(Mutator::Block, body, Place::FunctionBody { insert_at });

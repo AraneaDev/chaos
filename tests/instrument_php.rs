@@ -217,6 +217,22 @@ fn newer_versions_do_the_same() {
 
 const SNIPPETS: &[Snippet] = &[
     php(
+        "an empty with a value for what is missing",
+        "<?php\nfunction f($x) { note($x); return $x; } $a = ['a' => 1, 'n' => null]; $o = new stdClass; note(empty($a['z'] ?? 0), empty($a['a'] ?? 0), empty(($a['z'] ?? $a['y'])), empty($a['n'] ?? $a['a'] ?? 1), empty($o->p ?? 2), empty(f(null) ?? 3));",
+    ),
+    php(
+        "calls behind an at sign",
+        "<?php\nfunction f($x) { note($x); return $x; } @f(1); @f(2) || f(3); (@f(4)); note(@f([])['a']);",
+    ),
+    php(
+        "a value that does something and is given back",
+        "<?php\nclass A { public $n = 0; function f($x) { note($x); return $x; } function a(): bool { return !$this->f(0); } function b(): int { return (int) $this->f('2'); } function c() { return $this->n += 2; } function d(): string { return 'a' . $this->f('b'); } function e(): ?int { return $this->n++; } function &g() { return $this->l[$this->f(1)]; } public $l = [5]; } $a = new A; note($a->a(), $a->b(), $a->c(), $a->d(), $a->e(), $a->n, $a->g(), $a->l); $g = (fn () => $a->f(1) and $a->f(2))(); note($g);",
+    ),
+    php(
+        "a generator in one expression",
+        "<?php\n$f = fn () => yield 1; $g = $f(); note(iterator_to_array($g), $g->getReturn()); function f() { return yield from [1, 2]; } $g = f(); note(iterator_to_array($g), $g->getReturn()); function g() { yield 1; return yield 2; } $g = g(); note(iterator_to_array($g), $g->getReturn());",
+    ),
+    php(
         "foreach by reference",
         "<?php\n$a = [1, 2, 3]; foreach ($a as &$v) { $v = $v * 2; } unset($v); note($a);\nforeach ($a as $k => &$w) if ($k > 0) $w++; else $w--; unset($w); note($a);\n$n = [[1, 2], [3, 4]]; foreach ($n as [&$x, $y]) { $x += $y; } unset($x); note($n);\n$o = new class { public $l = [5, 6]; }; foreach ($o->l as &$z): $z = -$z; endforeach; unset($z); note($o->l);\nif ($a) foreach ($a as &$q) { $q = 0; } else note('else'); note($a, $q);",
     ),
@@ -486,6 +502,10 @@ const PIPES: &[Snippet] = &[
         "values that are not used and copies",
         "<?php\n#[\\NoDiscard] function f($x) { note($x); return $x; } (void) f(1 + 1); class A { public $a = 1; public $b = 2; } $c = clone(new A, ['a' => 1 + 2]); note($c->a, $c->b); $d = clone $c; note($d == $c);",
     ),
+    php(
+        "operators behind a void",
+        "<?php\nfunction f($x) { note($x); return $x; } (void) f(1) && f(2); (void)f(0)||f(3)||f(4); ( VOID ) f(1) + f(2) * 3; (void) f(null) ?? f(5); (void) f(6) ? f(7) : f(8); (void) f(9) ?: f(10); (void) f(1) > 2 and f(3); (void) !f(0); (void) $a = f(1) + 1; note($a); (void) /* c */ f(2) . 'b'; (void) (f(1) xor f(0)); (void) f('ab') |> strrev(...); (void) f(new ArrayObject([3]))?->count(); (void) -f(2) <=> f(1);\nfor ((void) f(1) && f(2), $i = 0; $i < 2; $i++, (void) f($i) || f(3)) { (void)\n f(4) &&\n f(5); }",
+    ),
 ];
 
 /// The PHP files under `folder`.
@@ -502,10 +522,6 @@ fn files_in(folder: &Path, all: &mut Vec<PathBuf>) {
             all.push(path);
         }
     }
-    php(
-        "operators behind a void",
-        "<?php\nfunction f($x) { note($x); return $x; } (void) f(1) && f(2); (void)f(0)||f(3)||f(4); ( VOID ) f(1) + f(2) * 3; (void) f(null) ?? f(5); (void) f(6) ? f(7) : f(8); (void) f(9) ?: f(10); (void) f(1) > 2 and f(3); (void) !f(0); (void) $a = f(1) + 1; note($a); (void) /* c */ f(2) . 'b'; (void) (f(1) xor f(0)); (void) f('ab') |> strrev(...); (void) f(new ArrayObject([3]))?->count(); (void) -f(2) <=> f(1);\nfor ((void) f(1) && f(2), $i = 0; $i < 2; $i++, (void) f($i) || f(3)) { (void)\n f(4) &&\n f(5); }",
-    ),
 }
 
 /// What `php -l` does not take of `files`, each in a file of its own.
@@ -573,7 +589,13 @@ fn compiles_phpunit(with: With, major: u32) {
 fn php_compiles_the_deepest_switches() {
     let chain = format!("$a{}", " + $b".repeat(210));
     let ternaries = format!("{}1{}", "($a > 1 ? 1 : ".repeat(200), ")".repeat(200));
+    let labels = |count: usize| {
+        let labels: String = (0..count).map(|at| format!(" case 'c{at}':")).collect();
+        format!("0; switch (strtolower($a)) {{{labels} f(); }}")
+    };
     let files: Vec<_> = [
+        ("labels that share their code", labels(990), false),
+        ("more labels than PHP can read", labels(2500), true),
         ("a chain", chain.clone(), true),
         (
             "a chain in calls",
@@ -593,13 +615,7 @@ fn php_compiles_the_deepest_switches() {
             "{name}"
         );
         (PathBuf::from(name), made.source)
-    let labels = |count: usize| {
-        let labels: String = (0..count).map(|at| format!(" case 'c{at}':")).collect();
-        format!("0; switch (strtolower($a)) {{{labels} f(); }}")
-    };
     })
-        ("labels that share their code", labels(990), false),
-        ("more labels than PHP can read", labels(2500), true),
     .collect();
     let refused = refused(With::Local, &files);
     assert!(refused.is_empty(), "{refused:#?}");

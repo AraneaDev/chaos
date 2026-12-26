@@ -1,6 +1,6 @@
 //! What a function gives back: `return`, and what `sign` and `collection` do with that.
 
-use super::conditions::number_of;
+use super::conditions::{acts, number_of};
 use super::walk::Spot;
 use super::*;
 
@@ -69,8 +69,9 @@ impl<'t> Returns<'t> {
 pub(super) struct Running<'t> {
     pub returns: Returns<'t>,
     pub by_reference: bool,
-    /// Whether it gives back a generator, whose type says nothing about its `return`.
-    pub yields: bool,
+    /// Where its `yield`s start. With one it gives back a generator, whose type says nothing about
+    /// its `return`.
+    pub yields: Vec<usize>,
     given: Vec<Given<'t>>,
 }
 
@@ -87,7 +88,7 @@ impl<'t> Running<'t> {
         Running {
             returns,
             by_reference,
-            yields: false,
+            yields: Vec::new(),
             given: Vec::new(),
         }
     }
@@ -133,14 +134,14 @@ impl<'t> Finder<'t> {
             });
         } else if let Some(value) = value {
             // A file gives back a value to whoever includes it.
-            self.instead_of(value, "null", Some(Place::Expression));
+            self.instead_of(value, "null", Some(Place::Expression), false);
         }
     }
 
     /// Makes the changes of every `return` of a function, now that all of it is known.
     pub(super) fn at_its_end(&mut self, running: Running<'t>, body_end: usize) {
-        let must_return = !running.yields && !running.returns.is_nothing();
-        let returns = if running.yields {
+        let must_return = running.yields.is_empty() && !running.returns.is_nothing();
+        let returns = if !running.yields.is_empty() {
             Returns(None)
         } else {
             running.returns
@@ -157,13 +158,19 @@ impl<'t> Finder<'t> {
             };
             let before = self.mutants.len();
             if let (Some(value), Some(instead)) = (value, returns.instead()) {
+                let range = span_of(value);
+                let is_own = |at: &&usize| range.start <= **at && **at < range.end;
+                let own = running.yields.iter().filter(is_own).count();
+                // The original is still there with the switch on, so it stays a generator.
+                let is_all = own > 0 && own == running.yields.len();
+                let instead = if is_all { "yield from []" } else { instead };
                 // Taking the `return` away is a change of its own where something comes after it.
                 let is_empty_text = instead == "''"
                     && is_same(value.unparenthesized(), self.bare(value).as_str(), instead);
                 if is_empty_text && statement.is_some() && !given.goes_on {
-                    self.instead_of(value, &format!("'{}'", literals::TEXT), place);
+                    self.instead_of(value, &format!("'{}'", literals::TEXT), place, false);
                 } else {
-                    self.instead_of(value, instead, place);
+                    self.instead_of(value, instead, place, own > 0);
                 }
             }
             // Without it the function goes on, and at its end that would be the same as `null`.
@@ -192,7 +199,13 @@ impl<'t> Finder<'t> {
     }
 
     /// Without a place the change is noted as skipped.
-    fn instead_of(&mut self, value: &Expression<'_>, instead: &str, place: Option<Place>) {
+    fn instead_of(
+        &mut self,
+        value: &Expression<'_>,
+        instead: &str,
+        place: Option<Place>,
+        yields: bool,
+    ) {
         let value = value.unparenthesized();
         let range = span_of(value);
         if is_same(value, self.text(range), instead) {
@@ -204,10 +217,16 @@ impl<'t> Finder<'t> {
             }
             return;
         };
-        // What a call does besides giving back a value stays, as with Infection. So does what a
-        // new object does.
-        let acts = matches!(value, Expression::Call(_) | Expression::Instantiation(_));
-        let mut written = acts.then(|| format!("[{}, {instead}][1]", self.splice(range, &[])));
+        // What it does besides giving back a value stays, as in a condition and with Infection.
+        let still_runs = match value {
+            Expression::Call(_) | Expression::Instantiation(_) => true,
+            // Behind these nothing would be given back, so nothing would change.
+            Expression::Throw(_)
+            | Expression::Construct(Construct::Exit(_) | Construct::Die(_)) => false,
+            // A `yield` in it goes away. As a reference it can be made by reading it.
+            _ => place == Place::Expression && !yields && acts(value),
+        };
+        let mut written = still_runs.then(|| self.kept(range, instead));
         // PHP does not compile an item of such a list where it wants a reference.
         if let Some(written) = &mut written
             && matches!(place, Place::Statement { .. })
@@ -442,6 +461,13 @@ mod tests {
         assert_eq!(mutant.code(), "[a( 1), 0][1]");
         let mutant = one("function f() { return new A; }", "1:23 new A -> null");
         assert_eq!(mutant.code(), "[new A, null][1]");
+        let mutant = one("function f(): bool { return !a(); }", "1:29 !a() -> false");
+        assert_eq!(mutant.code(), "[!a(), false][1]");
+        let mutant = one("function f() { return $a = 1; }", "1:23 $a = 1 -> null");
+        assert_eq!(mutant.code(), "[$a = 1, null][1]");
+        // Nothing would be left of the change.
+        let mutant = one("$f = fn () => throw $a;", "1:15 throw $a -> null");
+        assert_eq!(mutant.code(), "null");
         let mutant = one("function f() { return $a; }", "1:23 $a -> null");
         assert_eq!(mutant.code(), "null");
     }
@@ -453,6 +479,26 @@ mod tests {
             made(src, Return),
             ["1:28 return $a; -> ;", "1:35 $a -> null"]
         );
+    }
+
+    /// Without its only `yield` it would be no generator, and a switch leaves it one.
+    #[test]
+    fn a_generator_in_one_expression_gives_nothing() {
+        for (src, expected) in [
+            ("$f = fn () => yield $a;", "1:15 yield $a -> yield from []"),
+            (
+                "function f() { return [yield $a, yield $b]; }",
+                "1:23 [yield $a, yield $b] -> yield from []",
+            ),
+            (
+                "function f() { yield $a; return yield $b; }",
+                "1:33 yield $b -> null",
+            ),
+        ] {
+            let mutant = one(src, expected);
+            let (_, instead) = expected.split_once(" -> ").unwrap();
+            assert_eq!(mutant.code(), instead, "{src}");
+        }
     }
 
     #[test]
