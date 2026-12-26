@@ -3,6 +3,7 @@ pub mod instrument;
 pub mod parse;
 pub mod patterns;
 pub mod runner;
+pub mod schedule;
 pub mod select;
 pub mod session;
 pub(crate) mod statements;

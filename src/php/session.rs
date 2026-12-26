@@ -83,6 +83,9 @@ pub struct JobEnd {
     pub unfinished: Option<Unfinished>,
     /// Failures that are not of one test.
     pub problems: Vec<Problem>,
+    /// Deprecations and notices outside of a test that do not count, because the project always has
+    /// them.
+    pub accepted: Vec<String>,
     /// The mutants whose effect can be in any test: reached before the first one, such as by a data
     /// provider or the constructor of a test class, or by the top of the audited file, which runs
     /// once for all tests, or where no test or class can be named. Only a run of all tests tells
@@ -147,6 +150,7 @@ impl JobEnd {
             tests: Vec::new(),
             unfinished: None,
             problems: Vec::new(),
+            accepted: Vec::new(),
             loading: Vec::new(),
             tokens: Vec::new(),
             outside: None,
@@ -183,8 +187,15 @@ impl JobEnd {
         let tests = self.tests.iter().flat_map(|test| &test.gives);
         let problems = self.problems.iter().filter(|problem| problem.is_given);
         (tests.chain(problems.map(|problem| &problem.message)))
+            .chain(&self.accepted)
             .map(String::as_str)
             .collect()
+    }
+
+    /// Makes a run without a mutant pass that only has these against it.
+    pub fn accept_own(&mut self) {
+        let given = self.gives().into_iter().map(String::from).collect();
+        self.accept(&given);
     }
 
     /// Takes away what is only there because of deprecations and notices that the project always
@@ -203,7 +214,10 @@ impl JobEnd {
         }
         self.problems.retain(|problem| {
             let is_new = !problem.is_given || !given.contains(&problem.message);
-            has_accepted |= !is_new;
+            if !is_new {
+                self.accepted.push(problem.message.clone());
+                has_accepted = true;
+            }
             is_new
         });
         // This is the exit code for everything but an error.

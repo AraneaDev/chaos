@@ -1,0 +1,447 @@
+//! The runs without a mutant: which tests can be used, which mutants they reach, and who is at
+//! fault when something fails in them.
+
+use super::Work;
+use super::known::{Tests, Usable};
+use super::lane::{Lane, Ran, Source};
+use crate::mutant::Outcome;
+use crate::php::session::{End, JobEnd};
+use crate::python::session::Signal;
+use crate::schedule::bounds::Halt;
+use crate::schedule::{Failure, reason, stopped_note};
+use std::collections::{BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// How many characters of a message go behind a name.
+const MESSAGE: usize = 200;
+/// How many deprecations and notices a note names.
+const GIVEN: usize = 3;
+const RUNNER: &str = "PHPUnit";
+
+/// What the runs without a mutant have shown.
+#[derive(Default)]
+pub struct Seen {
+    /// Those with tests that can be used.
+    pub runs: Vec<Usable>,
+    /// Tests that failed once and passed when they ran again.
+    pub unreliable: BTreeSet<String>,
+    /// Tests of `Selection::rest` that fail.
+    failing: BTreeSet<String>,
+    /// What only tests that cannot be used have reached.
+    unusably_reached: BTreeSet<u32>,
+    /// The audited file was loaded.
+    pub loaded: bool,
+    /// A process could not be measured, so there may be more that was reached.
+    lost: bool,
+    /// A test of a later ring that was running when its time was up.
+    pub still_running: Option<String>,
+    pub files_used: usize,
+    all_rings_ran: bool,
+    /// Test files of `Selection::rest` that were not run, or not completely.
+    pub files_not_tried: usize,
+    /// One of these took too long, or there was no time for it.
+    files_cut_short: bool,
+    /// One of these was stopped, with the reason for a mutant that nothing has reached.
+    files_stopped: Option<&'static str>,
+}
+
+impl Seen {
+    /// The names of tests that decide nothing.
+    pub fn unusable(&self) -> BTreeSet<String> {
+        self.unreliable.union(&self.failing).cloned().collect()
+    }
+
+    /// Whether a mutant that no test has reached is really not reached.
+    pub fn knows_all(&self) -> bool {
+        self.unknown().is_none()
+    }
+
+    /// Something was not run because of the time.
+    pub fn is_cut_short(&self) -> bool {
+        self.files_cut_short
+    }
+
+    fn unknown(&self) -> Option<&'static str> {
+        if self.lost {
+            Some(reason::LOST_PROCESS)
+        } else if !self.all_rings_ran || self.files_cut_short {
+            Some(reason::RINGS_LEFT_OUT)
+        } else {
+            self.files_stopped
+        }
+    }
+
+    /// The outcome of a mutant that no test that can be used has reached.
+    pub fn unreached(&self, mutant: u32) -> Outcome {
+        let reason = if self.unusably_reached.contains(&mutant) {
+            Some(reason::UNRELIABLE)
+        } else {
+            self.unknown()
+        };
+        reason.map_or(Outcome::NotReached, |reason| Outcome::NotMeasured {
+            reason,
+        })
+    }
+
+    fn reached(&self) -> BTreeSet<u32> {
+        let runs = self.runs.iter();
+        runs.flat_map(|run| run.end.reached()).collect()
+    }
+
+    /// Takes a run over. What does not pass in it cannot be used.
+    fn take(&mut self, work: &Work<'_>, files: &[PathBuf], end: JobEnd) -> Result<(), Failure> {
+        self.note(work, &end)?;
+        let unusable = self.unusable();
+        let is_usable = |test: &&crate::php::session::TestResult| {
+            let name = test.method.as_ref().unwrap_or(&test.id);
+            test.passed && !unusable.contains(name)
+        };
+        let (usable, not) = (end.tests.iter()).partition::<Vec<_>, _>(is_usable);
+        let not = not.iter().flat_map(|test| &test.reached);
+        self.unusably_reached.extend(not.copied());
+        let usable = !usable.is_empty();
+        if usable {
+            self.runs.push(Usable {
+                files: files.to_vec(),
+                is_whole: end.end == (End::Finished { code: 0 })
+                    && !end.has_failed()
+                    && !end.stopped_early
+                    && end.tests.iter().all(|test| is_usable(&test)),
+                end,
+            });
+        } else {
+            self.unusably_reached.extend(end.reached());
+        }
+        Ok(())
+    }
+
+    /// What a run says about the audited file and not about a test.
+    fn note(&mut self, work: &Work<'_>, end: &JobEnd) -> Result<(), Failure> {
+        let file = &work.ctx.project.file;
+        // Whatever else was loaded: a test that uses this one cannot notice a mutant.
+        if end.outside.iter().flatten().any(|path| path == file) {
+            return Err(Failure::OtherCopyLoaded { path: file.clone() });
+        }
+        self.loaded |= end.tokens.iter().any(|token| token == work.ctx.token);
+        self.lost |= end.lost_process;
+        Ok(())
+    }
+}
+
+/// Runs ring after ring while there are mutants in `wanted` that nothing has reached, for at most
+/// half of the time.
+pub async fn first_run(
+    work: &Work<'_>,
+    lane: &mut Lane<'_>,
+    wanted: &BTreeSet<u32>,
+    notes: &mut Vec<String>,
+) -> Result<Seen, Failure> {
+    let mut seen = Seen::default();
+    let until = Instant::now() + work.bounds.left().min(work.ctx.settings.time_limit) / 2;
+    let is_late = || Instant::now() >= until;
+    let mut before: Vec<PathBuf> = Vec::new();
+    for (number, ring) in work.ctx.selection.rings.iter().enumerate() {
+        if wanted.is_subset(&seen.reached()) || (number > 0 && is_late()) {
+            return Ok(seen);
+        }
+        let mut files = ring.clone();
+        let mut run = run(lane, &files, Source::Changed(None), until, notes).await?;
+        if number > 0 && run.end.end != End::TimedOut && !failing(&run.end).is_empty() && !is_late()
+        {
+            // These can need a test of an earlier ring.
+            files = [before.as_slice(), ring].concat();
+            run = self::run(lane, &files, Source::Changed(None), until, notes).await?;
+        }
+        if run.end.end == End::TimedOut {
+            if number == 0 {
+                return Err(Failure::TooSlowFor { runner: RUNNER });
+            }
+            let running = run.end.unfinished.as_ref();
+            seen.still_running = running.and_then(|test| test.id.clone());
+            keep_finished(&mut run.end);
+            lane.know(&run.end);
+            seen.take(work, &files, run.end)?;
+            return Ok(seen);
+        }
+        let mut end = run.end.clone();
+        if !failing(&end).is_empty() {
+            end = settle(lane, &mut seen, &files, run, until, notes).await?;
+        }
+        lane.know(&end);
+        seen.take(work, &files, end)?;
+        seen.files_used += ring.len();
+        before.extend(ring.iter().cloned());
+    }
+    seen.all_rings_ran = true;
+    Ok(seen)
+}
+
+/// Leaves out the tests of the class that did not come to its end.
+fn keep_finished(end: &mut JobEnd) {
+    let class = |id: &str| id.rsplit_once("::").map(|(class, _)| class.to_string());
+    let running = end.unfinished.as_ref().and_then(|test| test.id.as_ref());
+    let running = running.and_then(|id| class(id.split('#').next()?));
+    end.tests.retain(|test| {
+        let own = test.method.as_deref().and_then(class);
+        test.passed && (own.is_none() || own != running)
+    });
+}
+
+/// Runs these files without a mutant, up to `until`. What the project always has of deprecations
+/// and notices does not count, with a note.
+async fn run(
+    lane: &mut Lane<'_>,
+    files: &[PathBuf],
+    source: Source,
+    until: Instant,
+    notes: &mut Vec<String>,
+) -> Result<Ran, Failure> {
+    let limit = until.saturating_duration_since(Instant::now());
+    let limit = limit.max(Duration::from_millis(1));
+    let (mut ran, signal) = match lane.run_all(&Tests::all_in(files), source, limit).await {
+        Ok(ran) => ran,
+        Err(Halt::Deadline) => return Err(Failure::TooSlowFor { runner: RUNNER }),
+        Err(Halt::Memory) => return Err(Failure::NotEnoughMemory { running: None }),
+        Err(Halt::Failed(failure)) => return Err(failure),
+    };
+    if let End::Failed { reason } = ran.end.end {
+        return Err(Failure::Runner { text: reason });
+    }
+    let mut add = |note: String| {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    };
+    if let Some(signal) = signal {
+        add(stopped_note(signal));
+    }
+    let given: Vec<String> = ran.end.gives().into_iter().map(String::from).collect();
+    if !given.is_empty() {
+        ran.end.accept_own();
+        let more = given.len().saturating_sub(GIVEN);
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        let named = given[..given.len().min(GIVEN)].join(", ");
+        add(format!(
+            "The settings of PHPUnit do not accept these, which are there without any change to \
+             the code, so they are not counted: {named}{more}."
+        ));
+    }
+    Ok(ran)
+}
+
+/// What does not pass, each with what PHPUnit says about it.
+fn failing(end: &JobEnd) -> Vec<(String, String)> {
+    let failed = end.tests.iter().filter(|test| !test.passed);
+    let (blocked, failed): (Vec<_>, Vec<_>) = failed.partition(|test| test.blocked);
+    let named = |tests: Vec<&crate::php::session::TestResult>| -> Vec<(String, String)> {
+        let named = tests.iter();
+        named
+            .map(|test| (test.id.clone(), test.message.clone()))
+            .collect()
+    };
+    let mut all = named(failed);
+    let problems = end.problems.iter();
+    all.extend(problems.map(|p| (p.place.clone(), p.message.clone())));
+    if all.is_empty() {
+        all = named(blocked);
+    }
+    if all.is_empty() && end.end != (End::Finished { code: 0 }) {
+        let running = end.unfinished.as_ref().and_then(|test| test.id.clone());
+        let place = running.unwrap_or_else(|| RUNNER.to_string());
+        all.push((place, end.output.trim().to_string()));
+    }
+    all
+}
+
+/// Each name once, with the first line of what PHPUnit says about it.
+fn described(failing: &[(String, String)]) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for (name, message) in failing {
+        let line = message.lines().map(str::trim).find(|line| !line.is_empty());
+        let line = line.map(|line| line.chars().take(MESSAGE).collect::<String>());
+        let text = line.map_or_else(|| name.clone(), |line| format!("{name} ({line})"));
+        if !all.contains(&text) {
+            all.push(text);
+        }
+    }
+    all
+}
+
+/// Something does not pass. When it does not on the file of the project either, that is the error,
+/// and when it still does not on the changed file, Chaos is at fault. Else those tests cannot be
+/// used, and this gives the last run.
+async fn settle(
+    lane: &mut Lane<'_>,
+    seen: &mut Seen,
+    files: &[PathBuf],
+    first: Ran,
+    until: Instant,
+    notes: &mut Vec<String>,
+) -> Result<JobEnd, Failure> {
+    let too_slow = Failure::TooSlowFor { runner: RUNNER };
+    let suspects = failing(&first.end);
+    let original = run(lane, files, Source::Original, until, notes).await?;
+    if original.end.end == End::TimedOut {
+        return Err(too_slow);
+    }
+    let own = failing(&original.end);
+    if !own.is_empty() {
+        if original.end.tests.is_empty() {
+            let mut text = format!("{RUNNER} cannot run the tests:");
+            for (place, message) in &own {
+                text.push_str(&format!("\n{place}: {message}"));
+            }
+            if original.stopped_by.is_some() {
+                text.push_str("\nThis often means the machine was short of memory.");
+            }
+            return Err(Failure::Runner { text });
+        }
+        let said = own.iter().map(|(_, message)| message.as_str());
+        let said: Vec<&str> = said.chain([original.end.output.as_str()]).collect();
+        return Err(Failure::TestsFail {
+            names: described(&own),
+            output: said.join("\n"),
+        });
+    }
+    let again = run(lane, files, Source::Changed(None), until, notes).await?;
+    if again.end.end == End::TimedOut {
+        return Err(too_slow);
+    }
+    let still = failing(&again.end);
+    let is_suspect = |(name, _): &&(String, String)| suspects.iter().any(|(s, _)| s == name);
+    let broken: Vec<_> = still.iter().filter(is_suspect).cloned().collect();
+    if !broken.is_empty() || !matches!(again.end.end, End::Finished { .. }) {
+        return Err(match again.stopped_by {
+            Some(signal) => Failure::Stopped {
+                signal,
+                test: broken.first().map(|(name, _)| name.clone()),
+            },
+            None => Failure::BrokenBySwitches {
+                names: described(if broken.is_empty() { &still } else { &broken }),
+            },
+        });
+    }
+    // A class or a data provider that failed takes all its tests along.
+    for (name, _) in suspects.iter().chain(&still) {
+        let tests = again.end.tests.iter().filter(|test| {
+            let method = test.method.as_ref().unwrap_or(&test.id);
+            let class = method.rsplit_once("::").map(|(class, _)| class);
+            test.id == *name || method == name || class == Some(name)
+        });
+        let names = tests.map(|test| test.method.as_ref().unwrap_or(&test.id).clone());
+        seen.unreliable.extend(names);
+    }
+    let by_first = first.end.reached();
+    seen.unusably_reached.extend(by_first);
+    Ok(again.end)
+}
+
+/// Uses the time that is left on the test files that do not seem to load the audited file, for the
+/// mutants that nothing has reached. Nothing that goes wrong here is an error.
+pub async fn try_rest(
+    work: &Work<'_>,
+    lane: &mut Lane<'_>,
+    seen: &mut Seen,
+    mut unreached: BTreeSet<u32>,
+) -> Result<(), Failure> {
+    let mut groups: VecDeque<Vec<PathBuf>> = VecDeque::new();
+    if !work.ctx.selection.rest.is_empty() {
+        groups.push_back(work.ctx.selection.rest.clone());
+    }
+    while let Some(files) = groups.pop_front() {
+        if unreached.is_empty() || work.bounds.left().is_zero() {
+            seen.files_cut_short |= !unreached.is_empty();
+            seen.files_not_tried += files.len();
+            continue;
+        }
+        // Half of the time, so that one that hangs leaves some for the others.
+        let limit = work.bounds.left() / 2;
+        let tests = Tests::all_in(&files);
+        let ran = lane
+            .run_all(&tests, Source::Changed(None), limit)
+            .await
+            .map(|(ran, _)| ran);
+        let why_not = match ran {
+            Ok(Ran {
+                mut end,
+                stopped_by: None,
+            }) if matches!(end.end, End::Finished { .. }) => {
+                end.accept_own();
+                lane.know(&end);
+                unreached = take_rest(work, seen, &files, end, unreached)?;
+                continue;
+            }
+            Err(Halt::Failed(failure)) => return Err(failure),
+            Err(Halt::Deadline) => WhyNot::Slow,
+            Err(Halt::Memory) => WhyNot::Stopped(reason::OTHERS_NO_MEMORY),
+            Ok(ran) => {
+                seen.note(work, &ran.end)?;
+                seen.unusably_reached.extend(ran.end.reached());
+                WhyNot::of(&ran.end, ran.stopped_by)
+            }
+        };
+        // Nobody knows which file it is, so look for it in each half.
+        if files.len() > 1 {
+            let (one, other) = files.split_at(files.len() / 2);
+            groups.push_front(other.to_vec());
+            groups.push_front(one.to_vec());
+            continue;
+        }
+        seen.files_not_tried += 1;
+        match why_not {
+            WhyNot::Slow => seen.files_cut_short = true,
+            WhyNot::Stopped(reason) => seen.files_stopped = Some(reason),
+            WhyNot::Fails => {}
+        }
+    }
+    Ok(())
+}
+
+/// Why a file gave nothing to use.
+enum WhyNot {
+    Fails,
+    Slow,
+    Stopped(&'static str),
+}
+
+impl WhyNot {
+    fn of(end: &JobEnd, signal: Option<Signal>) -> WhyNot {
+        match signal {
+            Some(signal) => WhyNot::Stopped(reason::others_stopped(signal)),
+            None if end.end == End::TimedOut => WhyNot::Slow,
+            None => WhyNot::Fails,
+        }
+    }
+}
+
+/// Takes over what can be used of a run of files that do not seem to load the audited file. Gives
+/// the mutants that are still not reached.
+fn take_rest(
+    work: &Work<'_>,
+    seen: &mut Seen,
+    files: &[PathBuf],
+    end: JobEnd,
+    unreached: BTreeSet<u32>,
+) -> Result<BTreeSet<u32>, Failure> {
+    let not_used = end.tests.iter().filter(|test| !test.passed || test.blocked);
+    let mut bad: BTreeSet<&PathBuf> = not_used.clone().map(|test| &test.file).collect();
+    if !end.problems.is_empty() {
+        let has_tests = |file: &PathBuf| end.tests.iter().any(|test| test.file == *file);
+        bad.extend(files.iter().filter(|file| !has_tests(file)));
+    }
+    seen.files_not_tried += bad.len();
+    let names = not_used.map(|test| test.method.as_ref().unwrap_or(&test.id).clone());
+    seen.failing.extend(names);
+    let has_usable = end.tests.iter().any(|test| test.passed && !test.blocked);
+    let reached = end.reached();
+    seen.take(work, files, end)?;
+    if !has_usable {
+        return Ok(unreached);
+    }
+    Ok(unreached.difference(&reached).copied().collect())
+}

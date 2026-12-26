@@ -334,7 +334,7 @@ pub fn limit(millis: u64) -> Duration {
 /// Tests run by order of size only, and within that in file order. Sorting by the exact time
 /// would give another order, and so another failing test, on every run. Up to a second counts
 /// as the same: a test that starts Python takes 50 ms, or 150 when the machine is busy.
-fn speed(millis: u64) -> u32 {
+pub(crate) fn speed(millis: u64) -> u32 {
     millis.max(1000).ilog10()
 }
 
