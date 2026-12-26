@@ -637,6 +637,52 @@ function statements_of(Node|array|null $replacement): array
     return is_array($replacement) ? array_values($replacement) : array_filter([$replacement]);
 }
 
+/** Infection asks PHP about each trait, interface and enum, and about the class that another one
+ * extends. When Composer does not know them, the file itself is loaded, and what it needs comes
+ * from the files of that name beside it. */
+function load_classes(string $path): void
+{
+    try {
+        $tree = (new ParserFactory())->createForHostVersion()->parse(file_get_contents($path)) ?? [];
+    } catch (Error) {
+        return;
+    }
+    $statements = [];
+    foreach ($tree as $node) {
+        $space = $node instanceof Stmt\Namespace_ ? (string) $node->name?->toString() : '';
+        foreach ($node instanceof Stmt\Namespace_ ? $node->stmts : [$node] as $each) {
+            $statements[] = [$space, $each];
+        }
+    }
+    $missing = false;
+    foreach ($statements as [$space, $node]) {
+        if ($node instanceof Stmt\ClassLike) {
+            $name = ltrim("{$space}\\{$node->name}", '\\');
+            $isAsked = !$node instanceof Stmt\Class_ || $node->extends !== null;
+            $missing = $missing || ($isAsked && !class_exists($name) && !interface_exists($name) && !trait_exists($name));
+        } elseif (!$node instanceof Stmt\Use_ && !$node instanceof Stmt\GroupUse && !$node instanceof Stmt\Declare_
+            && !$node instanceof Stmt\Nop && !$node instanceof Stmt\Function_ && !$node instanceof Stmt\Const_) {
+            // It would run.
+            return;
+        }
+    }
+    if (!$missing) {
+        return;
+    }
+    $beside = static function (string $class) use ($path): void {
+        $file = dirname($path) . '/' . basename(str_replace('\\', '/', $class)) . '.php';
+        if (is_file($file)) {
+            require_once $file;
+        }
+    };
+    spl_autoload_register($beside);
+    try {
+        require_once $path;
+    } finally {
+        spl_autoload_unregister($beside);
+    }
+}
+
 /** Every mutant of Infection, also where no test comes: nothing knows here which lines the tests reach.
  *
  * @return list<Mutation> */
@@ -924,6 +970,7 @@ function short(string $text): string
 /** @return array<string, mixed> */
 function compare_file(string $path, ?array $listing): array
 {
+    load_classes($path);
     $mutations = infection_changes($path);
     if ($listing === null) {
         throw new RuntimeException('Chaos cannot read it and Infection makes ' . count($mutations) . ' changes');

@@ -39,7 +39,9 @@ class Gaps(unittest.TestCase):
         """Infection changes nothing outside of methods, so that is where it goes,
         unless it is a whole file."""
         source = whole(source)
-        path = os.path.join(self.folder.name, "a.php")
+        # Each in a file of its own, since PHP loads a file once.
+        self.number = getattr(self, "number", 0) + 1
+        path = os.path.join(self.folder.name, f"{self.id().split('.')[-1]}{self.number}.php")
         with open(path, "w", encoding="utf-8", newline="") as opened:
             opened.write(source)
         changes = [change(source, *each) if isinstance(each, tuple) else each for each in made]
@@ -185,6 +187,14 @@ class Gaps(unittest.TestCase):
     def test_a_change_of_infection_that_breaks_the_file_is_no_gap(self):
         answer = self.compare("$GLOBALS ??= $a;")
         self.assertEqual((answer["gaps"], answer["counts"]), ([], {"does not compile": 1}))
+
+    def test_traits_enums_and_what_a_class_extends_are_read(self):
+        with open(os.path.join(self.folder.name, "Beside.php"), "w") as opened:
+            opened.write("<?php namespace N; abstract class Beside {}")
+        for number, source in enumerate(("trait %s {", "enum %s { case A;", "interface I%s {} abstract class %s {", "class %s extends Beside {")):
+            source = "<?php namespace N; " + source.replace("%s", f"C{number}")
+            source += " private function f($a, $b) { $x = $a + $b; } }"
+            self.assertEqual(self.missing(source, ("$a + $b", "$a - $b")), [], source)
 
     def test_marks_line_ends_and_text_around_the_code_are_read(self):
         for source in ("\ufeff<?php\r\nclass T { private function f() {\r\n$x = $a + $b;\r\n} }", "#!/usr/bin/env php\n<?php class T { private function f() { $x = $a + $b; } }", "é <?php class T { private function f() { ?>é<?php $x = $a + $b; } } ?> b"):

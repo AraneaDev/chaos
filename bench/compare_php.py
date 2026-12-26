@@ -114,20 +114,38 @@ def diff_sides(diff):
     )
 
 
+def changed_lines(before, after):
+    """The first and the last line of a source that a change is on, or None. Infection only names
+    the line where the whole expression or statement starts, such as a `match` of which it takes
+    away an arm."""
+    before, after = before.splitlines(), after.splitlines()
+    same = 0
+    while same < min(len(before), len(after)) and before[same] == after[same]:
+        same += 1
+    if same == len(before) == len(after):
+        return None
+    end = 0
+    while end < min(len(before), len(after)) - same and before[-1 - end] == after[-1 - end]:
+        end += 1
+    first = min(same + 1, len(before))
+    return first, max(first, len(before) - end)
+
+
 def infection_mutants(report):
     """Every mutant of the JSON report of Infection."""
     found = []
     for name, verdict in VERDICTS.items():
         for each in report.get(name, []):
             original, replacement = diff_sides(each["diff"])
-            line = each["mutator"]["originalStartLine"]
+            of = each["mutator"]
+            lines = changed_lines(of.get("originalSourceCode", ""), of.get("mutatedSourceCode", ""))
+            line, end_line = lines or (of["originalStartLine"], of["originalStartLine"])
             found.append(
                 {
                     "line": line,
                     "column": 0,
-                    # The report does not say where it ends.
-                    "end_line": line,
-                    "mutator": each["mutator"]["mutatorName"],
+                    "end_line": end_line,
+                    "mutator": of["mutatorName"],
                     "original": original,
                     "replacement": replacement,
                     "verdict": verdict,

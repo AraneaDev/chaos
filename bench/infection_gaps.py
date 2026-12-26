@@ -6,8 +6,8 @@ Nothing is tested: both tools only list their changes. Those of Infection come f
 generator, version 0.35.8, with its default mutators. The config of a project is not read, so
 what it leaves out counts here, and so does what no test reaches. Infection is taken from the
 `vendor` folder of the project of the file, or from the one that `--vendor` names. It is never
-installed. It loads the classes of the file through Composer when it finds them, as a run of
-Infection does.
+installed. As in a run of Infection the classes of the file are loaded, through Composer or else
+from the file itself, so only compare code that you trust.
 
 Two changes are the same when the file is the same program with either of them: both are
 written into the file, and the trees are compared without places, brackets and comments.
