@@ -37,6 +37,7 @@
 //!   work of something outside of the project, and those mutants are tested again.
 
 mod answers;
+mod doubts;
 mod first_run;
 mod known;
 mod lane;
@@ -49,7 +50,6 @@ use crate::limits::{Machine, worker_count};
 use crate::mutant::{Mutant, Outcome};
 use crate::php::instrument::Instrumented;
 use crate::php::runner::Runner;
-use crate::php::session::End;
 use crate::process::Signal;
 use crate::project::Project;
 use crate::sandbox::Sandbox;
@@ -59,13 +59,13 @@ use crate::schedule::together::{
     FIRST_RUN_TOOK_LONG, NO_MEMORY_BESIDE, NO_TIME_BESIDE, TESTS_CLASH, copies, fitting_copies,
     join_all, stopped_beside, try_join_all,
 };
-use crate::schedule::trial;
 use crate::schedule::{Failure, Progress, Results, Tally, reason, stopped_later_note};
 use crate::select::Selection;
 use answers::{NoAnswer, Sum, Taken};
+use doubts::Doubts;
 use first_run::{Seen, first_run, try_rest};
 use known::{Defect, Known, Said, Shown, Tests};
-use lane::{Lane, Ran, Source};
+use lane::{Lane, Ran};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
@@ -361,50 +361,6 @@ impl<P: Fn(Progress)> Tally<P> {
             _ => self.set(id, outcome),
         }
     }
-}
-
-/// What the last look at the tests that noticed nothing has shown.
-#[derive(Default)]
-struct Doubts {
-    /// Tests that do not do the same in every run without a mutant.
-    unsteady: BTreeSet<String>,
-    /// The mutants that these can notice.
-    reached: BTreeSet<u32>,
-    /// Those that a test can notice which was skipped or incomplete, and did not run again.
-    skipped_once: BTreeSet<u32>,
-}
-
-impl Doubts {
-    /// Why a mutant with this outcome is not measured after all.
-    fn about(&self, id: u32, outcome: &Outcome) -> Option<&'static str> {
-        let is_reached = self.reached.contains(&id);
-        match outcome {
-            Outcome::Survived { .. } | Outcome::NotReached if is_reached => Some(reason::UNSTEADY),
-            // That it does less then is not because fewer tests run.
-            outcome if does_less(outcome) && is_reached => Some(reason::UNSTEADY),
-            Outcome::Survived { .. } if self.skipped_once.contains(&id) => {
-                Some(reason::SKIPPED_ONCE)
-            }
-            _ => None,
-        }
-    }
-
-    fn note(&self) -> Option<String> {
-        let names: Vec<&str> = self.unsteady.iter().map(String::as_str).collect();
-        let (n, names) = (names.len(), names.join(", "));
-        let (word, does) = match n {
-            0 => return None,
-            1 => ("test", "does"),
-            _ => ("tests", "do"),
-        };
-        Some(format!(
-            "{n} {word} {does} not do the same in every run without a change: {names}"
-        ))
-    }
-}
-
-fn does_less(outcome: &Outcome) -> bool {
-    matches!(outcome, Outcome::NotMeasured { reason } if *reason == reason::DOES_LESS)
 }
 
 /// A mutant that has to be tested.
@@ -921,61 +877,6 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         let shown = Arc::new(Shown::of(&ran.end, others_ran));
         (self.steady.lock().unwrap()).add(&self.known, tests, &shown);
         shown
-    }
-
-    /// Does the first runs once more that have tests of the mutants which nothing noticed, now that
-    /// nothing else runs. Adds to `doubts` what the runs without a mutant do not agree about. False
-    /// when not all of it could be done.
-    async fn look_again(&self, lane: &mut Lane<'a>, doubts: &mut Doubts) -> Result<bool, Failure> {
-        // Those that rest on what the tests do without a mutant.
-        let open_when = |is_open: &dyn Fn(&Outcome) -> bool| -> BTreeSet<u32> {
-            let tally = self.tally.lock().unwrap();
-            let ids = self.work.ctx.mutants.iter().map(|mutant| mutant.id);
-            ids.filter(|&id| tally.get(id).is_some_and(is_open))
-                .collect()
-        };
-        let is_unnoticed =
-            |outcome: &Outcome| matches!(outcome, Outcome::Survived { .. }) || does_less(outcome);
-        let open = open_when(&is_unnoticed);
-        let mut not_repeated = BTreeSet::new();
-        for tests in self.known.first_runs_of(&open) {
-            if (self.steady.lock().unwrap()).is_repeated(&self.known, &tests) {
-                continue;
-            }
-            let half = || self.work.bounds.left() / 2;
-            let limit = lane.millis(&tests).map_or_else(half, trial::limit);
-            // One that fails now does not keep the others from telling what they do.
-            match lane.run_all(&tests, Source::Changed(None), limit).await {
-                Ok((mut ran, _)) if matches!(ran.end.end, End::Finished { .. }) => {
-                    let is_clean = ran.end.is_clean();
-                    ran.end.accept_own();
-                    let shown = self.learn(&tests, &ran, false);
-                    if is_clean {
-                        let passes = Arc::new(OnceCell::from(Without::Pass(shown)));
-                        self.checks.lock().unwrap().insert(tests, passes);
-                    }
-                }
-                Err(Halt::Failed(failure)) => return Err(failure),
-                Ok(_) | Err(Halt::Memory | Halt::Deadline) => {
-                    not_repeated.insert(tests);
-                }
-            }
-        }
-        let mut is_done = not_repeated.is_empty();
-        let open =
-            open_when(&|outcome| is_unnoticed(outcome) || matches!(outcome, Outcome::NotReached));
-        let in_doubt = self.steady.lock().unwrap().in_doubt(&self.known, &open);
-        match self.look_at_numbers(lane, &in_doubt).await {
-            Err(Halt::Failed(failure)) => return Err(failure),
-            looked => is_done &= looked.is_ok(),
-        }
-        let (unsteady, reached) = self.steady.lock().unwrap().unsteady(&self.known, &open);
-        doubts.unsteady.extend(unsteady);
-        doubts.reached.extend(reached);
-        for group in self.known.skipped_in(&not_repeated) {
-            doubts.skipped_once.extend(self.known.noticed_by(group));
-        }
-        Ok(is_done)
     }
 
     /// Keeps the time free that `check_again` needs, now that these have noticed a mutant too.
