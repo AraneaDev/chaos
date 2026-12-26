@@ -3353,7 +3353,7 @@ fn triage_tells_a_file_of_a_language_that_is_off_and_goes_on() {
 }
 
 #[test]
-fn check_as_json_lists_both_languages() {
+fn check_as_json_lists_every_language() {
     let project = Project::priced();
     let (code, out, err) = run(&project, &["check", "--json"]);
     assert_eq!(code, 0, "{err}");
@@ -3363,7 +3363,7 @@ fn check_as_json_lists_both_languages() {
         .iter()
         .map(|l| l["language"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["python", "typescript"], "{report}");
+    assert_eq!(names, ["python", "typescript", "php"], "{report}");
     for language in languages {
         assert!(language["on"].is_boolean(), "{report}");
     }
@@ -3407,6 +3407,31 @@ fn check_of_a_folder_names_what_an_audit_there_would_use() {
     let (code, out, err) = run(&typescript, &["check", "."]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("vitest 5"), "{out}");
+}
+
+#[test]
+fn check_of_a_php_project_names_its_phpunit_and_that_an_audit_does_not_work_yet() {
+    let project = Project::priced();
+    let (code, out, err) = run(&project, &["check", "."]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("PHP: nothing. There is no composer.json"),
+        "{out}"
+    );
+    project.write("composer.json", "{}");
+    project.write("vendor/phpunit/phpunit/phpunit", "<?php\n");
+    project.write(
+        "vendor/composer/installed.json",
+        "{\"packages\": [{\"name\": \"phpunit/phpunit\", \"version\": \"12.5.51\"}]}",
+    );
+    let (code, out, err) = run(&project, &["check", "."]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("PHP: on, PHP 8."), "{out}");
+    let line = out.lines().rfind(|line| line.starts_with("PHP:")).unwrap();
+    assert!(
+        line.contains("does not support auditing PHP yet") && line.contains("phpunit 12.5.51"),
+        "{line}"
+    );
 }
 
 #[test]

@@ -57,7 +57,7 @@ What the key does not protect against:
 
 ## What this machine supports
 
-Each time Chaos starts, every command and once when `chaos mcp` starts, it checks which languages this machine can run. Python needs the first `python3` on your path to be 3.11 to 3.15: an older or a newer one counts as off. TypeScript and JavaScript need Node 22 or newer: the one that `node` in your own settings file names, else the first on your path outside any `node_modules`. Each is asked `--version` once, which takes well under a second, and nothing is kept for the next start, so a Node you install later is simply found.
+Each time Chaos starts, every command and once when `chaos mcp` starts, it checks which languages this machine can run. Python needs the first `python3` on your path to be 3.11 to 3.15: an older or a newer one counts as off. TypeScript and JavaScript need Node 22 or newer: the one that `node` in your own settings file names, else the first on your path outside any `node_modules`. PHP needs 8.3 to 8.6: the one that `php` in your own settings file names, else the first on your path outside any `vendor/bin`. That is only looked up, since Chaos [cannot audit PHP yet](#php). Each is asked `--version` once, which takes well under a second, and nothing is kept for the next start, so a Node you install later is simply found.
 
 ```text
 chaos check [<folder>] [--json]
@@ -498,7 +498,7 @@ A test can start a program or a worker thread that loads the changed file itself
 
 ### PHP
 
-Chaos cannot audit PHP yet. `chaos audit <file> --list` shows the changes that it would make to a `.php` file, and nothing else works: an audit stops with a message that says so, triage passes PHP files over, and `chaos check` does not look for PHP. The project folder is the nearest one with a `composer.json`, else as for Python. A file whose name ends in `Test.php` is a test file. The kinds of change have the same names as for Python and TypeScript:
+Chaos cannot audit PHP yet. `chaos audit <file> --list` shows the changes that it would make to a `.php` file, and nothing else works: an audit stops with a message that says so, and triage passes PHP files over. `chaos check` tells which PHP and, for a folder, which PHPUnit (12 or 13) it finds, or why it finds none. The project folder is the nearest one with a `composer.json`, else as for Python. A file whose name ends in `Test.php` is a test file. The kinds of change have the same names as for Python and TypeScript:
 
 | Kind | Change |
 |---|---|
@@ -591,12 +591,13 @@ The copy root is the project folder, or the git repository around it when git tr
 
 For TypeScript and JavaScript the copy gets its own `node_modules` folders. They hold a link to each installed package, so the packages are used where they are, and the packages of your own workspace are those of the copy. Own code in a `node_modules` folder, such as a fixture, is copied: what git tracks, or outside git what is in a `node_modules` without a `package.json` next to it. The caches `.cache`, `.vite`, `.vite-temp`, `.vitest`, `.vitest-cache` and `.experimental-vitest-cache` in it are left out, and so are the stores `.pnpm-store` and `.yarn/cache`. Outside git, a package of a workspace is copied with the whole workspace, as far as `allowed_folders` permits.
 
-Four settings cannot be set in a project, because a project must not decide what Chaos may copy or run. They go in `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`:
+Five settings cannot be set in a project, because a project must not decide what Chaos may copy or run. They go in `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`:
 
 ```toml
 allowed_folders = ["~/code"]
 allow_project_commands = false
 node = "~/.nvm/versions/node/v22.20.0/bin/node"
+php = "/usr/bin/php8.4"
 languages_off = []
 ```
 

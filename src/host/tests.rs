@@ -32,6 +32,7 @@ impl Machine {
         let link = dir.join(name);
         let script = match name {
             "node" => "fake_node.sh",
+            "php" => "fake_php.sh",
             _ => "fake_python.sh",
         };
         symlink(fixture(script), &link).unwrap();
@@ -43,6 +44,7 @@ impl Machine {
         Env {
             path: Some(self.base.join("bin").into_os_string()),
             node: None,
+            php: None,
             timeout: Duration::from_secs(5),
         }
     }
@@ -304,13 +306,13 @@ fn the_check_is_quick() {
 }
 
 #[test]
-fn json_lists_both_languages() {
+fn json_lists_every_language() {
     let machine = Machine::new();
     machine.program("bin", "python3", "Python 3.12.0\n");
     let host = check(&user(), &machine.env());
     let json = serde_json::to_value(host.report()).unwrap();
     let languages = json["languages"].as_array().unwrap();
-    assert_eq!(languages.len(), 2);
+    assert_eq!(languages.len(), 3);
     assert_eq!(languages[0]["language"], "python");
     assert_eq!(languages[0]["on"], true);
     assert_eq!(languages[0]["version"], "3.12.0");
@@ -318,6 +320,11 @@ fn json_lists_both_languages() {
     assert_eq!(languages[1]["on"], false);
     assert_eq!(languages[1]["off"], "missing");
     assert!(languages[1]["why"].as_str().unwrap().contains("Node 22"));
+    assert!(languages[1].get("note").is_none());
+    assert_eq!(languages[2]["language"], "php");
+    assert_eq!(languages[2]["off"], "missing");
+    let note = languages[2]["note"].as_str().unwrap();
+    assert!(note.contains("does not support auditing PHP yet"), "{note}");
 }
 
 #[test]
@@ -364,4 +371,81 @@ fn the_supported_versions_read_as_their_numbers() {
         format!("{}.{} to {}.{}", oldest.0, oldest.1, newest.0, newest.1)
     );
     assert_eq!(OLDEST_NODE_TEXT, OLDEST_NODE.to_string());
+    let (oldest, newest) = (PHP_OLDEST, PHP_NEWEST);
+    assert_eq!(
+        PHP_RANGE_TEXT,
+        format!("{}.{} to {}.{}", oldest.0, oldest.1, newest.0, newest.1)
+    );
+}
+
+fn php_found(answer: &str) -> LanguageCheck {
+    let machine = Machine::new();
+    machine.program("bin", "php", answer);
+    let host = check(&user(), &machine.env());
+    let starts = fs::read_to_string(machine.base.join("bin/php.starts")).unwrap();
+    assert!(starts.starts_with("-n --version|"), "{starts}");
+    assert_eq!(starts.lines().count(), 1, "{starts}");
+    of(&host, Language::Php).clone()
+}
+
+#[test]
+fn php_is_checked_like_the_others() {
+    let found = php_found("PHP 8.3.6 (cli) (built: Dec 17 2026 16:03:43) (NTS)\nCopyright\n");
+    assert_eq!((found.off, found.version.as_deref()), (None, Some("8.3.6")));
+    assert_eq!(php_found("PHP 8.6.0RC2 (cli)\n").off, None);
+
+    let old = php_found("PHP 8.2.30 (cli)\n");
+    assert!(matches!(old.off, Some(Off::TooOld { .. })), "{old:?}");
+    let new = php_found("PHP 8.7.0-dev (cli)\n");
+    assert!(matches!(new.off, Some(Off::TooNew { .. })), "{new:?}");
+    let odd = php_found("nothing here\n");
+    assert!(matches!(odd.off, Some(Off::Unreadable(_))), "{odd:?}");
+    for found in [old, new, odd] {
+        let why = found.why().unwrap();
+        assert!(why.contains("PHP 8.3 to 8.6"), "{why}");
+        assert!(why.contains("`php`"), "{why}");
+    }
+}
+
+#[test]
+fn a_machine_without_php_says_what_to_install() {
+    let machine = Machine::new();
+    let host = check(&user(), &machine.env());
+    let why = of(&host, Language::Php).why().unwrap();
+    assert!(why.contains("PHP was not found on your path"), "{why}");
+    assert!(why.contains("Install PHP 8.3 to 8.6"), "{why}");
+    let text = host.text();
+    assert!(text.contains("PHP: off. PHP was not found"), "{text}");
+    // No line says that an audit works.
+    let line = text.lines().find(|line| line.starts_with("PHP:")).unwrap();
+    assert!(line.contains("does not support auditing PHP yet"), "{line}");
+}
+
+#[test]
+fn the_php_setting_comes_before_the_path_and_the_language_can_be_off() {
+    let machine = Machine::new();
+    machine.program("bin", "php", "PHP 8.2.0 (cli)\n");
+    let chosen = machine.program("tools", "php", "PHP 8.4.1 (cli)\n");
+    let env = Env {
+        php: Some(chosen.clone()),
+        ..machine.env()
+    };
+    let found = check_php(&user(), &env);
+    assert_eq!((found.program, found.off), (Some(chosen), None));
+    let gone = Env {
+        php: Some(machine.base.join("nowhere/php")),
+        ..machine.env()
+    };
+    let why = check_php(&user(), &gone).why().unwrap();
+    assert!(
+        why.contains("nowhere/php") && why.contains("`php`"),
+        "{why}"
+    );
+    let user = UserSettings {
+        languages_off: vec![Language::Php],
+        ..user()
+    };
+    let found = check_php(&user, &env);
+    assert_eq!(found.off, Some(Off::Setting));
+    assert!(found.why().unwrap().contains("Take `php` out"));
 }

@@ -599,3 +599,25 @@ fn an_unknown_language_names_the_two_there_are() {
         );
     }
 }
+
+#[test]
+fn only_the_user_file_can_name_php() {
+    let message = error_of("php = \"tools/php\"\n");
+    assert!(
+        message.contains("`php` cannot be set in a project"),
+        "{message}"
+    );
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let file = user_file(
+        tmp.path(),
+        "php = \"~/bin/php\"\nlanguages_off = [\"php\"]\n",
+    );
+    let php = load_user_php_at(&file, Some(home)).unwrap();
+    assert_eq!(php, Some(home.join("bin/php")));
+    let user = load_user_settings_at(tmp.path(), &file, None).unwrap();
+    assert_eq!(user.languages_off, [Language::Php]);
+    let file = user_file(tmp.path(), "php = \"bin/php\"\n");
+    let message = load_user_php_at(&file, None).unwrap_err().to_string();
+    assert!(message.contains("`php` must be an absolute"), "{message}");
+}

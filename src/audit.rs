@@ -637,6 +637,9 @@ impl Job<'_> {
             reuse,
         } = self;
         let language = location.language;
+        if language == Language::Php {
+            return Err(SetupError::NoPhpAudit(location.file).into());
+        }
         let deadline = began + settings.time_limit;
         let project = blocking({
             let settings = settings.clone();
@@ -673,7 +676,7 @@ impl Job<'_> {
         }
 
         let runner = match language {
-            // `open_project` refuses PHP.
+            // `run` has refused PHP.
             Language::Python | Language::Php => None,
             Language::TypeScript => Some(runner_for(&project, &settings, notes).await?),
         };

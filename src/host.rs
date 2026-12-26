@@ -3,12 +3,14 @@
 //! and nothing of it is kept for the next start, so a Node installed later is simply found.
 //!
 //! This is the answer for the machine. Which interpreter an audit uses is still decided per
-//! project, in `project::open_project` and `typescript::runner`.
+//! project, in `project::open_project`, `typescript::runner` and `php::runner`.
 
-use crate::config::{UserSettings, load_settings, load_user_node, user_config_path};
+use crate::config::{UserSettings, load_settings, load_user_node, load_user_php, user_config_path};
+use crate::php::runner::{find_runner as find_phpunit, php_on_path};
 use crate::project::{
-    Language, PYTHON_NEWEST, PYTHON_OLDEST, PYTHON_OLDEST_TEXT, PYTHON_RANGE_TEXT, SetupError, ask,
-    language_off, locate_folder, open_project,
+    Language, PHP_NEWEST, PHP_OLDEST, PHP_RANGE_TEXT, PYTHON_NEWEST, PYTHON_OLDEST,
+    PYTHON_OLDEST_TEXT, PYTHON_RANGE_TEXT, SetupError, ask, language_off, locate_folder,
+    open_project,
 };
 use crate::typescript::runner::{
     OLDEST_NODE, OLDEST_NODE_TEXT, can_run, find_runner, node_on_path,
@@ -20,9 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// The languages that Chaos can run the tests of, which are the ones that are checked. PHP joins
-/// them when it can be audited.
-const CHECKED: [Language; 2] = [Language::Python, Language::TypeScript];
+/// Said next to what was found of PHP, until it can be audited.
+const PHP_NOTE: &str = "Chaos does not support auditing PHP yet. It can only show the changes that it would make, with `chaos audit <file> --list`.";
 
 /// What this machine can run, one entry per language. Empty when it was not checked.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -46,7 +47,7 @@ pub struct LanguageCheck {
 pub enum Off {
     /// `languages_off` in the user's own settings file.
     Setting,
-    /// No interpreter on the path, or none where the `node` setting points.
+    /// No interpreter on the path, or none where the `node` or `php` setting points.
     Missing,
     /// Newer than Chaos supports: `supports` names the versions it does.
     TooNew {
@@ -68,6 +69,8 @@ pub struct Env {
     pub path: Option<OsString>,
     /// `node` from the user's own settings file.
     pub node: Option<PathBuf>,
+    /// `php` from there.
+    pub php: Option<PathBuf>,
     /// For each `--version`.
     pub timeout: Duration,
 }
@@ -77,16 +80,22 @@ impl Env {
         Ok(Env {
             path: std::env::var_os("PATH"),
             node: load_user_node()?,
+            php: load_user_php()?,
             timeout: Duration::from_secs(5),
         })
     }
 }
 
 /// Checks each language: Python with the first `python3` on the path, TypeScript and
-/// JavaScript with the Node that Chaos would pick. Each is asked `--version` once.
+/// JavaScript with the Node that Chaos would pick, and PHP with the PHP that it would. Each is
+/// asked `--version` once.
 pub fn check(user: &UserSettings, env: &Env) -> HostCheck {
     HostCheck {
-        languages: vec![check_python(user, env), check_typescript(user, env)],
+        languages: vec![
+            check_python(user, env),
+            check_typescript(user, env),
+            check_php(user, env),
+        ],
     }
 }
 
@@ -124,6 +133,24 @@ fn check_typescript(user: &UserSettings, env: &Env) -> LanguageCheck {
     LanguageCheck::new(Language::TypeScript, user, program, version, problem)
 }
 
+fn check_php(user: &UserSettings, env: &Env) -> LanguageCheck {
+    let program = match &env.php {
+        Some(php) => Some(php.clone()),
+        None => php_on_path(env.path.as_deref(), &[]),
+    };
+    let (version, problem) = match &program {
+        None => (None, Some(Off::Missing)),
+        Some(php) if !can_run(php) => (None, Some(Off::Missing)),
+        Some(php) => {
+            let mut command = Command::new(php);
+            // Without the `php.ini`: an extension there can print something before the version.
+            command.args(["-n", "--version"]);
+            ask_version(&mut command, php, env.timeout, "PHP ", php_needs)
+        }
+    };
+    LanguageCheck::new(Language::Php, user, program, version, problem)
+}
+
 /// `3.12.0+` is 3.12: whatever follows the digits of a part is left out.
 fn python_needs(version: &str) -> Option<Option<Off>> {
     let found = major_minor(version)?;
@@ -133,6 +160,20 @@ fn python_needs(version: &str) -> Option<Option<Off>> {
         Some(Off::TooNew {
             found: version.to_string(),
             supports: PYTHON_RANGE_TEXT,
+        })
+    } else {
+        None
+    })
+}
+
+fn php_needs(version: &str) -> Option<Option<Off>> {
+    let found = major_minor(version)?;
+    Some(if found < PHP_OLDEST {
+        Some(too_old(version, PHP_RANGE_TEXT))
+    } else if found > PHP_NEWEST {
+        Some(Off::TooNew {
+            found: version.to_string(),
+            supports: PHP_RANGE_TEXT,
         })
     } else {
         None
@@ -273,8 +314,6 @@ impl Off {
                 "`languages_off` in your own settings file ({file}) turns it off. Take `{}` out of that list to turn it on.",
                 language.key()
             ),
-            // It is not checked, so nothing but the setting turns it off.
-            (_, Language::Php) => "Chaos does not support auditing PHP yet.".to_string(),
             (Off::Missing, Language::Python) => format!(
                 "no `python3` was found on your path. Install Python {PYTHON_RANGE_TEXT}. A project with an interpreter of its own (a .venv or venv folder, an active virtual environment, or `python` in chaos.toml) is still audited with that one. {LOOKS_AGAIN}"
             ),
@@ -287,6 +326,27 @@ impl Off {
                     "Node was not found on your path. Install Node {OLDEST_NODE_TEXT} or newer, or set `node` to its path in your own settings file ({file}). {LOOKS_AGAIN}"
                 ),
             },
+            (Off::Missing, Language::Php) => match program {
+                Some(php) => format!(
+                    "`php` in your own settings file ({file}) names {}, which is not a program that can run. Set `php` to the path of PHP {PHP_RANGE_TEXT}. {LOOKS_AGAIN}",
+                    php.display()
+                ),
+                None => format!(
+                    "PHP was not found on your path. Install PHP {PHP_RANGE_TEXT}, or set `php` to its path in your own settings file ({file}). {LOOKS_AGAIN}"
+                ),
+            },
+            (Off::TooNew { found, supports }, Language::Php) => format!(
+                "{} is PHP {found}, which is newer than Chaos supports: PHP {supports}. Put a supported `php` first on your path, or set `php` to its path in your own settings file ({file}). {LOOKS_AGAIN}",
+                shown(program)
+            ),
+            (Off::TooOld { found, .. }, Language::Php) => format!(
+                "{} is PHP {found}, and Chaos supports PHP {PHP_RANGE_TEXT}. Put a newer `php` first on your path, or set `php` to its path in your own settings file ({file}). {LOOKS_AGAIN}",
+                shown(program)
+            ),
+            (Off::Unreadable(detail), Language::Php) => format!(
+                "`{} --version` gave no version that Chaos can read ({detail}). Chaos supports PHP {PHP_RANGE_TEXT}, on your path or as `php` in your own settings file ({file}). {LOOKS_AGAIN}",
+                shown(program)
+            ),
             (Off::TooNew { found, supports }, Language::Python) => format!(
                 "{} is Python {found}, which is newer than Chaos supports: Python {supports}. Put a supported `python3` first on your path, or give the project an interpreter of its own (a .venv or venv folder, or `python` in chaos.toml). {LOOKS_AGAIN}",
                 shown(program)
@@ -357,7 +417,7 @@ impl HostCheck {
 /// What `chaos check` and the `check` tool answer.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct CheckReport {
-    /// Python, then TypeScript, which covers JavaScript too.
+    /// Python, then TypeScript, which covers JavaScript too, then PHP.
     pub languages: Vec<LanguageReport>,
     /// What an audit in the folder would use, when a folder was given.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -366,7 +426,7 @@ pub struct CheckReport {
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct LanguageReport {
-    /// `python` or `typescript`.
+    /// `python`, `typescript` or `php`.
     pub language: String,
     pub on: bool,
     /// The interpreter that was asked.
@@ -376,6 +436,9 @@ pub struct LanguageReport {
     pub off: Option<String>,
     /// Why it is off and what to do, when it is off.
     pub why: Option<String>,
+    /// What Chaos cannot do with the language yet, also when it is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl LanguageReport {
@@ -387,6 +450,7 @@ impl LanguageReport {
             version: check.version.clone(),
             off: check.off.as_ref().map(|off| off.key().to_string()),
             why: check.why(),
+            note: (check.language == Language::Php).then(|| PHP_NOTE.to_string()),
         }
     }
 }
@@ -401,14 +465,14 @@ pub struct FolderReport {
 /// What runs the tests of one language in the folder, or why nothing can.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct ToolReport {
-    /// `python` or `typescript`.
+    /// `python`, `typescript` or `php`.
     pub language: String,
     /// The folder of the project, where its tests run from.
     pub project: Option<String>,
-    /// `pytest`, `vitest` or `jest`.
+    /// `pytest`, `vitest`, `jest` or `phpunit`.
     pub runner: Option<String>,
     pub version: Option<String>,
-    /// The Python or the Node that runs the runner.
+    /// The Python, Node or PHP that runs the runner.
     pub interpreter: Option<String>,
     /// Why an audit there could not run, or that there is no project of this language.
     pub problem: Option<String>,
@@ -417,7 +481,7 @@ pub struct ToolReport {
 impl CheckReport {
     pub fn text(&self) -> String {
         let mut text = String::new();
-        for (report, language) in self.languages.iter().zip(CHECKED) {
+        for (report, language) in self.languages.iter().zip(Language::ALL) {
             let line = match (&report.why, &report.program, &report.version) {
                 (Some(why), _, _) => format!("{}: off. {}", language.name(), capital(why)),
                 (None, Some(program), Some(version)) => {
@@ -434,11 +498,15 @@ impl CheckReport {
                 (None, _, _) => format!("{}: not checked.", language.name()),
             };
             text.push_str(&line);
+            if let Some(note) = &report.note {
+                text.push(' ');
+                text.push_str(note);
+            }
             text.push('\n');
         }
         if let Some(folder) = &self.folder {
             text.push_str(&format!("\nAn audit in {} would use:\n", folder.path));
-            for (tool, language) in folder.tools.iter().zip(CHECKED) {
+            for (tool, language) in folder.tools.iter().zip(Language::ALL) {
                 let line = match tool {
                     ToolReport {
                         problem: Some(problem),
@@ -486,7 +554,7 @@ pub fn report(folder: Option<&Path>, user: &UserSettings) -> Result<CheckReport,
         }
         report.folder = Some(FolderReport {
             path: real.display().to_string(),
-            tools: CHECKED
+            tools: Language::ALL
                 .into_iter()
                 .map(|language| tool_in(&real, language, user))
                 .collect(),
@@ -512,8 +580,12 @@ fn tool_in(folder: &Path, language: Language, user: &UserSettings) -> ToolReport
     let location = match locate_folder(folder, language, user) {
         Ok(Some(location)) => location,
         Ok(None) => {
+            let name = match language {
+                Language::Php => "composer.json",
+                Language::Python | Language::TypeScript => "package.json",
+            };
             tool.problem = Some(format!(
-                "there is no package.json in {} or in a folder above it that Chaos may use.",
+                "there is no {name} in {} or in a folder above it that Chaos may use.",
                 folder.display()
             ));
             return tool;
@@ -540,12 +612,25 @@ fn tool_in(folder: &Path, language: Language, user: &UserSettings) -> ToolReport
                     runner.node,
                 ))
             }
-            // `open_project` refuses it.
-            Language::Php => Err(SetupError::NoPhpAudit(project.file)),
+            Language::Php => {
+                let runner = find_phpunit(&project, &settings)?;
+                let (major, minor, patch) = runner.phpunit_version;
+                Ok((
+                    "phpunit".to_string(),
+                    format!("{major}.{minor}.{patch}"),
+                    runner.php,
+                ))
+            }
         }
     });
     match found {
         Ok((runner, version, interpreter)) => {
+            if language == Language::Php {
+                tool.problem = Some(format!(
+                    "{PHP_NOTE} It found {runner} {version} and {}.",
+                    interpreter.display()
+                ));
+            }
             tool.runner = Some(runner);
             tool.version = Some(version);
             tool.interpreter = Some(interpreter.display().to_string());

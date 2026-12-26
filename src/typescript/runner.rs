@@ -411,8 +411,11 @@ pub(crate) fn is_package(json: &Value) -> bool {
 
 /// `None` when the folder has none.
 pub(crate) fn read_package_json(folder: &Path) -> Result<Option<Value>, SetupError> {
-    const CAP: u64 = 8 * 1024 * 1024;
-    let file = folder.join("package.json");
+    read_json(folder.join("package.json"), 8 * 1024 * 1024)
+}
+
+/// No more than `cap` bytes of `file` are read. `None` when there is none.
+pub(crate) fn read_json(file: PathBuf, cap: u64) -> Result<Option<Value>, SetupError> {
     let failed = |source| SetupError::ReadFile {
         file: file.clone(),
         source,
@@ -435,7 +438,7 @@ pub(crate) fn read_package_json(folder: &Path) -> Result<Option<Value>, SetupErr
         return Err(bad("this is not a regular file".to_string()));
     }
     let mut bytes = vec![];
-    opened.take(CAP).read_to_end(&mut bytes).map_err(failed)?;
+    opened.take(cap).read_to_end(&mut bytes).map_err(failed)?;
     let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     serde_json::from_slice(text)
         .map(Some)
@@ -499,7 +502,7 @@ impl Package {
 }
 
 /// Without `.` and `..`, by text alone, since the place need not exist.
-fn without_dots(path: &Path) -> PathBuf {
+pub(crate) fn without_dots(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -634,13 +637,17 @@ fn choose<'a>(
 /// the workspace or repository around it, which can be more than is copied. Any folder with
 /// the marks of a project counts, up to the home folder.
 fn project_folders(copy_root: &Path) -> Vec<PathBuf> {
-    const MARKS: [&str; 3] = [".git", "package.json", "pnpm-workspace.yaml"];
+    folders_around(copy_root, &[".git", "package.json", "pnpm-workspace.yaml"])
+}
+
+/// As `project_folders`, with the names that mark a folder of a project.
+pub(crate) fn folders_around(copy_root: &Path, marks: &[&str]) -> Vec<PathBuf> {
     let wide = WideFolders::of_this_process();
     let around = copy_root.ancestors().skip(1);
     let top = around
         .take_while(|folder| !wide.holds_more(folder))
         .filter(|folder| {
-            MARKS
+            marks
                 .iter()
                 .any(|m| folder.join(m).symlink_metadata().is_ok())
         })
@@ -717,7 +724,7 @@ fn is_of_packages(folder: &Path) -> bool {
 
 /// Whether the way to the file, as written and through every link, never enters one of the
 /// folders. What is in there could change where the way leads.
-fn stays_outside(file: &Path, folders: &[PathBuf]) -> bool {
+pub(crate) fn stays_outside(file: &Path, folders: &[PathBuf]) -> bool {
     let is_outside = |place: &Path| !folders.iter().any(|folder| place.starts_with(folder));
     let mut place = PathBuf::from("/");
     let mut parts: Vec<PathBuf> = parts_reversed(file);

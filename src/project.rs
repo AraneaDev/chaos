@@ -6,6 +6,7 @@ pub mod git;
 use crate::config::{Settings, UserSettings};
 use crate::host::Off;
 use crate::limits::stop_tree;
+use crate::php;
 use crate::typescript::workspace;
 use std::fs;
 use std::io::Read;
@@ -23,7 +24,7 @@ pub enum Language {
     Python,
     /// JavaScript too: it is read the same way.
     TypeScript,
-    /// Only `--list` knows it so far.
+    /// An audit refuses it so far, see `SetupError::NoPhpAudit`.
     Php,
 }
 
@@ -110,6 +111,16 @@ pub(crate) const PYTHON_RANGE_TEXT: &str = "3.11 to 3.15";
 /// Whether Chaos runs with this Python.
 pub(crate) fn python_supported(version: (u32, u32)) -> bool {
     (PYTHON_OLDEST..=PYTHON_NEWEST).contains(&version)
+}
+/// The PHPs that Chaos runs with, as for Python.
+pub(crate) const PHP_OLDEST: (u32, u32) = (8, 3);
+pub(crate) const PHP_NEWEST: (u32, u32) = (8, 6);
+pub(crate) const PHP_RANGE_TEXT: &str = "8.3 to 8.6";
+const SUPPORTED_PHP: &str = "Chaos supports PHP 8.3 to 8.6 and PHPUnit 12 and 13";
+
+/// Whether Chaos runs with this PHP.
+pub(crate) fn php_supported(version: (u32, u32)) -> bool {
+    (PHP_OLDEST..=PHP_NEWEST).contains(&version)
 }
 const SUPPORTED_RUNNERS: &str = "Chaos supports vitest 4 and 5, and jest 30";
 
@@ -236,6 +247,45 @@ pub enum SetupError {
     NoNode,
     #[error("{} is Node {found}, which is not supported. Chaos needs Node 22 or newer. Set `node` to the path of a newer one in your own settings file ({USER_FILE}).", .node.display())]
     UnsupportedNode { node: PathBuf, found: String },
+    #[error(
+        "PHP was not found on your path. Chaos does not use one from inside the project. Install PHP {PHP_RANGE_TEXT}, or set `php` to its path in your own settings file ({USER_FILE})."
+    )]
+    NoPhp,
+    #[error("{} is PHP {found}, which is not supported. {SUPPORTED_PHP}. Set `php` to the path of a supported one in your own settings file ({USER_FILE}).", .php.display())]
+    UnsupportedPhp { php: PathBuf, found: String },
+    #[error("There is no composer.json in {} or in a folder above it, up to {}. Chaos needs one to find PHPUnit.", .folder.display(), .top.display())]
+    NoComposerJson { folder: PathBuf, top: PathBuf },
+    #[error(
+        "PHPUnit is not installed for {}. Chaos looks in the vendor folder there and in the folders above it that have a composer.json, up to {}. Run `composer install` in the project first, or `composer require --dev phpunit/phpunit` when it does not ask for PHPUnit yet. {SUPPORTED_PHP}.",
+        .folder.display(), .top.display()
+    )]
+    NoPhpunit { folder: PathBuf, top: PathBuf },
+    #[error("PHPUnit for {} is installed in {}, which is not copied, because {why}. {fix}", .folder.display(), .found.display())]
+    PhpunitNotCopied {
+        folder: PathBuf,
+        found: PathBuf,
+        /// What follows "because", and what to do as a sentence.
+        why: String,
+        fix: String,
+    },
+    #[error("{} has PHPUnit {found}, which is not supported. {SUPPORTED_PHP}.", .folder.display())]
+    UnsupportedPhpunit { folder: PathBuf, found: String },
+    #[error("{} has PHPUnit {phpunit}, which needs PHP 8.4 or newer, and {} is PHP {found}. Set `php` to the path of a newer one in your own settings file ({USER_FILE}).", .folder.display(), .php.display())]
+    PhpTooOldForPhpunit {
+        folder: PathBuf,
+        phpunit: String,
+        php: PathBuf,
+        found: String,
+    },
+    #[error("{} has {name} installed, which Chaos does not support: its tests do not run with PHPUnit alone. {SUPPORTED_PHP}.", .folder.display())]
+    OtherPhpRunner { folder: PathBuf, name: &'static str },
+    #[error("The packages of {} are in {}, which leads to {}. That is outside {}, the folder that Chaos copies, and Composer would load the code of the original project from there. Install them in the project itself.", .folder.display(), .vendor.display(), .real.display(), .top.display())]
+    VendorOutside {
+        folder: PathBuf,
+        vendor: PathBuf,
+        real: PathBuf,
+        top: PathBuf,
+    },
     #[error("Cannot copy {} to the sandbox: {source}. If the tests do not need it, list it in `exclude` in chaos.toml.", .path.display())]
     CopyFailed {
         path: PathBuf,
@@ -269,12 +319,13 @@ pub struct Project {
     /// Everything below this folder is copied to the sandbox.
     pub copy_root: PathBuf,
     /// Where pytest runs from, inside `copy_root`. For TypeScript the folder with the nearest
-    /// `package.json`, and `Runner::package_root` is where the tests run from.
+    /// `package.json`, and for PHP with the nearest `composer.json`. The `Runner` of each says
+    /// where the tests run from.
     pub root: PathBuf,
     /// The real path of the file to audit.
     pub file: PathBuf,
     /// As found, links kept: a virtual environment's `bin/python` is a link. Empty for a
-    /// TypeScript project, and the versions below are zero.
+    /// TypeScript or PHP project, and the versions below are zero.
     pub python: PathBuf,
     pub python_version: (u8, u8),
     pub pytest_version: (u16, u16),
@@ -373,7 +424,7 @@ impl WideFolders {
     }
 
     /// As `why`, for the reasons that do not depend on who owns the folder.
-    fn why_shared(&self, folder: &Path) -> Option<&'static str> {
+    pub(crate) fn why_shared(&self, folder: &Path) -> Option<&'static str> {
         if folder.parent().is_none() {
             return Some("it is /");
         }
@@ -445,7 +496,7 @@ fn boundary_of<'a>(
 
 /// For `chaos check` of a folder: the project of `language` around it, as an audit of a file
 /// in that folder would find it, but only its own folder as the copy. `folder` is a real path.
-/// `None` for TypeScript without a `package.json`. Python needs no project file, so without
+/// `None` for TypeScript without a `package.json` and PHP without a `composer.json`. Python needs no project file, so without
 /// one the folder itself is the project.
 pub(crate) fn locate_folder(
     folder: &Path,
@@ -678,9 +729,9 @@ pub fn open_project_with(
     // one this audit would use. A project with an interpreter of its own (a `.venv`, an active
     // environment, `python` in chaos.toml) is audited with that one and stands or falls by
     // what `probe` finds in it, also when the `python3` on the path is missing or too old.
-    // Node never comes from the project, so for TypeScript it is the same one. The one case
-    // apart: `find_node` also passes over a Node inside the project, which the host check
-    // cannot know, so a Node there that is first on the path decides the check alone.
+    // Node and PHP never come from the project, so for those it is the same one. The one case
+    // apart: a Node or PHP inside the project is passed over too, which the host check cannot
+    // know, so one there that is first on the path decides the check alone.
     let off = |uses_the_checked_one: bool| match user.host.why_off(language) {
         Some(why) if uses_the_checked_one => Err(SetupError::LanguageOff {
             language,
@@ -696,12 +747,11 @@ pub fn open_project_with(
             let info = probe(&python, probe_timeout)?;
             (python, info)
         }
-        // `typescript::runner::find_runner` finds what runs these tests.
-        Language::TypeScript => {
+        // `find_runner` of `typescript::runner` and `php::runner` finds what runs these tests.
+        Language::TypeScript | Language::Php => {
             off(true)?;
             (PathBuf::new(), Probe::default())
         }
-        Language::Php => return Err(SetupError::NoPhpAudit(location.file)),
     };
     let mut notes = std::mem::take(&mut location.notes);
     if location.in_git && !nested_repositories_noted(&location, &mut notes) {
@@ -711,6 +761,9 @@ pub fn open_project_with(
     }
     if !location.in_git && location.language == Language::TypeScript {
         widen_to_workspace(&mut location, user, &mut notes);
+    }
+    if location.language == Language::Php {
+        widen_to_phpunit(&mut location, user, &mut notes)?;
     }
     Ok(Project {
         copy_root: location.copy_root,
@@ -742,6 +795,62 @@ fn widen_to_workspace(location: &mut Location, user: &UserSettings, notes: &mut 
         ));
         location.copy_root = wider.to_path_buf();
     }
+}
+
+/// The tests of a package can run with the PHPUnit of a folder above it. Outside git that folder
+/// is not in the copy yet. No folder comes in that is not allowed, or that is too wide.
+fn widen_to_phpunit(
+    location: &mut Location,
+    user: &UserSettings,
+    notes: &mut Vec<String>,
+) -> Result<(), SetupError> {
+    if php::runner::has_phpunit(&location.file, &location.copy_root) {
+        return Ok(());
+    }
+    let allowed = allowed_folders(user);
+    let boundary = widest_around(&allowed, &location.root);
+    // `php::runner::find_runner` says that there is none.
+    let Some(found) = php::runner::phpunit_above(&location.copy_root, boundary) else {
+        return Ok(());
+    };
+    let in_project =
+        "Install PHPUnit in the project itself, with `composer require --dev phpunit/phpunit`.";
+    let (why, fix) = if let Some(why) = WideFolders::of_this_process().why(&found) {
+        (
+            format!("Chaos never copies that folder: {why}"),
+            in_project.to_string(),
+        )
+    } else if location.in_git {
+        (
+            format!(
+                "Chaos copies nothing outside the git repository of the file, {}",
+                location.copy_root.display()
+            ),
+            in_project.to_string(),
+        )
+    } else if boundary.is_none_or(|boundary| !found.starts_with(boundary)) {
+        (
+            "Chaos may not use that folder".to_string(),
+            format!(
+                "Add {} to allowed_folders in your own settings file ({USER_FILE}).",
+                found.display()
+            ),
+        )
+    } else {
+        notes.push(format!(
+            "{} is copied, because the PHPUnit that {} uses is installed there.",
+            found.display(),
+            location.root.display()
+        ));
+        location.copy_root = found;
+        return Ok(());
+    };
+    Err(SetupError::PhpunitNotCopied {
+        folder: location.root.clone(),
+        found,
+        why,
+        fix,
+    })
 }
 
 /// Names the untracked nested repositories below the copy root in the notes. False when

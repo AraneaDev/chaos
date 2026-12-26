@@ -74,10 +74,11 @@ pub struct UserSettings {
 
 /// Keys that only the user's own settings file may hold. A project that could set them
 /// would decide for itself what Chaos is allowed to copy and run.
-const USER_ONLY_KEYS: [&str; 4] = [
+const USER_ONLY_KEYS: [&str; 5] = [
     "allowed_folders",
     "allow_project_commands",
     "node",
+    "php",
     "languages_off",
 ];
 
@@ -103,6 +104,7 @@ struct RawUserSettings {
     allowed_folders: Option<Vec<String>>,
     allow_project_commands: Option<bool>,
     node: Option<String>,
+    php: Option<String>,
     languages_off: Option<Vec<String>>,
 }
 
@@ -354,13 +356,36 @@ pub(crate) fn load_user_node() -> Result<Option<PathBuf>, SetupError> {
     }
 }
 
+/// The PHP that the user's own settings file names.
+pub(crate) fn load_user_php() -> Result<Option<PathBuf>, SetupError> {
+    let home = home_folder().or_else(passwd_home);
+    match user_config_path() {
+        Some(file) => load_user_php_at(&file, home.as_deref()),
+        None => Ok(None),
+    }
+}
+
 /// As `load_user_node`, with the file and the home folder given.
 fn load_user_node_at(file: &Path, home: Option<&Path>) -> Result<Option<PathBuf>, SetupError> {
+    load_user_program_at(file, home, "node", |raw| raw.node)
+}
+
+/// As `load_user_php`, with the file and the home folder given.
+fn load_user_php_at(file: &Path, home: Option<&Path>) -> Result<Option<PathBuf>, SetupError> {
+    load_user_program_at(file, home, "php", |raw| raw.php)
+}
+
+fn load_user_program_at(
+    file: &Path,
+    home: Option<&Path>,
+    key: &'static str,
+    entry: impl FnOnce(RawUserSettings) -> Option<String>,
+) -> Result<Option<PathBuf>, SetupError> {
     let Some(text) = read_optional(file, None)? else {
         return Ok(None);
     };
     let raw: RawUserSettings = toml::from_str(&text).map_err(|e| bad_file(file, &e))?;
-    let Some(entry) = raw.node else {
+    let Some(entry) = entry(raw) else {
         return Ok(None);
     };
     let path = match (entry.strip_prefix("~/"), home) {
@@ -369,7 +394,7 @@ fn load_user_node_at(file: &Path, home: Option<&Path>) -> Result<Option<PathBuf>
     };
     if !path.is_absolute() {
         let allowed = format!("an absolute path, or one that starts with ~/ (got `{entry}`)");
-        return Err(invalid(file, "node", allowed));
+        return Err(invalid(file, key, allowed));
     }
     Ok(Some(path))
 }
@@ -435,13 +460,13 @@ fn load_user_settings_with(
     })
 }
 
-/// `python` and `typescript`, which covers JavaScript too.
+/// `python`, `typescript`, which covers JavaScript too, and `php`.
 fn languages_of(file: &Path, names: Vec<String>) -> Result<Vec<Language>, SetupError> {
     let mut languages = vec![];
     for name in names {
         let Some(language) = Language::ALL.into_iter().find(|l| l.key() == name) else {
             let allowed = format!(
-                "a list of `python` and `typescript`, which covers JavaScript too (got `{name}`)"
+                "a list of `python`, `typescript`, which covers JavaScript too, and `php` (got `{name}`)"
             );
             return Err(invalid(file, "languages_off", allowed));
         };

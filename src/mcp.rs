@@ -66,7 +66,7 @@ pub enum ServeError {
     Start(String),
 }
 
-const CHECK_DESCRIPTION: &str = "Use this when an audit is refused because a language is off, or before the first audit on a machine: it tells which languages this machine can run, Python with the first python3 on the path and TypeScript or JavaScript with Node, each with its version and path, or why it is off and what to install or change. Chaos supports Python 3.11 to 3.15 and Node 22 or newer. The machine is checked when the server starts, so restart the server after installing one. With \"folder\" it also tells what an audit of a file in that folder would use: pytest and its interpreter, or vitest or jest and its Node, or why an audit there cannot run. That asks the project's interpreter for its versions and runs no tests.";
+const CHECK_DESCRIPTION: &str = "Use this when an audit is refused because a language is off, or before the first audit on a machine: it tells which languages this machine can run, Python with the first python3 on the path and TypeScript or JavaScript with Node, each with its version and path, or why it is off and what to install or change. Chaos supports Python 3.11 to 3.15 and Node 22 or newer. PHP is looked up too, but Chaos cannot audit it yet. The machine is checked when the server starts, so restart the server after installing one. With \"folder\" it also tells what an audit of a file in that folder would use: pytest and its interpreter, or vitest or jest and its Node, or why an audit there cannot run. That asks the project's interpreter for its versions and runs no tests.";
 
 /// What a client may send to the `check` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
