@@ -623,7 +623,7 @@ impl Handle {
 /// comes when the thread that started it ends; that is a thread of the runtime, which
 /// lives as long as Chaos does.
 #[cfg(target_os = "linux")]
-fn end_with_parent(command: &mut Command) {
+pub(crate) fn end_with_parent(command: &mut Command) {
     let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
     // SAFETY: between fork and exec the closure only makes the async-signal-safe calls
     // prctl and getppid, and allocates nothing.
@@ -642,7 +642,7 @@ fn end_with_parent(command: &mut Command) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn end_with_parent(_command: &mut Command) {}
+pub(crate) fn end_with_parent(_command: &mut Command) {}
 
 impl Pytest {
     fn start(mut command: Command, folder: &Path) -> io::Result<Pytest> {

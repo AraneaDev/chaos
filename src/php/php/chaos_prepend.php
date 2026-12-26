@@ -1,0 +1,45 @@
+<?php
+
+declare(strict_types=1);
+
+// PHP runs this before PHPUnit, as `auto_prepend_file`. Whatever the project does to the
+// environment later, the helper has read it by then. PHPUnit also gives this setting to a process
+// that it starts for one test.
+//
+// Nothing here may leave a variable behind, and all of it has to work before any autoloader.
+
+require_once __DIR__ . '/chaos_runtime.php';
+
+(static function (): void {
+    // `--extension` wants a class that is there. What it needs is loaded from PHPUnit itself, which
+    // does not load it again.
+    $phpunit = dirname($_SERVER['SCRIPT_FILENAME'] ?? '');
+    $needed = ["{$phpunit}/src/Runner/Extension/Extension.php", "{$phpunit}/src/Event/Tracer.php"];
+    if (basename($_SERVER['SCRIPT_FILENAME'] ?? '') === 'phpunit' && is_file($needed[0])) {
+        foreach ($needed as $file) {
+            require_once $file;
+        }
+        require_once __DIR__ . '/chaos_extension.php';
+    }
+})();
+
+// The setting takes the place of one in the user's own settings files, so that file runs here, and
+// outside of a function, as PHP would do it.
+require_once (static function (): string {
+    $more = explode(',', (string) php_ini_scanned_files());
+    $own = null;
+    foreach ([(string) php_ini_loaded_file(), ...array_map(trim(...), $more)] as $file) {
+        $sections = $file === '' ? false : @parse_ini_file($file, true);
+        foreach ($sections ?: [] as $name => $section) {
+            // These two are only for a web server.
+            if (is_array($section) && preg_match('/^(PATH|HOST)\s*=/i', (string) $name) !== 1) {
+                $own = $section['auto_prepend_file'] ?? $own;
+            } elseif ($name === 'auto_prepend_file') {
+                $own = $section;
+            }
+        }
+    }
+    error_clear_last();
+
+    return is_string($own) && !in_array($own, ['', 'none'], true) ? $own : __DIR__ . '/chaos_runtime.php';
+})();

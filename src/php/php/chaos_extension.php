@@ -1,0 +1,391 @@
+<?php
+
+declare(strict_types=1);
+
+use PHPUnit\Event\Code\Test;
+use PHPUnit\Event\Code\TestMethod;
+use PHPUnit\Event\Event;
+use PHPUnit\Event\Test as Tests;
+use PHPUnit\Event\TestRunner;
+use PHPUnit\Event\TestSuite;
+use PHPUnit\Event\Tracer\Tracer;
+use PHPUnit\Runner\Extension\Extension;
+use PHPUnit\Runner\Extension\Facade;
+use PHPUnit\Runner\Extension\ParameterCollection;
+use PHPUnit\TestRunner\IssueFilter;
+use PHPUnit\TextUI\Configuration\Configuration;
+use PHPUnit\TextUI\FailurePolicy;
+
+/**
+ * Tells Chaos which tests run and how they end, beside the extensions of the project.
+ *
+ * A test has passed when PHPUnit, with the settings of the project, does not end with an error
+ * because of it. A risky test or a warning is up to those settings.
+ */
+final class ChaosExtension implements Extension, Tracer
+{
+    /** What to do for each event. The others do not matter, and some only exist in PHPUnit 13. */
+    private const array EVENTS = [
+        TestRunner\ExecutionStarted::class => 'executionStarted',
+        TestRunner\ExecutionAborted::class => 'executionAborted',
+        TestRunner\ExecutionFinished::class => 'executionFinished',
+        TestRunner\ChildProcessStarted::class => 'childStarted',
+        TestRunner\WarningTriggered::class => 'runnerWarned',
+        PHPUnit\Event\Application\Finished::class => 'applicationFinished',
+        TestSuite\Started::class => 'suiteStarted',
+        TestSuite\Skipped::class => 'suiteSkipped',
+        TestSuite\Finished::class => 'suiteFinished',
+        Tests\BeforeFirstTestMethodErrored::class => 'beforeClassFailed',
+        Tests\BeforeFirstTestMethodFailed::class => 'beforeClassFailed',
+        Tests\AfterLastTestMethodErrored::class => 'afterClassFailed',
+        Tests\AfterLastTestMethodFailed::class => 'afterClassFailed',
+        Tests\PreparationStarted::class => 'testStarted',
+        Tests\Finished::class => 'testFinished',
+        Tests\Errored::class => 'testFailed',
+        Tests\Failed::class => 'testFailed',
+        Tests\Skipped::class => 'testSkipped',
+        Tests\MarkedIncomplete::class => 'testIncomplete',
+        Tests\ConsideredRisky::class => 'testRisky',
+        Tests\ErrorTriggered::class => 'issue',
+        Tests\WarningTriggered::class => 'issue',
+        Tests\PhpWarningTriggered::class => 'issue',
+        Tests\NoticeTriggered::class => 'issue',
+        Tests\PhpNoticeTriggered::class => 'issue',
+        Tests\DeprecationTriggered::class => 'issue',
+        Tests\PhpDeprecationTriggered::class => 'issue',
+        Tests\PhpunitErrorTriggered::class => 'phpunitIssue',
+        Tests\PhpunitWarningTriggered::class => 'phpunitIssue',
+        Tests\PhpunitNoticeTriggered::class => 'phpunitIssue',
+        Tests\PhpunitDeprecationTriggered::class => 'phpunitIssue',
+    ];
+
+    private const array KINDS = [
+        Tests\ErrorTriggered::class => 'error',
+        Tests\WarningTriggered::class => 'warning',
+        Tests\PhpWarningTriggered::class => 'warning',
+        Tests\NoticeTriggered::class => 'notice',
+        Tests\PhpNoticeTriggered::class => 'notice',
+        Tests\DeprecationTriggered::class => 'deprecation',
+        Tests\PhpDeprecationTriggered::class => 'deprecation',
+        Tests\PhpunitErrorTriggered::class => 'error',
+        Tests\PhpunitWarningTriggered::class => 'phpunit_warning',
+        Tests\PhpunitNoticeTriggered::class => 'phpunit_notice',
+        Tests\PhpunitDeprecationTriggered::class => 'phpunit_deprecation',
+    ];
+
+    /** The settings that say what a run fails on. The first three are not for PHPUnit 12. */
+    private const array SETTINGS = [
+        'self_deprecation' => 'SelfDeprecation',
+        'direct_deprecation' => 'DirectDeprecation',
+        'indirect_deprecation' => 'IndirectDeprecation',
+        'deprecation' => 'Deprecation',
+        'phpunit_deprecation' => 'PhpunitDeprecation',
+        'notice' => 'Notice',
+        'phpunit_notice' => 'PhpunitNotice',
+        'warning' => 'Warning',
+        'phpunit_warning' => 'PhpunitWarning',
+        'risky' => 'Risky',
+        'incomplete' => 'Incomplete',
+        'skipped' => 'Skipped',
+    ];
+
+    /** The most of a message that is written down. */
+    private const int LONGEST = 4000;
+
+    /** A test can fork, and what it forks runs all of this too. */
+    private int $process = 0;
+
+    private ?IssueFilter $filter = null;
+
+    /** @var array<string, bool> */
+    private array $failsOn = ['error' => true];
+
+    /** The test that runs. */
+    private ?string $test = null;
+
+    private int $began = 0;
+
+    /** When PHPUnit started a process for the next test. It tells of that test afterwards. */
+    private ?int $childBegan = null;
+
+    private bool $passed = true;
+
+    private bool $skipped = false;
+
+    /** @var array<string, true> */
+    private array $issues = [];
+
+    private string $message = '';
+
+    public function bootstrap(Configuration $configuration, Facade $facade, ParameterCollection $parameters): void
+    {
+        $this->process = getmypid();
+        $this->filter = new IssueFilter($configuration->source());
+        foreach (self::SETTINGS as $kind => $setting) {
+            $this->failsOn[$kind] = self::isSet($configuration, $setting);
+        }
+        $facade->registerTracer($this);
+        ChaosRuntime::event(['event' => 'ready', 'fails_on' => array_keys(array_filter($this->failsOn))]);
+    }
+
+    public function trace(Event $event): void
+    {
+        $method = self::EVENTS[$event::class] ?? null;
+        if ($method !== null && getmypid() === $this->process) {
+            $this->{$method}($event);
+        }
+    }
+
+    private static function isSet(Configuration $configuration, string $setting): bool
+    {
+        // PHPUnit 13 works it out there. Older ones do it as below, with fewer settings.
+        if (class_exists(FailurePolicy::class) && method_exists(FailurePolicy::class, "failOn{$setting}")) {
+            return FailurePolicy::from($configuration)->{"failOn{$setting}"}();
+        }
+        $says = static fn (string $method): bool =>
+            method_exists($configuration, $method) && $configuration->{$method}();
+
+        return ($says('failOnAllIssues') || $says("failOn{$setting}")) && !$says("doNotFailOn{$setting}");
+    }
+
+    private function executionStarted(TestRunner\ExecutionStarted $event): void
+    {
+        ChaosRuntime::event(['event' => 'started']);
+        ChaosRuntime::turn();
+    }
+
+    private function executionAborted(TestRunner\ExecutionAborted $event): void
+    {
+        ChaosRuntime::event(['event' => 'aborted']);
+    }
+
+    private function executionFinished(TestRunner\ExecutionFinished $event): void
+    {
+        $this->close();
+        // This file is in the folder beside the copy of the project.
+        $own = dirname(__DIR__) . '/';
+        $isOutside = static fn (string $file): bool => !str_starts_with($file, $own);
+        $outside = array_values(array_filter(get_included_files(), $isOutside));
+        ChaosRuntime::event(['event' => 'outside', 'files' => $outside]);
+    }
+
+    private function applicationFinished(PHPUnit\Event\Application\Finished $event): void
+    {
+        ChaosRuntime::event(['event' => 'finished', 'code' => $event->shellExitCode()]);
+    }
+
+    private function childStarted(TestRunner\ChildProcessStarted $event): void
+    {
+        // For a test of a class nothing was told yet, so what is open is one before it.
+        if ($this->test === null || str_contains($this->test, '::')) {
+            $this->close();
+            $this->childBegan = hrtime(true);
+            ChaosRuntime::event(['event' => 'child']);
+        }
+    }
+
+    private function runnerWarned(TestRunner\WarningTriggered $event): void
+    {
+        if ($this->failsOn['phpunit_warning']) {
+            $this->problem('PHPUnit', $event->message());
+        }
+    }
+
+    private function suiteStarted(TestSuite\Started $event): void
+    {
+        if ($event->testSuite()->isForTestClass()) {
+            $this->close();
+            ChaosRuntime::event(['event' => 'class', 'name' => $event->testSuite()->name()]);
+            ChaosRuntime::turn();
+        }
+    }
+
+    private function suiteSkipped(TestSuite\Skipped $event): void
+    {
+        $this->close();
+        if ($this->failsOn['skipped']) {
+            $this->problem($event->testSuite()->name(), 'skipped: ' . $event->message());
+        }
+    }
+
+    private function suiteFinished(TestSuite\Finished $event): void
+    {
+        if ($event->testSuite()->isForTestClass()) {
+            $this->close();
+            ChaosRuntime::event(['event' => 'class_end']);
+            ChaosRuntime::turn();
+        }
+    }
+
+    private function beforeClassFailed(
+        Tests\BeforeFirstTestMethodErrored|Tests\BeforeFirstTestMethodFailed $event,
+    ): void {
+        $this->close();
+        $this->problem($event->testClassName(), $event->throwable()->asString());
+    }
+
+    private function afterClassFailed(
+        Tests\AfterLastTestMethodErrored|Tests\AfterLastTestMethodFailed $event,
+    ): void {
+        $this->close();
+        $this->problem($event->testClassName(), $event->throwable()->asString());
+    }
+
+    private function testStarted(Tests\PreparationStarted $event): void
+    {
+        $this->open($event->test());
+    }
+
+    private function testFinished(Tests\Finished $event): void
+    {
+        $this->open($event->test());
+        $this->close();
+    }
+
+    private function testFailed(Tests\Errored|Tests\Failed $event): void
+    {
+        $this->open($event->test());
+        $this->failed($event->throwable()->asString());
+    }
+
+    private function testSkipped(Tests\Skipped $event): void
+    {
+        $this->skippedWith($event->test(), 'skipped', $event->message());
+    }
+
+    private function testIncomplete(Tests\MarkedIncomplete $event): void
+    {
+        $this->skippedWith($event->test(), 'incomplete', $event->throwable()->message());
+    }
+
+    private function testRisky(Tests\ConsideredRisky $event): void
+    {
+        $this->open($event->test());
+        $this->has('risky', $event->message());
+    }
+
+    /** What PHP or the project tells while a test runs, as far as the settings of the project count it. */
+    private function issue(Event $event): void
+    {
+        if (!$this->filter->shouldBeProcessed($event)) {
+            return;
+        }
+        $kind = self::KINDS[$event::class];
+        if ($kind !== 'error' && $event->ignoredByBaseline()) {
+            return;
+        }
+        $fails = $this->failsOn[$kind];
+        if ($kind === 'deprecation' && method_exists(FailurePolicy::class, 'failOnSelfDeprecation')) {
+            $trigger = $event->trigger();
+            $fails = match (true) {
+                $trigger->isSelf() => $this->failsOn['self_deprecation'],
+                $trigger->isDirect() => $this->failsOn['direct_deprecation'],
+                $trigger->isIndirect() => $this->failsOn['indirect_deprecation'],
+                default => $this->failsOn['deprecation'],
+            };
+        }
+        $this->has($kind, "{$event->message()} in {$event->file()}:{$event->line()}", $fails);
+    }
+
+    private function phpunitIssue(
+        Tests\PhpunitErrorTriggered
+        |Tests\PhpunitWarningTriggered
+        |Tests\PhpunitNoticeTriggered
+        |Tests\PhpunitDeprecationTriggered $event,
+    ): void {
+        if (method_exists($event, 'ignoredByTest') && $event->ignoredByTest()) {
+            return;
+        }
+        $kind = self::KINDS[$event::class];
+        if ($this->test === self::id($event->test())) {
+            $this->has($kind, $event->message());
+        } elseif ($this->failsOn[$kind]) {
+            // Such as a data provider that fails: there is no test to run then.
+            $this->problem(self::id($event->test()), $event->message());
+        }
+    }
+
+    /** PHPUnit 13 can try a test again that fails, which is still the same test. */
+    private static function id(Test $test): string
+    {
+        $isAgain = method_exists($test, 'attempt') && $test->attempt() > 1;
+        $end = $isAgain ? " (attempt {$test->attempt()} of {$test->maxAttempts()})" : '';
+
+        return substr($test->id(), 0, strlen($test->id()) - strlen($end));
+    }
+
+    private function open(Test $test): void
+    {
+        $id = self::id($test);
+        if ($this->test === $id) {
+            return;
+        }
+        $this->close();
+        $this->test = $id;
+        $this->began = $this->childBegan ?? hrtime(true);
+        $this->childBegan = null;
+        $this->passed = true;
+        $this->skipped = false;
+        $this->issues = [];
+        $this->message = '';
+        $told = ['event' => 'test', 'id' => $this->test, 'file' => $test->file()];
+        if ($test instanceof TestMethod) {
+            $told['method'] = "{$test->className()}::{$test->methodName()}";
+            // A method can come from a class in another file, and PHPUnit wants that of the test.
+            if (class_exists($test->className(), false)) {
+                $told['file'] = (string) (new ReflectionClass($test->className()))->getFileName();
+            }
+        }
+        ChaosRuntime::event($told);
+        ChaosRuntime::turn();
+    }
+
+    private function close(): void
+    {
+        if ($this->test === null) {
+            return;
+        }
+        $this->test = null;
+        ChaosRuntime::event([
+            'event' => 'test_end',
+            'passed' => $this->passed,
+            'skipped' => $this->skipped,
+            'issues' => array_keys($this->issues),
+            'message' => $this->message,
+            'millis' => intdiv(hrtime(true) - $this->began, 1_000_000),
+        ]);
+        ChaosRuntime::turn();
+    }
+
+    private function skippedWith(Test $test, string $kind, string $message): void
+    {
+        $this->open($test);
+        $this->skipped = true;
+        $this->has($kind, $message);
+    }
+
+    private function has(string $kind, string $message, ?bool $fails = null): void
+    {
+        $this->issues[$kind] = true;
+        if ($fails ?? $this->failsOn[$kind]) {
+            $this->failed("{$kind}: {$message}");
+        }
+    }
+
+    private function failed(string $message): void
+    {
+        $this->passed = false;
+        if ($this->message === '') {
+            $this->message = substr($message, 0, self::LONGEST);
+        }
+    }
+
+    private function problem(string $place, string $message): void
+    {
+        ChaosRuntime::event([
+            'event' => 'problem',
+            'place' => $place,
+            'message' => substr($message, 0, self::LONGEST),
+        ]);
+    }
+}

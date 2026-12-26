@@ -1,0 +1,533 @@
+//! One PHPUnit process: how it is started, what it tells and how it ended.
+//!
+//! PHP starts fast, so every run has a process of its own, and its mutant is on from the first
+//! line of the project's bootstrap file. `php/chaos_prepend.php` runs before PHPUnit and loads the
+//! helper and an extension, which write down what happens. The settings of the project stay as
+//! they are, but for logs, coverage and the cache of results, which nobody reads in the copy.
+
+mod events;
+mod process;
+
+pub use events::{Problem, TestResult, Unfinished};
+
+use crate::limits::Starved;
+use crate::php::instrument::RUNTIME;
+use crate::php::runner::Runner;
+use crate::python::session::{self, Signal, put_file, still_running};
+use crate::sandbox::{Runtime, Sandbox};
+use events::Events;
+use process::Phpunit;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+const HELPER: &str = "chaos_runtime.php";
+const PREPEND: &str = "chaos_prepend.php";
+const FILES: [(&str, &str); 3] = [
+    (HELPER, RUNTIME),
+    (PREPEND, include_str!("php/chaos_prepend.php")),
+    (
+        "chaos_extension.php",
+        include_str!("php/chaos_extension.php"),
+    ),
+];
+/// The class in `chaos_extension.php`.
+const EXTENSION: &str = "ChaosExtension";
+/// The file in the folder of a run that `chaos_runtime.php` writes to and looks for.
+const EVENTS: &str = "events";
+/// How often to look whether others keep the run from going on.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
+/// The most bytes in a pattern for `--filter`. PHP refuses one that takes more than 64 KB when it
+/// is compiled, which is up to three times its length, and PHPUnit then runs no test at all without
+/// a word about the pattern.
+const LONGEST_FILTER: usize = 20_000;
+
+/// Several sessions can share one sandbox, and need different folders.
+static NEXT_RUN: AtomicU32 = AtomicU32::new(1);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Job {
+    /// The mutant that is on, `None` for none.
+    pub mutant: Option<u32>,
+    /// The test files, as paths in the original project or relative to `Runner::root`. Without
+    /// any, PHPUnit runs what the config of the project names.
+    pub files: Vec<PathBuf>,
+    /// Only these, as `TestResult::method` has them, with all their data sets. `fits` tells whether
+    /// there are too many for one run. With this PHPUnit passes over every `.phpt` file.
+    pub methods: Option<Vec<String>>,
+    /// Stop at the first failure. A test that only fails by a setting of the project, such as a
+    /// risky one, stops the run when the session knows these settings: from a run before this one,
+    /// or from `Session::know`.
+    pub stop_on_defect: bool,
+}
+
+/// How a run ended, and all that is known about it by then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobEnd {
+    pub end: End,
+    /// Those that have ended, in the order in which they ran.
+    pub tests: Vec<TestResult>,
+    /// What was running when the process ended before PHPUnit was done. `None` when it did not get
+    /// as far as the first test.
+    pub unfinished: Option<Unfinished>,
+    /// Failures that are not of one test.
+    pub problems: Vec<Problem>,
+    /// The mutants reached before the first test, such as by a data provider or the top of a file,
+    /// and those reached later where no test or class can be named.
+    pub loading: Vec<u32>,
+    /// The tokens of the changed files that were loaded. Without the one of the audited file that
+    /// file never ran, and no mutant in it can have survived.
+    pub tokens: Vec<String>,
+    /// Files that PHPUnit has loaded from outside of the sandbox. The original of the audited file
+    /// is in here when a link leads back to it. Empty when PHPUnit did not come to the end of the
+    /// tests. A process that a test started does not tell this.
+    pub outside: Vec<PathBuf>,
+    /// A process loaded the audited file and could not tell which mutant was on, or what it had to
+    /// tell was lost.
+    pub lost_process: bool,
+    /// The mutants that such a process reached, which are not measured by this run. They are also
+    /// with the test that ran.
+    pub lost: Vec<u32>,
+    /// PHPUnit has left tests out: it stopped at a failure or, by a setting of the project, at
+    /// something else. When nothing has failed, this run tells nothing about a mutant.
+    pub stopped_early: bool,
+    /// What makes a run fail in this project, for `Session::know`.
+    pub fails_on: Vec<String>,
+    /// The end of what PHPUnit and the tests have printed. It can have secrets of the project in
+    /// it, so it is never written to a file.
+    pub output: String,
+    /// How long other programs kept the run waiting, which was added to its limit.
+    pub starved: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    /// PHPUnit came to its end, with this exit code. It is 0 when PHPUnit accepts the run.
+    Finished { code: i32 },
+    /// The process ended before that, by `exit`, a fatal error or a signal, or because PHPUnit
+    /// could not load the project. Also when it ended in another way than PHPUnit had told.
+    Died { status: String },
+    /// It took longer than its limit.
+    TimedOut,
+    /// It was cancelled.
+    Stopped,
+    /// The run says nothing about the tests: it could not be done.
+    Failed { reason: String },
+}
+
+impl JobEnd {
+    fn of(end: End) -> JobEnd {
+        JobEnd {
+            end,
+            tests: Vec::new(),
+            unfinished: None,
+            problems: Vec::new(),
+            loading: Vec::new(),
+            tokens: Vec::new(),
+            outside: Vec::new(),
+            lost_process: false,
+            lost: Vec::new(),
+            stopped_early: false,
+            fails_on: Vec::new(),
+            output: String::new(),
+            starved: Duration::ZERO,
+        }
+    }
+
+    /// Whether something has failed by which PHPUnit would not accept the run. Also true for a run
+    /// that ended before it was done, when something had failed by then.
+    pub fn has_failed(&self) -> bool {
+        self.tests.iter().any(|test| !test.passed)
+            || !self.problems.is_empty()
+            || matches!(self.end, End::Finished { code } if code != 0)
+    }
+
+    /// Every mutant that was reached, wherever that was.
+    pub fn reached(&self) -> BTreeSet<u32> {
+        let tests = self.tests.iter().flat_map(|test| &test.reached);
+        let unfinished = self.unfinished.iter().flat_map(|test| &test.reached);
+        let all = tests.chain(unfinished).chain(&self.loading);
+        all.copied().collect()
+    }
+
+    /// The signal that ended the process, when it was one that Chaos did not send.
+    pub fn signal(&self) -> Option<Signal> {
+        match &self.end {
+            End::Died { status } => session::signal_of(status),
+            _ => None,
+        }
+    }
+}
+
+/// Where the changed file finds the helper, for `instrument`. A run puts it there.
+pub fn runtime_path(sandbox: &Sandbox) -> io::Result<PathBuf> {
+    Ok(sandbox.runtime_dir().canonicalize()?.join(HELPER))
+}
+
+/// Whether one run can take all these methods.
+pub fn fits(methods: &[String]) -> bool {
+    filter(methods).len() <= LONGEST_FILTER
+}
+
+/// Runs PHPUnit in one sandbox, one process at a time. The caller puts the changed file there.
+pub struct Session {
+    php: PathBuf,
+    phpunit: PathBuf,
+    config: Option<PathBuf>,
+    /// Where the tests run, in the copy.
+    root: PathBuf,
+    original_root: PathBuf,
+    /// The copy of the project, and the project.
+    copy: PathBuf,
+    original: PathBuf,
+    runtime: Runtime,
+    runtime_path: PathBuf,
+    worker: usize,
+    /// The name of the folder of the last run.
+    folder: Option<String>,
+    fails_on: Vec<String>,
+}
+
+impl Session {
+    /// `worker` is different for sessions that run at the same time.
+    pub fn new(runner: &Runner, sandbox: &Sandbox, worker: usize) -> Session {
+        // The highest folder that is in the copy.
+        let is_copied = |folder: &&Path| sandbox.path_of(folder) != **folder;
+        let original = runner.root.ancestors().take_while(is_copied).last();
+        let original = original.unwrap_or(&runner.root);
+        // As PHP names them, which resolves every link.
+        let real = |path: PathBuf| path.canonicalize().unwrap_or(path);
+        Session {
+            php: runner.php.clone(),
+            phpunit: sandbox.path_of(&runner.phpunit),
+            config: (runner.config.as_ref()).map(|config| sandbox.path_of(config)),
+            root: real(sandbox.path_of(&runner.root)),
+            original_root: runner.root.clone(),
+            copy: real(sandbox.path_of(original)),
+            original: original.to_path_buf(),
+            runtime: sandbox.runtime().clone(),
+            runtime_path: real(sandbox.runtime_dir().to_path_buf()),
+            worker,
+            folder: None,
+            fails_on: Vec::new(),
+        }
+    }
+
+    /// Tells what makes a run fail in this project, as `JobEnd::fails_on` of another session has
+    /// it. A session remembers it from its own runs.
+    pub fn know(&mut self, fails_on: &[String]) {
+        self.fails_on = fails_on.to_vec();
+    }
+
+    /// Runs the tests of `job`. When that takes longer than `limit`, or `stop` is cancelled, or
+    /// this future is dropped, PHPUnit and everything it started are killed. Time in which other
+    /// programs had all processors does not count. Must run in a tokio runtime with IO and time
+    /// enabled.
+    pub async fn run(&mut self, job: &Job, limit: Duration, stop: CancellationToken) -> JobEnd {
+        self.run_and_tell(job, limit, stop, |_| {}).await
+    }
+
+    /// As `run`. `started` gets the id of the process as soon as there is one.
+    pub async fn run_and_tell(
+        &mut self,
+        job: &Job,
+        limit: Duration,
+        stop: CancellationToken,
+        started: impl FnOnce(libc::pid_t),
+    ) -> JobEnd {
+        let (mut phpunit, folder) = match self.start(job) {
+            Ok(started) => started,
+            Err(reason) => return JobEnd::of(End::Failed { reason }),
+        };
+        started(phpunit.id());
+        let (ended, starved) = wait(&mut phpunit, limit, &stop).await;
+        // What a test has left running could change the next run, or still write down something.
+        let left = phpunit.end().await;
+        let output = phpunit.output().await;
+        let events = match std::fs::read(folder.join(EVENTS)) {
+            Ok(text) => Events::read(&text),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Events::default(),
+            Err(error) => {
+                let reason = format!("Cannot read what the tests have reached: {error}");
+                return JobEnd::of(End::Failed { reason });
+            }
+        };
+        if events.ready {
+            self.fails_on.clone_from(&events.fails_on);
+        }
+        let end = if left.is_empty() {
+            how(ended, &events, &output)
+        } else {
+            End::Failed {
+                reason: still_running(&left),
+            }
+        };
+        self.job_end(end, events, output, starved)
+    }
+
+    fn start(&mut self, job: &Job) -> Result<(Phpunit, PathBuf), String> {
+        let prepare = |error: io::Error| format!("Cannot prepare the run of the tests: {error}");
+        let arguments = self.arguments(job)?;
+        self.runtime.check().map_err(prepare)?;
+        if let Some(before) = self.folder.take() {
+            // One that stays costs only room, until the sandbox is deleted.
+            let _ = self.runtime.remove(&before);
+        }
+        // The helper looks for `w-` when it does not know the run.
+        let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+        let name = format!("w-{}-{run}", self.worker);
+        for (file, text) in FILES {
+            put_file(&self.runtime_path, file, text, &name).map_err(prepare)?;
+        }
+        let made = self.runtime.session_folder(&name).map_err(prepare)?;
+        self.folder = Some(name.clone());
+        let folder = self.runtime_path.join(name);
+        let mut command = Command::new(&self.php);
+        command
+            .args(arguments)
+            .current_dir(&self.root)
+            .env("PWD", &self.root)
+            .env("TMPDIR", made.temporary())
+            .env("CHAOS_MUTANT", job.mutant.unwrap_or(0).to_string())
+            .env("CHAOS_WORKER", self.worker.to_string())
+            .env("CHAOS_EVENTS", folder.join(EVENTS));
+        // The helper also finds a run by this file.
+        std::fs::write(folder.join(EVENTS), "").map_err(prepare)?;
+        let phpunit = Phpunit::start(command, &folder)
+            .map_err(|error| format!("Cannot start PHP {}: {error}", self.php.display()))?;
+        Ok((phpunit, folder))
+    }
+
+    fn arguments(&self, job: &Job) -> Result<Vec<OsString>, String> {
+        let prepend = self.runtime_path.join(PREPEND);
+        // In a setting of PHP these mean something else, and there is no way to write them.
+        let special = |byte: &u8| b"\"\\$\n\r".contains(byte);
+        if prepend.as_os_str().as_bytes().iter().any(special) {
+            return Err(format!(
+                "PHP cannot load a file by the path {}. Set XDG_CACHE_HOME to a folder without quotes, backslashes and dollar signs in its path.",
+                prepend.display()
+            ));
+        }
+        let mut setting = OsString::from("auto_prepend_file=");
+        setting.push(prepend);
+        let mut arguments: Vec<OsString> = vec!["-d".into(), setting];
+        arguments.extend(["-d", "opcache.enable_cli=0"].map(OsString::from));
+        arguments.push(self.phpunit.clone().into());
+        match &self.config {
+            Some(config) => arguments.extend(["--configuration".into(), config.into()]),
+            None => arguments.push("--no-configuration".into()),
+        }
+        let fixed = ["--no-coverage", "--do-not-cache-result", "--no-logging"];
+        arguments.extend(fixed.map(OsString::from));
+        arguments.extend(["--extension", EXTENSION].map(OsString::from));
+        if job.stop_on_defect {
+            arguments.extend(stops(&self.fails_on).map(OsString::from));
+        }
+        if let Some(methods) = &job.methods {
+            if methods.is_empty() {
+                return Err("There is no test to run".to_string());
+            }
+            let filter = filter(methods);
+            if filter.len() > LONGEST_FILTER {
+                return Err(format!(
+                    "{} test methods are too many for one run of PHPUnit",
+                    methods.len()
+                ));
+            }
+            arguments.extend(["--filter".into(), filter.into()]);
+        }
+        arguments.extend(job.files.iter().map(|file| self.in_copy(file).into()));
+        Ok(arguments)
+    }
+
+    /// Where a path of the original project, or one relative to where the tests run, is in the copy.
+    fn in_copy(&self, file: &Path) -> PathBuf {
+        let path = self.original_root.join(file);
+        match path.strip_prefix(&self.original) {
+            Ok(inside) => self.copy.join(inside),
+            Err(_) => path,
+        }
+    }
+
+    fn job_end(&self, end: End, events: Events, output: String, starved: Duration) -> JobEnd {
+        let copy = self.copy.join("");
+        let copy = copy.to_string_lossy();
+        let name_in = |text: &mut String| *text = text.replace(&*copy, "");
+        let mut tests = events.tests;
+        for test in &mut tests {
+            if let Ok(inside) = test.file.strip_prefix(&self.copy) {
+                test.file = self.original.join(inside);
+            }
+            name_in(&mut test.id);
+            name_in(&mut test.message);
+        }
+        let mut problems = events.problems;
+        for problem in &mut problems {
+            name_in(&mut problem.place);
+            name_in(&mut problem.message);
+        }
+        let mut unfinished = events.unfinished;
+        if let Some(id) = unfinished.as_mut().and_then(|test| test.id.as_mut()) {
+            name_in(id);
+        }
+        JobEnd {
+            tests,
+            unfinished,
+            problems,
+            loading: events.loading.into_iter().collect(),
+            tokens: events.tokens.into_iter().collect(),
+            outside: events.outside,
+            lost_process: events.lost_process,
+            lost: events.lost.into_iter().collect(),
+            stopped_early: events.aborted,
+            fails_on: events.fails_on,
+            output,
+            starved,
+            ..JobEnd::of(end)
+        }
+    }
+}
+
+/// What ended the wait for PHPUnit.
+enum Ended {
+    ByItself(io::Result<ExitStatus>),
+    TimedOut,
+    Stopped,
+}
+
+/// Also gives how long others kept it waiting.
+async fn wait(
+    phpunit: &mut Phpunit,
+    limit: Duration,
+    stop: &CancellationToken,
+) -> (Ended, Duration) {
+    let began = Instant::now();
+    let mut starved = Starved::new(&phpunit.pids());
+    let mut waited = Duration::ZERO;
+    loop {
+        let left = (limit + waited).saturating_sub(began.elapsed());
+        let ended = tokio::select! {
+            biased;
+            status = phpunit.wait() => Ended::ByItself(status),
+            _ = stop.cancelled() => Ended::Stopped,
+            _ = tokio::time::sleep(LOOK_EVERY.min(left)) => {
+                waited = starved.so_far(&phpunit.pids());
+                if began.elapsed() < limit + waited {
+                    continue;
+                }
+                Ended::TimedOut
+            }
+        };
+        return (ended, waited);
+    }
+}
+
+fn how(ended: Ended, events: &Events, output: &str) -> End {
+    let status = match ended {
+        Ended::TimedOut => return End::TimedOut,
+        Ended::Stopped => return End::Stopped,
+        Ended::ByItself(Ok(status)) => status,
+        Ended::ByItself(Err(error)) => {
+            let reason = format!("Cannot tell how PHPUnit ended: {error}");
+            return End::Failed { reason };
+        }
+    };
+    // PHPUnit goes on without an extension that it cannot load.
+    if !events.ready && output.contains(&format!("extension {EXTENSION}")) {
+        let reason = format!("PHPUnit could not load the extension of Chaos:\n{output}");
+        return End::Failed { reason };
+    }
+    let is_empty = events.tests.is_empty() && events.problems.is_empty();
+    if is_empty && events.code.is_some_and(|code| code != 0) {
+        // PHPUnit calls that a failure, and it must never look like a test that notices a mutant.
+        let reason = format!("PHPUnit has run no test:\n{output}");
+        return End::Failed { reason };
+    }
+    match events.code {
+        // What the project does when PHP stops can still change how it ends.
+        Some(code) if status.code() == Some(code) => End::Finished { code },
+        _ => End::Died {
+            status: status.to_string(),
+        },
+    }
+}
+
+/// The options that make PHPUnit stop at the first thing that makes the run fail. Its own
+/// `--stop-on-defect` also stops at a risky test or a warning that the project accepts, and then
+/// the tests after it would never run.
+fn stops(fails_on: &[String]) -> impl Iterator<Item = &'static str> {
+    let by_setting = [
+        ("warning", "--stop-on-warning"),
+        ("risky", "--stop-on-risky"),
+        ("notice", "--stop-on-notice"),
+        ("deprecation", "--stop-on-deprecation"),
+        ("incomplete", "--stop-on-incomplete"),
+        ("skipped", "--stop-on-skipped"),
+    ];
+    let by_setting = by_setting.into_iter().filter_map(|(kind, option)| {
+        let fails = fails_on.iter().any(|on| on == kind);
+        fails.then_some(option)
+    });
+    ["--stop-on-error", "--stop-on-failure"]
+        .into_iter()
+        .chain(by_setting)
+}
+
+/// A pattern for exactly these methods, each with all its data sets.
+fn filter(methods: &[String]) -> String {
+    let mut classes: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for method in methods {
+        let (class, name) = method.rsplit_once("::").unwrap_or(("", method));
+        classes.entry(class).or_default().insert(name);
+    }
+    let classes: Vec<String> = (classes.iter())
+        .map(|(class, names)| {
+            let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+            format!("{}::(?:{})", quoted(class), names.join("|"))
+        })
+        .collect();
+    format!("/^(?:{})(?: with data set .*)?$/sD", classes.join("|"))
+}
+
+fn quoted(name: &str) -> String {
+    let mut quoted = String::new();
+    for c in name.chars() {
+        if c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_' {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_names_each_class_once() {
+        let methods = ["A\\B::c", "D::e", "A\\B::a", "A\\B::c"].map(String::from);
+        assert_eq!(
+            filter(&methods),
+            r"/^(?:A\\B::(?:a|c)|D::(?:e))(?: with data set .*)?$/sD"
+        );
+    }
+
+    #[test]
+    fn a_run_stops_only_at_what_fails_it() {
+        let stops = |on: &[&str]| -> Vec<&str> {
+            let on: Vec<String> = on.iter().map(|on| on.to_string()).collect();
+            super::stops(&on).collect()
+        };
+        let always = ["--stop-on-error", "--stop-on-failure"];
+        assert_eq!(stops(&["error", "phpunit_warning"]), always);
+        assert_eq!(stops(&["error", "risky"])[2..], ["--stop-on-risky"]);
+    }
+}
