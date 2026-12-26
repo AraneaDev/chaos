@@ -20,7 +20,7 @@ mod walk;
 
 use super::parse::{Arena, STACK_BYTES, before_opening_tag, parse, span_of};
 use crate::find::{FindError, FindOptions, Found, LineStarts, line_starts, normalise, numbered};
-use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
+use crate::mutant::{FIRST_SIDE, LAST_SIDE, Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
 use blocks::Around;
 use conditions::{Role, Steps};

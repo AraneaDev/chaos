@@ -80,6 +80,7 @@ impl Finder<'_> {
             self.emit(Mutator::Condition, range, "true".to_string());
         }
         self.emit(Mutator::Condition, range, "false".to_string());
+        // A `!` that was not made is only reported as skipped where one was due.
         if self.needs_not(test) && !self.too_long(Mutator::Condition, range) {
             self.turned_around(test);
         }

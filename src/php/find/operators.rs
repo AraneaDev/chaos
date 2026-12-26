@@ -483,7 +483,9 @@ impl<'t> Finder<'t> {
     fn only_first(&mut self, range: Span, node: &Binary<'_>) {
         if !self.too_long(Mutator::Condition, range) {
             let text = self.bare(node.lhs);
+            self.compared = Some(("row", FIRST_SIDE));
             self.emit(Mutator::Condition, range, text);
+            self.compared = None;
         }
     }
 

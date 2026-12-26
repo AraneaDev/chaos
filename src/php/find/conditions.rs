@@ -212,13 +212,16 @@ impl<'t> Finder<'t> {
         }
         let range = span_of(node);
         let left = self.bare(node.condition);
+        self.compared = Some(("?:", FIRST_SIDE));
         self.emit(Mutator::Condition, range, left);
         let right = self.bare(node.r#else);
         let condition = span_of(node.condition.unparenthesized());
         let written = acts(node.condition).then(|| self.kept(condition, &right));
         let original = normalise(self.text(self.behind_void(range)));
         let place = Place::Expression;
+        self.compared = Some(("?:", LAST_SIDE));
         self.emit_full(Mutator::Condition, range, original, right, written, place);
+        self.compared = None;
         let text = self.other_side(node);
         self.emit(Mutator::Condition, range, text);
     }

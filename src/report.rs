@@ -4,7 +4,7 @@
 
 use crate::audit::Listing;
 use crate::ignored::{Entry, FILE, IgnoredChange};
-use crate::mutant::{Mutant, Mutator, Outcome, Place, RAISES, Skipped};
+use crate::mutant::{FIRST_SIDE, LAST_SIDE, Mutant, Mutator, Outcome, Place, RAISES, Skipped};
 use crate::project::Language;
 use crate::schedule::{Progress, Results, STOPPED_BY_SETTING, reason};
 use crate::switches::{LeftOut, NOT_VALID};
@@ -121,6 +121,11 @@ fn php_hint(mutant: &Mutant) -> Option<&'static str> {
     let (original, replacement) = (mutant.original.as_str(), mutant.replacement.as_str());
     Some(match mutant.mutator {
         Mutator::Chain => "No test notices when this no longer stops at null.",
+        Mutator::Condition => match mutant.compared {
+            Some((_, FIRST_SIDE)) => "No test notices when only the first side of this is used.",
+            Some((_, LAST_SIDE)) => "No test notices when this condition is always false.",
+            _ => return None,
+        },
         Mutator::Logic if matches!(original, "min" | "max" | "array_any" | "array_all") => {
             return None;
         }
@@ -2157,6 +2162,50 @@ Survived, worst first (10 of 10 places):
             for word in ["True", "False", "`not`", "dict", "undefined", "decorator"] {
                 assert!(!hint.contains(word), "{mutant:?}: {hint}");
             }
+        }
+    }
+
+    #[test]
+    fn a_hint_for_php_says_when_only_the_first_side_is_left() {
+        let first = "No test notices when only the first side of this is used.";
+        let turned = "No test notices when this condition is turned around.";
+        let always_false = "No test notices when this condition is always false.";
+        for (source, replacement, expected) in [
+            ("$x = $a ?: $b;", "$a", first),
+            ("$x = !$a ?: $b;", "!$a", first),
+            ("$x = ($a) ?: $b;", "$a", first),
+            ("$a->save() || $b->fail();", "$a->save()", first),
+            ("!$a->save() || $b->fail();", "!$a->save()", first),
+            ("$a->save(/* c */) or $b->fail();", "$a->save( )", first),
+            ("!$a->save() && $b->fail();", "!$a->save()", first),
+            // The other changes of the same places.
+            ("$x = $a ?: $b;", "$b", always_false),
+            ("$x = !$a ?: $b;", "$b", always_false),
+            ("$x = !$a ?: $b;", "!$a ? $b : !$a", turned),
+            (
+                "!$a->save() || $b->fail() || c();",
+                "$a->save() || !$b->fail() || c()",
+                turned,
+            ),
+            ("$x = $a || $b;", "!($a || $b)", turned),
+            ("$x = !$a || !$b;", "$a || $b", turned),
+            ("$x = !$a || !$b;", "false", always_false),
+            ("!$a && $b->fail();", "false", always_false),
+        ] {
+            let text = format!("<?php\n{source}\n");
+            let file = Path::new("x.php");
+            let found = crate::php::find::find_mutants(&text, file, &FindOptions::default());
+            let mutants = found.unwrap().mutants;
+            let mut same = mutants
+                .iter()
+                .filter(|m| m.mutator == Mutator::Condition && m.replacement == replacement);
+            let mutant = same.next();
+            let mutant = mutant.unwrap_or_else(|| panic!("{source}: {replacement}: {mutants:#?}"));
+            assert_eq!(
+                hint_in(mutant, Language::Php),
+                expected,
+                "{source}: {replacement}"
+            );
         }
     }
 
