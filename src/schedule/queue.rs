@@ -27,8 +27,11 @@ impl Task {
 /// Hands out `tasks` in order. `stays(number)` is asked before each: a lane for which it is false
 /// stops. The first error stops all lanes.
 ///
+/// At least one lane has to stay. When none does, tasks are left over and nothing here says so.
+///
 /// `step` gives the lane back. As an `AsyncFn(&mut L, T)` it would not have to, but then the
-/// compiler cannot see that the audit is `Send`, which the MCP server needs.
+/// compiler cannot see that the audit is `Send`, which the MCP server needs. Write the closure in the
+/// call itself: the compiler does not infer the types of one that was put in a variable first.
 pub async fn drain<'l, L, T, E, F>(
     lanes: &'l mut [L],
     tasks: Vec<T>,
