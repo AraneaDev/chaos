@@ -31,7 +31,9 @@ pub fn changes(literal: &str) -> Vec<String> {
     };
     finder.pattern();
     let mut edits = finder.edits;
-    edits.extend(flags.iter().map(|flag| (flag.start, flag.end, "")));
+    let stays = |flag: &&Letter| flag.is == 'u' && needs_unicode(inside);
+    let flags = flags.iter().filter(|flag| !stays(flag));
+    edits.extend(flags.map(|flag| (flag.start, flag.end, "")));
     edits.sort_by_key(|(start, ..)| *start);
     let mut seen = HashSet::new();
     (edits.into_iter())
@@ -153,6 +155,29 @@ fn split(letters: &[Letter]) -> Option<(&[Letter], &[Letter])> {
     }
     let blank = flags.iter().take_while(|l| l.is.is_whitespace()).count();
     Some((&letters[open + 1..end], flags[blank..].trim_blank()))
+}
+
+/// Whether PCRE refuses a pattern without the flag `u`: it names a character that is no byte.
+fn needs_unicode(letters: &[Letter]) -> bool {
+    let mut at = 0;
+    while at < letters.len() {
+        if letters[at].is != '\\' {
+            at += 1;
+            continue;
+        }
+        let name: String = letters[at + 1..].iter().take(3).map(|l| l.is).collect();
+        let digits = letters[at + 1..].iter().skip(2).map(|l| l.is);
+        let digits: String = digits.take_while(char::is_ascii_hexdigit).collect();
+        let radix = if name.starts_with("x{") { 16 } else { 8 };
+        let is_number = name.starts_with("x{") || name.starts_with("o{");
+        if name == "N{U"
+            || (is_number && u32::from_str_radix(&digits, radix).is_ok_and(|n| n > 255))
+        {
+            return true;
+        }
+        at += 2;
+    }
+    false
 }
 
 trait TrimBlank {
@@ -404,12 +429,31 @@ impl Finder<'_> {
         self.at = self.find(self.at + 1, close) + 1;
     }
 
+    /// Whether PCRE would read a class that starts here as a name, such as `[:alpha:]`.
+    fn looks_named(&self, start: usize) -> bool {
+        let Some(mark @ (':' | '.' | '=')) = self.letter(start) else {
+            return false;
+        };
+        let mut at = start + 1;
+        while let (Some(letter), Some(next)) = (self.letter(at), self.letter(at + 1)) {
+            match letter {
+                '\\' if matches!(next, ']' | '\\') => at += 1,
+                ']' => return false,
+                '[' if next == mark => return false,
+                _ if letter == mark && next == ']' => return true,
+                _ => {}
+            }
+            at += 1;
+        }
+        false
+    }
+
     fn class(&mut self) {
         let open = self.at;
         if self.letter(open) == Some('^') {
             self.at += 1;
-            // `[^^]` would become `[^]`.
-            if self.letter(self.at) != Some('^') {
+            // `[^^]` would become `[^]`, and PCRE takes `[:a:]` for a name in the wrong place.
+            if self.letter(self.at) != Some('^') && !self.looks_named(self.at) {
                 self.edit(open, self.at, "");
             }
         } else if let Some(first) = self.all.get(open) {
@@ -568,6 +612,36 @@ mod tests {
         // With this one a pattern has comments.
         assert_eq!(changes("'/a # b+\nc+/x'").len(), 2);
         assert_eq!(changes("'/a # b+\nc+/'").len(), 2);
+    }
+
+    /// PCRE does not take the pattern without it, so every test would notice that.
+    #[test]
+    fn a_flag_that_the_pattern_needs_stays() {
+        for needs in [
+            r"\x{20AC}",
+            r"a\x{100}",
+            r"\o{777}",
+            r"\N{U+41}",
+            r"\\x{20ac}",
+        ] {
+            assert!(changes(&format!("'/{needs}/u'")).is_empty(), "{needs}");
+            assert_eq!(changes(&format!("'/{needs}/iu'")).len(), 1, "{needs}");
+        }
+        for free in [r"\x{41}", r"\x{00FF}", r"\\\x{20AC}", r"\o{101}", "é"] {
+            let made = changes(&format!("'/{free}/u'"));
+            assert!(made.contains(&format!("'/{free}/'")), "{free}: {made:?}");
+        }
+    }
+
+    /// `[:x:]` is a name in the wrong place for PCRE.
+    #[test]
+    fn a_class_does_not_become_a_name() {
+        for class in ["[^:x:]", "[^.x.]", "[^=x=]", "[^::]"] {
+            check(class, &[]);
+        }
+        check("[^:x]", &["[:x]"]);
+        check("[^:]", &["[:]"]);
+        check("[^:x;]", &["[:x;]"]);
     }
 
     #[test]
