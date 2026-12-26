@@ -59,8 +59,9 @@ for extension in pcntl mbstring; do
     fi
 done
 '
+# Without one of these, tests pass that have tested nothing.
 # shellcheck disable=SC2016
-name='echo PHP_VERSION, extension_loaded("pcntl") ? "" : " without pcntl, so forks are not tested";'
+has_all='exit((int) !(extension_loaded("pcntl") && extension_loaded("mbstring")));'
 
 results=""
 failed=0
@@ -73,9 +74,15 @@ PHP $version: there is no image $image"
         continue
     fi
     mkdir -p "$scratch/$version/ini"
-    in_container "$version" 12 sh -ec "$build" build "$version" >"$scratch/build.log" 2>&1 ||
+    if ! in_container "$version" 12 sh -ec "$build" build "$version" >"$scratch/build.log" 2>&1 ||
+        ! in_container "$version" 12 php -r "$has_all"; then
         tail -n 5 "$scratch/build.log" >&2
-    found=$(in_container "$version" 12 php -r "$name")
+        results="$results
+PHP $version: FAILED, an extension that the tests need cannot be built"
+        failed=1
+        continue
+    fi
+    found=$(in_container "$version" 12 php -r "echo PHP_VERSION;")
     for phpunit in 12 13; do
         echo "== PHP $found, PHPUnit $phpunit"
         if in_container "$version" "$phpunit" /session_php --test-threads 2; then
