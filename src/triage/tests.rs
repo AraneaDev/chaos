@@ -123,6 +123,27 @@ fn the_source_files_of_a_php_project_are_audited() {
     assert_eq!(folder.sources(), ["src/Cart/Total.php", "src/Shop.php"]);
 }
 
+/// A folder that Composer installs in is only one for PHP, outside git and in it.
+#[test]
+fn a_folder_of_composer_holds_no_packages_of_other_languages() {
+    let folder = Folder::new();
+    folder.write("composer.json", "{}");
+    folder.write("package.json", "{}");
+    folder.write("pyproject.toml", "");
+    folder.write("lib/composer/installed.json", "{}");
+    for rel in ["src/a.php", "lib/acme/b.php", "lib/acme/deep/c.php"] {
+        folder.write(rel, "<?php\n$a = 1;\n");
+    }
+    folder.write("lib/a.py", "a = 1\n");
+    folder.write("lib/acme/b.ts", "export const b = 1;\n");
+    let expected = ["lib/a.py", "lib/acme/b.ts", "src/a.php"];
+    let (names, notes) = folder.found();
+    assert_eq!(names, expected);
+    assert!(notes.iter().any(|note| note.contains("lib")), "{notes:?}");
+    repository(&folder.root);
+    assert_eq!(folder.sources(), expected);
+}
+
 #[test]
 fn tests_and_packages_are_not_audited() {
     let folder = Folder::new();

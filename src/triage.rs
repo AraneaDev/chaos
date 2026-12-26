@@ -906,13 +906,27 @@ fn walk(folder: &Path, files: &mut Vec<PathBuf>, skipped: &mut Skipped, stop: &C
         let name = entry.file_name();
         let hidden = name.as_encoded_bytes().starts_with(b".");
         if kind.is_dir() {
-            if hidden || rules.skips(Path::new(&name), &path, true) || holds_php_packages(&path) {
+            if hidden || rules.skips(Path::new(&name), &path, true) {
                 skipped.folders += 1;
                 skipped.names.insert(path.clone());
-            } else if fs::symlink_metadata(path.join(".git")).is_ok() {
+                continue;
+            }
+            let before = files.len();
+            if fs::symlink_metadata(path.join(".git")).is_ok() {
                 listed(&path, &path, files, skipped, stop);
             } else {
                 walk(&path, files, skipped, stop);
+            }
+            if holds_php_packages(&path) {
+                // Only the PHP in it is of packages.
+                let all = files.len();
+                let mut inside = files.split_off(before);
+                inside.retain(|file| Language::of(file) != Some(Language::Php));
+                files.append(&mut inside);
+                if files.len() < all {
+                    skipped.folders += 1;
+                    skipped.names.insert(path);
+                }
             }
         } else {
             // Files, and links, which the filters count.
