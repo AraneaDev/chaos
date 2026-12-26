@@ -299,7 +299,7 @@ class SharedWithChaos(unittest.TestCase):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../src/python/find.rs")
         with open(path, encoding="utf-8") as file:
             finder = file.read()
-        path = os.path.join(os.path.dirname(path), "instrument.rs")
+        path = os.path.join(os.path.dirname(path), "../switches.rs")
         with open(path, encoding="utf-8") as file:
             self.assertIn(f'const NOT_VALID: &str = "{gaps.NOT_VALID}";', file.read())
         body = re.search(r"const TYPES: .*?= \[(.*?)\];", finder, re.S).group(1)

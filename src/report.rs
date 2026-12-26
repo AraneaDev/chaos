@@ -6,8 +6,8 @@ use crate::audit::Listing;
 use crate::ignored::{Entry, FILE, IgnoredChange};
 use crate::mutant::{Mutant, Mutator, Outcome, RAISES, Skipped};
 use crate::project::Language;
-use crate::python::instrument::{LeftOut, NOT_VALID};
 use crate::schedule::{Progress, Results, STOPPED_BY_SETTING, reason};
+use crate::switches::{LeftOut, NOT_VALID};
 use crate::typescript::instrument::BREAKS_FILE;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1139,7 +1139,7 @@ mod tests {
     use super::*;
     use crate::mutant::{Place, Span};
     use crate::python::find::{FindOptions, find_mutants};
-    use crate::python::instrument::NOT_VALID;
+    use crate::switches::NOT_VALID;
 
     fn killed() -> Outcome {
         Outcome::Killed { test: "t".into() }

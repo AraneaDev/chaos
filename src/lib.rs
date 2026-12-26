@@ -21,6 +21,7 @@ pub mod schedule;
 pub(crate) mod select;
 pub mod setup;
 pub mod stack;
+pub mod switches;
 pub mod triage;
 pub mod typescript;
 pub mod update;

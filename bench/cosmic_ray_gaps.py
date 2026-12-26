@@ -31,7 +31,7 @@ COSMIC_NEVER_RAISED = "CosmicRayTestingException"
 CHAOS_NEVER_RAISED = "NeverRaised"
 # What the copy of a file that Chaos makes imports.
 RUNTIME = "_chaos_rt"
-# As in src/python/instrument.rs, which a test compares.
+# As in src/switches.rs, which a test compares.
 NOT_VALID = "its change is not valid Python here"
 
 # As in src/python/find.rs, which a test compares.

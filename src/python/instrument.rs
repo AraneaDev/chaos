@@ -7,6 +7,7 @@ use super::compiler::Compiler;
 use super::find::is_string_statement;
 use super::parse::{NoStack, is_broken, on_big_stack};
 use crate::mutant::{Mutant, Mutator, Place, Span};
+use crate::switches::{LeftOut, NOT_VALID};
 use ruff_python_ast::token::{Token, TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, InterpolatedStringElement, Stmt, StringFlags};
@@ -26,17 +27,9 @@ pub struct Instrumented {
     pub left_out: Vec<LeftOut>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LeftOut {
-    pub id: u32,
-    pub reason: &'static str,
-}
-
 const TEMPLATE_STRING: &str = "inside a template string, which keeps its source text";
 const OLD_F_STRING: &str = "cannot be written inside an f-string before Python 3.12";
 const TOO_DEEP: &str = "nested too deeply for Python";
-/// The only reason that is a fault of Chaos itself, so the text of a report names it.
-pub(crate) const NOT_VALID: &str = "its change is not valid Python here";
 
 /// Python refuses more than 200 open brackets. The rest is room for guards, which add one.
 const MAX_BRACKETS: usize = 190;

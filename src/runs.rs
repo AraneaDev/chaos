@@ -7,10 +7,10 @@
 use crate::audit::AuditError;
 use crate::identity::MutantKey;
 use crate::mutant::{Mutant, Mutator, Outcome};
-use crate::python::instrument::LeftOut;
 use crate::report::LineRange;
 use crate::sandbox::{RUNS_DIR, cache_folder, own_folder, random_u32};
 use crate::schedule::Results;
+use crate::switches::LeftOut;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
