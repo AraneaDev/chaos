@@ -999,6 +999,39 @@ const ISSUES: &str = r#"
     public function testSkipped(): void { self::markTestSkipped('no'); }
     public function testIncomplete(): void { self::markTestIncomplete('later'); }"#;
 
+/// What the project always has says nothing about a mutant.
+#[tokio::test]
+async fn a_deprecation_that_the_project_always_has_does_not_count() {
+    let body = r#"
+    private static function old(string $text): void { trigger_error($text, E_USER_DEPRECATED); }
+    public function testOld(): void { self::old('old'); self::assertGreaterThan(-9, total(1, 2)); }
+    public function testSum(): void { if (total(1, 2) !== 3) { self::old('sum'); } self::assertTrue(true); }
+    public function testAfter(): void { self::assertSame(1, net(2)); }"#;
+    let files = [
+        ("tests/ATest.php", &*class("ATest", body)),
+        ("phpunit.xml", &config("failOnDeprecation=\"true\"", "")),
+    ];
+    let world = World::with(&files).await;
+    let first = world.first().await;
+    assert_eq!(failed(&first), ["ATest::testOld"]);
+    assert!(test(&first, "ATest::testOld").only_gives);
+    let given = "deprecation: old in tests/ATest.php:";
+    assert!(first.gives().iter().any(|text| text.starts_with(given)));
+
+    let job = |mutant| Job {
+        stop_on_defect: true,
+        ..with(mutant)
+    };
+    let end = world.run_after(&first, &job(world.net())).await;
+    assert_eq!(failed(&end), ["ATest::testAfter"], "{end:#?}");
+    // Another one is something that a test has noticed.
+    let end = world.run_after(&first, &job(world.total())).await;
+    assert_eq!(failed(&end), ["ATest::testSum"]);
+    assert!(test(&end, "ATest::testSum").message.contains("sum"));
+    let end = world.run_after(&first, &with(world.twice())).await;
+    assert!(end.is_clean(), "{end:#?}");
+}
+
 /// A test passes exactly when PHPUnit accepts a run with only that test.
 #[tokio::test]
 async fn whether_a_test_passes_is_up_to_the_settings() {

@@ -178,6 +178,41 @@ impl JobEnd {
             && self.not_run.is_empty()
     }
 
+    /// The deprecations and notices by which PHPUnit does not accept this run.
+    pub fn gives(&self) -> BTreeSet<&str> {
+        let tests = self.tests.iter().flat_map(|test| &test.gives);
+        let problems = self.problems.iter().filter(|problem| problem.is_given);
+        (tests.chain(problems.map(|problem| &problem.message)))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Takes away what is only there because of deprecations and notices that the project always
+    /// has.
+    fn accept(&mut self, given: &BTreeSet<String>) {
+        let mut has_accepted = false;
+        for test in self.tests.iter_mut().filter(|test| test.only_gives) {
+            match test.gives.iter().find(|text| !given.contains(*text)) {
+                Some(new) => test.message.clone_from(new),
+                None => {
+                    test.passed = true;
+                    test.message.clear();
+                    has_accepted = true;
+                }
+            }
+        }
+        self.problems.retain(|problem| {
+            let is_new = !problem.is_given || !given.contains(&problem.message);
+            has_accepted |= !is_new;
+            is_new
+        });
+        // This is the exit code for everything but an error.
+        let is_left = self.tests.iter().any(|test| !test.passed) || !self.problems.is_empty();
+        if has_accepted && !is_left && self.end == (End::Finished { code: 1 }) {
+            self.end = End::Finished { code: 0 };
+        }
+    }
+
     /// Every mutant that was reached, wherever that was.
     pub fn reached(&self) -> BTreeSet<u32> {
         let tests = self.tests.iter().flat_map(|test| &test.reached);
@@ -217,6 +252,8 @@ pub struct Session {
     /// The name of the folder of the last run.
     folder: Option<String>,
     fails_on: Vec<String>,
+    /// The deprecations and notices that the project has without a mutant too.
+    given: BTreeSet<String>,
     known: Known,
 }
 
@@ -242,14 +279,17 @@ impl Session {
             worker,
             folder: None,
             fails_on: Vec::new(),
+            given: BTreeSet::new(),
             known: Known::default(),
         }
     }
 
     /// Takes over what a run of another session, without a mutant, has told: which tests there
     /// are, what they need, how long they take, and what makes a run fail in this project. A
-    /// session remembers this from its own runs.
+    /// session remembers this from its own runs. Only after this the deprecations and notices of
+    /// that run do not count any more, in no test.
     pub fn know(&mut self, end: &JobEnd) {
+        self.given.extend(end.gives().into_iter().map(String::from));
         self.fails_on.clone_from(&end.fails_on);
         self.known.learn(end);
     }
@@ -412,7 +452,7 @@ impl Session {
         arguments.extend(fixed.map(OsString::from));
         arguments.extend(["--extension", EXTENSION].map(OsString::from));
         if job.stop_on_defect {
-            arguments.extend(stops(&self.fails_on).map(OsString::from));
+            arguments.extend(stops(&self.fails_on, &self.given).map(OsString::from));
         }
         if job.methods.as_ref().is_some_and(Vec::is_empty) {
             return Err("There is no test to run".to_string());
@@ -452,6 +492,7 @@ impl Session {
             }
             name_in(&mut test.id);
             name_in(&mut test.message);
+            test.gives.iter_mut().for_each(name_in);
         }
         let mut problems = events.problems;
         for problem in &mut problems {
@@ -462,7 +503,7 @@ impl Session {
         if let Some(id) = unfinished.as_mut().and_then(|test| test.id.as_mut()) {
             name_in(id);
         }
-        JobEnd {
+        let mut end = JobEnd {
             tests,
             unfinished,
             problems,
@@ -476,7 +517,9 @@ impl Session {
             output,
             starved,
             ..JobEnd::of(end)
-        }
+        };
+        end.accept(&self.given);
+        end
     }
 }
 
@@ -554,8 +597,9 @@ fn how(ended: Ended, events: &Events, output: &str) -> End {
 
 /// The options that make PHPUnit stop at the first thing that makes the run fail. Its own
 /// `--stop-on-defect` also stops at a risky test or a warning that the project accepts, and then
-/// the tests after it would never run.
-fn stops(fails_on: &[String]) -> impl Iterator<Item = &'static str> {
+/// the tests after it would never run. Nor may it stop at one of `given`, which the project always
+/// has.
+fn stops(fails_on: &[String], given: &BTreeSet<String>) -> impl Iterator<Item = &'static str> {
     let by_setting = [
         ("warning", "--stop-on-warning"),
         ("risky", "--stop-on-risky"),
@@ -565,7 +609,8 @@ fn stops(fails_on: &[String]) -> impl Iterator<Item = &'static str> {
         ("skipped", "--stop-on-skipped"),
     ];
     let by_setting = by_setting.into_iter().filter_map(|(kind, option)| {
-        let fails = fails_on.iter().any(|on| on == kind);
+        let is_given = |text: &String| text.starts_with(&format!("{kind}: "));
+        let fails = fails_on.iter().any(|on| on == kind) && !given.iter().any(is_given);
         fails.then_some(option)
     });
     ["--stop-on-error", "--stop-on-failure"]
@@ -617,10 +662,14 @@ mod tests {
     fn a_run_stops_only_at_what_fails_it() {
         let stops = |on: &[&str]| -> Vec<&str> {
             let on: Vec<String> = on.iter().map(|on| on.to_string()).collect();
-            super::stops(&on).collect()
+            let given = BTreeSet::from(["notice: old in a.php:3".to_string()]);
+            super::stops(&on, &given).collect()
         };
         let always = ["--stop-on-error", "--stop-on-failure"];
         assert_eq!(stops(&["error", "phpunit_warning"]), always);
-        assert_eq!(stops(&["error", "risky"])[2..], ["--stop-on-risky"]);
+        assert_eq!(
+            stops(&["error", "risky", "notice"])[2..],
+            ["--stop-on-risky"]
+        );
     }
 }

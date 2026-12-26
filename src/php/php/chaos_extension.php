@@ -30,7 +30,16 @@ final class ChaosExtension implements Extension, Tracer
         TestRunner\ExecutionAborted::class => 'executionAborted',
         TestRunner\ExecutionFinished::class => 'executionFinished',
         TestRunner\ChildProcessStarted::class => 'childStarted',
-        TestRunner\WarningTriggered::class => 'runnerWarned',
+        TestRunner\WarningTriggered::class => 'runnerIssue',
+        TestRunner\NoticeTriggered::class => 'runnerIssue',
+        TestRunner\DeprecationTriggered::class => 'runnerIssue',
+        TestRunner\ErrorTriggered::class => 'issueOutside',
+        TestRunner\Issue\WarningTriggered::class => 'issueOutside',
+        TestRunner\PhpWarningTriggered::class => 'issueOutside',
+        TestRunner\Issue\NoticeTriggered::class => 'issueOutside',
+        TestRunner\PhpNoticeTriggered::class => 'issueOutside',
+        TestRunner\Issue\DeprecationTriggered::class => 'issueOutside',
+        TestRunner\PhpDeprecationTriggered::class => 'issueOutside',
         PHPUnit\Event\Application\Finished::class => 'applicationFinished',
         TestSuite\Started::class => 'suiteStarted',
         TestSuite\Skipped::class => 'suiteSkipped',
@@ -71,7 +80,20 @@ final class ChaosExtension implements Extension, Tracer
         Tests\PhpunitWarningTriggered::class => 'phpunit_warning',
         Tests\PhpunitNoticeTriggered::class => 'phpunit_notice',
         Tests\PhpunitDeprecationTriggered::class => 'phpunit_deprecation',
+        TestRunner\WarningTriggered::class => 'phpunit_warning',
+        TestRunner\NoticeTriggered::class => 'phpunit_notice',
+        TestRunner\DeprecationTriggered::class => 'phpunit_deprecation',
+        TestRunner\ErrorTriggered::class => 'error',
+        TestRunner\Issue\WarningTriggered::class => 'warning',
+        TestRunner\PhpWarningTriggered::class => 'warning',
+        TestRunner\Issue\NoticeTriggered::class => 'notice',
+        TestRunner\PhpNoticeTriggered::class => 'notice',
+        TestRunner\Issue\DeprecationTriggered::class => 'deprecation',
+        TestRunner\PhpDeprecationTriggered::class => 'deprecation',
     ];
+
+    /** A project can have these all the time. Then they say nothing about a mutant. */
+    private const array GIVEN = ['deprecation', 'notice', 'phpunit_deprecation', 'phpunit_notice'];
 
     /** The settings that say what a run fails on. The first three are not for PHPUnit 12. */
     private const array SETTINGS = [
@@ -114,6 +136,12 @@ final class ChaosExtension implements Extension, Tracer
     private ?int $childBegan = null;
 
     private bool $passed = true;
+
+    /** It failed by something else than what is in `GIVEN`. */
+    private bool $failed = false;
+
+    /** @var array<string, true> What made it fail and is in `GIVEN`. */
+    private array $gives = [];
 
     private bool $skipped = false;
 
@@ -189,10 +217,47 @@ final class ChaosExtension implements Extension, Tracer
         }
     }
 
-    private function runnerWarned(TestRunner\WarningTriggered $event): void
+    private function runnerIssue(
+        TestRunner\WarningTriggered|TestRunner\NoticeTriggered|TestRunner\DeprecationTriggered $event,
+    ): void {
+        $this->outside('PHPUnit', self::KINDS[$event::class], $event->message());
+    }
+
+    /** As `issue`, outside of a test. Only PHPUnit 13 tells about these. */
+    private function issueOutside(Event $event): void
     {
-        if ($this->failsOn['phpunit_warning']) {
-            $this->problem('PHPUnit', $event->message());
+        $kind = self::KINDS[$event::class];
+        if (
+            $kind !== 'error'
+            && (!$this->filter->shouldTestRunnerIssueBeProcessed($event) || $event->ignoredByBaseline())
+        ) {
+            return;
+        }
+        $message = "{$event->message()} in {$event->file()}:{$event->line()}";
+        $this->outside('PHPUnit', $kind, $message, $this->counts($kind, $event));
+    }
+
+    /** Whether PHPUnit does not accept a run with this. */
+    private function counts(string $kind, Event $event): bool
+    {
+        if ($kind !== 'deprecation' || !method_exists(FailurePolicy::class, 'failOnSelfDeprecation')) {
+            return $this->failsOn[$kind];
+        }
+        $trigger = $event->trigger();
+
+        return match (true) {
+            $trigger->isSelf() => $this->failsOn['self_deprecation'],
+            $trigger->isDirect() => $this->failsOn['direct_deprecation'],
+            $trigger->isIndirect() => $this->failsOn['indirect_deprecation'],
+            default => $this->failsOn['deprecation'],
+        };
+    }
+
+    private function outside(string $place, string $kind, string $message, ?bool $fails = null): void
+    {
+        if ($fails ?? $this->failsOn[$kind]) {
+            $isGiven = in_array($kind, self::GIVEN, true);
+            $this->problem($place, $isGiven ? "{$kind}: {$message}" : $message, $isGiven);
         }
     }
 
@@ -285,17 +350,8 @@ final class ChaosExtension implements Extension, Tracer
         if ($kind !== 'error' && $event->ignoredByBaseline()) {
             return;
         }
-        $fails = $this->failsOn[$kind];
-        if ($kind === 'deprecation' && method_exists(FailurePolicy::class, 'failOnSelfDeprecation')) {
-            $trigger = $event->trigger();
-            $fails = match (true) {
-                $trigger->isSelf() => $this->failsOn['self_deprecation'],
-                $trigger->isDirect() => $this->failsOn['direct_deprecation'],
-                $trigger->isIndirect() => $this->failsOn['indirect_deprecation'],
-                default => $this->failsOn['deprecation'],
-            };
-        }
-        $this->has($kind, "{$event->message()} in {$event->file()}:{$event->line()}", $fails);
+        $message = "{$event->message()} in {$event->file()}:{$event->line()}";
+        $this->has($kind, $message, $this->counts($kind, $event));
     }
 
     private function phpunitIssue(
@@ -310,9 +366,9 @@ final class ChaosExtension implements Extension, Tracer
         $kind = self::KINDS[$event::class];
         if ($this->test === self::id($event->test())) {
             $this->has($kind, $event->message());
-        } elseif ($this->failsOn[$kind]) {
+        } else {
             // Such as a data provider that fails: there is no test to run then.
-            $this->problem(self::id($event->test()), $event->message());
+            $this->outside(self::id($event->test()), $kind, $event->message());
         }
     }
 
@@ -353,6 +409,8 @@ final class ChaosExtension implements Extension, Tracer
         $this->began = $this->childBegan ?? hrtime(true);
         $this->childBegan = null;
         $this->passed = true;
+        $this->failed = false;
+        $this->gives = [];
         $this->skipped = false;
         $this->blocked = false;
         $this->issues = [];
@@ -388,6 +446,8 @@ final class ChaosExtension implements Extension, Tracer
             'blocked' => $this->blocked,
             'issues' => array_keys($this->issues),
             'message' => $this->message,
+            'gives' => array_keys($this->gives),
+            'only_gives' => $this->gives !== [] && !$this->failed,
             'millis' => intdiv($took, 1_000_000),
         ]);
         ChaosRuntime::turn();
@@ -403,12 +463,25 @@ final class ChaosExtension implements Extension, Tracer
     private function has(string $kind, string $message, ?bool $fails = null): void
     {
         $this->issues[$kind] = true;
-        if ($fails ?? $this->failsOn[$kind]) {
-            $this->failed("{$kind}: {$message}");
+        if (!($fails ?? $this->failsOn[$kind])) {
+            return;
+        }
+        $text = "{$kind}: {$message}";
+        if (in_array($kind, self::GIVEN, true)) {
+            $this->gives[$text] = true;
+            $this->failedWith($text);
+        } else {
+            $this->failed($text);
         }
     }
 
     private function failed(string $message): void
+    {
+        $this->failed = true;
+        $this->failedWith($message);
+    }
+
+    private function failedWith(string $message): void
     {
         $this->passed = false;
         if ($this->message === '') {
@@ -416,12 +489,13 @@ final class ChaosExtension implements Extension, Tracer
         }
     }
 
-    private function problem(string $place, string $message): void
+    private function problem(string $place, string $message, bool $isGiven = false): void
     {
         ChaosRuntime::event([
             'event' => 'problem',
             'place' => $place,
             'message' => substr($message, 0, self::LONGEST),
+            'is_given' => $isGiven,
         ]);
     }
 }

@@ -72,11 +72,17 @@ enum Event {
         blocked: bool,
         issues: Vec<String>,
         message: String,
+        #[serde(default)]
+        gives: Vec<String>,
+        #[serde(default)]
+        only_gives: bool,
         millis: u64,
     },
     Problem {
         place: String,
         message: String,
+        #[serde(default)]
+        is_given: bool,
     },
 }
 
@@ -104,6 +110,12 @@ pub struct TestResult {
     pub issues: Vec<String>,
     /// Why it has not passed, empty when it has.
     pub message: String,
+    /// The deprecations and notices by which PHPUnit does not accept it, each with its kind before
+    /// it. The project can have them all the time: `Session::know` makes a test pass that has
+    /// nothing else against it.
+    pub gives: Vec<String>,
+    /// It has failed by nothing but `gives`.
+    pub only_gives: bool,
     /// How long it took itself. `Session::millis` gives the time of a run.
     pub millis: u64,
     /// What its class took beside its tests, as in `setUpBeforeClass`. Each test of it has this.
@@ -122,6 +134,8 @@ pub struct Problem {
     /// The class, or the test that could not be made, or `PHPUnit`.
     pub place: String,
     pub message: String,
+    /// The message is a deprecation or a notice, as in `TestResult::gives`.
+    pub is_given: bool,
 }
 
 /// The test that was running when the process ended.
@@ -265,12 +279,18 @@ impl Reader {
                 blocked,
                 issues,
                 message,
+                gives,
+                only_gives,
                 millis,
             } => {
                 let Some(Running { mut test, reached }) = self.running.take() else {
                     return;
                 };
+                // When it ran before, it can have failed by something else then.
+                test.only_gives = (test.passed || test.only_gives) && (passed || only_gives);
                 test.passed &= passed;
+                test.only_gives &= !test.passed;
+                test.gives.extend(gives);
                 test.skipped = skipped;
                 test.blocked = blocked;
                 test.issues = issues;
@@ -281,7 +301,15 @@ impl Reader {
                 test.reached = reached.into_iter().collect();
                 self.events.tests.push(test);
             }
-            Event::Problem { place, message } => events.problems.push(Problem { place, message }),
+            Event::Problem {
+                place,
+                message,
+                is_given,
+            } => events.problems.push(Problem {
+                place,
+                message,
+                is_given,
+            }),
         }
     }
 
@@ -318,6 +346,8 @@ impl Reader {
                 blocked: false,
                 issues: Vec::new(),
                 message: String::new(),
+                gives: Vec::new(),
+                only_gives: false,
                 millis: 0,
                 class_millis: 0,
                 depends,

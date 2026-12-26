@@ -274,6 +274,8 @@ mod tests {
             blocked: false,
             issues: Vec::new(),
             message: String::new(),
+            gives: Vec::new(),
+            only_gives: false,
             millis: 10,
             class_millis: 100,
             depends: depends.iter().map(|name| name.to_string()).collect(),
