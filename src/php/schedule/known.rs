@@ -395,6 +395,17 @@ impl Known {
         all.filter_map(|run| self.again(run)).collect()
     }
 
+    /// The groups that reached a mutant, without those of a run that has reached it outside of a
+    /// test. All tests of that run are asked anyway.
+    pub fn reached_by(&self, mutant: u32) -> BTreeSet<usize> {
+        let groups = self.groups.iter().enumerate();
+        let found = groups.filter(|(_, group)| {
+            let loading = &self.runs[group.run].end.loading;
+            group.reached.contains(&mutant) && !loading.contains(&mutant)
+        });
+        found.map(|(number, _)| number).collect()
+    }
+
     /// The mutants that a group can notice.
     pub fn noticed_by(&self, number: usize) -> BTreeSet<u32> {
         let group = &self.groups[number];

@@ -283,7 +283,6 @@ async fn code_that_runs_outside_of_the_test_methods() {
 
 /// The first test loads the rates, and only the second one looks at some of them.
 #[tokio::test]
-#[ignore = "a known limit, in the README: only the tests that reach a change are tried with it, so ten changes that the second test notices are told as survived"]
 async fn a_value_that_an_earlier_test_has_worked_out() {
     check("cached", "src/Rates.php").await;
 }

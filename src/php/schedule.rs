@@ -22,6 +22,9 @@
 //! - Tests without an answer run again beside others, with the mutant and without it: all of their
 //!   files together, each whole file, and only those of a file. When one of them still has no
 //!   answer, the mutant is not measured.
+//! - Before a mutant has survived, the whole files of the tests that reached it run once with it, if
+//!   they have more tests. One of those can see what a test before it has worked out and kept. Such
+//!   files say nothing when they do not pass without the mutant.
 //! - A hang while other workers were busy counts when it comes back, and else the mutant is tested
 //!   again when nothing else runs.
 //! - At the end the tests that killed run once more without a mutant. What went wrong since is the
@@ -610,9 +613,14 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             return Ok(Tested::Outcome(Outcome::NotMeasured { reason }));
         }
         Ok(match sum.no_answer {
-            None if sum.has_answer => Tested::Outcome(Outcome::Survived {
-                tests_run: sum.tests_run,
-            }),
+            None if sum.has_answer => {
+                match self.with_their_neighbours(lane, task, alone, &sum).await? {
+                    Some(tested) => tested,
+                    None => Tested::Outcome(Outcome::Survived {
+                        tests_run: sum.tests_run,
+                    }),
+                }
+            }
             // Tests that need another file fail in every run.
             Some(NoAnswer::Fails) => {
                 let reason = match sum.has_answer {
@@ -759,6 +767,50 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         Ok(None)
     }
 
+    /// Runs the whole files of the tests that reached a mutant, which none of these has noticed: a
+    /// test beside them can use what one of them has worked out. `None` when nothing new comes of
+    /// it.
+    async fn with_their_neighbours(
+        &self,
+        lane: &mut Lane<'a>,
+        task: &Task,
+        alone: bool,
+        sum: &Sum,
+    ) -> Result<Option<Tested>, Halt> {
+        let Some(tests) = self.known.whole_files(&self.known.reached_by(task.id)) else {
+            return Ok(None);
+        };
+        let has_run = |file: &PathBuf| {
+            let all = self
+                .known
+                .numbers(&Tests::all_in(std::slice::from_ref(file)));
+            sum.ran.iter().any(|ran| all.is_subset(ran))
+        };
+        if tests.files.iter().all(has_run) {
+            return Ok(None);
+        }
+        let together = match self.without(lane, &tests, alone).await {
+            Ok(Without::Pass(_)) => self.with_passing(lane, task, &tests).await,
+            Ok(Without::Stopped(signal)) if !alone => {
+                return Ok(Some(Tested::Unsure(reason::stopped(signal))));
+            }
+            Ok(Without::Fail | Without::Stopped(_)) => return Ok(None),
+            Err(halt) => Err(halt),
+        };
+        match together {
+            Ok(Together::Tested(tested)) => Ok(Some(tested)),
+            Ok(Together::Clean(run)) if run.ran.end.lost.contains(&task.id) => {
+                let reason = reason::LOST_PROCESS;
+                Ok(Some(Tested::Outcome(Outcome::NotMeasured { reason })))
+            }
+            // PHPUnit accepts it, also when the mutant changes which tests there are.
+            Ok(Together::Clean(_) | Together::Open(_) | Together::Fails) => Ok(None),
+            // Files that never fit say nothing.
+            Err(Halt::Memory) if alone => Ok(None),
+            Err(halt) => Err(halt),
+        }
+    }
+
     /// Tests a mutant with the groups in `Sum::open`, which have not answered yet, each time beside
     /// other tests than in `all`. They can need a test of their file that does not reach the
     /// mutant, or do less because another test did it for them. `Some` when one notices it, and
@@ -833,6 +885,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             return Ok(Taken::All);
         }
         sum.reached = true;
+        sum.ran.push(self.known.numbers(tests));
         let mut with = vec![Shown::of(&run.ran.end, lane.others_ran)];
         let mut without: Vec<Arc<Shown>> = Vec::new();
         // What is kept can be from when others ran, and an answer cannot rest on that.
@@ -928,6 +981,16 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 return Ok(Together::Tested(Tested::Unsure(reason::stopped(signal))));
             }
         }
+        self.with_passing(lane, task, tests).await
+    }
+
+    /// The same for tests that are known to pass without the mutant.
+    async fn with_passing(
+        &self,
+        lane: &mut Lane<'a>,
+        task: &Task,
+        tests: &Tests,
+    ) -> Result<Together, Halt> {
         // One that hangs beside others runs again.
         for is_last in [false, true] {
             let run = match self.run(lane, task, tests).await? {
@@ -1238,6 +1301,8 @@ struct Sum {
     tests_run: usize,
     /// The groups that have not answered yet, of the tests that run now.
     open: BTreeSet<usize>,
+    /// The groups of each run that PHPUnit has accepted.
+    ran: Vec<BTreeSet<usize>>,
     /// A test has answered.
     has_answer: bool,
     /// It was reached in a run that passed.

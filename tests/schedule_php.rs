@@ -1326,6 +1326,38 @@ async fn a_test_that_did_less_in_the_first_run_is_found_with_several_workers() {
     assert_eq!(world.notes, [unsteady_note("testBoth")]);
 }
 
+/// Only `testB` reaches the mutants. Each run of it leaves a line.
+#[tokio::test]
+async fn a_survivor_costs_one_more_run_only_when_its_file_has_more_tests() {
+    let test = "public function testB(): void {
+        file_put_contents('OUTSIDE/runs', '.', FILE_APPEND);
+        self::assertIsInt(Price::net(3));
+    }";
+    let more = "public function testC(): void { self::assertTrue(true); }";
+    for (body, for_each) in [(test.to_string(), 1), (format!("{test}\n{more}"), 2)] {
+        let mut world = World::with(&body, &[]).await.on(&[NET]);
+        let results = world.audit().await;
+        assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
+        let runs = fs::read(world.base().join("runs")).unwrap().len();
+        // And two without a mutant.
+        assert_eq!(runs, 2 + for_each * results.outcomes.len(), "{body}");
+    }
+}
+
+/// `testC` passes in the first run only, so the whole file says nothing about a mutant.
+#[tokio::test]
+async fn a_file_that_does_not_pass_again_does_not_cost_a_survivor_its_result() {
+    let body = "
+    public function testB(): void { self::assertIsInt(Price::net(3)); }
+    public function testC(): void {
+        file_put_contents('OUTSIDE/runs', '.', FILE_APPEND);
+        self::assertSame(1, filesize('OUTSIDE/runs'));
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
+}
+
 // Who is at fault.
 
 #[tokio::test]
