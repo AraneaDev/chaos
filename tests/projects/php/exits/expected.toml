@@ -1,0 +1,156 @@
+# PHPUnit itself ends with exit(3)
+[[mutant]]
+file = "src/Gate.php"
+line = 11
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+# no test has an age below 0
+[[mutant]]
+file = "src/Gate.php"
+line = 11
+mutator = "condition"
+replacement = "false"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 11
+mutator = "boundary"
+replacement = "$age <= 0"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 11
+mutator = "boundary"
+replacement = "$age > 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 11
+mutator = "boundary"
+replacement = "$age >= 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 11
+mutator = "boundary"
+replacement = "$age !== 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 11
+mutator = "boundary"
+replacement = "$age === 0"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 11
+mutator = "number"
+replacement = "0 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 11
+mutator = "number"
+replacement = "0 - 1"
+outcome = "survived"
+
+# no test gets here
+[[mutant]]
+file = "src/Gate.php"
+line = 12
+mutator = "number"
+replacement = "3 + 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 12
+mutator = "number"
+replacement = "3 - 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 15
+mutator = "return"
+replacement = "''"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 15
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 15
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# 40 and 9 are tried, far from the limit
+[[mutant]]
+file = "src/Gate.php"
+line = 15
+mutator = "boundary"
+replacement = "$age > 18"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 15
+mutator = "boundary"
+replacement = "$age < 18"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 15
+mutator = "boundary"
+replacement = "$age <= 18"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 15
+mutator = "boundary"
+replacement = "$age === 18"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 15
+mutator = "boundary"
+replacement = "$age !== 18"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 15
+mutator = "number"
+replacement = "18 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Gate.php"
+line = 15
+mutator = "number"
+replacement = "18 - 1"
+outcome = "survived"
+
+[[skipped]]
+file = "src/Gate.php"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"

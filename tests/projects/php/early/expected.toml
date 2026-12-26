@@ -1,0 +1,269 @@
+# PHPUnit frees the test before, which sinks its raft as well
+[[mutant]]
+file = "src/Raft.php"
+line = 16
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 17
+mutator = "assignment"
+replacement = "self::$sunk -= 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 17
+mutator = "assignment"
+replacement = "self::$sunk *= 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 17
+mutator = "assignment"
+replacement = "self::$sunk /= 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 17
+mutator = "assignment"
+replacement = "self::$sunk %= 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 17
+mutator = "assignment"
+replacement = "self::$sunk **= 2"
+outcome = "killed"
+
+# 2 already, from the rafts of the tests before this one
+[[mutant]]
+file = "src/Raft.php"
+line = 17
+mutator = "assignment"
+replacement = "self::$sunk = 2"
+outcome = "killed"
+
+# the test only wants more than before
+[[mutant]]
+file = "src/Raft.php"
+line = 17
+mutator = "number"
+replacement = "2 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 17
+mutator = "number"
+replacement = "2 - 1"
+outcome = "survived"
+
+# runs in the data provider, before any test
+[[mutant]]
+file = "src/Raft.php"
+line = 22
+mutator = "arithmetic"
+replacement = "$people + 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 22
+mutator = "arithmetic"
+replacement = "$people - 3"
+outcome = "killed"
+
+# 2 / 3 is no int, so the data provider fails
+[[mutant]]
+file = "src/Raft.php"
+line = 22
+mutator = "arithmetic"
+replacement = "$people / 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 22
+mutator = "arithmetic"
+replacement = "$people % 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 22
+mutator = "arithmetic"
+replacement = "$people ** 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 22
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 22
+mutator = "number"
+replacement = "3 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 22
+mutator = "number"
+replacement = "3 - 1"
+outcome = "killed"
+
+# runs in setUpBeforeClass, with 9 only
+[[mutant]]
+file = "src/Raft.php"
+line = 27
+mutator = "boundary"
+replacement = "$logs >= 7"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 27
+mutator = "boundary"
+replacement = "$logs < 7"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 27
+mutator = "boundary"
+replacement = "$logs <= 7"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 27
+mutator = "boundary"
+replacement = "$logs !== 7"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 27
+mutator = "boundary"
+replacement = "$logs === 7"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 27
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 27
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 27
+mutator = "number"
+replacement = "7 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 27
+mutator = "number"
+replacement = "7 - 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 32
+mutator = "equality"
+replacement = "$this->logs === 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 32
+mutator = "equality"
+replacement = "$this->logs < 1"
+outcome = "killed"
+
+# only 5 is tried
+[[mutant]]
+file = "src/Raft.php"
+line = 32
+mutator = "equality"
+replacement = "$this->logs > 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 32
+mutator = "equality"
+replacement = "$this->logs <= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 32
+mutator = "equality"
+replacement = "$this->logs >= 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 32
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 32
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 32
+mutator = "number"
+replacement = "1 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Raft.php"
+line = 32
+mutator = "number"
+replacement = "1 - 1"
+outcome = "survived"
+
+[[skipped]]
+file = "src/Raft.php"
+line = 20
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Raft.php"
+line = 25
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Raft.php"
+line = 30
+mutator = "call"
+reason = "a declaration cannot hold a switch"

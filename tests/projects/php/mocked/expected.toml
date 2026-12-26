@@ -1,0 +1,177 @@
+[[mutant]]
+file = "src/Alarm.php"
+line = 15
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Alarm.php"
+line = 15
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# 90 and 20 are tried
+[[mutant]]
+file = "src/Alarm.php"
+line = 15
+mutator = "boundary"
+replacement = "$degrees >= 60"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Alarm.php"
+line = 15
+mutator = "boundary"
+replacement = "$degrees < 60"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Alarm.php"
+line = 15
+mutator = "boundary"
+replacement = "$degrees <= 60"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Alarm.php"
+line = 15
+mutator = "boundary"
+replacement = "$degrees !== 60"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Alarm.php"
+line = 15
+mutator = "boundary"
+replacement = "$degrees === 60"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Alarm.php"
+line = 15
+mutator = "number"
+replacement = "60 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Alarm.php"
+line = 15
+mutator = "number"
+replacement = "60 - 1"
+outcome = "survived"
+
+# the mock wants one call
+[[mutant]]
+file = "src/Alarm.php"
+line = 16
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+# the mock wants a 3
+[[mutant]]
+file = "src/Alarm.php"
+line = 16
+mutator = "number"
+replacement = "3 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Alarm.php"
+line = 16
+mutator = "number"
+replacement = "3 - 1"
+outcome = "killed"
+
+# goes on to return false
+[[mutant]]
+file = "src/Alarm.php"
+line = 18
+mutator = "return"
+replacement = ";"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Alarm.php"
+line = 18
+mutator = "boolean"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Alarm.php"
+line = 21
+mutator = "boolean"
+replacement = "true"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Alarm.php"
+line = 13
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+# the mock takes the place of the method
+[[mutant]]
+file = "src/Siren.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$times + 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Siren.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$times - 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Siren.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$times / 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Siren.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$times % 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Siren.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$times ** 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Siren.php"
+line = 11
+mutator = "return"
+replacement = "0"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Siren.php"
+line = 11
+mutator = "number"
+replacement = "2 + 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Siren.php"
+line = 11
+mutator = "number"
+replacement = "2 - 1"
+outcome = "not_reached"
+
+[[skipped]]
+file = "src/Siren.php"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"

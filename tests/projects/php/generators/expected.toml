@@ -1,0 +1,176 @@
+[[mutant]]
+file = "src/Ladder.php"
+line = 11
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 12
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 12
+mutator = "number"
+replacement = "1 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 12
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 12
+mutator = "boundary"
+replacement = "$rung < $rungs"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 12
+mutator = "boundary"
+replacement = "$rung == $rungs"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 12
+mutator = "boundary"
+replacement = "$rung != $rungs"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 12
+mutator = "boundary"
+replacement = "$rung > $rungs"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 12
+mutator = "boundary"
+replacement = "$rung >= $rungs"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 12
+mutator = "boundary"
+replacement = "$rung === $rungs"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 12
+mutator = "boundary"
+replacement = "$rung !== $rungs"
+outcome = "killed"
+
+# 1, 0, -1 and so on: the test stops after ten
+[[mutant]]
+file = "src/Ladder.php"
+line = 12
+mutator = "assignment"
+replacement = "$rung--"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 13
+mutator = "arithmetic"
+replacement = "$rung + 10"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 13
+mutator = "arithmetic"
+replacement = "$rung - 10"
+outcome = "killed"
+
+# 0.1: the type of what a generator yields is not checked
+[[mutant]]
+file = "src/Ladder.php"
+line = 13
+mutator = "arithmetic"
+replacement = "$rung / 10"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 13
+mutator = "arithmetic"
+replacement = "$rung % 10"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 13
+mutator = "arithmetic"
+replacement = "$rung ** 10"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 13
+mutator = "number"
+replacement = "10 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 13
+mutator = "number"
+replacement = "10 - 1"
+outcome = "killed"
+
+# no test asks for what it returns
+[[mutant]]
+file = "src/Ladder.php"
+line = 16
+mutator = "return"
+replacement = "null"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 21
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+# the test only takes the first one
+[[mutant]]
+file = "src/Ladder.php"
+line = 23
+mutator = "number"
+replacement = "0 + 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Ladder.php"
+line = 23
+mutator = "number"
+replacement = "0 - 1"
+outcome = "not_reached"
+
+[[skipped]]
+file = "src/Ladder.php"
+line = 10
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Ladder.php"
+line = 20
+mutator = "call"
+reason = "a declaration cannot hold a switch"

@@ -1,0 +1,99 @@
+[[mutant]]
+file = "src/Signal.php"
+line = 17
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+# UnhandledMatchError
+[[mutant]]
+file = "src/Signal.php"
+line = 18
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Signal.php"
+line = 18
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Signal.php"
+line = 18
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+# compared on the way to Go, and no test has Slow
+[[mutant]]
+file = "src/Signal.php"
+line = 19
+mutator = "match"
+replacement = "never matches"
+outcome = "survived"
+
+# no test asks for the speed of Slow
+[[mutant]]
+file = "src/Signal.php"
+line = 19
+mutator = "number"
+replacement = "30 + 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Signal.php"
+line = 19
+mutator = "number"
+replacement = "30 - 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Signal.php"
+line = 20
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Signal.php"
+line = 20
+mutator = "number"
+replacement = "80 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Signal.php"
+line = 20
+mutator = "number"
+replacement = "80 - 1"
+outcome = "killed"
+
+# the only text in the test exists
+[[mutant]]
+file = "src/Signal.php"
+line = 26
+mutator = "logic"
+replacement = "self::tryFrom($text)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Signal.php"
+line = 26
+mutator = "logic"
+replacement = "self::START"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Signal.php"
+line = 15
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Signal.php"
+line = 24
+mutator = "call"
+reason = "a declaration cannot hold a switch"

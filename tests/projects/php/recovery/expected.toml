@@ -1,0 +1,107 @@
+[[mutant]]
+file = "src/Archive.php"
+line = 15
+mutator = "return"
+replacement = "''"
+outcome = "killed"
+
+# the error of the test is not caught any more
+[[mutant]]
+file = "src/Archive.php"
+line = 16
+mutator = "exception"
+replacement = "catch (\\DomainException $error)"
+outcome = "killed"
+
+# nothing throws the other type
+[[mutant]]
+file = "src/Archive.php"
+line = 16
+mutator = "exception"
+replacement = "catch (\\InvalidArgumentException $error)"
+outcome = "survived"
+
+# no test looks for the line of the finally
+[[mutant]]
+file = "src/Archive.php"
+line = 20
+mutator = "branch"
+replacement = "{ $this->log[] = 'closed'; }"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Archive.php"
+line = 20
+mutator = "branch"
+replacement = "{}"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Archive.php"
+line = 27
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Archive.php"
+line = 27
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Archive.php"
+line = 27
+mutator = "equality"
+replacement = "$page !== ''"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Archive.php"
+line = 27
+mutator = "equality"
+replacement = "$page >= ''"
+outcome = "killed"
+
+# nothing but the empty text is not above it
+[[mutant]]
+file = "src/Archive.php"
+line = 27
+mutator = "equality"
+replacement = "$page <= ''"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Archive.php"
+line = 27
+mutator = "equality"
+replacement = "$page > ''"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Archive.php"
+line = 27
+mutator = "equality"
+replacement = "$page < ''"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Archive.php"
+line = 28
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Archive.php"
+line = 31
+mutator = "return"
+replacement = "''"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Archive.php"
+line = 12
+mutator = "call"
+reason = "a declaration cannot hold a switch"

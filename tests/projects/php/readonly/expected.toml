@@ -1,0 +1,126 @@
+# nothing throws. The properties still get their values
+[[mutant]]
+file = "src/Point.php"
+line = 10
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Point.php"
+line = 11
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Point.php"
+line = 11
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# 1 and -5 are tried, and 4 by right
+[[mutant]]
+file = "src/Point.php"
+line = 11
+mutator = "boundary"
+replacement = "$x <= 0"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Point.php"
+line = 11
+mutator = "boundary"
+replacement = "$x > 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Point.php"
+line = 11
+mutator = "boundary"
+replacement = "$x >= 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Point.php"
+line = 11
+mutator = "boundary"
+replacement = "$x !== 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Point.php"
+line = 11
+mutator = "boundary"
+replacement = "$x === 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Point.php"
+line = 11
+mutator = "number"
+replacement = "0 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Point.php"
+line = 11
+mutator = "number"
+replacement = "0 - 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Point.php"
+line = 12
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+# -2 is left of the map
+[[mutant]]
+file = "src/Point.php"
+line = 18
+mutator = "arithmetic"
+replacement = "$this->x - $steps"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Point.php"
+line = 18
+mutator = "arithmetic"
+replacement = "$this->x * $steps"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Point.php"
+line = 18
+mutator = "arithmetic"
+replacement = "$this->x / $steps"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Point.php"
+line = 18
+mutator = "arithmetic"
+replacement = "$this->x % $steps"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Point.php"
+line = 18
+mutator = "arithmetic"
+replacement = "$this->x ** $steps"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Point.php"
+line = 9
+mutator = "number"
+reason = "PHP reads it before a switch can work"
+
+[[skipped]]
+file = "src/Point.php"
+line = 16
+mutator = "call"
+reason = "a declaration cannot hold a switch"

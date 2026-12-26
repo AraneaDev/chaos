@@ -1,0 +1,132 @@
+[[mutant]]
+file = "src/Register.php"
+line = 16
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Register.php"
+line = 17
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Register.php"
+line = 17
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Register.php"
+line = 17
+mutator = "equality"
+replacement = "$name !== ''"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Register.php"
+line = 17
+mutator = "equality"
+replacement = "$name >= ''"
+outcome = "killed"
+
+# nothing but the empty text is not above it
+[[mutant]]
+file = "src/Register.php"
+line = 17
+mutator = "equality"
+replacement = "$name <= ''"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Register.php"
+line = 17
+mutator = "equality"
+replacement = "$name > ''"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Register.php"
+line = 17
+mutator = "equality"
+replacement = "$name < ''"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Register.php"
+line = 18
+mutator = "loop"
+replacement = "break"
+outcome = "killed"
+
+# no name in the test has a space
+[[mutant]]
+file = "src/Register.php"
+line = 20
+mutator = "unwrap"
+replacement = "$name"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Register.php"
+line = 23
+mutator = "unwrap"
+replacement = "$kept"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Register.php"
+line = 23
+mutator = "return"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Register.php"
+line = 28
+mutator = "logic"
+replacement = "min($first, $second)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Register.php"
+line = 28
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+# the test gives capitals already
+[[mutant]]
+file = "src/Register.php"
+line = 33
+mutator = "unwrap"
+replacement = "$name"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Register.php"
+line = 33
+mutator = "return"
+replacement = "''"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Register.php"
+line = 13
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Register.php"
+line = 26
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Register.php"
+line = 31
+mutator = "call"
+reason = "a declaration cannot hold a switch"

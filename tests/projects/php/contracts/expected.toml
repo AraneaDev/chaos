@@ -1,0 +1,160 @@
+[[mutant]]
+file = "src/Shape.php"
+line = 20
+mutator = "arithmetic"
+replacement = "$this->sides() + $this->side()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 20
+mutator = "arithmetic"
+replacement = "$this->sides() - $this->side()"
+outcome = "killed"
+
+# 4 / 5 is no int
+[[mutant]]
+file = "src/Shape.php"
+line = 20
+mutator = "arithmetic"
+replacement = "$this->sides() / $this->side()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 20
+mutator = "arithmetic"
+replacement = "$this->sides() % $this->side()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 20
+mutator = "arithmetic"
+replacement = "$this->sides() ** $this->side()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 20
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 25
+mutator = "equality"
+replacement = "$this->sides() !== self::FEWEST"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 25
+mutator = "equality"
+replacement = "$this->sides() >= self::FEWEST"
+outcome = "killed"
+
+# 4 and 3 sides are tried, and there is nothing below
+[[mutant]]
+file = "src/Shape.php"
+line = 25
+mutator = "equality"
+replacement = "$this->sides() <= self::FEWEST"
+outcome = "survived"
+
+# only the class in the test sees it
+[[mutant]]
+file = "src/Shape.php"
+line = 25
+mutator = "equality"
+replacement = "$this->sides() > self::FEWEST"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 25
+mutator = "equality"
+replacement = "$this->sides() < self::FEWEST"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 25
+mutator = "equality"
+replacement = "$this->sides() == self::FEWEST"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 25
+mutator = "equality"
+replacement = "$this->sides() != self::FEWEST"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 25
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 25
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 37
+mutator = "sign"
+replacement = "-4"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 37
+mutator = "number"
+replacement = "4 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 37
+mutator = "number"
+replacement = "4 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 37
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shape.php"
+line = 42
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Shape.php"
+line = 18
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Shape.php"
+line = 23
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Shape.php"
+line = 35
+mutator = "call"
+reason = "a declaration cannot hold a switch"

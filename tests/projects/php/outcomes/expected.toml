@@ -1,0 +1,243 @@
+[[mutant]]
+file = "src/Fare.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$base - $extra"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$base * $extra"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$base / $extra"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$base % $extra"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$base ** $extra"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 11
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+# the only test uses 500, far from the limit
+[[mutant]]
+file = "src/Fare.php"
+line = 16
+mutator = "boundary"
+replacement = "$kilometres >= 100"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 16
+mutator = "boundary"
+replacement = "$kilometres < 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 16
+mutator = "boundary"
+replacement = "$kilometres <= 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 16
+mutator = "boundary"
+replacement = "$kilometres !== 100"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 16
+mutator = "boundary"
+replacement = "$kilometres === 100"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 16
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 16
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 16
+mutator = "number"
+replacement = "100 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 16
+mutator = "number"
+replacement = "100 - 1"
+outcome = "survived"
+
+# no test calls refund
+[[mutant]]
+file = "src/Fare.php"
+line = 21
+mutator = "arithmetic"
+replacement = "$paid + 5"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 21
+mutator = "arithmetic"
+replacement = "$paid * 5"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 21
+mutator = "arithmetic"
+replacement = "$paid / 5"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 21
+mutator = "arithmetic"
+replacement = "$paid % 5"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 21
+mutator = "arithmetic"
+replacement = "$paid ** 5"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 21
+mutator = "return"
+replacement = "0"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 21
+mutator = "number"
+replacement = "5 + 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Fare.php"
+line = 21
+mutator = "number"
+replacement = "5 - 1"
+outcome = "not_reached"
+
+[[skipped]]
+file = "src/Fare.php"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Fare.php"
+line = 14
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Fare.php"
+line = 19
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+# no test loads this file
+[[mutant]]
+file = "src/Spare.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$amount + 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Spare.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$amount - 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Spare.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$amount * 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Spare.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$amount % 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Spare.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$amount ** 2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Spare.php"
+line = 11
+mutator = "return"
+replacement = "0.0"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Spare.php"
+line = 11
+mutator = "number"
+replacement = "2 + 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Spare.php"
+line = 11
+mutator = "number"
+replacement = "2 - 1"
+outcome = "not_reached"
+
+[[skipped]]
+file = "src/Spare.php"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"

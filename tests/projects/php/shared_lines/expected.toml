@@ -1,0 +1,162 @@
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# no test has two the same
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "boundary"
+replacement = "$a >= $b"
+outcome = "survived"
+
+# 2 and 3: -1
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "boundary"
+replacement = "$a != $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "boundary"
+replacement = "$a == $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "boundary"
+replacement = "$a < $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "boundary"
+replacement = "$a <= $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "boundary"
+replacement = "$a !== $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "boundary"
+replacement = "$a === $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "return"
+replacement = ";"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "arithmetic"
+replacement = "$a + $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "arithmetic"
+replacement = "$a * $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "arithmetic"
+replacement = "$a / $b"
+outcome = "killed"
+
+# 9 % 5 is 4 as well
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "arithmetic"
+replacement = "$a % $b"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "arithmetic"
+replacement = "$a ** $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "arithmetic"
+replacement = "$a + $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "arithmetic"
+replacement = "$a - $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "arithmetic"
+replacement = "$a / $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "arithmetic"
+replacement = "$a % $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "arithmetic"
+replacement = "$a ** $b"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Knot.php"
+line = 7
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Knot.php"
+line = 7
+mutator = "call"
+reason = "a declaration cannot hold a switch"

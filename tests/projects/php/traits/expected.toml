@@ -1,0 +1,120 @@
+[[mutant]]
+file = "src/Ages.php"
+line = 13
+mutator = "assignment"
+replacement = "$this->age -= $years"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ages.php"
+line = 13
+mutator = "assignment"
+replacement = "$this->age *= $years"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ages.php"
+line = 13
+mutator = "assignment"
+replacement = "$this->age /= $years"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ages.php"
+line = 13
+mutator = "assignment"
+replacement = "$this->age %= $years"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ages.php"
+line = 13
+mutator = "assignment"
+replacement = "$this->age **= $years"
+outcome = "killed"
+
+# each one grows once, from 0
+[[mutant]]
+file = "src/Ages.php"
+line = 13
+mutator = "assignment"
+replacement = "$this->age = $years"
+outcome = "survived"
+
+# no test has the limit itself
+[[mutant]]
+file = "src/Ages.php"
+line = 20
+mutator = "boundary"
+replacement = "$this->age >= static::OLD"
+outcome = "survived"
+
+# only the Oak sees it: 150 is not 200
+[[mutant]]
+file = "src/Ages.php"
+line = 20
+mutator = "boundary"
+replacement = "$this->age != static::OLD"
+outcome = "killed"
+
+# only the Mouse sees it: 3 is not 2
+[[mutant]]
+file = "src/Ages.php"
+line = 20
+mutator = "boundary"
+replacement = "$this->age == static::OLD"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ages.php"
+line = 20
+mutator = "boundary"
+replacement = "$this->age < static::OLD"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ages.php"
+line = 20
+mutator = "boundary"
+replacement = "$this->age <= static::OLD"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ages.php"
+line = 20
+mutator = "boundary"
+replacement = "$this->age !== static::OLD"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ages.php"
+line = 20
+mutator = "boundary"
+replacement = "$this->age === static::OLD"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ages.php"
+line = 20
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Ages.php"
+line = 20
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Ages.php"
+line = 11
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Ages.php"
+line = 18
+mutator = "call"
+reason = "a declaration cannot hold a switch"

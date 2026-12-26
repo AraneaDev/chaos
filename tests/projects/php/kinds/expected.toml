@@ -1,0 +1,303 @@
+[[mutant]]
+file = "src/Harvest.php"
+line = 11
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 11
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 12
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 12
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 12
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 12
+mutator = "boundary"
+replacement = "$i <= $crates"
+outcome = "killed"
+
+# the count goes up by one, so it never jumps over the limit
+[[mutant]]
+file = "src/Harvest.php"
+line = 12
+mutator = "boundary"
+replacement = "$i != $crates"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 12
+mutator = "boundary"
+replacement = "$i == $crates"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 12
+mutator = "boundary"
+replacement = "$i > $crates"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 12
+mutator = "boundary"
+replacement = "$i >= $crates"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 12
+mutator = "boundary"
+replacement = "$i !== $crates"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 12
+mutator = "boundary"
+replacement = "$i === $crates"
+outcome = "killed"
+
+# goes down and never gets to the limit
+[[mutant]]
+file = "src/Harvest.php"
+line = 12
+mutator = "assignment"
+replacement = "$i--"
+outcome = "timed_out"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 13
+mutator = "assignment"
+replacement = "$weight -= $each"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 13
+mutator = "assignment"
+replacement = "$weight *= $each"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 13
+mutator = "assignment"
+replacement = "$weight /= $each"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 13
+mutator = "assignment"
+replacement = "$weight %= $each"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 13
+mutator = "assignment"
+replacement = "$weight **= $each"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 13
+mutator = "assignment"
+replacement = "$weight = $each"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 16
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+# falls into the next case: -2
+[[mutant]]
+file = "src/Harvest.php"
+line = 22
+mutator = "branch"
+replacement = "case 'red':"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 23
+mutator = "return"
+replacement = ";"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 23
+mutator = "sign"
+replacement = "-1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 23
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 23
+mutator = "number"
+replacement = "1 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 23
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+# falls into the default: 0
+[[mutant]]
+file = "src/Harvest.php"
+line = 24
+mutator = "branch"
+replacement = "case 'green':"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 25
+mutator = "return"
+replacement = ";"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 25
+mutator = "sign"
+replacement = "+2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 25
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 25
+mutator = "number"
+replacement = "2 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 25
+mutator = "number"
+replacement = "2 - 1"
+outcome = "killed"
+
+# no test has another colour
+[[mutant]]
+file = "src/Harvest.php"
+line = 26
+mutator = "branch"
+replacement = "default:"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 27
+mutator = "number"
+replacement = "0 + 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 27
+mutator = "number"
+replacement = "0 - 1"
+outcome = "not_reached"
+
+# (true, false) and (false, true) are the same for both
+[[mutant]]
+file = "src/Harvest.php"
+line = 33
+mutator = "logic"
+replacement = "$dry || !$paid"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 33
+mutator = "logic"
+replacement = "$dry xor !$paid"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 33
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 33
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Harvest.php"
+line = 33
+mutator = "logic"
+replacement = "$paid"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Harvest.php"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Harvest.php"
+line = 19
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Harvest.php"
+line = 31
+mutator = "call"
+reason = "a declaration cannot hold a switch"

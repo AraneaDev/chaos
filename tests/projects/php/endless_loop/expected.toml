@@ -1,0 +1,148 @@
+[[mutant]]
+file = "src/Countdown.php"
+line = 11
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 11
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 12
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 12
+mutator = "boundary"
+replacement = "$from >= 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 12
+mutator = "boundary"
+replacement = "$from < 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 12
+mutator = "boundary"
+replacement = "$from <= 0"
+outcome = "killed"
+
+# the count goes down by one, so it stops at 0
+[[mutant]]
+file = "src/Countdown.php"
+line = 12
+mutator = "boundary"
+replacement = "$from !== 0"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 12
+mutator = "boundary"
+replacement = "$from === 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 12
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 12
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 13
+mutator = "assignment"
+replacement = "$from += 1"
+outcome = "timed_out"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 13
+mutator = "assignment"
+replacement = "$from *= 1"
+outcome = "timed_out"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 13
+mutator = "assignment"
+replacement = "$from /= 1"
+outcome = "timed_out"
+
+# 3 % 1 is 0, one step
+[[mutant]]
+file = "src/Countdown.php"
+line = 13
+mutator = "assignment"
+replacement = "$from %= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 13
+mutator = "assignment"
+replacement = "$from **= 1"
+outcome = "timed_out"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 13
+mutator = "assignment"
+replacement = "$from = 1"
+outcome = "timed_out"
+
+# 3, 1, -1: two steps
+[[mutant]]
+file = "src/Countdown.php"
+line = 13
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 13
+mutator = "number"
+replacement = "1 - 1"
+outcome = "timed_out"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 14
+mutator = "assignment"
+replacement = "$steps--"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Countdown.php"
+line = 17
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Countdown.php"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"

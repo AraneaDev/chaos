@@ -1,0 +1,69 @@
+[[mutant]]
+file = "src/Label.php"
+line = 11
+mutator = "collection"
+replacement = "$note"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Label.php"
+line = 11
+mutator = "collection"
+replacement = "'Dear ' . $name"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Label.php"
+line = 11
+mutator = "collection"
+replacement = "'Dear ' . $note . $name"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Label.php"
+line = 11
+mutator = "return"
+replacement = "''"
+outcome = "killed"
+
+# the test never asks for the greeting
+[[mutant]]
+file = "src/Label.php"
+line = 11
+mutator = "collection"
+replacement = "$name"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Label.php"
+line = 11
+mutator = "collection"
+replacement = "'Dear '"
+outcome = "killed"
+
+# Ann, the greeting and then !
+[[mutant]]
+file = "src/Label.php"
+line = 11
+mutator = "collection"
+replacement = "$name . 'Dear '"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Label.php"
+line = 11
+mutator = "string"
+replacement = "''"
+outcome = "survived"
+
+[[skipped]]
+file = "src/Label.php"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Label.php"
+line = 9
+mutator = "string"
+reason = "PHP reads it before a switch can work"

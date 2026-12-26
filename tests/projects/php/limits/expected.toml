@@ -1,0 +1,209 @@
+[[mutant]]
+file = "src/Lift.php"
+line = 11
+mutator = "boundary"
+replacement = "$people < 8"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 11
+mutator = "boundary"
+replacement = "$people > 8"
+outcome = "killed"
+
+# only 8 itself is tried
+[[mutant]]
+file = "src/Lift.php"
+line = 11
+mutator = "boundary"
+replacement = "$people >= 8"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 11
+mutator = "boundary"
+replacement = "$people === 8"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 11
+mutator = "boundary"
+replacement = "$people !== 8"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 11
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 11
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 11
+mutator = "number"
+replacement = "8 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 11
+mutator = "number"
+replacement = "8 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 16
+mutator = "boundary"
+replacement = "$minutes > 5"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 16
+mutator = "boundary"
+replacement = "$minutes < 5"
+outcome = "killed"
+
+# only 5 itself is tried
+[[mutant]]
+file = "src/Lift.php"
+line = 16
+mutator = "boundary"
+replacement = "$minutes <= 5"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 16
+mutator = "boundary"
+replacement = "$minutes === 5"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 16
+mutator = "boundary"
+replacement = "$minutes !== 5"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 16
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 16
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 16
+mutator = "number"
+replacement = "5 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 16
+mutator = "number"
+replacement = "5 - 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 21
+mutator = "equality"
+replacement = "$floor !== 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 21
+mutator = "equality"
+replacement = "$floor >= 0"
+outcome = "killed"
+
+# 0 and 2 are tried, nothing below 0
+[[mutant]]
+file = "src/Lift.php"
+line = 21
+mutator = "equality"
+replacement = "$floor <= 0"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 21
+mutator = "equality"
+replacement = "$floor > 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 21
+mutator = "equality"
+replacement = "$floor < 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 21
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 21
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 21
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Lift.php"
+line = 21
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Lift.php"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Lift.php"
+line = 14
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Lift.php"
+line = 19
+mutator = "call"
+reason = "a declaration cannot hold a switch"

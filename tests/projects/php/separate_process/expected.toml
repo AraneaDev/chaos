@@ -1,0 +1,139 @@
+# an undefined constant
+[[mutant]]
+file = "src/Mode.php"
+line = 11
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$level - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$level * 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$level / 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$level % 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$level ** 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 11
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 11
+mutator = "number"
+replacement = "1 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 13
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+# only 9 is tried
+[[mutant]]
+file = "src/Mode.php"
+line = 18
+mutator = "boundary"
+replacement = "$level >= 5"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 18
+mutator = "boundary"
+replacement = "$level < 5"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 18
+mutator = "boundary"
+replacement = "$level <= 5"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 18
+mutator = "boundary"
+replacement = "$level !== 5"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 18
+mutator = "boundary"
+replacement = "$level === 5"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 18
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 18
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 18
+mutator = "number"
+replacement = "5 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Mode.php"
+line = 18
+mutator = "number"
+replacement = "5 - 1"
+outcome = "survived"
+
+[[skipped]]
+file = "src/Mode.php"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Mode.php"
+line = 16
+mutator = "call"
+reason = "a declaration cannot hold a switch"

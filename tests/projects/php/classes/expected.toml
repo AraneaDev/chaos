@@ -1,0 +1,159 @@
+[[mutant]]
+file = "src/Basket.php"
+line = 14
+mutator = "arithmetic"
+replacement = "($this->pieces[$fruit] ?? 0) - $pieces"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 14
+mutator = "arithmetic"
+replacement = "($this->pieces[$fruit] ?? 0) * $pieces"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 14
+mutator = "arithmetic"
+replacement = "($this->pieces[$fruit] ?? 0) / $pieces"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 14
+mutator = "arithmetic"
+replacement = "($this->pieces[$fruit] ?? 0) % $pieces"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 14
+mutator = "arithmetic"
+replacement = "($this->pieces[$fruit] ?? 0) ** $pieces"
+outcome = "killed"
+
+# an undefined key gives a warning and then null, which adds nothing. PHPUnit accepts warnings
+[[mutant]]
+file = "src/Basket.php"
+line = 14
+mutator = "logic"
+replacement = "$this->pieces[$fruit]"
+outcome = "survived"
+
+# the second pear replaces the first: 7 and not 9
+[[mutant]]
+file = "src/Basket.php"
+line = 14
+mutator = "logic"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 14
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 14
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 21
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 26
+mutator = "equality"
+replacement = "$this->pieces !== []"
+outcome = "killed"
+
+# isEmpty is only asked of an empty basket
+[[mutant]]
+file = "src/Basket.php"
+line = 26
+mutator = "equality"
+replacement = "$this->pieces >= []"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 26
+mutator = "equality"
+replacement = "$this->pieces <= []"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 26
+mutator = "equality"
+replacement = "$this->pieces > []"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 26
+mutator = "equality"
+replacement = "$this->pieces < []"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 26
+mutator = "equality"
+replacement = "$this->pieces == []"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 26
+mutator = "equality"
+replacement = "$this->pieces != []"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 26
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Basket.php"
+line = 26
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Basket.php"
+line = 12
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Basket.php"
+line = 12
+mutator = "number"
+reason = "PHP reads it before a switch can work"
+
+[[skipped]]
+file = "src/Basket.php"
+line = 19
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Basket.php"
+line = 24
+mutator = "call"
+reason = "a declaration cannot hold a switch"

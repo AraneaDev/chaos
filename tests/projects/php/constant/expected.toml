@@ -1,0 +1,96 @@
+[[mutant]]
+file = "src/Oven.php"
+line = 17
+mutator = "logic"
+replacement = "max(self::HOTTEST, $this->degrees + $by)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Oven.php"
+line = 17
+mutator = "arithmetic"
+replacement = "$this->degrees - $by"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Oven.php"
+line = 17
+mutator = "arithmetic"
+replacement = "$this->degrees * $by"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Oven.php"
+line = 17
+mutator = "arithmetic"
+replacement = "$this->degrees / $by"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Oven.php"
+line = 17
+mutator = "arithmetic"
+replacement = "$this->degrees % $by"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Oven.php"
+line = 17
+mutator = "arithmetic"
+replacement = "$this->degrees ** $by"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Oven.php"
+line = 19
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+# the only program in the test exists
+[[mutant]]
+file = "src/Oven.php"
+line = 24
+mutator = "logic"
+replacement = "self::PROGRAMS[$program]"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Oven.php"
+line = 24
+mutator = "logic"
+replacement = "0"
+outcome = "killed"
+
+# PHP does not come here when the key exists
+[[mutant]]
+file = "src/Oven.php"
+line = 24
+mutator = "number"
+replacement = "0 + 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Oven.php"
+line = 24
+mutator = "number"
+replacement = "0 - 1"
+outcome = "not_reached"
+
+[[skipped]]
+file = "src/Oven.php"
+line = 15
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Oven.php"
+line = 15
+mutator = "number"
+reason = "PHP reads it before a switch can work"
+
+[[skipped]]
+file = "src/Oven.php"
+line = 22
+mutator = "call"
+reason = "a declaration cannot hold a switch"

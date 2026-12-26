@@ -1,0 +1,237 @@
+[[mutant]]
+file = "src/dice.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$eyes % SIDES - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$eyes % SIDES * 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$eyes % SIDES / 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$eyes % SIDES % 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 11
+mutator = "arithmetic"
+replacement = "($eyes % SIDES) ** 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 11
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$eyes + SIDES"
+outcome = "killed"
+
+# 8 - 6 + 1 is 3 as well, but 14 - 6 + 1 is not
+[[mutant]]
+file = "src/dice.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$eyes - SIDES"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$eyes * SIDES"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$eyes / SIDES"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$eyes ** SIDES"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 11
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 11
+mutator = "number"
+replacement = "1 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 16
+mutator = "equality"
+replacement = "$first !== $second"
+outcome = "killed"
+
+# only two the same are tried
+[[mutant]]
+file = "src/dice.php"
+line = 16
+mutator = "equality"
+replacement = "$first >= $second"
+outcome = "survived"
+
+[[mutant]]
+file = "src/dice.php"
+line = 16
+mutator = "equality"
+replacement = "$first <= $second"
+outcome = "survived"
+
+[[mutant]]
+file = "src/dice.php"
+line = 16
+mutator = "equality"
+replacement = "$first > $second"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 16
+mutator = "equality"
+replacement = "$first < $second"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 16
+mutator = "equality"
+replacement = "$first == $second"
+outcome = "survived"
+
+[[mutant]]
+file = "src/dice.php"
+line = 16
+mutator = "equality"
+replacement = "$first != $second"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 16
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/dice.php"
+line = 16
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# runs while the file loads, and the function does not exist then
+[[mutant]]
+file = "src/dice.php"
+line = 19
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+# roll is never declared
+[[mutant]]
+file = "src/dice.php"
+line = 19
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 19
+mutator = "logic"
+replacement = "function_exists('App\\Dice\\roll')"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 22
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 22
+mutator = "arithmetic"
+replacement = "$seed + 7"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 22
+mutator = "arithmetic"
+replacement = "$seed - 7"
+outcome = "killed"
+
+# 2 / 7 is no int
+[[mutant]]
+file = "src/dice.php"
+line = 22
+mutator = "arithmetic"
+replacement = "$seed / 7"
+outcome = "killed"
+
+# 2 % 7 is 2, and 2 + 1 is 3
+[[mutant]]
+file = "src/dice.php"
+line = 22
+mutator = "arithmetic"
+replacement = "$seed % 7"
+outcome = "survived"
+
+# 128 % 6 + 1 is 3 as well
+[[mutant]]
+file = "src/dice.php"
+line = 22
+mutator = "arithmetic"
+replacement = "$seed ** 7"
+outcome = "survived"
+
+[[mutant]]
+file = "src/dice.php"
+line = 22
+mutator = "number"
+replacement = "7 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/dice.php"
+line = 22
+mutator = "number"
+replacement = "7 - 1"
+outcome = "killed"

@@ -1,0 +1,113 @@
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "equality"
+replacement = "preg_match('/^[A-Z]{2}\\d+$/', $plate) !== 1"
+outcome = "killed"
+
+# preg_match gives 0 or 1
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "equality"
+replacement = "preg_match('/^[A-Z]{2}\\d+$/', $plate) >= 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "equality"
+replacement = "preg_match('/^[A-Z]{2}\\d+$/', $plate) <= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "equality"
+replacement = "preg_match('/^[A-Z]{2}\\d+$/', $plate) > 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "equality"
+replacement = "preg_match('/^[A-Z]{2}\\d+$/', $plate) < 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# xAB1 would be valid
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "regex"
+replacement = "'/[A-Z]{2}\\d+$/'"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "regex"
+replacement = "'/^[^A-Z]{2}\\d+$/'"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "regex"
+replacement = "'/^[A-Z]\\d+$/'"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "regex"
+replacement = "'/^[A-Z]{2}\\D+$/'"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "regex"
+replacement = "'/^[A-Z]{2}\\d$/'"
+outcome = "killed"
+
+# no test has something after the digits
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "regex"
+replacement = "'/^[A-Z]{2}\\d+/'"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Plate.php"
+line = 11
+mutator = "number"
+replacement = "1 - 1"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Plate.php"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"

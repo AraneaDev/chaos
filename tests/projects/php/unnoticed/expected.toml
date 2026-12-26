@@ -1,0 +1,185 @@
+[[mutant]]
+file = "src/Inbox.php"
+line = 13
+mutator = "return"
+replacement = "''"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 15
+mutator = "return"
+replacement = "''"
+outcome = "killed"
+
+# half throws before anything is added, and the catch gives 1
+[[mutant]]
+file = "src/Inbox.php"
+line = 22
+mutator = "arithmetic"
+replacement = "self::half($pages) - 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 22
+mutator = "arithmetic"
+replacement = "self::half($pages) * 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 22
+mutator = "arithmetic"
+replacement = "self::half($pages) / 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 22
+mutator = "arithmetic"
+replacement = "self::half($pages) % 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 22
+mutator = "arithmetic"
+replacement = "self::half($pages) ** 1"
+outcome = "survived"
+
+# without half nothing throws: 0 and not 1
+[[mutant]]
+file = "src/Inbox.php"
+line = 22
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+# half throws before PHP gets to this number
+[[mutant]]
+file = "src/Inbox.php"
+line = 22
+mutator = "number"
+replacement = "1 + 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 22
+mutator = "number"
+replacement = "1 - 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 24
+mutator = "sign"
+replacement = "-1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 24
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 24
+mutator = "number"
+replacement = "1 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 24
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+# the test only asks for a text that is not empty
+[[mutant]]
+file = "src/Inbox.php"
+line = 30
+mutator = "unwrap"
+replacement = "$name"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 30
+mutator = "return"
+replacement = "''"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 35
+mutator = "arithmetic"
+replacement = "$pages + 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 35
+mutator = "arithmetic"
+replacement = "$pages - 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 35
+mutator = "arithmetic"
+replacement = "$pages * 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 35
+mutator = "arithmetic"
+replacement = "$pages % 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 35
+mutator = "arithmetic"
+replacement = "$pages ** 2"
+outcome = "killed"
+
+# 0 + 1 is what the catch gives as well
+[[mutant]]
+file = "src/Inbox.php"
+line = 35
+mutator = "return"
+replacement = "0"
+outcome = "survived"
+
+# 5 / 3 is no int either
+[[mutant]]
+file = "src/Inbox.php"
+line = 35
+mutator = "number"
+replacement = "2 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Inbox.php"
+line = 35
+mutator = "number"
+replacement = "2 - 1"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Inbox.php"
+line = 10
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Inbox.php"
+line = 19
+mutator = "call"
+reason = "a declaration cannot hold a switch"

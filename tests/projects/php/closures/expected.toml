@@ -1,0 +1,250 @@
+[[mutant]]
+file = "src/Menu.php"
+line = 15
+mutator = "unwrap"
+replacement = "$prices"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 15
+mutator = "return"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 15
+mutator = "arithmetic"
+replacement = "$price - $tip"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 15
+mutator = "arithmetic"
+replacement = "$price * $tip"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 15
+mutator = "arithmetic"
+replacement = "$price / $tip"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 15
+mutator = "arithmetic"
+replacement = "$price % $tip"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 15
+mutator = "arithmetic"
+replacement = "$price ** $tip"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 15
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+# 4, 30 and 9 are tried
+[[mutant]]
+file = "src/Menu.php"
+line = 25
+mutator = "boundary"
+replacement = "$price <= 10"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 25
+mutator = "boundary"
+replacement = "$price > 10"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 25
+mutator = "boundary"
+replacement = "$price >= 10"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 25
+mutator = "boundary"
+replacement = "$price !== 10"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 25
+mutator = "boundary"
+replacement = "$price === 10"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 25
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 25
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 25
+mutator = "number"
+replacement = "10 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 25
+mutator = "number"
+replacement = "10 - 1"
+outcome = "killed"
+
+# the keys stay 0 and 2
+[[mutant]]
+file = "src/Menu.php"
+line = 28
+mutator = "unwrap"
+replacement = "array_filter($prices, $isCheap)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 28
+mutator = "return"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 28
+mutator = "unwrap"
+replacement = "$prices"
+outcome = "killed"
+
+# the test always gives dishes
+[[mutant]]
+file = "src/Menu.php"
+line = 33
+mutator = "chain"
+replacement = "$dishes->count()"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 33
+mutator = "return"
+replacement = "null"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 39
+mutator = "unwrap"
+replacement = "$prices"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 39
+mutator = "return"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 44
+mutator = "arithmetic"
+replacement = "2 + $price"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 44
+mutator = "arithmetic"
+replacement = "2 - $price"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 44
+mutator = "arithmetic"
+replacement = "2 / $price"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 44
+mutator = "arithmetic"
+replacement = "2 % $price"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 44
+mutator = "arithmetic"
+replacement = "2 ** $price"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 44
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 44
+mutator = "number"
+replacement = "2 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Menu.php"
+line = 44
+mutator = "number"
+replacement = "2 - 1"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Menu.php"
+line = 13
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Menu.php"
+line = 22
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Menu.php"
+line = 31
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Menu.php"
+line = 37
+mutator = "call"
+reason = "a declaration cannot hold a switch"

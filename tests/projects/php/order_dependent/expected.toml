@@ -1,0 +1,236 @@
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "arithmetic"
+replacement = "self::$value * 2 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "arithmetic"
+replacement = "self::$value * 2 * 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "arithmetic"
+replacement = "self::$value * 2 / 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "arithmetic"
+replacement = "self::$value * 2 % 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "arithmetic"
+replacement = "(self::$value * 2) ** 1"
+outcome = "killed"
+
+# testFirst: 0 + 2 + 1
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "arithmetic"
+replacement = "self::$value + 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "arithmetic"
+replacement = "self::$value - 2"
+outcome = "killed"
+
+# the first value is right, only testSecond sees it: 1 / 2 is no int
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "arithmetic"
+replacement = "self::$value / 2"
+outcome = "killed"
+
+# only testSecond sees it: 1 % 2 + 1
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "arithmetic"
+replacement = "self::$value % 2"
+outcome = "killed"
+
+# only testSecond sees it: 1 ** 2 + 1
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "arithmetic"
+replacement = "self::$value ** 2"
+outcome = "killed"
+
+# only testSecond sees it: 1 * 3 + 1
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "number"
+replacement = "2 + 1"
+outcome = "killed"
+
+# only testSecond sees it: 1 * 1 + 1
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "number"
+replacement = "2 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 13
+mutator = "number"
+replacement = "1 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 15
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "equality"
+replacement = "$number % 2 !== 0"
+outcome = "killed"
+
+# only an even number is tried
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "equality"
+replacement = "$number % 2 >= 0"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "equality"
+replacement = "$number % 2 <= 0"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "equality"
+replacement = "$number % 2 > 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "equality"
+replacement = "$number % 2 < 0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "arithmetic"
+replacement = "$number + 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "arithmetic"
+replacement = "$number - 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "arithmetic"
+replacement = "$number * 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "arithmetic"
+replacement = "$number / 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "arithmetic"
+replacement = "$number ** 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "number"
+replacement = "2 + 1"
+outcome = "killed"
+
+# % 1 is always 0
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "number"
+replacement = "2 - 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Counter.php"
+line = 20
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Counter.php"
+line = 11
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Counter.php"
+line = 18
+mutator = "call"
+reason = "a declaration cannot hold a switch"

@@ -1,0 +1,169 @@
+# loads the same again
+[[mutant]]
+file = "src/Rates.php"
+line = 14
+mutator = "assignment"
+replacement = "self::$all = self::load()"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 16
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "collection"
+replacement = "[]"
+outcome = "killed"
+
+# only testBelgium sees it, and testNetherlands has loaded the rates by then
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "collection"
+replacement = "['nl' => 20 + 1]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "collection"
+replacement = "['be' => 7 * 3]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "arithmetic"
+replacement = "20 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "arithmetic"
+replacement = "20 * 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "arithmetic"
+replacement = "20 / 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "arithmetic"
+replacement = "20 % 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "arithmetic"
+replacement = "20 ** 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "number"
+replacement = "20 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "number"
+replacement = "20 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "number"
+replacement = "1 - 1"
+outcome = "killed"
+
+# only testBelgium sees this and the next ones
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "arithmetic"
+replacement = "7 + 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "arithmetic"
+replacement = "7 - 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "arithmetic"
+replacement = "7 / 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "arithmetic"
+replacement = "7 % 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "arithmetic"
+replacement = "7 ** 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "number"
+replacement = "7 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "number"
+replacement = "7 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "number"
+replacement = "3 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Rates.php"
+line = 22
+mutator = "number"
+replacement = "3 - 1"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Rates.php"
+line = 12
+mutator = "call"
+reason = "a declaration cannot hold a switch"

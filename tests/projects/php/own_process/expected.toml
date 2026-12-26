@@ -1,0 +1,191 @@
+[[mutant]]
+file = "src/Greeter.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$asked - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$asked * 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$asked / 1"
+outcome = "killed"
+
+# no output at all
+[[mutant]]
+file = "src/Greeter.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$asked % 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$asked ** 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 11
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 11
+mutator = "number"
+replacement = "1 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 11
+mutator = "number"
+replacement = "1 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 16
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+# greets with code 4
+[[mutant]]
+file = "src/Greeter.php"
+line = 16
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 16
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+# the test takes every code above 0
+[[mutant]]
+file = "src/Greeter.php"
+line = 16
+mutator = "number"
+replacement = "4 + 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 16
+mutator = "number"
+replacement = "4 - 1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 16
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+# a program ends with 255 then
+[[mutant]]
+file = "src/Greeter.php"
+line = 16
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+# its process has an empty environment, so no change is on in it and nothing is known
+[[mutant]]
+file = "src/Greeter.php"
+line = 21
+mutator = "arithmetic"
+replacement = "$heard + 1"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 21
+mutator = "arithmetic"
+replacement = "$heard * 1"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 21
+mutator = "arithmetic"
+replacement = "$heard / 1"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 21
+mutator = "arithmetic"
+replacement = "$heard % 1"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 21
+mutator = "arithmetic"
+replacement = "$heard ** 1"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 21
+mutator = "return"
+replacement = "0"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 21
+mutator = "number"
+replacement = "1 + 1"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/Greeter.php"
+line = 21
+mutator = "number"
+replacement = "1 - 1"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[skipped]]
+file = "src/Greeter.php"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Greeter.php"
+line = 14
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Greeter.php"
+line = 19
+mutator = "call"
+reason = "a declaration cannot hold a switch"

@@ -1,0 +1,216 @@
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$euros * 100 - $cents"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$euros * 100 * $cents"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$euros * 100 / $cents"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$euros * 100 % $cents"
+outcome = "killed"
+
+# too large for an int
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 11
+mutator = "arithmetic"
+replacement = "($euros * 100) ** $cents"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 11
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$euros + 100"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$euros - 100"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$euros / 100"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$euros % 100"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 11
+mutator = "arithmetic"
+replacement = "$euros ** 100"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 11
+mutator = "number"
+replacement = "100 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 11
+mutator = "number"
+replacement = "100 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "equality"
+replacement = "$cents % 100 !== 0"
+outcome = "killed"
+
+# only a round number is tried
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "equality"
+replacement = "$cents % 100 >= 0"
+outcome = "survived"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "equality"
+replacement = "$cents % 100 <= 0"
+outcome = "survived"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "equality"
+replacement = "$cents % 100 > 0"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "equality"
+replacement = "$cents % 100 < 0"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "arithmetic"
+replacement = "$cents + 100"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "arithmetic"
+replacement = "$cents - 100"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "arithmetic"
+replacement = "$cents * 100"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "arithmetic"
+replacement = "$cents / 100"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "arithmetic"
+replacement = "$cents ** 100"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "number"
+replacement = "100 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "number"
+replacement = "100 - 1"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "number"
+replacement = "0 + 1"
+outcome = "killed"
+
+[[mutant]]
+file = "packages/money/src/Coins.php"
+line = 16
+mutator = "number"
+replacement = "0 - 1"
+outcome = "killed"
+
+[[skipped]]
+file = "packages/money/src/Coins.php"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "packages/money/src/Coins.php"
+line = 14
+mutator = "call"
+reason = "a declaration cannot hold a switch"

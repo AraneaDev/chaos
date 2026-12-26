@@ -1,0 +1,96 @@
+[[mutant]]
+file = "src/Shelf.php"
+line = 14
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shelf.php"
+line = 15
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shelf.php"
+line = 16
+mutator = "assignment"
+replacement = "$price -= $by"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shelf.php"
+line = 16
+mutator = "assignment"
+replacement = "$price *= $by"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shelf.php"
+line = 16
+mutator = "assignment"
+replacement = "$price /= $by"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shelf.php"
+line = 16
+mutator = "assignment"
+replacement = "$price %= $by"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shelf.php"
+line = 16
+mutator = "assignment"
+replacement = "$price **= $by"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shelf.php"
+line = 16
+mutator = "assignment"
+replacement = "$price = $by"
+outcome = "killed"
+
+# the order of the prices stays 7, 5
+[[mutant]]
+file = "src/Shelf.php"
+line = 19
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+# a reference to nothing: the shelf stays at 1
+[[mutant]]
+file = "src/Shelf.php"
+line = 26
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/Shelf.php"
+line = 31
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[skipped]]
+file = "src/Shelf.php"
+line = 13
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Shelf.php"
+line = 22
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/Shelf.php"
+line = 29
+mutator = "call"
+reason = "a declaration cannot hold a switch"
