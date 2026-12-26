@@ -174,10 +174,13 @@ impl<'t> Finder<'t> {
                     matches!(value, Expression::Literal(literal) if !matches!(literal, Literal::Null(_)))
                 });
             let is_missed = |statement: Span| {
-                let behind = &self.source[statement.end..body_end];
+                let behind = Span {
+                    start: statement.end,
+                    end: body_end,
+                };
                 must_return
                     && !has_other
-                    && behind.contains(|c: char| c != '}' && !c.is_whitespace())
+                    && (self.splice(behind, &[])).contains(|c: char| c != '}' && !c.is_whitespace())
             };
             if let Some(statement) = statement
                 && (given.goes_on || is_missed(statement))
@@ -381,6 +384,11 @@ mod tests {
                 "{hint}"
             );
             assert!(!there(&last), "{hint}");
+            for comment in ["// c\n", "# }\n", "/* c(); */", "/** c */ // d\n"] {
+                assert!(!there(&format!("{last} {comment}")), "{hint} {comment}");
+                let block = format!("if ($a) {{ {last} {comment} }} {comment}");
+                assert!(!there(&block), "{hint} {comment}");
+            }
             assert!(
                 !there(&format!("try {{ c(); }} catch (B) {{ {last} }}")),
                 "{hint}"
