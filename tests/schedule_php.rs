@@ -1390,6 +1390,126 @@ async fn the_number_of_assertions_does_not_matter_when_all_is_caught() {
     assert_eq!(clean, 3);
 }
 
+/// `rate` works out its values once, and a wrong one only shows for 3.
+const KEPT: &str = "<?php
+namespace App;
+final class Price
+{
+    private static ?array $all = null;
+    public static function rate(int $a): int { return (self::$all ??= self::rates())[$a]; }
+    public static function rates(): array { return [2 => 5, 3 => 7 * 3]; }
+}
+";
+const RATES: u32 = 7;
+const WRONG_RATE: &str = "7 / 3";
+
+fn rate_test(name: &str) -> String {
+    class(
+        name,
+        "public function testTwo(): void { self::assertSame(5, Price::rate(2)); }
+        public function testThree(): void { self::assertSame(21, Price::rate(3)); }",
+    )
+}
+
+/// `CTest` reaches the mutants too, and does not pass without `ATest`, which does not reach them.
+#[tokio::test]
+async fn a_file_that_needs_another_one_does_not_keep_the_others_from_running_whole() {
+    let first = "<?php
+namespace Tests;
+final class Five { public static function get(): int { return 5; } }
+final class ATest extends \\PHPUnit\\Framework\\TestCase {
+    public function testFive(): void {
+        self::assertSame(5, Five::get());
+        self::assertSame('App\\Price', \\App\\Price::class);
+    }
+}
+";
+    let needs = class(
+        "CTest",
+        "public function testRates(): void { self::assertIsArray(Price::rates()); }
+        public function testFive(): void { self::assertSame(5, Five::get()); }",
+    );
+    let files = [
+        ("src/Price.php", KEPT),
+        ("tests/ATest.php", first),
+        ("tests/BTest.php", &*rate_test("BTest")),
+        ("tests/CTest.php", &*needs),
+    ];
+    let mut world = World::new(&files).await.on(&[RATES]);
+    let results = world.audit().await;
+    let outcome = world.outcome(&results, RATES, WRONG_RATE);
+    killed_by(outcome, "Tests\\BTest::testThree");
+}
+
+/// `BTest` would notice the mutants by itself, but finds the value there already.
+#[tokio::test]
+async fn a_value_that_a_test_in_another_file_has_worked_out_is_seen() {
+    let weak = class(
+        "ATest",
+        "public function testTwo(): void { self::assertIsInt(Price::rate(2)); }",
+    );
+    let files = [
+        ("src/Price.php", KEPT),
+        ("tests/ATest.php", &*weak),
+        ("tests/BTest.php", &*rate_test("BTest")),
+    ];
+    let mut world = World::new(&files).await.on(&[RATES]);
+    let results = world.audit().await;
+    let outcome = world.outcome(&results, RATES, WRONG_RATE);
+    killed_by(outcome, "Tests\\BTest::testThree");
+}
+
+/// `testC` does not use the audited code, and fails in the first run of the whole file with a
+/// mutant.
+#[tokio::test]
+async fn a_neighbour_that_fails_once_does_not_notice_a_mutant() {
+    let body = "
+    private static int $net = 2;
+    public function testB(): void { self::$net = Price::net(3); self::assertIsInt(self::$net); }
+    public function testC(): void {
+        if (self::$net !== 2 && !file_exists('OUTSIDE/once')) { touch('OUTSIDE/once'); self::fail(); }
+        self::assertTrue(true);
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert!(world.base().join("once").exists());
+    assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
+}
+
+/// `BTest` reaches other code of the audited file, and leaves a line for each run.
+#[tokio::test]
+async fn other_test_files_run_with_a_survivor_only_when_the_audited_file_has_statics() {
+    let weak = class(
+        "ATest",
+        "public function testNet(): void { self::assertIsInt(Price::net(3)); }
+        public function testOther(): void { self::assertTrue(true); }",
+    );
+    let other = class(
+        "BTest",
+        "public function testTotal(): void {
+            file_put_contents('OUTSIDE/runs', '.', FILE_APPEND);
+            self::assertSame(3, Price::total(1, 2));
+        }",
+    );
+    let statics = PRICE.replace(
+        "    public static function unused",
+        "    public static int $count = 0;\n    public static function unused",
+    );
+    for (source, for_each) in [(PRICE, 0), (&*statics, 1)] {
+        let files = [
+            ("src/Price.php", source),
+            ("tests/ATest.php", &*weak),
+            ("tests/BTest.php", &*other),
+        ];
+        let mut world = World::new(&files).await.on(&[NET]);
+        let results = world.audit().await;
+        assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
+        let runs = fs::read(world.base().join("runs")).unwrap().len();
+        // And two without a mutant.
+        assert_eq!(runs, 2 + for_each * results.outcomes.len(), "{source}");
+    }
+}
+
 // Who is at fault.
 
 #[tokio::test]

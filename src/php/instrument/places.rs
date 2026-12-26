@@ -55,6 +55,8 @@ pub(super) struct Places {
     pub tables: Vec<Table>,
     /// By where the arrow starts.
     pub null_safe: HashMap<usize, NullSafe>,
+    /// There is a static property or a static variable in a function.
+    pub has_statics: bool,
 }
 
 impl Places {
@@ -205,6 +207,18 @@ impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Places {
 
     fn walk_in_anonymous_class(&mut self, node: &'ast AnonymousClass<'arena>, _: &mut ()) {
         self.function(span_of(node));
+    }
+
+    fn walk_in_static(&mut self, _: &'ast Static<'arena>, _: &mut ()) {
+        self.has_statics = true;
+    }
+
+    fn walk_in_plain_property(&mut self, node: &'ast PlainProperty<'arena>, _: &mut ()) {
+        self.has_statics |= node.modifiers.contains_static();
+    }
+
+    fn walk_in_hooked_property(&mut self, node: &'ast HookedProperty<'arena>, _: &mut ()) {
+        self.has_statics |= node.modifiers.contains_static();
     }
 
     fn walk_in_for(&mut self, node: &'ast For<'arena>, _: &mut ()) {

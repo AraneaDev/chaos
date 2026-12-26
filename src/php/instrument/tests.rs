@@ -26,6 +26,24 @@ fn body(source: &str) -> String {
 }
 
 #[test]
+fn statics_that_keep_a_value_are_known() {
+    let has = |code: &str| made(&format!("<?php\n{code}")).has_statics;
+    for code in [
+        "class A { private static ?array $all = null; }",
+        "class A { static $a, $b; }",
+        "trait T { protected static int $n = 1; }",
+        "function f() { static $n = 0; return ++$n; }",
+        "class A { function f() { return function () { static $n; return $n; }; } }",
+        "$a = new class { public static $n; };",
+    ] {
+        assert!(has(code), "{code}");
+    }
+    let code = "class A { const N = 1; private int $n = 1; static function f(): static { \
+        $f = static fn() => static::N; return new static; } }";
+    assert!(!has(code));
+}
+
+#[test]
 fn a_switch_keeps_the_original_last() {
     assert_eq!(
         body("$x = [1];"),

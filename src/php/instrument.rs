@@ -33,6 +33,9 @@ pub struct Instrumented {
     pub switched: Vec<u32>,
     /// The ones that have none, in id order. They must be counted as skipped.
     pub left_out: Vec<LeftOut>,
+    /// The file has a static property or a static variable in a function, which can keep a value
+    /// for the tests after the one that worked it out.
+    pub has_statics: bool,
 }
 
 const NO_THREAD: &str = "cannot start a thread with enough stack to read the file";
@@ -63,6 +66,7 @@ pub fn instrument(source: &str, found: &Found, token: &str, runtime: &Path) -> I
         left_out: (mutants.iter())
             .map(|m| LeftOut { id: m.id, reason })
             .collect(),
+        has_statics: false,
     })
 }
 
@@ -75,6 +79,7 @@ fn instrument_in(
     let arena = Arena::new();
     let parsed = parse(&arena, source).map_err(|_| BREAKS_FILE)?;
     let places = Places::of(parsed.program);
+    let has_statics = places.has_statics;
     let mut left_out = Vec::new();
     let mut plans = Vec::new();
     for m in mutants {
@@ -97,6 +102,7 @@ fn instrument_in(
         source: written(source, edits),
         switched: plans.iter().map(|(id, _)| *id).collect(),
         left_out,
+        has_statics,
     })
 }
 

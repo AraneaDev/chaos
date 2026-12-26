@@ -406,6 +406,13 @@ impl Known {
         found.map(|(number, _)| number).collect()
     }
 
+    /// The whole files of all tests that reached any mutant. `None` as in `whole_files`.
+    pub fn files_that_reach(&self) -> Option<Tests> {
+        let groups = self.groups.iter().enumerate();
+        let reaching = groups.filter(|(_, group)| !group.reached.is_empty());
+        self.whole_files(&reaching.map(|(number, _)| number).collect())
+    }
+
     /// The mutants that a group can notice.
     pub fn noticed_by(&self, number: usize) -> BTreeSet<u32> {
         let group = &self.groups[number];
