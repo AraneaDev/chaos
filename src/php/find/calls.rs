@@ -217,7 +217,8 @@ impl<'t> Finder<'t> {
     /// `array_any` and `array_all` answer yes or no, so they become both, as a comparison does.
     pub(super) fn asks(&mut self, range: Span, node: &FunctionCall<'_>, role: Role) {
         let name = self.global_name(node.function);
-        if matches!(name.as_deref(), Some("array_any" | "array_all")) {
+        // Where nothing uses the answer, leaving the call out is a change already.
+        if role != Role::Unused && matches!(name.as_deref(), Some("array_any" | "array_all")) {
             self.constants(range, role, || true);
         }
     }
@@ -546,6 +547,13 @@ mod tests {
                 "1:8 array_any($a, $b) -> !array_any($a, $b)"
             ]
         );
+        // Leaving the statement out is the same as `false`.
+        assert!(made("array_any($a, $b);", Condition).is_empty());
+        assert_eq!(
+            made("array_any($a, $b);", Call),
+            ["1:1 array_any($a, $b); -> ;"]
+        );
+        assert_eq!(made("$c && array_any($a, $b);", Condition).len(), 2);
         assert_eq!(made("$x = \\array_all($a, $b);", Condition).len(), 2);
         let call = one("$x = array_all($a, $b);", "1:6 array_all($a, $b) -> true");
         assert_eq!(call.code(), "[array_all($a, $b), true][1]");
