@@ -158,7 +158,8 @@ fn project_link_target(path: &Path, copy_root: &Path) -> Option<PathBuf> {
     real.starts_with(copy_root).then_some(real)
 }
 
-/// `work(0..count)` on several threads, each with `stack` bytes for its stack. A result is `None` when its thread could not run.
+/// `work(0..count)` on several threads, each with `stack` bytes for its stack. A result is `None`
+/// when its thread could not run.
 pub(crate) fn par_map<T: Send>(
     count: usize,
     stack: usize,

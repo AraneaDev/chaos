@@ -585,7 +585,7 @@ fn the_user_file_can_turn_languages_off() {
 }
 
 #[test]
-fn an_unknown_language_names_the_two_there_are() {
+fn an_unknown_language_names_those_there_are() {
     let tmp = TempDir::new().unwrap();
     for name in ["javascript", "ruby", "Python"] {
         let file = user_file(tmp.path(), &format!("languages_off = [\"{name}\"]\n"));
