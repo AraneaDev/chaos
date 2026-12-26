@@ -87,9 +87,19 @@ impl Seen {
         })
     }
 
+    /// What tests that can be used have reached.
     fn reached(&self) -> BTreeSet<u32> {
-        let runs = self.runs.iter();
-        runs.flat_map(|run| run.end.reached()).collect()
+        let unusable = self.unusable();
+        let is_usable = |test: &&crate::php::session::TestResult| {
+            let name = test.method.as_ref().unwrap_or(&test.id);
+            test.passed && !unusable.contains(name)
+        };
+        let ends = self.runs.iter().map(|run| &run.end);
+        let reached = ends.flat_map(|end| {
+            let tests = end.tests.iter().filter(is_usable);
+            tests.flat_map(|test| &test.reached).chain(&end.loading)
+        });
+        reached.copied().collect()
     }
 
     /// Takes a run over. What does not pass in it cannot be used.
@@ -470,11 +480,7 @@ fn take_rest(
     seen.files_not_tried += bad.len();
     let names = not_used.map(|test| test.method.as_ref().unwrap_or(&test.id).clone());
     seen.failing.extend(names);
-    let has_usable = end.tests.iter().any(|test| test.passed && !test.blocked);
-    let reached = end.reached();
     seen.take(work, files, end)?;
-    if !has_usable {
-        return Ok(unreached);
-    }
+    let reached = seen.reached();
     Ok(unreached.difference(&reached).copied().collect())
 }

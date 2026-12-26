@@ -584,6 +584,27 @@ async fn a_test_that_failed_in_the_first_run_leaves_its_mutants_without_an_answe
     not_measured(world.outcome(&results, NET, PLUS), "could not be used");
 }
 
+/// `BTest` uses the audited file through `Shop`, so it is in the second ring.
+#[tokio::test]
+async fn the_next_ring_runs_when_only_an_unreliable_test_has_reached_a_mutant() {
+    let shop = "<?php\nnamespace App;\nfinal class Shop { public static function net(int $a): int { return Price::net($a); } }\n";
+    let later = class(
+        "BTest",
+        "public function testShop(): void { self::assertSame(2, \\App\\Shop::net(3)); }",
+    )
+    .replace("use App\\Price;\n", "");
+    let files = [("src/Shop.php", shop), ("tests/BTest.php", &*later)];
+    // The run counts because of the other test in it.
+    let body = format!(
+        "{FAILS_FIRST}
+    public function testTotal(): void {{ self::assertSame(3, Price::total(1, 2)); }}"
+    );
+    let mut world = World::with(&body, &files).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(results.files_used, 2);
+    killed_by(world.outcome(&results, NET, PLUS), "Tests\\BTest::testShop");
+}
+
 /// `testB` alone does not see what the mutant does to `testA`.
 #[tokio::test]
 async fn tests_can_notice_a_mutant_together() {
