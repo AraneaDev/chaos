@@ -573,6 +573,8 @@ This is about Infection 0.35.8 with its default settings, as its code has it.
 | Time for one change | 3 times the usual time and 2 seconds | 10 seconds |
 | Switching changes off | By kind, with `mutations_off`, or one at a time with `chaos ignore` | Also with an `@infection-ignore-all` comment |
 
+I ran both tools on five files of another project of mine, once with all their tests and once with half of them. Chaos took 2 to 5 times as long as Infection. It also makes about 2.4 times as many changes. Changes of visibility aside, every line where a change of Infection went unnoticed also had one of Chaos that did. `bench/compare_php.py` makes this comparison for a file of yours.
+
 ### Compared with Stryker
 
 This is about Stryker 10.2 with its default settings, as its code and the description of its settings have it.
