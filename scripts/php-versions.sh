@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs tests/session_php.rs with each supported PHP that this machine does not need to have, in the
-# official images, and with each supported PHPUnit.
+# Runs tests/session_php.rs and tests/schedule_php.rs with each supported PHP that this machine does
+# not need to have, in the official images, and with each supported PHPUnit.
 #
 #   scripts/php-versions.sh [VERSION...]
 #
@@ -21,12 +21,18 @@ trap 'exit 130' INT TERM HUP
 cd "$root"
 # The tests start `php` by its name, so the program can run where that is another one.
 cargo test --test session_php -- --ignored --exact installs_every_phpunit
-program=$(cargo test --test session_php --no-run --message-format=json 2>/dev/null |
-    sed -n 's/.*"executable":"\([^"]*session_php-[^"]*\)".*/\1/p' | tail -n 1)
-if [ ! -x "$program" ]; then
-    echo "php-versions: cannot find the test program" >&2
-    exit 1
-fi
+# program TEST
+program() {
+    found=$(cargo test --test "$1" --no-run --message-format=json 2>/dev/null |
+        sed -n "s/.*\"executable\":\"\([^\"]*$1-[^\"]*\)\".*/\1/p" | tail -n 1)
+    if [ ! -x "$found" ]; then
+        echo "php-versions: cannot find the test program $1" >&2
+        exit 1
+    fi
+    echo "$found"
+}
+session=$(program session_php)
+schedule=$(program schedule_php)
 
 # in_container VERSION PHPUNIT PROGRAM...
 in_container() {
@@ -36,7 +42,8 @@ in_container() {
     docker run --rm --init --network none \
         --memory 2500m --memory-swap 2500m --cpus 1 \
         --user "$(id -u):$(id -g)" \
-        --volume "$root:$root:ro" --volume "$program:/session_php:ro" \
+        --volume "$root:$root:ro" \
+        --volume "$session:/session_php:ro" --volume "$schedule:/schedule_php:ro" \
         --volume "$cache:/vendor:ro" --volume "$scratch:/tmp" \
         --env HOME=/tmp --env CHAOS_TEST_VENDOR=/vendor \
         --env "CHAOS_TEST_PHPUNIT=$phpunit" --env "PHP_INI_SCAN_DIR=:/tmp/$version/ini" \
@@ -85,7 +92,8 @@ PHP $version: FAILED, an extension that the tests need cannot be built"
     found=$(in_container "$version" 12 php -r "echo PHP_VERSION;")
     for phpunit in 12 13; do
         echo "== PHP $found, PHPUnit $phpunit"
-        if in_container "$version" "$phpunit" /session_php --test-threads 2; then
+        if in_container "$version" "$phpunit" /session_php --test-threads 2 &&
+            in_container "$version" "$phpunit" /schedule_php --test-threads 1; then
             outcome=passed
         else
             outcome=FAILED
