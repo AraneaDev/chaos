@@ -65,6 +65,8 @@ VERDICTS = {
     "syntaxErrors": "SyntaxError",
     "ignored": "Ignored",
 }
+# These change a part of what starts further up, where Chaos names the line of the part itself.
+PARTS = ("MatchArmRemoval", "SharedCaseRemoval", "CatchBlockRemoval", "UnwrapFinally")
 VISIBILITY = ("PublicVisibility", "ProtectedVisibility")
 
 
@@ -115,9 +117,7 @@ def diff_sides(diff):
 
 
 def changed_lines(before, after):
-    """The first and the last line of a source that a change is on, or None. Infection only names
-    the line where the whole expression or statement starts, such as a `match` of which it takes
-    away an arm."""
+    """The first and the last line of a source that a change is on, or None."""
     before, after = before.splitlines(), after.splitlines()
     same = 0
     while same < min(len(before), len(after)) and before[same] == after[same]:
@@ -138,8 +138,10 @@ def infection_mutants(report):
         for each in report.get(name, []):
             original, replacement = diff_sides(each["diff"])
             of = each["mutator"]
-            lines = changed_lines(of.get("originalSourceCode", ""), of.get("mutatedSourceCode", ""))
-            line, end_line = lines or (of["originalStartLine"], of["originalStartLine"])
+            line = end_line = of["originalStartLine"]
+            if of["mutatorName"] in PARTS:
+                lines = changed_lines(of["originalSourceCode"], of["mutatedSourceCode"])
+                line, end_line = lines or (line, end_line)
             found.append(
                 {
                     "line": line,

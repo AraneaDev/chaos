@@ -38,7 +38,7 @@ class Reading(unittest.TestCase):
         diff = "--- Original\n+++ New\n@@ @@\n if ($a) {\n-    return  1;\n-    }\n+\n+--$b;\n"
         self.assertEqual(compare.diff_sides(diff), ("return 1; }", "--$b;"))
 
-    def test_a_mutant_is_on_the_lines_that_it_changes(self):
+    def test_a_part_that_is_taken_away_has_its_own_line(self):
         source = "a\nmatch {\n b,\n c,\n d\n}\n"
         for after, lines in [
             (source.replace(" c,\n", ""), (4, 4)),
@@ -52,6 +52,9 @@ class Reading(unittest.TestCase):
         each["mutator"].update(originalSourceCode=source, mutatedSourceCode=source.replace(" c,\n", ""))
         [found] = compare.infection_mutants({"escaped": [each]})
         self.assertEqual((found["line"], found["end_line"]), (4, 4))
+        # Of an array Chaos names the line where it starts, as Infection does.
+        each["mutator"]["mutatorName"] = "ArrayItemRemoval"
+        self.assertEqual(compare.infection_mutants({"escaped": [each]})[0]["line"], 2)
 
     def test_an_error_of_php_is_caught(self):
         counts = compare_typescript.stryker_counts(compare.infection_mutants({"errored": [entry(1, "Plus")]}))
