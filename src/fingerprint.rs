@@ -8,6 +8,7 @@ use crate::config::Settings;
 use crate::identity::MutantKey;
 use crate::ignored;
 use crate::php;
+use crate::php::runner::Remembered;
 use crate::project::{Language, Project, ask};
 use crate::runs::{RunId, SavedResult, SavedRun};
 use crate::sandbox::{
@@ -130,7 +131,11 @@ fn take(print: &mut Print, project: &Project, settings: &Settings, tests: Tests)
     print.field(format!("{settings:?}").as_bytes());
     let copy_root = project.copy_root.canonicalize().ok()?;
     let node = Language::of(&project.file) == Some(Language::TypeScript);
-    print.files(project, &copy_root, &settings, node)?;
+    let remembered = match &tests {
+        Tests::Php(runner) => Some(runner.remembered()),
+        _ => None,
+    };
+    print.files(project, &copy_root, &settings, node, remembered)?;
     match tests {
         Tests::Pytest => print.python(project, &copy_root)?,
         Tests::Node(runner) => print.node(runner, &copy_root)?,
@@ -310,6 +315,7 @@ impl Print {
         copy_root: &Path,
         settings: &Settings,
         node: bool,
+        remembered: Option<Remembered>,
     ) -> Option<()> {
         let cache = cache_folder().ok()?;
         let (sandboxes, runs) = own_places(&cache);
@@ -327,6 +333,7 @@ impl Print {
             packages: (Language::of(&project.file) == Some(Language::Php))
                 .then(|| Packages::find(&choice, copy_root)),
             ignored: root.join(ignored::FILE),
+            remembered,
         };
         self.part("files");
         let mut total = 0;
@@ -429,8 +436,9 @@ impl Print {
         Some(())
     }
 
-    /// Of a PHP project: PHP with its extensions, its settings and the content of its ini files, PHPUnit and
-    /// the `composer.lock`. The packages are in `files` already.
+    /// Of a PHP project: PHP with its extensions, its settings, the content of its ini files and of
+    /// what they run around every file, PHPUnit and the `composer.lock`. The packages are in `files`
+    /// already.
     fn php(&mut self, runner: &php::runner::Runner) -> Option<()> {
         self.part("php");
         self.program(&runner.php)?;
@@ -439,6 +447,10 @@ impl Print {
         for file in &runner.said.ini_files {
             self.field(file.as_os_str().as_bytes());
             self.content(file, &mut 0)?;
+        }
+        for file in runner.around() {
+            self.field(file.as_os_str().as_bytes());
+            self.content(&file, &mut 0)?;
         }
         // Also when `exclude` keeps it out of the copy.
         self.part("lock");
@@ -634,6 +646,8 @@ struct Walk<'a> {
     packages: Option<Packages>,
     /// `.chaos/ignored.json` of the project, which is left out.
     ignored: PathBuf,
+    /// What PHPUnit writes at each run, which is left out too.
+    remembered: Option<Remembered>,
 }
 
 impl Walk<'_> {
@@ -655,8 +669,15 @@ impl Walk<'_> {
             if path == self.ignored {
                 continue;
             }
-            // `ignore` makes the folder of that file, and it holds nothing else of its own.
-            if Some(path.as_path()) == self.ignored.parent() {
+            let remembered = self.remembered.as_ref();
+            if remembered.is_some_and(|own| own.files.contains(&path)) {
+                continue;
+            }
+            // `ignore` makes the folder of that file, and it holds nothing else of its own. PHPUnit
+            // makes its own folder too.
+            let is_of_phpunit =
+                kind.is_dir() && remembered.is_some_and(|own| own.folders.contains(&path));
+            if is_of_phpunit || Some(path.as_path()) == self.ignored.parent() {
                 self.folder(print, &path, &rel, total)?;
                 continue;
             }

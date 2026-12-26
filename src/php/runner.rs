@@ -11,6 +11,7 @@ use crate::typescript::runner::{can_run, folders_around, read_json, stays_outsid
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -31,6 +32,84 @@ pub struct Runner {
     pub root: PathBuf,
     /// What this PHP has said about itself, for the fingerprint.
     pub(crate) said: Php,
+}
+
+/// What PHPUnit remembers of its last run. It writes this in the project, and nothing of the
+/// project is in it. The runs of Chaos do not use it.
+pub(crate) struct Remembered {
+    pub files: Vec<PathBuf>,
+    /// These can hold something of the project as well.
+    pub folders: Vec<PathBuf>,
+}
+
+impl Runner {
+    /// The files that PHP runs before and after every other one by its settings, those that exist.
+    pub(crate) fn around(&self) -> Vec<PathBuf> {
+        let find = |file: &String| {
+            let folders = std::env::split_paths(&self.said.include_path);
+            let mut places = folders.map(|folder| self.root.join(folder).join(file));
+            places.find(|place| place.is_file())
+        };
+        self.said.around.iter().filter_map(find).collect()
+    }
+
+    /// Where PHPUnit 12 and 13 keep it: by their default names, and in the `cacheDirectory` of the
+    /// config. The paths are real ones.
+    pub(crate) fn remembered(&self) -> Remembered {
+        let base = self.config.as_deref().and_then(Path::parent);
+        let base = base.unwrap_or(&self.root);
+        let base = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+        let config = self.config.as_ref().and_then(|file| fs::read(file).ok());
+        let set = config.and_then(|text| cache_directory(&String::from_utf8_lossy(&text)));
+        let set = set.map(|folder| without_dots(&base.join(folder)));
+        let set = set.map(|folder| folder.canonicalize().unwrap_or(folder));
+        let folders: Vec<PathBuf> = [Some(base.join(".phpunit.cache")), set]
+            .into_iter()
+            .flatten()
+            .collect();
+        let names = ["test-results", "test-run-history", "code-coverage"];
+        let inside = |folder: &PathBuf| names.map(|name| folder.join(name));
+        let mut files: Vec<PathBuf> = folders.iter().flat_map(inside).collect();
+        files.push(base.join(".phpunit.result.cache"));
+        if self.config.is_none() {
+            // Without a config it is beside the script that was started.
+            let script = self
+                .phpunit
+                .parent()
+                .and_then(|folder| folder.canonicalize().ok());
+            files.extend(script.map(|folder| folder.join(".phpunit.result.cache")));
+            files.push(base.join("vendor/bin/.phpunit.result.cache"));
+        }
+        Remembered { files, folders }
+    }
+}
+
+/// The attribute `cacheDirectory` of the `<phpunit>` of a config.
+fn cache_directory(config: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut rest = config;
+    while let Some((before, comment)) = rest.split_once("<!--") {
+        text.push_str(before);
+        rest = comment.split_once("-->").map_or("", |(_, after)| after);
+    }
+    text.push_str(rest);
+    let (_, mut attributes) = text.split_once("<phpunit")?;
+    loop {
+        let (name, after) = attributes.split_once('=')?;
+        if name.contains('>') {
+            return None;
+        }
+        let after = after.trim_start();
+        let quote = after
+            .chars()
+            .next()
+            .filter(|sign| matches!(sign, '"' | '\''))?;
+        let (value, after) = after[1..].split_once(quote)?;
+        if name.trim() == "cacheDirectory" {
+            return Some(value.replace("&amp;", "&")).filter(|value| !value.is_empty());
+        }
+        attributes = after;
+    }
 }
 
 /// In the order in which PHPUnit looks for them itself.
@@ -356,6 +435,9 @@ pub(crate) struct Php {
     pub extensions: BTreeMap<String, String>,
     /// Stands for the values of all settings, wherever they were set.
     pub settings: String,
+    /// `auto_prepend_file` and `auto_append_file`, as they are set.
+    around: Vec<String>,
+    include_path: String,
 }
 
 impl Php {
@@ -384,6 +466,8 @@ echo json_encode(array(
     'more' => (string) php_ini_scanned_files(),
     'extensions' => $extensions,
     'settings' => md5(serialize(ini_get_all(null, false))),
+    'around' => array((string) ini_get('auto_prepend_file'), (string) ini_get('auto_append_file')),
+    'include' => (string) get_include_path(),
 )), \"\\n\";
 ";
 
@@ -439,6 +523,11 @@ pub(crate) fn ask_php(program: &Path, timeout: Duration) -> Result<Php, SetupErr
             .map(|(name, version)| (name.clone(), version.as_str().unwrap_or("").to_string()))
             .collect(),
         settings: text("settings").to_string(),
+        around: (json["around"].as_array().into_iter().flatten())
+            .filter_map(|file| file.as_str().filter(|file| !file.is_empty()))
+            .map(String::from)
+            .collect(),
+        include_path: text("include").to_string(),
     })
 }
 

@@ -178,7 +178,7 @@ impl Folder {
             notes: Vec::new(),
         };
         let mut print = Print::new();
-        print.files(&project, &self.root, &Settings::default(), node)?;
+        print.files(&project, &self.root, &Settings::default(), node, None)?;
         Some(print.finish())
     }
 }
@@ -397,9 +397,11 @@ impl PhpFolder {
     fn answer_with(&self, version: &str, redis: &str, settings: &str) {
         let (php, ini) = (self.base.join("bin/php"), self.base.join("php.ini"));
         let answer = format!(
-            "chaos-php\n{version}\n{{\"binary\": \"{}\", \"ini\": \"{}\", \"more\": \"\", \"settings\": \"{settings}\", \"extensions\": {{\"redis\": \"{redis}\"}}}}\n",
+            "chaos-php\n{version}\n{{\"binary\": \"{}\", \"ini\": \"{}\", \"more\": \"\", \"around\": [\"{}\", \"after.php\"], \"include\": \".:{}\", \"settings\": \"{settings}\", \"extensions\": {{\"redis\": \"{redis}\"}}}}\n",
             php.display(),
-            ini.display()
+            ini.display(),
+            self.base.join("before.php").display(),
+            self.base.join("lib").display()
         );
         self.write("bin/php.answer", &answer);
     }
@@ -421,7 +423,7 @@ impl PhpFolder {
             php_version: (8, 3),
             phpunit: root.join("vendor/phpunit/phpunit/phpunit"),
             phpunit_version: (12, 5, 51),
-            config: None,
+            config: Some(root.join("phpunit.xml")).filter(|config| config.is_file()),
             root,
             said: php::runner::ask_php(&self.base.join("bin/php"), Duration::from_secs(20))
                 .unwrap(),
@@ -468,4 +470,63 @@ fn a_composer_lock_that_is_not_copied_counts_too() {
     let before = f.take(&["composer.lock"]).unwrap();
     f.write("p/composer.lock", "2");
     assert_ne!(f.take(&["composer.lock"]).unwrap(), before);
+}
+
+#[test]
+fn what_php_runs_before_and_after_every_file_counts() {
+    let f = PhpFolder::new();
+    let mut last = f.take(&[]).unwrap();
+    // The second one is found by the `include_path`.
+    for file in ["before.php", "lib/after.php"] {
+        for text in ["<?php // 1\n", "<?php // 2\n"] {
+            f.write(file, text);
+            let now = f.take(&[]).unwrap();
+            assert_ne!(now, last, "{file}");
+            last = now;
+        }
+    }
+}
+
+#[test]
+fn what_phpunit_remembers_does_not_count() {
+    let f = PhpFolder::new();
+    let config = |text: &str| f.write("p/phpunit.xml", text);
+    let check = |own: &[&str], others: &[&str]| {
+        let before = f.take(&[]).unwrap();
+        for file in own {
+            f.write(&format!("p/{file}"), "1");
+            assert_eq!(f.take(&[]).unwrap(), before, "{file}");
+        }
+        let mut last = before;
+        for file in others {
+            f.write(&format!("p/{file}"), "1");
+            let now = f.take(&[]).unwrap();
+            assert_ne!(now, last, "{file}");
+            last = now;
+        }
+    };
+    check(
+        &[
+            ".phpunit.result.cache",
+            ".phpunit.cache/test-results",
+            ".phpunit.cache/test-run-history",
+            ".phpunit.cache/code-coverage/a",
+        ],
+        &[
+            "tests/.phpunit.result.cache",
+            "tests/.phpunit.cache/test-results",
+            ".phpunit.cache/own.php",
+            "cache/test-results",
+        ],
+    );
+    config(
+        "<!-- <phpunit cacheDirectory=\"no\"> -->\n<phpunit colors='true'\n cacheDirectory = './var/../store'>",
+    );
+    check(
+        &["store/test-results", "store/code-coverage/a"],
+        &["no/test-results", "store/data.php"],
+    );
+    // Also when it is a folder of the project.
+    config("<phpunit cacheDirectory=\"src\"></phpunit>");
+    check(&["src/test-results"], &["src/New.php"]);
 }
