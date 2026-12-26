@@ -55,6 +55,16 @@ test("total", () => { expect(total(1, 2)).toBe(3); });
 test("discount", () => { expect(discount(200)).toBe(190); expect(discount(50)).toBe(50); });
 "#;
 
+/// This machine's memory, with enough cores for the two workers that the tests ask for. One core
+/// is always left free, so with two of them there would be one worker.
+fn roomy() -> Machine {
+    let real = Machine::now();
+    Machine {
+        cores: real.cores.max(3),
+        ..real
+    }
+}
+
 /// A project in a temporary folder, with room beside it for what tests keep outside of it.
 struct World {
     tmp: TempDir,
@@ -156,7 +166,7 @@ impl World {
             mutants: &self.mutants,
             settings: &self.settings,
             deadline: Instant::now() + self.settings.time_limit,
-            machine: &Machine::now,
+            machine: &roomy,
         };
         let results = test_mutants(&context, stop.clone(), |_| {}, &mut self.notes).await;
         drop(sandbox);
