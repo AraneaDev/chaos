@@ -22,9 +22,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Said next to what was found of PHP, until it can be audited.
-const PHP_NOTE: &str = "Chaos does not support auditing PHP yet. It can only show the changes that it would make, with `chaos audit <file> --list`.";
-
 /// What this machine can run, one entry per language. Empty when it was not checked.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HostCheck {
@@ -436,9 +433,6 @@ pub struct LanguageReport {
     pub off: Option<String>,
     /// Why it is off and what to do, when it is off.
     pub why: Option<String>,
-    /// What Chaos cannot do with the language yet, also when it is on.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
 }
 
 impl LanguageReport {
@@ -450,8 +444,6 @@ impl LanguageReport {
             version: check.version.clone(),
             off: check.off.as_ref().map(|off| off.key().to_string()),
             why: check.why(),
-            note: (check.language == Language::Php && check.off != Some(Off::Setting))
-                .then(|| PHP_NOTE.to_string()),
         }
     }
 }
@@ -499,10 +491,6 @@ impl CheckReport {
                 (None, _, _) => format!("{}: not checked.", language.name()),
             };
             text.push_str(&line);
-            if let Some(note) = &report.note {
-                text.push(' ');
-                text.push_str(note);
-            }
             text.push('\n');
         }
         if let Some(folder) = &self.folder {
@@ -626,12 +614,6 @@ fn tool_in(folder: &Path, language: Language, user: &UserSettings) -> ToolReport
     });
     match found {
         Ok((runner, version, interpreter)) => {
-            if language == Language::Php {
-                tool.problem = Some(format!(
-                    "{PHP_NOTE} It found {runner} {version} and {}.",
-                    interpreter.display()
-                ));
-            }
             tool.runner = Some(runner);
             tool.version = Some(version);
             tool.interpreter = Some(interpreter.display().to_string());

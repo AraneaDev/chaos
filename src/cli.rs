@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "chaos",
     version,
-    about = "Mutation testing for Python, TypeScript and JavaScript"
+    about = "Mutation testing for Python, TypeScript, JavaScript and PHP"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -91,7 +91,7 @@ struct CheckArgs {
 
 #[derive(clap::Args)]
 struct AuditArgs {
-    /// The Python, TypeScript or JavaScript file to audit
+    /// The Python, TypeScript, JavaScript or PHP file to audit
     file: PathBuf,
     /// Only mutate these lines, as 10-40 or 12
     #[arg(long, value_parser = parse_lines)]

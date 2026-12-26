@@ -108,13 +108,32 @@ fn typescript_hint(mutant: &Mutant) -> Option<&'static str> {
     })
 }
 
+/// The hints for PHP that differ from those for TypeScript.
+fn php_hint(mutant: &Mutant) -> Option<&'static str> {
+    let (original, replacement) = (mutant.original.as_str(), mutant.replacement.as_str());
+    Some(match mutant.mutator {
+        Mutator::Chain => "No test notices when this no longer stops at null.",
+        Mutator::Logic if matches!(original, "min" | "max" | "array_any" | "array_all") => {
+            return None;
+        }
+        Mutator::Logic if !original.starts_with('!') || replacement.starts_with('!') => {
+            "No test tells this logic from the changed one."
+        }
+        Mutator::Collection if !matches!(replacement, "[]" | "array()") => {
+            "No test tells this value from the changed one."
+        }
+        Mutator::Call => "No test notices when this statement is left out.",
+        _ => return None,
+    })
+}
+
 pub(crate) fn hint_in(mutant: &Mutant, language: Language) -> &'static str {
     match language {
         Language::Python => hint_of(mutant),
-        // What PHP looks like is close enough.
-        Language::TypeScript | Language::Php => {
-            typescript_hint(mutant).unwrap_or_else(|| hint_of(mutant))
-        }
+        Language::TypeScript => typescript_hint(mutant).unwrap_or_else(|| hint_of(mutant)),
+        Language::Php => php_hint(mutant)
+            .or_else(|| typescript_hint(mutant))
+            .unwrap_or_else(|| hint_of(mutant)),
     }
 }
 
@@ -910,7 +929,12 @@ pub(crate) fn copy_is_left(path: &str) -> String {
 
 pub(crate) fn no_test_loads(language: Language) -> &'static str {
     match language {
-        Language::Python | Language::Php => "No test loads this file.",
+        Language::Python => "No test loads this file.",
+        // Such a process does not have to say anything.
+        Language::Php => {
+            "No test was seen to load this file. A program that a test starts can have used the \
+             original one."
+        }
         Language::TypeScript => "None of the tests that ran loads this file.",
     }
 }
@@ -2060,6 +2084,32 @@ Survived, worst first (10 of 10 places):
         for mutant in &found.mutants {
             let hint = hint_in(mutant, Language::TypeScript);
             for word in ["True", "False", "`not`", "dict", "and, or"] {
+                assert!(!hint.contains(word), "{mutant:?}: {hint}");
+            }
+        }
+    }
+
+    #[test]
+    fn hints_for_php_speak_its_language() {
+        let source = "<?php\nfunction f($a, $b) {\n  if (!$a && $b?->c() || $a <=> 3) { g(); }\n  \
+            $c = $a ?? $b; $d = min(1, $c) . 'x'; foreach ($c as $e) { continue; }\n  \
+            $x = [1, 2]; $y = [];\n  return $a == 1 ? trim($d) : (int) $c + match ($a) { 1 => true };\n}\n";
+        let file = Path::new("x.php");
+        let found = crate::php::find::find_mutants(source, file, &FindOptions::default()).unwrap();
+        let hint = |original: &str, replacement: &str| {
+            let mut mutants = found.mutants.iter();
+            let mutant = mutants.find(|m| m.original == original && m.replacement == replacement);
+            let mutant = mutant.unwrap_or_else(|| panic!("{replacement}: {:#?}", found.mutants));
+            hint_in(mutant, Language::Php)
+        };
+        assert!(hint("$b?->c()", "$b->c()").ends_with("stops at null."));
+        assert!(hint("!$a", "$a").contains("`!` is left out"));
+        assert!(hint("$a ?? $b", "$a").contains("this logic"));
+        assert!(hint("[1, 2]", "[]").contains("is empty"));
+        assert!(hint("[1, 2]", "[1]").contains("this value"));
+        for mutant in &found.mutants {
+            let hint = hint_in(mutant, Language::Php);
+            for word in ["True", "False", "`not`", "dict", "undefined", "decorator"] {
                 assert!(!hint.contains(word), "{mutant:?}: {hint}");
             }
         }

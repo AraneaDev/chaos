@@ -829,15 +829,13 @@ fn list_of_a_php_file_as_json_has_the_place_of_each_mutant_and_what_is_skipped()
 }
 
 #[test]
-fn a_php_file_cannot_be_audited_yet() {
+fn a_php_file_that_cannot_be_audited_says_why() {
     let project = Project::priced();
+    project.write("composer.json", "{}");
     project.write("price.php", "<?php\n$a = 1;\n");
     let (code, out, err) = run(&project, &["audit", "price.php"]);
     assert_eq!((code, out.as_str()), (1, ""));
-    assert!(
-        err.contains("does not support auditing PHP yet") && err.contains("--list"),
-        "{err}"
-    );
+    assert!(err.contains("PHPUnit"), "{err}");
     assert_eq!(project.sandboxes(), 0);
     project.write("price.php", "<?php\n$a = ;\n");
     let (code, _, err) = run(&project, &["audit", "price.php", "--list"]);
@@ -3410,7 +3408,7 @@ fn check_of_a_folder_names_what_an_audit_there_would_use() {
 }
 
 #[test]
-fn check_of_a_php_project_names_its_phpunit_and_that_an_audit_does_not_work_yet() {
+fn check_of_a_php_project_names_its_phpunit() {
     let project = Project::priced();
     let (code, out, err) = run(&project, &["check", "."]);
     assert_eq!(code, 0, "{err}");
@@ -3428,10 +3426,7 @@ fn check_of_a_php_project_names_its_phpunit_and_that_an_audit_does_not_work_yet(
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("PHP: on, PHP 8."), "{out}");
     let line = out.lines().rfind(|line| line.starts_with("PHP:")).unwrap();
-    assert!(
-        line.contains("does not support auditing PHP yet") && line.contains("phpunit 12.5.51"),
-        "{line}"
-    );
+    assert!(line.contains("phpunit 12.5.51, run by "), "{line}");
 }
 
 #[test]

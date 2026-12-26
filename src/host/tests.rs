@@ -323,8 +323,6 @@ fn json_lists_every_language() {
     assert!(languages[1].get("note").is_none());
     assert_eq!(languages[2]["language"], "php");
     assert_eq!(languages[2]["off"], "missing");
-    let note = languages[2]["note"].as_str().unwrap();
-    assert!(note.contains("does not support auditing PHP yet"), "{note}");
 }
 
 #[test]
@@ -416,9 +414,6 @@ fn a_machine_without_php_says_what_to_install() {
     assert!(why.contains("Install PHP 8.3 to 8.6"), "{why}");
     let text = host.text();
     assert!(text.contains("PHP: off. PHP was not found"), "{text}");
-    // No line says that an audit works.
-    let line = text.lines().find(|line| line.starts_with("PHP:")).unwrap();
-    assert!(line.contains("does not support auditing PHP yet"), "{line}");
 }
 
 #[test]
@@ -448,6 +443,4 @@ fn the_php_setting_comes_before_the_path_and_the_language_can_be_off() {
     let found = check_php(&user, &env);
     assert_eq!(found.off, Some(Off::Setting));
     assert!(found.why().unwrap().contains("Take `php` out"));
-    // `--list` is refused then too, so nothing points to it.
-    assert_eq!(LanguageReport::of(&found).note, None);
 }

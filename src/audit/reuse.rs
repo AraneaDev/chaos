@@ -9,10 +9,14 @@ use super::*;
 pub(super) fn fingerprint_of(
     project: &Project,
     settings: &Settings,
-    runner: Option<&Runner>,
+    runner: &TestRunner,
     source: &str,
 ) -> Result<String, String> {
-    let print = fingerprint(project, settings, runner)?;
+    let print = match runner {
+        TestRunner::Pytest => fingerprint(project, settings, None)?,
+        TestRunner::Node(runner) => fingerprint(project, settings, Some(runner))?,
+        TestRunner::PhpUnit(runner) => fingerprint_php(project, settings, runner)?,
+    };
     let changed = || format!("{} changed while Chaos read it", project.file.display());
     let bytes = std::fs::read(&project.file).map_err(|_| changed())?;
     let now = match Language::of(&project.file) {

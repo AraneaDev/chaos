@@ -96,6 +96,34 @@ fn the_weakest_file_comes_first() {
 }
 
 #[test]
+fn the_source_files_of_a_php_project_are_audited() {
+    let folder = Folder::new();
+    folder.write("composer.json", "{}");
+    for rel in [
+        "src/Shop.php",
+        "src/Cart/Total.php",
+        "src/Cart/Tests/Helper.php",
+        "src/Cart/Fixtures/Rows.php",
+        "src/ShopTest.php",
+        "tests/Unit/CartTest.php",
+        "tests/bootstrap.php",
+        "database/migrations/2026_create_carts.php",
+        "resources/views/cart.blade.php",
+        "vendor/acme/pkg/src/A.php",
+        "_ide_helper.php",
+        "rector.php",
+        ".php-cs-fixer.php",
+    ] {
+        folder.write(rel, "<?php\n$a = 1;\n");
+    }
+    folder.write("vendor/composer/installed.json", "{}");
+    assert_eq!(folder.sources(), ["src/Cart/Total.php", "src/Shop.php"]);
+    // Also when git has the packages.
+    repository(&folder.root);
+    assert_eq!(folder.sources(), ["src/Cart/Total.php", "src/Shop.php"]);
+}
+
+#[test]
 fn tests_and_packages_are_not_audited() {
     let folder = Folder::new();
     folder.write("pyproject.toml", "");

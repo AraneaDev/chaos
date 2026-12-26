@@ -876,6 +876,11 @@ fn listed(
     }
 }
 
+/// Whether Composer keeps the installed packages here: `vendor`, or another folder by a setting.
+fn holds_php_packages(folder: &Path) -> bool {
+    folder.join("composer/installed.json").is_file()
+}
+
 /// Every file below `folder`, without entering links, hidden folders, packages or environments.
 /// A folder that holds `.git` is listed as git keeps it, so what that repository ignores, such
 /// as its build output, stays out.
@@ -901,7 +906,7 @@ fn walk(folder: &Path, files: &mut Vec<PathBuf>, skipped: &mut Skipped, stop: &C
         let name = entry.file_name();
         let hidden = name.as_encoded_bytes().starts_with(b".");
         if kind.is_dir() {
-            if hidden || rules.skips(Path::new(&name), &path, true) {
+            if hidden || rules.skips(Path::new(&name), &path, true) || holds_php_packages(&path) {
                 skipped.folders += 1;
                 skipped.names.insert(path.clone());
             } else if fs::symlink_metadata(path.join(".git")).is_ok() {
@@ -940,6 +945,15 @@ enum Kind {
     Hidden,
 }
 
+/// The same, by the custom of PHP.
+const PHP_NOT_SOURCE_FOLDERS: [&str; 4] = ["Tests", "Fixtures", "Migrations", "stubs"];
+
+fn is_not_source_folder(name: &std::ffi::OsStr, language: Option<Language>) -> bool {
+    NOT_SOURCE_FOLDERS.iter().any(|folder| name == *folder)
+        || (language == Some(Language::Php)
+            && PHP_NOT_SOURCE_FOLDERS.iter().any(|folder| name == *folder))
+}
+
 /// The first folder below `folder` that a filter skips by its name, on the way to `file`.
 fn skipping_folder(file: &Path, folder: &Path) -> Option<PathBuf> {
     let rel = file.strip_prefix(folder).ok()?;
@@ -947,7 +961,7 @@ fn skipping_folder(file: &Path, folder: &Path) -> Option<PathBuf> {
     for part in rel.parent()?.iter() {
         place.push(part);
         let hidden = part.as_encoded_bytes().starts_with(b".");
-        if hidden || NOT_SOURCE_FOLDERS.iter().any(|name| part == *name) {
+        if hidden || is_not_source_folder(part, Language::of(file)) {
             return Some(place);
         }
     }
@@ -961,10 +975,6 @@ fn kind_of(file: &Path, folder: &Path) -> Kind {
     let (Ok(rel), Some(language)) = (file.strip_prefix(folder), Language::of(file)) else {
         return Kind::NoSource;
     };
-    // Every PHP file would only get a row that says that it cannot be audited yet.
-    if language == Language::Php {
-        return Kind::NoSource;
-    }
     if fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Kind::Link;
     }
@@ -979,7 +989,7 @@ fn kind_of(file: &Path, folder: &Path) -> Kind {
     }
     let in_folder = (rel.parent().into_iter())
         .flat_map(Path::iter)
-        .any(|part| NOT_SOURCE_FOLDERS.iter().any(|name| part == *name));
+        .any(|part| is_not_source_folder(part, Some(language)));
     let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let in_docs = rel
@@ -1000,7 +1010,13 @@ fn kind_of(file: &Path, folder: &Path) -> Kind {
                 || stem.starts_with("jest.setup")
                 || stem == "setupTests"
         }
-        Language::Php => false,
+        // Templates, what a tool reads as its settings, and what helps an editor.
+        Language::Php => {
+            name.ends_with(".blade.php")
+                || name.ends_with(".tpl.php")
+                || name.starts_with("_ide_helper")
+                || ["rector.php", "ecs.php", "scoper.inc.php"].contains(&name)
+        }
     };
     if in_folder || by_name || language.is_test_file(file) {
         Kind::ByName
@@ -1015,6 +1031,13 @@ fn is_left_out(file: &Path, root: &Path, copy_root: &Path, settings: &Settings) 
         return true;
     };
     if Rules::new(&settings.exclude).excludes_path(copy_root, rel) {
+        return true;
+    }
+    let mut folders = file
+        .ancestors()
+        .skip(1)
+        .take_while(|f| f.starts_with(copy_root));
+    if Language::of(file) == Some(Language::Php) && folders.any(holds_php_packages) {
         return true;
     }
     let tests = settings.tests.iter().flatten();

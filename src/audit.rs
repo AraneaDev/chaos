@@ -5,7 +5,7 @@
 use crate::changed::{ChangedError, ChangedLines, changed_lines, checked_base};
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::find::{FindError, FindOptions, Found};
-use crate::fingerprint::{Earlier, fingerprint, reason, reusable};
+use crate::fingerprint::{Earlier, fingerprint, fingerprint_php, reason, reusable};
 use crate::identity::{MutantKey, Split, Subset, keys};
 use crate::ignored::{Entry, IgnoredChange, IgnoredError, load_ignored};
 use crate::mutant::{Mutant, Mutator, Outcome, Skipped};
@@ -234,8 +234,9 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     let left_out = match language {
         Language::Python => instrument(&source, &found.mutants, "list", Path::new("/"))?.left_out,
         Language::TypeScript => switch_in(&source, &location.file, &found, "list").left_out,
-        // No switches are written yet.
-        Language::Php => Vec::new(),
+        Language::Php => {
+            php::instrument::instrument(&source, &found, "list", Path::new("/")).left_out
+        }
     };
     let reasons: HashMap<u32, &'static str> = left_out.iter().map(|l| (l.id, l.reason)).collect();
     let (mut mutants, mut left_out) = (Vec::new(), Vec::new());
@@ -637,9 +638,6 @@ impl Job<'_> {
             reuse,
         } = self;
         let language = location.language;
-        if language == Language::Php {
-            return Err(SetupError::NoPhpAudit(location.file).into());
-        }
         let deadline = began + settings.time_limit;
         let project = blocking({
             let settings = settings.clone();
@@ -675,11 +673,14 @@ impl Job<'_> {
             });
         }
 
-        let runner = match language {
-            // `run` has refused PHP.
-            Language::Python | Language::Php => None,
-            Language::TypeScript => Some(runner_for(&project, &settings, notes).await?),
-        };
+        let runner = blocking({
+            let (project, settings) = (project.clone(), settings.clone());
+            move || TestRunner::find(&project, &settings, language)
+        })
+        .await??;
+        if let TestRunner::Node(runner) = &runner {
+            notes.extend(runner.notes.iter().cloned());
+        }
         // Before the copy, so that a change after this shows in the one after the tests.
         let print = match reuse {
             Reuse::Never => None,
@@ -688,8 +689,7 @@ impl Job<'_> {
                     (project.clone(), settings.clone(), runner.clone());
                 let source = read.source.clone();
                 let taken =
-                    blocking(move || fingerprint_of(&project, &settings, runner.as_ref(), &source))
-                        .await?;
+                    blocking(move || fingerprint_of(&project, &settings, &runner, &source)).await?;
                 match taken {
                     Ok(print) => Some(print),
                     Err(why) => {
@@ -775,8 +775,9 @@ impl Job<'_> {
                 deadline,
             };
             match &runner {
-                None => steps.python(stop, progress).await,
-                Some(runner) => steps.typescript(runner, stop, progress, notes).await,
+                TestRunner::Pytest => steps.python(stop, progress).await,
+                TestRunner::Node(runner) => steps.typescript(runner, stop, progress, notes).await,
+                TestRunner::PhpUnit(runner) => steps.php(runner, stop, progress, notes).await,
             }
         }
         .await;
@@ -795,7 +796,8 @@ impl Job<'_> {
                         let source = read.source.clone();
                         let (project, settings) = (project.clone(), settings.clone());
                         let after = blocking(move || {
-                            fingerprint_of(&project, &settings, runner.as_ref(), &source)
+                            let runner = runner.asked_again(&project, &settings)?;
+                            fingerprint_of(&project, &settings, &runner, &source)
                         });
                         let why = match after.await? {
                             Ok(after) if after == before => None,
@@ -899,16 +901,38 @@ impl NewRun {
     }
 }
 
-/// The runner of a TypeScript project, with what the person should know about it.
-async fn runner_for(
-    project: &Project,
-    settings: &Settings,
-    notes: &mut Vec<String>,
-) -> Result<Runner, AuditError> {
-    let (opened, settings) = (project.clone(), settings.clone());
-    let runner = blocking(move || find_runner(&opened, &settings)).await??;
-    notes.extend(runner.notes.iter().cloned());
-    Ok(runner)
+/// What runs the tests of a project.
+#[derive(Debug, Clone)]
+enum TestRunner {
+    /// With the Python of the project.
+    Pytest,
+    Node(Runner),
+    PhpUnit(php::runner::Runner),
+}
+
+impl TestRunner {
+    fn find(
+        project: &Project,
+        settings: &Settings,
+        language: Language,
+    ) -> Result<TestRunner, SetupError> {
+        Ok(match language {
+            Language::Python => TestRunner::Pytest,
+            Language::TypeScript => TestRunner::Node(find_runner(project, settings)?),
+            Language::Php => TestRunner::PhpUnit(php::runner::find_runner(project, settings)?),
+        })
+    }
+
+    /// For the fingerprint after the tests. The runner of PHP holds what PHP said about itself, so
+    /// PHP is asked again. The others are looked at when the fingerprint is taken.
+    fn asked_again(self, project: &Project, settings: &Settings) -> Result<TestRunner, String> {
+        match self {
+            TestRunner::PhpUnit(_) => {
+                TestRunner::find(project, settings, Language::Php).map_err(|e| e.to_string())
+            }
+            other => Ok(other),
+        }
+    }
 }
 
 /// The steps from the copy to the results, which differ by language.
@@ -995,6 +1019,46 @@ impl Steps<'_> {
         let results = typescript::schedule::test_mutants(&context, stop, progress, notes).await?;
         Ok((results, instrumented.left_out))
     }
+
+    async fn php(
+        self,
+        runner: &php::runner::Runner,
+        stop: CancellationToken,
+        progress: impl Fn(Progress),
+        notes: &mut Vec<String>,
+    ) -> Result<(Results, Vec<LeftOut>), AuditError> {
+        let runtime = php::session::runtime_path(self.sandbox)
+            .map_err(|error| AuditError::Internal(error.to_string()))?;
+        let instrumented = blocking({
+            let (source, found) = (self.read.source.clone(), self.read.found.clone());
+            let token = self.token.to_string();
+            move || php::instrument::instrument(&source, &found, &token, &runtime)
+        })
+        .await?;
+        let selection = blocking({
+            let (project, settings) = (self.project.clone(), self.settings.clone());
+            let runner = runner.clone();
+            move || php::select::select_tests(&project, &settings, &runner)
+        })
+        .await??;
+        check(&stop)?;
+        let context = php::schedule::Context {
+            project: self.project,
+            runner,
+            sandbox: self.sandbox,
+            source: &self.read.source,
+            found: &self.read.found,
+            instrumented: &instrumented,
+            token: self.token,
+            mutants: self.to_test,
+            selection: &selection,
+            settings: self.settings,
+            deadline: self.deadline,
+            machine: &crate::limits::Machine::now,
+        };
+        let results = php::schedule::test_mutants(&context, stop, progress, notes).await?;
+        Ok((results, instrumented.left_out))
+    }
 }
 
 fn check(stop: &CancellationToken) -> Result<(), AuditError> {
@@ -1043,6 +1107,10 @@ mod tests {
                 "a.ts",
                 "function f(a, b) {\n  const c = a + b;\n  return c * 2;\n}\n",
             ),
+            (
+                "a.php",
+                "<?php function f($a, $b) {\n  $c = $a + $b;\n  return $c * 2;\n}\n",
+            ),
         ] {
             let file = tmp.path().join(name);
             std::fs::write(&file, text).unwrap();
@@ -1065,7 +1133,10 @@ mod tests {
                             .source
                     }
                     Language::TypeScript => switch_in(&read.source, &file, &read.found, "t").source,
-                    Language::Php => unreachable!("not among the files above"),
+                    Language::Php => {
+                        let runtime = Path::new("/");
+                        php::instrument::instrument(&read.source, &read.found, "t", runtime).source
+                    }
                 };
                 (source, read.chosen)
             };

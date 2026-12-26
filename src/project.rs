@@ -25,7 +25,6 @@ pub enum Language {
     Python,
     /// JavaScript too: it is read the same way.
     TypeScript,
-    /// An audit refuses it so far, see `SetupError::NoPhpAudit`.
     Php,
 }
 
@@ -199,10 +198,8 @@ pub enum SetupError {
     },
     #[error("{} is a broken link: what it points to does not exist.", .0.display())]
     BrokenLink(PathBuf),
-    #[error("{} is not a Python file, and not a TypeScript or JavaScript file either. Chaos reads files that end in .py, .ts, .tsx, .mts, .cts, .js, .jsx, .mjs or .cjs, but no .d.ts files, which hold only types.", .0.display())]
+    #[error("{} is not a Python file, and not a TypeScript, JavaScript or PHP file either. Chaos reads files that end in .py, .ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs or .php, but no .d.ts files, which hold only types.", .0.display())]
     UnknownLanguage(PathBuf),
-    #[error("{} cannot be audited: Chaos does not support auditing PHP yet. It can only show the changes that it would make, with `chaos audit <file> --list`.", .0.display())]
-    NoPhpAudit(PathBuf),
     #[error("{0} is a test file. Audit the code it tests instead.")]
     TestFile(String),
     #[error(
