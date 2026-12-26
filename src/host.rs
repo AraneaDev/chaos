@@ -450,7 +450,8 @@ impl LanguageReport {
             version: check.version.clone(),
             off: check.off.as_ref().map(|off| off.key().to_string()),
             why: check.why(),
-            note: (check.language == Language::Php).then(|| PHP_NOTE.to_string()),
+            note: (check.language == Language::Php && check.off != Some(Off::Setting))
+                .then(|| PHP_NOTE.to_string()),
         }
     }
 }

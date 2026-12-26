@@ -448,4 +448,6 @@ fn the_php_setting_comes_before_the_path_and_the_language_can_be_off() {
     let found = check_php(&user, &env);
     assert_eq!(found.off, Some(Off::Setting));
     assert!(found.why().unwrap().contains("Take `php` out"));
+    // `--list` is refused then too, so nothing points to it.
+    assert_eq!(LanguageReport::of(&found).note, None);
 }
