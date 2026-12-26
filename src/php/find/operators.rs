@@ -273,7 +273,7 @@ impl<'t> Finder<'t> {
         let mut sides = [Role::Value; 2];
         let still_runs = || acts(node.lhs) || acts(node.rhs);
         match op {
-            "??" => self.coalesce(range, node),
+            "??" => self.coalesce(range, node, role),
             "&&" | "and" | "||" | "or" | "xor" => {
                 self.logical(range, node, op);
                 if op != "xor" && role == Role::Unused && acts(node.lhs) {
@@ -487,11 +487,19 @@ impl<'t> Finder<'t> {
         }
     }
 
-    fn coalesce(&mut self, range: Span, node: &Binary<'_>) {
+    fn coalesce(&mut self, range: Span, node: &Binary<'_>, role: Role) {
         if self.too_long(Mutator::Logic, range) {
             return;
         }
         for side in [node.lhs, node.rhs] {
+            // An `empty` says nothing of what is missing. With a switch around it PHP does.
+            let can_miss = matches!(
+                side.unparenthesized(),
+                Expression::Variable(_) | Expression::ArrayAccess(_) | Expression::Access(_)
+            );
+            if role == Role::Quiet && can_miss {
+                continue;
+            }
             let text = self.bare(side);
             self.emit(Mutator::Logic, range, text);
         }
@@ -948,6 +956,20 @@ mod tests {
             ["$b ?? $c", "$b ?? $a ?? $c", "$c ?? $b"]
         );
         assert_eq!(swapped("$x = $a ?? $b ?? 1;"), ["$b ?? 1", "$b ?? $a ?? 1"]);
+    }
+
+    /// PHP says nothing of what is missing there, and with a switch around it it would.
+    #[test]
+    fn what_can_be_missing_does_not_stand_alone_in_an_empty() {
+        for (src, expected) in [
+            ("empty($a['z'] ?? 0)", vec!["$a['z'] ?? 0 -> 0"]),
+            ("empty(($a->z ?? $b))", vec!["$a->z ?? $b -> $b ?? $a->z"]),
+            ("empty(a() ?? 0)", vec!["a() ?? 0 -> a()", "a() ?? 0 -> 0"]),
+        ] {
+            let made = made(&format!("$x = {src};"), Logic);
+            let made: Vec<_> = made.iter().map(|m| m.split_once(' ').unwrap().1).collect();
+            assert_eq!(made, expected, "{src}");
+        }
     }
 
     /// What is as good as never null hides the other side, which is the change to that side alone, and null

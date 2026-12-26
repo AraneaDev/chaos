@@ -18,6 +18,8 @@ pub(super) enum Role {
     Zero,
     /// Behind a `!`, which `logic` takes away.
     Negated,
+    /// All that an `empty` holds.
+    Quiet,
     /// Its value goes nowhere, so all that counts is what it does.
     Unused,
 }
@@ -706,8 +708,6 @@ mod tests {
         );
     }
 
-    /// `false` would leave the left side out too, and a test that sees that says nothing of the
-    /// other one.
     /// For PHP it is part of the statement, and nothing can stand in front of it.
     #[test]
     fn a_change_starts_behind_a_void() {
@@ -728,6 +728,8 @@ mod tests {
         );
     }
 
+    /// `false` would leave the left side out too, and a test that sees that says nothing of the
+    /// other one.
     #[test]
     fn what_a_statement_does_first_stays() {
         assert_eq!(

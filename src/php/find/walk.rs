@@ -625,7 +625,12 @@ impl<'t> Finder<'t> {
                 }
                 return;
             }
-            Construct::Empty(node) => return self.variable(node.value, Spot::Quiet),
+            Construct::Empty(node) => {
+                if let Expression::Binary(_) = node.value.unparenthesized() {
+                    self.role = Role::Quiet;
+                }
+                return self.variable(node.value, Spot::Quiet);
+            }
             Construct::Exit(ExitConstruct { arguments, .. })
             | Construct::Die(DieConstruct { arguments, .. }) => {
                 if let Some(arguments) = arguments {
