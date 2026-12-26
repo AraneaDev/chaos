@@ -33,6 +33,18 @@ fn empty(hint: &Hint<'_>) -> Option<&'static str> {
     }
 }
 
+/// Whether `value` is what `instead` says, in whatever way it is written.
+fn is_same(value: &Expression<'_>, text: &str, instead: &str) -> bool {
+    match value {
+        Expression::Array(node) => instead == "[]" && node.elements.is_empty(),
+        Expression::LegacyArray(node) => instead == "[]" && node.elements.is_empty(),
+        Expression::Literal(Literal::String(_)) => {
+            instead == "''" && text.trim_start_matches(['b', 'B']).len() == 2
+        }
+        _ => text.eq_ignore_ascii_case(instead),
+    }
+}
+
 impl<'t> Returns<'t> {
     pub(super) fn of(hint: Option<&'t Hint<'t>>) -> Self {
         Returns(hint)
@@ -143,7 +155,14 @@ impl<'t> Finder<'t> {
                 _ => Some(Place::Expression),
             };
             if let (Some(value), Some(instead)) = (value, returns.instead()) {
-                self.instead_of(value, instead, place);
+                // Taking the `return` away is a change of its own where something comes after it.
+                let is_empty_text = instead == "''"
+                    && is_same(value.unparenthesized(), self.bare(value).as_str(), instead);
+                if is_empty_text && statement.is_some() && !given.goes_on {
+                    self.instead_of(value, &format!("'{}'", literals::TEXT), place);
+                } else {
+                    self.instead_of(value, instead, place);
+                }
             }
             // Without it the function goes on, and at its end that would be the same as `null`.
             if let Some(statement) = statement
@@ -159,7 +178,7 @@ impl<'t> Finder<'t> {
     fn instead_of(&mut self, value: &Expression<'_>, instead: &str, place: Option<Place>) {
         let value = value.unparenthesized();
         let range = span_of(value);
-        if self.text(range).eq_ignore_ascii_case(instead) {
+        if is_same(value, self.text(range), instead) {
             return;
         }
         let Some(place) = place else {
@@ -274,13 +293,48 @@ mod tests {
             "function f() { return null; }",
             "function f() { return NULL; }",
             "function f(): int { return 0; }",
-            "function f(): string { return ''; }",
             "function f(): array { return []; }",
+            "function f(): array { return array(); }",
         ] {
             assert!(made(src, Return).is_empty(), "{src}");
         }
         // `boolean` makes the only one that there is.
         assert!(made("function f(): bool { return true; }", Return).is_empty());
+    }
+
+    #[test]
+    fn an_empty_text_at_the_end_is_filled() {
+        let filled = "'Changed the text!'";
+        for hint in ["string", "string|false", "A|string"] {
+            for text in ["''", "\"\""] {
+                let src = format!("function f(): {hint} {{ return {text}; }}");
+                let at = src.find(text).unwrap() + 1;
+                assert_eq!(
+                    made(&src, Return),
+                    [format!("1:{at} {text} -> {filled}")],
+                    "{src}"
+                );
+            }
+        }
+        let src = "function f(): string { try { return a(); } catch (B) { return ''; } }";
+        assert_eq!(made(src, Return)[1], format!("1:63 '' -> {filled}"));
+        // These have a change already.
+        for src in [
+            "function f(): ?string { return ''; }",
+            "function f(): int|string { return ''; }",
+            "function f() { return ''; }",
+            "function f(): string { if ($a) { return ''; } return $b; }",
+        ] {
+            assert!(!made(src, Return).is_empty());
+            assert!(!made(src, Return).concat().contains(filled), "{src}");
+        }
+        // Only one change where the texts are changed as well.
+        let strings = FindOptions {
+            strings: true,
+            ..FindOptions::default()
+        };
+        let src = "<?php\nfunction f(): string { return ''; }";
+        assert_eq!(found_in(src, &strings).mutants.len(), 1);
     }
 
     #[test]

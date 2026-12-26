@@ -176,15 +176,16 @@ impl<'t> Finder<'t> {
     fn never(&mut self, mutator: Mutator, value: &Expression<'_>, never: &str, place: Place) {
         let range = span_of(value.unparenthesized());
         let original = normalise(self.text(range));
-        let shown = if never == "false" { never } else { NEVER };
-        self.emit_full(
-            mutator,
-            range,
-            original,
-            shown.to_string(),
-            (shown != never).then(|| never.to_string()),
-            place,
-        );
+        let (shown, written) = if never != "false" {
+            (NEVER, Some(never.to_string()))
+        } else if conditions::acts(value) {
+            // As the condition of an `if`.
+            (never, Some(self.kept(range, never)))
+        } else {
+            (never, None)
+        };
+        let shown = shown.to_string();
+        self.emit_full(mutator, range, original, shown, written, place);
     }
 
     /// A `case` with statements loses them, so that it goes on with the next one.

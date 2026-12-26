@@ -218,7 +218,7 @@ impl<'t> Finder<'t> {
     pub(super) fn asks(&mut self, range: Span, node: &FunctionCall<'_>, role: Role) {
         let name = self.global_name(node.function);
         if matches!(name.as_deref(), Some("array_any" | "array_all")) {
-            self.constants(range, role);
+            self.constants(range, role, || true);
         }
     }
 
@@ -541,9 +541,14 @@ mod tests {
     fn a_call_that_asks_something_is_a_test_by_itself() {
         assert_eq!(
             made("while (array_any($a, $b)) c();", Condition),
-            ["1:8 array_any($a, $b) -> false"]
+            [
+                "1:8 array_any($a, $b) -> false",
+                "1:8 array_any($a, $b) -> !array_any($a, $b)"
+            ]
         );
         assert_eq!(made("$x = \\array_all($a, $b);", Condition).len(), 2);
-        assert_eq!(made("if (array_all($a, $b)) c();", Condition).len(), 2);
+        let call = one("$x = array_all($a, $b);", "1:6 array_all($a, $b) -> true");
+        assert_eq!(call.code(), "[array_all($a, $b), true][1]");
+        assert_eq!(made("if (array_all($a, $b)) c();", Condition).len(), 3);
     }
 }

@@ -16,6 +16,10 @@ pub(super) enum Role {
     AndSide,
     /// Compared with 0 for being the same.
     Zero,
+    /// Behind a `!`, which `logic` takes away.
+    Negated,
+    /// Its value goes nowhere, so all that counts is what it does.
+    Unused,
 }
 
 /// Which of the two changes of a number are made.
@@ -35,6 +39,45 @@ const BOTH: Steps = Steps {
 struct Constants {
     always_true: bool,
     always_false: bool,
+    /// Whether the test is still worked out in front of the constant.
+    still_runs: bool,
+}
+
+/// Whether working this out can do more than give a value, as far as the text shows: a call, an
+/// assignment and what is like one of them. What a function in it does is not done here.
+pub(super) fn acts(it: &Expression<'_>) -> bool {
+    node_acts(Node::Expression(it))
+}
+
+fn node_acts(node: Node<'_, '_>) -> bool {
+    match node {
+        Node::Closure(_) | Node::ArrowFunction(_) => false,
+        Node::Call(_)
+        | Node::Pipe(_)
+        | Node::Instantiation(_)
+        | Node::AnonymousClass(_)
+        | Node::Assignment(_)
+        | Node::UnaryPostfix(_)
+        | Node::Yield(_)
+        | Node::Throw(_)
+        | Node::ShellExecuteString(_) => true,
+        Node::UnaryPrefix(UnaryPrefix {
+            operator: UnaryPrefixOperator::PreIncrement(_) | UnaryPrefixOperator::PreDecrement(_),
+            ..
+        }) => true,
+        Node::Construct(construct)
+            if !matches!(construct, Construct::Isset(_) | Construct::Empty(_)) =>
+        {
+            true
+        }
+        _ => node.children().into_iter().any(node_acts),
+    }
+}
+
+/// `\true` and `\false`. Without the backslash they are literals.
+pub(super) fn is_boolean(node: &ConstantAccess<'_>) -> bool {
+    let name = node.name.value();
+    name.eq_ignore_ascii_case(b"\\true") || name.eq_ignore_ascii_case(b"\\false")
 }
 
 /// A number as it is written.
@@ -53,19 +96,52 @@ impl<'t> Finder<'t> {
     pub(super) fn tested(&mut self, test: &'t Expression<'t>, loops: bool) {
         // Only a condition mutator that is on makes a 0 test true or a 1 test false;
         // without it the number is the one mutant that does.
-        let on = self.wanted(Mutator::Condition);
+        let still_runs = acts(test);
+        let range = span_of(test.unparenthesized());
+        // Each of them then holds the whole text of the test, which adds up when tests are in
+        // each other.
+        let long = still_runs && self.too_long(Mutator::Condition, range);
+        let on = self.wanted(Mutator::Condition) && !long;
         let made = Constants {
             always_true: on && !loops,
             always_false: on,
+            still_runs,
         };
         self.truth_only(test, made);
-        let range = span_of(test.unparenthesized());
-        if !loops {
-            self.emit(Mutator::Condition, range, "true".to_string());
+        if made.always_true {
+            self.always(range, "true", still_runs);
         }
-        self.emit(Mutator::Condition, range, "false".to_string());
+        if made.always_false {
+            self.always(range, "false", still_runs);
+        }
+        if !still_runs {
+            self.too_long(Mutator::Condition, range);
+        }
+        self.turned_around(test);
         self.role = Role::Test;
         self.expression(test);
+    }
+
+    /// A condition becomes `value`. When it does something it still does that, so that what
+    /// depends on it is not what a test sees: `[f(), true][1]`, shown as `true`.
+    fn always(&mut self, range: Span, value: &str, still_runs: bool) {
+        let written = still_runs.then(|| self.kept(range, value));
+        let original = normalise(self.text(range));
+        let value = value.to_string();
+        let place = Place::Expression;
+        self.emit_full(Mutator::Condition, range, original, value, written, place);
+    }
+
+    /// `value`, once the expression in `range` is worked out.
+    pub(super) fn kept(&self, range: Span, value: &str) -> String {
+        let first = self.splice(range, &[]);
+        // Its `=>` would be that of the list.
+        let is_yield = (first.get(..5)).is_some_and(|word| word.eq_ignore_ascii_case("yield"));
+        if is_yield {
+            format!("[({first}), {value}][1]")
+        } else {
+            format!("[{first}, {value}][1]")
+        }
     }
 
     /// `for (;;)` becomes `for (;false;)`.
@@ -86,27 +162,81 @@ impl<'t> Finder<'t> {
         );
     }
 
-    /// `a ?: b` is a test and a value in one, so it becomes one of the two.
+    /// Puts a `!` in front of a test, a side of `&&` or `||`, or what is one of those as a value.
+    pub(super) fn turned_around(&mut self, it: &Expression<'_>) {
+        let it = it.unparenthesized();
+        // Where this is too long, the other changes of the same place are too and say so.
+        if self.operators <= MAX_OPERATORS && self.needs_not(it) {
+            let text = self.negation(it);
+            self.emit(Mutator::Condition, span_of(it), text);
+        }
+    }
+
+    /// Whether a `!` changes something in a way that nothing else does, as in `python::find`. It
+    /// tells more than an outcome that is always the same: in a loop, values on both sides can
+    /// notice each of those and still give the same with every answer turned around.
+    fn needs_not(&self, it: &Expression<'_>) -> bool {
+        match it {
+            // `logic` takes this one away, and two of them are none.
+            Expression::UnaryPrefix(node) => !node.operator.is_not(),
+            // The operator is turned around instead.
+            Expression::Binary(node) => match node.operator {
+                BinaryOperator::Equal(_)
+                | BinaryOperator::NotEqual(_)
+                | BinaryOperator::AngledNotEqual(_)
+                | BinaryOperator::Identical(_)
+                | BinaryOperator::NotIdentical(_) => !self.wanted(Mutator::Equality),
+                BinaryOperator::LessThan(_)
+                | BinaryOperator::LessThanOrEqual(_)
+                | BinaryOperator::GreaterThan(_)
+                | BinaryOperator::GreaterThanOrEqual(_) => !self.wanted(Mutator::Boundary),
+                _ => true,
+            },
+            // Always true or always false, as the other two changes are.
+            Expression::Literal(_) => false,
+            Expression::ConstantAccess(node) => !is_boolean(node),
+            // These give nothing to turn around.
+            Expression::Throw(_)
+            | Expression::Construct(Construct::Exit(_) | Construct::Die(_)) => false,
+            _ => true,
+        }
+    }
+
+    /// `a ?: b` is a test and a value in one, so it becomes one of the two, and the one that it
+    /// does not choose.
     pub(super) fn either(&mut self, node: &Conditional<'_>) {
         if self.too_long(Mutator::Condition, span_of(node)) {
             return;
         }
-        for side in [node.condition, node.r#else] {
-            let text = self.bare(side);
-            self.emit(Mutator::Condition, span_of(node), text);
-        }
+        let range = span_of(node);
+        let left = self.bare(node.condition);
+        self.emit(Mutator::Condition, range, left);
+        let right = self.bare(node.r#else);
+        let condition = span_of(node.condition.unparenthesized());
+        let written = acts(node.condition).then(|| self.kept(condition, &right));
+        let original = normalise(self.text(range));
+        let place = Place::Expression;
+        self.emit_full(Mutator::Condition, range, original, right, written, place);
+        let text = self.other_side(node);
+        self.emit(Mutator::Condition, range, text);
     }
 
-    /// A comparison or a logical expression becomes true and false.
-    pub(super) fn constants(&mut self, range: Span, role: Role) {
+    /// A comparison or a logical expression becomes true and false. `acts` says whether it does
+    /// something.
+    pub(super) fn constants(&mut self, range: Span, role: Role, acts: impl FnOnce() -> bool) {
         if role == Role::Test || self.too_long(Mutator::Condition, range) {
             return;
         }
+        if role == Role::Unused {
+            // All that is left to change is that it runs.
+            return self.always(range, "false", false);
+        }
+        let still_runs = acts();
         if role != Role::OrSide {
-            self.emit(Mutator::Condition, range, "true".to_string());
+            self.always(range, "true", still_runs);
         }
         if role != Role::AndSide {
-            self.emit(Mutator::Condition, range, "false".to_string());
+            self.always(range, "false", still_runs);
         }
     }
 
@@ -121,22 +251,31 @@ impl<'t> Finder<'t> {
                     _ => return,
                 };
                 // One false side makes an `&&` false, one true side an `||` true. A constant
-                // also leaves out what runs before that side.
-                let mut nothing_ran = true;
-                for side in [node.lhs, node.rhs] {
+                // also leaves out what runs before that side, or when it still runs what a
+                // constant side leaves out behind it.
+                let is_quiet = |side: &Expression<'_>| {
+                    let side = side.unparenthesized();
+                    side.is_variable() || side.is_literal()
+                };
+                let same = if made.still_runs {
+                    [is_quiet(node.rhs), true]
+                } else {
+                    [true, is_quiet(node.lhs)]
+                };
+                for (side, same) in [node.lhs, node.rhs].into_iter().zip(same) {
                     let made = Constants {
-                        always_true: made.always_true && is_or && nothing_ran,
-                        always_false: made.always_false && is_and && nothing_ran,
+                        always_true: made.always_true && is_or && same,
+                        always_false: made.always_false && is_and && same,
+                        ..made
                     };
                     self.truth_only(side, made);
-                    let side = side.unparenthesized();
-                    nothing_ran &= side.is_variable() || side.is_literal();
                 }
             }
             Expression::UnaryPrefix(node) if node.operator.is_not() => {
                 let made = Constants {
                     always_true: made.always_false,
                     always_false: made.always_true,
+                    ..made
                 };
                 self.truth_only(node.operand, made);
             }
@@ -165,12 +304,10 @@ impl<'t> Finder<'t> {
         self.emit(Mutator::Boolean, range, (!value).to_string());
     }
 
-    /// `\true` and `\false`. Without the backslash they are literals.
     pub(super) fn constant_name(&mut self, range: Span, node: &ConstantAccess<'_>) {
-        for (name, value) in [("\\true", true), ("\\false", false)] {
-            if node.name.value().eq_ignore_ascii_case(name.as_bytes()) {
-                self.boolean(range, value);
-            }
+        if is_boolean(node) {
+            let is_true = node.name.value().eq_ignore_ascii_case(b"\\true");
+            self.boolean(range, is_true);
         }
     }
 
@@ -234,23 +371,24 @@ mod tests {
             "$x = $a ? $b : $c;",
         ] {
             let got = made(src, Condition);
-            assert_eq!(got.len(), 2, "{src}");
+            assert_eq!(got.len(), 3, "{src}");
             assert!(got[0].ends_with(" $a -> true"), "{got:?}");
             assert!(got[1].ends_with(" $a -> false"), "{got:?}");
+            assert!(got[2].ends_with(" $a -> !$a"), "{got:?}");
         }
         for src in [
             "if ($a) {} elseif ($b) {}",
             "if ($a) {} else if ($b) {}",
             "if ($a): elseif ($b): endif;",
         ] {
-            assert_eq!(made(src, Condition).len(), 4, "{src}");
+            assert_eq!(made(src, Condition).len(), 6, "{src}");
         }
         // Without the brackets the source has around it.
         assert_eq!(made("if (($a)) b();", Condition)[0], "1:6 $a -> true");
     }
 
     #[test]
-    fn the_test_of_a_loop_only_becomes_false() {
+    fn the_test_of_a_loop_never_becomes_true() {
         for (src, change) in [
             ("while ($a) b();", "1:8 $a -> false"),
             ("while ($a): endwhile;", "1:8 $a -> false"),
@@ -260,7 +398,13 @@ mod tests {
             ("while ($a < $b) c();", "1:8 $a < $b -> false"),
             ("while (true) c();", "1:8 true -> false"),
         ] {
-            assert_eq!(made(src, Condition), [change], "{src}");
+            let made = made(src, Condition);
+            assert_eq!(made[0], change, "{src}");
+            // Only a variable is turned around here.
+            let test = change.split(' ').nth(1).unwrap();
+            let turned = change.replace("-> false", &format!("-> !{test}"));
+            let has_not = change.ends_with("$a -> false");
+            assert_eq!(made[1..], vec![turned; usize::from(has_not)], "{src}");
         }
         assert!(made("foreach ($a as $b) c();", Condition).is_empty());
     }
@@ -283,30 +427,14 @@ mod tests {
 
     #[test]
     fn a_comparison_or_logical_expression_becomes_true_and_false() {
-        for op in [
-            "<",
-            "<=",
-            ">",
-            ">=",
-            "==",
-            "!=",
-            "<>",
-            "===",
-            "!==",
-            "instanceof",
-            "&&",
-            "||",
-        ] {
+        for op in ["<", "<=", ">", ">=", "==", "!=", "<>", "===", "!==", "xor"] {
             assert_eq!(
-                made(&format!("$x = $a {op} $b;"), Condition),
+                made(&format!("$x = ($a {op} $b);"), Condition),
                 [
-                    format!("1:6 $a {op} $b -> true"),
-                    format!("1:6 $a {op} $b -> false"),
+                    format!("1:7 $a {op} $b -> true"),
+                    format!("1:7 $a {op} $b -> false"),
                 ]
             );
-        }
-        for op in ["and", "or", "xor"] {
-            assert_eq!(made(&format!("$x = ($a {op} $b);"), Condition).len(), 2);
         }
         assert!(made("$x = $a + $b; $x = $a ?? $b; $x = $a <=> $b;", Condition).is_empty());
     }
@@ -318,6 +446,8 @@ mod tests {
             [
                 "1:6 $a < $b || ($c < $d) -> true",
                 "1:6 $a < $b || ($c < $d) -> false",
+                "1:6 $a < $b || ($c < $d) -> !($a < $b || ($c < $d))",
+                "1:6 $a < $b || ($c < $d) -> !($a < $b) || !($c < $d)",
                 "1:6 $a < $b -> false",
                 "1:18 $c < $d -> false",
             ]
@@ -327,19 +457,268 @@ mod tests {
             [
                 "1:5 $a < $b and $c -> true",
                 "1:5 $a < $b and $c -> false",
+                "1:5 $a < $b and $c -> !($a < $b and $c)",
+                "1:5 $a < $b and $c -> !($a < $b) and !$c",
                 "1:5 $a < $b -> true",
+                "1:17 $c -> !$c",
             ]
         );
         // Not in what a function in there tests.
-        assert_eq!(made("$x = $a || f($b < $c);", Condition).len(), 4);
-        assert_eq!(made("$x = $a || (fn () => $b < $c);", Condition).len(), 4);
+        assert_eq!(made("$x = $a || f($b < $c);", Condition).len(), 8);
+        assert_eq!(made("$x = $a || (fn () => $b < $c);", Condition).len(), 8);
     }
 
     #[test]
     fn a_short_conditional_becomes_one_of_its_sides() {
         assert_eq!(
             made("$x = ($a) ?: $b;", Condition),
-            ["1:6 ($a) ?: $b -> $a", "1:6 ($a) ?: $b -> $b"]
+            [
+                "1:6 ($a) ?: $b -> $a",
+                "1:6 ($a) ?: $b -> $b",
+                "1:6 ($a) ?: $b -> ($a) ? $b : ($a)",
+            ]
+        );
+    }
+
+    /// Each change of a condition, as the report shows it and as it is written.
+    fn both(src: &str) -> Vec<(String, String)> {
+        let found = found_in(&format!("<?php\n{src}"), &FindOptions::default());
+        (found.mutants.iter())
+            .filter(|m| m.mutator == Condition && !m.replacement.contains('!'))
+            .map(|m| (m.replacement.clone(), m.code().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn what_a_test_does_stays() {
+        for (test, inside) in [
+            ("a()", "a()"),
+            ("!$a->b(/* c */ 1)", "!$a->b( 1)"),
+            ("$a?->b()", "$a?->b()"),
+            ("A::b()", "A::b()"),
+            ("$a = $b", "$a = $b"),
+            ("$a ??= $b", "$a ??= $b"),
+            ("[$a, $b] = $c", "[$a, $b] = $c"),
+            ("$a++", "$a++"),
+            ("--$a", "--$a"),
+            ("$a[b()]", "$a[b()]"),
+            ("isset($a[b()])", "isset($a[b()])"),
+            ("new A", "new A"),
+            ("print 1", "print 1"),
+            ("include $a", "include $a"),
+            ("yield", "(yield)"),
+            ("yield $a => 1", "(yield $a => 1)"),
+            ("\"{$a->b()}\"", "\"{$a->b()}\""),
+        ] {
+            let kept = |to: &str| (to.to_string(), format!("[{inside}, {to}][1]"));
+            for src in [
+                format!("function f() {{ if ({test}) {{}} }}"),
+                format!("function f() {{ if ($z) {{}} elseif ({test}) {{}} }}"),
+                format!("function f() {{ $x = ({test}) ? 1 : 2; }}"),
+            ] {
+                let made = both(&src);
+                assert_eq!(made[made.len() - 2..], [kept("true"), kept("false")]);
+            }
+            for src in [
+                format!("function f() {{ while ({test}) {{}} }}"),
+                format!("function f() {{ do {{}} while ({test}); }}"),
+                format!("function f() {{ for (; $z, {test};) {{}} }}"),
+            ] {
+                assert_eq!(both(&src), [kept("false")], "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_test_that_does_nothing_becomes_the_plain_outcome() {
+        for test in [
+            "$a->b",
+            "$a->b > 1",
+            "isset($a['b'])",
+            "empty($a)",
+            "$a instanceof A",
+            "function () { a(); }",
+            "fn () => a()",
+            "a(...)",
+            "-$a",
+        ] {
+            let plain = |to: &str| (to.to_string(), to.to_string());
+            let src = format!("if ({test}) b();");
+            assert_eq!(both(&src)[..2], [plain("true"), plain("false")], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_side_does_what_it_did() {
+        let kept = |inside: &str, to: &str| (to.to_string(), format!("[{inside}, {to}][1]"));
+        assert_eq!(
+            both("$x = a() > 1 && $b < 2 && ($c = 3) > 2;"),
+            [
+                kept("a() > 1 && $b < 2 && ($c = 3) > 2", "true"),
+                kept("a() > 1 && $b < 2 && ($c = 3) > 2", "false"),
+                kept("a() > 1 && $b < 2", "true"),
+                kept("a() > 1", "true"),
+                ("true".to_string(), "true".to_string()),
+                kept("($c = 3) > 2", "true"),
+            ]
+        );
+        assert_eq!(
+            both("$x = $a || b() === 1;")[2..],
+            [kept("b() === 1", "false")]
+        );
+        // The left side is worked out before the right one takes its place.
+        assert_eq!(
+            both("$x = a() ?: $b;"),
+            [
+                ("a()".to_string(), "a()".to_string()),
+                ("$b".to_string(), "[a(), $b][1]".to_string()),
+                ("a() ? $b : a()".to_string(), "a() ? $b : a()".to_string()),
+            ]
+        );
+    }
+
+    /// What a `!` is typed in front of, and all sides turned around.
+    fn turned(src: &str) -> Vec<String> {
+        (made(src, Condition).into_iter())
+            .filter_map(|m| Some(m.split_once(" -> ")?.1.to_string()))
+            .filter(|to| to.contains('!'))
+            .collect()
+    }
+
+    #[test]
+    fn a_test_is_turned_around() {
+        for (test, turned_test) in [
+            ("$a", "!$a"),
+            ("f($a)", "!f($a)"),
+            ("$a = f()", "!($a = f())"),
+            ("$a ?? $b", "!($a ?? $b)"),
+            ("$a instanceof B", "!$a instanceof B"),
+            ("$a xor $b", "!($a xor $b)"),
+            ("isset($a)", "!isset($a)"),
+            ("(bool) $a", "!(bool) $a"),
+            ("$a ? $b->c : $d", "!($a ? $b->c : $d)"),
+        ] {
+            for src in [
+                format!("if ({test}) {{}}"),
+                format!("$x = ({test}) ? 1 : 2;"),
+                format!("while ({test}) {{}}"),
+                format!("do {{}} while ({test});"),
+                format!("for (; {test};) {{}}"),
+            ] {
+                assert_eq!(turned(&src)[0], turned_test, "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_turned_around_in_another_way_gets_no_not() {
+        for test in [
+            "!$a",
+            "!($a && f())",
+            "$a == $b",
+            "$a <> $b",
+            "$a !== $b",
+            "$a > $b",
+            "1",
+            "null",
+            "true",
+            "\\FALSE",
+        ] {
+            let src = format!("if ({test}) {{}}");
+            let whole = format!("1:5 {test} -> !");
+            assert!(
+                !made(&src, Condition).iter().any(|m| m.starts_with(&whole)),
+                "{src}"
+            );
+        }
+        assert!(
+            turned("$x = $a || throw $b;")
+                .iter()
+                .all(|to| !to.contains("!throw"))
+        );
+        for (off, src) in [
+            (Mutator::Equality, "if ($a === $b) {}"),
+            (Mutator::Boundary, "if ($a >= $b) {}"),
+        ] {
+            let options = FindOptions {
+                off: vec![off],
+                ..FindOptions::default()
+            };
+            assert_eq!(made_with(src, &options, Condition).len(), 3, "{src}");
+        }
+    }
+
+    #[test]
+    fn sides_are_turned_around_alone_and_together() {
+        assert_eq!(
+            turned("$x = $a && f() && ($b || $c > 1);"),
+            [
+                "!($a && f() && ($b || $c > 1))",
+                "!$a && !f() && !($b || $c > 1)",
+                "!$a",
+                "!f()",
+                "!($b || $c > 1)",
+                "!$b || !($c > 1)",
+                "!$b",
+            ]
+        );
+        // One that is turned around already loses its `!`, and brackets where it needs them.
+        assert_eq!(
+            turned("$x = !$a || !($b = 1) || $c;")[1],
+            "$a || ($b = 1) || !$c"
+        );
+        // What `boolean` turns around stays. With one other side it is that side alone.
+        assert_eq!(
+            turned("$x = $a && $b && $c === true;"),
+            [
+                "!($a && $b && $c === true)",
+                "!$a && !$b && $c === true",
+                "!$a",
+                "!$b"
+            ]
+        );
+        assert_eq!(
+            turned("$x = $a && $c === true;"),
+            ["!($a && $c === true)", "!$a"]
+        );
+        assert_eq!(turned("$x = $a instanceof B;"), ["!$a instanceof B"]);
+        assert!(turned("$x = !($a instanceof B);").is_empty());
+        assert_eq!(turned("$x = !($a && $b);"), ["!$a && !$b", "!$a", "!$b"]);
+    }
+
+    /// Nobody sees the value of such a statement, only what runs.
+    #[test]
+    fn a_value_that_is_not_used_is_not_changed() {
+        assert_eq!(
+            made("$a && f();", Condition),
+            ["1:1 $a && f() -> false", "1:1 $a -> !$a"]
+        );
+        assert_eq!(
+            made("$a > 1 and $b or f();", Condition),
+            [
+                "1:1 $a > 1 and $b or f() -> false",
+                "1:1 $a > 1 and $b -> !($a > 1 and $b)",
+                "1:1 $a > 1 and $b -> false",
+                "1:1 $a > 1 and $b -> !($a > 1) and !$b",
+                "1:1 $a > 1 -> true",
+                "1:12 $b -> !$b",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_chain_in_a_test_is_left_out_once_it_does_something() {
+        let deep = format!("{}a(){}", "(".repeat(210), " ? 1 : 2)".repeat(210));
+        let count = |deep: &str| {
+            let file = format!("<?php\n$x = {deep};");
+            let found = find_mutants(&file, Path::new("a.php"), &FindOptions::default()).unwrap();
+            let made = (found.mutants.iter()).filter(|m| m.mutator == Condition);
+            (made.count(), found.skipped.len())
+        };
+        assert_eq!(count(&deep), (3 * MAX_OPERATORS, 210 - MAX_OPERATORS));
+        assert_eq!(
+            count(&deep.replace("a()", "$a")),
+            (2 * 210 + MAX_OPERATORS, 210 - MAX_OPERATORS)
         );
     }
 
@@ -399,7 +778,14 @@ mod tests {
             ("if ($a && 4) b();", &[][..]),
             ("if ($a && 0) b();", &["1:11 0 -> 0 + 1"]),
             ("if ($a || 0) b();", &[]),
-            ("if (a() || 0) b();", &["1:12 0 -> 0 + 1"]),
+            // The whole made true runs `a` as well.
+            ("if (a() || 0) b();", &[]),
+            ("if (a() && 1) b();", &[]),
+            ("if ($a->b || 0) b();", &["1:14 0 -> 0 + 1"]),
+            // Then `a` does not run, and with the whole made true it does.
+            ("if (0 || a()) b();", &["1:5 0 -> 0 + 1"]),
+            ("if (1 && a()) b();", &["1:5 1 -> 1 - 1"]),
+            ("if ((a() || 0) || $b) b();", &[]),
             ("if (0) b();", &[]),
             ("if (1) b();", &[]),
             ("while (0) b();", &["1:8 0 -> 0 + 1"]),

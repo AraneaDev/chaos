@@ -1,7 +1,7 @@
 //! Operators: `arithmetic`, `boundary`, `equality`, `logic`, `assignment`, `sign` and `cast`, and
 //! the dot that puts texts together.
 
-use super::conditions::number_of;
+use super::conditions::{acts, is_boolean, number_of};
 use super::walk::Spot;
 use super::*;
 
@@ -97,6 +97,97 @@ fn is_null(expr: &Expression<'_>) -> bool {
     )
 }
 
+/// Whether this gives a value that is not null, or none at all, as far as the text shows.
+fn is_never_null(expr: &Expression<'_>) -> bool {
+    match expr.unparenthesized() {
+        Expression::Binary(node) => match node.operator {
+            BinaryOperator::NullCoalesce(_) => is_never_null(node.rhs),
+            _ => true,
+        },
+        Expression::UnaryPrefix(node) => match node.operator {
+            UnaryPrefixOperator::ErrorControl(_) => is_never_null(node.operand),
+            UnaryPrefixOperator::PreIncrement(_)
+            | UnaryPrefixOperator::PreDecrement(_)
+            | UnaryPrefixOperator::UnsetCast(..)
+            | UnaryPrefixOperator::VoidCast(..) => false,
+            _ => true,
+        },
+        Expression::ConstantAccess(node) => {
+            let name = node.name.value();
+            let name = name.strip_prefix(b"\\").unwrap_or(name);
+            name.eq_ignore_ascii_case(b"true") || name.eq_ignore_ascii_case(b"false")
+        }
+        Expression::Access(Access::ClassConstant(node)) => {
+            matches!(&node.constant, ClassLikeConstantSelector::Identifier(name)
+                if name.value.eq_ignore_ascii_case(b"class"))
+        }
+        Expression::Construct(construct) => matches!(
+            construct,
+            Construct::Isset(_)
+                | Construct::Empty(_)
+                | Construct::Print(_)
+                | Construct::Exit(_)
+                | Construct::Die(_)
+        ),
+        Expression::Literal(literal) => !matches!(literal, Literal::Null(_)),
+        Expression::CompositeString(text) => !matches!(text, CompositeString::ShellExecute(_)),
+        Expression::Array(_)
+        | Expression::LegacyArray(_)
+        | Expression::MagicConstant(_)
+        | Expression::Instantiation(_)
+        | Expression::AnonymousClass(_)
+        | Expression::Closure(_)
+        | Expression::ArrowFunction(_)
+        | Expression::PartialApplication(_)
+        | Expression::Clone(_)
+        | Expression::Throw(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether this is a row of `&&` or `||` itself, the one that a side with this role is in.
+fn is_row(expr: &Expression<'_>, role: Role) -> bool {
+    matches!(expr.unparenthesized(), Expression::Binary(node)
+    if match node.operator {
+        BinaryOperator::And(_) | BinaryOperator::LowAnd(_) => role == Role::AndSide,
+        BinaryOperator::Or(_) | BinaryOperator::LowOr(_) => role == Role::OrSide,
+        _ => false,
+    })
+}
+
+/// The sides of a row such as `a && b && c`, with or without brackets in it.
+fn row_of<'e, 'a>(expr: &'e Expression<'a>, role: Role, all: &mut Vec<&'e Expression<'a>>) {
+    match expr.unparenthesized() {
+        Expression::Binary(node) if is_row(expr, role) => {
+            row_of(node.lhs, role, all);
+            row_of(node.rhs, role, all);
+        }
+        _ => all.push(expr),
+    }
+}
+
+/// `true`, `$a === false` and what gives nothing. `boolean` turns the first two around, and
+/// Infection leaves them as they are as well when it turns all sides around.
+fn gives_a_boolean(expr: &Expression<'_>) -> bool {
+    let is_constant = |expr: &Expression<'_>| match expr.unparenthesized() {
+        Expression::Literal(Literal::True(_) | Literal::False(_)) => true,
+        Expression::ConstantAccess(node) => is_boolean(node),
+        _ => false,
+    };
+    match expr.unparenthesized() {
+        Expression::Binary(node) => {
+            matches!(
+                node.operator,
+                BinaryOperator::Identical(_) | BinaryOperator::NotIdentical(_)
+            ) && (is_constant(node.lhs) || is_constant(node.rhs))
+        }
+        Expression::Literal(_)
+        | Expression::Throw(_)
+        | Expression::Construct(Construct::Exit(_) | Construct::Die(_)) => true,
+        _ => is_constant(expr),
+    }
+}
+
 fn is_zero(expr: &Expression<'_>) -> bool {
     matches!(expr.unparenthesized(), Expression::Literal(number)
         if number_of(number) == Some(0.0))
@@ -165,19 +256,26 @@ fn assignments_for(op: &str, value: &Expression<'_>) -> Vec<String> {
 }
 
 impl<'t> Finder<'t> {
-    pub(super) fn binary(&mut self, node: &'t Binary<'t>, role: Role) {
+    pub(super) fn binary(&mut self, it: &'t Expression<'t>, node: &'t Binary<'t>, role: Role) {
         let range = span_of(node);
         let op = operator_of(node);
         let mut sides = [Role::Value; 2];
+        let still_runs = || acts(node.lhs) || acts(node.rhs);
         match op {
             "??" => self.coalesce(range, node),
             "&&" | "and" | "||" | "or" | "xor" => {
                 self.logical(range, node, op);
-                self.constants(range, role);
+                self.constants(range, role, still_runs);
                 match op {
                     "&&" | "and" => sides = [Role::AndSide; 2],
                     "||" | "or" => sides = [Role::OrSide; 2],
                     _ => {}
+                }
+                if op != "xor" {
+                    self.sides_turned_around(it, node, role, sides[0]);
+                    if role == Role::Unused {
+                        sides[1] = Role::Unused;
+                    }
                 }
             }
             "." => self.joined(range, node),
@@ -188,11 +286,16 @@ impl<'t> Finder<'t> {
                     self.emit(Mutator::Boundary, range, format!("{right} <=> {left}"));
                 }
             }
-            "instanceof" => self.constants(range, role),
+            "instanceof" => {
+                self.constants(range, role, still_runs);
+                if matches!(role, Role::Value | Role::Zero) {
+                    self.turned_around(it);
+                }
+            }
             _ if SUMS.contains(&op) || BITS.contains(&op) => self.arithmetic(range, node, op),
             _ => {
                 self.comparison(range, node, op);
-                self.constants(range, role);
+                self.constants(range, role, still_runs);
                 // Which of the two comes first makes no difference for being the same.
                 if !is_order(op) {
                     sides = [node.rhs, node.lhs].map(|other| {
@@ -300,6 +403,67 @@ impl<'t> Finder<'t> {
         }
     }
 
+    /// A `!` in front of the whole of a row of `&&` or of `||`, of each side and of all sides.
+    fn sides_turned_around(
+        &mut self,
+        it: &Expression<'_>,
+        node: &Binary<'_>,
+        role: Role,
+        side_role: Role,
+    ) {
+        // The value of what comes last is not used either.
+        let unused = role == Role::Unused;
+        for side in [node.lhs, node.rhs]
+            .into_iter()
+            .take(if unused { 1 } else { 2 })
+        {
+            if !is_row(side, side_role) {
+                self.turned_around(side);
+            }
+        }
+        if role == side_role {
+            return;
+        }
+        if matches!(role, Role::Value | Role::Zero) {
+            self.turned_around(it);
+        }
+        let mut row = Vec::new();
+        row_of(it, side_role, &mut row);
+        if unused {
+            row.pop();
+        }
+        let edits: Vec<(Span, String)> = (row.into_iter())
+            .filter(|side| !gives_a_boolean(side))
+            .map(|side| (span_of(side), self.opposite(side, operator_of(node))))
+            .collect();
+        // With one of them it is that side alone.
+        if edits.len() > 1 && self.operators <= MAX_OPERATORS {
+            let text = self.splice(span_of(node), &edits);
+            self.emit(Mutator::Condition, span_of(node), text);
+        }
+    }
+
+    /// `!x`, or `x` when it is that already, as a side of `op`.
+    fn opposite(&self, side: &Expression<'_>, op: &str) -> String {
+        match side.unparenthesized() {
+            Expression::UnaryPrefix(node) if node.operator.is_not() => {
+                self.side(node.operand, binds(op) + 1)
+            }
+            other => self.negation(other),
+        }
+    }
+
+    pub(super) fn negation(&self, it: &Expression<'_>) -> String {
+        format!("!{}", self.side(it, binds("!")))
+    }
+
+    /// `a ? b : a` for `a ?: b`.
+    pub(super) fn other_side(&self, node: &Conditional<'_>) -> String {
+        let least = GREEDY + 2;
+        let test = self.side(node.condition, least);
+        format!("{test} ? {} : {test}", self.side(node.r#else, least))
+    }
+
     fn coalesce(&mut self, range: Span, node: &Binary<'_>) {
         if self.too_long(Mutator::Logic, range) {
             return;
@@ -308,6 +472,31 @@ impl<'t> Finder<'t> {
             let text = self.bare(side);
             self.emit(Mutator::Logic, range, text);
         }
+        if let Some(text) = self.swapped(node) {
+            self.emit(Mutator::Logic, range, text);
+        }
+    }
+
+    /// `b ?? a`, and `b ?? a ?? c` for `a ?? b ?? c`. Nothing when that is what one of the
+    /// sides gives, or the same as before.
+    fn swapped(&self, node: &Binary<'_>) -> Option<String> {
+        let (second, rest) = match node.rhs.unparenthesized() {
+            Expression::Binary(inner) if operator_of(inner) == "??" => (inner.lhs, Some(inner.rhs)),
+            _ => (node.rhs, None),
+        };
+        if is_null(node.lhs) || is_null(second) || is_never_null(second) {
+            return None;
+        }
+        let least = binds("??");
+        let (first, second) = (self.side(node.lhs, least + 1), self.side(second, least + 1));
+        if first == second {
+            return None;
+        }
+        // What is last can bind as loosely as it did.
+        Some(match rest {
+            Some(rest) => format!("{second} ?? {first} ?? {}", self.side(rest, least)),
+            None => format!("{second} ?? {first}"),
+        })
     }
 
     /// Texts that a dot puts together: one of the two, and the two the other way around.
@@ -703,10 +892,77 @@ mod tests {
             [
                 "1:6 $a['b'] ?? (c() ?? $d) -> $a['b']",
                 "1:6 $a['b'] ?? (c() ?? $d) -> c() ?? $d",
+                "1:6 $a['b'] ?? (c() ?? $d) -> c() ?? $a['b'] ?? $d",
                 "1:18 c() ?? $d -> c()",
                 "1:18 c() ?? $d -> $d",
+                "1:18 c() ?? $d -> $d ?? c()",
             ]
         );
+    }
+
+    fn swapped(src: &str) -> Vec<String> {
+        (made(src, Logic).into_iter())
+            .filter_map(|m| Some(m.split_once(" -> ")?.1.to_string()))
+            .filter(|to| to.contains("??"))
+            .collect()
+    }
+
+    #[test]
+    fn the_sides_of_a_coalesce_change_places() {
+        for (src, expected) in [
+            ("$a ?? $b", "$b ?? $a"),
+            ("$a['b'] /* c */ ?? A::B", "A::B ?? $a['b']"),
+            ("$a ?? ($b = 1)", "($b = 1) ?? $a"),
+            ("$a ?? $b = c()", "($b = c()) ?? $a"),
+            ("$a ?? ($b ? 1 : null)", "($b ? 1 : null) ?? $a"),
+            ("$a ?? $b?->c()", "$b?->c() ?? $a"),
+        ] {
+            assert_eq!(swapped(&format!("$x = {src};")), [expected], "{src}");
+        }
+        // The first two of a chain, each time.
+        assert_eq!(
+            swapped("$x = $a ?? $b ?? $c;"),
+            ["$b ?? $c", "$b ?? $a ?? $c", "$c ?? $b"]
+        );
+        assert_eq!(swapped("$x = $a ?? $b ?? 1;"), ["$b ?? 1", "$b ?? $a ?? 1"]);
+    }
+
+    /// What is never null hides the other side, which is the change to that side alone, and null
+    /// itself hides nothing.
+    #[test]
+    fn sides_that_give_no_other_value_do_not_change_places() {
+        for right in [
+            "null",
+            "1",
+            "-1",
+            "'b'",
+            "\"b$c\"",
+            "[]",
+            "array()",
+            "true",
+            "\\FALSE",
+            "$b . $c",
+            "$b + 1",
+            "$b > 1",
+            "!$b",
+            "(int) $b",
+            "new A",
+            "clone $b",
+            "A::class",
+            "fn () => 1",
+            "function () {}",
+            "throw $b",
+            "throw new A",
+            "exit",
+            "isset($b)",
+            "$a",
+            "__LINE__",
+        ] {
+            let src = format!("$x = $a ?? {right};");
+            assert!(swapped(&src).is_empty(), "{src}");
+        }
+        assert!(swapped("$x = null ?? $a;").is_empty());
+        assert!(made("$a ??= $b;", Logic).is_empty());
     }
 
     /// Before `??` and in `isset` a variable can be missing, but not when anything is around it.

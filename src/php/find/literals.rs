@@ -3,7 +3,7 @@
 use super::*;
 
 /// What fills an empty text, the same as in `typescript::find`.
-const TEXT: &str = "Changed the text!";
+pub(super) const TEXT: &str = "Changed the text!";
 const LONG_LIST: &str = "one of more than 200 items";
 
 /// Whether a value comes out of an object, for which the order of a key and its value is tried.

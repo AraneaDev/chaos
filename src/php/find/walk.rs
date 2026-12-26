@@ -215,6 +215,7 @@ impl<'t> Finder<'t> {
         if let Expression::Throw(throw) = node.expression {
             self.expression(throw.exception);
         } else {
+            self.role = Role::Unused;
             self.expression(node.expression);
         }
     }
@@ -237,7 +238,7 @@ impl<'t> Finder<'t> {
                 self.role = role;
                 self.expression(node.expression);
             }
-            Expression::Binary(node) => self.binary(node, role),
+            Expression::Binary(node) => self.binary(it, node, role),
             Expression::UnaryPrefix(node) => self.unary_prefix(node),
             Expression::UnaryPostfix(node) => {
                 self.update(range, span_of(&node.operator), node.operator.as_str());
@@ -259,7 +260,7 @@ impl<'t> Finder<'t> {
             }
             Expression::Conditional(node) => {
                 if let Some(then) = node.then {
-                    self.tested(node.condition, false);
+                    self.operand(|this| this.tested(node.condition, false));
                     self.expression(then);
                 } else {
                     self.either(node);
@@ -368,7 +369,12 @@ impl<'t> Finder<'t> {
             }
             _ => {
                 self.unary(node);
-                self.operand(|this| this.expression(node.operand));
+                self.operand(|this| {
+                    if node.operator.is_not() {
+                        this.role = Role::Negated;
+                    }
+                    this.expression(node.operand);
+                });
             }
         }
     }
