@@ -54,8 +54,8 @@ use crate::sandbox::Sandbox;
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::signals::MOST_RERUNS;
 use crate::schedule::together::{
-    FIRST_RUN_TOOK_LONG, TESTS_CLASH, copies, fitting_copies, join_all, stopped_beside,
-    try_join_all,
+    FIRST_RUN_TOOK_LONG, NO_MEMORY_BESIDE, NO_TIME_BESIDE, TESTS_CLASH, copies, fitting_copies,
+    join_all, stopped_beside, try_join_all,
 };
 use crate::schedule::trial;
 use crate::schedule::{Failure, Progress, Results, Tally, reason, stopped_later_note};
@@ -555,10 +555,6 @@ async fn more_lanes<'a, P: Fn(Progress)>(
     }
     Ok(why_not)
 }
-
-const NO_MEMORY_BESIDE: &str =
-    "there was not enough memory to run the tests side by side without a change";
-const NO_TIME_BESIDE: &str = "there was no time to see whether the tests can run side by side";
 
 /// Why the tests cannot run in all lanes at the same time, `None` when they can. Those that use the
 /// same port or the same file outside of the project cannot, and would kill mutants.

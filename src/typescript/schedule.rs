@@ -23,7 +23,8 @@ use crate::sandbox::Sandbox;
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::signals::MOST_RERUNS;
 use crate::schedule::together::{
-    TESTS_CLASH, copies, fitting_copies, join_all, stopped_beside, try_join_all,
+    NO_MEMORY_BESIDE, NO_TIME_BESIDE, TESTS_CLASH, copies, fitting_copies, join_all,
+    stopped_beside, try_join_all,
 };
 use crate::schedule::{Failure, Progress, Results, Tally, reason, stopped_later_note};
 use crate::typescript::instrument::Instrumented;
@@ -343,10 +344,6 @@ async fn fewer_lanes(work: &Work<'_>, lanes: &mut Vec<Lane<'_>>, before: &Machin
         lanes.truncate(count);
     }
 }
-
-const NO_MEMORY_BESIDE: &str =
-    "there was not enough memory to run the tests side by side without a change";
-const NO_TIME_BESIDE: &str = "there was no time to see whether the tests can run side by side";
 
 /// How the tests do in one lane without a mutant, while others may run them too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

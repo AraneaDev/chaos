@@ -33,6 +33,9 @@ pub fn stopped_beside(signal: Signal) -> &'static str {
 }
 
 pub const TESTS_CLASH: &str = "the tests fail or take too long when they run side by side";
+pub const NO_MEMORY_BESIDE: &str =
+    "there was not enough memory to run the tests side by side without a change";
+pub const NO_TIME_BESIDE: &str = "there was no time to see whether the tests can run side by side";
 
 /// How many more copies like `sandbox` fit on the disk.
 pub fn fitting_copies(sandbox: &Sandbox) -> usize {
