@@ -183,9 +183,18 @@ impl<'t> Finder<'t> {
         }
     }
 
-    /// A statement that is only a call or a `throw` goes away.
+    /// A statement that is only a call or a `throw` goes away, also with `@` or `(void)`.
     pub(super) fn removed(&mut self, node: &ExpressionStatement<'_>) {
-        let goes = match node.expression.unparenthesized() {
+        let mut inner = node.expression.unparenthesized();
+        while let Expression::UnaryPrefix(prefix) = inner
+            && matches!(
+                prefix.operator,
+                UnaryPrefixOperator::ErrorControl(_) | UnaryPrefixOperator::VoidCast(..)
+            )
+        {
+            inner = prefix.operand.unparenthesized();
+        }
+        let goes = match inner {
             Expression::Call(Call::Function(call)) => (self.global_name(call.function))
                 .is_none_or(|name| !NO_TRACE.contains(&name.as_str())),
             Expression::Call(_) | Expression::Throw(_) => true,
@@ -333,6 +342,14 @@ mod tests {
                 "4:1 A::b(); -> ;",
                 "5:1 (a()); -> ;",
                 "6:1 $f(); -> ;",
+            ]
+        );
+        assert_eq!(
+            made("@a();\n(void) $a->b();\n(@A::b());\n@$a;\n@a() + 1;", Call),
+            [
+                "1:1 @a(); -> ;",
+                "2:1 (void) $a->b(); -> ;",
+                "3:1 (@A::b()); -> ;",
             ]
         );
         assert_eq!(made("if ($a) b(); else c();", Call).len(), 2);
