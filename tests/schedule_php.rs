@@ -1358,6 +1358,38 @@ async fn a_file_that_does_not_pass_again_does_not_cost_a_survivor_its_result() {
     assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
 }
 
+/// The last look takes longer than its limit, so nobody knows whether the test does the same again.
+#[tokio::test]
+async fn a_last_look_that_there_was_no_time_for_is_told() {
+    let body = "public function testB(): void {
+        self::assertIsInt(Price::net(3));
+        if (Price::net(3) !== 2) { return; }
+        file_put_contents('OUTSIDE/clean', '.', FILE_APPEND);
+        if (filesize('OUTSIDE/clean') > 1) { sleep(60); }
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
+    assert!(results.partial);
+}
+
+/// The number is new in each run, but every mutant is caught, so nothing depends on it.
+#[tokio::test]
+async fn the_number_of_assertions_does_not_matter_when_all_is_caught() {
+    let body = "public function testB(): void {
+        self::assertSame(2, Price::net(3));
+        file_put_contents('OUTSIDE/clean', '.', FILE_APPEND);
+        foreach (range(1, filesize('OUTSIDE/clean')) as $n) { self::assertIsInt($n); }
+    }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert_eq!(world.letters(&results, NET), "K", "{results:#?}");
+    assert_eq!(world.notes, [] as [&str; 0]);
+    // The first run, one for all kills, and the last check of those.
+    let clean = fs::read(world.base().join("clean")).unwrap().len();
+    assert_eq!(clean, 3);
+}
+
 // Who is at fault.
 
 #[tokio::test]

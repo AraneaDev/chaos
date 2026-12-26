@@ -224,7 +224,6 @@ async fn audit<'a, P: Fn(Progress)>(
     let began = Instant::now();
     let mut seen = first_run(work, &mut lanes[0], &written, notes).await?;
     let took = began.elapsed();
-    let mut doubts = Doubts::default();
     let known = Known::new(&seen.runs, &seen.unusable());
     let tests_used = known.count();
     let round = Round::new(work, known, tally);
@@ -236,7 +235,7 @@ async fn audit<'a, P: Fn(Progress)>(
     let one_worker_reason =
         more_lanes(&round, &mut lanes, &seen, &tasks, (&before, took), more).await?;
     let workers = lanes.len();
-    let mut checked = round.test_all(&mut lanes, tasks, &mut doubts).await?;
+    let mut checked = round.test_all(&mut lanes, tasks).await?;
     lanes.truncate(1);
     seen.unreliable
         .append(&mut round.unreliable.lock().unwrap());
@@ -245,6 +244,7 @@ async fn audit<'a, P: Fn(Progress)>(
     let runs = seen.runs.len();
     try_rest(work, &mut lanes[0], &mut seen, unreached.clone()).await?;
     let mut reached = BTreeSet::new();
+    let mut last = None;
     if seen.runs.len() > runs {
         let known = Known::new(&seen.runs[runs..], &seen.unusable());
         let round = Round::new(work, known, tally);
@@ -264,15 +264,14 @@ async fn audit<'a, P: Fn(Progress)>(
             known.filter(|(_, outcome)| is_open(outcome)).collect()
         };
         let tasks = first.chain(before.keys().copied()).map(Task::new);
-        checked &= round
-            .test_all(&mut lanes, tasks.collect(), &mut doubts)
-            .await?;
+        checked &= round.test_all(&mut lanes, tasks.collect()).await?;
         for (id, before) in before {
             let now = tally.lock().unwrap().get(id).cloned();
             set(id, now.map_or(before.clone(), |now| both(before, now)));
         }
         seen.unreliable
             .append(&mut round.unreliable.lock().unwrap());
+        last = Some(round);
     }
     for &id in unreached.difference(&reached) {
         set(id, seen.unreached(id));
@@ -286,6 +285,11 @@ async fn audit<'a, P: Fn(Progress)>(
             let reason = reason::ALSO_UNRELIABLE;
             set(id, Outcome::NotMeasured { reason });
         }
+    }
+    // After the files that are tried last, which need the time more.
+    let mut doubts = Doubts::default();
+    for round in [Some(round), last].into_iter().flatten() {
+        checked &= round.look_again(&mut lanes[0], &mut doubts).await?;
     }
     for &id in &written {
         let outcome = tally.lock().unwrap().get(id).cloned();
@@ -538,13 +542,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
 
     /// Tests all mutants, in all lanes. False when there was no time for the last check of what has
     /// noticed one.
-    async fn test_all(
-        &self,
-        lanes: &mut [Lane<'a>],
-        tasks: Vec<Task>,
-        doubts: &mut Doubts,
-    ) -> Result<bool, Failure> {
-        let ids: Vec<u32> = tasks.iter().map(|task| task.id).collect();
+    async fn test_all(&self, lanes: &mut [Lane<'a>], tasks: Vec<Task>) -> Result<bool, Failure> {
         let queue = Mutex::new(VecDeque::from(tasks));
         let again = Mutex::new(Vec::new());
         let count = lanes.len();
@@ -593,7 +591,6 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             };
             self.set(task.id, outcome);
         }
-        self.look_again(&mut lanes[0], &ids, doubts).await?;
         Ok(checked)
     }
 
@@ -1127,24 +1124,20 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         Ok(true)
     }
 
-    /// Does the first runs once more that have tests of the mutants in `ids` which nothing noticed,
-    /// now that nothing else runs. Adds to `doubts` what the runs without a mutant do not agree
-    /// about.
-    async fn look_again(
-        &self,
-        lane: &mut Lane<'a>,
-        ids: &[u32],
-        doubts: &mut Doubts,
-    ) -> Result<(), Failure> {
-        let open: BTreeSet<u32> = {
+    /// Does the first runs once more that have tests of the mutants which nothing noticed, now that
+    /// nothing else runs. Adds to `doubts` what the runs without a mutant do not agree about. False
+    /// when not all of it could be done.
+    async fn look_again(&self, lane: &mut Lane<'a>, doubts: &mut Doubts) -> Result<bool, Failure> {
+        // Those that rest on what the tests do without a mutant.
+        let open_when = |is_open: &dyn Fn(&Outcome) -> bool| -> BTreeSet<u32> {
             let tally = self.tally.lock().unwrap();
-            let is_open = |outcome: &Outcome| {
-                matches!(outcome, Outcome::Survived { .. }) || does_less(outcome)
-            };
-            let ids = ids.iter().copied();
+            let ids = self.work.ctx.mutants.iter().map(|mutant| mutant.id);
             ids.filter(|&id| tally.get(id).is_some_and(is_open))
                 .collect()
         };
+        let is_unnoticed =
+            |outcome: &Outcome| matches!(outcome, Outcome::Survived { .. }) || does_less(outcome);
+        let open = open_when(&is_unnoticed);
         let mut not_repeated = BTreeSet::new();
         for tests in self.known.first_runs_of(&open) {
             if (self.steady.lock().unwrap()).is_repeated(&self.known, &tests) {
@@ -1164,17 +1157,21 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 }
             }
         }
-        let in_doubt = self.steady.lock().unwrap().in_doubt(&self.known);
-        if let Err(Halt::Failed(failure)) = self.look_at_numbers(lane, &in_doubt).await {
-            return Err(failure);
+        let mut is_done = not_repeated.is_empty();
+        let open =
+            open_when(&|outcome| is_unnoticed(outcome) || matches!(outcome, Outcome::NotReached));
+        let in_doubt = self.steady.lock().unwrap().in_doubt(&self.known, &open);
+        match self.look_at_numbers(lane, &in_doubt).await {
+            Err(Halt::Failed(failure)) => return Err(failure),
+            looked => is_done &= looked.is_ok(),
         }
-        let (unsteady, reached) = self.steady.lock().unwrap().unsteady(&self.known);
+        let (unsteady, reached) = self.steady.lock().unwrap().unsteady(&self.known, &open);
         doubts.unsteady.extend(unsteady);
         doubts.reached.extend(reached);
         for group in self.known.skipped_in(&not_repeated) {
             doubts.skipped_once.extend(self.known.noticed_by(group));
         }
-        Ok(())
+        Ok(is_done)
     }
 
     /// Keeps the time free that `check_again` needs, now that these have noticed a mutant too.

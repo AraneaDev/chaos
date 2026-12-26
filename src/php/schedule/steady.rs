@@ -124,19 +124,25 @@ impl Steady {
     }
 
     /// The groups of which somebody has to look whether their number of assertions is new each time.
-    pub fn in_doubt(&self, known: &Known) -> BTreeSet<usize> {
+    /// Only those that can notice a mutant in `open` matter.
+    pub fn in_doubt(&self, known: &Known, open: &BTreeSet<u32>) -> BTreeSet<usize> {
         let other = self.other_number.iter();
         let other = other.filter(|(number, all)| {
             all.contains(&true)
                 && !self.is_new.contains_key(number)
                 && !self.unsteady.contains_key(known.key(**number))
+                && !known.noticed_by(**number).is_disjoint(open)
         });
         other.map(|(number, _)| *number).collect()
     }
 
     /// The names of the tests that do not do the same in every run, and the mutants that they can
-    /// notice.
-    pub fn unsteady(&self, known: &Known) -> (BTreeSet<String>, BTreeSet<u32>) {
+    /// notice. Nobody has looked at the number of assertions of those that can notice none in `open`.
+    pub fn unsteady(
+        &self,
+        known: &Known,
+        open: &BTreeSet<u32>,
+    ) -> (BTreeSet<String>, BTreeSet<u32>) {
         let (mut found, mut mutants) = (BTreeSet::new(), BTreeSet::new());
         for (key, own) in &self.unsteady {
             found.extend(names(key, self.first.values()));
@@ -146,6 +152,9 @@ impl Steady {
             }
         }
         for (&number, all) in &self.other_number {
+            if known.noticed_by(number).is_disjoint(open) {
+                continue;
+            }
             // It is known by now, or there was no time to look.
             let is_new = self.is_new(number);
             let mut tests = all.iter().enumerate();
@@ -185,6 +194,8 @@ mod tests {
     use crate::php::session::TestResult;
 
     const FILES: [&str; 2] = ["/A.php", "/B.php"];
+    /// The mutants that nothing has noticed.
+    const OPEN: [u32; 3] = [1, 2, 9];
 
     /// The first run has `tests`, and each of `runs` is one more, with whether others ran. Gives
     /// what is unsteady and which groups are in doubt.
@@ -203,8 +214,12 @@ mod tests {
             let shown = Arc::new(Shown::of(&end(results.to_vec(), &[9]), *others_ran));
             steady.add(&known, tests, &shown);
         }
-        let doubt = steady.in_doubt(&known).len();
-        let names = steady.unsteady(&known).0.into_iter().collect();
+        let doubt = steady.in_doubt(&known, &OPEN.into()).len();
+        let names = steady
+            .unsteady(&known, &OPEN.into())
+            .0
+            .into_iter()
+            .collect();
         (names, doubt, steady, known)
     }
 
@@ -222,7 +237,7 @@ mod tests {
         for same in [&all, &named] {
             let (names, _, steady, known) = look(&tests, &[(same, &skips, false)]);
             assert_eq!(names, ["B::two"]);
-            let mutants = steady.unsteady(&known).1;
+            let mutants = steady.unsteady(&known, &OPEN.into()).1;
             assert_eq!(
                 mutants,
                 BTreeSet::from([2, 9]),
@@ -268,8 +283,8 @@ mod tests {
                 assert_eq!(steady.is_repeated(&known, &all), !others_ran);
                 if in_doubt == 1 {
                     steady.set_is_new(1, vec![true]);
-                    assert!(steady.unsteady(&known).0.is_empty());
-                    assert!(steady.in_doubt(&known).is_empty());
+                    assert!(steady.unsteady(&known, &OPEN.into()).0.is_empty());
+                    assert!(steady.in_doubt(&known, &OPEN.into()).is_empty());
                 }
             }
         }
@@ -285,7 +300,7 @@ mod tests {
         let all = Tests::all_in(&FILES.map(Into::into));
         let (names, _, steady, known) = look(&waits, &[(&all, &tests, false)]);
         assert_eq!(names, ["B::two"]);
-        assert_eq!(steady.unsteady(&known).1, BTreeSet::from([2]));
+        assert_eq!(steady.unsteady(&known, &OPEN.into()).1, BTreeSet::from([2]));
 
         let run = Usable {
             files: all.files.clone(),
@@ -296,6 +311,6 @@ mod tests {
         let mut steady = Steady::new(&known);
         let shown = Arc::new(Shown::of(&end(tests.to_vec(), &[]), false));
         steady.add(&known, &all, &shown);
-        assert!(steady.unsteady(&known).0.is_empty());
+        assert!(steady.unsteady(&known, &OPEN.into()).0.is_empty());
     }
 }
