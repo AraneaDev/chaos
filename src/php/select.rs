@@ -87,6 +87,7 @@ pub fn select_tests(
         return Err(SetupError::NoPhpTestFile {
             folder: runner.root.clone(),
             config: runner.config.clone(),
+            exclude: settings.exclude.clone(),
         });
     }
     let graph = Graph::of(&all, &told);

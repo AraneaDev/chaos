@@ -154,15 +154,20 @@ pub enum SetupError {
     )]
     NoTestFile { folder: PathBuf, names: Vec<String> },
     #[error(
-        "Chaos finds no test file. {}. A file with another name counts when `tests` in chaos.toml names it.",
+        "Chaos finds no test file. {}.{} A file with another name counts when `tests` in chaos.toml names it.",
         .config.as_ref().map_or_else(
             || format!("There is no config for PHPUnit, so it looks in {} for names that end in Test.php or .phpt", .folder.display()),
             |config| format!("The test suites in {} that PHPUnit runs by default have none that is copied", config.display()),
-        )
+        ),
+        match .exclude.is_empty() {
+            true => String::new(),
+            false => format!(" What `exclude` in chaos.toml names is left out: {}.", .exclude.join(", ")),
+        }
     )]
     NoPhpTestFile {
         folder: PathBuf,
         config: Option<PathBuf>,
+        exclude: Vec<String>,
     },
     #[error("Cannot find out which tests PHPUnit runs{}: {detail}", .config.as_ref().map_or(String::new(), |config| format!(" with {}", config.display())))]
     PhpunitConfig {
@@ -530,8 +535,8 @@ fn boundary_of<'a>(
 
 /// For `chaos check` of a folder: the project of `language` around it, as an audit of a file
 /// in that folder would find it, but only its own folder as the copy. `folder` is a real path.
-/// `None` for TypeScript without a `package.json` and PHP without a `composer.json`. Python needs no project file, so without
-/// one the folder itself is the project.
+/// `None` for TypeScript without a `package.json` and PHP without a `composer.json`. Python needs
+/// no project file, so without one the folder itself is the project.
 pub(crate) fn locate_folder(
     folder: &Path,
     language: Language,

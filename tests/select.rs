@@ -754,6 +754,17 @@ fn a_php_project_without_tests_or_with_a_wrong_config_is_an_error() {
         error.unwrap_err().to_string()
     };
     assert!(error().contains("no config for PHPUnit"), "{}", error());
+    assert!(!error().contains("exclude"), "{}", error());
+    let settings = Settings {
+        exclude: vec!["tests".into(), "old".into()],
+        ..Settings::default()
+    };
+    let said = project.select("src/a.php", &settings).unwrap_err();
+    let said = said.to_string();
+    assert!(
+        said.contains("`exclude` in chaos.toml") && said.contains("tests, old"),
+        "{said}"
+    );
     fs::create_dir(project.repo.join("tests")).unwrap();
     let config = |text: &str| fs::write(project.repo.join("phpunit.xml"), text).unwrap();
     config(
