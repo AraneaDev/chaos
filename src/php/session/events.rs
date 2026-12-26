@@ -4,7 +4,8 @@
 //!
 //! - `{"event": "loaded", "token"}`, once for each process.
 //! - `{"event": "reached", "id"}`, once for each mutant and test. With `"lost": true` the process
-//!   did not know its run, and so had no mutant on.
+//!   did not know its run, and so had no mutant on. With `"loading": true` the audited file was
+//!   being loaded, for the first test that needs it.
 //! - `{"event": "lost"}` when such a process starts.
 //!
 //! The extension writes these, only in the process of PHPUnit itself:
@@ -31,6 +32,8 @@ enum Event {
         id: u32,
         #[serde(default)]
         lost: bool,
+        #[serde(default)]
+        loading: bool,
     },
     Lost,
     Ready {
@@ -172,9 +175,12 @@ impl Reader {
             Event::Loaded { token } => {
                 events.tokens.insert(token);
             }
-            Event::Reached { id, lost } => {
+            Event::Reached { id, lost, loading } => {
                 if lost {
                     events.lost.insert(id);
+                }
+                if loading {
+                    events.loading.insert(id);
                 }
                 self.place().insert(id);
             }

@@ -57,6 +57,16 @@ struct World {
     _permit: SemaphorePermit<'static>,
 }
 
+fn has_pcntl() -> bool {
+    let mut php = Command::new("php");
+    php.args(["-r", "exit((int) !function_exists('pcntl_fork'));"]);
+    let has = php.status().unwrap().success();
+    if !has {
+        eprintln!("NOT TESTED: this PHP has no pcntl");
+    }
+    has
+}
+
 fn major() -> u32 {
     std::env::var("CHAOS_TEST_PHPUNIT").map_or(12, |major| major.parse().unwrap())
 }
@@ -96,6 +106,10 @@ impl World {
     }
 
     async fn with_file(audited: &str, files: &[(&str, &str)]) -> World {
+        World::with_source(audited, PRICE, files).await
+    }
+
+    async fn with_source(audited: &str, source: &str, files: &[(&str, &str)]) -> World {
         let permit = RUNS.acquire().await.unwrap();
         let tmp = tempfile::Builder::new()
             .prefix("c")
@@ -106,7 +120,7 @@ impl World {
         let usual = [
             ("composer.json", "{}"),
             ("phpunit.xml", &config("", "")),
-            (audited, PRICE),
+            (audited, source),
         ];
         for (name, text) in usual.iter().chain(files) {
             let path = repo.join(name);
@@ -133,8 +147,8 @@ impl World {
         let runner = find_runner(&project, &settings).unwrap();
         assert_eq!(runner.phpunit_version.0, major());
         let sandbox = Sandbox::create_in(&project, &[], &base.join(".cache")).unwrap();
-        let found = find_mutants(PRICE, &file, &FindOptions::default()).unwrap();
-        let changed = instrument(PRICE, &found, TOKEN, &runtime_path(&sandbox).unwrap());
+        let found = find_mutants(source, &file, &FindOptions::default()).unwrap();
+        let changed = instrument(source, &found, TOKEN, &runtime_path(&sandbox).unwrap());
         sandbox.replace_file(&file, &changed.source).unwrap();
         World {
             sandbox,
@@ -349,6 +363,32 @@ async fn the_longest_filter_still_works() {
     assert_eq!(ids(&end), ["ATest::testTotal"]);
 }
 
+/// The top of a file runs once, for the first test that needs it. The others use what it made.
+#[tokio::test]
+async fn what_the_top_of_a_file_reaches_counts_for_every_test() {
+    let source = "<?php
+const DAYS = 7;
+define('WEEKS', weeks(52));
+function weeks(int $n): int { return $n + 1; }
+function days(int $n): int { return $n * DAYS; }
+";
+    let body = "
+    protected function setUp(): void { require_once dirname(__DIR__) . '/src/days.php'; }
+    public function testFirst(): void { self::assertSame(7, days(1)); }
+    public function testWeeks(): void { self::assertSame(53, WEEKS); }";
+    let test_class =
+        class("ATest", body).replace("require_once dirname(__DIR__) . '/src/price.php';", "");
+    let files = [("tests/ATest.php", &*test_class)];
+    let world = World::with_source("src/days.php", source, &files).await;
+    let end = world.first().await;
+    accepted(&end);
+    let (weeks, days) = (world.on_line(4, "$n - 1"), world.on_line(5, "$n / DAYS"));
+    assert!(end.loading.contains(&weeks), "{end:#?}");
+    assert!(!end.loading.contains(&days), "{end:#?}");
+    let end = world.run(&with(weeks)).await;
+    assert_eq!(failed(&end), ["ATest::testWeeks"]);
+}
+
 // Review Focus 1: a test that starts a process.
 
 #[tokio::test]
@@ -375,6 +415,7 @@ async fn a_child_without_the_environment_is_not_measured() {
     let clears = [
         "self::child([])",
         "self::child(['PATH' => '/bin', 'CHAOS_MUTANT' => '1'])",
+        "self::child(['CHAOS_EVENTS' => getenv('CHAOS_EVENTS')])",
         "(static function () { foreach (getenv() as $name => $_) { putenv($name); } return self::child(null); })()",
     ];
     for clear in clears {
@@ -434,9 +475,9 @@ async fn a_process_that_outlives_a_test_tells_it_for_each() {
         fwrite(self::$pipes[0], "$n\n");
         return (int) fgets(self::$pipes[1]);
     }
-    public function testFirst(): void { usleep(5000); self::assertSame(2, self::ask(1)); }
-    public function testSecond(): void { usleep(5000); self::assertSame(3, self::ask(2)); }
-    public function testNone(): void { usleep(5000); self::assertTrue(true); }"#;
+    public function testFirst(): void { self::assertSame(2, self::ask(1)); }
+    public function testSecond(): void { self::assertSame(3, self::ask(2)); }
+    public function testNone(): void { self::assertTrue(true); }"#;
     let world = World::new(body).await;
     let end = world.first().await;
     accepted(&end);
@@ -446,12 +487,46 @@ async fn a_process_that_outlives_a_test_tells_it_for_each() {
     assert!(!test(&end, "ATest::testNone").reached.contains(&total));
 }
 
+/// A fork begins with what PHPUnit's own process has written down.
+#[tokio::test]
+async fn a_fork_that_outlives_a_test_tells_it_for_each() {
+    if !has_pcntl() {
+        return;
+    }
+    let body = r#"
+    private static int $child;
+    private static $socket;
+    public static function setUpBeforeClass(): void {
+        total(1, 1);
+        [$mine, self::$socket] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+        self::$child = pcntl_fork();
+        if (self::$child === 0) {
+            while (($line = fgets($mine)) !== false) { fwrite($mine, net((int) $line) . "\n"); }
+        }
+    }
+    public static function tearDownAfterClass(): void {
+        posix_kill(self::$child, SIGKILL);
+        pcntl_waitpid(self::$child, $status);
+    }
+    private static function ask(int $n): int {
+        fwrite(self::$socket, "$n\n");
+        return (int) fgets(self::$socket);
+    }
+    public function testFirst(): void { self::assertSame(1, self::ask(2)); }
+    public function testSecond(): void { self::assertSame(2, self::ask(3)); }
+    public function testNone(): void { self::assertTrue(true); }"#;
+    let world = World::new(body).await;
+    let end = world.first().await;
+    accepted(&end);
+    let net = world.net();
+    assert!(test(&end, "ATest::testFirst").reached.contains(&net));
+    assert!(test(&end, "ATest::testSecond").reached.contains(&net));
+    assert!(!test(&end, "ATest::testNone").reached.contains(&net));
+}
+
 #[tokio::test]
 async fn a_fork_tells_what_it_reached_and_no_test_twice() {
-    let mut has_fork = Command::new("php");
-    has_fork.args(["-r", "exit((int) !function_exists('pcntl_fork'));"]);
-    if !has_fork.status().unwrap().success() {
-        eprintln!("NOT TESTED: this PHP has no pcntl");
+    if !has_pcntl() {
         return;
     }
     // Forks that write at the same time, and one that does not stop but runs the rest as well.

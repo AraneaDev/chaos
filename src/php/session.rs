@@ -79,8 +79,10 @@ pub struct JobEnd {
     pub unfinished: Option<Unfinished>,
     /// Failures that are not of one test.
     pub problems: Vec<Problem>,
-    /// The mutants reached before the first test, such as by a data provider or the top of a file,
-    /// and those reached later where no test or class can be named.
+    /// The mutants whose effect can be in any test: reached before the first one, such as by a data
+    /// provider or the constructor of a test class, or by the top of the audited file, which runs
+    /// once for all tests, or where no test or class can be named. Only a run of all tests tells
+    /// about these.
     pub loading: Vec<u32>,
     /// The tokens of the changed files that were loaded. Without the one of the audited file that
     /// file never ran, and no mutant in it can have survived.

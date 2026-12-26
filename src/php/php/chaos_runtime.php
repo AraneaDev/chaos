@@ -14,8 +14,8 @@ declare(strict_types=1);
  */
 final class ChaosRuntime
 {
-    /** How often to look if another test has started, in nanoseconds. */
-    private const int LOOK_EVERY = 1_000_000;
+    /** How deep to look for the line that loads a file. A test can call itself without end. */
+    private const int DEEPEST = 200;
 
     private function __construct()
     {
@@ -25,7 +25,8 @@ final class ChaosRuntime
     public static function start(): void
     {
         $state = self::state();
-        $state->active = (int) getenv('CHAOS_MUTANT');
+        $mutant = getenv('CHAOS_MUTANT');
+        $state->active = (int) $mutant;
         $file = getenv('CHAOS_EVENTS');
         // Something else in the environment can have the same name, such as a Chaos around this one.
         if (is_string($file) && dirname($file, 2) === __DIR__) {
@@ -40,6 +41,8 @@ final class ChaosRuntime
         foreach ($files as $file) {
             self::open($file);
         }
+        // A test can also give a process only a part of its environment.
+        $state->lost = $state->lost || ($files !== [] && $mutant === false);
         if ($state->lost) {
             self::event(['event' => 'lost']);
         }
@@ -50,7 +53,16 @@ final class ChaosRuntime
     {
         static $state = null;
         $state ??= self::state();
-        if (!isset($state->reached[$id]) || hrtime(true) >= $state->look) {
+        // Only PHPUnit's own process knows by itself that another test starts. Any other one can
+        // live through several tests, and has to tell for each of them what it reaches.
+        if ($state->turns !== [] && $state->own !== getmypid()) {
+            $turn = self::turns($state);
+            if ($turn !== $state->turn) {
+                $state->turn = $turn;
+                $state->reached = [];
+            }
+        }
+        if (!isset($state->reached[$id])) {
             self::note($id);
         }
 
@@ -67,6 +79,7 @@ final class ChaosRuntime
     public static function loaded(string $token): void
     {
         $state = self::state();
+        $state->loads = true;
         if (!isset($state->loaded[$token])) {
             $state->loaded[$token] = true;
             self::event(['event' => 'loaded', 'token' => $token]);
@@ -80,17 +93,22 @@ final class ChaosRuntime
         self::write((string) json_encode($event, $flags));
     }
 
-    /** From here on everything counts as not reached yet, in every process of this run. */
+    /**
+     * From here on everything counts as not reached yet, in every process of this run. Only for the
+     * process of PHPUnit itself.
+     */
     public static function turn(): void
     {
         $state = self::state();
+        $state->own = getmypid();
         $state->reached = [];
+        $state->loads = false;
         foreach ($state->turns as $turns) {
             if (is_resource($turns)) {
                 @fwrite($turns, '.');
             }
         }
-        $state->turn = self::turns();
+        $state->turn = self::turns($state);
     }
 
     /** An object that is identical to nothing else, for an arm that is never chosen. */
@@ -171,9 +189,12 @@ final class ChaosRuntime
             'files' => [],
             // Beside each of them, a file that gets a byte when a test starts or ends.
             'turns' => [],
-            // How many bytes those had, and when to look again.
+            // How many bytes those had.
             'turn' => 0,
-            'look' => PHP_INT_MAX,
+            // The process of PHPUnit itself, once its tests run.
+            'own' => 0,
+            // The audited file was loaded since the last turn.
+            'loads' => false,
             // The environment does not say which run this belongs to.
             'lost' => false,
         ];
@@ -182,28 +203,41 @@ final class ChaosRuntime
     private static function note(int $id): void
     {
         $state = self::state();
-        // A process that goes on through several tests has to tell for each what it reaches.
-        if ($state->turns !== [] && hrtime(true) >= $state->look) {
-            $state->look = hrtime(true) + self::LOOK_EVERY;
-            $turn = self::turns();
-            if ($turn !== $state->turn) {
-                $state->turn = $turn;
-                $state->reached = [];
-            }
+        $state->reached[$id] = true;
+        $more = $state->lost ? ',"lost":true' : '';
+        if ($state->loads && $state->own === getmypid() && self::isLoading()) {
+            $more .= ',"loading":true';
         }
-        if (!isset($state->reached[$id])) {
-            $state->reached[$id] = true;
-            $lost = $state->lost ? ',"lost":true' : '';
-            self::write("{\"event\":\"reached\",\"id\":{$id}{$lost}}");
-        }
+        self::write("{\"event\":\"reached\",\"id\":{$id}{$more}}");
     }
 
-    private static function turns(): int
+    /**
+     * Whether the audited file is being loaded. That happens once, for the first test that needs
+     * it, and every later test works with what came out of it.
+     */
+    private static function isLoading(): bool
+    {
+        $calls = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, self::DEEPEST);
+        // This one, `note` and `on`, which the audited file has called.
+        $audited = $calls[2]['file'] ?? '';
+        foreach ($calls as $at => $call) {
+            $loads = in_array($call['function'], ['include', 'include_once', 'require', 'require_once'], true);
+            if ($loads && ($calls[$at - 1]['file'] ?? '') === $audited) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static function turns(stdClass $state): int
     {
         $bytes = 0;
-        foreach (self::state()->turns as $turns) {
-            // Of an open file PHP does not remember the size.
-            $bytes += is_resource($turns) ? (int) (fstat($turns)['size'] ?? 0) : 0;
+        foreach ($state->turns as $turns) {
+            // Half the time of `fstat`. A fork shares the place in the file, which is no harm here.
+            if (is_resource($turns) && fseek($turns, 0, SEEK_END) === 0) {
+                $bytes += (int) ftell($turns);
+            }
         }
 
         return $bytes;
@@ -231,8 +265,7 @@ final class ChaosRuntime
         }
         if ($turns !== false) {
             $state->turns[] = $turns;
-            $state->turn = self::turns();
-            $state->look = 0;
+            $state->turn = self::turns($state);
         }
     }
 
