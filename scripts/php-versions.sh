@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs tests/session_php.rs and tests/schedule_php.rs with each supported PHP that this machine does
-# not need to have, in the official images, and with each supported PHPUnit.
+# Runs tests/session_php.rs, tests/schedule_php.rs and tests/samples_php.rs with each supported PHP
+# that this machine does not need to have, in the official images, and with each supported PHPUnit.
 #
 #   scripts/php-versions.sh [VERSION...]
 #
@@ -33,6 +33,7 @@ program() {
 }
 session=$(program session_php)
 schedule=$(program schedule_php)
+samples=$(program samples_php)
 
 # in_container VERSION PHPUNIT PROGRAM...
 in_container() {
@@ -44,6 +45,7 @@ in_container() {
         --user "$(id -u):$(id -g)" \
         --volume "$root:$root:ro" \
         --volume "$session:/session_php:ro" --volume "$schedule:/schedule_php:ro" \
+        --volume "$samples:/samples_php:ro" \
         --volume "$cache:/vendor:ro" --volume "$scratch:/tmp" \
         --env HOME=/tmp --env CHAOS_TEST_VENDOR=/vendor \
         --env "CHAOS_TEST_PHPUNIT=$phpunit" --env "PHP_INI_SCAN_DIR=:/tmp/$version/ini" \
@@ -90,10 +92,12 @@ PHP $version: FAILED, an extension that the tests need cannot be built"
         continue
     fi
     found=$(in_container "$version" 12 php -r "echo PHP_VERSION;")
+    # The images have no git, which the sample of a project in a repository needs.
     for phpunit in 12 13; do
         echo "== PHP $found, PHPUnit $phpunit"
         if in_container "$version" "$phpunit" /session_php --test-threads 2 &&
-            in_container "$version" "$phpunit" /schedule_php --test-threads 1; then
+            in_container "$version" "$phpunit" /schedule_php --test-threads 1 &&
+            in_container "$version" "$phpunit" /samples_php --test-threads 1 --skip a_project_below_the_root; then
             outcome=passed
         else
             outcome=FAILED
