@@ -119,13 +119,13 @@ pub(super) fn fnmatch(pattern: &str, text: &str) -> bool {
     toks[p..].iter().all(|tok| matches!(tok, Tok::Star))
 }
 
-pub(super) fn is_magic(entry: &str) -> bool {
+pub(crate) fn is_magic(entry: &str) -> bool {
     entry.contains(['*', '?', '['])
 }
 
 /// Python's `glob.glob(..., recursive=True)` for a pattern and one relative path, both
 /// split at `/`. A name that starts with a dot is only matched by a pattern that does too.
-pub(super) fn glob_match(pattern: &[&str], path: &[&str]) -> bool {
+pub(crate) fn glob_match(pattern: &[&str], path: &[&str]) -> bool {
     match pattern.split_first() {
         None => path.is_empty(),
         Some((&"**", rest)) => {

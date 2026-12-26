@@ -1,21 +1,13 @@
 //! The Python files of the project, found with the same rules as the sandbox copy.
 
-use super::pattern::{glob_match, is_magic};
-use crate::sandbox::Rules;
-use std::collections::{HashMap, HashSet};
+use crate::select::Files;
+use std::collections::HashMap;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 pub(super) struct Tree {
-    /// Sorted, so every later step is stable. Links to files are in here as files of their
-    /// own, see `links`.
-    pub files: Vec<PathBuf>,
-    pub index: HashMap<PathBuf, usize>,
-    /// Every folder that was entered, with or without `__init__.py`: a folder without one
-    /// is a namespace package.
-    pub dirs: HashSet<PathBuf>,
-    /// Links to a file that is in the tree, as (the link, its target). They are the same
-    /// file as the target.
-    pub links: Vec<(usize, usize)>,
+    /// A folder without `__init__.py` is in here too: it is a namespace package.
+    all: Files,
     /// A dotted name to the files it can be, wherever they are in the project: `shop.cart`
     /// is `src/shop/cart.py`, `x/shop/cart.py`, and so on.
     fits: HashMap<String, Vec<usize>>,
@@ -23,73 +15,21 @@ pub(super) struct Tree {
     members: HashMap<PathBuf, Vec<usize>>,
 }
 
-/// What an entry of `tests` or `testpaths` names.
-pub(super) enum Found {
-    /// A file that the entry names exactly.
-    File(usize),
-    /// A file that a pattern in the entry matched.
-    Matched(usize),
-    Dir(PathBuf),
+impl Deref for Tree {
+    type Target = Files;
+
+    fn deref(&self) -> &Files {
+        &self.all
+    }
 }
 
 impl Tree {
-    /// Reads `copy_root` and everything below it, never following a link to a folder.
-    /// `exclude` entries are relative to it. `always` is added even when the rules would
-    /// leave it out.
+    /// See `Files::walk`.
     pub(super) fn walk(copy_root: &Path, exclude: &[String], always: &Path) -> Tree {
-        let rules = Rules::new(exclude);
-        let mut files = Vec::new();
-        let mut dirs = HashSet::new();
-        let mut links = Vec::new();
-        let mut pending = vec![copy_root.to_path_buf()];
-        while let Some(dir) = pending.pop() {
-            dirs.insert(dir.clone());
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                let rel = path.strip_prefix(copy_root).unwrap_or(&path);
-                if rules.skips(rel, &path, kind.is_dir()) {
-                    continue;
-                }
-                if kind.is_dir() {
-                    pending.push(path);
-                } else if path.extension().is_some_and(|ext| ext == "py") {
-                    if !kind.is_symlink() {
-                        files.push(path);
-                    } else if let Some(real) = project_link_target(&path, copy_root) {
-                        links.push((path.clone(), real));
-                        files.push(path);
-                    }
-                }
-            }
-        }
-        if !files.iter().any(|f| f == always) {
-            files.push(always.to_path_buf());
-        }
-        files.sort();
-        let index: HashMap<PathBuf, usize> = files
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.clone(), i))
-            .collect();
-        let links = links
-            .into_iter()
-            .filter_map(|(link, real)| Some((index[&link], *index.get(&real)?)))
-            .collect();
-        let (fits, members) = names_of(&files, copy_root);
-        Tree {
-            files,
-            index,
-            dirs,
-            links,
-            fits,
-            members,
-        }
+        let is_python = |path: &Path| path.extension().is_some_and(|ext| ext == "py");
+        let all = Files::walk(copy_root, exclude, always, |_| true, is_python);
+        let (fits, members) = names_of(&all.files, copy_root);
+        Tree { all, fits, members }
     }
 
     /// The `__init__.py` files that are loaded before a file: those of the packages around it.
@@ -116,62 +56,6 @@ impl Tree {
     pub(super) fn members(&self, dir: &Path) -> &[usize] {
         self.members.get(dir).map_or(&[], Vec::as_slice)
     }
-
-    /// The files and folders an entry of `tests` or `testpaths` names, relative to `root`.
-    /// A part after `::` is a test inside the file, and left out.
-    pub(super) fn find(&self, root: &Path, entry: &str) -> Vec<Found> {
-        let entry = entry.split("::").next().unwrap_or(entry);
-        let parts: Vec<&str> = entry
-            .split('/')
-            .filter(|part| !part.is_empty() && *part != ".")
-            .collect();
-        if parts.is_empty() {
-            return vec![Found::Dir(root.to_path_buf())];
-        }
-        if !is_magic(entry) {
-            let path = parts
-                .iter()
-                .fold(root.to_path_buf(), |p, part| p.join(part));
-            return if let Some(&i) = self.index.get(&path) {
-                vec![Found::File(i)]
-            } else if self.dirs.contains(&path) {
-                vec![Found::Dir(path)]
-            } else {
-                Vec::new()
-            };
-        }
-        let matches = |path: &Path| {
-            path.strip_prefix(root).is_ok_and(|rel| {
-                let rel: Vec<String> = rel
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect();
-                let rel: Vec<&str> = rel.iter().map(String::as_str).collect();
-                glob_match(&parts, &rel)
-            })
-        };
-        let mut found: Vec<Found> = self
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| matches(file))
-            .map(|(i, _)| Found::Matched(i))
-            .collect();
-        let mut dirs: Vec<&PathBuf> = self.dirs.iter().filter(|d| matches(d)).collect();
-        dirs.sort();
-        found.extend(dirs.into_iter().map(|d| Found::Dir(d.clone())));
-        found
-    }
-}
-
-/// Where a link to a file leads, when that is a file in the copy: a link out of it is not
-/// a part of the project.
-fn project_link_target(path: &Path, copy_root: &Path) -> Option<PathBuf> {
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let real = path.canonicalize().ok()?;
-    real.starts_with(copy_root).then_some(real)
 }
 
 /// The dotted names of the files, and the modules each folder holds.

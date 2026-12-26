@@ -18,6 +18,7 @@ pub mod report;
 pub mod runs;
 pub mod sandbox;
 pub mod schedule;
+pub(crate) mod select;
 pub mod setup;
 pub mod stack;
 pub mod triage;

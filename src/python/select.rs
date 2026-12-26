@@ -11,7 +11,7 @@
 //! one step behind it.
 
 mod imports;
-mod pattern;
+pub(crate) mod pattern;
 mod pytest_config;
 mod resolve;
 mod tree;
@@ -19,21 +19,15 @@ mod tree;
 use crate::config::Settings;
 use crate::project::{Project, SetupError};
 use crate::python::instrument::decode_source;
+use crate::python::parse::STACK_BYTES;
+use crate::select::{Found, par_map, read_bytes};
 use imports::{All, Known, Parsed, references};
 use pattern::fnmatch;
 use pytest_config::PytestSettings;
 use resolve::Resolver;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use tree::{Found, Tree};
-
-/// A source file larger than this is not read.
-const SOURCE_CAP: u64 = 8 * 1024 * 1024;
-const BATCH: usize = 64;
-const MAX_THREADS: usize = 16;
+use tree::Tree;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
@@ -91,7 +85,7 @@ pub fn select_tests(project: &Project, settings: &Settings) -> Result<Selection,
         first_parts: &first_parts,
         scripts: &script_names,
     };
-    let parsed: Vec<Option<Parsed>> = par_map(tree.files.len(), |file| {
+    let parsed: Vec<Option<Parsed>> = par_map(tree.files.len(), STACK_BYTES, |file| {
         read_source(&tree.files[file]).and_then(|source| references(&source, &known))
     })
     .into_iter()
@@ -108,7 +102,7 @@ pub fn select_tests(project: &Project, settings: &Settings) -> Result<Selection,
         scripts: &manifest.scripts,
         all: &all,
     };
-    let loads: Vec<Option<Vec<usize>>> = par_map(tree.files.len(), |file| {
+    let loads: Vec<Option<Vec<usize>>> = par_map(tree.files.len(), STACK_BYTES, |file| {
         parsed[file]
             .as_ref()
             .map(|parsed| resolver.loads(file, &parsed.refs))
@@ -394,64 +388,11 @@ fn distances(
     distance
 }
 
-/// `work(0..count)` on several threads. A result is `None` when its thread could not run.
-fn par_map<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<Option<T>> {
-    let threads = std::thread::available_parallelism()
-        .map_or(4, usize::from)
-        .clamp(1, MAX_THREADS)
-        .min(count.div_ceil(BATCH).max(1));
-    let next = AtomicUsize::new(0);
-    let worker = || {
-        let mut done = Vec::new();
-        loop {
-            let start = next.fetch_add(BATCH, Ordering::Relaxed);
-            if start >= count {
-                break;
-            }
-            for item in start..(start + BATCH).min(count) {
-                done.push((item, work(item)));
-            }
-        }
-        done
-    };
-    let parts: Vec<Vec<(usize, T)>> = std::thread::scope(|scope| {
-        // The tree of a file is walked here, so the stack must hold the deepest one.
-        let handles: Vec<_> = (0..threads)
-            .filter_map(|_| {
-                std::thread::Builder::new()
-                    .stack_size(crate::python::parse::STACK_BYTES)
-                    .spawn_scoped(scope, worker)
-                    .ok()
-            })
-            .collect();
-        // With no thread there is no safe place to read in: nothing is read.
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    let mut all: Vec<Option<T>> = (0..count).map(|_| None).collect();
-    for (item, value) in parts.into_iter().flatten() {
-        all[item] = Some(value);
-    }
-    all
-}
-
 /// The text of a regular file of reasonable size. A file is decoded as its coding line says,
 /// and read lossily when that fails: names of modules are ASCII, so a stray byte elsewhere
-/// does not matter. A FIFO is opened without waiting, and refused.
+/// does not matter.
 fn read_source(path: &Path) -> Option<String> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > SOURCE_CAP {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.read_to_end(&mut bytes).ok()?;
+    let bytes = read_bytes(path)?;
     let text =
         decode_source(&bytes).unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned());
     Some(match text.strip_prefix('\u{feff}') {
