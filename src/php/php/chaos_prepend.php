@@ -20,7 +20,22 @@ require_once __DIR__ . '/chaos_runtime.php';
             require_once $file;
         }
         require_once __DIR__ . '/chaos_extension.php';
+
+        return;
     }
+    // A process that PHPUnit started for a test. A fork ends in the same way and is not that one.
+    $process = getmypid();
+    $tell = static function () use ($process): void {
+        if (getmypid() === $process) {
+            ChaosRuntime::outside('process_outside');
+        }
+    };
+    register_shutdown_function(static function () use ($tell): void {
+        $tell();
+        // What the project does at the end can still load a file. When it calls `exit` there, PHP
+        // runs nothing after it.
+        register_shutdown_function($tell);
+    });
 })();
 
 // The setting takes the place of one in the user's own settings files, so that file runs here, and

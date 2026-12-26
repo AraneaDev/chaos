@@ -13,13 +13,16 @@
 //! - `ready` with `fails_on`, `started` before the first test, `aborted` when PHPUnit stops early,
 //!   `outside` with the files that were loaded from outside of the copy, and `finished` with the
 //!   exit `code`.
-//! - `class` and `class_end` around the tests of a class.
+//! - `process` when PHPUnit starts a process of its own. That one writes `process_outside` when it
+//!   ends, once or twice, as `outside`.
+//! - `class` and `class_end` around the tests of a class, with the `millis` that were not of a test.
 //! - `test` and `test_end` around a test. When PHPUnit runs a test in a process of its own, `child`
 //!   comes first, then what that process reaches, and only then these two.
 //! - `problem` for a failure that is not of a test, such as in `setUpBeforeClass`.
 
+use super::known::Dependencies;
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 #[derive(Debug, Deserialize)]
@@ -47,17 +50,26 @@ enum Event {
     Finished {
         code: i32,
     },
+    Process,
+    ProcessOutside {
+        files: Vec<PathBuf>,
+    },
     Class,
-    ClassEnd,
+    ClassEnd {
+        millis: u64,
+    },
     Child,
     Test {
         id: String,
         method: Option<String>,
         file: PathBuf,
+        #[serde(default)]
+        depends: Vec<String>,
     },
     TestEnd {
         passed: bool,
         skipped: bool,
+        blocked: bool,
         issues: Vec<String>,
         message: String,
         millis: u64,
@@ -73,7 +85,8 @@ pub struct TestResult {
     /// As PHPUnit names it: `App\PriceTest::testTotal`, with `#` and the name of the data set
     /// behind it when there is one. The path for a test in a `.phpt` file.
     pub id: String,
-    /// The id without a data set, which is what `Job::methods` takes. `None` for a `.phpt` file.
+    /// The id without a data set, which is what `Job::methods` takes. `None` for a `.phpt` file and
+    /// for a name that is not UTF-8: these only run with their whole file.
     pub method: Option<String>,
     /// The file of its class, in the original project.
     pub file: PathBuf,
@@ -83,14 +96,23 @@ pub struct TestResult {
     /// It was skipped or marked as incomplete. That is a pass too, unless the settings say
     /// something else.
     pub skipped: bool,
+    /// It never ran, because a test that it needs has not passed or did not run. Then `skipped` is
+    /// true as well, and `passed` says nothing about the test itself.
+    pub blocked: bool,
     /// What PHPUnit found besides failures, whether that counts or not: `risky`, `warning`,
     /// `notice`, `deprecation`, `skipped`, `incomplete`, `phpunit_warning` and so on.
     pub issues: Vec<String>,
     /// Why it has not passed, empty when it has.
     pub message: String,
+    /// How long it took itself. `Session::millis` gives the time of a run.
     pub millis: u64,
-    /// The mutants it reached, also through the fixture of its class and in processes that it
-    /// started, in id order.
+    /// What its class took beside its tests, as in `setUpBeforeClass`. Each test of it has this.
+    pub class_millis: u64,
+    /// The tests that it names in `#[Depends]` or an attribute like it, as in `method`. A name that
+    /// ends in `::class` stands for all tests of that class.
+    pub depends: Vec<String>,
+    /// The mutants it reached, also through the fixture of its class, in processes that it started
+    /// and in the tests that it needs, directly or not. In id order.
     pub reached: Vec<u32>,
 }
 
@@ -126,7 +148,8 @@ pub(super) struct Events {
     pub problems: Vec<Problem>,
     pub loading: BTreeSet<u32>,
     pub tokens: BTreeSet<String>,
-    pub outside: Vec<PathBuf>,
+    /// `None` as long as a process did not tell.
+    pub outside: Option<Vec<PathBuf>>,
     pub lost_process: bool,
     pub lost: BTreeSet<u32>,
 }
@@ -152,6 +175,12 @@ struct Reader {
     running: Option<Running>,
     /// What the process for the next test has reached.
     child: Option<BTreeSet<u32>>,
+    /// The files from outside that the processes of PHPUnit have told so far.
+    outside: BTreeSet<PathBuf>,
+    /// A process has started and not told its files.
+    waits: bool,
+    /// One never did.
+    is_silent: bool,
 }
 
 impl Events {
@@ -193,22 +222,39 @@ impl Reader {
             Event::Aborted => events.aborted = true,
             Event::Outside { files } => {
                 events.done = true;
-                events.outside = files;
+                self.outside.extend(files);
+                if !self.is_silent && !self.waits {
+                    events.outside = Some(self.outside.iter().cloned().collect());
+                }
+            }
+            Event::Process => {
+                self.is_silent |= self.waits;
+                self.waits = true;
+            }
+            Event::ProcessOutside { files } => {
+                self.waits = false;
+                self.outside.extend(files);
             }
             Event::Finished { code } => events.code = Some(code),
             Event::Class => {
-                self.end_class();
+                self.end_class(0);
                 self.class = Some(Class {
                     from: self.events.tests.len(),
                     shared: BTreeSet::new(),
                 });
             }
-            Event::ClassEnd => self.end_class(),
+            Event::ClassEnd { millis } => self.end_class(millis),
             Event::Child => self.child = Some(BTreeSet::new()),
-            Event::Test { id, method, file } => self.start(id, method, file),
+            Event::Test {
+                id,
+                method,
+                file,
+                depends,
+            } => self.start(id, method, file, depends),
             Event::TestEnd {
                 passed,
                 skipped,
+                blocked,
                 issues,
                 message,
                 millis,
@@ -218,6 +264,7 @@ impl Reader {
                 };
                 test.passed &= passed;
                 test.skipped = skipped;
+                test.blocked = blocked;
                 test.issues = issues;
                 if test.message.is_empty() {
                     test.message = message;
@@ -243,7 +290,7 @@ impl Reader {
         }
     }
 
-    fn start(&mut self, id: String, method: Option<String>, file: PathBuf) {
+    fn start(&mut self, id: String, method: Option<String>, file: PathBuf, depends: Vec<String>) {
         let mut reached = self.child.take().unwrap_or_default();
         // PHPUnit 13 can run a test that fails once more.
         let from = self.class.as_ref().map_or(0, |class| class.from);
@@ -260,9 +307,12 @@ impl Reader {
                 file,
                 passed: true,
                 skipped: false,
+                blocked: false,
                 issues: Vec::new(),
                 message: String::new(),
                 millis: 0,
+                class_millis: 0,
+                depends,
                 reached: Vec::new(),
             },
         };
@@ -270,7 +320,7 @@ impl Reader {
     }
 
     /// Every test of a class can depend on what its fixture did.
-    fn end_class(&mut self) {
+    fn end_class(&mut self, millis: u64) {
         let child = self.child.take().unwrap_or_default();
         let Some(mut class) = self.class.take() else {
             self.events.loading.extend(child);
@@ -282,10 +332,8 @@ impl Reader {
             self.events.loading.extend(class.shared);
             return;
         }
-        if class.shared.is_empty() {
-            return;
-        }
         for test in tests {
+            test.class_millis = millis;
             let mut all = class.shared.clone();
             all.extend(&test.reached);
             test.reached = all.into_iter().collect();
@@ -307,8 +355,41 @@ impl Reader {
                 reached: reached.into_iter().collect(),
             });
         }
-        self.end_class();
+        self.end_class(0);
+        self.count_for_dependents();
         self.events
+    }
+
+    /// A test works with what the ones that it needs have made, so it can notice their mutants.
+    fn count_for_dependents(&mut self) {
+        let tests = &mut self.events.tests;
+        if tests.iter().all(|test| test.depends.is_empty()) {
+            return;
+        }
+        let mut own: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+        for test in tests.iter() {
+            let method = test.method.as_deref().unwrap_or(&test.id);
+            own.entry(method).or_default().extend(&test.reached);
+        }
+        let names = tests
+            .iter()
+            .filter_map(|test| Some((test.method.as_deref()?, &*test.depends)));
+        let all = Dependencies::of(names);
+        let mut reached: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        for test in tests.iter().filter(|test| !test.depends.is_empty()) {
+            let Some(method) = &test.method else { continue };
+            if !reached.contains_key(method) {
+                let needed = all.with([method.as_str()]);
+                let ids = needed.iter().filter_map(|name| own.get(name)).flatten();
+                let ids: BTreeSet<u32> = ids.copied().collect();
+                reached.insert(method.clone(), ids.into_iter().collect());
+            }
+        }
+        for test in tests {
+            if let Some(ids) = test.method.as_ref().and_then(|method| reached.get(method)) {
+                test.reached.clone_from(ids);
+            }
+        }
     }
 }
 
@@ -317,8 +398,7 @@ mod tests {
     use super::*;
 
     const TEST: &str = r#"{"event":"test","id":"A::b","method":"A::b","file":"/a.php"}"#;
-    const PASSED: &str =
-        r#"{"event":"test_end","passed":true,"skipped":false,"issues":[],"message":"","millis":2}"#;
+    const PASSED: &str = r#"{"event":"test_end","passed":true,"skipped":false,"blocked":false,"issues":[],"message":"","millis":2}"#;
 
     fn read(lines: &[&str]) -> Events {
         Events::read(lines.join("\n\n").as_bytes())
@@ -346,7 +426,7 @@ mod tests {
             &other,
             PASSED,
             &ids[5],
-            r#"{"event":"class_end"}"#,
+            r#"{"event":"class_end","millis":0}"#,
             &ids[6],
             r#"{"event":"outside","files":[]}"#,
             r#"{"event":"finished","code":0}"#,
@@ -367,6 +447,36 @@ mod tests {
         let events = read(&[started, class, &reached(3), class, TEST, PASSED]);
         assert_eq!(events.loading, BTreeSet::from([3]));
         assert!(events.tests[0].reached.is_empty());
+    }
+
+    #[test]
+    fn what_a_test_needs_counts_for_it() {
+        let needs = |name: &str, needs: &str| {
+            let depends = format!(r#""depends":["{needs}"]"#);
+            let test = TEST.replace("A::b", name).replace('}', "");
+            format!("{test},{depends}}}")
+        };
+        let last = needs("A::last", "A::middle");
+        let middle = needs("A::middle", "A::b");
+        let whole = needs("B::all", "A::class");
+        let (one, two) = (reached(1), reached(2));
+        let events = read(&[
+            TEST, &one, PASSED, &middle, PASSED, &last, &two, PASSED, &whole, PASSED,
+        ]);
+        let found: Vec<_> = events.tests.iter().map(|t| &t.reached[..]).collect();
+        assert_eq!(found, [&[1][..], &[1], &[1, 2], &[1, 2]]);
+    }
+
+    #[test]
+    fn files_from_outside_are_known_when_every_process_told_them() {
+        let process = r#"{"event":"process"}"#;
+        let told = r#"{"event":"process_outside","files":["/b"]}"#;
+        let last = r#"{"event":"outside","files":["/a","/b"]}"#;
+        let both = Some(vec![PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert_eq!(read(&[process, told, told, last]).outside, both);
+        assert_eq!(read(&[process, process, told, last]).outside, None);
+        assert_eq!(read(&[process, told, process, last]).outside, None);
+        assert_eq!(read(&[process, told]).outside, None);
     }
 
     #[test]

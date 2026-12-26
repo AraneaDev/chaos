@@ -9,7 +9,7 @@ use chaos::mutant::Mutant;
 use chaos::php::find::find_mutants;
 use chaos::php::instrument::instrument;
 use chaos::php::runner::{Runner, find_runner};
-use chaos::php::session::{End, Job, JobEnd, Session, TestResult, fits, runtime_path};
+use chaos::php::session::{End, Job, JobEnd, Session, TestResult, runtime_path};
 use chaos::project::{Project, locate, open_project};
 use chaos::python::session::Signal;
 use chaos::sandbox::Sandbox;
@@ -75,7 +75,11 @@ fn major() -> u32 {
 fn class(name: &str, body: &str) -> String {
     format!(
         "<?php
-use PHPUnit\\Framework\\Attributes\\{{DataProvider, RunInSeparateProcess}};
+use PHPUnit\\Framework\\Attributes\\{{
+    DataProvider, Depends, DependsExternal, DependsExternalUsingDeepClone, DependsExternalUsingShallowClone,
+    DependsOnClass, DependsOnClassUsingDeepClone, DependsOnClassUsingShallowClone, DependsUsingDeepClone,
+    RunInSeparateProcess
+}};
 use PHPUnit\\Framework\\TestCase;
 require_once dirname(__DIR__) . '/src/price.php';
 final class {name} extends TestCase {{
@@ -166,6 +170,13 @@ impl World {
 
     async fn run(&self, job: &Job) -> JobEnd {
         self.session().run(job, LIMIT, stop()).await
+    }
+
+    /// As `run`, after a run that has told of all tests.
+    async fn run_after(&self, first: &JobEnd, job: &Job) -> JobEnd {
+        let mut session = self.session();
+        session.know(first);
+        session.run(job, LIMIT, stop()).await
     }
 
     /// Everything, with nothing switched on.
@@ -278,7 +289,7 @@ async fn a_run_tells_what_each_test_reached() {
     // Before the first test, by the data provider.
     assert!(end.loading.contains(&net) && !end.loading.contains(&total));
     assert_eq!(end.tokens, [TOKEN]);
-    assert_eq!(end.outside, [] as [PathBuf; 0]);
+    assert_eq!(end.outside, Some(vec![]));
     assert!(!end.lost_process && !end.stopped_early);
     assert_eq!((&end.unfinished, end.lost.len()), (&None, 0));
 }
@@ -319,8 +330,12 @@ async fn chosen_methods_run_with_all_their_data_sets() {
         methods: methods.map(|names| names.iter().map(|name| name.to_string()).collect()),
         ..Job::default()
     };
+    let first = world.first().await;
     let end = world
-        .run(&job(&["tests/ATest.php"], Some(&["ATest::testNet"])))
+        .run_after(
+            &first,
+            &job(&["tests/ATest.php"], Some(&["ATest::testNet"])),
+        )
         .await;
     accepted(&end);
     let rows = ["one", "two\nlines", "0"].map(|row| format!("ATest::testNet#{row}"));
@@ -328,7 +343,10 @@ async fn chosen_methods_run_with_all_their_data_sets() {
 
     let both = ["ATest::testTotal", "BTest::testNet"];
     let end = world
-        .run(&job(&["tests/ATest.php", "tests/BTest.php"], Some(&both)))
+        .run_after(
+            &first,
+            &job(&["tests/ATest.php", "tests/BTest.php"], Some(&both)),
+        )
         .await;
     assert_eq!(ids(&end), both);
     assert_eq!(failed(&end), ["BTest::testNet"]);
@@ -342,25 +360,39 @@ async fn chosen_methods_run_with_all_their_data_sets() {
 #[tokio::test]
 async fn the_longest_filter_still_works() {
     let world = World::new(USUAL).await;
+    let mut first = world.first().await;
+    // A lot of tests that are gone since.
+    let one = test(&first, "ATest::testTotal").clone();
+    first.tests.extend((0..4000).map(|n| TestResult {
+        method: Some(format!("A::t{n}")),
+        ..one.clone()
+    }));
+    let mut session = world.session();
+    session.know(&first);
     let mut methods = vec!["ATest::testTotal".to_string()];
-    while fits(&methods) {
+    while session.fits(&methods) {
         methods.push(format!("A::t{}", methods.len()));
     }
     let job = |methods: &[String]| Job {
         methods: Some(methods.to_vec()),
         ..Job::default()
     };
-    let end = world.run(&job(&methods)).await;
+    let end = session.run(&job(&methods), LIMIT, stop()).await;
     let is_refused = matches!(&end.end, End::Failed { reason } if reason.contains("too many"));
     assert!(is_refused, "{end:#?}");
     // PHPUnit calls this a failure too, which says nothing about a mutant.
-    let end = world.run(&job(&["ATest::testGone".to_string()])).await;
+    let end = session
+        .run(&job(&["A::t1".to_string()]), LIMIT, stop())
+        .await;
     let is_none = matches!(&end.end, End::Failed { reason } if reason.contains("no test"));
     assert!(is_none && !end.has_failed(), "{end:#?}");
     methods.pop();
-    let end = world.run(&job(&methods)).await;
+    let end = session.run(&job(&methods), LIMIT, stop()).await;
     accepted(&end);
     assert_eq!(ids(&end), ["ATest::testTotal"]);
+    // The others are told, so that nobody takes this for a run of all.
+    assert_eq!(end.not_run.len(), methods.len() - 1);
+    assert!(!end.is_clean());
 }
 
 /// The top of a file runs once, for the first test that needs it. The others use what it made.
@@ -983,6 +1015,7 @@ async fn whether_a_test_passes_is_up_to_the_settings() {
         config("failOnWarning=\"true\"", ""),
     )
     .unwrap();
+    let first = world.first().await;
     for id in [
         "testRisky",
         "testWarning",
@@ -994,7 +1027,7 @@ async fn whether_a_test_passes_is_up_to_the_settings() {
             methods: Some(vec![format!("ATest::{id}")]),
             ..Job::default()
         };
-        let end = world.run(&job).await;
+        let end = world.run_after(&first, &job).await;
         let code = i32::from(id == "testWarning" || id == "testSameAgain");
         assert_eq!(end.end, End::Finished { code }, "{id}");
         assert_eq!(!end.tests[0].passed, code == 1, "{id}");
@@ -1027,7 +1060,7 @@ async fn a_run_stops_at_a_risky_test_only_when_that_fails_it() {
     }
     let end = session.run(&job, LIMIT, stop()).await;
     let mut other = world.session();
-    other.know(&end.fails_on);
+    other.know(&end);
     assert_eq!(other.run(&job, LIMIT, stop()).await.tests.len(), 1);
 }
 
@@ -1081,6 +1114,268 @@ async fn a_file_that_cannot_load_ends_the_run_before_any_test() {
     assert!(end.output.contains("nothing()"), "{}", end.output);
     assert!(end.loading.contains(&world.total()));
     assert_eq!((&end.unfinished, end.tests.len()), (&None, 0));
+    assert_eq!(end.outside, None);
+}
+
+// Tests that need each other.
+
+fn chosen(mutant: Option<u32>, files: &[&str], methods: &[&str]) -> Job {
+    Job {
+        mutant,
+        files: files.iter().map(PathBuf::from).collect(),
+        methods: Some(methods.iter().map(|name| name.to_string()).collect()),
+        ..Job::default()
+    }
+}
+
+#[tokio::test]
+async fn a_test_runs_with_the_tests_that_it_needs() {
+    let body = "
+    public function testMakes(): int { self::assertTrue(true); return total(1, 2); }
+    #[Depends('testMakes')]
+    public function testUses(int $sum): int { self::assertSame(3, $sum); return $sum; }
+    #[DependsUsingDeepClone('testUses')]
+    public function testLater(int $sum): void { self::assertSame(3, $sum); }
+    public function testOther(): void { self::assertSame(1, net(2)); }";
+    let world = World::new(body).await;
+    let first = world.first().await;
+    accepted(&first);
+    assert!(first.is_clean());
+    let total = world.total();
+    for name in ["ATest::testMakes", "ATest::testUses", "ATest::testLater"] {
+        assert!(test(&first, name).reached.contains(&total), "{first:#?}");
+    }
+    assert!(!test(&first, "ATest::testOther").reached.contains(&total));
+
+    let all = ["ATest::testMakes", "ATest::testUses", "ATest::testLater"];
+    let later = |mutant| chosen(mutant, &["tests/ATest.php"], &["ATest::testLater"]);
+    let end = world.run_after(&first, &later(None)).await;
+    assert_eq!(ids(&end), all);
+    assert!(end.is_clean(), "{end:#?}");
+    let end = world.run_after(&first, &later(Some(total))).await;
+    assert_eq!(failed(&end), ["ATest::testUses"]);
+    // It waits for one that has failed.
+    assert!(test(&end, "ATest::testLater").blocked);
+    assert_eq!(end.not_run, ["ATest::testLater"]);
+    assert!(end.has_failed() && !end.is_clean());
+}
+
+/// In every way in which PHPUnit lets a test need one of another class.
+#[tokio::test]
+async fn a_test_runs_with_what_it_needs_in_other_files() {
+    let makes = "
+    public function testMakes(): stdClass { self::assertTrue(true); return (object) ['sum' => total(1, 2)]; }
+    public function testMore(): void { self::assertTrue(true); }";
+    let by_method = "
+    #[ATTRIBUTE(ZTest::class, 'testMakes')]
+    public function testUses(stdClass $made): void { self::assertSame(3, $made->sum); }";
+    let by_class = "
+    #[ATTRIBUTE(ZTest::class)]
+    public function testUses(): void { self::assertTrue(true); }";
+    let ways = [
+        ("DependsExternal", by_method),
+        ("DependsExternalUsingDeepClone", by_method),
+        ("DependsExternalUsingShallowClone", by_method),
+        ("DependsOnClass", by_class),
+        ("DependsOnClassUsingDeepClone", by_class),
+        ("DependsOnClassUsingShallowClone", by_class),
+    ];
+    for (attribute, uses) in ways {
+        // The class has it from a parent, in a file of its own.
+        let parent = class("UsesTest", &uses.replace("ATTRIBUTE", attribute))
+            .replace("final class", "abstract class")
+            .replace("dirname(__DIR__)", "dirname(__DIR__, 2)");
+        let child =
+            "<?php require_once __DIR__ . '/more/uses.php'; final class ATest extends UsesTest {}";
+        let files = [
+            ("tests/ATest.php", child),
+            ("tests/more/uses.php", &*parent),
+            ("tests/ZTest.php", &*class("ZTest", makes)),
+        ];
+        let world = World::with(&files).await;
+        let first = world.first().await;
+        assert!(first.is_clean(), "{attribute}: {first:#?}");
+        let total = world.total();
+        let uses = test(&first, "ATest::testUses");
+        assert!(uses.reached.contains(&total), "{attribute}: {uses:?}");
+
+        let mut expected = vec!["ZTest::testMakes", "ATest::testUses"];
+        if attribute.starts_with("DependsOnClass") {
+            expected.insert(1, "ZTest::testMore");
+        }
+        let job = chosen(None, &["tests/ATest.php"], &["ATest::testUses"]);
+        let end = world.run_after(&first, &job).await;
+        assert_eq!(ids(&end), expected, "{attribute}: {end:#?}");
+        assert!(end.is_clean(), "{attribute}: {end:#?}");
+
+        // Also when the whole file is asked for.
+        let job = Job {
+            methods: None,
+            ..job
+        };
+        let end = world.run_after(&first, &job).await;
+        assert!(ids(&end).contains(&"ATest::testUses"));
+        assert!(end.is_clean(), "{attribute}: {end:#?}");
+    }
+}
+
+#[tokio::test]
+async fn a_test_that_did_not_run_is_no_pass() {
+    let body = "
+    public function testMakes(): void { if (net(2) !== 1) { self::markTestSkipped('not today'); } self::assertTrue(true); }
+    #[Depends('testMakes')]
+    public function testUses(): void { self::assertSame(3, total(1, 2)); }";
+    let world = World::new(body).await;
+    let first = world.first().await;
+    assert!(first.is_clean());
+    let job = chosen(Some(world.net()), &[], &["ATest::testUses"]);
+    let end = world.run_after(&first, &job).await;
+    // PHPUnit is content with that.
+    accepted(&end);
+    assert_eq!(end.not_run, ["ATest::testUses"], "{end:#?}");
+    assert!(!end.is_clean());
+    // Nor when all tests run.
+    let end = world.run_after(&first, &with(world.net())).await;
+    assert_eq!(end.not_run, ["ATest::testUses"]);
+
+    // A session that knows nothing cannot tell what the test needs.
+    let end = world.run(&job).await;
+    let is_refused = matches!(&end.end, End::Failed { reason } if reason.contains("testUses"));
+    assert!(is_refused, "{end:#?}");
+}
+
+/// PHP takes any byte in a name, and the events are JSON.
+#[tokio::test]
+async fn a_name_that_is_not_text_cannot_be_chosen() {
+    let body = "
+    public function testCafX(): void { self::assertSame(3, total(1, 2)); }
+    #[Depends('testCafX')]
+    public function testAfter(): void { self::assertTrue(true); }
+    public function testUsual(): void { self::assertTrue(true); }";
+    let world = World::new(body).await;
+    let file = world.put("tests/ATest.php");
+    let mut bytes = Vec::new();
+    for part in fs::read_to_string(&file).unwrap().split_inclusive("CafX") {
+        bytes.extend(part.trim_end_matches('X').bytes());
+        if part.ends_with("CafX") {
+            bytes.push(0xe9);
+        }
+    }
+    fs::write(&file, bytes).unwrap();
+    let end = world.first().await;
+    assert!(end.is_clean(), "{end:#?}");
+    let methods: Vec<_> = end.tests.iter().map(|t| t.method.as_deref()).collect();
+    assert_eq!(methods, [None, None, Some("ATest::testUsual")]);
+    assert!(end.tests[0].reached.contains(&world.total()));
+}
+
+// How long a run takes.
+
+/// A limit that is too short makes a time-out, which counts as caught.
+#[tokio::test]
+async fn the_time_of_a_run_has_everything_around_its_tests() {
+    let body = "
+    public static function setUpBeforeClass(): void { usleep(400_000); }
+    public static function tearDownAfterClass(): void { usleep(200_000); }
+    public function testMakes(): void { usleep(300_000); self::assertTrue(true); }
+    #[Depends('testMakes')]
+    public function testUses(): void { self::assertSame(3, total(1, 2)); }";
+    let files = [
+        ("tests/ATest.php", &*class("ATest", body)),
+        ("tests/BTest.php", &*class("BTest", body)),
+        ("phpunit.xml", &*config("bootstrap=\"boot.php\"", "")),
+        ("boot.php", "<?php usleep(500_000);"),
+    ];
+    let world = World::with(&files).await;
+    let first = world.first().await;
+    accepted(&first);
+    let uses = test(&first, "ATest::testUses");
+    assert!(uses.millis < 300, "{uses:?}");
+    assert!((600..1200).contains(&uses.class_millis), "{uses:?}");
+    assert!((500..1800).contains(&first.startup_millis), "{first:#?}");
+
+    let mut session = world.session();
+    session.know(&first);
+    let job = chosen(None, &["tests/ATest.php"], &["ATest::testUses"]);
+    let one = session.millis(&job).unwrap();
+    assert!((1400..3000).contains(&one), "{one}");
+    let all = session.millis(&Job::default()).unwrap();
+    assert!(all >= one + 900, "{one} {all}");
+    assert!(world.session().millis(&job).is_err());
+}
+
+// Where the audited file can run outside of the body of a test.
+
+/// Each place reaches a mutant of its own, and the comment says for which tests it counts.
+#[tokio::test]
+async fn code_that_runs_around_a_test_is_told() {
+    let bodies = [
+        // Before any test, so for all of them. A test class cannot have a constructor of its own:
+        // that of PHPUnit is final.
+        (
+            "    public static function rows(): array { return [[twice(1)]]; }
+    #[DataProvider('rows')] public function testRow(int $n): void { self::assertSame(2, $n); }",
+            "all",
+        ),
+        // For the tests of the class.
+        (
+            "    public static function setUpBeforeClass(): void { twice(1); }",
+            "class",
+        ),
+        (
+            "    public static function tearDownAfterClass(): void { twice(1); }",
+            "class",
+        ),
+        // PHPUnit drops a test object after its test.
+        (
+            "    private $late; protected function setUp(): void { $this->late = new class { public function __destruct() { twice(1); } }; }",
+            "class",
+        ),
+        // After all tests.
+        (
+            "    public function testLate(): void { register_shutdown_function(static fn () => twice(1)); self::assertTrue(true); }",
+            "all",
+        ),
+        (
+            "    private static $late; public function testLate(): void { self::$late = new class { public function __destruct() { twice(1); } }; self::assertTrue(true); }",
+            "all",
+        ),
+    ];
+    for (body, place) in bodies {
+        let one = "    public function testOne(): void { self::assertSame(3, total(1, 2)); }";
+        let world = World::new(&format!("{body}\n{one}")).await;
+        let end = world.first().await;
+        accepted(&end);
+        let twice = world.twice();
+        let found = if end.loading.contains(&twice) {
+            "all"
+        } else if test(&end, "ATest::testOne").reached.contains(&twice) {
+            "class"
+        } else {
+            "nowhere"
+        };
+        assert_eq!(found, place, "{body}: {end:#?}");
+    }
+}
+
+/// What one test leaves behind for another belongs to the first one only. PHPUnit does not
+/// know of it either.
+#[tokio::test]
+async fn what_an_earlier_test_leaves_behind_is_not_told() {
+    let body = "
+    private static ?int $kept = null;
+    public function testFills(): void { self::$kept = total(1, 2); self::assertNotNull(self::$kept); }
+    public function testReads(): void { self::assertSame(3, self::$kept ?? 3); }";
+    let world = World::new(body).await;
+    let first = world.first().await;
+    let total = world.total();
+    assert!(test(&first, "ATest::testFills").reached.contains(&total));
+    assert!(!test(&first, "ATest::testReads").reached.contains(&total));
+    // Only a run of the whole class notices this mutant.
+    let end = world.run(&with(total)).await;
+    assert_eq!(failed(&end), ["ATest::testReads"]);
+    let job = chosen(Some(total), &[], &["ATest::testFills"]);
+    assert!(world.run_after(&first, &job).await.is_clean());
 }
 
 // Which file was loaded.
@@ -1100,7 +1395,36 @@ async fn the_original_is_not_taken_for_the_copy() {
     accepted(&end);
     assert_eq!(end.tokens, [] as [&str; 0]);
     assert!(end.reached().is_empty());
-    assert_eq!(end.outside, [world.repo.join("src/price.php")]);
+    assert_eq!(end.outside, Some(vec![world.repo.join("src/price.php")]));
+}
+
+#[tokio::test]
+async fn a_process_of_a_test_tells_which_files_it_loaded() {
+    let body = "
+    public function testOne(): void { $end = 'OUTSIDE'; require_once $end; self::assertTrue(true); }
+    public function testExits(): void { if (net(2) !== 1) { exit(0); } self::assertTrue(true); }
+    public function testKilled(): void { if (total(1, 2) !== 3) { posix_kill(getmypid(), SIGKILL); } self::assertTrue(true); }";
+    let files = [
+        ("tests/ATest.php", &*class("ATest", body)),
+        ("phpunit.xml", &*config("processIsolation=\"true\"", "")),
+    ];
+    let world = World::with(&files).await;
+    let outside = world.repo.with_file_name("other.php");
+    fs::write(&outside, "<?php\n").unwrap();
+    let file = world.put("tests/ATest.php");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replace("OUTSIDE", outside.to_str().unwrap())).unwrap();
+    let end = world.first().await;
+    accepted(&end);
+    assert_eq!(end.outside, Some(vec![outside.clone()]), "{end:#?}");
+    let end = world.run(&with(world.net())).await;
+    assert_eq!(end.outside, Some(vec![outside]), "{end:#?}");
+    // A process that is killed tells nothing.
+    if has_pcntl() {
+        let end = world.run(&with(world.total())).await;
+        assert_eq!(failed(&end), ["ATest::testKilled"]);
+        assert_eq!(end.outside, None);
+    }
 }
 
 #[tokio::test]

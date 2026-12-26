@@ -625,6 +625,7 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - An editable install plus a test that starts Python with an empty environment loads the original file, and Chaos does not notice.
 - Source files that pytest collects through `--doctest-modules` are not used as tests.
 - A test that fails at random can give a false kill.
+- For PHP, only the tests that reach a change are tried with it. A test that needs another one by `#[Depends]` or an attribute like it runs together with that one. A test that uses what an earlier one left behind in another way, such as a filled static property or an object that is cleaned up late, does not count as reaching the change, so such a change can wrongly be reported as not caught.
 - For TypeScript and JavaScript only the tests of the nearest package run, unless a vitest config above it lists the package as a project and runs all of its tests too. Otherwise the tests of other packages in a workspace do not run, and the report says so. Tests that run in a browser or only check types are left out too.
 - Tests that fail without any change are left out for TypeScript and JavaScript, and the report names them. A change that only they would notice survives or is not measured. For Python such a test stops the audit.
 - The copy of the project has no `.git`. A vitest test that asks git for the history or the status of the project fails there without any change, so it is not used, and the report names the file.

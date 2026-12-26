@@ -6,6 +6,7 @@
 //! they are, but for logs, coverage and the cache of results, which nobody reads in the copy.
 
 mod events;
+mod known;
 mod process;
 
 pub use events::{Problem, TestResult, Unfinished};
@@ -16,6 +17,7 @@ use crate::php::runner::Runner;
 use crate::python::session::{self, Signal, put_file, still_running};
 use crate::sandbox::{Runtime, Sandbox};
 use events::Events;
+use known::{Known, class_of};
 use process::Phpunit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -59,8 +61,10 @@ pub struct Job {
     /// The test files, as paths in the original project or relative to `Runner::root`. Without
     /// any, PHPUnit runs what the config of the project names.
     pub files: Vec<PathBuf>,
-    /// Only these, as `TestResult::method` has them, with all their data sets. `fits` tells whether
-    /// there are too many for one run. With this PHPUnit passes over every `.phpt` file.
+    /// Only these, as `TestResult::method` has them, with all their data sets, and with the tests
+    /// that they need, wherever those are. The session has to know them, from a run before this one
+    /// or from `Session::know`. `Session::fits` tells whether there are too many for one run. With
+    /// this PHPUnit passes over every `.phpt` file.
     pub methods: Option<Vec<String>>,
     /// Stop at the first failure. A test that only fails by a setting of the project, such as a
     /// risky one, stops the run when the session knows these settings: from a run before this one,
@@ -87,10 +91,20 @@ pub struct JobEnd {
     /// The tokens of the changed files that were loaded. Without the one of the audited file that
     /// file never ran, and no mutant in it can have survived.
     pub tokens: Vec<String>,
-    /// Files that PHPUnit has loaded from outside of the sandbox. The original of the audited file
-    /// is in here when a link leads back to it. Empty when PHPUnit did not come to the end of the
-    /// tests. A process that a test started does not tell this.
-    pub outside: Vec<PathBuf>,
+    /// Files that were loaded from outside of the sandbox, by PHPUnit and by the processes that it
+    /// runs tests in. The original of the audited file is in here when a link leads back to it.
+    /// `None` when that is not known: PHPUnit did not come to the end of the tests, or one of these
+    /// processes was killed. What a test starts by itself does not tell this.
+    pub outside: Option<Vec<PathBuf>>,
+    /// The tests that should have run and did not, as in `TestResult::method`: those that were
+    /// asked for by name, and those that wait for a test that has not passed. Without a mutant
+    /// this has every test that never runs in this project, and later runs leave that one out
+    /// unless it was asked for. When nothing has failed, a run with a name in here tells nothing
+    /// about a mutant.
+    pub not_run: Vec<String>,
+    /// How long everything around the tests and their classes took: PHP, the bootstrap, loading
+    /// all files with the data providers, and the end.
+    pub startup_millis: u64,
     /// A process loaded the audited file and could not tell which mutant was on, or what it had to
     /// tell was lost.
     pub lost_process: bool,
@@ -133,7 +147,9 @@ impl JobEnd {
             problems: Vec::new(),
             loading: Vec::new(),
             tokens: Vec::new(),
-            outside: Vec::new(),
+            outside: None,
+            not_run: Vec::new(),
+            startup_millis: 0,
             lost_process: false,
             lost: Vec::new(),
             stopped_early: false,
@@ -149,6 +165,15 @@ impl JobEnd {
         self.tests.iter().any(|test| !test.passed)
             || !self.problems.is_empty()
             || matches!(self.end, End::Finished { code } if code != 0)
+    }
+
+    /// Whether all tests that were asked for ran to their end, and nothing has failed. Only then
+    /// can a mutant have survived, when it is not in `lost` and the token is there.
+    pub fn is_clean(&self) -> bool {
+        self.end == (End::Finished { code: 0 })
+            && !self.has_failed()
+            && !self.stopped_early
+            && self.not_run.is_empty()
     }
 
     /// Every mutant that was reached, wherever that was.
@@ -173,11 +198,6 @@ pub fn runtime_path(sandbox: &Sandbox) -> io::Result<PathBuf> {
     Ok(sandbox.runtime_dir().canonicalize()?.join(HELPER))
 }
 
-/// Whether one run can take all these methods.
-pub fn fits(methods: &[String]) -> bool {
-    filter(methods).len() <= LONGEST_FILTER
-}
-
 /// Runs PHPUnit in one sandbox, one process at a time. The caller puts the changed file there.
 pub struct Session {
     php: PathBuf,
@@ -195,6 +215,7 @@ pub struct Session {
     /// The name of the folder of the last run.
     folder: Option<String>,
     fails_on: Vec<String>,
+    known: Known,
 }
 
 impl Session {
@@ -219,13 +240,50 @@ impl Session {
             worker,
             folder: None,
             fails_on: Vec::new(),
+            known: Known::default(),
         }
     }
 
-    /// Tells what makes a run fail in this project, as `JobEnd::fails_on` of another session has
-    /// it. A session remembers it from its own runs.
-    pub fn know(&mut self, fails_on: &[String]) {
-        self.fails_on = fails_on.to_vec();
+    /// Takes over what a run of another session, without a mutant, has told: which tests there
+    /// are, what they need, how long they take, and what makes a run fail in this project. A
+    /// session remembers this from its own runs.
+    pub fn know(&mut self, end: &JobEnd) {
+        self.fails_on.clone_from(&end.fails_on);
+        self.known.learn(end);
+    }
+
+    /// Whether one run can take all these methods, with what they need.
+    pub fn fits(&self, methods: &[String]) -> bool {
+        let job = Job {
+            methods: Some(methods.to_vec()),
+            ..Job::default()
+        };
+        // Without the answer `run` tells what is wrong.
+        let chosen = self.known.choose(&job);
+        chosen.map_or(true, |chosen| {
+            filter(chosen.methods.as_deref().unwrap_or(methods)).len() <= LONGEST_FILTER
+        })
+    }
+
+    /// How long `job` took without a mutant, in milliseconds. That is with everything around the
+    /// tests: what they need, the fixtures of their classes, the bootstrap and loading all files.
+    /// The limit of a run has to be built from this and not from the tests alone.
+    pub fn millis(&self, job: &Job) -> Result<u64, String> {
+        self.known.millis(&self.whole(job))
+    }
+
+    /// The same job, with files as `TestResult::file` has them.
+    fn whole(&self, job: &Job) -> Job {
+        let files = job.files.iter().map(|file| {
+            let path = self.original_root.join(file);
+            let real = path.canonicalize().ok();
+            let real = real.filter(|real| real.starts_with(&self.original));
+            real.unwrap_or(path)
+        });
+        Job {
+            files: files.collect(),
+            ..job.clone()
+        }
     }
 
     /// Runs the tests of `job`. When that takes longer than `limit`, or `stop` is cancelled, or
@@ -244,6 +302,7 @@ impl Session {
         stop: CancellationToken,
         started: impl FnOnce(libc::pid_t),
     ) -> JobEnd {
+        let began = Instant::now();
         let (mut phpunit, folder) = match self.start(job) {
             Ok(started) => started,
             Err(reason) => return JobEnd::of(End::Failed { reason }),
@@ -271,7 +330,30 @@ impl Session {
                 reason: still_running(&left),
             }
         };
-        self.job_end(end, events, output, starved)
+        let mut end = self.job_end(end, events, output, starved);
+        let elapsed = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        end.startup_millis = elapsed.saturating_sub(time_of_tests(&end.tests));
+        end.not_run = self.not_run(job, &end.tests);
+        if job.mutant.is_none() && matches!(end.end, End::Finished { .. }) {
+            self.known.learn(&end);
+        }
+        end
+    }
+
+    fn not_run(&self, job: &Job, tests: &[TestResult]) -> Vec<String> {
+        let mut ran: BTreeSet<&str> = BTreeSet::new();
+        let mut missing: BTreeSet<&str> = BTreeSet::new();
+        for test in tests {
+            let name = test.method.as_deref().unwrap_or(&test.id);
+            if !test.blocked {
+                ran.insert(name);
+            } else if !self.known.is_blocked(name) {
+                missing.insert(name);
+            }
+        }
+        let asked = job.methods.iter().flatten().map(String::as_str);
+        missing.extend(asked.filter(|name| !ran.contains(name)));
+        missing.into_iter().map(String::from).collect()
     }
 
     fn start(&mut self, job: &Job) -> Result<(Phpunit, PathBuf), String> {
@@ -332,10 +414,11 @@ impl Session {
         if job.stop_on_defect {
             arguments.extend(stops(&self.fails_on).map(OsString::from));
         }
-        if let Some(methods) = &job.methods {
-            if methods.is_empty() {
-                return Err("There is no test to run".to_string());
-            }
+        if job.methods.as_ref().is_some_and(Vec::is_empty) {
+            return Err("There is no test to run".to_string());
+        }
+        let chosen = self.known.choose(&self.whole(job))?;
+        if let Some(methods) = &chosen.methods {
             let filter = filter(methods);
             if filter.len() > LONGEST_FILTER {
                 return Err(format!(
@@ -345,7 +428,7 @@ impl Session {
             }
             arguments.extend(["--filter".into(), filter.into()]);
         }
-        arguments.extend(job.files.iter().map(|file| self.in_copy(file).into()));
+        arguments.extend(chosen.files.iter().map(|file| self.in_copy(file).into()));
         Ok(arguments)
     }
 
@@ -395,6 +478,14 @@ impl Session {
             ..JobEnd::of(end)
         }
     }
+}
+
+/// With what their classes took.
+fn time_of_tests(tests: &[TestResult]) -> u64 {
+    let classes: BTreeMap<&str, u64> = (tests.iter())
+        .filter_map(|test| Some((class_of(test.method.as_deref()?), test.class_millis)))
+        .collect();
+    tests.iter().map(|test| test.millis).sum::<u64>() + classes.values().sum::<u64>()
 }
 
 /// What ended the wait for PHPUnit.

@@ -105,12 +105,20 @@ final class ChaosExtension implements Extension, Tracer
 
     private int $began = 0;
 
+    /** When the class started whose tests run, and how long these took, in nanoseconds. */
+    private int $classBegan = 0;
+
+    private int $inTests = 0;
+
     /** When PHPUnit started a process for the next test. It tells of that test afterwards. */
     private ?int $childBegan = null;
 
     private bool $passed = true;
 
     private bool $skipped = false;
+
+    /** The test never runs, because one that it needs has not passed. */
+    private bool $blocked = false;
 
     /** @var array<string, true> */
     private array $issues = [];
@@ -162,11 +170,7 @@ final class ChaosExtension implements Extension, Tracer
     private function executionFinished(TestRunner\ExecutionFinished $event): void
     {
         $this->close();
-        // This file is in the folder beside the copy of the project.
-        $own = dirname(__DIR__) . '/';
-        $isOutside = static fn (string $file): bool => !str_starts_with($file, $own);
-        $outside = array_values(array_filter(get_included_files(), $isOutside));
-        ChaosRuntime::event(['event' => 'outside', 'files' => $outside]);
+        ChaosRuntime::outside('outside');
     }
 
     private function applicationFinished(PHPUnit\Event\Application\Finished $event): void
@@ -176,6 +180,7 @@ final class ChaosExtension implements Extension, Tracer
 
     private function childStarted(TestRunner\ChildProcessStarted $event): void
     {
+        ChaosRuntime::event(['event' => 'process']);
         // For a test of a class nothing was told yet, so what is open is one before it.
         if ($this->test === null || str_contains($this->test, '::')) {
             $this->close();
@@ -195,6 +200,8 @@ final class ChaosExtension implements Extension, Tracer
     {
         if ($event->testSuite()->isForTestClass()) {
             $this->close();
+            $this->classBegan = hrtime(true);
+            $this->inTests = 0;
             ChaosRuntime::event(['event' => 'class', 'name' => $event->testSuite()->name()]);
             ChaosRuntime::turn();
         }
@@ -212,7 +219,8 @@ final class ChaosExtension implements Extension, Tracer
     {
         if ($event->testSuite()->isForTestClass()) {
             $this->close();
-            ChaosRuntime::event(['event' => 'class_end']);
+            $millis = intdiv(hrtime(true) - $this->classBegan - $this->inTests, 1_000_000);
+            ChaosRuntime::event(['event' => 'class_end', 'millis' => $millis]);
             ChaosRuntime::turn();
         }
     }
@@ -250,7 +258,10 @@ final class ChaosExtension implements Extension, Tracer
 
     private function testSkipped(Tests\Skipped $event): void
     {
+        // A test that skips itself has started, and one that waits for another never does.
+        $waits = $this->test !== self::id($event->test()) && self::needs($event->test()) !== [];
         $this->skippedWith($event->test(), 'skipped', $event->message());
+        $this->blocked = $waits;
     }
 
     private function testIncomplete(Tests\MarkedIncomplete $event): void
@@ -314,6 +325,23 @@ final class ChaosExtension implements Extension, Tracer
         return substr($test->id(), 0, strlen($test->id()) - strlen($end));
     }
 
+    /**
+     * The tests that this one names in `#[Depends]` or an attribute like it. `A::class` stands for
+     * all tests of a class.
+     *
+     * @return list<string>
+     */
+    private static function needs(Test $test): array
+    {
+        $needs = [];
+        foreach ($test instanceof TestMethod ? $test->metadata()->isDepends() : [] as $need) {
+            $name = $need->isDependsOnClass() ? 'class' : $need->methodName();
+            $needs[] = "{$need->className()}::{$name}";
+        }
+
+        return $needs;
+    }
+
     private function open(Test $test): void
     {
         $id = self::id($test);
@@ -326,11 +354,16 @@ final class ChaosExtension implements Extension, Tracer
         $this->childBegan = null;
         $this->passed = true;
         $this->skipped = false;
+        $this->blocked = false;
         $this->issues = [];
         $this->message = '';
         $told = ['event' => 'test', 'id' => $this->test, 'file' => $test->file()];
         if ($test instanceof TestMethod) {
-            $told['method'] = "{$test->className()}::{$test->methodName()}";
+            $method = "{$test->className()}::{$test->methodName()}";
+            $told['depends'] = self::needs($test);
+            // JSON cannot have another name, and a changed one would choose no test at all.
+            $isText = json_encode([$method, $told['depends']]) !== false;
+            $told['method'] = $isText ? $method : null;
             // A method can come from a class in another file, and PHPUnit wants that of the test.
             if (class_exists($test->className(), false)) {
                 $told['file'] = (string) (new ReflectionClass($test->className()))->getFileName();
@@ -346,13 +379,16 @@ final class ChaosExtension implements Extension, Tracer
             return;
         }
         $this->test = null;
+        $took = hrtime(true) - $this->began;
+        $this->inTests += $took;
         ChaosRuntime::event([
             'event' => 'test_end',
             'passed' => $this->passed,
             'skipped' => $this->skipped,
+            'blocked' => $this->blocked,
             'issues' => array_keys($this->issues),
             'message' => $this->message,
-            'millis' => intdiv(hrtime(true) - $this->began, 1_000_000),
+            'millis' => intdiv($took, 1_000_000),
         ]);
         ChaosRuntime::turn();
     }

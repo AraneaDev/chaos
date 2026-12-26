@@ -93,6 +93,15 @@ final class ChaosRuntime
         self::write((string) json_encode($event, $flags));
     }
 
+    /** Tells which files this process has loaded that are not in the copy of the project. */
+    public static function outside(string $event): void
+    {
+        // This file is in the folder beside that copy.
+        $own = dirname(__DIR__) . '/';
+        $isOutside = static fn (string $file): bool => !str_starts_with($file, $own);
+        self::event(['event' => $event, 'files' => array_values(array_filter(get_included_files(), $isOutside))]);
+    }
+
     /**
      * From here on everything counts as not reached yet, in every process of this run. Only for the
      * process of PHPUnit itself.
