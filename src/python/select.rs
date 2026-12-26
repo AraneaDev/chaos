@@ -20,7 +20,7 @@ use crate::config::Settings;
 use crate::project::{Project, SetupError};
 use crate::python::instrument::decode_source;
 use crate::python::parse::STACK_BYTES;
-use crate::select::{Found, par_map, read_bytes};
+use crate::select::{Found, Selection, par_map, read_bytes};
 use imports::{All, Known, Parsed, references};
 use pattern::fnmatch;
 use pytest_config::PytestSettings;
@@ -28,32 +28,6 @@ use resolve::Resolver;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tree::Tree;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Selection {
-    /// Absolute paths in the original project. Ring 0 is the closest, each ring holds the
-    /// test files that no earlier ring has, sorted by path. Empty rings are left out.
-    pub rings: Vec<Vec<PathBuf>>,
-    /// The `tests` setting was used, which gives one ring.
-    pub fixed: bool,
-    /// No test file seems to load the audited file, so the one ring holds every test file.
-    pub fallback: bool,
-    /// Test files under `root` that are in no ring, sorted by path: nothing seen shows that
-    /// they load the audited file, but a way of loading that is not followed could. Run
-    /// them last, and only for mutants that are still unreached. Empty after a fallback,
-    /// which has taken every test file already, and with the `tests` setting.
-    pub rest: Vec<PathBuf>,
-    /// Test files that the runner takes and Chaos cannot run. Only known for PHP.
-    pub unusable: Vec<PathBuf>,
-}
-
-impl Selection {
-    /// How many test files can load the audited file, over all rings. `rest` is not
-    /// counted: those are only test files that might.
-    pub fn total(&self) -> usize {
-        self.rings.iter().map(Vec::len).sum()
-    }
-}
 
 /// The test files for an audit. It is an error when the project has none at all: without any,
 /// "not reached" would say nothing about the tests.

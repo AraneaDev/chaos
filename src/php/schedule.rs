@@ -49,7 +49,6 @@ use crate::php::instrument::Instrumented;
 use crate::php::runner::Runner;
 use crate::php::session::End;
 use crate::project::Project;
-use crate::python::select::Selection;
 use crate::python::session::Signal;
 use crate::sandbox::Sandbox;
 use crate::schedule::bounds::{Bounds, Halt};
@@ -60,6 +59,7 @@ use crate::schedule::together::{
 };
 use crate::schedule::trial;
 use crate::schedule::{Failure, Progress, Results, Tally, reason, stopped_later_note};
+use crate::select::Selection;
 use first_run::{Seen, first_run, try_rest};
 use known::{Answer, Defect, Known, Said, Shown, Tests};
 use lane::{Lane, Ran, Source};
