@@ -41,6 +41,10 @@ fn typescript(source: &str) -> Vec<MutantKey> {
     keys_of(source, TypeScript)
 }
 
+fn php(source: &str) -> Vec<MutantKey> {
+    keys_of(&format!("<?php\n{source}"), Php)
+}
+
 /// The statements of the keys of one mutator, each once.
 fn statements(keys: &[MutantKey], mutator: Mutator) -> Vec<&str> {
     let of = keys.iter().filter(|key| key.mutator == mutator);
@@ -73,6 +77,16 @@ fn moving_a_function_keeps_its_keys() {
     let mut after = typescript(&moved);
     after.retain(|key| key.function == "total");
     assert_eq!(typescript(function), after);
+
+    let function =
+        "function total($price, $rate) {\n  if ($price > 1) { return $price * $rate; }\n}\n";
+    let moved = format!(
+        "{}function other($a) {{ return $a + 1; }}\n{function}",
+        "\n".repeat(10)
+    );
+    let mut after = php(&moved);
+    after.retain(|key| key.function == "total");
+    assert_eq!(php(function), after);
 }
 
 #[test]
@@ -114,6 +128,26 @@ fn reformatting_keeps_the_keys() {
     ] {
         assert_eq!(typescript(before), typescript(after), "{before}");
     }
+    for (before, after) in [
+        (
+            "$total=$price*( 1+$rate );  // net\n",
+            "$total = $price * ( # net\n  /* of one */\n  1 + $rate\n);\n",
+        ),
+        (
+            "$total=scale($price,1+$rate );\n",
+            "$total = scale(\n  $price, // net\n  1 + $rate,\n);\n",
+        ),
+        (
+            "$x = ['a'=>1,2=>[2,3],3=>fn($d)=>(int)$d.'a'];\n",
+            "$x = [\n  'a' => 1,\n  2 => [\n    2,\n    3,\n  ],\n  3 => fn($d) => (int) $d . 'a',\n];\n",
+        ),
+        (
+            "$x = match($a){1,2=>$b+1,default=>$c?->d()};\n",
+            "$x = match ($a) {\n  1, 2 => $b + 1, // two\n  default => $c?->d(),\n};\n",
+        ),
+    ] {
+        assert_eq!(php(before), php(after), "{before}");
+    }
 }
 
 #[test]
@@ -126,6 +160,11 @@ fn changing_the_statement_changes_the_keys() {
         &typescript("total = price * (1 + rate);\n"),
         &typescript("total = price * (1 + rate) + fee;\n"),
     );
+    none_in_both(
+        &php("$total = $price * (1 + $rate);\n"),
+        &php("$total = $price * (1 + $rate) + $fee;\n"),
+    );
+    none_in_both(&php("$a = $b + $c;\n"), &php("$d = $b + $c;\n"));
     // Also when what is changed itself stays the same.
     let same = |a: &MutantKey, b: &MutantKey| (&a.original, a.mutator) == (&b.original, b.mutator);
     let one = python("a = b + c\n");
@@ -202,6 +241,41 @@ fn changing_the_body_keeps_the_keys_of_the_header() {
         let other = typescript(&before.replace("BODY", "y = f(a + 1, '  // ');"));
         assert_eq!(one, header(other, statement), "{before}");
     }
+    for (before, statement) in [
+        ("if ($a > $b) { BODY } else { BODY }", "if($a>$b)"),
+        ("if ($c) d(); elseif ($a > $b) { BODY }", "elseif($a>$b)"),
+        ("if ($c) d(); else if ($a > $b) { BODY }", "if($a>$b)"),
+        (
+            "if ($a > $b): BODY elseif ($c): BODY else: BODY endif;",
+            "if($a>$b)",
+        ),
+        (
+            "if ($c): BODY elseif ($a > $b): BODY else: BODY endif;",
+            "elseif($a>$b)",
+        ),
+        ("while ($a > $b) { BODY }", "while($a>$b)"),
+        ("while ($a > $b): BODY endwhile;", "while($a>$b)"),
+        ("do { BODY } while ($a > $b);", "do while($a>$b)"),
+        (
+            "for ($i = 0; $i < $n; $i++) { BODY }",
+            "for($i=0;$i<$n;$i++)",
+        ),
+        ("foreach ($b + $c as $a) { BODY }", "foreach($b+$c as $a)"),
+        ("switch ($a + $b) { case 1: BODY }", "switch($a+$b)"),
+        ("switch ($a) { case $b + $c: BODY }", "case $b+$c"),
+        (
+            "$f = array_map(function ($a) use ($g) { BODY }, [$b + $c]);",
+            "$f=array_map(function($a)use($g),[$b+$c])",
+        ),
+        (
+            "$f = match ($a + 1) { 1 => g(function () { BODY }) };",
+            "$f=match($a+1)",
+        ),
+    ] {
+        let one = header(php(&before.replace("BODY", "$x = 1;")), statement);
+        let other = php(&before.replace("BODY", "$y = f($a + 1, '  // ');"));
+        assert_eq!(one, header(other, statement), "{before}");
+    }
 }
 
 #[test]
@@ -246,6 +320,15 @@ fn a_block_has_its_header_and_its_whole_body() {
         )),
         [pair("static", "{a();}"), pair("b=()=>", "{c();}")]
     );
+    assert_eq!(
+        block(php(
+            "function f($a) {\n  if ($a) { b(); } elseif ($c) { b(); } else { b(); }\n  try { c(); } finally { c(); }\n}"
+        )),
+        [pair(
+            "function f($a)",
+            "{if($a){b();}elseif($c){b();}else{b();}try{c();}finally{c();}}"
+        ),]
+    );
 }
 
 #[test]
@@ -262,6 +345,13 @@ fn the_innermost_statement_counts() {
         statements(&keys, Mutator::Arithmetic),
         ["b=a+1", "c=a=>a-1", "return a*2"]
     );
+    let keys = php(
+        "function f($a) { if ($a) $b = $a + 1; else $c = fn($a) => $a - 1; return match ($a) { 1 => $a / 2, default => $a * 2 }; }",
+    );
+    assert_eq!(
+        statements(&keys, Mutator::Arithmetic),
+        ["$b=$a+1", "$c=fn($a)=>$a-1", "1=>$a/2", "default=>$a*2"]
+    );
 }
 
 #[test]
@@ -269,6 +359,7 @@ fn the_same_statement_twice_gets_occurrence_1_and_2_of_2() {
     for keys in [
         python("def f():\n    a += 1\n    b()\n    a += 1\ndef g():\n    a += 1\n"),
         typescript("function f() { a += 1; b(); a += 1; }\nfunction g() { a += 1; }"),
+        php("function f() { $a += 1; b(); $a += 1; }\nfunction g() { $a += 1; }"),
     ] {
         let numbers = |function: &str| -> Vec<(u32, u32)> {
             let keys = keys.iter().filter(|key| key.function == function);
@@ -292,7 +383,7 @@ fn deleting_one_of_two_equal_statements_matches_neither() {
     let of = |keys: Vec<MutantKey>| -> Vec<MutantKey> {
         let keys = keys
             .into_iter()
-            .filter(|key| key.statement.starts_with("a+="));
+            .filter(|key| key.statement.trim_start_matches('$').starts_with("a+="));
         keys.collect()
     };
     for (before, after) in [
@@ -303,6 +394,10 @@ fn deleting_one_of_two_equal_statements_matches_neither() {
         (
             typescript("function f() { a += 1; b(); a += 1; }"),
             typescript("function f() { b(); a += 1; }"),
+        ),
+        (
+            php("function f() { $a += 1; b(); $a += 1; }"),
+            php("function f() { b(); $a += 1; }"),
         ),
     ] {
         let (before, after) = (of(before), of(after));
@@ -337,6 +432,18 @@ fn white_space_in_a_text_counts() {
     ] {
         none_in_both(&typescript(one), &typescript(other));
     }
+    for (one, other) in [
+        ("$a = f(\"a b\", 1);", "$a = f(\"ab\", 1);"),
+        ("$a = f('a // b', 1);", "$a = f('a', 1);"),
+        ("$a = f(\"$b ,)\", 1);", "$a = f(\"$b,)\", 1);"),
+        ("$a = f(\"{$b['c']} d\", 1);", "$a = f(\"{$b['c']}d\", 1);"),
+        (
+            "$a = f(<<<X\n  a b\n  X, 1);",
+            "$a = f(<<<X\n  ab\n  X, 1);",
+        ),
+    ] {
+        none_in_both(&php(one), &php(other));
+    }
     // Of what takes its place too.
     let replaced = |keys: Vec<MutantKey>, text: &str| {
         let has = keys.iter().any(|key| key.replacement.contains(text));
@@ -345,6 +452,8 @@ fn white_space_in_a_text_counts() {
     replaced(python("a = b + 'c  #  d'\n"), "b-'c  #  d'");
     replaced(typescript("a = b * 'c  //  d';"), "b/'c  //  d'");
     replaced(typescript("a = b * /c  ' d/g;"), "b//c  ' d/g");
+    replaced(php("$a = $b * f('c  #  d');"), "$b/f('c  #  d')");
+    replaced(php("$a = $b * f(\"c  $d\");"), "$b/f(\"c  $d\")");
 }
 
 #[test]
@@ -390,6 +499,102 @@ fn every_mutant_has_a_statement() {
         let empty = keys.iter().find(|key| key.statement.is_empty());
         assert!(empty.is_none(), "{source}: {empty:#?}");
     }
+}
+
+#[test]
+fn every_mutant_of_php_has_a_statement() {
+    for source in [
+        "<?php #[A(1)] final class A { #[B(2)] public int $a = 3; const C = 4; function f() { return $this->a + 5; } }",
+        "<?php namespace A; function f() { return 1 + 2; }",
+        "<?php namespace A { function f() { return 1 + 2; } }",
+        "<?php $a = new class($b + 1) { public function c() { return 1 + 2; } };",
+        "<?php enum A: int { case B = 1; public function c() { return $this->value + 2; } }",
+        "<?php class A { public int $p { get => $this->q + 1; set(int $v) { $this->q = $v + 2; } } private int $q = 0; }",
+        "<?php class A { function __construct(private int $a = 1) { b(); } }",
+        "<?php while (a()) { if (b()) continue; elseif (c()) break; else d(); }",
+        "<?php switch ($a) { case 1: default: b(2); }",
+        "<p><?= $a + 1 ?></p>\n<?php if ($a > 1): ?>\n<b>'</b>\n<?php endif ?>\n",
+        "<?php static fn() => throw new E(1 + 2);",
+        "<?php f(1 + 2); __halt_compiler(); it's { data",
+    ] {
+        let keys = keys_in(source, Php, Path::new("a.php"));
+        assert!(!keys.is_empty(), "{source}");
+        let empty = keys.iter().find(|key| key.statement.is_empty());
+        assert!(empty.is_none(), "{source}: {empty:#?}");
+    }
+}
+
+#[test]
+fn php_reads_the_same_when_only_the_layout_differs() {
+    let equal = [
+        ("$a=$b+$c;", "$a = $b  +  $c; // why\n"),
+        ("f($a,$b);", "f(\n  $a, // one\n  $b, # two\n);\n"),
+        ("$x=[$a,$b];", "$x = [\n  $a,\n  $b,\n];"),
+        ("[$a,,$b]=$c;", "[$a, , $b] = $c;"),
+        ("a(); b() ?>", "a(); b();"),
+        ("a() ?><?php b();", "a(); b();"),
+        ("if ($a) { b(); };", "if ($a) {\n  b();\n}"),
+        ("for (;;) a();", "for (; ; )\n  a();"),
+        ("for (;;);", "for (;;)\n  ;"),
+        ("$x = $a ? .5 : 1;", "$x = $a?.5:1;"),
+        ("$x = $a ?: 1;", "$x = $a ? : 1;"),
+        ("$x = (int)$a;", "$x = ( int ) $a;"),
+        ("$x = - -$a;", "$x = - - $a;"),
+        ("$x = $a . 'b';", "$x = $a.'b';"),
+        ("$x = \"a{$b}c\";", "$x =  \"a{$b}c\" ;"),
+        (
+            "class A { public $a = 1; function b(): int { return 1; } }",
+            "class A\n{\n  public $a = 1;\n\n  function b(): int\n  {\n    return 1;\n  }\n}",
+        ),
+        ("use A\\{B, C};", "use A\\{\n  B,\n  C,\n};"),
+        // Brackets around the value of a statement.
+        ("$x = ($a + $b);", "$x = $a + $b;"),
+        ("$x = $y = ($a);", "$x = $y = $a;"),
+        ("$x = ($y = ($a));", "$x = $y = $a;"),
+        ("$x .= (\n  $a\n  . 'b'\n);", "$x .= $a . 'b';"),
+        (
+            "function f() { return ($a); }",
+            "function f() { return $a; }",
+        ),
+        ("throw (new A());", "throw new A();"),
+        ("f(fn($a) => ($b));", "f(fn($a) => $b);"),
+        (
+            "class A { const B = (1 + 2); }",
+            "class A { const B = 1 + 2; }",
+        ),
+        ("static $a = (1);", "static $a = 1;"),
+    ];
+    let other = [
+        ("$x = $a + +$b;", "$x = $a++; $b;"),
+        ("$x = - -$a;", "$x = --$a;"),
+        ("$x = $a < $b;", "$x = $a << $b;"),
+        ("$x = $a <=> $b;", "$x = $a <= $b;"),
+        ("$x = $a ?-> b;", "$x = $a -> b;"),
+        ("if ($a) { b(); } c();", "if ($a) { b(); c(); }"),
+        ("if ($a); b();", "if ($a) b();"),
+        ("while ($a); { b(); }", "while ($a) { b(); }"),
+        ("for (;$a;);", "for ($a;;);"),
+        ("[, $a] = $b;", "[$a] = $b;"),
+        ("$x = 'a  b';", "$x = 'a b';"),
+        ("$x = \"a $b\";", "$x = \"a$b\";"),
+        ("a(); ?> b <?php c();", "a(); ?> d <?php c();"),
+        ("$x = <<<X\n  a\n  X;", "$x = <<<X\n   a\n  X;"),
+        ("$x = <<<X\n  $a\n  X;", "$x = <<<'X'\n  $a\n  X;"),
+        ("$x = $a and $b;", "$x = ($a and $b);"),
+        ("$x = ($a + $b) * $c;", "$x = $a + $b * $c;"),
+        ("$x = $a * ($b + $c);", "$x = $a * $b + $c;"),
+        ("$x = ($a)->b;", "$x = $a->b;"),
+        ("$x = (fn() => $a)();", "$x = fn() => $a();"),
+        ("$x = new A;", "$x = newA;"),
+    ];
+    let php = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        let tagged = |text: &str| format!("<?php {text}");
+        pairs.iter().map(|(a, b)| (tagged(a), tagged(b))).collect()
+    };
+    let (equal, other) = (php(&equal), php(&other));
+    let equal: Vec<_> = equal.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let other: Vec<_> = other.iter().map(|(a, b)| (&**a, &**b)).collect();
+    check_pairs(Php, "a.php", &equal, &other);
 }
 
 #[test]
@@ -470,8 +675,7 @@ fn text_of(source: &str, language: Language, path: &str) -> String {
     let mut code = match language {
         Python => python::statements::read(source),
         TypeScript => typescript::statements::read(source, path),
-        // Its statements are not read yet.
-        Php => None,
+        Php => php::statements::read(source),
     }
     .unwrap_or_else(|| panic!("not valid: {source}"));
     sort(&mut code.pieces);

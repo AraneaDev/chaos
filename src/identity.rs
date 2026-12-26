@@ -3,9 +3,9 @@
 
 use crate::audit::AuditError;
 use crate::mutant::{Mutant, Mutator, Place, Span};
-use crate::project::{Language, SetupError};
+use crate::project::Language;
 use crate::stack::on_stack;
-use crate::{python, typescript};
+use crate::{php, python, typescript};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
@@ -55,8 +55,15 @@ pub fn keys(
             let pieces_of = &|code: &str| typescript::statements::pieces_of(code, path);
             Some(keys_in(source, &mut code, mutants, pieces_of))
         }),
-        // Only an audit, which there is none of yet, gives a change that can be known again.
-        Language::Php => return Err(SetupError::NoPhpAudit(path.to_path_buf()).into()),
+        Language::Php => on_stack(php::parse::STACK_BYTES, || {
+            let mut code = php::statements::read(source)?;
+            Some(keys_in(
+                source,
+                &mut code,
+                mutants,
+                &php::statements::pieces_of,
+            ))
+        }),
     };
     keys?.ok_or_else(|| AuditError::Internal("the file cannot be read again".to_string()))
 }
@@ -198,7 +205,7 @@ fn sort(pieces: &mut [Piece]) {
     });
 }
 
-/// The operators of both languages that begin with another one.
+/// The operators of the languages that begin with another one.
 const OPERATORS: [&str; 48] = [
     ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "//=", "=>",
     "++", "--", "**", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "<<", ">>", "//", "+=", "-=",
@@ -220,6 +227,62 @@ pub(crate) fn operator(code: &str) -> usize {
 
 pub(crate) fn is_word(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '$' | '\\')
+}
+
+/// Adds the tokens of the code that is not in `closed`.
+pub(crate) fn tokens(source: &str, mut closed: Vec<Span>, pieces: &mut Vec<Piece>) {
+    closed.sort_by_key(|span| span.start);
+    let end = Span {
+        start: source.len(),
+        end: source.len(),
+    };
+    let mut at = 0;
+    for closed in closed.into_iter().chain([end]) {
+        while at < closed.start {
+            let code = &source[at..closed.start];
+            let first = code.chars().next().unwrap_or_default();
+            let length = if is_word(first) {
+                code.find(|c| !is_word(c)).unwrap_or(code.len())
+            } else if first.is_whitespace() || first == '\u{feff}' {
+                at += first.len_utf8();
+                continue;
+            } else {
+                operator(code)
+            };
+            let span = Span {
+                start: at,
+                end: at + length,
+            };
+            let kind = Kind::Token;
+            pieces.push(Piece { span, kind });
+            at = span.end;
+        }
+        at = at.max(closed.end);
+    }
+}
+
+/// The pieces of some code that does not have to be valid on its own: with the first of `around`
+/// that makes it valid before and after it. When none does it has only tokens.
+pub(crate) fn pieces_in(
+    code: &str,
+    around: &[(&str, &str)],
+    read: &dyn Fn(&str) -> Option<Code>,
+) -> Vec<Piece> {
+    let read_in = |(before, after): &(&str, &str)| {
+        let mut pieces = read(&format!("{before}{code}{after}"))?.pieces;
+        let all = before.len()..before.len() + code.len();
+        pieces.retain(|piece| all.contains(&piece.span.start));
+        for piece in &mut pieces {
+            piece.span.start -= all.start;
+            piece.span.end -= all.start;
+        }
+        Some(pieces)
+    };
+    around.iter().find_map(read_in).unwrap_or_else(|| {
+        let mut pieces = Vec::new();
+        tokens(code, Vec::new(), &mut pieces);
+        pieces
+    })
 }
 
 /// `pieces_of` gives the pieces of a replacement, which can be no valid code.

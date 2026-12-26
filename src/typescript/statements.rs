@@ -2,7 +2,7 @@
 //! for the keys of mutants.
 
 use super::parse::parse;
-use crate::identity::{Code, Kind, Piece, Statement as Found, is_word, operator};
+use crate::identity::{Code, Kind, Piece, Statement as Found, pieces_in, tokens};
 use crate::mutant::Span;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
@@ -43,54 +43,8 @@ pub(crate) fn pieces_of(code: &str, path: &Path) -> Vec<Piece> {
     let is_plain = !code.contains(['"', '\'', '`', '/', '<', ';', '{', '\n'])
         // Brackets around the value of a statement say nothing.
         && !(code.contains('(') && ["=", "return", "throw"].iter().any(|of| code.contains(of)));
-    let read_in = |(before, after): &(&str, &str)| {
-        let mut pieces = read(&format!("{before}{code}{after}"), path)?.pieces;
-        let all = before.len()..before.len() + code.len();
-        pieces.retain(|piece| all.contains(&piece.span.start));
-        for piece in &mut pieces {
-            piece.span.start -= all.start;
-            piece.span.end -= all.start;
-        }
-        Some(pieces)
-    };
-    let read = (!is_plain).then(|| AROUND.iter().find_map(read_in));
-    read.flatten().unwrap_or_else(|| {
-        let mut pieces = Vec::new();
-        tokens(code, Vec::new(), &mut pieces);
-        pieces
-    })
-}
-
-/// Adds the tokens of the code that is not in `closed`.
-fn tokens(source: &str, mut closed: Vec<Span>, pieces: &mut Vec<Piece>) {
-    closed.sort_by_key(|span| span.start);
-    let end = Span {
-        start: source.len(),
-        end: source.len(),
-    };
-    let mut at = 0;
-    for closed in closed.into_iter().chain([end]) {
-        while at < closed.start {
-            let code = &source[at..closed.start];
-            let first = code.chars().next().unwrap_or_default();
-            let length = if is_word(first) {
-                code.find(|c| !is_word(c)).unwrap_or(code.len())
-            } else if first.is_whitespace() || first == '\u{feff}' {
-                at += first.len_utf8();
-                continue;
-            } else {
-                operator(code)
-            };
-            let span = Span {
-                start: at,
-                end: at + length,
-            };
-            let kind = Kind::Token;
-            pieces.push(Piece { span, kind });
-            at = span.end;
-        }
-        at = at.max(closed.end);
-    }
+    let around = if is_plain { &[][..] } else { &AROUND };
+    pieces_in(code, around, &|code| read(code, path))
 }
 
 fn span_of(range: Range) -> Span {
