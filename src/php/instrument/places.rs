@@ -49,6 +49,9 @@ pub(super) struct Places {
     pub arguments: HashSet<Span>,
     /// Every `assert` with its condition alone, in the order of the source.
     pub asserts: Vec<Span>,
+    /// What runs when it is called and not when the file is loaded, and every class. Not those in
+    /// another one, in the order of the source.
+    functions: Vec<Span>,
     pub tables: Vec<Table>,
     /// By where the arrow starts.
     pub null_safe: HashMap<usize, NullSafe>,
@@ -69,6 +72,18 @@ impl Places {
         let next = self.asserts.partition_point(|a| a.start <= span.start);
         let around = *self.asserts.get(next.checked_sub(1)?)?;
         (span.end <= around.end && span != around).then_some(around)
+    }
+
+    pub(super) fn is_in_function(&self, span: Span) -> bool {
+        let next = self.functions.partition_point(|f| f.start <= span.start);
+        let before = next.checked_sub(1).map(|at| self.functions[at]);
+        before.is_some_and(|function| span.end <= function.end)
+    }
+
+    fn function(&mut self, span: Span) {
+        if !self.is_in_function(span) {
+            self.functions.push(span);
+        }
     }
 
     fn argument(&mut self, value: &Expression<'_>) {
@@ -160,6 +175,38 @@ fn opening(program: &Program<'_>) -> Option<Opening> {
 }
 
 impl<'ast, 'arena> MutWalker<'ast, 'arena, ()> for Places {
+    fn walk_in_function(&mut self, node: &'ast Function<'arena>, _: &mut ()) {
+        self.function(span_of(node));
+    }
+
+    fn walk_in_closure(&mut self, node: &'ast Closure<'arena>, _: &mut ()) {
+        self.function(span_of(node));
+    }
+
+    fn walk_in_arrow_function(&mut self, node: &'ast ArrowFunction<'arena>, _: &mut ()) {
+        self.function(span_of(node));
+    }
+
+    fn walk_in_class(&mut self, node: &'ast Class<'arena>, _: &mut ()) {
+        self.function(span_of(node));
+    }
+
+    fn walk_in_interface(&mut self, node: &'ast Interface<'arena>, _: &mut ()) {
+        self.function(span_of(node));
+    }
+
+    fn walk_in_trait(&mut self, node: &'ast Trait<'arena>, _: &mut ()) {
+        self.function(span_of(node));
+    }
+
+    fn walk_in_enum(&mut self, node: &'ast Enum<'arena>, _: &mut ()) {
+        self.function(span_of(node));
+    }
+
+    fn walk_in_anonymous_class(&mut self, node: &'ast AnonymousClass<'arena>, _: &mut ()) {
+        self.function(span_of(node));
+    }
+
     fn walk_in_for(&mut self, node: &'ast For<'arena>, _: &mut ()) {
         if node.conditions.is_empty() {
             let header = Span {

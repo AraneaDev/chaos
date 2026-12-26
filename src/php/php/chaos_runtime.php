@@ -17,6 +17,9 @@ final class ChaosRuntime
     /** How deep to look for the line that loads a file. A test can call itself without end. */
     private const int DEEPEST = 200;
 
+    /** What a trace calls the line that loads a file. */
+    private const array LOADS = ['include', 'include_once', 'require', 'require_once'];
+
     private function __construct()
     {
     }
@@ -62,7 +65,7 @@ final class ChaosRuntime
                 $state->reached = [];
             }
         }
-        if (!($state->reached[$id] ?? false)) {
+        if (!($state->reached[$id] ?? false) && !(isset($state->reached[$id]) && isset($state->outside[$id]))) {
             self::note($id);
         }
 
@@ -75,11 +78,17 @@ final class ChaosRuntime
         return $id === self::state()->active;
     }
 
-    /** The audited file says that it runs. The token tells its copies apart. */
-    public static function loaded(string $token): void
+    /**
+     * The audited file says that it runs. The token tells its copies apart. The mutants in
+     * `$outside` are not in a function.
+     *
+     * @param list<int> $outside
+     */
+    public static function loaded(string $token, array $outside = []): void
     {
         $state = self::state();
         $state->loads = true;
+        $state->outside += array_flip($outside);
         if (!isset($state->loaded[$token])) {
             $state->loaded[$token] = true;
             self::event(['event' => 'loaded', 'token' => $token]);
@@ -205,6 +214,11 @@ final class ChaosRuntime
             'own' => 0,
             // The audited file was loaded, in PHPUnit's own process since the last turn.
             'loads' => false,
+            // The mutants that only the loading can reach, as keys. Once is enough for those: there
+            // can be a loop around them.
+            'outside' => [],
+            // How many calls deep the line was that loaded it, the last time that was looked up.
+            'depth' => 0,
             // The environment does not say which run this belongs to.
             'lost' => false,
         ];
@@ -234,13 +248,19 @@ final class ChaosRuntime
      */
     private static function isLoading(): bool
     {
-        $calls = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, self::DEEPEST);
-        // This one, `note` and `on`, which the audited file has called.
-        $audited = $calls[2]['file'] ?? '';
-        foreach ($calls as $at => $call) {
-            $loads = in_array($call['function'], ['include', 'include_once', 'require', 'require_once'], true);
-            if ($loads && ($calls[$at - 1]['file'] ?? '') === $audited) {
-                return true;
+        $state = self::state();
+        // While a file is loaded a loop in it can ask this very often, and nothing tells when that
+        // is over. So it is looked up each time, first no deeper than where it was the last time.
+        foreach ([$state->depth, self::DEEPEST] as $limit) {
+            $calls = $limit > 0 ? debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, $limit) : [];
+            // This one, `note` and `on`, which the audited file has called.
+            $audited = $calls[2]['file'] ?? '';
+            for ($at = count($calls) - 1; $at > 2; $at--) {
+                if (in_array($calls[$at]['function'], self::LOADS, true) && ($calls[$at - 1]['file'] ?? '') === $audited) {
+                    $state->depth = $at + 1;
+
+                    return true;
+                }
             }
         }
 

@@ -18,8 +18,10 @@ const LOAD: &str = "require_once '/r.php';\\ChaosRuntime::loaded('tok');";
 fn body(source: &str) -> String {
     let made = made(&format!("<?php\n{source}"));
     assert_eq!(made.left_out, []);
-    let start = format!("<?php {LOAD}\n");
-    let body = made.source.strip_prefix(&start).unwrap();
+    let (start, body) = made.source.split_once('\n').unwrap();
+    // Without the list of what is outside of every function.
+    let open = LOAD.strip_suffix(");").unwrap();
+    assert!(start.starts_with(&format!("<?php {open}")), "{start}");
     body.replace("\\ChaosRuntime::", "@")
 }
 
@@ -203,6 +205,41 @@ fn the_helper_is_loaded_before_anything_runs() {
         let made = instrument(source, &none, "tok", Path::new("/r.php"));
         let after = source.strip_prefix(before).unwrap();
         assert_eq!(made.source, format!("{before}{text}{after}"));
+    }
+}
+
+#[test]
+fn the_helper_knows_what_only_the_loading_reaches() {
+    for (source, runs) in [
+        ("$a = $b + $c;", true),
+        (
+            "namespace A; foreach ($b as $c) { if ($c) { a($b + $c); } }",
+            true,
+        ),
+        ("$a = a(function () {}) + $c;", true),
+        ("function a($b, $c) { return $b + $c; }", false),
+        ("if ($a) { function a($b, $c) { return $b + $c; } }", false),
+        ("a(function ($b, $c) { return $b + $c; });", false),
+        ("a(fn ($b, $c) => $b + $c);", false),
+        ("a(function () { a(fn () => 1); return $b + $c; });", false),
+        ("class A { function a($b, $c) { return $b + $c; } }", false),
+        ("trait A { function a($b, $c) { return $b + $c; } }", false),
+        ("enum A { function a($b, $c) { return $b + $c; } }", false),
+        (
+            "a(new class { function a($b, $c) { return $b + $c; } });",
+            false,
+        ),
+    ] {
+        let source = format!("<?php {source}");
+        let mut found = found(&source);
+        found.mutants.retain(|m| m.replacement.ends_with(" - $c"));
+        let id = found.mutants[0].id;
+        let made = instrument(&source, &found, "tok", Path::new("/r.php")).source;
+        let loaded = match runs {
+            true => format!("\\ChaosRuntime::loaded('tok',[{id}]);"),
+            false => "\\ChaosRuntime::loaded('tok');".to_string(),
+        };
+        assert!(made.contains(&loaded), "{made}");
     }
 }
 

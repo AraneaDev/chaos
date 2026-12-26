@@ -84,10 +84,12 @@ fn instrument_in(
         }
     }
     leave_out_deep(&mut plans, &mut left_out);
+    let outside = mutants.iter().filter(|m| !places.is_in_function(m.span));
+    let outside: Vec<u32> = outside.map(|m| m.id).collect();
     left_out.sort_by_key(|l| l.id);
 
     let mut edits: Vec<Edit> = (places.opening.into_iter())
-        .map(|at| opening(at, token, runtime))
+        .map(|at| opening(at, token, &outside, runtime))
         .collect();
     edits.extend(edits_of(&plans, &places));
     edits.extend(on_the_same_line(source, &plans, &places));
@@ -98,11 +100,17 @@ fn instrument_in(
     })
 }
 
-/// Loads the helper before anything in the file runs.
-fn opening(at: Opening, token: &str, runtime: &Path) -> Edit {
+/// Loads the helper before anything in the file runs. The mutants `outside` of every function are
+/// reached only while the file is loaded.
+fn opening(at: Opening, token: &str, outside: &[u32], runtime: &Path) -> Edit {
     let runtime = php_text(runtime.as_os_str().as_encoded_bytes());
     let token = php_text(token.as_bytes());
-    let load = format!("require_once {runtime};\\ChaosRuntime::loaded({token});");
+    let outside: Vec<String> = outside.iter().map(u32::to_string).collect();
+    let outside = match outside.is_empty() {
+        true => String::new(),
+        false => format!(",[{}]", outside.join(",")),
+    };
+    let load = format!("require_once {runtime};\\ChaosRuntime::loaded({token}{outside});");
     let (at, text) = match at {
         Opening::Code(at) => (at, format!(" {load}")),
         Opening::Unended(at) => (at, format!(";{load}")),
