@@ -78,42 +78,68 @@ impl Did {
         self.skipped &= other.skipped;
     }
 
-    /// Whether `other` came as far as this one: it was not skipped, unless this one was, and it
-    /// reached the mutant itself if this one did.
-    fn is_matched_by(&self, other: &Did, mutant: u32) -> bool {
-        (self.skipped || !other.skipped)
-            && (!self.own.contains(&mutant) || other.own.contains(&mutant))
+    /// What `other`, the same test in a run with or without this mutant, did less than this one.
+    fn less_in(&self, other: &Did, mutant: u32) -> Less {
+        Less {
+            skipped: other.skipped && !self.skipped,
+            not_reached: self.own.contains(&mutant) && !other.own.contains(&mutant),
+            asserts_other: self.assertions.is_some() && self.assertions != other.assertions,
+        }
     }
 
-    fn asserts_like(&self, other: &Did) -> bool {
-        self.assertions.is_none() || self.assertions == other.assertions
-    }
-
-    /// Whether the test says as much about the mutant in the run `now` as it would have in this
-    /// one, which had no mutant. What it did less can be the work of the mutant itself, and that is
-    /// so when it does not in `without`: runs of the same tests as `now` without a mutant.
-    fn answer(&self, now: &Did, without: &[&Did], mutant: u32) -> Answer {
-        let is_same = |did: &Did| self.is_matched_by(did, mutant) && self.asserts_like(did);
-        if is_same(now) || without.iter().any(|did| is_same(did)) {
+    /// Whether the test says as much about the mutant in a run `with` it as it would have in this
+    /// one, which had no mutant. What it did less can be the work of the mutant itself. That is so
+    /// when it does the same less in two runs with it, and not in `without`: runs of the same tests
+    /// without a mutant.
+    fn answer(&self, with: &[&Did], without: &[&Did], mutant: u32) -> Answer {
+        let less = |did: &&Did| self.less_in(did, mutant);
+        let is_as_known = |did: &&Did| less(did) == Less::default();
+        if with.iter().any(is_as_known) {
             return Answer::Given;
         }
-        let others = || without.iter().copied().chain([now]);
-        if !others().all(|did| self.is_matched_by(did, mutant)) {
+        let Some(now) = with.first() else {
             return Answer::Missing;
+        };
+        if !without.iter().any(is_as_known) {
+            let is_only_number = |did: &&Did| {
+                let less = less(did);
+                !less.skipped && !less.not_reached
+            };
+            if !without.iter().chain(with).all(is_only_number) {
+                return Answer::Missing;
+            }
+            match without {
+                [one] if one.assertions != now.assertions => return Answer::Unclear,
+                // Even the same run makes another number each time, so these say nothing.
+                [one, other] if one.assertions != other.assertions => {}
+                _ => return Answer::Missing,
+            }
         }
-        match without {
-            [one] if one.assertions != now.assertions => Answer::Unclear,
-            // Even the same run makes another number each time, so these say nothing.
-            [one, other] if one.assertions != other.assertions => Answer::Given,
+        match with {
+            [_] => Answer::Once,
+            [_, again] if less(again) == less(now) => Answer::Given,
             _ => Answer::Missing,
         }
     }
+}
+
+/// What a test did less in one run than in another.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Less {
+    skipped: bool,
+    /// It did not reach the mutant itself.
+    not_reached: bool,
+    /// It made another number of assertions.
+    asserts_other: bool,
 }
 
 /// Whether tests tell that they do not notice a mutant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Answer {
     Given,
+    /// They did less with the mutant and not without it. That can be chance, so it counts when it
+    /// comes a second time.
+    Once,
     /// They made another number of assertions with the mutant, without it and in the first run. One
     /// more run without it tells whether that number is ever the same.
     Unclear,
@@ -153,13 +179,16 @@ pub struct Shown {
     tests: BTreeMap<Key, Vec<Did>>,
     /// The mutants that were reached in it, wherever that was.
     reached: BTreeSet<u32>,
+    /// Other workers were busy at the same time.
+    pub others_ran: bool,
 }
 
 impl Shown {
-    pub fn of(end: &JobEnd) -> Shown {
+    pub fn of(end: &JobEnd, others_ran: bool) -> Shown {
         let mut shown = Shown {
+            tests: BTreeMap::new(),
             reached: end.reached(),
-            ..Shown::default()
+            others_ran,
         };
         for test in &end.tests {
             let key = (test.method.clone(), test.file.clone());
@@ -265,13 +294,13 @@ impl Known {
         self.groups[number].name.as_ref()
     }
 
-    /// Whether the run `now` with this mutant, which PHPUnit has accepted, tells that a group does
-    /// not notice it. `without` has runs of the same tests without a mutant, two at most.
+    /// Whether the runs `with` this mutant, which PHPUnit has accepted, tell that a group does not
+    /// notice it. `without` has runs of the same tests without a mutant. Two of each at most.
     pub fn answer(
         &self,
         number: usize,
         mutant: u32,
-        now: &Shown,
+        with: &[Shown],
         without: &[Arc<Shown>],
     ) -> Answer {
         let group = &self.groups[number];
@@ -282,14 +311,14 @@ impl Known {
             let places = pairs(&group.tests, found)?;
             Some(places.into_iter().map(|at| found[at].clone()).collect())
         };
-        let Some(now) = find(now).filter(|_| now.reached.contains(&mutant)) else {
-            return Answer::Missing;
-        };
+        let with = with.iter().filter(|shown| shown.reached.contains(&mutant));
+        let with: Vec<Vec<Did>> = with.filter_map(find).collect();
         let without: Vec<Vec<Did>> = without.iter().filter_map(|shown| find(shown)).collect();
         let tests = group.tests.iter().enumerate();
         let answers = tests.map(|(at, did)| {
+            let with: Vec<&Did> = with.iter().map(|all| &all[at]).collect();
             let without: Vec<&Did> = without.iter().map(|all| &all[at]).collect();
-            did.answer(&now[at], &without, mutant)
+            did.answer(&with, &without, mutant)
         });
         answers.max().unwrap_or(Answer::Missing)
     }
@@ -765,14 +794,15 @@ mod tests {
         let run = |change: &dyn Fn(&mut Vec<TestResult>)| {
             let mut tests = tests.clone();
             change(&mut tests);
-            Arc::new(Shown::of(&end(tests, &[1])))
+            end(tests, &[1])
         };
-        let answer = |now: &Shown, without: &[&Arc<Shown>]| {
-            let without: Vec<Arc<Shown>> = without.iter().copied().cloned().collect();
-            known.answer(0, 1, now, &without)
+        let answer = |with: &[&JobEnd], without: &[&JobEnd]| {
+            let with: Vec<Shown> = with.iter().map(|end| Shown::of(end, false)).collect();
+            let without = without.iter().map(|end| Arc::new(Shown::of(end, false)));
+            known.answer(0, 1, &with, &without.collect::<Vec<_>>())
         };
         let same = run(&|_| {});
-        assert_eq!(answer(&same, &[]), Answer::Given);
+        assert_eq!(answer(&[&same], &[]), Answer::Given);
         let asserts = |count: u64| run(&|tests| tests[0].assertions = count);
         let ways = [
             run(&|tests| tests[1].skipped = true),
@@ -785,24 +815,33 @@ mod tests {
             asserts(0),
         ];
         for less in &ways {
-            assert_eq!(answer(less, &[]), Answer::Missing, "{less:?}");
-            assert_eq!(answer(less, &[less]), Answer::Missing, "{less:?}");
-            assert_eq!(answer(less, &[&same]), Answer::Given, "{less:?}");
+            assert_eq!(answer(&[less], &[]), Answer::Missing, "{less:?}");
+            assert_eq!(answer(&[less], &[less]), Answer::Missing, "{less:?}");
+            assert_eq!(answer(&[less], &[&same]), Answer::Once, "{less:?}");
+            assert_eq!(answer(&[less, less], &[&same]), Answer::Given, "{less:?}");
+            assert_eq!(answer(&[less, &same], &[&same]), Answer::Given, "{less:?}");
         }
+        // Each of the two tests has answered in one of the runs.
+        assert_eq!(answer(&[&ways[0], &ways[1]], &[&same]), Answer::Given);
+        // The same test did less in another way.
+        let skips = run(&|tests| tests[0].skipped = true);
+        assert_eq!(answer(&[&skips, &ways[1]], &[&same]), Answer::Missing);
         // Another number in each run.
         let (now, one, other) = (asserts(2), asserts(3), asserts(4));
-        assert_eq!(answer(&now, &[&one]), Answer::Unclear);
-        assert_eq!(answer(&now, &[&one, &other]), Answer::Given);
+        assert_eq!(answer(&[&now], &[&one]), Answer::Unclear);
+        assert_eq!(answer(&[&now], &[&one, &other]), Answer::Once);
+        assert_eq!(answer(&[&now, &other], &[&one, &other]), Answer::Given);
+        assert_eq!(answer(&[&now, &ways[1]], &[&one, &other]), Answer::Missing);
         // Fewer tests make another number, and the mutant one more.
-        assert_eq!(answer(&now, &[&one, &one]), Answer::Missing);
+        assert_eq!(answer(&[&now], &[&one, &one]), Answer::Missing);
         // The names of data sets are new, in the same order.
         let renamed = run(&|tests| {
             tests[0].id = "A::one#1".to_string();
             tests[1].id = "A::one#2".to_string();
         });
-        assert_eq!(answer(&renamed, &[]), Answer::Given);
-        let elsewhere = Shown::of(&end(vec![test("B::one", &[1], 1)], &[]));
-        assert_eq!(answer(&elsewhere, &[]), Answer::Missing);
+        assert_eq!(answer(&[&renamed], &[]), Answer::Given);
+        let elsewhere = end(vec![test("B::one", &[1], 1)], &[]);
+        assert_eq!(answer(&[&elsewhere], &[]), Answer::Missing);
     }
 
     #[test]
@@ -814,7 +853,8 @@ mod tests {
         let mut end = end(vec![blocked], &[1]);
         end.not_run = vec!["A::one".to_string()];
         assert_eq!(known.said(all, &end), Said::Clean);
-        assert_eq!(known.answer(0, 1, &Shown::of(&end), &[]), Answer::Missing);
+        let shown = Shown::of(&end, false);
+        assert_eq!(known.answer(0, 1, &[shown], &[]), Answer::Missing);
         end.tests.clear();
         assert_eq!(known.said(all, &end), Said::Open(reason::NO_RESULT));
     }

@@ -10,9 +10,11 @@
 //! - It has survived only when every test that has to run with it has given an answer, in a run that
 //!   PHPUnit accepts. Each data set is a test. In that run it was not skipped or incomplete, unless
 //!   it always is, it reached the mutant itself if it did so in the first run, and it made as many
-//!   assertions. A test that does less than that has answered too when it does the same as in the
-//!   first run once the mutant is off, beside the same tests: then the mutant is the reason. When
-//!   that run is not even like itself in the number of assertions, the number says nothing.
+//!   assertions. A test that does less than that has answered too when the mutant is the reason: it
+//!   does the same as in the first run once the mutant is off, beside the same tests, and does less
+//!   again once it is on. All of that counts only when nothing else runs, since a test can also skip
+//!   itself because of what another worker does. When the runs without the mutant are not even like
+//!   each other in the number of assertions, the number says nothing.
 //! - Tests without an answer run again beside others, with the mutant and without it: all of their
 //!   files together, each whole file, and only those of a file. When one of them still has no
 //!   answer, the mutant is not measured.
@@ -561,19 +563,29 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         let mut in_doubt = false;
         // Tests that fail alone without the mutant too.
         let mut dependent: BTreeSet<String> = BTreeSet::new();
+        // One with the tests in `left` that has a defect.
+        let mut had: Option<Box<Run>> = None;
         while let Some(tests) = left.take() {
-            let run = match self.run(lane, task, &tests).await? {
-                Ok(run) => run,
-                Err(unsure) => return Ok(Some(unsure)),
+            let run = match had.take() {
+                Some(run) => run,
+                None => match self.run(lane, task, &tests).await? {
+                    Ok(run) => Box::new(run),
+                    Err(reason) => return Ok(Some(Tested::Unsure(reason))),
+                },
             };
             let defect = match &run.said {
                 Said::Defect(defect) => defect.clone(),
                 Said::Clean => {
-                    let unsure = self.take_answers(lane, task, &tests, &run, alone, sum);
-                    if let Some(unsure) = unsure.await? {
-                        return Ok(Some(unsure));
+                    let taken = self.take_answers(lane, task, &tests, &run, alone, sum);
+                    match taken.await? {
+                        Taken::All => break,
+                        Taken::Unsure(reason) => return Ok(Some(Tested::Unsure(reason))),
+                        Taken::Defect(run) => {
+                            had = Some(run);
+                            left = Some(tests);
+                            continue;
+                        }
                     }
-                    break;
                 }
                 Said::Open(reason) => {
                     sum.why_not.get_or_insert(*reason);
@@ -591,7 +603,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             if suspects != tests || hangs_beside {
                 let alone = match self.run(lane, task, &suspects).await? {
                     Ok(run) => run,
-                    Err(unsure) => return Ok(Some(unsure)),
+                    Err(reason) => return Ok(Some(Tested::Unsure(reason))),
                 };
                 found = match alone.said {
                     Said::Defect(defect) => Some((defect, alone.reached)),
@@ -697,9 +709,12 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             match self.with_and_without(lane, task, &tests, alone).await? {
                 Together::Tested(tested) => return Ok(Some(tested)),
                 Together::Clean(run) => {
-                    let unsure = self.take_answers(lane, task, &tests, &run, alone, sum);
-                    if let Some(unsure) = unsure.await? {
-                        return Ok(Some(unsure));
+                    let taken = self.take_answers(lane, task, &tests, &run, alone, sum);
+                    match taken.await? {
+                        Taken::All => {}
+                        Taken::Unsure(reason) => return Ok(Some(Tested::Unsure(reason))),
+                        // They have just passed without the mutant.
+                        Taken::Defect(run) => return Ok(Some(run.noticed_by(&tests))),
                     }
                 }
                 Together::Open(reason) => {
@@ -713,9 +728,9 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
     }
 
     /// Takes the groups out of `Sum::open` that say by this run that they do not notice the mutant.
-    /// PHPUnit has accepted it. The same tests run without the mutant only when one of them did
-    /// something else than in the first run, to see whether that is the work of the mutant. `Some`
-    /// when nobody knows.
+    /// PHPUnit has accepted it. Only when one of them did something else than in the first run, the
+    /// same tests run without the mutant and once more with it, to see whether that is the work of
+    /// the mutant.
     async fn take_answers(
         &self,
         lane: &mut Lane<'a>,
@@ -724,43 +739,78 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         run: &Run,
         alone: bool,
         sum: &mut Sum,
-    ) -> Result<Option<Tested>, Halt> {
+    ) -> Result<Taken, Halt> {
         let id = task.id;
         sum.others_ran |= lane.others_ran;
         if run.ran.end.lost.contains(&id) {
             sum.why_not.get_or_insert(reason::LOST_PROCESS);
         }
         if !run.reached {
-            return Ok(None);
+            return Ok(Taken::All);
         }
         sum.reached = true;
-        let now = Shown::of(&run.ran.end);
+        let mut with = vec![Shown::of(&run.ran.end, lane.others_ran)];
+        let mut without: Vec<Arc<Shown>> = Vec::new();
+        // What is kept can be from when others ran, and an answer cannot rest on that.
+        let fresh = alone || !lane.others_ran;
         let mut left = self.known.numbers(tests);
         left.retain(|number| sum.open.contains(number));
         let before = left.clone();
-        let mut without: Vec<Arc<Shown>> = Vec::new();
         loop {
-            let answer = |&number: &usize| self.known.answer(number, id, &now, &without);
+            let answer = |&number: &usize| self.known.answer(number, id, &with, &without);
             left.retain(|number| answer(number) != Answer::Given);
-            let is_unclear = left.iter().any(|number| answer(number) == Answer::Unclear);
+            let is_any = |wanted| left.iter().any(|number| answer(number) == wanted);
             let more = match without.len() {
-                0 if !left.is_empty() => self.without(lane, tests, alone).await?,
-                1 if is_unclear => self.run_without(lane, tests).await?,
+                0 if !left.is_empty() => self.without(lane, tests, fresh).await?,
+                1 if is_any(Answer::Unclear) => self.run_without(lane, tests).await?,
+                _ if with.len() == 1 && is_any(Answer::Once) => {
+                    if with[0].others_ran || without.iter().any(|shown| shown.others_ran) {
+                        return Ok(Taken::Unsure(reason::DOES_LESS));
+                    }
+                    let run = match self.run(lane, task, tests).await? {
+                        Ok(run) => run,
+                        Err(reason) => return Ok(Taken::Unsure(reason)),
+                    };
+                    match run.said {
+                        Said::Defect(defect) if defect.is_hang && lane.others_ran => {
+                            return Ok(Taken::Unsure(reason::BUSY));
+                        }
+                        Said::Defect(_) => return Ok(Taken::Defect(Box::new(run))),
+                        Said::Nothing => return Ok(Taken::Unsure(reason::NO_JOB)),
+                        Said::Open(reason) => {
+                            sum.why_not.get_or_insert(reason);
+                            break;
+                        }
+                        Said::Clean if lane.others_ran => {
+                            return Ok(Taken::Unsure(reason::DOES_LESS));
+                        }
+                        Said::Clean => {}
+                    }
+                    if run.ran.end.lost.contains(&id) {
+                        sum.why_not.get_or_insert(reason::LOST_PROCESS);
+                    }
+                    if !run.reached {
+                        break;
+                    }
+                    with.push(Shown::of(&run.ran.end, false));
+                    continue;
+                }
                 _ => break,
             };
             match more {
-                Without::Pass(shown) => without.push(shown),
-                Without::Fail => break,
-                Without::Stopped(signal) => {
-                    return Ok(Some(Tested::Unsure(reason::stopped(signal))));
+                Without::Pass(shown) => {
+                    sum.others_ran |= shown.others_ran;
+                    without.push(shown);
                 }
+                Without::Fail => break,
+                Without::Stopped(signal) => return Ok(Taken::Unsure(reason::stopped(signal))),
             }
         }
         let answered: BTreeSet<usize> = before.difference(&left).copied().collect();
         sum.has_answer |= !answered.is_empty();
         sum.tests_run += self.known.count_of(&answered);
         sum.open.retain(|number| !answered.contains(number));
-        Ok(None)
+        Ok(Taken::All)
     }
 
     /// Tests that say something about the mutant only when they pass without it.
@@ -782,16 +832,11 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         for is_last in [false, true] {
             let run = match self.run(lane, task, tests).await? {
                 Ok(run) => run,
-                Err(unsure) => return Ok(Together::Tested(unsure)),
+                Err(reason) => return Ok(Together::Tested(Tested::Unsure(reason))),
             };
             return Ok(match &run.said {
                 Said::Defect(defect) if defect.is_hang && lane.others_ran && !is_last => continue,
-                Said::Defect(_) if !run.reached => {
-                    Together::Tested(Tested::Unsure(reason::OTHER_CAUSE))
-                }
-                Said::Defect(defect) => {
-                    Together::Tested(killed(defect, defect.is_hang, tests.clone()))
-                }
+                Said::Defect(_) => Together::Tested(run.noticed_by(tests)),
                 Said::Nothing => Together::Tested(Tested::Unsure(reason::NO_JOB)),
                 // The hang did not come back.
                 _ if is_last => Together::Tested(Tested::Unsure(reason::BUSY)),
@@ -808,10 +853,10 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         lane: &mut Lane<'a>,
         task: &Task,
         tests: &Tests,
-    ) -> Result<Result<Run, Tested>, Halt> {
+    ) -> Result<Result<Run, &'static str>, Halt> {
         let ran = (lane.run_known(tests, Some((task.id, &task.reruns_left)))).await?;
         if let Some(signal) = ran.stopped_by {
-            return Ok(Err(Tested::Unsure(reason::stopped(signal))));
+            return Ok(Err(reason::stopped(signal)));
         }
         let (ctx, end) = (self.work.ctx, &ran.end);
         let original = &ctx.project.file;
@@ -857,7 +902,9 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         let ran = lane.run_known(tests, None).await?;
         Ok(match ran.stopped_by {
             Some(signal) => Without::Stopped(signal),
-            None if ran.end.is_clean() => Without::Pass(Arc::new(Shown::of(&ran.end))),
+            None if ran.end.is_clean() => {
+                Without::Pass(Arc::new(Shown::of(&ran.end, lane.others_ran)))
+            }
             None => Without::Fail,
         })
     }
@@ -950,6 +997,26 @@ struct Run {
     said: Said,
     /// Whether the mutant was reached. When it was not, it is not the reason of a defect.
     reached: bool,
+}
+
+impl Run {
+    /// What it says when these tests pass without the mutant.
+    fn noticed_by(&self, tests: &Tests) -> Tested {
+        match &self.said {
+            Said::Defect(defect) if self.reached => killed(defect, defect.is_hang, tests.clone()),
+            _ => Tested::Unsure(reason::OTHER_CAUSE),
+        }
+    }
+}
+
+/// What came of looking for answers in a run that PHPUnit has accepted.
+enum Taken {
+    /// `Sum` has them.
+    All,
+    /// Nobody knows.
+    Unsure(&'static str),
+    /// The same tests ran again with the mutant, and now one of them has a defect.
+    Defect(Box<Run>),
 }
 
 /// Why a test has not answered.

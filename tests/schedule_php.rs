@@ -1001,6 +1001,81 @@ async fn a_hang_beside_other_workers_that_does_not_come_back_is_tried_again() {
     assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
 }
 
+/// Only the first run in which a test could notice something is not like the others, as when a
+/// server was busy for a moment. Nothing else runs.
+#[tokio::test]
+async fn what_a_test_does_less_only_once_is_not_the_work_of_the_mutant() {
+    let is_busy = "private static function isBusy(int $net): bool {
+        return $net !== 2 && !file_exists('OUTSIDE/once') && touch('OUTSIDE/once');
+    }";
+    let ways = [
+        "public function testB(): void {
+            $net = Price::net(3);
+            if (self::isBusy($net)) { self::markTestSkipped('busy'); }
+            self::assertSame(2, $net);
+        }",
+        "private static int $net = 2;
+        public function testB(): void { self::$net = Price::net(3); self::assertTrue(true); }
+        public function testC(): void {
+            if (self::isBusy(self::$net)) { self::assertTrue(true); return; }
+            self::assertSame(2, Price::net(3));
+        }",
+        "public function testB(): void {
+            $net = Price::net(3);
+            self::assertTrue(true);
+            if (self::isBusy($net)) { return; }
+            self::assertSame(2, $net);
+        }",
+        // Only beside the other test of its file.
+        "private static bool $ready = false;
+        public function testA(): void { self::$ready = true; self::assertTrue(true); }
+        public function testB(): void {
+            $net = Price::net(3);
+            if (!self::$ready) { self::markTestSkipped('not ready'); }
+            if (self::isBusy($net)) { self::markTestSkipped('busy'); }
+            self::assertSame(2, $net);
+        }",
+    ];
+    let mut letters = Vec::new();
+    for body in ways {
+        let body = format!("{is_busy}\n{body}");
+        let mut world = World::with(&body, &[]).await.on(&[NET]);
+        world.settings.workers = Some(1);
+        let results = world.audit().await;
+        assert!(world.base().join("once").exists(), "{body}");
+        letters.push(world.letters(&results, NET));
+    }
+    assert_eq!(letters, ["K"; 4]);
+}
+
+/// Two lanes start with a mutant at the same time. The first test to have the lock keeps it until
+/// the other one has skipped itself. A test that sees nothing wrong waits for the lock, so the skip
+/// comes only in a run with a mutant.
+#[tokio::test]
+async fn a_skip_because_another_worker_has_the_lock_is_not_the_work_of_the_mutant() {
+    let body = "public function testBoth(): void {
+        $seen = [Price::total(1, 2), Price::net(3)];
+        $isWrong = $seen !== [3, 2];
+        $lock = fopen('OUTSIDE/lock', 'c');
+        if (!flock($lock, $isWrong ? LOCK_EX | LOCK_NB : LOCK_EX)) {
+            touch('OUTSIDE/skipped');
+            self::markTestSkipped('in use');
+        }
+        for ($i = 0; $isWrong && $i < 1000 && !file_exists('OUTSIDE/skipped'); $i++) {
+            usleep(10000);
+            clearstatcache();
+        }
+        self::assertSame([3, 2], $seen);
+    }";
+    let mut world = World::with(body, &[]).await.on(&[TOTAL, NET]);
+    world.settings.workers = Some(2);
+    let results = world.audit().await;
+    assert_eq!(results.workers, 2);
+    assert!(world.base().join("skipped").exists());
+    assert_eq!(world.letters(&results, TOTAL), "K", "{results:#?}");
+    assert_eq!(world.letters(&results, NET), "K", "{results:#?}");
+}
+
 // Who is at fault.
 
 #[tokio::test]
