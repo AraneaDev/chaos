@@ -13,6 +13,7 @@ use crate::schedule::trial::limit;
 use crate::schedule::{Failure, Progress, Tally, reason};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// How many tests may fail with a change without a proof, before nothing is said about it.
@@ -83,7 +84,8 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
         }
     }
 
-    /// Judges these changes, and has the last looks at those that survive.
+    /// Judges these changes, and has the last looks at those that survive. The last looks are left
+    /// out when the copy has changed and is not put back.
     pub async fn judge(
         &self,
         lanes: &mut [Lane<'a>],
@@ -93,6 +95,10 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
         let mut left = Left::default();
         self.work.bounds.keep_free(Duration::ZERO);
         self.judge_all(lanes, ids).await?;
+        let puts_back = self.work.puts_back.load(Ordering::Relaxed);
+        if !puts_back && self.work.has_changed().await? {
+            return Ok(left);
+        }
         self.look_again(lanes, &mut left).await?;
         self.withdraw(&mut lanes[0]).await?;
         if has_statics {

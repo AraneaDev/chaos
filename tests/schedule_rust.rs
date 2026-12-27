@@ -433,6 +433,47 @@ async fn a_hang_beside_others_is_tried_alone() {
 }
 
 #[tokio::test]
+async fn tests_that_write_in_the_project() {
+    let tests = "
+    fn write() {
+        use std::io::Write;
+        let file = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/data.txt\");
+        let mut open = std::fs::File::options().append(true).open(file).unwrap();
+        open.write_all(b\"more\\n\").unwrap();
+        assert!(std::fs::read_to_string(file).unwrap().lines().count() <= 2);
+    }
+    #[test] fn a() { write(); assert_eq!(add(1, 2), 3); }
+    #[test] fn b() { write(); times(4, 2); }
+    #[test] fn c() { write(); }";
+    let code = lib(&format!("{ADD}\n{TIMES}"), tests);
+    let mut world = World::new(&[("src/lib.rs", &code), ("data.txt", "one\n")])
+        .await
+        .workers(3);
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    audit.is_killed_by(MINUS, "tests::a");
+    audit.has_survived(DIVIDED);
+    assert_eq!(audit.results.workers, 1);
+    let why = audit.results.one_worker_reason.unwrap();
+    assert!(why.contains("change files in the project"), "{why}");
+    assert_eq!(audit.results.unreliable_tests, Vec::<String>::new());
+}
+
+/// The first run says nothing about this.
+#[tokio::test]
+async fn a_change_that_makes_the_tests_write_in_the_project() {
+    let tests = "
+    const FILE: &str = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/made\");
+    #[test] fn a() { if add(1, 2) != 3 { std::fs::write(FILE, \"\").unwrap(); } }
+    #[test] fn b() { if times(4, 2) != 8 { assert!(!std::fs::exists(FILE).unwrap()); } }";
+    let mut world = World::with(&format!("{ADD}\n{TIMES}"), tests)
+        .await
+        .workers(2);
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    audit.has_survived(MINUS);
+    audit.has_survived(DIVIDED);
+}
+
+#[tokio::test]
 async fn a_test_that_runs_cargo() {
     let test = "
 #[test]

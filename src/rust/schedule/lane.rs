@@ -162,6 +162,7 @@ impl<'a> Lane<'a> {
     }
 
     async fn run_once(&mut self, job: &Job<'_>, limit: Duration) -> Result<(JobEnd, bool), Halt> {
+        self.work.before_a_run().await.map_err(Halt::Failed)?;
         let session = &mut self.session;
         let run = (self.work.bounds)
             .limited(NO_LIMIT, None, async |token, slot| {

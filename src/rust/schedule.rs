@@ -18,6 +18,8 @@
 //!   tests, because a test can see what another has left behind.
 //! - A process that was not told which change is on writes down what it reaches. Such a change is not
 //!   measured, unless a test noticed it.
+//! - All lanes use one copy of the project. When the tests change it there is one lane, and the copy
+//!   is put back before each run.
 
 mod first_run;
 mod judge;
@@ -45,6 +47,7 @@ use judge::Judge;
 use lane::Lane;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -90,6 +93,8 @@ struct Work<'a> {
     stops: Mutex<Vec<(Signal, usize)>>,
     /// What processes reached that were not told which change is on.
     lost: Mutex<BTreeSet<u32>>,
+    /// The copy is put back before each run. Then there is only one lane.
+    puts_back: AtomicBool,
 }
 
 impl Work<'_> {
@@ -136,6 +141,22 @@ impl Work<'_> {
             text: format!("Chaos could not look at its copy of the project: {error}"),
         })?;
         Ok(done?)
+    }
+
+    async fn has_changed(&self) -> Result<bool, Failure> {
+        Ok(self.copy(CopyStates::changed).await?.is_some())
+    }
+
+    async fn before_a_run(&self) -> Result<(), Failure> {
+        if self.puts_back.load(Ordering::Relaxed) {
+            self.copy(CopyStates::put_back_loaded).await?;
+        }
+        Ok(())
+    }
+
+    async fn put_back_from_now_on(&self) -> Result<(), Failure> {
+        self.puts_back.store(true, Ordering::Relaxed);
+        self.copy(CopyStates::put_back_loaded).await
     }
 
     /// Builds the file of the project, beside the programs with the changes.
@@ -200,6 +221,7 @@ pub async fn test_mutants(
         changed: OnceLock::new(),
         stops: Mutex::default(),
         lost: Mutex::default(),
+        puts_back: AtomicBool::new(false),
     };
     let tally = Mutex::new(Tally::new(ctx.mutants.len(), progress));
     let results = {
@@ -299,8 +321,8 @@ async fn audit<'a, P: Fn(Progress)>(
         let peak = work.bounds.watch.peak().max(USUAL_PEAK);
         lanes.truncate(worker_count(&before, peak, ctx.settings));
     }
-    let one_lane = seen.one_lane;
-    let workers = lanes.len();
+    let mut one_lane = seen.one_lane;
+    let mut workers = lanes.len();
     let reached = seen.reached();
     for &id in open.difference(&reached) {
         set(
@@ -313,8 +335,18 @@ async fn audit<'a, P: Fn(Progress)>(
     }
     let ids: Vec<u32> = open.intersection(&reached).copied().collect();
     let has_statics = built.instrumented.has_statics;
-    let round = Judge::new(work, &seen, tally);
-    let left = round.judge(&mut lanes, ids, has_statics).await?;
+    let mut round = Judge::new(work, &seen, tally);
+    let mut left = round.judge(&mut lanes, ids.clone(), has_statics).await?;
+    if !work.puts_back.load(Ordering::Relaxed) && work.has_changed().await? {
+        // A test only does this with a change on, and any other can have seen it. That can also be
+        // why a test failed, so nothing that was found so far counts.
+        work.put_back_from_now_on().await?;
+        lanes.truncate(1);
+        one_lane = Some(first_run::TESTS_WRITE);
+        workers = 1;
+        round = Judge::new(work, &seen, tally);
+        left = round.judge(&mut lanes, ids, has_statics).await?;
+    }
     tally.lock().unwrap().settle_all();
     say_less(work, &seen, &round);
     rust.changes = began.elapsed();
