@@ -22,6 +22,7 @@
 mod errors;
 mod folder;
 mod names;
+mod proof;
 mod rounds;
 mod wrapper;
 
@@ -37,7 +38,7 @@ use errors::Fault;
 pub use folder::BuildFolder;
 pub(crate) use folder::{BUILDS_DIR, remove_left_behind};
 use names::ConstNames;
-use rounds::{MOST_ROUNDS, Next, Search};
+use rounds::{Known, MOST_ROUNDS, Next, Search};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -52,7 +53,7 @@ use wrapper::{Cargo, Holds, Round, cannot_prepare};
 /// There are two more, of `instrument`, for what a constant uses and for a place where the switch
 /// can be what does not compile.
 pub const DOES_NOT_COMPILE: &str = "it does not compile";
-/// Alone it does.
+/// It has failed with others in, and nothing has shown that it also fails without them.
 pub const NOT_WITH_OTHERS: &str = "it does not compile together with another change";
 /// There was no round or no time left to try it alone.
 pub const NOT_TRIED: &str = "not tried: the build failed with it and others together";
@@ -143,7 +144,7 @@ fn halt_text(halt: &Halt) -> String {
 
 /// Builds the changes of the file into the project, round after round until all that is left
 /// compiles, and leaves the changed file in the copy. Takes at most half of the time limit, and
-/// looks for more changes that can stay only in the first half of that.
+/// looks for more changes that can stay for half of that, from the end of the first round on.
 pub async fn build(ctx: &BuildContext<'_>) -> Result<Built, BuildError> {
     let began = Instant::now();
     let time = ctx.settings.time_limit / 2;
@@ -154,14 +155,20 @@ pub async fn build(ctx: &BuildContext<'_>) -> Result<Built, BuildError> {
     let mut written = write(ctx, &input, &Without::default()).await?;
     // The first one has taken nothing out, so what it leaves out is no matter of the build.
     let without_switch = ids(&written.left_out);
-    let mut search = new_search(ctx, &input, &written).await?;
+    let mut search = new_search(&input, &written).await?;
+    let mut first_end = None;
     let mut round = loop {
         put(ctx, &written.source)?;
         let round_began = Instant::now();
         let round = cargo.build().await?;
-        // A round that is stopped ends all, so there has to be room for the next ones.
-        let has_time =
-            began.elapsed() < time / 2 && began.elapsed() + 3 * round_began.elapsed() < time;
+        let first_end = *first_end.get_or_insert_with(Instant::now);
+        let has_time = may_try(
+            time,
+            began.elapsed(),
+            first_end.elapsed(),
+            // The first one also builds the dependencies, so it says nothing of the next ones.
+            (search.rounds() > 0).then(|| round_began.elapsed()),
+        );
         let faults = (!round.is_built).then(|| faults(&cargo, &round));
         match search.after(faults.as_ref(), &written, has_time) {
             Next::Build => written = write(ctx, &input, &search.without()).await?,
@@ -208,18 +215,32 @@ pub async fn build(ctx: &BuildContext<'_>) -> Result<Built, BuildError> {
     })
 }
 
+/// Whether more can be tried in the `time` for the whole build, of which `spent` is over, and
+/// `searched` since the first round. A round that is stopped ends all, so when it is known how long
+/// the last one took there has to be room for the next ones.
+fn may_try(time: Duration, spent: Duration, searched: Duration, last: Option<Duration>) -> bool {
+    searched < time / 2 && spent + 3 * last.unwrap_or_default() < time
+}
+
 async fn new_search(
-    ctx: &BuildContext<'_>,
     input: &Arc<(String, Found)>,
     written: &Instrumented,
 ) -> Result<Search, BuildError> {
     let input = Arc::clone(input);
-    let names = tokio::task::spawn_blocking(move || ConstNames::of(&input.0)).await;
-    let names = names.map_err(|error| cannot_prepare(io::Error::other(error)))?;
-    let mutants = ctx.found.mutants.iter();
-    let expressions = mutants.filter(|m| matches!(m.place, Place::Expression));
-    let expressions = expressions.map(|m| m.id).collect();
-    Ok(Search::new(written, names, expressions, MOST_ROUNDS))
+    let reading = move || {
+        let (source, mutants) = (&input.0, &input.1.mutants);
+        let expressions = mutants
+            .iter()
+            .filter(|m| matches!(m.place, Place::Expression));
+        Known {
+            names: ConstNames::of(source),
+            expressions: expressions.map(|m| m.id).collect(),
+            closed: proof::closed(source, mutants),
+        }
+    };
+    let known = tokio::task::spawn_blocking(reading).await;
+    let known = known.map_err(|error| cannot_prepare(io::Error::other(error)))?;
+    Ok(Search::new(written, known, MOST_ROUNDS))
 }
 
 /// Whether the compiler reads the file as code, and not only with `include_str!`. For when it has
@@ -411,6 +432,19 @@ fn renew_dates(folder: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_round_does_not_count_for_the_time_to_try() {
+        let may_try = |spent, searched, last: Option<u64>| {
+            let of = Duration::from_secs;
+            may_try(of(100), of(spent), of(searched), last.map(of))
+        };
+        assert!(may_try(60, 0, None));
+        assert!(may_try(85, 25, Some(4)));
+        assert!(!may_try(85, 25, Some(5)));
+        assert!(!may_try(60, 50, Some(1)));
+        assert!(!may_try(100, 0, None));
+    }
 
     #[test]
     fn a_reason_that_says_more_stays() {

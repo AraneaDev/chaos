@@ -266,6 +266,51 @@ fn t() { assert_eq!(f(\"ab\".to_string()), 3); }
     assert_eq!(out.reasons.len(), 1);
 }
 
+#[tokio::test]
+async fn two_changes_that_only_fail_together() {
+    let source = "fn take(s: String) -> i32 { s.len() as i32 }
+pub fn f(mut s: String) -> i32 {
+    let a = take(s);
+    s = String::new();
+    s = String::from(\"a\");
+    a * take(s)
+}
+#[test]
+fn t() { assert_eq!(f(\"ab\".to_string()), 2); }
+";
+    let changes = [
+        ("s = String::new();", ";"),
+        ("s = String::from(\"a\");", ";"),
+    ];
+    let out = built_with(source, &changes).await;
+    let reasons: Vec<_> = out.reasons.values().copied().collect();
+    assert_eq!(reasons, [NOT_WITH_OTHERS]);
+}
+
+/// The type errors in the values that a function returns are all found in the first round.
+#[tokio::test]
+async fn values_that_a_function_cannot_return_are_proven_at_once() {
+    let source = "pub struct N(pub i32);
+impl N { pub fn new(a: i32, b: i32, c: i32) -> N { N(a + b + c) } }
+pub fn some(a: i32) -> Result<(N, Option<N>), N> {
+    let n = N::new(a, 1, 2);
+    Ok((n, None))
+}
+pub fn iter(a: i32) -> impl Iterator<Item = N> { [N(a)].into_iter() }
+pub fn any<T: Clone>(a: &T) -> Vec<T> { vec![a.clone(); 2] }
+#[test]
+fn t() {
+    assert_eq!(some(1).ok().unwrap().0.0 + iter(1).next().unwrap().0, 5);
+    assert_eq!(any(&1), [1, 1]);
+}
+";
+    let out = built_with(source, &[]).await;
+    let mut reasons = out.reasons.values();
+    assert!(reasons.all(|reason| *reason == DOES_NOT_COMPILE));
+    assert!(out.reasons.len() > 5, "{}", out.reasons.len());
+    assert!(out.rounds <= 6, "{}", out.rounds);
+}
+
 /// Only the function that the constant uses has to stay `const`.
 #[tokio::test]
 async fn a_constant_needs_only_one_of_two_functions_with_the_same_name() {

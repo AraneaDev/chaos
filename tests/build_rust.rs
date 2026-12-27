@@ -703,16 +703,19 @@ async fn a_real_crate_builds() {
         opened.token = token;
         match opened.build_in(&folder).await {
             Ok(built) => {
-                let mut kinds = BTreeMap::<_, usize>::new();
+                let mut kinds = BTreeMap::<_, Vec<u32>>::new();
                 for left_out in &built.left_out {
-                    *kinds.entry(left_out.reason).or_default() += 1;
+                    kinds.entry(left_out.reason).or_default().push(left_out.id);
                 }
                 println!(
-                    "{file}: {} changes, {} rounds, {:.1} s, {kinds:?}",
+                    "{file}: {} changes, {} rounds, {:.1} s",
                     opened.found.mutants.len(),
                     built.rounds,
                     built.took.as_secs_f64()
                 );
+                for (reason, ids) in kinds {
+                    println!("{file}: {} {reason}: {ids:?}", ids.len());
+                }
             }
             Err(error) => println!("{file}: {error}"),
         }

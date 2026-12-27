@@ -9,6 +9,7 @@
 
 use super::errors::{Blame, Fault, blame, function_of, holds};
 use super::names::{ConstNames, Needed};
+use super::proof::proven;
 use super::{DOES_NOT_COMPILE, NO_SWITCH_HERE, NOT_TRIED, NOT_WITH_OTHERS};
 use crate::rust::instrument::{Instrumented, Without};
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,17 +54,27 @@ enum Stage {
     GoingBack,
 }
 
+/// What the source says.
+#[derive(Debug, Default)]
+pub(super) struct Known {
+    pub names: ConstNames,
+    /// The changes that are written as an expression of their own.
+    pub expressions: BTreeSet<u32>,
+    /// Those of `proof::closed`.
+    pub closed: BTreeSet<u32>,
+}
+
 #[derive(Debug)]
 pub(super) struct Search {
-    names: ConstNames,
-    /// The ones that are written as an expression of their own.
-    expressions: BTreeSet<u32>,
+    known: Known,
     most: usize,
     rounds: usize,
     stage: Stage,
     homes: BTreeMap<Home, Vec<u32>>,
-    /// Out until the first build that works. The first ones are named by an error.
+    /// Out until the first build that works. The first ones are named by an error, the next ones by
+    /// one that is often told at the wrong change.
     named: BTreeSet<u32>,
+    named_later: BTreeSet<u32>,
     suspects: BTreeSet<u32>,
     /// Functions that a constant needs, and those where only the name says so.
     constant: BTreeSet<usize>,
@@ -121,16 +132,18 @@ impl Group {
     fn is_active(&self) -> bool {
         self.tried.is_some() || self.alone.is_some()
     }
+
+    /// Nothing is known of what is tried, so it has to wait again.
+    fn stop(&mut self) {
+        self.waiting.extend(self.tried.take());
+        self.waiting
+            .extend(self.alone.take().map(|id| Part::of(vec![id])));
+    }
 }
 
 impl Search {
     /// `written` has every change in it.
-    pub fn new(
-        written: &Instrumented,
-        names: ConstNames,
-        expressions: BTreeSet<u32>,
-        most: usize,
-    ) -> Search {
+    pub fn new(written: &Instrumented, known: Known, most: usize) -> Search {
         let functions = || written.functions.iter().enumerate();
         let mut homes: BTreeMap<Home, Vec<u32>> = functions()
             .filter(|(_, function)| !function.mutants.is_empty())
@@ -142,13 +155,13 @@ impl Search {
         let const_at =
             functions().filter_map(|(index, function)| Some((index, function.const_at?)));
         Search {
-            names,
-            expressions,
+            known,
             most,
             rounds: 0,
             stage: Stage::Suspecting,
             homes,
             named: BTreeSet::new(),
+            named_later: BTreeSet::new(),
             suspects: BTreeSet::new(),
             constant: BTreeSet::new(),
             perhaps_constant: BTreeSet::new(),
@@ -181,7 +194,8 @@ impl Search {
             return worked.clone();
         }
         let mut out: BTreeSet<u32> = self.reasons.keys().copied().collect();
-        out.extend(self.named.iter().chain(&self.suspects));
+        out.extend(self.named.iter().chain(&self.named_later));
+        out.extend(&self.suspects);
         let mut keep_const = self.constant.clone();
         for (home, group) in &self.groups {
             out.extend(group.waiting.iter().flat_map(|part| &part.ids));
@@ -220,7 +234,8 @@ impl Search {
         }
         match (self.stage, faults) {
             (Stage::Suspecting, Some(faults)) => {
-                if self.rounds >= self.most / 2 || !self.suspect(faults, written) {
+                let is_near = self.suspect(faults, written);
+                if !is_near || !has_time || self.rounds >= self.most / 2 {
                     self.stage = Stage::Empty;
                     self.suspects = self.homes.values().flatten().copied().collect();
                 }
@@ -253,15 +268,41 @@ impl Search {
         }
     }
 
+    /// Takes out the changes that an error proves wrong, and gives them by that error.
+    fn prove<'f>(
+        &mut self,
+        faults: &'f BTreeSet<Fault>,
+        written: &Instrumented,
+    ) -> BTreeMap<&'f Fault, u32> {
+        let of_fault = |fault| proven(fault, &written.pieces, &self.known.closed);
+        let sure = faults
+            .iter()
+            .filter_map(|fault| Some((fault, of_fault(fault)?)));
+        let sure: BTreeMap<&Fault, u32> = sure.collect();
+        for id in sure.values() {
+            self.reasons.insert(*id, DOES_NOT_COMPILE);
+        }
+        for group in self.groups.values_mut() {
+            let is_out = |id: &u32| self.reasons.contains_key(id);
+            if let Some(part) = &mut group.tried {
+                part.ids.retain(|id| !is_out(id));
+            }
+            group.tried.take_if(|part| part.ids.is_empty());
+            group.alone.take_if(|id| is_out(id));
+        }
+        sure
+    }
+
     // Until the first build that works.
 
     /// Takes out what the errors are near to. `false` when that is nothing.
     fn suspect(&mut self, faults: &BTreeSet<Fault>, written: &Instrumented) -> bool {
         let is_exact = self.rounds <= EXACT_ROUNDS;
-        let (mut named, mut guessed) = (BTreeSet::new(), vec![]);
+        let (mut named, mut later, mut guessed) = (BTreeSet::new(), BTreeSet::new(), vec![]);
         let mut has_constant = false;
-        for fault in faults {
-            match self.names.needed(fault, written) {
+        let sure = self.prove(faults, written);
+        for fault in unproven(faults, &sure) {
+            match self.known.names.needed(fault, written) {
                 Some(Needed::This(index)) => {
                     has_constant = true;
                     self.constant.insert(index);
@@ -275,15 +316,15 @@ impl Search {
                 None => {}
             }
             match blame(fault, written) {
+                Some(Blame::Changes(ids)) if fault.is_of_borrows() => later.extend(ids),
                 Some(Blame::Changes(ids)) => named.extend(ids),
                 Some(Blame::Switch(ids) | Blame::Function(ids)) => guessed.push(ids),
                 None => {}
             }
         }
         // An error can follow from one that is explained in the same function.
-        let near: BTreeSet<u32> = (named.iter())
-            .flat_map(|id| function_of(*id, written))
-            .collect();
+        let explained = named.iter().chain(&later).chain(sure.values());
+        let near: BTreeSet<u32> = explained.flat_map(|id| function_of(*id, written)).collect();
         guessed.retain(|ids| ids.iter().all(|id| !near.contains(id)));
         for ids in guessed {
             if is_exact {
@@ -297,8 +338,11 @@ impl Search {
             self.suspects.extend(near);
         }
         self.named.extend(named);
+        self.named_later.extend(later);
+        let out = [&self.suspects, &self.named, &self.named_later];
         let mut was_in = written.switched.iter();
-        has_constant || was_in.any(|id| self.suspects.contains(id) || self.named.contains(id))
+        let is_less = was_in.any(|id| out.iter().any(|ids| ids.contains(id)));
+        has_constant || !sure.is_empty() || is_less
     }
 
     fn begin_to_try(&mut self) {
@@ -312,14 +356,20 @@ impl Search {
                 continue;
             }
             let is_all = is_constant(&self.perhaps_constant);
-            let (named, rest): (Vec<u32>, Vec<u32>) = (ids.iter())
-                .filter(|id| is_all || self.suspects.contains(id) || self.named.contains(id))
-                .partition(|id| self.named.contains(id));
-            // An error has named each of the first ones, so together they would only fail.
-            let mut waiting: Vec<Part> = named.into_iter().map(|id| Part::of(vec![id])).collect();
-            if !rest.is_empty() {
-                waiting.push(Part::of(rest));
+            let mut waiting = vec![];
+            let (mut later, mut rest) = (vec![], vec![]);
+            for id in ids.iter().filter(|id| !self.reasons.contains_key(id)) {
+                if self.named.contains(id) {
+                    // An error of its own, so together with others it would only fail.
+                    waiting.push(Part::of(vec![*id]));
+                } else if self.named_later.contains(id) {
+                    later.push(*id);
+                } else if is_all || self.suspects.contains(id) {
+                    rest.push(*id);
+                }
             }
+            let parts = [later, rest].into_iter().filter(|ids| !ids.is_empty());
+            waiting.extend(parts.map(Part::of));
             if !waiting.is_empty() {
                 let group = Group {
                     waiting,
@@ -329,6 +379,7 @@ impl Search {
             }
         }
         self.named.clear();
+        self.named_later.clear();
         self.suspects.clear();
     }
 
@@ -396,9 +447,10 @@ impl Search {
     /// was in the last build that worked is never to blame.
     fn has_failed(&mut self, faults: &BTreeSet<Fault>, written: &Instrumented) {
         let mut guilty: BTreeMap<Home, Vec<&Fault>> = BTreeMap::new();
-        let mut is_explained = false;
-        for fault in faults {
-            if let Some(needed) = self.names.needed(fault, written) {
+        let sure = self.prove(faults, written);
+        let mut is_explained = !sure.is_empty();
+        for fault in unproven(faults, &sure) {
+            if let Some(needed) = self.known.names.needed(fault, written) {
                 is_explained |= self.is_constant(needed);
             } else if let Some(home) = self.home_of(fault, written) {
                 guilty.entry(home).or_default().push(fault);
@@ -414,9 +466,7 @@ impl Search {
             } else {
                 self.one_by_one = true;
                 for group in self.groups.values_mut() {
-                    group.waiting.extend(group.tried.take());
-                    let alone = group.alone.take().map(|id| Part::of(vec![id]));
-                    group.waiting.extend(alone);
+                    group.stop();
                 }
                 return;
             }
@@ -446,17 +496,19 @@ impl Search {
             for index in &active {
                 self.perhaps_constant.insert(*index);
                 if let Some(group) = self.groups.get_mut(&Home::Function(*index)) {
-                    group.waiting.extend(group.tried.take());
+                    group.stop();
                 }
             }
         }
         !active.is_empty()
     }
 
-    /// The smallest function around the error that has something in it that is tried.
+    /// Where something is tried that the error can be of. `None` also when that is so in two
+    /// functions: only one of them is to blame, and nothing says which one.
     fn home_of(&self, fault: &Fault, written: &Instrumented) -> Option<Home> {
         let is_active = |home: &Home| self.groups.get(home).is_some_and(Group::is_active);
-        fault.places().find_map(|place| {
+        // The smallest function around a place, as one can be in another.
+        let home_at = |place| {
             let functions = written.functions.iter().enumerate();
             let around = functions
                 .filter(|(index, f)| holds(&f.at, place) && is_active(&Home::Function(*index)));
@@ -470,7 +522,13 @@ impl Search {
                     });
                     change.map(|piece| Home::Change(piece.id))
                 })
-        })
+        };
+        let homes: BTreeSet<Home> = fault.places().filter_map(home_at).collect();
+        if homes.len() == 1 {
+            homes.first().copied()
+        } else {
+            None
+        }
     }
 
     fn blame_group(&mut self, home: Home, faults: &[&Fault], written: &Instrumented) {
@@ -493,7 +551,7 @@ impl Search {
             let has_other = in_new_code.iter().any(|other| *other != id);
             let reason = if tried.builds_alone || has_other {
                 NOT_WITH_OTHERS
-            } else if self.expressions.contains(&id) && is_of_switch() {
+            } else if self.known.expressions.contains(&id) && is_of_switch() {
                 NO_SWITCH_HERE
             } else {
                 DOES_NOT_COMPILE
@@ -505,7 +563,9 @@ impl Search {
         let near = |ids: &BTreeSet<u32>| -> (Vec<u32>, Vec<u32>) {
             tried.iter().partition(|id| ids.contains(id))
         };
-        let (named, rest) = near(&in_new_code);
+        // An error of borrows is often told at a later use, so there the name says nothing.
+        let direct = faults.iter().filter(|fault| !fault.is_of_borrows());
+        let (named, rest) = near(&direct.flat_map(|f| f.in_new_code(pieces)).collect());
         if !named.is_empty() {
             group
                 .waiting
@@ -539,6 +599,13 @@ impl Search {
             }
         }
     }
+}
+
+fn unproven<'f>(
+    faults: &'f BTreeSet<Fault>,
+    sure: &BTreeMap<&Fault, u32>,
+) -> impl Iterator<Item = &'f Fault> {
+    faults.iter().filter(|fault| !sure.contains_key(fault))
 }
 
 /// The first of the largest ones.
@@ -610,7 +677,7 @@ mod tests {
         errors: impl Fn(&BTreeSet<u32>) -> Vec<Fault>,
     ) -> (BTreeMap<u32, &'static str>, usize) {
         let all = written(functions, &Without::default());
-        let mut search = Search::new(&all, ConstNames::default(), BTreeSet::new(), most);
+        let mut search = Search::new(&all, Known::default(), most);
         loop {
             let written = written(functions, &search.without());
             let is_in: BTreeSet<u32> = written.switched.iter().copied().collect();
@@ -727,7 +794,7 @@ mod tests {
     fn without_time_the_first_build_that_works_is_used() {
         let functions = [vec![1, 2, 3]];
         let all = written(&functions, &Without::default());
-        let mut search = Search::new(&all, ConstNames::default(), BTreeSet::new(), 40);
+        let mut search = Search::new(&all, Known::default(), 40);
         let faults = BTreeSet::from([error(0, None)]);
         assert_eq!(search.after(Some(&faults), &all, false), Next::Build);
         let rest = written(&functions, &search.without());
@@ -741,7 +808,7 @@ mod tests {
         let functions = [vec![1, 2, 3]];
         let mut search = {
             let all = written(&functions, &Without::default());
-            Search::new(&all, ConstNames::default(), BTreeSet::new(), 40)
+            Search::new(&all, Known::default(), 40)
         };
         let faults = BTreeSet::from([error(0, None)]);
         let mut next = Next::Build;
@@ -751,5 +818,101 @@ mod tests {
         }
         assert_eq!(next, Next::Unexplained);
         assert!(search.rounds() <= 3);
+    }
+
+    /// Each error is told in the new code of the first change that is still in, and is of the last.
+    #[test]
+    fn borrow_errors_do_not_try_each_innocent_change() {
+        let errors = |is_in: &BTreeSet<u32>| {
+            let first = is_in.first().copied();
+            let mut fault = error(0, first);
+            fault.code = "E0382".to_string();
+            let bad = is_in.contains(&5);
+            bad.then_some(fault).into_iter().collect()
+        };
+        let (out, rounds) = search(&[(1..=5).collect(), vec![6]], MOST_ROUNDS, errors);
+        assert_eq!(out, all_invalid(&[5]));
+        // Six until the first build that works, and six to find it.
+        assert!(rounds <= 12, "{rounds}");
+    }
+
+    /// The main place is in the first function, and a label in the second, whose change it is.
+    #[test]
+    fn an_error_in_two_functions_blames_neither() {
+        let functions = [vec![1, 2], vec![3, 4]];
+        let errors = |is_in: &BTreeSet<u32>| {
+            let mut both = error(0, None);
+            both.others = error(1, None).main;
+            match (is_in.contains(&4), is_in.len()) {
+                (false, _) => vec![],
+                // So that both functions are suspects.
+                (true, 4) => vec![both, error(1, None)],
+                (true, _) => vec![both],
+            }
+        };
+        let (out, _) = search(&functions, MOST_ROUNDS, errors);
+        assert_eq!(out, all_invalid(&[4]));
+    }
+
+    #[test]
+    fn without_time_all_goes_out_before_the_first_build_that_works() {
+        let functions = [vec![1, 2], vec![3, 4]];
+        let all = written(&functions, &Without::default());
+        let mut search = Search::new(&all, Known::default(), 40);
+        let faults = BTreeSet::from([error(0, None)]);
+        assert_eq!(search.after(Some(&faults), &all, false), Next::Build);
+        assert_eq!(search.without().mutants, [1, 2, 3, 4].into());
+    }
+
+    /// Two functions with the same name are tried, each with one change alone.
+    #[test]
+    fn two_functions_that_a_constant_can_mean_are_tried_one_by_one() {
+        let source = "mod a { const fn f() {} } mod b { const fn f() {} }";
+        let places: Vec<usize> = source.match_indices("const").map(|(at, _)| at).collect();
+        let functions = [vec![1, 2], vec![3, 4]];
+        let written = |without: &Without| {
+            let mut written = written(&functions, without);
+            for (function, at) in written.functions.iter_mut().zip(&places) {
+                function.const_at = Some(*at);
+                if without.keep_const.contains(at) {
+                    function.mutants.clear();
+                }
+            }
+            let left = written.functions.iter().flat_map(|f| f.mutants.clone());
+            written.switched = left.collect();
+            written
+        };
+        let known = Known {
+            names: ConstNames::of(source),
+            ..Known::default()
+        };
+        let mut search = Search::new(&written(&Without::default()), known, MOST_ROUNDS);
+        let constant = Fault {
+            code: "E0015".to_string(),
+            message: "cannot call non-const function `f` in constants".to_string(),
+            ..Fault::default()
+        };
+        let types = |function, id| Fault {
+            code: "E0308".to_string(),
+            ..error(function, Some(id))
+        };
+        loop {
+            let written = written(&search.without());
+            let faults: Vec<Fault> = if written.switched.len() == 4 && search.rounds() == 0 {
+                vec![types(0, 1), types(0, 2), types(1, 3), types(1, 4)]
+            } else if written.functions[1].mutants.is_empty() {
+                vec![]
+            } else {
+                vec![constant.clone()]
+            };
+            let faults = (!faults.is_empty()).then(|| faults.into_iter().collect());
+            if search.after(faults.as_ref(), &written, true) == Next::Done {
+                assert_eq!(written.switched, [1, 2]);
+                break;
+            }
+        }
+        assert!(search.rounds() < 15, "{}", search.rounds());
+        let reasons = [1, 2, 3, 4].map(|id| search.reason(id));
+        assert_eq!(reasons, [None; 4]);
     }
 }

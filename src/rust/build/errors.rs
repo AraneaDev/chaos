@@ -55,6 +55,9 @@ pub(super) struct Fault {
 
 /// Something does not live long enough: E0515, E0597 and E0716.
 const TOO_SHORT: [&str; 3] = ["E0515", "E0597", "E0716"];
+const OF_BORROWS: [&str; 8] = [
+    "E0381", "E0382", "E0499", "E0502", "E0505", "E0506", "E0597", "E0716",
+];
 
 impl Fault {
     /// The main ones first.
@@ -66,6 +69,18 @@ impl Fault {
     pub fn in_new_code(&self, pieces: &[Piece]) -> BTreeSet<u32> {
         let named = self.places().filter_map(|place| new_code_at(pieces, place));
         named.collect()
+    }
+
+    /// Whether every main place is in the new code of this change.
+    pub fn is_only_in(&self, id: u32, pieces: &[Piece]) -> bool {
+        let mut main = self.main.iter();
+        !self.main.is_empty() && main.all(|place| new_code_at(pieces, place) == Some(id))
+    }
+
+    /// Whether it is about what is borrowed, moved or not there yet. It is then often told at a
+    /// later use, in code that has nothing to do with the reason.
+    pub fn is_of_borrows(&self) -> bool {
+        OF_BORROWS.contains(&self.code.as_str())
     }
 
     /// Whether it is the switch of this change that does not compile, and not the change: what was
