@@ -13,7 +13,8 @@ use crate::php::runner::Remembered;
 use crate::project::{Language, Project, ask};
 use crate::runs::{RunId, SavedResult, SavedRun};
 use crate::rust::build::is_lasting;
-use crate::rust::cargo::{Configs, Homes, Workspace};
+use crate::rust::cargo::{Configs, Workspace, programs_of_variables};
+use crate::rust::lock::names_nothing_from_elsewhere;
 use crate::sandbox::{
     Choice, Copied, Packages, PhpLink, Rules, built_in, cache_folder, own_places, package_has,
 };
@@ -149,6 +150,12 @@ fn take(print: &mut Print, project: &Project, settings: &Settings, tests: Tests)
         Tests::Php(runner) => Some(runner.remembered()),
         _ => None,
     };
+    // The first `cargo test` writes it, with nothing in it that was not known.
+    let lock = match &tests {
+        Tests::Cargo(workspace) => Some(workspace.root.join("Cargo.lock")),
+        _ => None,
+    };
+    print.lock = lock.filter(|lock| names_nothing_from_elsewhere(lock));
     print.files(project, &copy_root, &settings, node, remembered)?;
     match tests {
         Tests::Pytest => print.python(project, &copy_root)?,
@@ -241,6 +248,8 @@ struct Print {
     hash: Sha256,
     /// Why there is no fingerprint, where that is known: the end of a sentence.
     why: Option<String>,
+    /// A `Cargo.lock` that says nothing, for `files` to leave out.
+    lock: Option<PathBuf>,
 }
 
 impl Print {
@@ -248,6 +257,7 @@ impl Print {
         Print {
             hash: Sha256::new(),
             why: None,
+            lock: None,
         }
     }
 
@@ -353,6 +363,7 @@ impl Print {
                 .then(|| Packages::find(&choice, copy_root)),
             ignored: root.join(ignored::FILE),
             remembered,
+            lock: self.lock.clone(),
         };
         self.part("files");
         let mut total = 0;
@@ -480,8 +491,8 @@ impl Print {
         Some(())
     }
 
-    /// Of a Rust project: the toolchain, what cargo says about the workspace, and every config file
-    /// that cargo reads, also those above the project. The files of the workspace are in `files`
+    /// Of a Rust project: the toolchain, what cargo says about the workspace, every config file that
+    /// cargo reads, also those above the project or the copy, and the programs that those name. The files of the workspace are in `files`
     /// already, and so is `Cargo.lock`, which has a checksum of each package from elsewhere.
     fn rust(&mut self, workspace: &Workspace, copy_root: &Path) -> Option<()> {
         self.part("rust");
@@ -489,19 +500,25 @@ impl Print {
         self.program(&workspace.toolchain.rustc)?;
         // With `rustc -vV` and the features.
         self.field(format!("{workspace:?}").as_bytes());
-        let cargo_home = Homes::of_this_process().of_cargo();
-        let configs = Configs::around(&workspace.folder, cargo_home.as_deref());
+        let configs = Configs::of_audit(workspace);
         for file in configs.files() {
             self.field(file.as_os_str().as_bytes());
             self.content(file, &mut 0)?;
         }
         if let Some((config, folder)) = configs.package_outside(copy_root) {
             return self.cannot(format!(
-                "{} names the package in {}, which lies outside the project, without a version that \
-                 says when its code changes",
+                "{} takes packages from {}, which lies outside the project, and nothing says when the \
+                 code there changes",
                 config.display(),
                 folder.display()
             ));
+        }
+        // What starts the tests or links them can be outside the project too.
+        let folder = &workspace.folder;
+        let mut programs = configs.programs(folder);
+        programs.extend(programs_of_variables(std::env::vars_os(), folder));
+        for program in &programs {
+            self.program(program)?;
         }
         Some(())
     }
@@ -693,6 +710,8 @@ struct Walk<'a> {
     ignored: PathBuf,
     /// What PHPUnit writes at each run, which is left out too.
     remembered: Option<Remembered>,
+    /// A `Cargo.lock` that says nothing, which is left out as well.
+    lock: Option<PathBuf>,
 }
 
 impl Walk<'_> {
@@ -711,7 +730,7 @@ impl Walk<'_> {
                 }
                 Copied::Yes => {}
             }
-            if path == self.ignored {
+            if path == self.ignored || Some(&path) == self.lock.as_ref() {
                 continue;
             }
             let remembered = self.remembered.as_ref();

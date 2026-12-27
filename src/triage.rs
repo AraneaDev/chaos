@@ -417,14 +417,7 @@ async fn triage_with(
     for (index, name) in chosen.iter().enumerate() {
         let left = request.time_limit.saturating_sub(began.elapsed());
         let planned = &by_name[name];
-        // The first Rust file waits for the build of all dependencies, which the next ones have.
-        let builds_all = Language::of(&planned.file) == Some(Language::Rust) && builds.is_empty();
-        let files_left = chosen.len() - index;
-        let shares = if builds_all {
-            files_left.min(2)
-        } else {
-            files_left
-        };
+        let shares = shares(&planned.file, chosen.len() - index, builds);
         let limit = share(left, shares, planned.limit);
         let why = match limit {
             _ if stop.is_cancelled() => Some(STOPPED),
@@ -1135,6 +1128,16 @@ fn told_once(failures: Vec<(String, String)>) -> Vec<FailedFile> {
             FailedFile { reason, files }
         })
         .collect()
+}
+
+/// Over how many files to divide the time that is left. The first Rust file of a workspace waits for
+/// the build of all dependencies, which the next ones have, so it gets up to half.
+fn shares(file: &Path, files_left: usize, builds: &BuildFolders) -> usize {
+    if Language::of(file) == Some(Language::Rust) && !builds.has_built_for(file) {
+        files_left.min(2)
+    } else {
+        files_left
+    }
 }
 
 /// The time for the next file: an equal share of what is left, at most what its project allows

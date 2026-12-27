@@ -504,6 +504,26 @@ fn the_same_failure_is_told_once() {
 }
 
 #[test]
+fn the_first_rust_file_of_each_workspace_gets_more_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["one", "two"] {
+        fs::create_dir_all(tmp.path().join(name).join("src")).unwrap();
+        let manifest = tmp.path().join(name).join("Cargo.toml");
+        fs::write(manifest, "[package]\nname = \"a\"\n").unwrap();
+    }
+    let file = |name: &str| tmp.path().join(name);
+    let builds = BuildFolders::default();
+    let shares = |name: &str, left| super::shares(&file(name), left, &builds);
+    assert_eq!(shares("one/src/a.py", 5), 5);
+    assert_eq!(shares("one/src/a.rs", 5), 2);
+    assert_eq!(shares("one/src/a.rs", 1), 1);
+    let workspace = crate::rust::cargo::Workspace::for_tests(&file("one"));
+    builds.of(&workspace, tmp.path()).unwrap();
+    assert_eq!(shares("one/src/a.rs", 5), 5);
+    assert_eq!(shares("two/src/a.rs", 5), 2);
+}
+
+#[test]
 fn the_time_is_shared() {
     let s = Duration::from_secs;
     // An equal share of what is left.

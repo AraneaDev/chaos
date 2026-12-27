@@ -1,7 +1,7 @@
 use super::*;
 use crate::mutant::Mutator;
 use crate::runs::{Limit, SavedMutant, VERSION};
-use crate::rust::cargo::{Edition, Features, Toolchain};
+use crate::rust::cargo::{Features, Workspace};
 use std::os::unix::fs::symlink;
 
 fn key(number: u32) -> MutantKey {
@@ -92,6 +92,10 @@ fn what_the_build_says_is_used_again_unless_the_time_was_up() {
         (reasons::NOT_TRIED, true),
         (reasons::NO_SWITCH_HERE, true),
         (reasons::NOT_COMPILED_HERE, true),
+        ("a failed assert shows its code", true),
+        ("in an assert with too much code in it", true),
+        ("in the head of something with too much code in it", true),
+        ("a switch would change a copy here", true),
         (reasons::NO_TIME_TO_TRY, false),
         (crate::schedule::reason::LOST_PROCESS, false),
         (crate::schedule::reason::TIME_UP, false),
@@ -614,33 +618,89 @@ impl RustFolder {
             features: Features::Named(features),
             ..Settings::default()
         };
-        let workspace = Workspace {
-            toolchain: Toolchain {
-                cargo: self.base.join("bin/cargo"),
-                rustc: self.base.join("bin/rustc"),
-                version: (1, 94, 1),
-                verbose: verbose.to_string(),
-                host: "h".to_string(),
-                name: None,
-            },
-            package: "a".to_string(),
-            folder: root.join("a"),
-            edition: Edition::E2021,
-            targets: vec![],
-            chosen: vec![],
-            dependents: vec![],
-            members: vec![root.join("a"), root.join("b")],
-            features: settings.features.clone(),
-            configs_above: vec![],
-            includes_outside: vec![],
-            root,
-        };
+        let mut workspace = Workspace::for_tests(&root);
+        workspace.toolchain.cargo = self.base.join("bin/cargo");
+        workspace.toolchain.rustc = self.base.join("bin/rustc");
+        workspace.toolchain.verbose = verbose.to_string();
+        workspace.folder = root.join("a");
+        workspace.features = settings.features.clone();
+        workspace.configs_above_cache = vec![self.base.join("k/.cargo/config.toml")];
         fingerprint_rust(&project, &workspace, &settings)
     }
 
     fn take(&self) -> Result<String, String> {
         self.take_with("rustc 1.94.1", &[])
     }
+}
+
+const FROM_ELSEWHERE: &str =
+    "[[package]]\nname = \"d\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\n";
+
+#[test]
+fn a_lock_without_packages_from_elsewhere_does_not_count() {
+    let f = RustFolder::new();
+    let first = f.take().unwrap();
+    std::fs::remove_file(f.base.join("p/Cargo.lock")).unwrap();
+    assert_eq!(f.take().unwrap(), first);
+    f.write("p/Cargo.lock", "version = 4\n[[package]]\nname = \"a\"\n");
+    assert_eq!(f.take().unwrap(), first);
+    for text in [FROM_ELSEWHERE, "[[package"] {
+        f.write("p/Cargo.lock", text);
+        assert_ne!(f.take().unwrap(), first, "{text}");
+    }
+}
+
+#[test]
+fn a_program_that_a_config_file_names_counts() {
+    let f = RustFolder::new();
+    f.write("p/a/args", "");
+    for (config, file) in [
+        ("[target.x]\nrunner = \"tools/run a\"", "tools/run"),
+        ("[target.x]\nrunner = [\"tools/run\"]", "tools/run"),
+        (
+            "[target.'cfg(unix)']\nrunner = \"tools/run a\"",
+            "tools/run",
+        ),
+        (
+            "[target.'cfg(unix)']\nrunner = [\"tools/run\"]",
+            "tools/run",
+        ),
+        ("[target.x]\nlinker = \"tools/run\"", "tools/run"),
+        ("[target.x]\nrunner = \"sh ../../tools/args\"", "tools/args"),
+        (
+            "[target.x]\nrunner = [\"sh\", \"-c=../../tools/args\"]",
+            "tools/args",
+        ),
+    ] {
+        f.write(file, "1");
+        f.write(".cargo/config.toml", config);
+        let first = f.take().unwrap();
+        assert_eq!(f.take().unwrap(), first, "{config}");
+        f.write(file, "more");
+        assert_ne!(f.take().unwrap(), first, "{config}");
+    }
+}
+
+#[test]
+fn a_program_that_a_variable_names_counts() {
+    use crate::rust::cargo::programs_of_variables;
+    let f = RustFolder::new();
+    f.write("tools/run", "");
+    f.write("tools/args", "");
+    let folder = f.base.join("p");
+    let files = |name: &str, value: &str| {
+        let variables = [(name.into(), value.into())].into_iter();
+        let files = programs_of_variables(variables, &folder);
+        let files = files.iter().map(|file| file.canonicalize().unwrap());
+        files.collect::<Vec<_>>()
+    };
+    let (run, args) = (f.base.join("tools/run"), f.base.join("tools/args"));
+    let both = [run.clone(), args];
+    let line = format!("{} ../tools/args", run.display());
+    assert_eq!(files("CARGO_TARGET_X_RUNNER", &line), both);
+    assert_eq!(files("CARGO_TARGET_X_LINKER", "../tools/run"), both[..1]);
+    assert_eq!(files("CARGO_TARGET_DIR", "../tools/run"), both[..0]);
+    assert_eq!(files("CARGO_TARGET_X_LINKER", "sh").len(), 1);
 }
 
 #[test]
@@ -657,13 +717,16 @@ fn what_cargo_builds_with_counts() {
         ("p/b/src/deep/new.rs", ""),
         ("p/Cargo.toml", "# 1"),
         ("p/b/Cargo.toml", "# 1"),
-        ("p/Cargo.lock", "# 1"),
+        ("p/Cargo.lock", FROM_ELSEWHERE),
         ("p/.cargo/config.toml", "# 1"),
         ("p/rust-toolchain.toml", "# 1"),
         // Above the project, and what it includes.
         (".cargo/config.toml", "include = [\"more.toml\"]"),
         (".cargo/more.toml", "# 1"),
         (".cargo/more.toml", "# 2"),
+        // Above the copy alone, and what it includes.
+        ("k/.cargo/config.toml", "include = [\"more.toml\"]"),
+        ("k/.cargo/more.toml", "# 1"),
         ("bin/rustc", "1"),
         ("bin/cargo", "1"),
         // Without the mark of cargo it is a folder like another.
@@ -690,6 +753,13 @@ fn a_package_that_a_config_file_takes_from_outside_is_not_seen() {
         ("[patch.crates-io]\nb = { path = \"p/b\" }", true),
         ("[patch.crates-io]\nb = { path = \"p/../out\" }", false),
         ("[patch.crates-io]\nb = { git = \"https://x\" }", true),
+        ("[source.v]\ndirectory = \"p/vendor\"", true),
+        ("[source.v]\ndirectory = \"out\"", false),
+        ("[source.v]\nlocal-registry = \"out\"", false),
+        (
+            "[source.crates-io]\nreplace-with = \"v\"\n[source.v]\nregistry = \"https://x\"",
+            true,
+        ),
     ] {
         f.write(".cargo/config.toml", text);
         let taken = f.take();

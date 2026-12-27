@@ -16,7 +16,7 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -263,11 +263,18 @@ impl<'a> Cargo<'a> {
         });
         (made.and_then(|()| private_folder(&recorded))).map_err(cannot_prepare)?;
         let triple = (self.target.as_ref()).unwrap_or(&self.ctx.workspace.toolchain.host);
-        let script = toml_text(&self.scripts.join("runner.sh"));
+        let script = self.scripts.join("runner.sh");
+        let script = if Configs::of_audit(self.ctx.workspace).has_text_runner(triple) {
+            // Cargo splits it at the spaces, and only the full path can have some.
+            let folder = self.ctx.sandbox.path_of(&self.ctx.workspace.folder);
+            toml_text(&relative(&real(&folder), &real(&script)))
+        } else {
+            format!("[{}]", toml_text(&script))
+        };
         // Last, so that it goes before a runner in a config file.
         let mut args = vec![
             OsString::from("--config"),
-            format!("target.{triple}.runner=[{script}]").into(),
+            format!("target.{triple}.runner={script}").into(),
         ];
         args.extend(self.common("test"));
         args.extend(targets);
@@ -630,6 +637,14 @@ pub(super) fn for_shell(text: &OsStr) -> Vec<u8> {
 
 fn toml_text(path: &Path) -> String {
     Value::String(path.display().to_string()).to_string()
+}
+
+/// The way from a folder to a file.
+fn relative(from: &Path, to: &Path) -> PathBuf {
+    let shared = from.components().zip(to.components());
+    let shared = shared.take_while(|(one, other)| one == other).count();
+    let up = from.components().skip(shared).map(|_| Component::ParentDir);
+    up.chain(to.components().skip(shared)).collect()
 }
 
 /// What picks these targets alone in `cargo test`. Two packages can have one of the same name.

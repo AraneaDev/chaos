@@ -742,6 +742,9 @@ impl Job<'_> {
         if let TestRunner::Node(runner) = &runner {
             notes.extend(runner.notes.iter().cloned());
         }
+        if let TestRunner::Cargo(workspace) = &runner {
+            notes.extend(workspace.configs_note());
+        }
         // Before the copy, so that a change after this shows in the one after the tests.
         let print = match reuse {
             Reuse::Never => None,

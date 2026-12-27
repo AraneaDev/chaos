@@ -4,6 +4,7 @@
 use super::cargo::Workspace;
 use crate::sandbox::Sandbox;
 use std::collections::BTreeSet;
+use std::path::Path;
 use toml::Table;
 
 /// A package in `Cargo.lock`: its name, its version and where it is from.
@@ -30,6 +31,13 @@ impl Lock {
              another one"
         ))
     }
+}
+
+/// Whether the file is there and has only packages of the project itself. Then it is as if it was not
+/// there: cargo writes the same one.
+pub(crate) fn names_nothing_from_elsewhere(file: &Path) -> bool {
+    let lock = std::fs::read_to_string(file).ok();
+    lock.is_some_and(|lock| lock.parse::<Table>().is_ok() && from_elsewhere(&lock).is_empty())
 }
 
 /// Those of the project itself have no source, and their code is in the copy.

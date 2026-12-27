@@ -193,6 +193,67 @@ async fn a_program_starts_as_cargo_starts_it() {
     assert!(config.contains("../../shared.toml"));
 }
 
+/// The runner takes an argument before the program, and nothing that is no program, as an emulator.
+#[test]
+fn a_runner_of_every_form_works() {
+    use std::os::unix::fs::PermissionsExt;
+    let source = "pub fn two() -> i32 { 1 + 1 }\n#[test]\nfn is_two() {\n    \
+                  assert_eq!(two(), 2);\n    std::env::var(\"BY_THE_RUNNER\").unwrap();\n}\n";
+    let output = std::process::Command::new("rustc").arg("-vV").output();
+    let said = String::from_utf8(output.unwrap().stdout).unwrap();
+    let host = said.lines().find_map(|line| line.strip_prefix("host: "));
+    let host = host.unwrap();
+    let variable = host.to_uppercase().replace(['-', '.'], "_");
+    let variable = format!("CARGO_TARGET_{variable}_RUNNER");
+    let (text, list) = ("\"RUN -x\"", "[\"RUN\", \"-x\"]");
+    let mut all = vec![("", String::new())];
+    for place in ["repo/", "", "home/"] {
+        for target in [host, "'cfg(unix)'"] {
+            for form in [text, list] {
+                all.push((place, format!("[target.{target}]\nrunner = {form}\n")));
+            }
+        }
+    }
+    let cache = tempfile::Builder::new().prefix("c k").tempdir_in("/tmp");
+    let cache = cache.unwrap();
+    for (place, config) in all {
+        let repo = Repo::package(&[("src/lib.rs", source)]);
+        let runner = repo.base.join("tools/run");
+        repo.write(
+            "tools/run",
+            "#!/bin/sh\n[ \"$1\" = -x ] || exit 7\nshift\n\
+             case \"$(head -c 2 \"$1\")\" in '#!') exit 8;; esac\nBY_THE_RUNNER=1 exec \"$@\"\n",
+        );
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = runner.to_str().unwrap();
+        let settings = format!("allowed_folders = [\"{}\"]\n", repo.base.display());
+        repo.write("cfg/chaos/config.toml", &settings);
+        repo.write("home/config.toml", "");
+        let mut chaos = cargo_bin_cmd!("chaos");
+        chaos
+            .args(["audit", "src/lib.rs"])
+            .current_dir(repo.base.join("repo"))
+            .env("XDG_CONFIG_HOME", repo.base.join("cfg"))
+            // Away from the config file above the project, and with a space.
+            .env("XDG_CACHE_HOME", cache.path())
+            .env("CARGO_HOME", repo.base.join("home"));
+        if config.is_empty() {
+            chaos.env(&variable, format!("{runner} -x"));
+        } else {
+            let file = match place {
+                "home/" => "home/config.toml".to_string(),
+                place => format!("{place}.cargo/config.toml"),
+            };
+            repo.write(&file, &config.replace("RUN", runner));
+        }
+        let output = chaos.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{place} {config}: {said}");
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.contains("score 100"), "{place} {config}: {said}");
+    }
+}
+
 #[test]
 fn a_rustc_workspace_wrapper_of_the_project_is_refused() {
     let repo = Repo::package(&[("src/lib.rs", TWO)]);

@@ -1,10 +1,12 @@
 //! The config files of cargo around a project.
 
-use super::real;
-use super::toolchain::Source;
+use super::toolchain::{Homes, Source};
+use super::{Workspace, real};
 use crate::project::Project;
-use crate::typescript::runner::without_dots;
+use crate::sandbox::own_places;
+use crate::typescript::runner::{can_run, without_dots};
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
@@ -29,6 +31,20 @@ impl Configs {
         {
             files.push(file);
         }
+        Configs::of(files)
+    }
+
+    /// All that cargo reads when it starts on the copy: what it reads in the project, and what is
+    /// only above the copy.
+    pub fn of_audit(workspace: &Workspace) -> Configs {
+        let cargo_home = Homes::of_this_process().of_cargo();
+        let mut configs = Configs::around(&workspace.folder, cargo_home.as_deref());
+        let more = Configs::of(workspace.configs_above_cache.clone());
+        configs.0.extend(more.0);
+        configs
+    }
+
+    fn of(files: Vec<PathBuf>) -> Configs {
         let mut configs = Configs(vec![]);
         let mut seen = BTreeSet::new();
         for file in files {
@@ -73,20 +89,60 @@ impl Configs {
         self.0.iter().map(|(file, _)| file.as_path())
     }
 
-    /// A folder outside `top` from which one of them takes a package, with `paths` or `[patch]`, and
-    /// that file. A relative path counts from the folder that `.cargo` is in.
+    /// A folder outside `top` from which one of them takes packages, with `paths`, `[patch]` or a
+    /// `[source]` that is a folder, and that file.
     pub fn package_outside(&self, top: &Path) -> Option<(&Path, PathBuf)> {
         self.0.iter().find_map(|(file, table)| {
-            let from = file.parent()?.parent()?;
+            let from = base_of(file);
             let paths = table.get("paths").and_then(Value::as_array);
             let paths = paths.into_iter().flatten().filter_map(Value::as_str);
             let patches = table.get("patch").and_then(Value::as_table);
             let patches = patches.into_iter().flat_map(Table::values);
             let patches = patches.filter_map(Value::as_table).flat_map(Table::values);
             let patches = patches.filter_map(|patch| patch.get("path")?.as_str());
-            let mut folders = paths.chain(patches).map(|path| from.join(path));
+            let sources = table.get("source").and_then(Value::as_table);
+            let sources = sources.into_iter().flat_map(Table::values);
+            let sources = sources.flat_map(|source| {
+                let folders = ["directory", "local-registry"].map(|key| source.get(key));
+                folders.into_iter().flatten().filter_map(Value::as_str)
+            });
+            let all = paths.chain(patches).chain(sources);
+            let mut folders = all.map(|path| from.join(path));
             let outside = folders.find(|folder| !real(&without_dots(folder)).starts_with(top))?;
             Some((file.as_path(), without_dots(&outside)))
+        })
+    }
+
+    /// The files that they name in a `runner` or a `linker`, for any target. An argument counts from
+    /// `folder`, where the tests start.
+    pub fn programs(&self, folder: &Path) -> Vec<PathBuf> {
+        let targets = self.0.iter().flat_map(|(file, table)| {
+            let targets = table.get("target").and_then(Value::as_table);
+            let targets = targets.into_iter().flat_map(Table::values);
+            targets.map(move |target| (base_of(file), target))
+        });
+        let files = targets.flat_map(|(base, target)| {
+            let linker = target.get("linker").and_then(Value::as_str);
+            let linker = linker.map(|linker| files_of(&[linker], base, folder));
+            let runner = target.get("runner").map(|runner| {
+                let words: Vec<&str> = match runner {
+                    Value::String(line) => line.split_whitespace().collect(),
+                    Value::Array(words) => words.iter().filter_map(Value::as_str).collect(),
+                    _ => vec![],
+                };
+                files_of(&words, base, folder)
+            });
+            linker.into_iter().chain(runner).flatten()
+        });
+        files.collect()
+    }
+
+    /// Whether a runner for this triple is written as one text, and not as a list. Cargo stops when
+    /// another one for the same triple has the other form.
+    pub fn has_text_runner(&self, triple: &str) -> bool {
+        self.0.iter().any(|(_, table)| {
+            let targets = table.get("target").and_then(|targets| targets.get(triple));
+            targets.is_some_and(|target| target.get("runner").is_some_and(Value::is_str))
         })
     }
 
@@ -103,6 +159,52 @@ impl Configs {
             Some((file.as_path(), value))
         })
     }
+}
+
+/// What a relative path in a config file counts from: the folder that `.cargo` is in.
+fn base_of(file: &Path) -> &Path {
+    file.parent().and_then(Path::parent).unwrap_or(file)
+}
+
+/// The files in a command: the program, from `base` or the search path as cargo finds it, and each
+/// argument that names one, also after a `=`.
+fn files_of(words: &[&str], base: &Path, folder: &Path) -> Vec<PathBuf> {
+    let Some((program, arguments)) = words.split_first() else {
+        return vec![];
+    };
+    let program = if program.contains('/') {
+        Some(base.join(program))
+    } else {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut places = std::env::split_paths(&path).map(|place| folder.join(place).join(program));
+        places.find(|file| can_run(file))
+    };
+    let arguments = arguments.iter().flat_map(|argument| {
+        let value = argument.split_once('=').map(|(_, value)| value);
+        [Some(*argument), value].into_iter().flatten()
+    });
+    let arguments = arguments.map(|argument| folder.join(argument));
+    let files = program.into_iter().chain(arguments);
+    files.filter(|file| file.is_file()).collect()
+}
+
+/// As `Configs::programs`, from the environment variables of cargo.
+pub(crate) fn programs_of_variables(
+    variables: impl Iterator<Item = (OsString, OsString)>,
+    folder: &Path,
+) -> Vec<PathBuf> {
+    let files = variables.flat_map(|(name, value)| {
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+            return vec![];
+        };
+        let words: Vec<&str> = match name.strip_prefix("CARGO_TARGET_") {
+            Some(rest) if rest.ends_with("_RUNNER") => value.split_whitespace().collect(),
+            Some(rest) if rest.ends_with("_LINKER") => vec![value],
+            _ => vec![],
+        };
+        files_of(&words, folder, folder)
+    });
+    files.collect()
 }
 
 /// The files that `include` names, from the folder of the file that has it: a list of paths, or of
@@ -126,6 +228,20 @@ fn config_of(folder: &Path) -> Option<PathBuf> {
         .map(|name| folder.join(name))
         .into_iter();
     files.find(|file| file.is_file())
+}
+
+/// See `Workspace::configs_above_cache`.
+pub(super) fn configs_above_cache(project: &Project, source: &Source) -> Vec<PathBuf> {
+    let Some(cache) = &source.cache else {
+        return vec![];
+    };
+    let of_cargo = source.home.of_cargo().and_then(|home| config_of(&home));
+    let own = real(&project.root);
+    let own = own.ancestors().filter_map(config_in).chain(of_cargo);
+    let own: Vec<PathBuf> = own.map(|file| real(&file)).collect();
+    let above = own_places(cache).0;
+    let above = above.ancestors().filter_map(config_in);
+    above.filter(|file| !own.contains(&real(file))).collect()
 }
 
 /// See `Workspace::configs_above`. Those that cargo also finds from the copy are left out.

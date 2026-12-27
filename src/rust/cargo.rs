@@ -31,8 +31,8 @@ use crate::config::Settings;
 use crate::project::{Project, SetupError, ask_in};
 use crate::sandbox::Rules;
 use crate::typescript::runner::without_dots;
-pub(crate) use configs::{Configs, config_in};
-use configs::{configs_above, read_toml};
+pub(crate) use configs::{Configs, config_in, programs_of_variables};
+use configs::{configs_above, configs_above_cache, read_toml};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -102,6 +102,9 @@ pub struct Workspace {
     /// them from the copy, so they are given to it with `--config`. There the last one wins, and all
     /// win over the files that cargo finds, so one inside the copy has to follow them.
     pub configs_above: Vec<PathBuf>,
+    /// Config files in folders above the cache folder, the nearest first, that cargo does not read in
+    /// the project. It does in the copy.
+    pub configs_above_cache: Vec<PathBuf>,
     /// Config files in the copy with a file from outside it that they include. A relative path leads
     /// nowhere from the copy, and then cargo stops, so the one in the copy has to name the full path.
     pub includes_outside: Vec<(PathBuf, PathBuf)>,
@@ -137,6 +140,52 @@ impl Workspace {
                 names.join(", ")
             )
         })
+    }
+}
+
+impl Workspace {
+    /// Of one package, with a toolchain that is not there.
+    #[cfg(test)]
+    pub(crate) fn for_tests(root: &Path) -> Workspace {
+        Workspace {
+            toolchain: Toolchain {
+                cargo: "/no/cargo".into(),
+                rustc: "/no/rustc".into(),
+                version: (1, 94, 1),
+                verbose: "rustc 1.94.1".to_string(),
+                host: "h".to_string(),
+                name: None,
+            },
+            root: root.to_path_buf(),
+            package: "a".to_string(),
+            folder: root.to_path_buf(),
+            edition: Edition::E2021,
+            targets: vec![],
+            chosen: vec![],
+            dependents: vec![],
+            members: vec![root.to_path_buf()],
+            features: Features::Default,
+            configs_above: vec![],
+            configs_above_cache: vec![],
+            includes_outside: vec![],
+        }
+    }
+
+    /// Tells of config files that cargo reads in an audit and not in the project.
+    pub(crate) fn configs_note(&self) -> Option<String> {
+        let files = self.configs_above_cache.iter();
+        let files: Vec<String> = files.map(|file| file.display().to_string()).collect();
+        let (last, others) = files.split_last()?;
+        let named = if others.is_empty() {
+            last.clone()
+        } else {
+            format!("{} and {last}", others.join(", "))
+        };
+        Some(format!(
+            "Cargo also reads {named} in this audit, because the copy of the project is below it. In \
+             the project itself it does not. To audit without it, set XDG_CACHE_HOME to a folder \
+             somewhere else."
+        ))
     }
 }
 
@@ -201,6 +250,7 @@ fn find_workspace_with(
         members: read.packages.iter().map(Package::folder).collect(),
         features: settings.features.clone(),
         configs_above: configs_above(project, source),
+        configs_above_cache: configs_above_cache(project, source),
         includes_outside: Configs::around(&project.root, None).includes_outside(&project.copy_root),
         root: read.workspace_root,
         toolchain,

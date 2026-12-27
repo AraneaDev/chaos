@@ -8,7 +8,7 @@
 //!     d/     the doc tests that rustdoc has compiled
 //! ```
 
-use crate::rust::cargo::Workspace;
+use crate::rust::cargo::{Workspace, real, workspace_around};
 use crate::sandbox::{
     free_space, make_unique_folder, own_folder, remove_tree, remove_unused, report,
 };
@@ -102,6 +102,15 @@ impl BuildFolders {
     /// The folder for this workspace, with nothing in it of a file that was audited before, except
     /// libraries. Blocking.
     pub(crate) fn of(&self, workspace: &Workspace, cache: &Path) -> io::Result<Arc<BuildFolder>> {
+        self.of_with(workspace, cache, LEAST_SPACE)
+    }
+
+    fn of_with(
+        &self,
+        workspace: &Workspace,
+        cache: &Path,
+        least: u64,
+    ) -> io::Result<Arc<BuildFolder>> {
         let toolchain = &workspace.toolchain;
         let key = (
             workspace.root.clone(),
@@ -111,18 +120,25 @@ impl BuildFolders {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, folder)) = all.iter().find(|(known, _)| *known == key) {
             folder.clear_programs()?;
-            check_space(&folder.folder, LEAST_SPACE)?;
+            check_space(&folder.folder, least)?;
             return Ok(Arc::clone(folder));
         }
-        let folder = Arc::new(BuildFolder::create(cache)?);
+        let folder = Arc::new(create_with(cache, least)?);
         all.push((key, Arc::clone(&folder)));
         Ok(folder)
     }
 
-    /// Whether nothing was built yet.
-    pub(crate) fn is_empty(&self) -> bool {
+    /// Whether something was built for the workspace that this file is in, by the manifests alone.
+    pub(crate) fn has_built_for(&self, file: &Path) -> bool {
+        let mut folders = file.ancestors().skip(1);
+        let Some(package) = folders.find(|folder| folder.join("Cargo.toml").is_file()) else {
+            return false;
+        };
+        let tops = [workspace_around(package, Path::new("/")), Some(package)];
+        let tops = tops.map(|top| top.map(real));
         let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        all.is_empty()
+        all.iter()
+            .any(|((root, ..), _)| tops.contains(&Some(real(root))))
     }
 
     /// Deletes them all. Blocking.
@@ -257,6 +273,7 @@ fn is_library(file: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn the_folder_is_there_until_it_is_dropped() {
@@ -329,6 +346,38 @@ mod tests {
         assert_eq!(date.unwrap(), old);
         assert!(!copied.join("a-1").exists());
         assert!(program.exists());
+    }
+
+    #[test]
+    fn each_workspace_and_toolchain_has_its_own_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = |name: &str| {
+            let root = tmp.path().join(name);
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+            Workspace::for_tests(&root)
+        };
+        let (one, two) = (workspace("one"), workspace("two"));
+        let (mut newer, mut other) = (one.clone(), one.clone());
+        newer.toolchain.verbose = "2".to_string();
+        other.toolchain.rustc = "/other/rustc".into();
+        let builds = BuildFolders::default();
+        let path = |workspace: &Workspace| {
+            let folder = builds.of_with(workspace, tmp.path(), 0).unwrap();
+            folder.path().to_path_buf()
+        };
+        let file = |name: &str| tmp.path().join(name).join("src/lib.rs");
+        assert!(!builds.has_built_for(&file("one")));
+        let first = path(&one);
+        assert!(builds.has_built_for(&file("one")) && !builds.has_built_for(&file("two")));
+        let all = BTreeSet::from([first.clone(), path(&two), path(&newer), path(&other)]);
+        assert_eq!(all.len(), 4);
+        assert_eq!(path(&one), first);
+        // The disk can be full by now.
+        let error = builds.of_with(&one, tmp.path(), u64::MAX).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        builds.remove();
+        assert!(all.iter().all(|folder| !folder.exists()));
     }
 
     #[test]

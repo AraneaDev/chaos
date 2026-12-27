@@ -391,7 +391,13 @@ async fn the_daily_loop_with_cargo() {
 
 /// Runs `chaos` with `--json` and gives what it says.
 fn chaos_json(project: &Project, args: &[&str]) -> Value {
-    let output = project.chaos(args).arg("--json").output().unwrap();
+    chaos_json_with(project, &[], args)
+}
+
+fn chaos_json_with(project: &Project, variables: &[(&str, &Path)], args: &[&str]) -> Value {
+    let mut chaos = project.chaos(args);
+    chaos.arg("--json").envs(variables.iter().copied());
+    let output = chaos.output().unwrap();
     let (out, err) = (
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
@@ -525,7 +531,7 @@ fn what_a_build_left_out_is_told_when_only_some_is_reused() {
     let all = chaos_json(&project, &["audit", "src/lib.rs"]);
     let fresh = chaos_json(&project, &["audit", "src/lib.rs", "--fresh"]);
     assert!(all["reused"].as_u64() > Some(0), "{all}");
-    assert!(all["phases"]["building"].as_u64() > Some(0), "{all}");
+    assert!(all["phases_ms"]["building"].as_u64() > Some(0), "{all}");
     let of_fresh = fresh["not_compiled"].as_array().unwrap().len();
     assert!(0 < some && some < of_fresh, "{some} of {fresh}");
     assert_eq!(all["not_compiled"], fresh["not_compiled"]);
@@ -572,32 +578,36 @@ fn a_new_test_in_the_same_rust_file() {
     assert!(lines["mutants"].as_u64() < again["mutants"].as_u64());
 }
 
-/// A dependency that lies outside the project and stays there, as those in the folder of cargo do. Its
-/// build script counts.
-fn with_dependency(project: &Project, count: &Path) -> String {
+/// A dependency in the folder `vendor`, from the top of the project. Its build script counts.
+fn with_dependency(project: &Project, vendor: &str, count: &Path) -> String {
     let checksum = "0".repeat(64);
     let manifest = |name: &str, more: &str| {
         format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2021\"\n{more}")
     };
+    // A relative path out of the project leads nowhere from the copy.
+    let folder = match vendor.strip_prefix("../") {
+        Some(outside) => project.base().join(outside),
+        None => vendor.into(),
+    };
     let config = format!(
         "[source.crates-io]\nreplace-with = \"vendored\"\n\
-         [source.vendored]\ndirectory = {:?}\n",
-        project.base().join("vendor")
+         [source.vendored]\ndirectory = {folder:?}\n"
     );
+    let dep = |file: &str| format!("{vendor}/dep/{file}");
     for (file, text) in [
         (
             "Cargo.toml",
             manifest("price", "[dependencies]\ndep = \"1\"\n"),
         ),
         (".cargo/config.toml", config),
-        ("../vendor/dep/Cargo.toml", manifest("dep", "")),
-        ("../vendor/dep/build.rs", counting(count)),
+        (&dep("Cargo.toml"), manifest("dep", "")),
+        (&dep("build.rs"), counting(count)),
         (
-            "../vendor/dep/src/lib.rs",
+            &dep("src/lib.rs"),
             "pub fn three() -> i32 { 3 }\n".to_string(),
         ),
         (
-            "../vendor/dep/.cargo-checksum.json",
+            &dep(".cargo-checksum.json"),
             format!("{{\"files\": {{}}, \"package\": \"{checksum}\"}}"),
         ),
     ] {
@@ -615,7 +625,7 @@ fn with_dependency(project: &Project, count: &Path) -> String {
 fn dependencies_are_built_once() {
     let project = Project::priced_rust();
     let count = project.base().join("count");
-    let lock = with_dependency(&project, &count);
+    let lock = with_dependency(&project, "../vendor", &count);
     project.write("Cargo.lock", &lock);
     project.write(
         "src/lib.rs",
@@ -634,17 +644,27 @@ fn dependencies_are_built_once() {
     assert_eq!(triage["failed"], json!([]), "{triage}");
     assert_eq!(lines_in(&count), 1, "{triage}");
 
-    // Each file has its own run, which the next audit uses.
+    // Nothing says when the code there changes, so all is tested again.
     let audit = chaos_json(&project, &["audit", "src/a.rs"]);
-    assert_eq!(audit["phases_ms"]["building"], 0, "{audit}");
-    assert_eq!(lines_in(&count), 1);
+    assert_eq!(audit["score"], 100, "{audit}");
+    let text = "pub fn three() -> i32 { 4 }\n";
+    project.write("../vendor/dep/src/lib.rs", text);
+    let mut again = project.chaos(&["audit", "src/a.rs"]);
+    let output = again.output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("is_six"), "the old result was used: {said}");
+    let notes = audit["notes"].to_string();
+    assert!(
+        notes.contains("vendor, which lies outside the project"),
+        "{notes}"
+    );
 }
 
 #[test]
 fn without_a_whole_lock_file_nothing_is_reused() {
     let project = Project::priced_rust();
     let count = project.base().join("count");
-    let lock = with_dependency(&project, &count);
+    let lock = with_dependency(&project, "vendor", &count);
     for (round, has_lock) in [(1, false), (2, false), (3, true), (4, true)] {
         if has_lock {
             project.write("Cargo.lock", &lock);
@@ -657,6 +677,115 @@ fn without_a_whole_lock_file_nothing_is_reused() {
         assert_eq!(audit["reused"] != 0, round == 4, "{round}: {audit}");
     }
     assert_eq!(lines_in(&count), 3);
+}
+
+/// Audits twice, changes something outside the project, and audits again.
+fn nothing_is_reused_after(
+    project: &Project,
+    variables: &[(&str, &Path)],
+    change: impl Fn(),
+) -> Value {
+    let audit = || chaos_json_with(project, variables, &["audit", "src/lib.rs"]);
+    audit();
+    let second = audit();
+    assert_ne!(second["reused"], 0, "{second}");
+    change();
+    let third = audit();
+    assert_eq!(third["reused"], 0, "{third}");
+    third
+}
+
+#[test]
+fn a_cargo_config_above_the_cache_counts_and_is_told() {
+    let project = Project::priced_rust();
+    let place = project.base().join("place");
+    let cache = place.join(".cache");
+    let set = |cfg: &str| {
+        let text = format!("[build]\nrustflags = [\"--cfg={cfg}\"]\n");
+        project.write("../place/.cargo/config.toml", &text);
+    };
+    set("one");
+    let variables = [("XDG_CACHE_HOME", cache.as_path())];
+    let audit = nothing_is_reused_after(&project, &variables, || set("two"));
+    let notes: Vec<&str> = (audit["notes"].as_array().unwrap().iter())
+        .filter_map(Value::as_str)
+        .filter(|note| note.starts_with("Cargo also reads"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{audit}");
+    let file = place.join(".cargo/config.toml");
+    assert!(notes[0].contains(file.to_str().unwrap()), "{notes:?}");
+    // One above both counts for both.
+    let audit = chaos_json(&project, &["audit", "src/lib.rs"]);
+    assert!(!audit["notes"].to_string().contains("Cargo also reads"));
+}
+
+#[test]
+fn a_runner_outside_the_project_counts() {
+    use std::os::unix::fs::PermissionsExt;
+    for by_variable in [false, true] {
+        let project = Project::priced_rust();
+        let tool = project.base().join("tools/run");
+        let set = |more: &str| {
+            project.write("../tools/run", &format!("#!/bin/sh\n{more}exec \"$@\"\n"));
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        set("");
+        let name = runner_variable();
+        let variables = [(name.as_str(), tool.as_path())];
+        let variables = if by_variable { &variables[..] } else { &[] };
+        if !by_variable {
+            let config = format!("[target.'cfg(unix)']\nrunner = [{tool:?}]\n");
+            project.write(".cargo/config.toml", &config);
+        }
+        nothing_is_reused_after(&project, variables, || set("export MORE=1\n"));
+    }
+}
+
+/// The variable of cargo with the runner for this machine.
+fn runner_variable() -> String {
+    let output = Command::new("rustc").arg("-vV").output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let host = text.lines().find_map(|line| line.strip_prefix("host: "));
+    let host = host.unwrap().to_uppercase().replace(['-', '.'], "_");
+    format!("CARGO_TARGET_{host}_RUNNER")
+}
+
+/// The rustc of the path names another toolchain after the tests than before them, with all files the
+/// same.
+#[test]
+fn a_toolchain_that_changes_during_the_tests_is_seen() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let project = Project::priced_rust();
+    let output = Command::new("rustc").args(["--print", "sysroot"]).output();
+    let sysroot = String::from_utf8(output.unwrap().stdout).unwrap();
+    let sysroot = Path::new(sysroot.trim());
+    let marker = project.base().join("ran");
+    let other = project.base().join("other");
+    symlink(sysroot, &other).unwrap();
+    for name in ["cargo", "rustc"] {
+        let real = sysroot.join("bin").join(name);
+        let text = format!(
+            "#!/bin/sh\n[ \"$2\" = sysroot ] && [ -e {marker:?} ] && echo {other:?} && exit\n\
+             exec {real:?} \"$@\"\n"
+        );
+        project.write(&format!("../bin/{name}"), &text);
+        let file = project.base().join("bin").join(name);
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let text = format!(
+        "pub fn f(a: i32) -> i32 {{\n    a * 3\n}}\n#[test]\nfn is_six() {{\n    \
+         std::fs::write({marker:?}, \"1\").unwrap();\n    assert_eq!(f(2), 6);\n}}\n"
+    );
+    project.write("src/lib.rs", &text);
+    let path = std::env::var_os("PATH").unwrap();
+    let mut path = std::env::split_paths(&path).collect::<Vec<_>>();
+    path.insert(0, project.base().join("bin"));
+    let path = std::env::join_paths(path).unwrap();
+    let variables = [("PATH", Path::new(&path))];
+    let audit = chaos_json_with(&project, &variables, &["audit", "src/lib.rs"]);
+    assert_eq!(audit["score"], 100, "{audit}");
+    let notes = audit["notes"].to_string();
+    assert!(notes.contains("This run is not saved for reuse"), "{notes}");
 }
 
 /// In both orders: the file with the most changes is first.
@@ -686,6 +815,9 @@ fn the_next_file_gets_its_own_program() {
         assert_eq!(rows.len(), 2, "{triage}");
         for row in rows {
             let file = row["file"].as_str().unwrap();
+            // Each file has its own run, which the next audit uses.
+            let next = chaos_json(&project, &["audit", file]);
+            assert_eq!(next["reused_from"][0]["run"], row["run"], "{next}");
             let alone = chaos_json(&project, &["audit", file, "--fresh"]);
             for key in ["score", "mutants", "survived", "not_reached", "partial"] {
                 assert_eq!(row[key], alone[key], "{key} of {file}");
