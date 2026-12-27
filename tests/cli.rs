@@ -3603,7 +3603,7 @@ fn an_audit_of_a_rust_file() {
     assert!(report["run"].is_string(), "{out}");
     for phase in ["building", "first_run", "changes"] {
         assert!(
-            report["phases"][phase].as_u64().unwrap() > 0,
+            report["phases_ms"][phase].as_u64().unwrap() > 0,
             "{phase} in {out}"
         );
     }

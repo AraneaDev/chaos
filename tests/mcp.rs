@@ -578,7 +578,10 @@ async fn audit_of_a_rust_file() {
     ] {
         assert_eq!(data[key], count, "{key} in {data}");
     }
-    assert!(data["phases"]["building"].as_u64().unwrap() > 0, "{data}");
+    assert!(
+        data["phases_ms"]["building"].as_u64().unwrap() > 0,
+        "{data}"
+    );
     assert_eq!(project.sandboxes(), 0);
 }
 

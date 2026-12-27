@@ -16,8 +16,8 @@ pub struct RustReport {
     pub tests_run: usize,
     /// For Rust: the test programs that were built and run, by the name of their target.
     pub test_programs: Vec<String>,
-    /// For Rust: how long each part of the audit took.
-    pub phases: Phases,
+    /// For Rust: how many milliseconds each part of the audit took.
+    pub phases_ms: Phases,
     /// For Rust: the changes that do not compile, or that the build did not have in it for another
     /// reason. Nothing is known about the tests for these.
     pub not_compiled: Vec<NotCompiled>,
@@ -64,7 +64,7 @@ impl RustReport {
         RustReport {
             tests_run: of.tests_run,
             test_programs: of.programs.clone(),
-            phases: Phases {
+            phases_ms: Phases {
                 building: millis(of.building),
                 first_run: millis(of.first_run),
                 changes: millis(of.changes),
