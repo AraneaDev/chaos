@@ -1,0 +1,199 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ true }"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "boundary"
+replacement = "(people) < (8)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "boundary"
+replacement = "(people) == (8)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "boundary"
+replacement = "(people) > (8)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "boundary"
+replacement = "(people) >= (8)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "number"
+replacement = "7"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "number"
+replacement = "9"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "block"
+replacement = "{ true }"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "boundary"
+replacement = "(minutes) < (5)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "boundary"
+replacement = "(minutes) <= (5)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "boundary"
+replacement = "(minutes) == (5)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "boundary"
+replacement = "(minutes) > (5)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+replacement = "4"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+replacement = "6"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "block"
+replacement = "{ true }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "equality"
+replacement = "(floor) != (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 3
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 7
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 11
+mutator = "call"
+reason = "a declaration cannot hold a switch"

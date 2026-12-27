@@ -1,0 +1,159 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "boundary"
+replacement = "(left) < (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "boundary"
+replacement = "(left) <= (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "boundary"
+replacement = "(left) == (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "boundary"
+replacement = "(left) >= (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "assignment"
+replacement = "left %= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "assignment"
+replacement = "left *= 1"
+outcome = "timed_out"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "assignment"
+replacement = "left += 1"
+outcome = "timed_out"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "assignment"
+replacement = "left /= 1"
+outcome = "timed_out"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "number"
+replacement = "0"
+outcome = "timed_out"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "number"
+replacement = "2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "assignment"
+replacement = "steps %= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "assignment"
+replacement = "steps *= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "assignment"
+replacement = "steps -= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "assignment"
+replacement = "steps /= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+replacement = "2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 10
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 3
+mutator = "call"
+reason = "a declaration cannot hold a switch"

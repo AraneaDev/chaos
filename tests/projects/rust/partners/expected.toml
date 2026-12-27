@@ -1,0 +1,469 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "block"
+replacement = "{ None }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "block"
+replacement = "{ Some(0) }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "block"
+replacement = "{ Some(1) }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 10
+mutator = "logic"
+replacement = "widths.iter().copied().max()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "logic"
+replacement = "width.max(80)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "number"
+replacement = "79"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "number"
+replacement = "81"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 18
+mutator = "logic"
+replacement = "::core::cmp::max(a, b)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 21
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 21
+mutator = "block"
+replacement = "{ true }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "equality"
+replacement = "(*width) != (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "logic"
+replacement = "widths.iter().all(|width| *width == 0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "block"
+replacement = "{ None }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "block"
+replacement = "{ Some(\"\") }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "block"
+replacement = "{ Some(\"xyzzy\") }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 29
+mutator = "block"
+replacement = "{ \"\" }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 29
+mutator = "block"
+replacement = "{ \"xyzzy\" }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 30
+mutator = "unwrap"
+replacement = "&(line)[..]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 30
+mutator = "unwrap"
+replacement = "line.trim_end()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 33
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 33
+mutator = "block"
+replacement = "{ true }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 34
+mutator = "unwrap"
+replacement = "line.ends_with('#')"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 37
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 37
+mutator = "block"
+replacement = "{ true }"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 38
+mutator = "logic"
+replacement = "code.is_none()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 41
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 42
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 42
+mutator = "unwrap"
+replacement = "(name).to_owned()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 43
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 46
+mutator = "block"
+replacement = "{ Default::default() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 47
+mutator = "collection"
+replacement = "Options { ..Options::default() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 53
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 53
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 54
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 55
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 56
+mutator = "condition"
+replacement = "!word.is_empty()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 56
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 56
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 57
+mutator = "loop"
+replacement = "continue"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 59
+mutator = "assignment"
+replacement = "count %= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 59
+mutator = "assignment"
+replacement = "count *= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 59
+mutator = "assignment"
+replacement = "count -= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 59
+mutator = "assignment"
+replacement = "count /= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 59
+mutator = "number"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 59
+mutator = "number"
+replacement = "2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 61
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 64
+mutator = "block"
+replacement = "{ Vec::new() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 64
+mutator = "block"
+replacement = "{ vec![Default::default()] }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 65
+mutator = "collection"
+replacement = "Vec::new()"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 13
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 17
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 21
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 25
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 26
+mutator = "unwrap"
+reason = "an iterator has a `last` and no `first`"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 29
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 33
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 37
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 41
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 46
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 53
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 64
+mutator = "call"
+reason = "a declaration cannot hold a switch"

@@ -1,0 +1,157 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ Vec::new() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ vec![0] }"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ vec![1] }"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "unwrap"
+replacement = "&(line)[..]"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 10
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 10
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "arithmetic"
+replacement = "(100) % (people)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "arithmetic"
+replacement = "(100) * (people)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "arithmetic"
+replacement = "(100) + (people)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "arithmetic"
+replacement = "(100) - (people)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "number"
+replacement = "101"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "number"
+replacement = "99"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "block"
+replacement = "{}"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "condition"
+replacement = "false"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "logic"
+replacement = "log.try_reserve(1).is_ok()"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "number"
+replacement = "0"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "number"
+replacement = "2"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 18
+mutator = "call"
+replacement = ";"
+outcome = "survived"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 3
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 10
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 14
+mutator = "call"
+reason = "a declaration cannot hold a switch"

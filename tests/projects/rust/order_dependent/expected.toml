@@ -1,0 +1,81 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "arithmetic"
+replacement = "(COUNT.fetch_add(1, Ordering::SeqCst)) % (1)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "arithmetic"
+replacement = "(COUNT.fetch_add(1, Ordering::SeqCst)) * (1)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "arithmetic"
+replacement = "(COUNT.fetch_add(1, Ordering::SeqCst)) - (1)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "arithmetic"
+replacement = "(COUNT.fetch_add(1, Ordering::SeqCst)) / (1)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+replacement = "2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+replacement = "2"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 5
+mutator = "number"
+reason = "a constant cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 7
+mutator = "call"
+reason = "a declaration cannot hold a switch"

@@ -1,0 +1,263 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "condition"
+replacement = "!is_long(word)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "assignment"
+replacement = "count %= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "assignment"
+replacement = "count *= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "assignment"
+replacement = "count -= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "assignment"
+replacement = "count /= 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "number"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "number"
+replacement = "2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 10
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "block"
+replacement = "{ true }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "boundary"
+replacement = "(word.len()) < (3)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "boundary"
+replacement = "(word.len()) <= (3)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "boundary"
+replacement = "(word.len()) == (3)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "boundary"
+replacement = "(word.len()) >= (3)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "number"
+replacement = "2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "number"
+replacement = "4"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 23
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 23
+mutator = "block"
+replacement = "{ true }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "equality"
+replacement = "(known) != (name)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "logic"
+replacement = "self.names.iter().all(|known| known == name)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "logic"
+replacement = "self.names.iter().any(|known| known == name)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "condition"
+replacement = "!is_new"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 26
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "return"
+replacement = "false"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 3
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 23
+mutator = "call"
+reason = "a declaration cannot hold a switch"

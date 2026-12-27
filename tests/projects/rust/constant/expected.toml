@@ -1,0 +1,207 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "block"
+replacement = "{ true }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "boundary"
+replacement = "(size) < (LIMIT)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "boundary"
+replacement = "(size) == (LIMIT)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "boundary"
+replacement = "(size) > (LIMIT)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "boundary"
+replacement = "(size) >= (LIMIT)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "block"
+replacement = "{ \"\" }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "block"
+replacement = "{ \"xyzzy\" }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 19
+mutator = "block"
+replacement = "{ [0; 3] }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 19
+mutator = "block"
+replacement = "{ [1; 3] }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 20
+mutator = "number"
+replacement = "6"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 20
+mutator = "number"
+replacement = "8"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 23
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 23
+mutator = "block"
+replacement = "{ true }"
+outcome = "survived"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 3
+mutator = "arithmetic"
+reason = "a constant cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 3
+mutator = "number"
+reason = "a constant cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 3
+mutator = "number"
+reason = "a constant cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 4
+mutator = "number"
+reason = "a constant cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 7
+mutator = "number"
+reason = "a constant cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+reason = "a constant cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 11
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 15
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 19
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 19
+mutator = "number"
+reason = "a constant cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 20
+mutator = "number"
+reason = "a constant cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 23
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 24
+mutator = "number"
+reason = "a pattern cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 29
+mutator = "block"
+reason = "code that is marked unsafe as a whole"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 29
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 30
+mutator = "return"
+reason = "code that is marked unsafe as a whole"

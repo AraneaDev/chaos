@@ -1,0 +1,466 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ -1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "boundary"
+replacement = "(*basket) <= (0)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "boundary"
+replacement = "(*basket) == (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "boundary"
+replacement = "(*basket) > (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "boundary"
+replacement = "(*basket) >= (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "number"
+replacement = "1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "loop"
+replacement = "break"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "assignment"
+replacement = "sum %= basket"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "assignment"
+replacement = "sum *= basket"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "assignment"
+replacement = "sum -= basket"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "assignment"
+replacement = "sum /= basket"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "block"
+replacement = "{ Default::default() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "return"
+replacement = "Default::default()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "return"
+replacement = "Default::default()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 18
+mutator = "match"
+replacement = "never matches"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 18
+mutator = "return"
+replacement = "Default::default()"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 19
+mutator = "return"
+replacement = "Default::default()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 23
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 23
+mutator = "block"
+replacement = "{ true }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "boundary"
+replacement = "(days) < (20)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "boundary"
+replacement = "(days) <= (20)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "boundary"
+replacement = "(days) == (20)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "boundary"
+replacement = "(days) >= (20)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "condition"
+replacement = "!(days > 20 && is_soft || !is_green)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "condition"
+replacement = "!(days > 20 && is_soft)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "condition"
+replacement = "!(days > 20 && is_soft) || is_green"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "condition"
+replacement = "!(days > 20) && !is_soft"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "condition"
+replacement = "!is_soft"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "logic"
+replacement = "(days > 20 && is_soft) && (!is_green)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "logic"
+replacement = "(days > 20) || (is_soft)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "logic"
+replacement = "is_green"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "number"
+replacement = "19"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "number"
+replacement = "21"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "block"
+replacement = "{ -1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "boundary"
+replacement = "(degrees) < (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "boundary"
+replacement = "(degrees) <= (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "boundary"
+replacement = "(degrees) == (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "boundary"
+replacement = "(degrees) > (0)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "number"
+replacement = "1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 29
+mutator = "return"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 31
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 31
+mutator = "sign"
+replacement = "degrees"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 3
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 14
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 16
+mutator = "number"
+reason = "a pattern cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 17
+mutator = "number"
+reason = "a pattern cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 17
+mutator = "number"
+reason = "a pattern cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 18
+mutator = "number"
+reason = "a pattern cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 18
+mutator = "number"
+reason = "a pattern cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 23
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 27
+mutator = "call"
+reason = "a declaration cannot hold a switch"

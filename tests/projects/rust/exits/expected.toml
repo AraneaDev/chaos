@@ -1,0 +1,68 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ \"\" }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ \"xyzzy\" }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "condition"
+replacement = "false"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "equality"
+replacement = "(ticket) != (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "number"
+replacement = "1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "call"
+replacement = ";"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "number"
+replacement = "1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "return"
+replacement = "\"\""
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 3
+mutator = "call"
+reason = "a declaration cannot hold a switch"

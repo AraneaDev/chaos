@@ -1,0 +1,317 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "arithmetic"
+replacement = "(150) % (zones * 90)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "arithmetic"
+replacement = "(150) * (zones * 90)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "arithmetic"
+replacement = "(150) - (zones * 90)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "arithmetic"
+replacement = "(150) / (zones * 90)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "arithmetic"
+replacement = "(zones) % (90)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "arithmetic"
+replacement = "(zones) + (90)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "arithmetic"
+replacement = "(zones) - (90)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "arithmetic"
+replacement = "(zones) / (90)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "number"
+replacement = "149"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "number"
+replacement = "151"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "number"
+replacement = "89"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "number"
+replacement = "91"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "condition"
+replacement = "!is_child"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "arithmetic"
+replacement = "(full) % (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "arithmetic"
+replacement = "(full) * (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "arithmetic"
+replacement = "(full) + (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "arithmetic"
+replacement = "(full) - (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+replacement = "3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 10
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "arithmetic"
+replacement = "(paid) % (25)"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "arithmetic"
+replacement = "(paid) * (25)"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "arithmetic"
+replacement = "(paid) + (25)"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "arithmetic"
+replacement = "(paid) / (25)"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "number"
+replacement = "24"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "number"
+replacement = "26"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 18
+mutator = "block"
+replacement = "{ \"xyzzy\".to_string() }"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 18
+mutator = "block"
+replacement = "{ String::new() }"
+outcome = "survived"
+
+[[mutant]]
+file = "src/spare.rs"
+line = 3
+mutator = "block"
+replacement = "{ false }"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/spare.rs"
+line = 3
+mutator = "block"
+replacement = "{ true }"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/spare.rs"
+line = 4
+mutator = "condition"
+replacement = "false"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/spare.rs"
+line = 4
+mutator = "condition"
+replacement = "true"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/spare.rs"
+line = 4
+mutator = "equality"
+replacement = "(day) != (7)"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/spare.rs"
+line = 4
+mutator = "number"
+replacement = "6"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/spare.rs"
+line = 4
+mutator = "number"
+replacement = "8"
+outcome = "not_reached"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 5
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 14
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 18
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/spare.rs"
+line = 3
+mutator = "call"
+reason = "a declaration cannot hold a switch"
