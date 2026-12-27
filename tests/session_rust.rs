@@ -617,7 +617,15 @@ async fn an_unclear_end_is_tried_once_more() {
 #[tokio::test]
 async fn what_is_left_behind_with_the_output_open_makes_the_end_unclear() {
     let folder = TempDir::new().unwrap();
-    let text = "env -i setsid sleep 4 &\necho; echo running 1 test";
-    let ran = run(&script(folder.path(), text), "a::t", None).await;
+    let ready = folder.path().join("ready");
+    // Before `env` has started it, it still has the mark by which it is found. The script runs
+    // twice, since the first end is unclear.
+    let text = format!(
+        "rm -f \"{0}\"
+env -i setsid sh -c 'echo > \"{0}\"; exec sleep 4' &
+until [ -s \"{0}\" ]; do sleep 0.01; done; echo; echo running 1 test",
+        ready.display()
+    );
+    let ran = run(&script(folder.path(), &text), "a::t", None).await;
     assert_eq!(ran.end, End::Unclear);
 }

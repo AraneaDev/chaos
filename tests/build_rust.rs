@@ -281,10 +281,13 @@ fn is_extra() { assert_eq!(extra(), 11); }
     );
 }
 
+/// With a `#[path]` only the build can tell. Without it the file is refused before that.
+const ONLY_FOR_TESTS: &str = "#[cfg(test)]\n#[path = \"helpers.rs\"]\nmod by_path;\n";
+
 #[tokio::test]
 async fn a_file_only_for_tests_or_for_nobody_is_refused() {
     let repo = Repo::package(&[
-        ("src/lib.rs", &format!("#[cfg(test)]\nmod helpers;\n{TWO}")),
+        ("src/lib.rs", &format!("{ONLY_FOR_TESTS}{TWO}")),
         (
             "src/helpers.rs",
             "pub fn three() -> i32 { 1 + 2 }\n#[test]\nfn is_three() { assert_eq!(three(), 3); }\n",
@@ -315,7 +318,7 @@ async fn a_file_that_only_a_build_script_names_is_refused() {
         let opened = repo.open(file, &Settings::default());
         opened.build_in(&repo.folder()).await.unwrap_err()
     };
-    let lib = format!("#[cfg(test)]\nmod helpers;\n{TWO}");
+    let lib = format!("{ONLY_FOR_TESTS}{TWO}");
     let script = "fn main() { println!(\"cargo:rerun-if-changed=src/helpers.rs\"); }\n";
     let files = [
         ("src/lib.rs", lib.as_str()),

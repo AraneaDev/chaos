@@ -228,6 +228,9 @@ fn both() { assert_eq!(sum(N(1), N(2)) + size(true) + size(false), 14); }
     assert_eq!(rounds, 4);
 }
 
+/// Of `instrument`, for a statement that is left out.
+const NOT_WITH_A_SWITCH: &str = "the code does not compile with it, or not with a switch for it";
+
 const GUARD: &str = "pub struct G<'a>(pub &'a mut Vec<i32>);
 impl Drop for G<'_> { fn drop(&mut self) { self.0.push(1); } }
 ";
@@ -247,7 +250,7 @@ fn t() {{ assert_eq!(f(&mut vec![]), 2); }}
     );
     let changes = [("drop(g);", ";"), ("v.len() + 1", "v.len - 1")];
     let out = built_with(&source, &changes).await;
-    assert_eq!(out.reason("drop(g);", ";"), Some(DOES_NOT_COMPILE));
+    assert_eq!(out.reason("drop(g);", ";"), Some(NOT_WITH_A_SWITCH));
     assert_eq!(out.reasons.len(), 1);
 }
 
@@ -266,7 +269,7 @@ fn t() { assert_eq!(f(\"ab\".to_string()), 3); }
     let changes = [("take(s) + 1", "takes - 1"), ("s = String::new();", ";")];
     let out = built_with(source, &changes).await;
     let again = out.reason("s = String::new();", ";");
-    assert_eq!(again, Some(DOES_NOT_COMPILE));
+    assert_eq!(again, Some(NOT_WITH_A_SWITCH));
     assert_eq!(out.reasons.len(), 1);
 }
 
