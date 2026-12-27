@@ -385,7 +385,6 @@ async fn a_test_program_without_a_harness() {
 }
 
 #[tokio::test]
-#[ignore = "Chaos does not run doc tests yet"]
 async fn examples_in_the_comments() {
     check_quiet("doc_tests", "src/lib.rs").await;
 }
