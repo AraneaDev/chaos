@@ -96,7 +96,7 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
         self.work.bounds.keep_free(Duration::ZERO);
         self.judge_all(lanes, ids).await?;
         let puts_back = self.work.puts_back.load(Ordering::Relaxed);
-        if !puts_back && self.work.has_changed().await? {
+        if !puts_back && self.work.has_changed().await?.is_some() {
             return Ok(left);
         }
         self.look_again(lanes, &mut left).await?;

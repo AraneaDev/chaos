@@ -159,6 +159,9 @@ pub(super) struct States {
     copied: Node,
     loaded: Option<Node>,
     clock: Clock,
+    runtime: PathBuf,
+    /// Folders outside of the copy that belong to its loaded state.
+    others: Vec<States>,
 }
 
 impl States {
@@ -185,7 +188,39 @@ impl States {
             copied,
             loaded: None,
             clock,
+            runtime: runtime.to_path_buf(),
+            others: Vec::new(),
         })
+    }
+
+    /// Of a folder that is no copy of anything.
+    fn of_folder(path: &Path, runtime: &Path) -> io::Result<States> {
+        let nowhere = || io::Error::from(io::ErrorKind::InvalidInput);
+        let parent = path.parent().ok_or_else(nowhere)?;
+        let name = path.file_name().and_then(OsStr::to_str);
+        fs::create_dir(runtime)?;
+        // Nothing in it has an original.
+        let empty = Node {
+            stamp: Stamp::of_path(path)?,
+            holds: Holds::Folder(BTreeMap::new()),
+        };
+        States::new(parent, name.ok_or_else(nowhere)?, path, runtime, empty)
+    }
+
+    pub(super) fn note_loaded_with(&mut self, folders: &[PathBuf]) -> Result<(), PutBackError> {
+        for path in folders {
+            if self.others.iter().any(|other| other.copy() == *path) {
+                continue;
+            }
+            let runtime = self.runtime.join(format!("other{}", self.others.len()));
+            let other = States::of_folder(path, &runtime);
+            self.others
+                .push(other.map_err(|source| PutBackError::Failed {
+                    path: path.clone(),
+                    source,
+                })?);
+        }
+        self.note_loaded()
     }
 
     /// The first place where two copies, as they were made, come from different originals.
@@ -223,7 +258,8 @@ impl States {
             source,
         })?;
         self.loaded = Some(node);
-        self.settle()
+        self.settle()?;
+        self.others.iter_mut().try_for_each(States::note_loaded)
     }
 
     /// Back to the loaded state.
@@ -233,7 +269,8 @@ impl States {
         };
         let result = self.put_back(&mut state);
         self.loaded = Some(state);
-        result
+        result?;
+        (self.others.iter_mut()).try_for_each(States::put_back_loaded)
     }
 
     /// The first entry that is not as in the state that `put_back_loaded` goes back to.
@@ -252,7 +289,15 @@ impl States {
         })?;
         let place = compare.place;
         self.settle()?;
-        Ok(is_changed.then_some(place))
+        if is_changed {
+            return Ok(Some(place));
+        }
+        for other in &mut self.others {
+            if let Some(place) = other.changed()? {
+                return Ok(Some(other.copy().join(place)));
+            }
+        }
+        Ok(None)
     }
 
     fn put_back(&self, state: &mut Node) -> Result<(), PutBackError> {

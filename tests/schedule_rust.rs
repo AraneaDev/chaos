@@ -750,3 +750,62 @@ async fn a_time_limit_knows_a_busy_machine() {
     let (audit, _others) = tokio::join!(world.audit(&[MINUS]), begin);
     audit.has_survived(MINUS);
 }
+
+/// Eight sums, of which nothing is checked by `CALLS`.
+const SUMS: &str = "pub fn sums(a: i32, b: i32) -> [i32; 8] {
+    [a + b, a + b + 1, a + b + 2, a + b + 3, a + b + 4, a + b + 5, a + b + 6, a + b + 7]
+}";
+
+/// A test that has a file for itself, as long as it does not run beside itself.
+fn uses_a_file(name: &str, file: &str, code: &str, millis: usize) -> String {
+    format!(
+        "#[test] fn {name}() {{
+    {code}
+    let file = {file};
+    assert!(!std::fs::exists(file).unwrap());
+    std::fs::write(file, \"\").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis({millis}));
+    std::fs::remove_file(file).unwrap();
+}}
+"
+    )
+}
+
+impl Audited {
+    #[track_caller]
+    fn all_have_survived(&self) {
+        assert!(self.results.outcomes.len() >= 20);
+        for (id, outcome) in &self.results.outcomes {
+            let has_survived = matches!(outcome, Outcome::Survived { .. });
+            assert!(has_survived, "{id}: {outcome:?}");
+        }
+        let unreliable = &self.results.unreliable_tests;
+        assert!(unreliable.is_empty(), "{unreliable:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_folder_of_cargo_for_tests_is_a_part_of_the_copy() {
+    let file = "concat!(env!(\"CARGO_TARGET_TMPDIR\"), \"/out.txt\")";
+    let test = uses_a_file("a", file, "a::sums(1, 2);", 25);
+    for _ in 0..2 {
+        let files = [("src/lib.rs", SUMS), ("tests/it.rs", &*test)];
+        let mut world = World::new(&files).await.workers(4);
+        let audit = world.audit(&[]).await;
+        audit.all_have_survived();
+        assert_eq!(audit.results.workers, 1);
+        let why = audit.results.one_worker_reason.unwrap();
+        assert!(why.contains("CARGO_TARGET_TMPDIR"), "{why}");
+    }
+    // It only passes when there is nothing yet, and leaves something behind.
+    let leaves = "#[test] fn a() {
+    let folder = std::path::Path::new(env!(\"CARGO_TARGET_TMPDIR\"));
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+    std::fs::create_dir(folder.join(\"made\")).unwrap();
+    std::fs::write(folder.join(\"made/out.txt\"), \"\").unwrap();
+    a::sums(1, 2);
+}";
+    let files = [("src/lib.rs", SUMS), ("tests/it.rs", leaves)];
+    let mut world = World::new(&files).await;
+    world.audit(&[]).await.all_have_survived();
+}

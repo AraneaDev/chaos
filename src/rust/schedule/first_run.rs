@@ -17,6 +17,7 @@ use std::time::Instant;
 
 pub const TESTS_WRITE: &str =
     "the tests change files in the project, so the copy is put back before each of them";
+pub const TESTS_WRITE_BESIDE: &str = "the tests change files in `CARGO_TARGET_TMPDIR`, so that folder is put back before each of them";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Test {
@@ -155,10 +156,10 @@ pub async fn first_run<'a>(
     let all: Vec<usize> = (0..tests.len()).collect();
     let mut one_lane = None;
     let mut pass = run_all(work, lanes, &tests, all.clone(), until).await?;
-    if work.has_changed().await? {
+    if let Some(why) = work.has_changed().await? {
         // What one leaves behind can keep the next from reaching something.
         work.put_back_from_now_on().await?;
-        one_lane = Some(TESTS_WRITE);
+        one_lane = Some(why);
     } else if lanes.len() > 1 && !pass.failed.is_empty() {
         let failed: Vec<usize> = pass.failed.keys().copied().collect();
         let alone = run_all(work, &mut lanes[..1], &tests, failed, until).await?;

@@ -113,13 +113,19 @@ impl CopyStates {
         self.with(States::note_loaded)
     }
 
+    /// As `note_loaded`, also for these folders outside of the copy, which are then a part of it for
+    /// `put_back_loaded` and `changed`. Those of an earlier call stay.
+    pub fn note_loaded_with(&self, folders: &[PathBuf]) -> Result<(), PutBackError> {
+        self.with(|states| states.note_loaded_with(folders))
+    }
+
     /// As it was when a session had loaded the project.
     pub fn put_back_loaded(&self) -> Result<(), PutBackError> {
         self.with(States::put_back_loaded)
     }
 
     /// The first place where the copy is no longer as `put_back_loaded` makes it, relative to the
-    /// copy. Also something that was only there for a moment, since that changes the date of its
+    /// copy, or the full path when it is in another folder. Also something that was only there for a moment, since that changes the date of its
     /// folder. Changes nothing.
     pub fn changed(&self) -> Result<Option<PathBuf>, PutBackError> {
         self.with(States::changed)

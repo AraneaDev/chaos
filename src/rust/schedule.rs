@@ -18,8 +18,8 @@
 //!   tests, because a test can see what another has left behind.
 //! - A process that was not told which change is on writes down what it reaches. Such a change is not
 //!   measured, unless a test noticed it.
-//! - All lanes use one copy of the project. When the tests change it there is one lane, and the copy
-//!   is put back before each run.
+//! - All lanes use one copy of the project, and one folder of cargo for what the tests write. When the
+//!   tests change one of them there is one lane, and both are put back before each run.
 
 mod first_run;
 mod judge;
@@ -143,8 +143,22 @@ impl Work<'_> {
         Ok(done?)
     }
 
-    async fn has_changed(&self) -> Result<bool, Failure> {
-        Ok(self.copy(CopyStates::changed).await?.is_some())
+    /// Why the copy has to be put back before each run, if the tests have changed it.
+    async fn has_changed(&self) -> Result<Option<&'static str>, Failure> {
+        // A path in the copy is relative.
+        let why = |place: PathBuf| match place.is_absolute() {
+            true => first_run::TESTS_WRITE_BESIDE,
+            false => first_run::TESTS_WRITE,
+        };
+        Ok(self.copy(CopyStates::changed).await?.map(why))
+    }
+
+    /// Takes the copy as it is now for how each run finds it, with the folders that cargo has made
+    /// for the tests, `CARGO_TARGET_TMPDIR`.
+    async fn note_loaded(&self) -> Result<(), Failure> {
+        let folders = self.ctx.folder.of_tests();
+        self.copy(move |states| states.note_loaded_with(&folders))
+            .await
     }
 
     async fn before_a_run(&self) -> Result<(), Failure> {
@@ -164,7 +178,7 @@ impl Work<'_> {
         self.copy(CopyStates::put_back_loaded).await?;
         let programs = build_original(&self.build_context()).await;
         // It has written the file anew.
-        self.copy(CopyStates::note_loaded).await?;
+        self.note_loaded().await?;
         programs.map_err(failure)
     }
 
@@ -178,7 +192,7 @@ impl Work<'_> {
         put.map_err(|error| Failure::CannotPutBack {
             text: error.to_string(),
         })?;
-        self.copy(CopyStates::note_loaded).await
+        self.note_loaded().await
     }
 }
 
@@ -262,7 +276,7 @@ async fn audit<'a, P: Fn(Progress)>(
     let mut built = build_all(work).await?;
     let _ = work.programs.set(std::mem::take(&mut built.programs));
     let _ = work.changed.set(built.instrumented.source.clone());
-    work.copy(CopyStates::note_loaded).await?;
+    work.note_loaded().await?;
     let mut rust = OfRust {
         programs: work.programs().iter().map(|p| p.target.clone()).collect(),
         building: began.elapsed(),
@@ -335,12 +349,14 @@ async fn audit<'a, P: Fn(Progress)>(
     let has_statics = built.instrumented.has_statics;
     let mut round = Judge::new(work, &seen, tally);
     let mut left = round.judge(&mut lanes, ids.clone(), has_statics).await?;
-    if !work.puts_back.load(Ordering::Relaxed) && work.has_changed().await? {
+    if !work.puts_back.load(Ordering::Relaxed)
+        && let Some(why) = work.has_changed().await?
+    {
         // A test only does this with a change on, and any other can have seen it. That can also be
         // why a test failed, so nothing that was found so far counts.
         work.put_back_from_now_on().await?;
         lanes.truncate(1);
-        one_lane = Some(first_run::TESTS_WRITE);
+        one_lane = Some(why);
         workers = 1;
         round = Judge::new(work, &seen, tally);
         left = round.judge(&mut lanes, ids, has_statics).await?;

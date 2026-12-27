@@ -41,6 +41,19 @@ impl BuildFolder {
         &self.target
     }
 
+    /// The folders that cargo has made for what tests write, `CARGO_TARGET_TMPDIR` in the tests of
+    /// `tests/`. One for each target folder, and with a `--target` one level deeper.
+    pub fn of_tests(&self) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for target in [&self.target, &self.folder.join("o")] {
+            let inside = fs::read_dir(target).into_iter().flatten().flatten();
+            let deeper = inside.map(|entry| entry.path().join("tmp"));
+            let all = std::iter::once(target.join("tmp")).chain(deeper);
+            found.extend(all.filter(|path| fs::symlink_metadata(path).is_ok_and(|it| it.is_dir())));
+        }
+        found
+    }
+
     /// Makes a second target folder, for programs of the unchanged file beside the others. It
     /// begins with the dependencies that are built already. For a thread that may block.
     pub(super) fn for_original(&self) -> impl FnOnce() -> io::Result<PathBuf> + Send + use<> {
