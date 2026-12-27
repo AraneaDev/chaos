@@ -16,7 +16,7 @@ use chaos::select::Selection;
 use chaos::switches::LeftOut;
 use common::expected::{Rows, rows_of};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -2308,6 +2308,106 @@ async fn tests_that_disturb_each_other_in_one_process_do_not_count_as_a_clash() 
     assert!(audit.all_are("killed"), "{:#?}", audit.words());
 }
 
+/// Nine functions and a test that calls them all. When one of them is wrong it needs a folder that
+/// only one test can have, and keeps it until another one wanted it too, or for half a second. So
+/// beside another worker it always fails, and alone it passes. It asserts nothing about them, but
+/// for what is in `asserts`.
+fn disturbs_itself(asserts: &str) -> Sample {
+    let functions: Vec<String> = (0..9)
+        .map(|n| format!("def f{n}(a, b):\n    return a + b\n"))
+        .collect();
+    let sample = Sample::with(
+        &functions.join("\n\n"),
+        &format!(
+            "import os, time\nimport price\n\nPLACE = os.environ['PLACE']\n\n\
+             def test_shares():\n    \
+             seen = [getattr(price, f'f{{n}}')(3, 2) for n in range(9)]\n    \
+             if seen != [5] * 9:\n        \
+             try:\n            os.mkdir(PLACE)\n        \
+             except FileExistsError:\n            \
+             open(PLACE + '.wanted', 'w').close()\n            raise\n        \
+             for _ in range(50):\n            \
+             if os.path.exists(PLACE + '.wanted'):\n                break\n            \
+             time.sleep(0.01)\n        \
+             time.sleep(0.1)\n        os.rmdir(PLACE)\n{asserts}"
+        ),
+    );
+    let place = sample.tmp.path().join("taken");
+    sample.write(
+        "conftest.py",
+        &format!("import os\nos.environ['PLACE'] = {place:?}\n"),
+    );
+    sample
+}
+
+#[tokio::test]
+async fn a_test_that_disturbs_itself_kills_nothing() {
+    let audit = disturbs_itself("").audit_by("price.py", 4).await;
+    let results = audit.results();
+    assert_eq!((results.workers, results.one_worker_reason), (4, None));
+    assert!(audit.all_are("survived"), "{:#?}", audit.words());
+    assert!(results.unreliable_tests.is_empty() && !results.partial);
+    // Each says so once, and then one worker does the rest.
+    let disturbed = &results.disturbed;
+    assert_eq!(
+        disturbed.tests,
+        BTreeSet::from(["tests/test_price.py::test_shares".to_string()])
+    );
+    assert!(
+        disturbed.changes >= 3 && disturbed.one_worker_after,
+        "{disturbed:?}"
+    );
+}
+
+/// What is caught beside others has no outcome yet, and tests that never end alone take the time
+/// that the others need.
+#[tokio::test]
+async fn what_there_is_no_time_for_alone_is_not_caught() {
+    let functions: Vec<String> = (0..15)
+        .map(|n| format!("def f{n}(a, b):\n    return a + b\n"))
+        .collect();
+    let sample = Sample::with(
+        &functions.join("\n\n"),
+        "import os, time\nimport price\n\n\
+         def test_all():\n    \
+         seen = [getattr(price, f'f{n}')(3, 2) for n in range(15)]\n    \
+         if seen != [5] * 15:\n        \
+         try:\n            os.mkdir(os.environ['SEEN'] + repr(seen))\n        \
+         except FileExistsError:\n            time.sleep(60)\n        \
+         assert False\n",
+    );
+    let seen = sample.tmp.path().join("seen");
+    sample.write(
+        "conftest.py",
+        &format!("import os\nos.environ['SEEN'] = {seen:?}\n"),
+    );
+    let audit = sample.audit_by_within("price.py", 4, 20).await;
+    let results = audit.results();
+    assert_eq!(results.workers, 4, "{:?}", results.one_worker_reason);
+    assert!(results.partial);
+    let count = |is: fn(&Outcome) -> bool| results.outcomes.values().filter(|o| is(o)).count();
+    assert_eq!(count(|o| matches!(o, Outcome::Killed { .. })), 0);
+    assert!(count(|o| matches!(o, Outcome::NotRun { .. })) > 0);
+    assert!(count(|o| matches!(o, Outcome::TimedOut)) > 0);
+}
+
+#[tokio::test]
+async fn a_true_kill_by_a_test_that_disturbs_itself_stays() {
+    let sample = disturbs_itself("    assert seen[4:] == [5] * 5\n");
+    let audit = sample.audit_by("price.py", 4).await;
+    assert_eq!(audit.results().workers, 4);
+    for mutant in &audit.mutants {
+        // Each function takes four lines.
+        let expected = if mutant.line <= 16 {
+            "survived"
+        } else {
+            "killed"
+        };
+        let outcome = &audit.results().outcomes[&mutant.id];
+        assert_eq!(word(outcome), expected, "{mutant:?}: {:#?}", audit.words());
+    }
+}
+
 /// Three functions and one test, that does `on_mistake` when one of them is wrong.
 fn three_functions(on_mistake: &str) -> Sample {
     Sample::with(
@@ -2746,7 +2846,8 @@ async fn machine_in_danger_stops_a_job_that_is_tested_again() {
     let audit = sample.audit_as("price.py", run).await;
     assert!(audit.all_are("killed"), "{:#?}", audit.words());
     let runs = fs::read(&runs).unwrap().len();
-    assert_eq!(runs, audit.mutants.len() + 1);
+    // The stopped one ran again, and so did each that was caught while others ran.
+    assert_eq!(runs, 2 * audit.mutants.len());
 }
 
 #[tokio::test]

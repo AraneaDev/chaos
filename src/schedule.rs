@@ -1,5 +1,6 @@
 //! Decides which tests run for which mutant, and what the results mean.
 
+pub(crate) mod beside;
 pub(crate) mod bounds;
 mod confirm;
 mod first_run;
@@ -23,7 +24,8 @@ use crate::python::session::still_running;
 use crate::sandbox::{PutBackError, Sandbox};
 use crate::select::Selection;
 use crate::switches::LeftOut;
-use confirm::{ToConfirm, confirm};
+pub use beside::Disturbed;
+use confirm::{Noticed, ToConfirm, confirm};
 use first_run::first_run;
 use lane::{Env, Lane};
 use mutants::Tested;
@@ -83,6 +85,8 @@ pub struct Results {
     pub workers: usize,
     /// Why that was only one, when the tests were the reason.
     pub one_worker_reason: Option<&'static str>,
+    /// Tests that only seemed to catch changes, because of what other workers did.
+    pub disturbed: Disturbed,
     /// Jobs that the final checks of the killing tests needed.
     pub confirm_jobs: usize,
     /// Sessions for mutants that work while loading that were forked from a process that
@@ -319,6 +323,7 @@ async fn audit<'a, P: Fn(Progress)>(
             has_other_reason: false,
             workers: 1,
             one_worker_reason: None,
+            disturbed: Disturbed::default(),
             confirm_jobs: 0,
             warm_sessions: 0,
             warm_lanes: 0,
@@ -408,6 +413,7 @@ async fn audit<'a, P: Fn(Progress)>(
         has_other_reason: false,
         workers,
         one_worker_reason,
+        disturbed: board.disturbed(),
         confirm_jobs: board.confirm_jobs(),
         warm_sessions: env.warm.sessions(),
         warm_lanes: env.warm.lanes(),
@@ -426,6 +432,7 @@ struct Board<P> {
 struct State<P> {
     tally: Tally<P>,
     to_confirm: ToConfirm,
+    disturbed: Disturbed,
     /// Jobs that the final checks have run.
     confirm_jobs: usize,
     /// The slowest test of the mutant that each lane is testing.
@@ -503,6 +510,7 @@ impl<P: Fn(Progress)> Board<P> {
             state: Mutex::new(State {
                 tally: Tally::new(total, progress),
                 to_confirm: ToConfirm::default(),
+                disturbed: Disturbed::default(),
                 confirm_jobs: 0,
                 running: BTreeMap::new(),
             }),
@@ -523,6 +531,26 @@ impl<P: Fn(Progress)> Board<P> {
 
     fn confirm_jobs(&self) -> usize {
         self.state.lock().unwrap().confirm_jobs
+    }
+
+    /// Something of this kill was noticed beside other workers. It has no outcome before it is
+    /// tested alone, and the time for that is kept free from now on.
+    fn wait(&self, task: Task, noticed: Option<&Noticed>) {
+        let mut state = self.state.lock().unwrap();
+        state.to_confirm.wait(task, noticed);
+    }
+
+    /// The kill of this mutant is tested alone now.
+    fn waits_no_longer(&self, id: u32) {
+        self.state.lock().unwrap().to_confirm.waits_no_longer(id);
+    }
+
+    fn disturbed(&self) -> Disturbed {
+        self.state.lock().unwrap().disturbed.clone()
+    }
+
+    fn change_disturbed(&self, change: impl FnOnce(&mut Disturbed)) {
+        change(&mut self.state.lock().unwrap().disturbed);
     }
 
     fn take_to_confirm(&self) -> ToConfirm {
@@ -554,7 +582,8 @@ impl<P: Fn(Progress)> Board<P> {
             lane.start_time()
         };
         let running = state.running.values().copied();
-        env.keep_free(state.to_confirm.time_needed(start, running));
+        let alone = state.to_confirm.time_alone(lane.start_time());
+        env.keep_free(state.to_confirm.time_needed(start, running) + alone);
     }
 
     fn end(&self, lane: &Lane<'_>) {

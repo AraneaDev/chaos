@@ -860,6 +860,7 @@ impl Job<'_> {
                 let ids: HashSet<u32> = to_test.iter().map(|m| m.id).collect();
                 left_out.retain(|l| ids.contains(&l.id));
                 left_out.extend(carried.left_out);
+                notes.extend(results.disturbed.note());
                 results.outcomes.extend(carried.outcomes);
                 repeat_notes(&earlier_runs, &carriers, notes);
                 // Saved with the results only when nothing changed while the tests ran.

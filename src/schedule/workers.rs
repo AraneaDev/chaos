@@ -1,6 +1,8 @@
-//! Tests mutants in several lanes at once. The outcomes are the same as with one lane: what
-//! load can change is done once more with nothing else running.
+//! Tests mutants in several lanes at once. The outcomes are the same as with one lane: what load
+//! or another lane can change is done once more with nothing else running, see `beside.rs`.
 
+use super::beside::{self, Parts};
+use super::confirm::Noticed;
 use super::first_run::{Seen, plain_job};
 use super::lane::{Env, Halt, Lane, Open, UnderLoad};
 use super::mutants::{Tested, in_own_session, in_shared_session};
@@ -108,10 +110,17 @@ fn is_worth_it(count: usize, main: &Lane<'_>, seen: &Seen, tasks: &[Task], made:
         }
     };
     let alone: Duration = tasks.iter().map(one).sum();
-    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    // As if each test takes the same.
+    let one_test = all_tests / u32::try_from(seen.tests.len().max(1)).unwrap_or(u32::MAX);
+    let once_more = |task: &Task| match task.while_loading {
+        true => main.start_time() + one_test + PER_JOB,
+        false => one_test + PER_JOB,
+    };
+    let once_more = tasks.iter().map(once_more).sum();
+    let others = u32::try_from(count - 1).unwrap_or(u32::MAX);
     // The copies are made one after the other, the rest is done side by side.
-    let making = made.took * (count - 1) + main.start_time() + all_tests;
-    making + alone / count < alone
+    let making = made.took * others + main.start_time() + all_tests;
+    beside::is_worth_it(count, alone, once_more, making)
 }
 
 /// Makes copies of the project until one fails.
@@ -199,19 +208,81 @@ async fn why_not_side_by_side<'a>(
     Ok(clash.then_some(TESTS_CLASH))
 }
 
-/// Tests all mutants, in all lanes. The first one is never given up.
+/// Tests all mutants, in all lanes. The first one is never given up. Now and then all lanes wait,
+/// and what was caught beside others is tested alone. When that shows that the tests disturb each
+/// other, `others` is empty afterwards.
 pub async fn test_all<'a, P: Fn(Progress)>(
     env: &Env<'_>,
     main: &mut Lane<'a>,
-    others: &mut [Lane<'a>],
+    others: &mut Vec<Lane<'a>>,
     seen: &Seen,
     board: &Board<P>,
     tasks: Vec<Task>,
-    warm_check: Option<(usize, usize)>,
+    mut warm_check: Option<(usize, usize)>,
 ) -> Result<(), Failure> {
-    let queue = Mutex::new(VecDeque::from(tasks));
-    let again = Mutex::new(Vec::new());
+    let mut left = VecDeque::from(tasks);
+    let mut again = Vec::new();
+    let mut parts = Parts::new(others.len() + 1);
+    while !left.is_empty() {
+        let size = parts.next(others.len() + 1, left.len());
+        let part = left.drain(..size).collect();
+        let mut later = side_by_side(env, main, others, (seen, board), part, warm_check).await?;
+        warm_check = None;
+        again.append(&mut later.again);
+        if later.caught.is_empty() {
+            continue;
+        }
+        // Their next mutant closes these anyway, and a mutant is still active in them.
+        let own = others.iter_mut().filter(|lane| !lane.has_shared_open());
+        join_all(own.map(|lane| Box::pin(lane.close_session())).collect()).await;
+        main.trust_only_alone();
+        later.caught.sort_by_key(|(task, _)| *task);
+        for (task, beside) in later.caught {
+            test_caught(env, main, seen, board, task, beside).await?;
+        }
+        if !others.is_empty() && board.disturbed().is_too_much() {
+            close_all(others).await;
+            others.clear();
+            board.change_disturbed(|disturbed| disturbed.one_worker_after |= !left.is_empty());
+        }
+    }
+    again.sort();
+    if !others.is_empty() {
+        main.trust_only_alone();
+    }
+    for task in again {
+        // The last try: what it measures stands, so that no mutant goes missing.
+        test(env, main, seen, board, task, Beside::Nothing).await?;
+    }
+    Ok(())
+}
+
+/// The mutants that need another run without other lanes.
+#[derive(Default)]
+struct Later {
+    /// When all others are done.
+    again: Vec<Task>,
+    /// As soon as all lanes wait, with what noticed them.
+    caught: Vec<(Task, Tested)>,
+}
+
+/// Tests these mutants in all lanes at the same time.
+async fn side_by_side<'a, P: Fn(Progress)>(
+    env: &Env<'_>,
+    main: &mut Lane<'a>,
+    others: &mut [Lane<'a>],
+    (seen, board): (&Seen, &Board<P>),
+    tasks: VecDeque<Task>,
+    warm_check: Option<(usize, usize)>,
+) -> Result<Later, Failure> {
+    let queue = Mutex::new(tasks);
+    let later = Mutex::new(Later::default());
     let lanes = others.len() + 1;
+    let beside = if lanes > 1 {
+        Beside::Lanes
+    } else {
+        Beside::NoLane
+    };
     let work = async |lane: &mut Lane<'a>| -> Result<(), Failure> {
         if let Some((loading, lanes)) = warm_check
             && lane.number() == 0
@@ -229,63 +300,149 @@ pub async fn test_all<'a, P: Fn(Progress)>(
             let Some(task) = queue.lock().unwrap().pop_front() else {
                 return Ok(());
             };
-            if let Some(task) = test(env, lane, seen, board, task, false).await? {
-                again.lock().unwrap().push(task);
+            match test(env, lane, seen, board, task, beside).await? {
+                Went::Done(_) => {}
+                Went::Again(task) => later.lock().unwrap().again.push(task),
+                Went::Caught(task, tested) => {
+                    board.wait(task, tested.noticed.as_ref());
+                    later.lock().unwrap().caught.push((task, tested));
+                }
             }
         }
     };
-    let all = std::iter::once(&mut *main).chain(others.iter_mut());
+    let all = std::iter::once(main).chain(others.iter_mut());
     try_join_all(all.map(|lane| Box::pin(work(lane))).collect()).await?;
+    Ok(later.into_inner().unwrap())
+}
 
-    let mut again = again.into_inner().unwrap();
-    again.sort();
-    for task in again {
-        // The last try: what it measures stands, so that no mutant goes missing.
-        test(env, main, seen, board, task, true).await?;
+/// Tests a mutant alone that was caught beside other lanes: first with the test that did so, and
+/// when that one passes, as any other that has to run alone.
+async fn test_caught<P: Fn(Progress)>(
+    env: &Env<'_>,
+    lane: &mut Lane<'_>,
+    seen: &Seen,
+    board: &Board<P>,
+    mut task: Task,
+    beside: Tested,
+) -> Result<(), Failure> {
+    board.waits_no_longer(task.id);
+    if let Some(Noticed::By(test)) = &beside.noticed {
+        let mut trial = task.trial(seen);
+        trial.keep_only(|id| id == test.id);
+        match run(env, lane, board, &mut task, &mut trial).await {
+            Ok(tested) if is_noticed(&tested.outcome) => {
+                board.take(task.id, tested);
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(halt) => {
+                board.take(task.id, not_run(halt)?);
+                return Ok(());
+            }
+        }
+    }
+    let went = test(env, lane, seen, board, task, Beside::Nothing).await?;
+    // It can need the tests before it to notice the mutant, and then it does so again. Without
+    // time nobody knows.
+    if let (Went::Done(now), Outcome::Killed { test }) = (went, beside.outcome) {
+        let again = matches!(&now, Outcome::Killed { test: now } if *now == test);
+        if !again && !matches!(now, Outcome::TimedOut | Outcome::NotRun { .. }) {
+            board.change_disturbed(|disturbed| disturbed.add(test));
+        }
     }
     Ok(())
 }
 
+fn is_noticed(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Killed { .. } | Outcome::TimedOut)
+}
+
+/// The outcome of a mutant for which there was no memory or no time.
+fn not_run(halt: Halt) -> Result<Tested, Failure> {
+    let reason = match halt {
+        Halt::Memory => reason::NO_MEMORY,
+        Halt::Deadline => reason::TIME_UP,
+        Halt::Failed(failure) => return Err(failure),
+    };
+    Ok(Tested {
+        outcome: Outcome::NotRun { reason },
+        noticed: None,
+    })
+}
+
+/// What can run at the same time as a mutant is tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    /// Other lanes.
+    Lanes,
+    /// Only what this lane starts itself, since it is the only one.
+    NoLane,
+    /// The same, and this is the last try.
+    Nothing,
+}
+
+/// What came of testing a mutant.
+enum Went {
+    /// The board has this outcome.
+    Done(Outcome),
+    /// It has to be tested again when all others are done.
+    Again(Task),
+    /// It was caught, and that has to happen again alone.
+    Caught(Task, Tested),
+}
+
+/// Runs the tests of `trial` with its mutant.
+async fn run<P: Fn(Progress)>(
+    env: &Env<'_>,
+    lane: &mut Lane<'_>,
+    board: &Board<P>,
+    task: &mut Task,
+    trial: &mut Trial,
+) -> Result<Tested, Halt> {
+    board.begin(env, lane, trial);
+    lane.begin();
+    let tested = if task.while_loading {
+        in_own_session(lane, task.id, trial).await
+    } else {
+        in_shared_session(lane, task.id, trial).await
+    };
+    task.reruns_left = *trial.reruns_left();
+    board.end(lane);
+    tested
+}
+
 /// Tests one mutant. Gives the task back when the result can come from what else ran, but
-/// never on the `last` try.
+/// never on the last try.
 async fn test<P: Fn(Progress)>(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
     seen: &Seen,
     board: &Board<P>,
     mut task: Task,
-    last: bool,
-) -> Result<Option<Task>, Failure> {
+    beside: Beside,
+) -> Result<Went, Failure> {
     let mut trial = task.trial(seen);
-    board.begin(env, lane, &trial);
-    lane.begin();
-    let tested = if task.while_loading {
-        in_own_session(lane, task.id, &mut trial).await
-    } else {
-        in_shared_session(lane, task.id, &mut trial).await
-    };
-    task.reruns_left = *trial.reruns_left();
-    board.end(lane);
+    let tested = run(env, lane, board, &mut task, &mut trial).await;
     let load = lane.under_load();
-    let not_run = |reason| Tested {
-        outcome: Outcome::NotRun { reason },
-        noticed: None,
-    };
+    let is_last = beside == Beside::Nothing;
     let tested = match tested {
-        Ok(tested) if !last && can_differ(&tested.outcome, lane.number(), load) => {
-            return Ok(Some(task));
+        Ok(tested) if !is_last && can_differ(&tested.outcome, lane.number(), load) => {
+            return Ok(Went::Again(task));
         }
-        Err(Halt::Memory) if !last && load.others_ran => return Ok(Some(task)),
+        Ok(tested) if beside == Beside::Lanes && is_only_seen_beside(&tested.outcome, load) => {
+            return Ok(Went::Caught(task, tested));
+        }
+        Err(Halt::Memory) if !is_last && load.others_ran => return Ok(Went::Again(task)),
         Ok(tested) => tested,
-        Err(Halt::Memory) => not_run(reason::NO_MEMORY),
-        Err(Halt::Deadline) => not_run(reason::TIME_UP),
-        Err(Halt::Failed(failure)) => return Err(failure),
+        Err(halt) => not_run(halt)?,
     };
+    let outcome = tested.outcome.clone();
     board.take(task.id, tested);
-    Ok(None)
+    Ok(Went::Done(outcome))
 }
 
-/// Whether the first lane can come to another outcome when it runs alone.
+/// Whether the first lane can come to another outcome when it runs alone. For a test that failed
+/// see `is_only_seen_beside`.
 fn can_differ(outcome: &Outcome, lane: usize, load: UnderLoad) -> bool {
     match outcome {
         // Its session may be broken in a way that the one of the first lane is not.
@@ -300,6 +457,11 @@ fn can_differ(outcome: &Outcome, lane: usize, load: UnderLoad) -> bool {
         Outcome::TimedOut => load.others_ran,
         _ => load.others_ran && load.too_slow,
     }
+}
+
+/// Whether a test failed while something ran beside it, which can be why it did.
+fn is_only_seen_beside(outcome: &Outcome, load: UnderLoad) -> bool {
+    load.others_ran && matches!(outcome, Outcome::Killed { .. })
 }
 
 pub async fn close_all(lanes: &mut [Lane<'_>]) {
@@ -330,7 +492,10 @@ mod tests {
             assert!(!can_differ(&not_measured(reason), 0, alone));
         }
         let test = String::new();
-        assert!(!can_differ(&Outcome::Killed { test }, 1, others_ran));
+        let killed = Outcome::Killed { test };
+        assert!(is_only_seen_beside(&killed, others_ran));
+        assert!(!is_only_seen_beside(&killed, alone));
+        assert!(!is_only_seen_beside(&Outcome::NotReached, others_ran));
         assert!(!can_differ(
             &not_measured(reason::OTHER_TESTS),
             1,

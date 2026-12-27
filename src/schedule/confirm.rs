@@ -10,6 +10,7 @@
 
 use super::lane::{Env, Halt, Lane, Open};
 use super::trial::{self, Ended, KnownTest};
+use super::workers::Task;
 use super::{Board, Failure, Progress, reason};
 use crate::mutant::Outcome;
 use crate::process::Signal;
@@ -31,9 +32,45 @@ pub struct ToConfirm {
     /// How long each test took, and the mutants it has noticed.
     tests: BTreeMap<String, (u64, Vec<u32>)>,
     while_loading: Vec<u32>,
+    /// The mutants that were noticed beside other workers and have to be tested alone first, each
+    /// with the test that did so, and whether it needs a session of its own.
+    waiting: BTreeMap<u32, (Option<KnownTest>, bool)>,
 }
 
 impl ToConfirm {
+    pub fn wait(&mut self, task: Task, noticed: Option<&Noticed>) {
+        let test = match noticed {
+            Some(Noticed::By(test)) => Some(test.clone()),
+            Some(Noticed::WhileLoading) | None => None,
+        };
+        self.waiting.insert(task.id, (test, task.while_loading));
+    }
+
+    pub fn waits_no_longer(&mut self, mutant: u32) {
+        self.waiting.remove(&mutant);
+    }
+
+    /// The time to keep free for testing alone what was noticed beside others, and for the checks
+    /// of the tests that did so. `start` is how long a session takes to start.
+    pub fn time_alone(&self, start: Duration) -> Duration {
+        let mut tests = BTreeMap::new();
+        let mut alone = Duration::ZERO;
+        for (test, own) in self.waiting.values() {
+            let millis = test.as_ref().map_or(0, |test| test.millis);
+            alone += Duration::from_millis(millis + 50);
+            if *own {
+                alone += start;
+            }
+            if let Some(test) = test.as_ref().filter(|t| !self.tests.contains_key(&t.id)) {
+                tests.insert(&test.id, test.millis);
+            }
+        }
+        let checks = tests
+            .values()
+            .map(|millis| Duration::from_millis(2 * millis + 50));
+        alone + checks.sum::<Duration>()
+    }
+
     pub fn add(&mut self, mutant: u32, noticed: Noticed) {
         match noticed {
             Noticed::By(test) => {
@@ -70,6 +107,7 @@ pub async fn confirm<P: Fn(Progress)>(
     let ToConfirm {
         tests,
         while_loading,
+        ..
     } = board.take_to_confirm();
     let mut in_time = true;
     let mut note = |mutants: Vec<u32>, passes: Result<Checked, Halt>| {

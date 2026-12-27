@@ -143,6 +143,8 @@ pub struct Lane<'a> {
     /// For lists of tests that ran in this order with nothing active, how many passed
     /// before the first that did not.
     orders: Vec<(Vec<String>, usize)>,
+    /// The same, with a test that did not pass while something else ran, which can be why.
+    orders_beside: Vec<(Vec<String>, usize)>,
     under_load: UnderLoad,
 }
 
@@ -178,6 +180,7 @@ impl<'a> Lane<'a> {
             tests: Vec::new(),
             start_time: Duration::ZERO,
             orders: Vec::new(),
+            orders_beside: Vec::new(),
             under_load: UnderLoad::default(),
         }
     }
@@ -722,7 +725,8 @@ impl<'a> Lane<'a> {
         run_all: bool,
     ) -> Result<bool, Halt> {
         let ids: Vec<String> = tests.iter().map(|test| test.id.clone()).collect();
-        if let Some(answer) = known_order(&self.orders, &ids[..upto]) {
+        let known = known_order(&self.orders, &ids[..upto]);
+        if let Some(answer) = known.or_else(|| known_order(&self.orders_beside, &ids[..upto])) {
             return Ok(answer);
         }
         let count = if run_all { ids.len() } else { upto };
@@ -764,8 +768,18 @@ impl<'a> Lane<'a> {
             }
             good += 1;
         }
-        self.orders.push((ids.to_vec(), good));
+        let orders = if others_ran && good < ids.len() {
+            &mut self.orders_beside
+        } else {
+            &mut self.orders
+        };
+        orders.push((ids.to_vec(), good));
         Ok(good >= upto)
+    }
+
+    /// From now on nothing runs beside this lane, so what failed then has to do so again.
+    pub fn trust_only_alone(&mut self) {
+        self.orders_beside.clear();
     }
 
     /// Closes the session and the waiting process. The lane can be used again.
