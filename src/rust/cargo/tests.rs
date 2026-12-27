@@ -1,7 +1,9 @@
+use super::toolchain::name_for_rustup;
 use super::*;
-use crate::config::UserSettings;
+use crate::config::{UserSettings, home_folder};
 use crate::host::HostCheck;
 use crate::project::{locate, open_project};
+use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use tempfile::TempDir;
 

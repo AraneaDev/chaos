@@ -15,22 +15,24 @@
 //! The copy that is built lies elsewhere, so neither rustup nor cargo would find there what belongs
 //! to the folder of the project. That is why all of it is looked up here.
 
-use crate::config::{Settings, home_folder, load_user_cargo, passwd_home};
-use crate::project::{Answer, Project, SetupError, ask, ask_in};
-use crate::sandbox::{Rules, cache_folder};
-use crate::typescript::runner::{can_run, folders_around, stays_outside, without_dots};
+mod configs;
+mod toolchain;
+
+use crate::config::Settings;
+use crate::project::{Project, SetupError, ask_in};
+use crate::sandbox::Rules;
+use crate::typescript::runner::without_dots;
+pub(crate) use configs::target_folder;
+use configs::{Configs, configs_above, read_toml};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 use toml::{Table, Value};
-
-/// The oldest Rust that Chaos runs with, and the same as text for messages.
-pub(crate) const RUST_OLDEST: (u32, u32) = (1, 94);
-pub(crate) const RUST_OLDEST_TEXT: &str = "1.94";
+pub use toolchain::{Homes, Toolchain};
+pub(crate) use toolchain::{RUST_OLDEST, RUST_OLDEST_TEXT, cargo_in, has_no_toolchain};
+use toolchain::{Source, find_toolchain};
 
 /// What `cargo metadata` can answer at most. A workspace of hundreds of packages has megabytes.
 const METADATA_CAP: usize = 64 * 1024 * 1024;
@@ -40,32 +42,6 @@ pub enum Edition {
     E2018,
     E2021,
     E2024,
-}
-
-/// The cargo and rustc of the project, not rustup, which stands in front of them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Toolchain {
-    pub cargo: PathBuf,
-    pub rustc: PathBuf,
-    pub version: (u32, u32, u32),
-    /// `rustc -vV`, for the fingerprint.
-    pub verbose: String,
-    pub host: String,
-    /// The value of `RUSTUP_TOOLCHAIN` for everything we start. `None` without rustup.
-    pub name: Option<String>,
-}
-
-impl Toolchain {
-    /// A command that uses this toolchain, also in what it starts itself, and that never makes
-    /// rustup download one.
-    pub fn command(&self, program: &Path) -> Command {
-        let mut command = Command::new(program);
-        command.env("RUSTUP_AUTO_INSTALL", "0");
-        if let Some(name) = &self.name {
-            command.env("RUSTUP_TOOLCHAIN", name);
-        }
-        command
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,54 +112,6 @@ pub struct Program {
     pub env: Vec<(OsString, OsString)>,
     pub runner: Vec<OsString>,
     pub harness: bool,
-}
-
-/// Where cargo can come from and what it reads outside the project, replaceable in tests.
-#[derive(Debug, Clone, Default)]
-struct Source {
-    /// As in the environment variable `PATH`.
-    path: Option<OsString>,
-    /// `cargo` from the user's own settings file.
-    configured: Option<PathBuf>,
-    home: Homes,
-    /// The cache folder, which the copy is in.
-    cache: Option<PathBuf>,
-}
-
-/// The folders where rustup puts cargo, for when the path does not have it: an MCP server often
-/// starts with a short one.
-#[derive(Debug, Clone, Default)]
-pub struct Homes {
-    /// `CARGO_HOME`.
-    pub cargo: Option<PathBuf>,
-    pub user: Option<PathBuf>,
-}
-
-impl Homes {
-    pub(crate) fn of_this_process() -> Homes {
-        let set = std::env::var_os("CARGO_HOME").map(PathBuf::from);
-        Homes {
-            cargo: set.filter(|folder| folder.is_absolute()),
-            user: home_folder().or_else(passwd_home),
-        }
-    }
-
-    /// Where cargo keeps its own things.
-    fn of_cargo(&self) -> Option<PathBuf> {
-        let usual = || self.user.as_ref().map(|home| home.join(".cargo"));
-        self.cargo.clone().or_else(usual)
-    }
-}
-
-impl Source {
-    fn of_this_process() -> Result<Source, SetupError> {
-        Ok(Source {
-            path: std::env::var_os("PATH"),
-            configured: load_user_cargo()?,
-            home: Homes::of_this_process(),
-            cache: cache_folder().ok(),
-        })
-    }
 }
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -264,164 +192,6 @@ fn usable_toolchain(
 }
 
 const MANIFEST: &str = "Cargo.toml";
-
-// The toolchain.
-
-/// The `cargo` of the path, else the one in the folders where rustup puts it, by the rules that
-/// Node and PHP have: never one that the project has a say in.
-pub(crate) fn cargo_in(path: Option<&OsStr>, home: &Homes, project: &[PathBuf]) -> Option<PathBuf> {
-    program_in("cargo", path, home, project)
-}
-
-fn program_in(
-    name: &str,
-    path: Option<&OsStr>,
-    home: &Homes,
-    project: &[PathBuf],
-) -> Option<PathBuf> {
-    let usual = [
-        home.cargo.as_ref().map(|folder| folder.join("bin")),
-        home.user.as_ref().map(|folder| folder.join(".cargo/bin")),
-    ];
-    std::env::split_paths(path.unwrap_or_default())
-        .chain(usual.into_iter().flatten())
-        .filter(|folder| folder.is_absolute())
-        .map(|folder| folder.join(name))
-        .find(|program| can_run(program) && stays_outside(program, project))
-}
-
-/// Whether this is what rustup says when it stands in front of nothing: no toolchain is installed,
-/// or none is the default.
-pub(crate) fn has_no_toolchain(said: &str) -> bool {
-    said.contains("rustup could not choose a version") || not_installed(said).is_some()
-}
-
-/// The line with which rustup says that the toolchain it chose is not there.
-fn not_installed(said: &str) -> Option<&str> {
-    let mut lines = said.lines();
-    let line = lines.find(|line| line.contains("toolchain '") && line.contains("not installed"))?;
-    Some(line.trim_start_matches("error:").trim())
-}
-
-/// Asks in the folder of the project, because rustup chooses by the folder, and then uses the
-/// toolchain itself, so that the choice holds in the copy too.
-fn find_toolchain(
-    project: &Project,
-    source: &Source,
-    timeout: Duration,
-) -> Result<Toolchain, SetupError> {
-    let inside = folders_around(&project.copy_root, &[".git", MANIFEST]);
-    let path = source.path.as_deref();
-    let cargo = match &source.configured {
-        Some(cargo) if can_run(cargo) => cargo.clone(),
-        Some(cargo) => {
-            // A rustc from elsewhere would hide that the setting is wrong.
-            let source = match fs::metadata(cargo) {
-                Err(error) => error,
-                Ok(_) => std::io::ErrorKind::PermissionDenied.into(),
-            };
-            let program = cargo.clone();
-            return Err(SetupError::InterpreterStart { program, source });
-        }
-        None => cargo_in(path, &source.home, &inside).ok_or(SetupError::NoCargo)?,
-    };
-    let beside = Some(cargo.with_file_name("rustc")).filter(|rustc| can_run(rustc));
-    let rustc = beside
-        .or_else(|| program_in("rustc", path, &source.home, &inside))
-        .ok_or_else(|| SetupError::NoRustc(cargo.clone()))?;
-
-    let mut command = Command::new(&rustc);
-    command
-        .args(["--print", "sysroot"])
-        .env("RUSTUP_AUTO_INSTALL", "0");
-    let answer = ask_in(&project.root, SMALL_CAP, &mut command, &rustc, timeout)?;
-    let sysroot = PathBuf::from(answer.stdout.trim());
-    if !answer.status.success() || !sysroot.is_absolute() {
-        return Err(no_answer(project, &rustc, &answer));
-    }
-    // One that was linked with `rustup toolchain link` can be without cargo. Then rustup has one
-    // for it, and so has a machine where the two are not installed together.
-    let own = |name: &str, asked: PathBuf| {
-        Some(sysroot.join("bin").join(name))
-            .filter(|program| can_run(program))
-            .unwrap_or(asked)
-    };
-    let name = name_for_rustup(&sysroot, &rustc);
-    let mut toolchain = Toolchain {
-        cargo: own("cargo", cargo),
-        rustc: own("rustc", rustc),
-        version: (0, 0, 0),
-        verbose: String::new(),
-        host: String::new(),
-        name,
-    };
-    let mut command = toolchain.command(&toolchain.rustc);
-    command.arg("-vV");
-    let answer = ask(&mut command, &toolchain.rustc, timeout)?;
-    let field = |name: &str| {
-        let mut lines = answer.stdout.lines();
-        lines.find_map(|line| Some(line.strip_prefix(name)?.trim().to_string()))
-    };
-    let release = field("release:");
-    let version = release.as_deref().and_then(numbers);
-    let (Some(release), Some(version), Some(host)) = (release, version, field("host:")) else {
-        return Err(no_answer(project, &toolchain.rustc, &answer));
-    };
-    if (version.0, version.1) < RUST_OLDEST {
-        return Err(SetupError::UnsupportedRust {
-            folder: project.root.clone(),
-            found: release,
-        });
-    }
-    toolchain.version = version;
-    toolchain.host = host;
-    toolchain.verbose = answer.stdout;
-    Ok(toolchain)
-}
-
-/// More than any answer about a toolchain.
-const SMALL_CAP: usize = 64 * 1024;
-
-/// Why rustc told nothing about itself.
-fn no_answer(project: &Project, rustc: &Path, answer: &Answer) -> SetupError {
-    if let Some(said) = not_installed(&answer.stderr) {
-        return SetupError::ToolchainNotInstalled {
-            folder: project.root.clone(),
-            said: said.to_string(),
-        };
-    }
-    if has_no_toolchain(&answer.stderr) {
-        return SetupError::NoCargo;
-    }
-    let detail = match answer.stderr.trim() {
-        "" => format!("unexpected answer: {}", answer.stdout.trim()),
-        said => said.to_string(),
-    };
-    SetupError::InterpreterFailed {
-        program: rustc.to_path_buf(),
-        detail,
-    }
-}
-
-/// How rustup knows the toolchain at `sysroot`, which `asked` led to. The path is a name too, and
-/// the only one that is known for a toolchain that was linked.
-fn name_for_rustup(sysroot: &Path, asked: &Path) -> Option<String> {
-    let folder = sysroot.parent().and_then(Path::file_name);
-    if folder.is_some_and(|folder| folder == "toolchains") {
-        return Some(sysroot.file_name()?.to_str()?.to_string());
-    }
-    let real = asked.canonicalize().ok()?;
-    let is_rustup = real.file_name().is_some_and(|name| name == "rustup")
-        || (can_run(&asked.with_file_name("rustup")) && !real.starts_with(sysroot));
-    is_rustup.then(|| sysroot.to_str().map(String::from))?
-}
-
-/// `1.94.1`, `1.101.0-nightly` and `1.95.0-beta.3`.
-fn numbers(release: &str) -> Option<(u32, u32, u32)> {
-    let plain = release.split('-').next()?;
-    let mut parts = plain.split('.').map(|part| part.parse().ok());
-    Some((parts.next()??, parts.next()??, parts.next()??))
-}
 
 // What cargo says about the packages.
 
@@ -739,15 +509,6 @@ fn patched(root: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
-// What the manifests and the config files of cargo say.
-
-/// `None` for a file that is not there or cannot be read. Cargo tells about it when it matters.
-fn read_toml(file: &Path) -> Option<Table> {
-    // Not something that waits for a writer.
-    let text = file.is_file().then(|| fs::read_to_string(file).ok())??;
-    text.parse().ok()
-}
-
 /// The top of the workspace around the package in `folder`, looking no higher than `boundary`.
 /// `None` when there is none. A package that the workspace leaves out counts too: cargo looks
 /// there all the same, and copying more changes nothing.
@@ -765,76 +526,6 @@ pub(crate) fn workspace_around<'a>(folder: &'a Path, boundary: &Path) -> Option<
         Some(named) => above == named,
         None => read_toml(&above.join(MANIFEST)).is_some_and(|m| m.contains_key("workspace")),
     })
-}
-
-/// The config files that cargo reads when it starts in a folder, the nearest first.
-struct Configs(Vec<(PathBuf, Table)>);
-
-impl Configs {
-    fn around(folder: &Path, cargo_home: Option<&Path>) -> Configs {
-        let mut files: Vec<PathBuf> = folder.ancestors().filter_map(config_in).collect();
-        if let Some(file) = cargo_home.and_then(config_of)
-            && !files.contains(&file)
-        {
-            files.push(file);
-        }
-        let read = files.into_iter().filter_map(|file| {
-            let table = read_toml(&file)?;
-            Some((file, table))
-        });
-        Configs(read.collect())
-    }
-
-    /// A text below `[build]`, from the nearest file that has it, with that file.
-    fn build(&self, key: &str) -> Option<(&Path, &str)> {
-        self.0.iter().find_map(|(file, table)| {
-            let value = table.get("build")?.get(key)?.as_str()?;
-            Some((file.as_path(), value))
-        })
-    }
-}
-
-fn config_in(folder: &Path) -> Option<PathBuf> {
-    config_of(&folder.join(".cargo"))
-}
-
-/// Of the two names cargo takes the old one when both are there.
-fn config_of(folder: &Path) -> Option<PathBuf> {
-    let mut files = ["config", "config.toml"]
-        .map(|name| folder.join(name))
-        .into_iter();
-    files.find(|file| file.is_file())
-}
-
-/// See `Workspace::configs_above`. Those that cargo also finds from the copy are left out.
-fn configs_above(project: &Project, source: &Source) -> Vec<PathBuf> {
-    let cargo_home = source.home.of_cargo();
-    let cache = source.cache.as_deref().map(real);
-    let found_there = |folder: &Path| {
-        cargo_home.as_deref() == Some(&folder.join(".cargo"))
-            || cache
-                .as_ref()
-                .is_some_and(|cache| cache.starts_with(folder))
-    };
-    let above = project.copy_root.ancestors().skip(1);
-    above
-        .filter(|folder| !found_there(folder))
-        .filter_map(config_in)
-        .collect()
-}
-
-/// The folder that `build.target-dir` names, for the copy to leave out. Cargo marks the one that it
-/// makes itself, so this is for one that was there before. `None` when the audited file or its
-/// package is in it.
-pub(crate) fn target_folder(project: &Project) -> Option<PathBuf> {
-    let cargo_home = Homes::of_this_process().of_cargo();
-    let configs = Configs::around(&project.root, cargo_home.as_deref());
-    let (file, set) = configs.build("target-dir")?;
-    // Beside the folder `.cargo`.
-    let base = file.parent()?.parent()?;
-    let folder = real(&without_dots(&base.join(set)));
-    let holds_source = project.root.starts_with(&folder) || project.file.starts_with(&folder);
-    (!holds_source).then_some(folder)
 }
 
 // Files that no audit is for.
