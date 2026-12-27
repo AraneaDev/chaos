@@ -25,8 +25,7 @@ impl Finder<'_> {
     }
 
     pub(super) fn r#while(&mut self, it: &Expr, node: &ExprWhile) {
-        let statement = (!self.is_long()).then(|| span_of(it));
-        self.tested(&node.cond, true, statement);
+        self.tested(&node.cond, true, Some(span_of(it)));
         self.in_a_loop(node.label.as_ref(), &node.body);
     }
 

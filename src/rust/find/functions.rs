@@ -1,6 +1,6 @@
 //! Functions: what they give back, `return`, and what is left of their body, `block`.
 
-use super::values::{DEFAULT, is_same, is_unit, of_return};
+use super::values::{DEFAULT, Values, is_same, is_unit, of_return};
 use super::*;
 
 /// Macros after which nothing is given back.
@@ -46,12 +46,21 @@ impl Finder<'_> {
         // Without a value to begin with, `Default` often calls `new`, or it is this function.
         let calls_itself = in_default && signature.ident == "default"
             || signature.ident == "new" && signature.inputs.is_empty();
-        let mut values = of_return(&signature.output);
+        let Values {
+            texts: mut values,
+            cut,
+        } = of_return(&signature.output);
         let count = values.len();
         if calls_itself {
             values.retain(|value| !value.contains(DEFAULT));
         }
         self.emptied(attributes, signature, body, &values, count);
+        if let ReturnType::Type(_, ty) = &signature.output
+            && cut
+            && !body.stmts.is_empty()
+        {
+            self.skip(Mutator::Block, span_of(ty), MANY_VALUES);
+        }
         let is_unit = is_unit(&signature.output);
         if is_unit {
             self.unit_block(body);
@@ -127,7 +136,7 @@ impl Finder<'_> {
         let instead = if is_unit {
             Vec::new()
         } else {
-            of_return(&node.output)
+            of_return(&node.output).texts
         };
         self.body_of_its_own(instead, |this| {
             this.given_back(&node.body);
@@ -284,6 +293,39 @@ mod tests {
         ] {
             assert!(made_in(file, Block).is_empty(), "{file}");
         }
+    }
+
+    #[test]
+    fn a_value_that_only_ends_in_a_default_still_changes() {
+        for value in [
+            "x.y() + A::default()",
+            "self.0.merge(b) | A::default()",
+            "-A::default()",
+            "a < B::default()",
+        ] {
+            let file = format!("fn f() -> A {{ {value} }}");
+            assert_eq!(replacements_in(&file, Block), ["{ Default::default() }"]);
+            assert_eq!(given("A", value), ["Default::default()"]);
+        }
+        for value in [
+            "a::A::default()",
+            "A::<u8>::default()",
+            "<A as B>::default()",
+        ] {
+            let file = format!("fn f() -> A {{ {value} }}");
+            assert!(made_in(&file, Block).is_empty(), "{value}");
+            assert!(given("A", value).is_empty(), "{value}");
+        }
+    }
+
+    #[test]
+    fn values_that_are_too_many_are_noted() {
+        for ty in ["A<A<A<A<B>>>>", "(u8, u8, u8, u8, u8, u8, u8)"] {
+            let file = format!("fn f() -> {ty} {{ a }}");
+            let noted = (1, ty.to_string(), Block, MANY_VALUES);
+            assert_eq!(skipped_in(&file), [noted]);
+        }
+        assert!(skipped_in("fn f() -> A<A<A<B>>> { a }").is_empty());
     }
 
     #[test]

@@ -59,31 +59,51 @@ fn changes_a_copy(name: &str, arguments: usize) -> bool {
     }
 }
 
-/// Whether what this gives can be gone at the end of the switch around it.
-fn is_temporary(it: &Expr) -> bool {
-    match without_brackets(it) {
-        Expr::Call(_) | Expr::MethodCall(_) | Expr::Macro(_) | Expr::Block(_) => true,
-        Expr::Try(node) => is_temporary(&node.expr),
-        Expr::Await(_) => true,
-        _ => false,
+/// Methods that can give a part of what they are on, or a reference to an item of it.
+fn gives_a_part(name: &str) -> bool {
+    matches!(
+        name,
+        "first" | "last" | "find" | "rfind" | "min" | "max" | "min_by_key" | "max_by_key"
+    )
+}
+
+/// Whether what this gives, or what it is a part of, can be gone at the end of the switch around
+/// it. Only what has a name, or is written out as a text, stays.
+fn is_temporary(mut it: &Expr) -> bool {
+    loop {
+        it = match without_brackets(it) {
+            Expr::Path(_) | Expr::Lit(_) => return false,
+            Expr::Field(node) => &node.base,
+            Expr::Index(node) => &node.expr,
+            Expr::Reference(node) => &node.expr,
+            Expr::Unary(node) if matches!(node.op, UnOp::Deref(_)) => &node.expr,
+            _ => return true,
+        };
     }
 }
 
-/// `log::a()`, and `tracing::a().b()`.
-fn is_on_a_logger(mut it: &Expr) -> bool {
+/// `log::a()`, and everything behind it in `tracing::a().b(1)?.c`.
+pub(super) fn is_on_a_logger(mut it: &Expr) -> bool {
     loop {
         it = match without_brackets(it) {
             Expr::MethodCall(node) => &node.receiver,
+            Expr::Field(node) => &node.base,
+            Expr::Await(node) => &node.base,
+            Expr::Try(node) => &node.expr,
+            Expr::Index(node) => &node.expr,
             Expr::Call(node) => match without_brackets(&node.func) {
-                Expr::Path(path) => {
-                    let names = &path.path.segments;
-                    return names.len() > 1 && LOGGERS.iter().any(|name| names[0].ident == name);
-                }
+                Expr::Path(path) => return is_of_a_logger(&path.path),
                 other => other,
             },
             _ => return false,
         };
     }
+}
+
+/// `log::a` and `tracing::b::c`.
+pub(super) fn is_of_a_logger(path: &Path) -> bool {
+    let names = &path.segments;
+    names.len() > 1 && LOGGERS.iter().any(|name| names[0].ident == name)
 }
 
 /// Whether all that this does is a call: also with `?` or `.await` behind it.
@@ -203,9 +223,6 @@ impl Finder<'_> {
     }
 
     pub(super) fn call(&mut self, it: &Expr, node: &ExprCall) {
-        if is_on_a_logger(it) {
-            return;
-        }
         if let Some(other) = least_or_most(node)
             && !self.too_long(Mutator::Logic, place_of(node.paren_token.span.open()))
         {
@@ -228,10 +245,6 @@ impl Finder<'_> {
         role: Role,
         chain: Option<Span>,
     ) {
-        // The end of a chain knows this for all of it.
-        if chain.is_none() && is_on_a_logger(it) {
-            return;
-        }
         let whole = if self.is_long() {
             chain
         } else {
@@ -270,7 +283,7 @@ impl Finder<'_> {
         }
         // It can give a part of something that is gone at the end of the switch. That has to stay
         // for the rest of the chain.
-        let is_part = is_trim || matches!(name, "first" | "last");
+        let is_part = is_trim || gives_a_part(name);
         let around = chain.filter(|_| is_part && is_temporary(&node.receiver));
 
         let mut changes = Vec::new();
@@ -396,6 +409,9 @@ mod tests {
             "tracing::info!(a = !b);",
             "log::logger().flush();",
             "tracing::a(b + 1);",
+            "log::a().b(x + 1)?;",
+            "tracing::a(1).b(2 + 3).c;",
+            "log::a(1)?.b[2].c(3).await;",
         ] {
             let file = format!("fn f() -> ! {{ {src} }}");
             assert_eq!(
@@ -470,7 +486,39 @@ mod tests {
             made("x = a().first().b();", Unwrap),
             ["1:5 a().first().b() -> (a().last()).b()"]
         );
+        for on in [
+            "a().b",
+            "a()[0]",
+            "(*a.b().unwrap())",
+            "(&a())",
+            "(a + b)",
+            "a?",
+            "a.await",
+            "(a as B)",
+            "(if a { b } else { c })",
+            "(match a { b => c })",
+            "{ a }",
+            "a!(b)",
+            "[a, b]",
+            "S { a }.b.c",
+        ] {
+            let made = made(&format!("x = {on}.trim().c();"), Unwrap);
+            let bare = on.strip_prefix('(').and_then(|on| on.strip_suffix(')'));
+            let bare = bare.unwrap_or(on);
+            let expected = format!("1:5 {on}.trim().c() -> (&({bare})[..]).c()");
+            assert_eq!(made, [expected]);
+        }
+        // Each of these can give a reference to an item.
+        for method in ["first()", "last()", "find(c)", "max()", "min_by_key(c)"] {
+            let src = format!("x = a().b().{method}.d();");
+            let all = [made(&src, Unwrap), made(&src, Logic)].concat();
+            assert!(all[0].contains(".d() -> (a().b()."), "{all:?}");
+        }
         // What a variable holds stays.
+        for on in ["a.b", "a[0]", "(*a)", "(&a.b)", "\"a\""] {
+            let made = made(&format!("x = {on}.trim().c();"), Unwrap);
+            assert!(made[0].starts_with(&format!("1:5 {on}.trim() -> ")));
+        }
         assert_eq!(
             made("x = a.trim().b();", Unwrap),
             ["1:5 a.trim() -> &(a)[..]"]

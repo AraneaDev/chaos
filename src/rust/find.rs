@@ -63,6 +63,11 @@ pub fn has_statics(file: &File) -> bool {
                 visit::visit_item(self, it);
             }
         }
+        fn visit_stmt(&mut self, it: &'ast Stmt) {
+            if !is_test_statement(it) {
+                visit::visit_stmt(self, it);
+            }
+        }
         fn visit_item_static(&mut self, _: &'ast ItemStatic) {
             self.0 = true;
         }
@@ -86,6 +91,11 @@ const LET: &str = "a `let` cannot be a side of `||`";
 const LET_GUARD: &str = "a `let` in the guard of an arm";
 const NO_VALUE: &str = "no value can be made up for this type";
 const CALLS_ITSELF: &str = "`Default::default()` would call itself here";
+const MANY_VALUES: &str = "one of more than 64 values for this type";
+const ADDS_TEXT: &str = "a text can only be added";
+const MATCHED: &str = "what a `matches!` looks at";
+const UNKNOWN_MACRO: &str = "the arguments of a macro that Chaos does not read";
+const UNREAD_MACRO: &str = "the arguments of this macro cannot be read";
 const BYTES: &str = "an empty text of bytes has another type";
 
 /// How many operators and calls around another one still let it have mutants. Each mutant
@@ -374,23 +384,71 @@ fn attributes_of_item(it: &Item) -> &[Attribute] {
     }
 }
 
-/// Those of the expressions that stand on their own as a statement.
-fn attributes_of(it: &Expr) -> &[Attribute] {
+fn own_attributes(it: &Expr) -> &[Attribute] {
     match it {
+        Expr::Array(node) => &node.attrs,
         Expr::Assign(node) => &node.attrs,
+        Expr::Async(node) => &node.attrs,
+        Expr::Await(node) => &node.attrs,
+        Expr::Binary(node) => &node.attrs,
         Expr::Block(node) => &node.attrs,
+        Expr::Break(node) => &node.attrs,
         Expr::Call(node) => &node.attrs,
+        Expr::Cast(node) => &node.attrs,
+        Expr::Closure(node) => &node.attrs,
+        Expr::Const(node) => &node.attrs,
+        Expr::Continue(node) => &node.attrs,
+        Expr::Field(node) => &node.attrs,
         Expr::ForLoop(node) => &node.attrs,
+        Expr::Group(node) => &node.attrs,
         Expr::If(node) => &node.attrs,
+        Expr::Index(node) => &node.attrs,
+        Expr::Infer(node) => &node.attrs,
+        Expr::Let(node) => &node.attrs,
+        Expr::Lit(node) => &node.attrs,
         Expr::Loop(node) => &node.attrs,
         Expr::Macro(node) => &node.attrs,
         Expr::Match(node) => &node.attrs,
         Expr::MethodCall(node) => &node.attrs,
+        Expr::Paren(node) => &node.attrs,
+        Expr::Path(node) => &node.attrs,
+        Expr::Range(node) => &node.attrs,
+        Expr::RawAddr(node) => &node.attrs,
+        Expr::Reference(node) => &node.attrs,
+        Expr::Repeat(node) => &node.attrs,
         Expr::Return(node) => &node.attrs,
+        Expr::Struct(node) => &node.attrs,
+        Expr::Try(node) => &node.attrs,
+        Expr::TryBlock(node) => &node.attrs,
+        Expr::Tuple(node) => &node.attrs,
+        Expr::Unary(node) => &node.attrs,
         Expr::Unsafe(node) => &node.attrs,
         Expr::While(node) => &node.attrs,
+        Expr::Yield(node) => &node.attrs,
         _ => &[],
     }
+}
+
+/// The attributes of an expression that is a statement. The parser puts them on the first operand
+/// in it: in `#[a] b = c` they are those of `b`.
+fn attributes_of(mut it: &Expr) -> &[Attribute] {
+    loop {
+        it = match it {
+            Expr::Assign(node) => &node.left,
+            Expr::Binary(node) => &node.left,
+            Expr::Cast(node) => &node.expr,
+            _ => return own_attributes(it),
+        };
+    }
+}
+
+fn is_test_statement(it: &Stmt) -> bool {
+    is_test(match it {
+        Stmt::Local(node) => &node.attrs,
+        Stmt::Item(node) => attributes_of_item(node),
+        Stmt::Expr(value, _) => attributes_of(value),
+        Stmt::Macro(node) => &node.attrs,
+    })
 }
 
 impl<'ast> Visit<'ast> for Finder<'_> {
@@ -398,8 +456,28 @@ impl<'ast> Visit<'ast> for Finder<'_> {
 
     fn visit_attribute(&mut self, _: &'ast Attribute) {}
 
-    /// The ones that are read are in `macros`.
-    fn visit_macro(&mut self, _: &'ast Macro) {}
+    fn visit_macro(&mut self, it: &'ast Macro) {
+        self.read_macro(it);
+    }
+
+    /// `macro_rules!` has a name, and says what a macro is.
+    fn visit_item_macro(&mut self, it: &'ast ItemMacro) {
+        if it.ident.is_none() {
+            self.read_macro(&it.mac);
+        }
+    }
+
+    fn visit_impl_item_macro(&mut self, it: &'ast ImplItemMacro) {
+        if !is_test(&it.attrs) {
+            self.read_macro(&it.mac);
+        }
+    }
+
+    fn visit_trait_item_macro(&mut self, it: &'ast TraitItemMacro) {
+        if !is_test(&it.attrs) {
+            self.read_macro(&it.mac);
+        }
+    }
 
     fn visit_item_use(&mut self, _: &'ast ItemUse) {}
 
@@ -429,11 +507,15 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_impl_item_const(&mut self, it: &'ast ImplItemConst) {
-        self.apart(CONSTANT, |this| visit::visit_impl_item_const(this, it));
+        if !is_test(&it.attrs) {
+            self.apart(CONSTANT, |this| visit::visit_impl_item_const(this, it));
+        }
     }
 
     fn visit_trait_item_const(&mut self, it: &'ast TraitItemConst) {
-        self.apart(CONSTANT, |this| visit::visit_trait_item_const(this, it));
+        if !is_test(&it.attrs) {
+            self.apart(CONSTANT, |this| visit::visit_trait_item_const(this, it));
+        }
     }
 
     fn visit_expr_const(&mut self, it: &'ast ExprConst) {
@@ -441,7 +523,15 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_variant(&mut self, it: &'ast Variant) {
-        self.apart(CONSTANT, |this| visit::visit_variant(this, it));
+        if !is_test(&it.attrs) {
+            self.apart(CONSTANT, |this| visit::visit_variant(this, it));
+        }
+    }
+
+    fn visit_field(&mut self, it: &'ast Field) {
+        if !is_test(&it.attrs) {
+            visit::visit_field(self, it);
+        }
     }
 
     fn visit_pat(&mut self, it: &'ast Pat) {
@@ -453,12 +543,6 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     fn visit_item(&mut self, it: &'ast Item) {
         if !is_test(attributes_of_item(it)) {
             visit::visit_item(self, it);
-        }
-    }
-
-    fn visit_local(&mut self, it: &'ast Local) {
-        if !is_test(&it.attrs) {
-            visit::visit_local(self, it);
         }
     }
 
@@ -510,15 +594,9 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     // What runs.
 
     fn visit_stmt(&mut self, it: &'ast Stmt) {
-        if let Stmt::Expr(value, _) = it
-            && is_test(attributes_of(value))
-        {
-            return;
-        }
-        self.statement(it);
-        match it {
-            Stmt::Macro(node) if !is_test(&node.attrs) => self.read_macro(&node.mac),
-            _ => visit::visit_stmt(self, it),
+        if !is_test_statement(it) {
+            self.statement(it);
+            visit::visit_stmt(self, it);
         }
     }
 
@@ -564,6 +642,10 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     fn visit_expr(&mut self, it: &'ast Expr) {
         let role = std::mem::take(&mut self.role);
         let chain = self.chain.take();
+        // The end of a chain knows this for all of it.
+        if is_test(own_attributes(it)) || chain.is_none() && calls::is_on_a_logger(it) {
+            return;
+        }
         // The whole chain, for what this one is on.
         let whole = |this: &Self| chain.or_else(|| (!this.is_long()).then(|| span_of(it)));
         match it {
@@ -583,13 +665,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 self.visit_expr(&node.index);
             }
             Expr::Binary(node) => self.binary(it, node, role),
-            Expr::Unary(node) => self.unary(it, node, role),
+            Expr::Unary(node) => self.unary(it, node),
             Expr::MethodCall(node) => self.method_call(it, node, role, chain),
             Expr::Call(node) => self.call(it, node),
             Expr::Closure(node) => self.closure(node),
             Expr::Macro(node) => {
                 self.filled_vec(node);
-                self.read_macro(&node.mac);
+                self.visit_macro(&node.mac);
             }
             Expr::If(node) => self.r#if(node),
             Expr::Match(node) => self.r#match(node),

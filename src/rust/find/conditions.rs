@@ -42,14 +42,20 @@ impl Finder<'_> {
             } else {
                 Mutator::Condition
             };
+            let range = span_of(test);
             if let Some(statement) = statement
-                && !self.is_long()
+                && !self.too_long(kind, range)
             {
                 let place = Place::Statement { statement };
-                self.emit_at(kind, span_of(test), "false".to_string(), place);
+                self.emit_at(kind, range, "false".to_string(), place);
             }
         } else if self.is_long() {
-            self.too_long(Mutator::Condition, span_of(test));
+            let kind = if loops && !self.wanted(Mutator::Condition) {
+                Mutator::Loop
+            } else {
+                Mutator::Condition
+            };
+            self.too_long(kind, span_of(test));
         } else {
             let range = span_of(without_brackets(test));
             if !loops {
@@ -293,6 +299,15 @@ mod tests {
                 "1:4 a < b -> true",
             ]
         );
+    }
+
+    #[test]
+    fn a_let_inside_a_long_row_is_noted() {
+        for (src, kind) in [("if let a = b {}", Condition), ("while let a = b {}", Loop)] {
+            let src = format!("x = {{ {src} }}{};", " + a".repeat(250));
+            let noted = (1, "let a = b".to_string(), kind, LONG_CHAIN);
+            assert!(skipped(&src).contains(&noted));
+        }
     }
 
     #[test]

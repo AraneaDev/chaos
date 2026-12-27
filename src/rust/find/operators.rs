@@ -137,8 +137,10 @@ impl Finder<'_> {
         let Some(group) = GROUPS.iter().find(|group| group.contains(&op)) else {
             return;
         };
-        // A text can only be added.
-        if op == "+" && joins_text(node) || self.too_long(kind, at) {
+        if op == "+" && joins_text(node) {
+            return self.skip(kind, at, ADDS_TEXT);
+        }
+        if self.too_long(kind, at) {
             return;
         }
         let range = span_of(it);
@@ -239,7 +241,7 @@ impl Finder<'_> {
         }
     }
 
-    pub(super) fn unary(&mut self, it: &Expr, node: &ExprUnary, role: Role) {
+    pub(super) fn unary(&mut self, it: &Expr, node: &ExprUnary) {
         let (kind, at) = match &node.op {
             UnOp::Not(sign) => (Mutator::Logic, place_of(sign.span())),
             UnOp::Neg(sign) => (Mutator::Sign, place_of(sign.span())),
@@ -269,8 +271,6 @@ impl Finder<'_> {
         if kind == Mutator::Logic {
             // Two of them are none.
             self.role = Role::Negated;
-        } else {
-            self.role = role;
         }
         self.visit_expr(&node.expr);
         self.operators -= 1;
@@ -315,6 +315,11 @@ mod tests {
         ] {
             assert!(made(src, Arithmetic).is_empty(), "{src}");
             assert!(made(src, Assignment).len() < 2, "{src}");
+            let noted = skipped(src);
+            assert!(
+                !noted.is_empty() && noted.iter().all(|s| s.3 == ADDS_TEXT),
+                "{noted:?}"
+            );
         }
     }
 

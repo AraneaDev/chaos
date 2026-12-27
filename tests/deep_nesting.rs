@@ -279,12 +279,21 @@ fn the_deepest_rust_that_is_let_through_does_not_overflow() {
         ("a = ", "vec![", "b", "]"),
         ("let a: ", "A<", "B", ">"),
         ("let a: ", "&", "B", ""),
+        ("fn g() -> ", "A<", "B", ">"),
+        ("fn g() -> ", "&", "B", ""),
+        ("fn g() -> ", "(u8, ", "B", ")"),
+        ("fn g() -> ", "Option<", "B", ">"),
         ("let ", "&", "b", " = c"),
         ("let ", "A(", "b", ")"),
     ] {
+        let end = if before.starts_with("fn") {
+            "{ b }"
+        } else {
+            ";"
+        };
         let source = |count: usize| {
             format!(
-                "fn f() {{ {before}{}{middle}{}; }}",
+                "fn f() {{ {before}{}{middle}{}{end} }}",
                 link.repeat(count),
                 after.repeat(count)
             )

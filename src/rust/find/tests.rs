@@ -118,6 +118,12 @@ fn nothing_in_test_code_changes() {
         "#[cfg(test)] impl A { fn f() { a(1) } }",
         "impl A { #[cfg(test)] fn f() { a(1) } }",
         "trait A { #[cfg(test)] fn f() { a(1) } }",
+        "impl A { #[cfg(test)] const B: u8 = 1; }",
+        "trait A { #[cfg(test)] const B: u8 = 1; }",
+        "enum A { #[cfg(test)] B = 1 }",
+        "struct A { #[cfg(test)] b: [u8; 1] }",
+        "#[cfg(test)] a! { 1 }",
+        "impl A { #[cfg(test)] a! { 1 } }",
         "#![cfg(test)] fn f() { a(1) }",
         "#![allow(a)]\n#![cfg(test)]\nfn f() { a(1) }",
     ] {
@@ -176,6 +182,7 @@ fn a_static_outside_of_tests_is_found() {
         "#[test] fn f() { static A: u8 = 1; }",
         "#![cfg(test)] static A: u8 = 1;",
         "a! { static A }",
+        "fn f() { #[cfg(test)] { static A: u8 = 1; } }",
     ] {
         assert!(!has(source), "{source}");
     }
@@ -211,4 +218,59 @@ async fn p(mut q: u8, &(ref r, _): &(u8, u8), [s, .., t @ 1..]: [u8; 9]) -> impl
     let file = file.replace(" && c || d {}", " && (c || d) {}");
     let found = found_in(&file, &FindOptions::default());
     assert!(found.mutants.len() > 40);
+}
+
+/// The parser puts the attribute of a statement on the first operand in it.
+#[test]
+fn a_statement_of_a_test_does_not_change() {
+    for statement in [
+        "x = 1;",
+        "self.n += 1;",
+        "a()?;",
+        "b().await;",
+        "a(1) + 1 < 2;",
+        "a(1) as u8 as u16;",
+        "a[1] = b(2) + 3;",
+        "a(1);",
+        "a.b(1);",
+        "a(1).b;",
+        "[1];",
+        "(1, 2);",
+        "[1; 2];",
+        "loop { a(1) }",
+        "while a { b(1) }",
+        "for a in b { c(1) }",
+        "if a { b(1) }",
+        "match a { _ => b(1) }",
+        "unsafe { a(1) }",
+        "{ a(1) }",
+        "async { 1 };",
+        "const { 1 };",
+        "|| 1;",
+        "&a(1);",
+        "&raw const a[1];",
+        "-1;",
+        "!a;",
+        "1;",
+        "(a = 1);",
+        "1..2;",
+        "S { a: 1 };",
+        "a!(1);",
+        "println!(\"{}\", 1 + 2);",
+        "return 1;",
+        "let a = 1;",
+        "let _ = a(1);",
+        "const A: u8 = 1;",
+    ] {
+        let file = format!("fn f() {{ #[cfg(test)] {statement} c; }}");
+        let inside = |span: Span| span.start < file.find(" c;").unwrap() && span.start > 8;
+        let found = found_in(&file, &FindOptions::default());
+        let changes: Vec<_> = found.mutants.iter().filter(|m| inside(m.span)).collect();
+        assert!(changes.is_empty(), "{statement}: {changes:?}");
+        assert_eq!(found.skipped, [], "{statement}");
+    }
+    let file = "fn f() { a([#[cfg(test)] 1, 2], #[cfg(test)] 3) }";
+    assert_eq!(made_in(file, Number).len(), 2);
+    let file = "fn f() -> S { S { #[cfg(test)] a, b, ..c } }";
+    assert_eq!(made_in(file, Mutator::Collection).len(), 1);
 }

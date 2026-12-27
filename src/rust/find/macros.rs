@@ -15,15 +15,49 @@ fn values_before_format(name: &str) -> Option<usize> {
     })
 }
 
-/// What stands between the brackets of a `matches!`, without the value.
+/// Macros that only write something down, and their short names.
+const LOGS: [&str; 15] = [
+    "debug",
+    "debug_span",
+    "enabled",
+    "error",
+    "error_span",
+    "event",
+    "info",
+    "info_span",
+    "log",
+    "log_enabled",
+    "span",
+    "trace",
+    "trace_span",
+    "warn",
+    "warn_span",
+];
+
+/// Macros of Rust itself with nothing in them that runs.
+const NOTHING_RUNS: [&str; 10] = [
+    "cfg",
+    "compile_error",
+    "concat",
+    "env",
+    "include",
+    "include_bytes",
+    "include_str",
+    "module_path",
+    "option_env",
+    "stringify",
+];
+
+/// What stands between the brackets of a `matches!`.
 struct Matches {
+    value: Expr,
     pattern: Pat,
     guard: Option<Expr>,
 }
 
 impl syn::parse::Parse for Matches {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        input.parse::<Expr>()?;
+        let value = input.parse()?;
         input.parse::<Token![,]>()?;
         let pattern = Pat::parse_multi_with_leading_vert(input)?;
         let guard = if input.peek(Token![if]) {
@@ -33,48 +67,71 @@ impl syn::parse::Parse for Matches {
             None
         };
         input.parse::<Option<Token![,]>>()?;
-        Ok(Matches { pattern, guard })
+        Ok(Matches {
+            value,
+            pattern,
+            guard,
+        })
     }
 }
 
 impl Finder<'_> {
     pub(super) fn read_macro(&mut self, mac: &Macro) {
         let name = name_of(&mac.path);
-        match name.as_str() {
-            "vec" => {
-                if let Ok(repeat) = mac.parse_body_with(|input: ParseStream<'_>| {
-                    let value: Expr = input.parse()?;
-                    input.parse::<Token![;]>()?;
-                    Ok([value, input.parse()?])
-                }) {
-                    // Here the length is a value like any other.
-                    repeat.iter().for_each(|value| self.visit_expr(value));
-                } else {
-                    self.values(mac, None);
+        let name = name.as_str();
+        // There the reason is that it is a constant, and nobody knows what is in it.
+        if mac.tokens.is_empty() || self.blocked == Some(CONSTANT) {
+            return;
+        }
+        let was_read = match (name, values_before_format(name)) {
+            ("vec", _) => self.items(mac),
+            ("matches", _) => self.matches(mac),
+            (_, Some(format)) => self.values(mac, Some(format)),
+            _ => {
+                let is_log = calls::is_of_a_logger(&mac.path) || LOGS.contains(&name);
+                if !is_log && !NOTHING_RUNS.contains(&name) {
+                    self.skip(Mutator::Call, span_of(mac), UNKNOWN_MACRO);
                 }
+                return;
             }
-            "matches" => {
-                let Ok(parts) = mac.parse_body::<Matches>() else {
-                    return;
-                };
-                self.visit_pat(&parts.pattern);
-                if let Some(guard) = &parts.guard {
-                    self.guard(guard);
-                }
-            }
-            name => {
-                if let Some(format) = values_before_format(name) {
-                    self.values(mac, Some(format));
-                }
-            }
+        };
+        if !was_read {
+            self.skip(Mutator::Call, span_of(mac), UNREAD_MACRO);
         }
     }
 
+    /// Of a `vec!`: `a, b` or `a; b`. All of these say whether they could read the macro.
+    fn items(&mut self, mac: &Macro) -> bool {
+        let repeat = mac.parse_body_with(|input: ParseStream<'_>| {
+            let value: Expr = input.parse()?;
+            input.parse::<Token![;]>()?;
+            Ok([value, input.parse()?])
+        });
+        let Ok(repeat) = repeat else {
+            return self.values(mac, None);
+        };
+        // Here the length is a value like any other.
+        repeat.iter().for_each(|value| self.visit_expr(value));
+        true
+    }
+
+    fn matches(&mut self, mac: &Macro) -> bool {
+        let Ok(parts) = mac.parse_body::<Matches>() else {
+            return false;
+        };
+        self.apart(MATCHED, |this| this.visit_expr(&parts.value));
+        self.visit_pat(&parts.pattern);
+        if let Some(guard) = &parts.guard {
+            self.guard(guard);
+        }
+        true
+    }
+
     /// `format` is the place of the text that says how to print.
-    fn values(&mut self, mac: &Macro, format: Option<usize>) {
+    fn values(&mut self, mac: &Macro, format: Option<usize>) -> bool {
         let Ok(values) = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
         else {
-            return;
+            return false;
         };
         for (index, value) in values.iter().enumerate() {
             match value {
@@ -88,6 +145,7 @@ impl Finder<'_> {
                 _ => self.visit_expr(value),
             }
         }
+        true
     }
 }
 
@@ -151,6 +209,59 @@ mod tests {
     }
 
     #[test]
+    fn what_is_not_read_in_a_macro_is_noted_once() {
+        let noted = |src: &str, reason| (1, src.to_string(), Mutator::Call, reason);
+        for src in [
+            "dbg!(a + b)",
+            "json!({ \"a\": 1 + 2, \"b\": 3 })",
+            "tokio::select! { a = b => c }",
+            "own::vec_of![1]",
+            "todo!(\"a\")",
+        ] {
+            assert_eq!(skipped(&format!("x = {src};")), [noted(src, UNKNOWN_MACRO)]);
+            assert_eq!(skipped(&format!("{src};")), [noted(src, UNKNOWN_MACRO)]);
+        }
+        for src in [
+            "vec![a => b]",
+            "assert!(a b)",
+            "println!(\"\" a)",
+            "matches!(a)",
+        ] {
+            assert_eq!(skipped(&format!("x = {src};")), [noted(src, UNREAD_MACRO)]);
+        }
+        assert_eq!(skipped_in("thread_local! { static A: u8 = 1; }").len(), 1);
+        assert_eq!(skipped_in("impl A { a! { 1 } }").len(), 1);
+        assert_eq!(skipped("println!(\"{}\", dbg!(a));").len(), 1);
+    }
+
+    #[test]
+    fn nothing_is_noted_where_no_change_is_missed() {
+        for src in [
+            "a!();",
+            "println!();",
+            "info!(\"{}\", a + 1);",
+            "log::warn!(a);",
+            "tracing::a!(b);",
+            "let _a = debug_span!(\"a\", b = 1);",
+            "x = concat!(\"a\", \"b\");",
+            "x = include_str!(\"a\");",
+            "#[cfg(test)] a!(b);",
+            "x = a(#[cfg(test)] a!(b));",
+        ] {
+            assert!(skipped(src).is_empty(), "{src}");
+        }
+        for file in [
+            "macro_rules! a { (b) => { 1 + 2 } }",
+            "const A: u8 = b!(1);",
+            "static A: B = c!(1);",
+            "fn f(a: b!(1)) {}",
+            "#[test] fn f() { a!(1) }",
+        ] {
+            assert!(skipped_in(file).is_empty(), "{file}");
+        }
+    }
+
+    #[test]
     fn the_format_never_changes() {
         let options = FindOptions {
             strings: true,
@@ -175,7 +286,8 @@ mod tests {
         assert!(made(src, Arithmetic).is_empty());
         assert_eq!(made(src, Condition).len(), 2);
         assert_eq!(made(src, Number), ["1:40 3 -> 4", "1:40 3 -> 2"]);
-        assert_eq!(skipped(src).len(), 2);
+        let reasons: Vec<_> = skipped(src).iter().map(|s| s.3).collect();
+        assert_eq!(reasons, [MATCHED, MATCHED, PATTERN, PATTERN]);
         assert!(made("x = matches!(a, b);", Condition).is_empty());
     }
 

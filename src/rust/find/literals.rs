@@ -215,7 +215,10 @@ impl Finder<'_> {
         let texts: Vec<String> = (node.fields.iter())
             .map(|field| self.splice(span_of(field), &[]))
             .collect();
-        for left_out in 0..texts.len() {
+        for (left_out, field) in node.fields.iter().enumerate() {
+            if is_test(&field.attrs) {
+                continue;
+            }
             let mut fields = texts.clone();
             fields.remove(left_out);
             fields.push(format!("..{base}"));

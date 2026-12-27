@@ -6,8 +6,20 @@ use super::*;
 /// For a type that nothing is known about. It does not compile where there is none.
 pub(super) const DEFAULT: &str = "Default::default()";
 
-/// Above this many combinations only one part differs at a time.
-const MAX_COMBINATIONS: usize = 64;
+/// How many values a type gets at most, and how many combinations of its parts are made. Above it
+/// only one part differs at a time.
+const MAX_VALUES: usize = 64;
+
+/// How many types inside each other get values of their own.
+const MAX_NESTED: usize = 16;
+
+/// The values for a type, an empty one first.
+pub(super) struct Values {
+    /// None when nothing can be made up.
+    pub texts: Vec<String>,
+    /// Whether there are more of them.
+    pub cut: bool,
+}
 
 /// Ways to write the same empty value, so that none of them takes the place of another.
 const SAME: [&[&str]; 2] = [
@@ -22,22 +34,36 @@ const SAME: [&[&str]; 2] = [
     &["Vec::new()", "Vec::default()", "vec![]"],
 ];
 
+/// `Default::default()`, `A::default()` and nothing around it.
+fn is_default(text: &str) -> bool {
+    let path = text
+        .strip_suffix("()")
+        .filter(|path| path.ends_with("default"));
+    let path = path.and_then(|path| parse_str::<ExprPath>(path).ok());
+    path.is_some_and(|node| node.path.segments.len() > 1 && name_of(&node.path) == "default")
+}
+
 /// Whether two values are the same as far as their text shows.
 pub(super) fn is_same(one: &str, other: &str) -> bool {
     let without_blanks = |text: &str| text.replace(' ', "");
-    let (one, other) = (without_blanks(one), without_blanks(other));
-    let is_default = |text: &str| text == DEFAULT || text.ends_with("::default()");
-    one == other
-        || is_default(&one) && is_default(&other)
-        || (SAME.iter()).any(|same| same.contains(&&*one) && same.contains(&&*other))
+    let (short, short_other) = (without_blanks(one), without_blanks(other));
+    short == short_other
+        || is_default(one) && is_default(other)
+        || (SAME.iter()).any(|same| same.contains(&&*short) && same.contains(&&*short_other))
 }
 
-/// The values for what a function gives back, an empty one first. None when nothing can be made
-/// up.
-pub(super) fn of_return(output: &ReturnType) -> Vec<String> {
-    match output {
-        ReturnType::Default => vec!["()".to_string()],
-        ReturnType::Type(_, ty) => of(ty),
+pub(super) fn of_return(output: &ReturnType) -> Values {
+    let mut maker = Maker {
+        nested: 0,
+        cut: false,
+    };
+    let texts = match output {
+        ReturnType::Default => texts(&["()"]),
+        ReturnType::Type(_, ty) => maker.of(ty),
+    };
+    Values {
+        texts,
+        cut: maker.cut,
     }
 }
 
@@ -57,42 +83,226 @@ fn each(values: &[String], around: impl Fn(&str) -> String) -> Vec<String> {
     values.iter().map(|value| around(value)).collect()
 }
 
-fn of(ty: &Type) -> Vec<String> {
-    match ty {
-        Type::Paren(node) => of(&node.elem),
-        Type::Group(node) => of(&node.elem),
-        Type::Tuple(node) if node.elems.is_empty() => texts(&["()"]),
-        Type::Tuple(node) => {
-            let parts: Vec<_> = node.elems.iter().map(of).collect();
-            let comma = if parts.len() == 1 { "," } else { "" };
-            (combinations(&parts).iter())
-                .map(|parts| format!("({}{comma})", parts.join(", ")))
-                .collect()
+/// Goes down into a type.
+struct Maker {
+    nested: usize,
+    cut: bool,
+}
+
+impl Maker {
+    fn of(&mut self, ty: &Type) -> Vec<String> {
+        if self.nested == MAX_NESTED {
+            self.cut = true;
+            return texts(&[DEFAULT]);
         }
-        Type::Array(node) => each(&of(&node.elem), |value| {
-            let length = tokens_of(&node.len);
-            if is_plain(value) {
-                format!("[{value}; {length}]")
-            } else {
-                // The other form copies the value, which not every type can.
-                format!("::std::array::from_fn(|_| {value})")
+        self.nested += 1;
+        let mut values = self.made_up(ty);
+        self.nested -= 1;
+        // What is left has the first values of what is inside.
+        self.cut |= values.len() > MAX_VALUES;
+        values.truncate(MAX_VALUES);
+        values
+    }
+
+    fn made_up(&mut self, ty: &Type) -> Vec<String> {
+        match ty {
+            Type::Paren(node) => self.of(&node.elem),
+            Type::Group(node) => self.of(&node.elem),
+            Type::Tuple(node) if node.elems.is_empty() => texts(&["()"]),
+            Type::Tuple(node) => {
+                let parts: Vec<_> = node.elems.iter().map(|part| self.of(part)).collect();
+                let comma = if parts.len() == 1 { "," } else { "" };
+                (self.combinations(&parts).iter())
+                    .map(|parts| format!("({}{comma})", parts.join(", ")))
+                    .collect()
             }
-        }),
-        Type::Reference(node) => of_reference(node),
-        Type::ImplTrait(node) => match item_of_iterator(&node.bounds) {
-            Some(item) => {
-                let mut values = texts(&["::std::iter::empty()"]);
-                values.extend(each(&of(item), |value| {
-                    format!("::std::iter::once({value})")
-                }));
+            Type::Array(node) => each(&self.of(&node.elem), |value| {
+                let length = tokens_of(&node.len);
+                if is_plain(value) {
+                    format!("[{value}; {length}]")
+                } else {
+                    // The other form copies the value, which not every type can.
+                    format!("::std::array::from_fn(|_| {value})")
+                }
+            }),
+            Type::Reference(node) => self.of_reference(node),
+            Type::ImplTrait(node) => match item_of_iterator(&node.bounds) {
+                Some(item) => {
+                    let mut values = texts(&["::std::iter::empty()"]);
+                    values.extend(each(&self.of(item), |value| {
+                        format!("::std::iter::once({value})")
+                    }));
+                    values
+                }
+                None => Vec::new(),
+            },
+            Type::Path(node) => self.of_path(node),
+            // Without a size, or never there at all.
+            Type::Never(_) | Type::TraitObject(_) | Type::Slice(_) => Vec::new(),
+            _ => texts(&[DEFAULT]),
+        }
+    }
+
+    fn of_reference(&mut self, node: &TypeReference) -> Vec<String> {
+        match &*node.elem {
+            ty if is_named(ty, "str") => {
+                if node.mutability.is_some() {
+                    texts(&["String::new().leak()", "\"xyzzy\".to_string().leak()"])
+                } else {
+                    texts(&["\"\"", "\"xyzzy\""])
+                }
+            }
+            Type::Slice(slice) => each(&self.of_list(&slice.elem), |value| {
+                format!("Vec::leak({value})")
+            }),
+            other => each(&self.of(other), |value| {
+                format!("Box::leak(Box::new({value}))")
+            }),
+        }
+    }
+
+    /// A `Vec`: an empty one and one with a single item.
+    fn of_list(&mut self, item: &Type) -> Vec<String> {
+        let mut values = texts(&["Vec::new()"]);
+        values.extend(each(&self.of(item), |value| format!("vec![{value}]")));
+        values
+    }
+
+    fn of_path(&mut self, node: &TypePath) -> Vec<String> {
+        if node.qself.is_some() {
+            return texts(&[DEFAULT]);
+        }
+        let types = types_in(&node.path);
+        let name = name_of(&node.path);
+        let path = || path_before_types(&node.path);
+        match (name.as_str(), types.as_slice()) {
+            ("bool", []) => texts(&["false", "true"]),
+            ("i8" | "i16" | "i32" | "i64" | "i128" | "isize", []) => texts(&["0", "1", "-1"]),
+            ("u8" | "u16" | "u32" | "u64" | "u128" | "usize", []) => texts(&["0", "1"]),
+            ("f32" | "f64", []) => texts(&["0.0", "1.0", "-1.0"]),
+            ("String", []) => texts(&["String::new()", "\"xyzzy\".to_string()"]),
+            // On its own it has no size.
+            ("str", []) => Vec::new(),
+            ("Option", [ty]) => {
+                let mut values = texts(&["None"]);
+                values.extend(each(&self.of(ty), |value| format!("Some({value})")));
                 values
             }
-            None => Vec::new(),
-        },
-        Type::Path(node) => of_path(node),
-        // Without a size, or never there at all.
-        Type::Never(_) | Type::TraitObject(_) | Type::Slice(_) => Vec::new(),
-        _ => texts(&[DEFAULT]),
+            ("Result", [ty, ..]) => each(&self.of(ty), |value| format!("Ok({value})")),
+            // Such as `fmt::Result`.
+            ("Result", []) => texts(&["Ok(Default::default())"]),
+            ("Box" | "Rc" | "Arc", [ty]) if is_named(ty, "str") => {
+                texts(&["\"\".into()", "\"xyzzy\".into()"])
+            }
+            ("Box" | "Rc" | "Arc", [Type::Slice(slice)]) => {
+                each(&self.of_list(&slice.elem), |value| {
+                    format!("{value}.into()")
+                })
+            }
+            ("Box" | "Rc" | "Arc" | "Cell" | "RefCell" | "Mutex" | "RwLock", [ty]) => {
+                each(&self.of(ty), |value| format!("{}::new({value})", path()))
+            }
+            ("Cow", [ty]) => self.of_cow(ty, &path()),
+            ("Vec", [ty]) => self.of_list(ty),
+            ("VecDeque" | "BinaryHeap" | "BTreeSet" | "HashSet" | "LinkedList", [ty]) => {
+                of_collection(&path(), &self.of(ty))
+            }
+            ("HashMap" | "BTreeMap", [key, value]) => {
+                let parts = [self.of(key), self.of(value)];
+                let pairs = self.combinations(&parts);
+                let pairs: Vec<_> = (pairs.iter())
+                    .map(|pair| format!("({})", pair.join(", ")))
+                    .collect();
+                of_collection(&path(), &pairs)
+            }
+            // With a way to hash of its own.
+            ("HashSet", [ty, _]) => {
+                let mut values = texts(&[DEFAULT]);
+                values.extend(each(&self.of(ty), collected));
+                values
+            }
+            ("HashMap", [key, value, _]) => {
+                let parts = [self.of(key), self.of(value)];
+                let mut values = texts(&[DEFAULT]);
+                values.extend(
+                    (self.combinations(&parts).iter())
+                        .map(|pair| collected(&format!("({})", pair.join(", ")))),
+                );
+                values
+            }
+            ("NonZero", [Type::Path(number)]) => non_zero(&name_of(&number.path), &path()),
+            (name, []) if name.starts_with("NonZero") => {
+                non_zero(&name["NonZero".len()..].to_lowercase(), &path())
+            }
+            // It can hold a value or many, and has one of these when it does.
+            (_, [ty]) => {
+                let mut values = texts(&[DEFAULT]);
+                values.push(format!("{}::new()", path()));
+                for value in self.of(ty) {
+                    values.push(collected(&value));
+                    values.push(format!("{}::new({value})", path()));
+                    values.push(format!("{}::from({value})", path()));
+                }
+                values
+            }
+            _ => texts(&[DEFAULT]),
+        }
+    }
+
+    fn of_cow(&mut self, ty: &Type, path: &str) -> Vec<String> {
+        let borrowed = match ty {
+            ty if is_named(ty, "str") => texts(&["\"\"", "\"xyzzy\""]),
+            Type::Slice(slice) => each(&self.of_list(&slice.elem), |value| {
+                format!("Vec::leak({value})")
+            }),
+            other => each(&self.of(other), |value| {
+                format!("Box::leak(Box::new({value}))")
+            }),
+        };
+        (borrowed.iter())
+            .flat_map(|value| {
+                [
+                    format!("{path}::Borrowed({value})"),
+                    format!("{path}::Owned({value}.to_owned())"),
+                ]
+            })
+            .collect()
+    }
+
+    /// Every value of each part with every one of the others, or when that is too much one part at a
+    /// time, next to the first value of the others.
+    fn combinations(&mut self, parts: &[Vec<String>]) -> Vec<Vec<String>> {
+        let count = (parts.iter()).try_fold(1usize, |count, part| count.checked_mul(part.len()));
+        if count == Some(0) {
+            return Vec::new();
+        }
+        if count.is_some_and(|count| count <= MAX_VALUES) {
+            return parts.iter().fold(vec![Vec::new()], |rows, part| {
+                rows.iter()
+                    .flat_map(|row| {
+                        part.iter().map(|value| {
+                            let mut row = row.clone();
+                            row.push(value.clone());
+                            row
+                        })
+                    })
+                    .collect()
+            });
+        }
+        self.cut = true;
+        let first: Vec<String> = parts.iter().map(|part| part[0].clone()).collect();
+        let mut rows = vec![first.clone()];
+        for (index, part) in parts.iter().enumerate() {
+            for value in &part[1..] {
+                if rows.len() == MAX_VALUES {
+                    return rows;
+                }
+                let mut row = first.clone();
+                row[index] = value.clone();
+                rows.push(row);
+            }
+        }
+        rows
     }
 }
 
@@ -107,27 +317,6 @@ fn tokens_of(it: &impl quote::ToTokens) -> String {
 
 fn is_named(ty: &Type, name: &str) -> bool {
     matches!(ty, Type::Path(node) if node.path.is_ident(name))
-}
-
-fn of_reference(node: &TypeReference) -> Vec<String> {
-    match &*node.elem {
-        ty if is_named(ty, "str") => {
-            if node.mutability.is_some() {
-                texts(&["String::new().leak()", "\"xyzzy\".to_string().leak()"])
-            } else {
-                texts(&["\"\"", "\"xyzzy\""])
-            }
-        }
-        Type::Slice(slice) => each(&of_list(&slice.elem), |value| format!("Vec::leak({value})")),
-        other => each(&of(other), |value| format!("Box::leak(Box::new({value}))")),
-    }
-}
-
-/// A `Vec`: an empty one and one with a single item.
-fn of_list(item: &Type) -> Vec<String> {
-    let mut values = texts(&["Vec::new()"]);
-    values.extend(each(&of(item), |value| format!("vec![{value}]")));
-    values
 }
 
 fn item_of_iterator<'a>(bounds: impl IntoIterator<Item = &'a TypeParamBound>) -> Option<&'a Type> {
@@ -166,90 +355,17 @@ fn types_in(path: &Path) -> Vec<&Type> {
 
 /// A path as it is written, without the types at its end.
 fn path_before_types(path: &Path) -> String {
-    let mut path = path.clone();
-    if let Some(last) = path.segments.last_mut() {
-        last.arguments = PathArguments::None;
+    let mut text = String::new();
+    if path.leading_colon.is_some() {
+        text.push_str("::");
+    }
+    let last = path.segments.len().saturating_sub(1);
+    for segment in path.segments.iter().take(last) {
+        text.push_str(&tokens_of(segment).replace(' ', ""));
+        text.push_str("::");
     }
     // Types in the middle need a `::` in an expression.
-    let text = tokens_of(&path).replace(' ', "");
-    text.replace("::<", "<").replace('<', "::<")
-}
-
-fn of_path(node: &TypePath) -> Vec<String> {
-    if node.qself.is_some() {
-        return texts(&[DEFAULT]);
-    }
-    let types = types_in(&node.path);
-    let name = name_of(&node.path);
-    let path = || path_before_types(&node.path);
-    match (name.as_str(), types.as_slice()) {
-        ("bool", []) => texts(&["false", "true"]),
-        ("i8" | "i16" | "i32" | "i64" | "i128" | "isize", []) => texts(&["0", "1", "-1"]),
-        ("u8" | "u16" | "u32" | "u64" | "u128" | "usize", []) => texts(&["0", "1"]),
-        ("f32" | "f64", []) => texts(&["0.0", "1.0", "-1.0"]),
-        ("String", []) => texts(&["String::new()", "\"xyzzy\".to_string()"]),
-        // On its own it has no size.
-        ("str", []) => Vec::new(),
-        ("Option", [ty]) => {
-            let mut values = texts(&["None"]);
-            values.extend(each(&of(ty), |value| format!("Some({value})")));
-            values
-        }
-        ("Result", [ty, ..]) => each(&of(ty), |value| format!("Ok({value})")),
-        // Such as `fmt::Result`.
-        ("Result", []) => texts(&["Ok(Default::default())"]),
-        ("Box" | "Rc" | "Arc", [ty]) if is_named(ty, "str") => {
-            texts(&["\"\".into()", "\"xyzzy\".into()"])
-        }
-        ("Box" | "Rc" | "Arc", [Type::Slice(slice)]) => {
-            each(&of_list(&slice.elem), |value| format!("{value}.into()"))
-        }
-        ("Box" | "Rc" | "Arc" | "Cell" | "RefCell" | "Mutex" | "RwLock", [ty]) => {
-            each(&of(ty), |value| format!("{}::new({value})", path()))
-        }
-        ("Cow", [ty]) => of_cow(ty, &path()),
-        ("Vec", [ty]) => of_list(ty),
-        ("VecDeque" | "BinaryHeap" | "BTreeSet" | "HashSet" | "LinkedList", [ty]) => {
-            of_collection(&path(), &of(ty))
-        }
-        ("HashMap" | "BTreeMap", [key, value]) => {
-            let pairs = combinations(&[of(key), of(value)]);
-            let pairs: Vec<_> = (pairs.iter())
-                .map(|pair| format!("({})", pair.join(", ")))
-                .collect();
-            of_collection(&path(), &pairs)
-        }
-        // With a way to hash of its own.
-        ("HashSet", [ty, _]) => {
-            let mut values = texts(&[DEFAULT]);
-            values.extend(each(&of(ty), collected));
-            values
-        }
-        ("HashMap", [key, value, _]) => {
-            let mut values = texts(&[DEFAULT]);
-            values.extend(
-                (combinations(&[of(key), of(value)]).iter())
-                    .map(|pair| collected(&format!("({})", pair.join(", ")))),
-            );
-            values
-        }
-        ("NonZero", [Type::Path(number)]) => non_zero(&name_of(&number.path), &path()),
-        (name, []) if name.starts_with("NonZero") => {
-            non_zero(&name["NonZero".len()..].to_lowercase(), &path())
-        }
-        // It can hold a value or many, and has one of these when it does.
-        (_, [ty]) => {
-            let mut values = texts(&[DEFAULT]);
-            values.push(format!("{}::new()", path()));
-            for value in of(ty) {
-                values.push(collected(&value));
-                values.push(format!("{}::new({value})", path()));
-                values.push(format!("{}::from({value})", path()));
-            }
-            values
-        }
-        _ => texts(&[DEFAULT]),
-    }
+    text.replace("::<", "<").replace('<', "::<") + &name_of(path)
 }
 
 fn collected(value: &str) -> String {
@@ -262,22 +378,6 @@ fn of_collection(path: &str, items: &[String]) -> Vec<String> {
     values
 }
 
-fn of_cow(ty: &Type, path: &str) -> Vec<String> {
-    let borrowed = match ty {
-        ty if is_named(ty, "str") => texts(&["\"\"", "\"xyzzy\""]),
-        Type::Slice(slice) => each(&of_list(&slice.elem), |value| format!("Vec::leak({value})")),
-        other => each(&of(other), |value| format!("Box::leak(Box::new({value}))")),
-    };
-    (borrowed.iter())
-        .flat_map(|value| {
-            [
-                format!("{path}::Borrowed({value})"),
-                format!("{path}::Owned({value}.to_owned())"),
-            ]
-        })
-        .collect()
-}
-
 /// Not with `try_into`, which edition 2018 does not have at hand.
 fn non_zero(number: &str, path: &str) -> Vec<String> {
     let one = |value: &str| format!("{path}::new({value}).unwrap()");
@@ -288,44 +388,12 @@ fn non_zero(number: &str, path: &str) -> Vec<String> {
     }
 }
 
-/// Every value of each part with every one of the others, or when that is too much one part at a
-/// time, next to the first value of the others.
-fn combinations(parts: &[Vec<String>]) -> Vec<Vec<String>> {
-    let count = (parts.iter()).try_fold(1usize, |count, part| count.checked_mul(part.len()));
-    if count == Some(0) {
-        return Vec::new();
-    }
-    if count.is_some_and(|count| count <= MAX_COMBINATIONS) {
-        return parts.iter().fold(vec![Vec::new()], |rows, part| {
-            rows.iter()
-                .flat_map(|row| {
-                    part.iter().map(|value| {
-                        let mut row = row.clone();
-                        row.push(value.clone());
-                        row
-                    })
-                })
-                .collect()
-        });
-    }
-    let first: Vec<String> = parts.iter().map(|part| part[0].clone()).collect();
-    let mut rows = vec![first.clone()];
-    for (index, part) in parts.iter().enumerate() {
-        for value in &part[1..] {
-            let mut row = first.clone();
-            row[index] = value.clone();
-            rows.push(row);
-        }
-    }
-    rows
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn values(ty: &str) -> Vec<String> {
-        of(&parse_str(ty).unwrap())
+        of_return(&parse_str(&format!("-> {ty}")).unwrap()).texts
     }
 
     #[test]
@@ -471,10 +539,25 @@ mod tests {
     }
 
     #[test]
+    fn a_type_in_a_type_in_a_type_has_a_limit() {
+        for depth in [4, 9, 11, 40, 5_000] {
+            let ty = format!("{}B{}", "A<".repeat(depth), ">".repeat(depth));
+            let all = on_stack(STACK_BYTES, || values(&ty)).unwrap();
+            assert_eq!(all.len(), MAX_VALUES, "{depth}");
+            assert_eq!(all[0], DEFAULT);
+            assert_eq!(all[2], format!("::std::iter::once({DEFAULT}).collect()"));
+        }
+        let wide = format!("({})", "u8, ".repeat(3_000));
+        assert_eq!(values(&wide).len(), MAX_VALUES);
+        assert_eq!(values("Option<(u8, u8, u8, u8, u8, u8)>").len(), MAX_VALUES);
+    }
+
+    #[test]
     fn the_same_value_in_another_way_is_the_same() {
         assert!(is_same("vec![]", "Vec::new()"));
         assert!(is_same("\"\" . to_string()", "String::new()"));
         assert!(is_same("Foo::default()", DEFAULT));
         assert!(!is_same("vec![1]", "Vec::new()"));
+        assert!(!is_same("a + Foo::default()", DEFAULT));
     }
 }
