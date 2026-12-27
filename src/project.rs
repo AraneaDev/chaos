@@ -230,6 +230,10 @@ pub enum SetupError {
     #[error("{0} is a test file. Audit the code it tests instead.")]
     TestFile(String),
     #[error(
+        "{0} is only compiled for tests: the `mod` for it is behind `#[cfg(test)]`. Audit the code that the tests are for instead."
+    )]
+    OnlyForTests(String),
+    #[error(
         "{} is not inside a folder Chaos may use ({}). Add its folder to allowed_folders in your own settings file ({USER_FILE}).",
         .file.display(), .allowed
     )]

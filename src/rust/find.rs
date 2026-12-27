@@ -392,7 +392,7 @@ fn needs_test(meta: &Meta) -> bool {
 }
 
 /// `#[cfg(test)]`, `#[test]` and what is named like it, such as `#[tokio::test]`.
-fn is_test(attributes: &[Attribute]) -> bool {
+pub(super) fn is_test(attributes: &[Attribute]) -> bool {
     attributes.iter().any(|attribute| {
         if attribute.path().is_ident("cfg") {
             return attribute.parse_args().is_ok_and(|meta| needs_test(&meta));

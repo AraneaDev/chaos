@@ -26,6 +26,7 @@
 mod configs;
 mod toolchain;
 
+use super::modules::is_only_for_tests;
 use crate::config::Settings;
 use crate::project::{Project, SetupError, ask_in};
 use crate::sandbox::Rules;
@@ -369,7 +370,8 @@ impl Package {
         }
     }
 
-    /// An error for the main file of something that no test runs, wherever the manifest puts it.
+    /// An error for the main file of something that no test runs, wherever the manifest puts it, and
+    /// for a file that is only there for the tests.
     /// Those in their usual folders are refused by `refused` already.
     fn refuse_if_never_tested(&self, project: &Project) -> Result<(), SetupError> {
         let file = real(&project.file);
@@ -377,7 +379,11 @@ impl Package {
         let shown = shown.display().to_string();
         let mut targets = self.targets.iter();
         let Some(target) = targets.find(|target| real(&target.src_path) == file) else {
-            return Ok(());
+            let mains = self.targets.iter().map(|target| real(&target.src_path));
+            return match is_only_for_tests(&file, &mains.collect::<Vec<_>>()) {
+                true => Err(SetupError::OnlyForTests(shown)),
+                false => Ok(()),
+            };
         };
         match target.kind.first().map(String::as_str) {
             Some("custom-build") => Err(SetupError::BuildScript(shown)),
