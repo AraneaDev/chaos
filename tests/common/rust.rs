@@ -9,7 +9,7 @@ use chaos::project::{Project, SetupError, locate, open_project};
 use chaos::rust::build::{Bounds, BuildContext, BuildError, BuildFolder, Built, build};
 use chaos::rust::cargo::{Program, Workspace, find_workspace};
 use chaos::rust::find::find_mutants;
-use chaos::rust::helper::{self, ACTIVE, ANOTHER_BUILD, REACH, TOKEN, reach_len};
+use chaos::rust::helper::{self, ACTIVE, ANOTHER_BUILD, REACH, TOKEN, make_reach_file};
 use chaos::sandbox::Sandbox;
 use std::collections::BTreeSet;
 use std::fs;
@@ -111,10 +111,7 @@ pub async fn helper(workspace: &Workspace) -> (&'static Path, &'static Path) {
         let tmp = TempDir::new().unwrap();
         let lost = tmp.path().join("lost");
         let file = helper::compile(&workspace.toolchain, None, tmp.path(), &lost).await;
-        fs::File::create(&lost)
-            .unwrap()
-            .set_len(reach_len(1000))
-            .unwrap();
+        make_reach_file(&lost, 1000).unwrap();
         (tmp, file.unwrap(), lost)
     });
     let (_, file, lost) = made.await;
@@ -210,8 +207,8 @@ pub struct Ran {
 pub async fn run(opened: &Opened, program: &Program, active: u32) -> Ran {
     let folder = TempDir::new().unwrap();
     let reach = folder.path().join("reach");
-    let len = reach_len(opened.found.mutants.iter().map(|m| m.id).max().unwrap_or(0));
-    fs::File::create(&reach).unwrap().set_len(len).unwrap();
+    let last = opened.found.mutants.iter().map(|m| m.id).max();
+    make_reach_file(&reach, last.unwrap_or(0)).unwrap();
     let mut words = program
         .runner
         .iter()
