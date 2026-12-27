@@ -123,6 +123,7 @@ pub(super) struct Cargo<'a> {
     scripts: PathBuf,
     target_dir: PathBuf,
     target: Option<String>,
+    /// To give with `--config`, the last one counts most.
     configs: Vec<PathBuf>,
     /// The number of jobs comes from the user.
     has_jobs: bool,
@@ -145,7 +146,7 @@ impl<'a> Cargo<'a> {
             scripts,
             target_dir,
             target: target_of_build(ctx.workspace),
-            configs: configs_for_copy(ctx),
+            configs: configs_for_copy(ctx)?,
             has_jobs,
             one_job: false,
             end,
@@ -733,12 +734,26 @@ pub fn target_of_build(workspace: &crate::rust::cargo::Workspace) -> Option<Stri
     target.filter(|target| !target.is_empty())
 }
 
-/// The files to give with `--config`, the last one counts most. Those win over what cargo finds by
-/// itself, so when there is one from above the project, the ones in the copy follow it.
-fn configs_for_copy(ctx: &BuildContext<'_>) -> Vec<PathBuf> {
+/// Puts the config files from above the project above the copy, where cargo finds them by itself, and
+/// below everything that is in the copy. Given with `--config` they would win over that, and with
+/// those of the copy after them cargo 1.94 has the lists in there twice, such as a runner for
+/// `cfg(..)`. That is only for a file with the old name `config`, which cannot be included.
+fn configs_for_copy(ctx: &BuildContext<'_>) -> io::Result<Vec<PathBuf>> {
     let above = &ctx.workspace.configs_above;
     if above.is_empty() {
-        return vec![];
+        return Ok(vec![]);
+    }
+    let has_new_name = |file: &PathBuf| file.extension().is_some_and(|end| end == "toml");
+    if above.iter().all(has_new_name)
+        && let Some(folder) = ctx.sandbox.copy().parent()
+    {
+        // Of these the last one counts most.
+        let paths: Vec<String> = above.iter().rev().map(|file| toml_text(file)).collect();
+        let folder = folder.join(".cargo");
+        fs::create_dir_all(&folder)?;
+        let text = format!("include = [{}]\n", paths.join(", "));
+        fs::write(folder.join("config.toml"), text)?;
+        return Ok(vec![]);
     }
     let folder = ctx.sandbox.path_of(&ctx.workspace.folder);
     let inside = folder.ancestors();
@@ -746,7 +761,7 @@ fn configs_for_copy(ctx: &BuildContext<'_>) -> Vec<PathBuf> {
     let nearest_first = inside.filter_map(config_in).chain(above.iter().cloned());
     let mut configs: Vec<PathBuf> = nearest_first.collect();
     configs.reverse();
-    configs
+    Ok(configs)
 }
 
 /// Names what the config file includes from outside the copy by its full path, in the copy: a

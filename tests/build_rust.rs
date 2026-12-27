@@ -244,6 +244,8 @@ fn a_runner_of_every_form_works() {
                 "home/" => "home/config.toml".to_string(),
                 place => format!("{place}.cargo/config.toml"),
             };
+            // With one above the project as well, which must not change what the project says.
+            repo.write(".cargo/config.toml", "[env]\nABOVE = \"1\"\n");
             repo.write(&file, &config.replace("RUN", runner));
         }
         let output = chaos.output().unwrap();

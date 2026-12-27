@@ -98,9 +98,8 @@ pub struct Workspace {
     /// The folders of all packages of the workspace.
     pub members: Vec<PathBuf>,
     pub features: Features,
-    /// The config files of cargo in folders above the copy, the nearest first. Cargo does not find
-    /// them from the copy, so they are given to it with `--config`. There the last one wins, and all
-    /// win over the files that cargo finds, so one inside the copy has to follow them.
+    /// The config files of cargo in folders above the project, the nearest first. Cargo does not find
+    /// them from the copy, so the build gives them to it.
     pub configs_above: Vec<PathBuf>,
     /// Config files in folders above the cache folder, the nearest first, that cargo does not read in
     /// the project. It does in the copy.
