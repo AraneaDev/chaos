@@ -134,15 +134,15 @@ pub async fn list(work: &Work<'_>, lane: &Lane<'_>) -> Result<Vec<Test>, Failure
 
 /// How one run of all tests, or of some, went.
 #[derive(Default)]
-struct Pass {
-    passed: BTreeMap<usize, JobEnd>,
+pub struct Pass {
+    pub passed: BTreeMap<usize, JobEnd>,
     /// Those that did not, with the signal that stopped them when that is why.
-    failed: BTreeMap<usize, (JobEnd, Option<Signal>)>,
-    ignored: BTreeSet<usize>,
-    not_run: BTreeSet<usize>,
-    still_running: Option<usize>,
+    pub failed: BTreeMap<usize, (JobEnd, Option<Signal>)>,
+    pub ignored: BTreeSet<usize>,
+    pub not_run: BTreeSet<usize>,
+    pub still_running: Option<usize>,
     /// They were stopped for the memory of the machine.
-    short: Vec<usize>,
+    pub short: Vec<usize>,
 }
 
 /// Runs all tests, several at once, for at most half of the time that is left.
@@ -193,7 +193,7 @@ pub async fn first_run<'a>(
     Ok(seen)
 }
 
-fn known(work: &Work<'_>, passed: BTreeMap<usize, JobEnd>) -> BTreeMap<usize, Known> {
+pub fn known(work: &Work<'_>, passed: BTreeMap<usize, JobEnd>) -> BTreeMap<usize, Known> {
     let limit = work.ctx.settings.memory_limit_mb;
     let known = passed.into_iter().map(|(test, end)| {
         let known = Known {
@@ -216,7 +216,7 @@ pub fn by_program(tests: &[Test], which: Vec<usize>) -> Vec<Vec<usize>> {
     parts.into_values().collect()
 }
 
-async fn run_all<'a>(
+pub async fn run_all<'a>(
     work: &'a Work<'a>,
     lanes: &mut [Lane<'a>],
     tests: &[Test],
@@ -353,7 +353,7 @@ async fn settle<'a>(
     look_at_whole(work, lane, tests, seen, others).await
 }
 
-async fn run(
+pub async fn run(
     lane: &mut Lane<'_>,
     tests: &[Test],
     test: usize,

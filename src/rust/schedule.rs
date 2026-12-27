@@ -21,11 +21,13 @@
 //! - When the file can keep something in the process, each survivor runs once with the whole programs
 //!   of its tests, because a test can see what another has left behind. When only another file can, a
 //!   note says so. See `kept`.
+//! - The doc tests come last, and only for changes that no other test has noticed. See `doc_tests`.
 //! - A process that was not told which change is on writes down what it reaches. Such a change is not
 //!   measured, unless a test noticed it.
 //! - All lanes use one copy of the project, and one folder of cargo for what the tests write. When the
 //!   tests change one of them there is one lane, and both are put back before each run.
 
+mod doc_tests;
 mod first_run;
 mod judge;
 mod lane;
@@ -48,6 +50,7 @@ use crate::project::Project;
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::{Failure, OfRust, Progress, Results, Tally, reason, stopped_later_note};
+use doc_tests::try_doc_tests;
 use first_run::{LeftOut, Seen, first_run, list};
 use judge::Judge;
 use lane::Lane;
@@ -57,7 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
-use whole::these;
+use whole::{Left, these};
 
 /// What a test is taken to need before the first one has run.
 const USUAL_PEAK: u64 = 64 * 1024 * 1024;
@@ -93,6 +96,8 @@ struct Work<'a> {
     helper: OnceLock<PathBuf>,
     /// Of the file with the changes in it, after the build.
     programs: OnceLock<Vec<Program>>,
+    /// The doc tests, each a program. Their numbers go on where those of `programs` end.
+    doc_tests: OnceLock<Vec<Program>>,
     /// That file.
     changed: OnceLock<String>,
     /// The signals that have stopped a run which then ran again, and how often each did. Not those
@@ -107,6 +112,13 @@ struct Work<'a> {
 impl Work<'_> {
     fn programs(&self) -> &[Program] {
         self.programs.get().map_or(&[], Vec::as_slice)
+    }
+
+    fn program(&self, number: usize) -> &Program {
+        let programs = self.programs();
+        let doc_test =
+            || &self.doc_tests.get().map_or(&[][..], Vec::as_slice)[number - programs.len()];
+        programs.get(number).unwrap_or_else(doc_test)
     }
 
     fn note_stop(&self, signal: Signal) {
@@ -239,6 +251,7 @@ pub async fn test_mutants(
         bounds: Bounds::new(ctx.deadline, ctx.machine, stop),
         helper: OnceLock::new(),
         programs: OnceLock::new(),
+        doc_tests: OnceLock::new(),
         changed: OnceLock::new(),
         stops: Mutex::default(),
         lost: Mutex::default(),
@@ -354,25 +367,21 @@ async fn audit<'a, P: Fn(Progress)>(
     }
     let ids: Vec<u32> = open.intersection(&reached).copied().collect();
     let has_statics = built.instrumented.has_statics;
-    let mut round = Judge::new(work, &seen, tally);
-    let mut left = round.judge(&mut lanes, ids.clone(), has_statics).await?;
-    if !work.puts_back.load(Ordering::Relaxed)
-        && let Some(why) = work.has_changed().await?
-    {
-        // A test only does this with a change on, and any other can have seen it. That can also be
-        // why a test failed, so nothing that was found so far counts.
-        work.put_back_from_now_on().await?;
-        lanes.truncate(1);
+    let (round, left, why) = judge(work, &seen, tally, &mut lanes, ids, has_statics).await?;
+    if let Some(why) = why {
         one_lane = Some(why);
         workers = 1;
-        round = Judge::new(work, &seen, tally);
-        left = round.judge(&mut lanes, ids, has_statics).await?;
     }
-    tally.lock().unwrap().settle_all();
     say_less(work, &seen, &round);
+    let doc_tests = try_doc_tests(work, &built.instrumented, tally, workers).await?;
+    tally.lock().unwrap().settle_all();
     rust.changes = began.elapsed();
+    rust.doc_tests = doc_tests.run;
 
-    notes.extend(left.notes());
+    let left_notes = left.notes();
+    let is_whole = left_notes.is_empty() && !doc_tests.is_partial;
+    notes.extend(left_notes);
+    notes.extend(doc_tests.notes);
     if !has_statics {
         notes.extend(kept_elsewhere(work, round.with_neighbours()).await?);
     }
@@ -383,23 +392,53 @@ async fn audit<'a, P: Fn(Progress)>(
     let of_first = left_out.filter(|(_, (why, _))| *why != LeftOut::SeesSwitches);
     unreliable.extend(of_first.map(|(&test, _)| test));
     let is_cut_short = !seen.not_run.is_empty();
+    let mut unreliable = seen.names(unreliable.into_iter());
+    unreliable.extend(doc_tests.unreliable);
     let results = Results {
-        tests_used: seen.known.len(),
-        unreliable_tests: seen.names(unreliable.into_iter()),
+        tests_used: seen.known.len() + doc_tests.used,
+        unreliable_tests: unreliable,
         no_test_loads_file: seen.reached().is_empty()
+            && !doc_tests.has_reached
             && seen.left_out.is_empty()
             && work.lost.lock().unwrap().is_empty()
             && !is_cut_short,
         still_running: seen
             .still_running
             .map(|test| seen.tests[test].shown.clone()),
-        partial: left.is_late || is_cut_short || !left.notes().is_empty(),
-        has_other_reason: !left.notes().is_empty(),
+        partial: left.is_late || is_cut_short || !is_whole,
+        has_other_reason: !is_whole,
         workers,
         one_worker_reason: one_lane.filter(|_| ctx.settings.workers != Some(1)),
         ..Results::default()
     };
     Ok(finish(results, rust))
+}
+
+/// Judges these changes, and once more from the start when a test has written in the copy with a
+/// change on. Then there is one lane left, and the reason is given back.
+async fn judge<'a, P: Fn(Progress)>(
+    work: &'a Work<'a>,
+    seen: &'a Seen,
+    tally: &'a Mutex<Tally<P>>,
+    lanes: &mut Vec<Lane<'a>>,
+    ids: Vec<u32>,
+    has_statics: bool,
+) -> Result<(Judge<'a, P>, Left, Option<&'static str>), Failure> {
+    let round = Judge::new(work, seen, tally);
+    let left = round.judge(lanes, ids.clone(), has_statics).await?;
+    if work.puts_back.load(Ordering::Relaxed) {
+        return Ok((round, left, None));
+    }
+    let Some(why) = work.has_changed().await? else {
+        return Ok((round, left, None));
+    };
+    // A test only does this with a change on, and any other can have seen it. That can also be why
+    // a test failed, so nothing that was found so far counts.
+    work.put_back_from_now_on().await?;
+    lanes.truncate(1);
+    let round = Judge::new(work, seen, tally);
+    let left = round.judge(lanes, ids, has_statics).await?;
+    Ok((round, left, Some(why)))
 }
 
 /// Tells that another file can keep something from one test to the next. Whole programs with each

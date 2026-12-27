@@ -160,6 +160,8 @@ pub struct Program {
     pub env: Vec<(OsString, OsString)>,
     pub runner: Vec<OsString>,
     pub harness: bool,
+    /// Without a harness: it has to end by a panic. For a doc test with `should_panic`.
+    pub must_panic: bool,
 }
 
 const TIMEOUT: Duration = Duration::from_secs(20);

@@ -1,0 +1,382 @@
+//! The doc tests, after all other tests and only for the changes that none of those has noticed.
+//!
+//! Each doc test is a program of its own here, see `build::doc_tests`, so they are judged as any
+//! other test: a kill needs a second failure and a pass without the change, with nothing beside it.
+//! What is different:
+//!
+//! - One that fails without a change does not stop the audit. When it also fails on the file of the
+//!   project it is named and decides nothing: `cargo test` learns nothing from it either. When it
+//!   passes there it could have noticed a change, so what it reaches is not measured.
+//! - A pass takes nothing back. A change that the other tests could not measure stays that way.
+//! - Without time for all of them, or when they cannot be built, one of them could have noticed what
+//!   seems to survive. That is not measured then.
+
+use super::first_run::{LeftOut, Pass, Seen, Test, known, run_all};
+use super::lane::{Lane, Said};
+use super::{NOT_ALL_RAN, Work, judge, say_less};
+use crate::mutant::Outcome;
+use crate::rust::build::{BuildError, doc_tests, fail_without_changes, run_without_changes};
+use crate::rust::instrument::Instrumented;
+use crate::rust::session::End;
+use crate::sandbox::CopyStates;
+use crate::schedule::bounds::Halt;
+use crate::schedule::{Failure, Progress, Tally, reason};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+const SEES_SWITCHES: &str =
+    "a doc test can notice it, and does not work with the changes of Chaos in the file";
+const IN_A_CONSTANT: &str = "a doc test can use its function in a constant";
+const NOT_BUILT: &str = "the doc tests could not be built, and one of them can notice it";
+
+/// What the report needs of them.
+#[derive(Debug, Default)]
+pub struct DocTestsRun {
+    pub run: usize,
+    /// Those that decided about changes.
+    pub used: usize,
+    pub has_reached: bool,
+    pub notes: Vec<String>,
+    /// Failed or changed their minds without a change, and have no note.
+    pub unreliable: Vec<String>,
+    pub is_partial: bool,
+}
+
+/// By package and name, as the build knows them.
+type Names = BTreeSet<(String, String)>;
+
+pub async fn try_doc_tests<P: Fn(Progress)>(
+    work: &Work<'_>,
+    built: &Instrumented,
+    tally: &Mutex<Tally<P>>,
+    workers: usize,
+) -> Result<DocTestsRun, Failure> {
+    let mut done = DocTestsRun::default();
+    let is_open = |id: &u32| {
+        let tally = tally.lock().unwrap();
+        !matches!(
+            tally.get(*id),
+            None | Some(Outcome::Killed { .. } | Outcome::TimedOut)
+        )
+    };
+    let all = work.ctx.mutants.iter().map(|m| m.id).filter(is_open);
+    let open: BTreeSet<u32> = all
+        .filter(|id| built.switched.binary_search(id).is_ok())
+        .collect();
+    let chosen = &work.ctx.workspace.chosen;
+    if open.is_empty() || !chosen.iter().any(|target| target.doctest) {
+        return Ok(done);
+    }
+    if work.bounds.left().is_zero() {
+        done.no_time(not_measured(tally, &open, NOT_ALL_RAN));
+        return Ok(done);
+    }
+
+    work.copy(CopyStates::put_back_loaded).await?;
+    let end = Instant::now() + work.bounds.left() / 2;
+    let made = doc_tests(&work.build_context(), built, end).await;
+    // Cargo can have made a folder for the tests, and the file can be written anew.
+    work.note_loaded().await?;
+    let made = match unless_stopped(made)? {
+        Ok(made) => made,
+        Err(BuildError::TooSlow) => {
+            done.no_time(not_measured(tally, &open, NOT_ALL_RAN));
+            return Ok(done);
+        }
+        Err(BuildError::NoMemory) => {
+            not_measured(tally, &open, reason::NO_MEMORY);
+            done.without("there was not enough memory to build them.");
+            return Ok(done);
+        }
+        Err(error) => {
+            if does_run_without(work).await? {
+                not_measured(tally, &open, NOT_BUILT);
+                done.without(&format!("Chaos could not build them:\n{error}"));
+            } else {
+                done.notes.push(format!(
+                    "The doc tests of this package cannot be built, also without a change:\n{error}"
+                ));
+            }
+            return Ok(done);
+        }
+    };
+
+    let first = work.programs().len();
+    let packages: BTreeSet<&String> = made.ready.iter().map(|test| &test.package).collect();
+    let tests = made.ready.iter().enumerate().map(|(number, test)| {
+        let name = test.program.target.clone();
+        Test {
+            program: first + number,
+            shown: match packages.len() {
+                1 => name.clone(),
+                _ => format!("{name} ({})", test.package),
+            },
+            name,
+        }
+    });
+    let tests: Vec<Test> = tests.collect();
+    let programs = made.ready.iter().map(|test| test.program.clone());
+    let _ = work.doc_tests.set(programs.collect());
+    let mut lanes: Vec<Lane> = (0..workers).map(|number| Lane::new(work, number)).collect();
+    let pass = match first_pass(work, &mut lanes, &tests).await {
+        Err(Failure::NotEnoughMemory { .. }) => {
+            not_measured(tally, &open, reason::NO_MEMORY);
+            done.without("there was not enough memory to run them.");
+            return Ok(done);
+        }
+        pass => pass?,
+    };
+    let mut seen = Seen {
+        known: known(work, pass.passed),
+        not_run: pass.not_run,
+        still_running: pass.still_running,
+        ..Seen::default()
+    };
+    let mut failing: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
+    for (test, (end, _)) in pass.failed {
+        let limit = lanes[0].half();
+        let again = match lanes[0].run_one(&tests[test], None, None, limit).await {
+            Ok(again) => Some(again),
+            Err(Halt::Failed(failure)) => return Err(failure),
+            Err(Halt::Deadline | Halt::Memory) => None,
+        };
+        let mut reached = end.reached;
+        let said = again.as_ref().map(|again| again.said());
+        reached.extend(again.into_iter().flat_map(|again| again.end.reached));
+        if said == Some(Said::Fails) && !matches!(end.end, End::Unclear) {
+            failing.insert(test, reached);
+        } else {
+            seen.is_unfinished |= said != Some(Said::Passes);
+            seen.left_out.insert(test, (LeftOut::Unsteady, reached));
+        }
+    }
+
+    // Which of those that do not work also fail on the file of the project.
+    let name = |test: usize| {
+        let test = &made.ready[test];
+        (test.package.clone(), test.program.target.clone())
+    };
+    let mut suspects = made.not_ready.clone();
+    suspects.extend(failing.keys().map(|&test| name(test)));
+    let broken = broken(work, &suspects).await?;
+    for (test, reached) in failing {
+        if !broken.contains(&name(test)) {
+            seen.is_unfinished = true;
+            seen.left_out.insert(test, (LeftOut::SeesSwitches, reached));
+        }
+    }
+    let sees: Names = suspects.difference(&broken).cloned().collect();
+    seen.tests = tests;
+
+    let own = Mutex::new(Tally::new(open.len(), |_: Progress| ()));
+    let reached = seen.reached();
+    for &id in open.difference(&reached) {
+        let has_survived = matches!(
+            tally.lock().unwrap().get(id),
+            Some(Outcome::Survived { .. })
+        );
+        let outcome = match seen.why_unreached(id) {
+            None => Outcome::NotReached,
+            // The others have reached it, so that says nothing.
+            Some(reason::UNFINISHED) if has_survived => Outcome::NotReached,
+            Some(reason::RINGS_LEFT_OUT) if has_survived => Outcome::NotMeasured {
+                reason: NOT_ALL_RAN,
+            },
+            Some(reason) => Outcome::NotMeasured { reason },
+        };
+        own.lock().unwrap().set(id, outcome);
+    }
+    let ids = open.intersection(&reached).copied().collect();
+    let (round, left, _) = judge(work, &seen, &own, &mut lanes, ids, false).await?;
+    say_less(work, &seen, &round);
+
+    let mut late = 0;
+    for (id, outcome) in own.lock().unwrap().take() {
+        late += usize::from(join(&mut tally.lock().unwrap(), id, outcome));
+    }
+    if made.ready.len() > made.with_const {
+        let missing = open.intersection(&made.not_in_second).copied().collect();
+        not_measured(tally, &missing, IN_A_CONSTANT);
+    }
+    // What such a one would have reached nobody knows.
+    if made.not_ready.iter().any(|test| sees.contains(test)) {
+        not_measured(tally, &open, SEES_SWITCHES);
+    }
+
+    done.run = seen.tests.len() - seen.not_run.len();
+    done.used = seen.known.len();
+    done.has_reached = !reached.is_empty() || !seen.left_out.is_empty();
+    let unsteady = seen.left_out.iter();
+    let unsteady = unsteady.filter(|(_, (why, _))| *why == LeftOut::Unsteady);
+    let mut unreliable = round.unreliable.lock().unwrap().clone();
+    unreliable.extend(unsteady.map(|(&test, _)| test));
+    done.unreliable = seen.names(unreliable.into_iter());
+    if late > 0 || !seen.not_run.is_empty() || left.is_late {
+        done.no_time(late);
+    }
+    let more = left.notes();
+    done.is_partial |= !more.is_empty();
+    done.notes.extend(more);
+    let of = |all: &Names| -> String {
+        let names: Vec<&str> = all.iter().map(|(_, name)| name.as_str()).collect();
+        names.join(", ")
+    };
+    if !broken.is_empty() {
+        let (these, them) = match broken.len() {
+            1 => ("This doc test fails", "it"),
+            _ => ("These doc tests fail", "them"),
+        };
+        done.notes.push(format!(
+            "{these} without any change to the code, so no change is judged by {them}: {}.",
+            of(&broken)
+        ));
+    }
+    if !sees.is_empty() {
+        let (these, them) = match sees.len() {
+            1 => ("This doc test works", "it"),
+            _ => ("These doc tests work", "them"),
+        };
+        done.notes.push(format!(
+            "{these} on the original file and not on the one with the changes of Chaos in it, so \
+             no change is judged by {them}: {}.",
+            of(&sees)
+        ));
+    }
+    Ok(done)
+}
+
+impl DocTestsRun {
+    /// `count` changes would have survived or were not reached.
+    fn no_time(&mut self, count: usize) {
+        self.is_partial = true;
+        let those = match count {
+            0 => return,
+            1 => "1 change was".to_string(),
+            count => format!("{count} changes were"),
+        };
+        self.notes.push(format!(
+            "{those} not tried with all doc tests: there was not enough time."
+        ));
+    }
+
+    fn without(&mut self, why: &str) {
+        self.is_partial = true;
+        self.notes
+            .push(format!("The doc tests have not run, because {why}"));
+    }
+}
+
+/// Takes back that these survived or were not reached, and tells how many that were.
+fn not_measured<P: Fn(Progress)>(
+    tally: &Mutex<Tally<P>>,
+    ids: &BTreeSet<u32>,
+    reason: &'static str,
+) -> usize {
+    let mut tally = tally.lock().unwrap();
+    let is_said = |id: &&u32| {
+        let outcome = tally.get(**id);
+        matches!(
+            outcome,
+            Some(Outcome::Survived { .. } | Outcome::NotReached)
+        )
+    };
+    let those: Vec<u32> = ids.iter().filter(is_said).copied().collect();
+    for &id in &those {
+        tally.set(id, Outcome::NotMeasured { reason });
+    }
+    those.len()
+}
+
+/// Puts what the doc tests say of a change with what the others said. Tells whether it has no
+/// outcome any more for lack of time.
+fn join<P: Fn(Progress)>(tally: &mut Tally<P>, id: u32, outcome: Outcome) -> bool {
+    let before = match tally.get(id) {
+        Some(Outcome::Survived { tests_run }) => Some(*tests_run),
+        Some(Outcome::NotReached) => None,
+        _ => {
+            if matches!(outcome, Outcome::Killed { .. } | Outcome::TimedOut) {
+                tally.set(id, outcome);
+            }
+            return false;
+        }
+    };
+    let (outcome, is_late) = match outcome {
+        Outcome::NotReached => return false,
+        Outcome::Survived { tests_run } => {
+            let tests_run = tests_run + before.unwrap_or(0);
+            (Outcome::Survived { tests_run }, false)
+        }
+        Outcome::NotRun { reason } if reason != reason::TIME_UP => {
+            (Outcome::NotMeasured { reason }, false)
+        }
+        Outcome::NotRun { .. } => {
+            let reason = NOT_ALL_RAN;
+            (Outcome::NotMeasured { reason }, true)
+        }
+        Outcome::NotMeasured {
+            reason: reason::UNRELIABLE,
+        } if before.is_some() => {
+            let reason = reason::ALSO_UNRELIABLE;
+            (Outcome::NotMeasured { reason }, false)
+        }
+        Outcome::NotMeasured { reason } => {
+            let is_late = [NOT_ALL_RAN, reason::RINGS_LEFT_OUT].contains(&reason);
+            (Outcome::NotMeasured { reason }, is_late)
+        }
+        outcome => (outcome, false),
+    };
+    tally.set(id, outcome);
+    is_late
+}
+
+/// Runs all once without a change.
+async fn first_pass<'a>(
+    work: &'a Work<'a>,
+    lanes: &mut Vec<Lane<'a>>,
+    tests: &[Test],
+) -> Result<Pass, Failure> {
+    let until = Instant::now() + work.bounds.left() / 2;
+    let all: Vec<usize> = (0..tests.len()).collect();
+    let pass = run_all(work, lanes, tests, all.clone(), until).await?;
+    if work.puts_back.load(Ordering::Relaxed) || work.has_changed().await?.is_none() {
+        return Ok(pass);
+    }
+    work.put_back_from_now_on().await?;
+    lanes.truncate(1);
+    run_all(work, lanes, tests, all, until).await
+}
+
+/// Those that do not pass on the file of the project. None when that could not be found out.
+async fn broken(work: &Work<'_>, tests: &Names) -> Result<Names, Failure> {
+    if tests.is_empty() {
+        return Ok(Names::new());
+    }
+    work.copy(CopyStates::put_back_loaded).await?;
+    let end = Instant::now() + work.bounds.left() / 2;
+    let fail = fail_without_changes(&work.build_context(), tests, end).await;
+    work.note_loaded().await?;
+    Ok(unless_stopped(fail)?.unwrap_or_default())
+}
+
+/// Whether doc tests run on the file of the project. Also when that could not be found out.
+async fn does_run_without(work: &Work<'_>) -> Result<bool, Failure> {
+    work.copy(CopyStates::put_back_loaded).await?;
+    let end = Instant::now() + work.bounds.left() / 2;
+    let run = run_without_changes(&work.build_context(), end).await;
+    work.note_loaded().await?;
+    Ok(unless_stopped(run)?.unwrap_or(true))
+}
+
+/// Only what ends the whole audit is an error of it.
+fn unless_stopped<T>(done: Result<T, BuildError>) -> Result<Result<T, BuildError>, Failure> {
+    match done {
+        Err(BuildError::Halt(Halt::Failed(
+            failure @ (Failure::Cancelled | Failure::StillRunning { .. }),
+        ))) => Err(failure),
+        Err(BuildError::Halt(Halt::Deadline)) => Ok(Err(BuildError::TooSlow)),
+        Err(BuildError::Halt(Halt::Memory)) => Ok(Err(BuildError::NoMemory)),
+        done => Ok(done),
+    }
+}

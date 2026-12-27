@@ -198,6 +198,7 @@ async fn a_folder_that_was_not_prepared_is_told() {
         env: Vec::new(),
         runner: Vec::new(),
         harness: true,
+        must_panic: false,
     };
     let session = Session::new(folder.path(), 7, 0);
     let error = session.list(&program).await.unwrap_err().to_string();

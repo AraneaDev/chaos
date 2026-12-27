@@ -16,6 +16,8 @@ pub struct RustReport {
     pub tests_run: usize,
     /// For Rust: the test programs that were built and run, by the name of their target.
     pub test_programs: Vec<String>,
+    /// For Rust: how many doc tests ran. They come last, for the changes that no other test noticed.
+    pub doc_tests: usize,
     /// For Rust: how many milliseconds each part of the audit took.
     pub phases_ms: Phases,
     /// For Rust: the changes that do not compile, or that the build did not have in it for another
@@ -64,6 +66,7 @@ impl RustReport {
         RustReport {
             tests_run: of.tests_run,
             test_programs: of.programs.clone(),
+            doc_tests: of.doc_tests,
             phases_ms: Phases {
                 building: millis(of.building),
                 first_run: millis(of.first_run),
@@ -83,6 +86,10 @@ impl RustReport {
             if programs == 1 { "program" } else { "programs" },
             self.test_programs.join(", ")
         );
+        if self.doc_tests > 0 {
+            let tests = if self.doc_tests == 1 { "test" } else { "tests" };
+            let _ = writeln!(out, "Ran {} doc {tests}.", self.doc_tests);
+        }
         // The others are among what is not measured, with their reason.
         let mut invalid = (self.not_compiled.iter())
             .filter(|change| change.reason == DOES_NOT_COMPILE)

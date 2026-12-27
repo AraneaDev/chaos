@@ -19,6 +19,7 @@
 //! - The program for an integration test, `target/debug/a`, is overwritten by the next build. So the
 //!   unchanged file is built in a folder of its own.
 
+mod doc_tests;
 mod errors;
 mod folder;
 mod names;
@@ -34,6 +35,7 @@ use crate::mutant::Place;
 use crate::sandbox::Sandbox;
 pub use crate::schedule::bounds::{Bounds, Halt};
 use crate::switches::LeftOut;
+pub use doc_tests::{DocTest, DocTests, doc_tests, fail_without_changes, run_without_changes};
 use errors::Fault;
 pub use folder::BuildFolder;
 pub(crate) use folder::{BUILDS_DIR, remove_left_behind};
@@ -111,6 +113,9 @@ pub enum BuildError {
         "The project builds, and the copy that Chaos has prepared does not. This is a fault in Chaos:\n{text}"
     )]
     BrokenByChaos { text: String },
+    /// Rustdoc stops before it comes to them.
+    #[error("{text}")]
+    NoDocTests { text: String },
     #[error(
         "The build needs a crate that is not on this machine, and Chaos does not download any: {said}. Run `cargo fetch` in {} and start the audit again.",
         .folder.display()
@@ -263,23 +268,32 @@ async fn is_code(
 /// The programs are beside those of `build`, which stay as they are.
 pub async fn build_original(ctx: &BuildContext<'_>) -> Result<Vec<Program>, BuildError> {
     let end = Instant::now() + ctx.settings.time_limit / 2;
+    with_original(ctx, end, async |cargo| {
+        let round = cargo.build().await?;
+        if !round.is_built {
+            let text = text_of(&faults(cargo, &round), &round);
+            return Err(BuildError::DoesNotBuild { text });
+        }
+        cargo.programs(&round.artifacts).await
+    })
+    .await
+}
+
+/// Does this with the unchanged file in the copy, in the folder for it.
+async fn with_original<T>(
+    ctx: &BuildContext<'_>,
+    end: Instant,
+    work: impl AsyncFnOnce(&mut Cargo<'_>) -> Result<T, BuildError>,
+) -> Result<T, BuildError> {
     let changed = std::fs::read_to_string(ctx.sandbox.path_of(ctx.file)).map_err(cannot_prepare)?;
     let copied = tokio::task::spawn_blocking(ctx.folder.for_original()).await;
     let copied = copied.map_err(|error| cannot_prepare(io::Error::other(error)))?;
     let target = copied.map_err(cannot_prepare)?;
     let mut cargo = Cargo::new(ctx, target, end).map_err(cannot_prepare)?;
     put(ctx, ctx.source)?;
-    let programs = async {
-        let round = cargo.build().await?;
-        if !round.is_built {
-            let text = text_of(&faults(&cargo, &round), &round);
-            return Err(BuildError::DoesNotBuild { text });
-        }
-        cargo.programs(&round.artifacts).await
-    };
-    let programs = programs.await;
+    let done = work(&mut cargo).await;
     put(ctx, &changed)?;
-    programs
+    done
 }
 
 fn ids(left_out: &[LeftOut]) -> BTreeSet<u32> {

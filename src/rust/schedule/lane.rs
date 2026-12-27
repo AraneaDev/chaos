@@ -99,7 +99,7 @@ impl<'a> Lane<'a> {
         memory: Option<u64>,
         limit: Duration,
     ) -> Result<Ran, Halt> {
-        let program = &self.work.programs()[test.program];
+        let program = self.work.program(test.program);
         self.run(program, Tests::One(&test.name), active, memory, limit)
             .await
     }

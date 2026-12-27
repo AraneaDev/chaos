@@ -29,9 +29,13 @@ const LAST_LINES: Duration = Duration::from_secs(10);
 
 /// What cargo gets from us, and a test program does not get from cargo. The wrapper itself is
 /// passed on: a test that starts cargo on the package needs it to build the switches.
-const NOT_FOR_TESTS: [&str; 9] = [
+const NOT_FOR_TESTS: [&str; 12] = [
     MARK,
+    DOC_FOLDER,
     "RUSTC",
+    "RUSTDOC",
+    // Of the one that builds the doc tests. The user's own one comes back by itself.
+    "RUST_TEST_THREADS",
     "RUSTC_WRAPPER",
     "CARGO_INCREMENTAL",
     "CARGO_TERM_QUIET",
@@ -43,6 +47,8 @@ const NOT_FOR_TESTS: [&str; 9] = [
 ];
 /// Only for `Started`, which finds by its value what a build has started.
 const MARK: &str = "CHAOS_BUILD";
+/// Where the doc tests of one start of rustdoc are kept, see `doc_tests`.
+pub(super) const DOC_FOLDER: &str = "CHAOS_DOC";
 
 /// One line that cargo prints with `--message-format json`.
 #[derive(Debug, Deserialize)]
@@ -85,6 +91,8 @@ pub(super) struct Round {
     pub artifacts: Vec<Artifact>,
     /// Lines of cargo that could not be read, so that nobody knows what they said.
     pub unread: usize,
+    /// The lines that are not of cargo.
+    pub printed: Vec<String>,
     /// The end of what cargo says besides.
     pub text: String,
 }
@@ -108,6 +116,10 @@ pub(super) struct Cargo<'a> {
     has_jobs: bool,
     one_job: bool,
     end: Instant,
+    /// For cargo itself, on top of what it always gets.
+    env: Vec<(OsString, OsString)>,
+    /// What comes after `--`.
+    after: Vec<OsString>,
 }
 
 impl<'a> Cargo<'a> {
@@ -125,13 +137,15 @@ impl<'a> Cargo<'a> {
             has_jobs,
             one_job: false,
             end,
+            env: vec![],
+            after: vec![],
         };
         cargo.write_script("wrapper.sh", &wrapper(ctx.helper))?;
         cargo.write_script("runner.sh", &recorder(&cargo.recorded()))?;
         Ok(cargo)
     }
 
-    fn write_script(&self, name: &str, text: &[u8]) -> io::Result<()> {
+    pub(super) fn write_script(&self, name: &str, text: &[u8]) -> io::Result<()> {
         let path = self.scripts.join(name);
         // A test that starts cargo can be using it.
         if fs::read(&path).is_ok_and(|old| old == text) {
@@ -139,6 +153,34 @@ impl<'a> Cargo<'a> {
         }
         fs::write(&path, text)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+
+    pub(super) fn script(&self, name: &str) -> PathBuf {
+        self.scripts.join(name)
+    }
+
+    pub(super) fn give(&mut self, env: Vec<(OsString, OsString)>, after: Vec<OsString>) {
+        (self.env, self.after) = (env, after);
+    }
+
+    /// The environment by which everything that comes of a start is found again.
+    pub(super) fn for_all(&self) -> (&'static str, PathBuf) {
+        (MARK, self.mark().join("x"))
+    }
+
+    pub(super) fn rustdoc(&self) -> PathBuf {
+        let rustc = &self.ctx.workspace.toolchain.rustc;
+        rustc.with_file_name("rustdoc")
+    }
+
+    /// How many compilers may run at the same time.
+    pub(super) fn compilers(&self) -> usize {
+        let machine = self.ctx.bounds.watch.machine();
+        if self.one_job {
+            1
+        } else {
+            worker_count(&machine, GB, self.ctx.settings)
+        }
     }
 
     fn recorded(&self) -> PathBuf {
@@ -248,6 +290,7 @@ impl<'a> Cargo<'a> {
                 folder,
                 env,
                 harness: target.harness,
+                must_panic: false,
             });
         }
         Ok(programs)
@@ -312,15 +355,20 @@ impl<'a> Cargo<'a> {
     /// The command with what it has in every start, but for the number of jobs.
     fn common(&self, command: &str) -> Vec<OsString> {
         let workspace = self.ctx.workspace;
+        let mut packages = vec![&workspace.package];
+        packages.extend(workspace.chosen.iter().map(|target| &target.package));
+        packages.sort();
+        packages.dedup();
+        self.common_for(command, &packages)
+    }
+
+    pub(super) fn common_for(&self, command: &str, packages: &[&String]) -> Vec<OsString> {
+        let workspace = self.ctx.workspace;
         let mut args: Vec<OsString> = vec![command.into(), "--target-dir".into()];
         args.push(self.target_dir.clone().into());
         if let Some(target) = &self.target {
             args.extend(["--target".into(), target.into()]);
         }
-        let mut packages = vec![&workspace.package];
-        packages.extend(workspace.chosen.iter().map(|target| &target.package));
-        packages.sort();
-        packages.dedup();
         for package in packages {
             args.extend(["-p".into(), package.into()]);
         }
@@ -345,7 +393,7 @@ impl<'a> Cargo<'a> {
             .env("RUSTC_WORKSPACE_WRAPPER", self.scripts.join("wrapper.sh"))
             .env("CARGO_INCREMENTAL", "0")
             .env("CARGO_TERM_QUIET", "false")
-            .env(MARK, self.mark().join("x"))
+            .env(self.for_all().0, self.for_all().1)
             .args(["--offline", "--color", "never"]);
         for config in &self.configs {
             command.arg("--config").arg(config);
@@ -363,6 +411,10 @@ impl<'a> Cargo<'a> {
         if let Some(jobs) = self.jobs() {
             command.args(["-j", &jobs.to_string()]);
         }
+        command.envs(self.env.iter().map(|(name, value)| (name, value)));
+        if !self.after.is_empty() {
+            command.arg("--").args(&self.after);
+        }
         command.into()
     }
 
@@ -370,8 +422,7 @@ impl<'a> Cargo<'a> {
         if self.one_job {
             return Some(1);
         }
-        let machine = self.ctx.bounds.watch.machine();
-        (!self.has_jobs).then(|| worker_count(&machine, GB, self.ctx.settings))
+        (!self.has_jobs).then(|| self.compilers())
     }
 
     fn mark(&self) -> PathBuf {
@@ -379,11 +430,19 @@ impl<'a> Cargo<'a> {
     }
 
     /// Starts cargo, and once more with one job when the memory runs short.
-    async fn run(&mut self, args: &[OsString]) -> Result<Round, BuildError> {
+    pub(super) async fn run(&mut self, args: &[OsString]) -> Result<Round, BuildError> {
+        self.run_this(|cargo| cargo.command(args)).await
+    }
+
+    /// As `run`, for a command that `make` gives anew for each start.
+    pub(super) async fn run_this(
+        &mut self,
+        make: impl Fn(&Self) -> Command,
+    ) -> Result<Round, BuildError> {
         let bounds = self.ctx.bounds;
         loop {
             let left = self.end.saturating_duration_since(Instant::now());
-            let (command, mark) = (self.command(args), self.mark());
+            let (command, mark) = (make(self), self.mark());
             let run = bounds
                 .limited(left, None, async |stop, slot| {
                     run_once(command, &mark, stop, slot, |processes| {
@@ -482,7 +541,7 @@ impl Round {
             Ok(Line::Other) => {}
             // What a build script prints does not come here, so other lines are not from cargo.
             Err(_) if line.starts_with(b"{\"reason\"") => self.unread += 1,
-            Err(_) => {}
+            Err(_) => (self.printed).push(String::from_utf8_lossy(line).trim_end().to_string()),
         }
     }
 }
@@ -491,21 +550,33 @@ impl Round {
 
 /// `rustc` for the packages of the workspace. The path of the real one is the first argument.
 fn wrapper(helper: &Path) -> Vec<u8> {
-    let folder = helper.parent().unwrap_or(helper);
-    let mut text = b"#!/bin/sh\nexec \"$@\" --extern chaos_rt=".to_vec();
-    text.extend(for_shell(helper.as_os_str()));
-    text.extend(b" -L dependency=");
-    text.extend(for_shell(folder.as_os_str()));
+    let mut text = b"#!/bin/sh\nexec \"$@\"".to_vec();
+    text.extend(with_helper(helper));
     // The project can forbid warnings. The switches ask something deprecated, so the compiler names
     // each one that it has compiled.
     text.extend(b" --cap-lints warn -A warnings --force-warn deprecated\n");
     text
 }
 
+/// The arguments with which the compiler finds the helper.
+pub(super) fn with_helper(helper: &Path) -> Vec<u8> {
+    let folder = helper.parent().unwrap_or(helper);
+    let mut text = b" --extern chaos_rt=".to_vec();
+    text.extend(for_shell(helper.as_os_str()));
+    text.extend(b" -L dependency=");
+    text.extend(for_shell(folder.as_os_str()));
+    text
+}
+
 /// Writes down how it is started, in a new folder in `into`.
 fn recorder(into: &Path) -> Vec<u8> {
+    recorder_in(&for_shell(into.join("XXXXXX").as_os_str()))
+}
+
+/// The same for a folder that is given as the shell reads it.
+pub(super) fn recorder_in(template: &[u8]) -> Vec<u8> {
     let mut text = b"#!/bin/sh\nfolder=$(mktemp -d ".to_vec();
-    text.extend(for_shell(into.join("XXXXXX").as_os_str()));
+    text.extend(template);
     text.extend(
         br#") || exit 1
 pwd > "$folder/folder"
@@ -517,7 +588,7 @@ env -0 > "$folder/env" 2>/dev/null ||
     text
 }
 
-fn for_shell(text: &OsStr) -> Vec<u8> {
+pub(super) fn for_shell(text: &OsStr) -> Vec<u8> {
     let mut quoted = vec![b'\''];
     for &byte in text.as_bytes() {
         match byte {
@@ -699,30 +770,30 @@ fn listed(text: &str) -> Vec<PathBuf> {
 }
 
 #[derive(Debug, Clone)]
-struct Start {
-    file: PathBuf,
-    folder: PathBuf,
-    env: Vec<(OsString, OsString)>,
+pub(super) struct Start {
+    pub file: PathBuf,
+    pub folder: PathBuf,
+    pub env: Vec<(OsString, OsString)>,
 }
 
 /// What `recorder` has written.
 fn read_starts(recorded: &Path) -> io::Result<Vec<Start>> {
+    let written = fs::read_dir(recorded)?;
+    written.map(|entry| read_start(&entry?.path())).collect()
+}
+
+pub(super) fn read_start(written: &Path) -> io::Result<Start> {
     let own: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-    let mut starts = vec![];
-    for entry in fs::read_dir(recorded)? {
-        let written = entry?.path();
-        let read = |name: &str| fs::read(written.join(name));
-        let first = |bytes: Vec<u8>, end: u8| {
-            let mut parts = bytes.split(|&byte| byte == end);
-            PathBuf::from(OsString::from_vec(parts.next().unwrap_or(b"").to_vec()))
-        };
-        starts.push(Start {
-            file: first(read("arguments")?, 0),
-            folder: first(read("folder")?, b'\n'),
-            env: changed_variables(&read("env")?, &own),
-        });
-    }
-    Ok(starts)
+    let read = |name: &str| fs::read(written.join(name));
+    let first = |bytes: Vec<u8>, end: u8| {
+        let mut parts = bytes.split(|&byte| byte == end);
+        PathBuf::from(OsString::from_vec(parts.next().unwrap_or(b"").to_vec()))
+    };
+    Ok(Start {
+        file: first(read("arguments")?, 0),
+        folder: first(read("folder")?, b'\n'),
+        env: changed_variables(&read("env")?, &own),
+    })
 }
 
 /// The variables that differ from those of Chaos, which a program gets anyway.

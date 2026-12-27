@@ -565,6 +565,8 @@ fn how(ended: Ended, job: &Job, output: &Text) -> End {
         let outside = [libc::SIGKILL, libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
         return if outside.contains(&number) {
             End::Stopped(Signal::Number(number))
+        } else if job.program.must_panic {
+            End::Unclear
         } else {
             End::Ended { code: None }
         };
@@ -586,7 +588,10 @@ fn without_harness(code: Option<i32>, job: &Job) -> End {
     };
     match code {
         _ if !is_there => End::NoSuchTest,
-        Some(0) => End::Passed { tests: 1 },
+        // The code of a panic in `main`. By another one nobody can tell what rustdoc would say.
+        Some(101) if job.program.must_panic => End::Passed { tests: 1 },
+        Some(code) if job.program.must_panic && code != 0 => End::Unclear,
+        Some(0) if !job.program.must_panic => End::Passed { tests: 1 },
         _ => End::Failed {
             names: vec![target.clone()],
         },

@@ -121,6 +121,7 @@ impl Built {
             env: Vec::new(),
             runner: Vec::new(),
             harness: name != "plain",
+            must_panic: false,
         }
     }
 

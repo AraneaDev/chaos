@@ -5,6 +5,7 @@
 //!     lock   held while the folder is in use
 //!     t/     the target folder with the changes in it
 //!     o/     the same for the unchanged file, only when it is needed
+//!     d/     the doc tests that rustdoc has compiled
 //! ```
 
 use crate::sandbox::{
@@ -52,6 +53,17 @@ impl BuildFolder {
             found.extend(all.filter(|path| fs::symlink_metadata(path).is_ok_and(|it| it.is_dir())));
         }
         found
+    }
+
+    /// An empty folder for the doc tests.
+    pub(super) fn for_doc_tests(&self) -> io::Result<PathBuf> {
+        let folder = self.folder.join("d");
+        match fs::remove_dir_all(&folder) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => check_space(&self.folder, LEAST_SPACE / 2)?,
+        }
+        fs::create_dir(&folder)?;
+        Ok(folder)
     }
 
     /// Makes a second target folder, for programs of the unchanged file beside the others. It

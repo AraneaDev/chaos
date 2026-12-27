@@ -108,6 +108,8 @@ pub struct OfRust {
     pub programs: Vec<String>,
     /// The tests of the first run.
     pub tests_run: usize,
+    /// The doc tests that were run, for the changes that no other test has noticed.
+    pub doc_tests: usize,
     /// The changes that are proven not to compile, so that no test can say anything about them.
     pub left_out: Vec<LeftOut>,
     /// Those that the build did not have in it, for whatever reason. Some are in `left_out` too.
