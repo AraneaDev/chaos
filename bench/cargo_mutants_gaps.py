@@ -306,7 +306,9 @@ class File:
         returned = (theirs["function"] or {}).get("return_type", "") if theirs["genre"] == "FnValue" else ""
         if has_no_such_value(returned, theirs["replacement"]):
             return f"exception: {NO_SUCH_VALUE}"
-        return f"exception: {TEST_CODE}" if self.in_test_code(edit) else None
+        # An arm goes with its attributes, and what they say is about what is behind them.
+        place = self.starts[self.pattern_of(edit)] if theirs["genre"] == "MatchArm" else edit[0]
+        return f"exception: {TEST_CODE}" if self.in_test_code((place, *edit[1:])) else None
 
     def gap(self, theirs, edit):
         kind = self.kind(theirs, edit)

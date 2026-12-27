@@ -251,37 +251,67 @@ def closes(found, opening):
     return None
 
 
-ITEMS = {
-    "fn", "impl", "mod", "struct", "enum", "union", "trait", "const", "static", "type", "use", "extern",
-    "unsafe", "async", "macro_rules", "let",
-}  # fmt: skip
+# Keywords that start an item with a head, in which a `,` stands between types. Only words that can
+# be no name: `union`, `default`, `auto`, `safe` and `macro_rules` can be that of a field.
+HEADED = ("fn", "impl", "mod", "struct", "enum", "trait")
+# What can stand before those.
+QUALIFIERS = ("const", "async", "unsafe", "extern")
+# What cannot start something new, so the thing with the `}` before it goes on: `if a {} else {}`,
+# `A { b } => c`, `match a {}.b()` and `match a {}?`.
+GOES_ON = ("else", "=>", ".", "?")
+
+
+def token_before(found, at):
+    """The text in front of the thing at the index `at` and of its attributes, or nothing."""
+    at -= 1
+    while at > 0 and found[at].text == "]":
+        opening = next((i for i in range(at, 0, -1) if found[i].text == "[" and closes(found, i) == at), None)
+        if opening is None or found[opening - 1].text != "#":
+            break
+        at = opening - 2
+    return found[at].text if at >= 0 else ""
 
 
 def end_of(found, at):
     """The index behind the thing that starts at the index `at`, behind its attributes: an item, a
-    statement, a field, a variant, an arm or an argument."""
-    texts = [each.text for each in found]
-    if texts[at : at + 1] == ["pub"]:
+    statement, a field, a variant, an arm or an argument.
+
+    When it is not sure where that is, this is the first place where it can be: a `;`, a `,`, a `}`
+    that closes, or the bracket around the thing. What is taken for too short shows up as a gap that
+    is none. What is taken for too long hides one. Each way past such a place is named here."""
+    texts = [each.text for each in found] + [""] * 4
+    # Something in a row, which can be in `<..>` or be an input of a closure. No bracket ends those,
+    # so a `>` that closes and a `|` do. No item or statement stands here.
+    in_row = token_before(found, at) in ("<", ",", "|")
+    angles = 0
+    if texts[at] == "pub":
         at += 1
-        if texts[at : at + 1] == ["("] and texts[at + 1] in ("crate", "super", "self", "in"):
+        if texts[at] == "(" and texts[at + 1] in ("crate", "super", "self", "in"):
             at = (closes(found, at) or at) + 1
-    # An item has a `,` between its types, and ends at its block.
-    is_item = texts[at : at + 1] != [] and texts[at] in ITEMS and texts[at : at + 1] != ["let"]
-    is_let = texts[at : at + 1] == ["let"]
-    is_branch = texts[at : at + 1] != [] and texts[at] in ("if", "match", "while", "for", "loop", "{")
-    first = at
-    while at < len(texts):
+    word = at
+    while texts[word] in QUALIFIERS or (texts[word].endswith('"') and texts[word - 1] == "extern"):
+        word += 1
+    # Past a `,`: the head of an item, up to its block or its `;`.
+    is_headed = not in_row and texts[word] in HEADED
+    # Past a `,` and past a `}`: these always have a `;`. `const {`, `const |a|` and `static ||` are
+    # expressions, and a constant has a type.
+    name = at + 2 if texts[at + 1] == "mut" else at + 1
+    has_end = texts[at] in ("let", "use", "type") or (texts[at] in ("const", "static") and texts[name + 1] == ":")
+    has_end = has_end and not in_row
+    while at < len(found):
         text = texts[at]
-        if text in CLOSING:
+        if text in ("<", ">", "<<", ">>"):
+            angles += text.count("<") - text.count(">")
+        if text in CLOSING or (in_row and (angles < 0 or text == "|")):
             return at
-        if text == ";" or (text == "," and not is_item):
+        if text == ";" or (text == "," and not is_headed and not has_end):
             return at + 1
         if text in OPENING:
             end = closes(found, at)
             if end is None:
-                return len(texts)
-            is_arm = at > first and texts[at - 1] == "=>"
-            if text == "{" and (is_item or is_arm or is_branch) and not is_let and texts[end + 1 : end + 2] != ["else"]:
+                return len(found)
+            # Past a `}`: also where the next word cannot start something new.
+            if text == "{" and not has_end and texts[end + 1] not in GOES_ON:
                 return end + 1
             at = end
         at += 1

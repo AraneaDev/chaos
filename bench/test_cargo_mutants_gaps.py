@@ -224,6 +224,14 @@ class Gaps(unittest.TestCase):
             "enum A { #[cfg(all(test, unix))] B { a: u8 }, C } fn f() { b + c }",
             "fn f() { match a { #[cfg(all(test, unix))] B => 1, _ => b + c } }",
             "fn f() { match a { #[cfg(all(test, unix))] B { a } => { 1 } _ => { b + c } } }",
+            "fn f() { match a { #[cfg(all(test, unix))] B => match d { _ => 1 } _ => b + c } }",
+            "fn f<#[cfg(all(test, unix))] const N: usize>() { b + c }",
+            "fn f<A, #[cfg(all(test, unix))] #[x] const N: usize = 1, B>() { b + c }",
+            "fn f<'a, #[cfg(all(test, unix))] A: B<C<u8>>>() { b + c }",
+            "fn f() { g(|#[cfg(all(test, unix))] a| { b + c }) }",
+            "fn f() { g(|a, #[cfg(all(test, unix))] b: u8| { b + c }) }",
+            "#[cfg(all(test, unix))] proptest! { fn a() {} } fn f() { b + c }",
+            "struct A { #[cfg(all(test, unix))] union: u8, b: [u8; 1] } fn f() { b + c }",
         ]:
             self.assert_missing(source, change)
         for source in [
@@ -234,6 +242,10 @@ class Gaps(unittest.TestCase):
             "fn f() { #[cfg(all(test, unix))] if a { 1 } else { b + c } }",
         ]:
             self.assert_excused("exception: " + gaps.TEST_CODE, source, change)
+        # An arm that goes, with its attribute.
+        arm = "#[cfg(all(test, unix))] B => 1,"
+        self.assert_excused("exception: " + gaps.TEST_CODE, f"match a {{ {arm} _ => 2 }}", (ARM, arm, ""))
+        self.assert_missing(f"match a {{ {arm} C => 3, _ => 2 }}", (ARM, "C => 3,", ""))
         for before in ["#[cfg(any(test, unix))]", "#[cfg(not(test))]", "#[cfg(all(test, unix))] mod b;", "#[cfg(all(test, unix))] fn g() {}"]:
             self.assert_missing(f"{before} fn f() {{ b + c }}", change)
 
