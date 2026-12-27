@@ -5,6 +5,13 @@
 //! shown without brackets around the whole, so whoever writes it into a file puts them there. It
 //! is made of the tokens of the source, without comments and always on one line.
 //!
+//! The span of a change of a method, such as `max` to `min`, can be the whole chain or the
+//! comparison around it. It is when the method can give a reference into something temporary, which
+//! is gone at the end of a switch around the method alone. A chain that is used as a value is held
+//! whole, with the field or the index at its end. One that is used as a place, as in `&a().b` and
+//! `a().b = c`, is held up to that field or index, since a switch gives a value. In a comparison
+//! all of the comparison is held: what it gives has no reference in it.
+//!
 //! What `Mutant::place` says here, besides an expression that is replaced where it stands:
 //! - `Statement` with a `;` as the replacement: a statement that is left out.
 //! - `Statement` with `false`: the span is the whole test of the `if` or `while` in `statement`, and
@@ -97,6 +104,7 @@ const ADDS_TEXT: &str = "a text can only be added";
 const MATCHED: &str = "what a `matches!` looks at";
 const UNKNOWN_MACRO: &str = "the arguments of a macro that Chaos does not read";
 const UNREAD_MACRO: &str = "the arguments of this macro cannot be read";
+const NO_FIRST: &str = "an iterator has a `last` and no `first`";
 const BYTES: &str = "an empty text of bytes has another type";
 
 /// How many operators and calls around another one still let it have mutants. Each mutant

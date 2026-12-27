@@ -50,12 +50,10 @@ pub(super) fn on_one_line(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-pub(super) fn is_zero(number: &Lit) -> bool {
-    match number {
-        Lit::Int(number) => number.base10_digits().trim_start_matches('-') == "0",
-        Lit::Float(number) => number.base10_parse::<f64>().is_ok_and(|value| value == 0.0),
-        _ => false,
-    }
+pub(super) fn is_whole_zero(number: &Lit) -> bool {
+    // `0f64` is read as a whole number with that type behind it.
+    matches!(number, Lit::Int(number) if !number.suffix().starts_with('f')
+        && number.base10_digits().trim_start_matches('-') == "0")
 }
 
 /// The largest number of a type.

@@ -6,6 +6,9 @@ use super::*;
 /// For a type that nothing is known about. It does not compile where there is none.
 pub(super) const DEFAULT: &str = "Default::default()";
 
+/// A `&Path`, which has no default.
+const EMPTY_PATH: &str = "\"\".as_ref()";
+
 /// How many values a type gets at most, and how many combinations of its parts are made. Above it
 /// only one part differs at a time.
 const MAX_VALUES: usize = 64;
@@ -122,15 +125,15 @@ impl Maker {
                     format!("[{value}; {length}]")
                 } else {
                     // The other form copies the value, which not every type can.
-                    format!("::std::array::from_fn(|_| {value})")
+                    format!("::core::array::from_fn(|_| {value})")
                 }
             }),
             Type::Reference(node) => self.of_reference(node),
             Type::ImplTrait(node) => match item_of_iterator(&node.bounds) {
                 Some(item) => {
-                    let mut values = texts(&["::std::iter::empty()"]);
+                    let mut values = texts(&["::core::iter::empty()"]);
                     values.extend(each(&self.of(item), |value| {
-                        format!("::std::iter::once({value})")
+                        format!("::core::iter::once({value})")
                     }));
                     values
                 }
@@ -145,19 +148,39 @@ impl Maker {
 
     fn of_reference(&mut self, node: &TypeReference) -> Vec<String> {
         match &*node.elem {
-            ty if is_named(ty, "str") => {
-                if node.mutability.is_some() {
-                    texts(&["String::new().leak()", "\"xyzzy\".to_string().leak()"])
-                } else {
-                    texts(&["\"\"", "\"xyzzy\""])
-                }
+            ty if node.mutability.is_some() && is_named(ty, "str") => {
+                texts(&["String::new().leak()", "\"xyzzy\".to_string().leak()"])
             }
-            Type::Slice(slice) => each(&self.of_list(&slice.elem), |value| {
+            ty => self.borrowed(ty),
+        }
+    }
+
+    /// References to a value of this type.
+    fn borrowed(&mut self, ty: &Type) -> Vec<String> {
+        if let Some(values) = self.of_unsized(ty) {
+            return values;
+        }
+        let mut values = each(&self.of(ty), |value| {
+            format!("Box::leak(Box::new({value}))")
+        });
+        // The one of `std` has no size and no default, one of the project can have both.
+        if last_name(ty).is_some_and(|name| name == "Path") {
+            values.push(EMPTY_PATH.to_string());
+        }
+        values
+    }
+
+    /// References to a text or a list, which have no size of their own.
+    fn of_unsized(&mut self, ty: &Type) -> Option<Vec<String>> {
+        match ty {
+            Type::Slice(slice) => Some(each(&self.of_list(&slice.elem), |value| {
                 format!("Vec::leak({value})")
-            }),
-            other => each(&self.of(other), |value| {
-                format!("Box::leak(Box::new({value}))")
-            }),
+            })),
+            ty if is_named(ty, "str") => Some(texts(&["\"\"", "\"xyzzy\""])),
+            ty if last_name(ty).is_some_and(|name| name == "OsStr" || name == "CStr") => {
+                Some(texts(&[DEFAULT]))
+            }
+            _ => None,
         }
     }
 
@@ -238,7 +261,8 @@ impl Maker {
             (_, [ty]) => {
                 let mut values = texts(&[DEFAULT]);
                 values.push(format!("{}::new()", path()));
-                for value in self.of(ty) {
+                // With a text or a list in it, it is mostly made from a reference to one.
+                for value in self.of_unsized(ty).unwrap_or_else(|| self.of(ty)) {
                     values.push(collected(&value));
                     values.push(format!("{}::new({value})", path()));
                     values.push(format!("{}::from({value})", path()));
@@ -250,23 +274,18 @@ impl Maker {
     }
 
     fn of_cow(&mut self, ty: &Type, path: &str) -> Vec<String> {
-        let borrowed = match ty {
-            ty if is_named(ty, "str") => texts(&["\"\"", "\"xyzzy\""]),
-            Type::Slice(slice) => each(&self.of_list(&slice.elem), |value| {
-                format!("Vec::leak({value})")
-            }),
-            other => each(&self.of(other), |value| {
-                format!("Box::leak(Box::new({value}))")
-            }),
-        };
-        (borrowed.iter())
-            .flat_map(|value| {
-                [
-                    format!("{path}::Borrowed({value})"),
-                    format!("{path}::Owned({value}.to_owned())"),
-                ]
-            })
-            .collect()
+        let boxed_default = format!("Box::leak(Box::new({DEFAULT}))");
+        let mut values = Vec::new();
+        for value in self.borrowed(ty) {
+            values.push(format!("{path}::Borrowed({value})"));
+            // What `to_owned` is on needs a type of its own, which these do not have.
+            if value == DEFAULT || value == boxed_default {
+                values.push(format!("{path}::Owned({DEFAULT})"));
+            } else if value != EMPTY_PATH {
+                values.push(format!("{path}::Owned({value}.to_owned())"));
+            }
+        }
+        values
     }
 
     /// Every value of each part with every one of the others, or when that is too much one part at a
@@ -319,6 +338,13 @@ fn is_named(ty: &Type, name: &str) -> bool {
     matches!(ty, Type::Path(node) if node.path.is_ident(name))
 }
 
+fn last_name(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Path(node) => Some(name_of(&node.path)),
+        _ => None,
+    }
+}
+
 fn item_of_iterator<'a>(bounds: impl IntoIterator<Item = &'a TypeParamBound>) -> Option<&'a Type> {
     bounds.into_iter().find_map(|bound| {
         let TypeParamBound::Trait(bound) = bound else {
@@ -369,7 +395,7 @@ fn path_before_types(path: &Path) -> String {
 }
 
 fn collected(value: &str) -> String {
-    format!("::std::iter::once({value}).collect()")
+    format!("::core::iter::once({value}).collect()")
 }
 
 fn of_collection(path: &str, items: &[String]) -> Vec<String> {
@@ -457,7 +483,7 @@ mod tests {
                 "HashSet<A, B>",
                 vec![
                     "Default::default()",
-                    "::std::iter::once(Default::default()).collect()",
+                    "::core::iter::once(Default::default()).collect()",
                 ],
             ),
             (
@@ -470,15 +496,15 @@ mod tests {
             (
                 "impl Iterator<Item = u8> + 'a",
                 vec![
-                    "::std::iter::empty()",
-                    "::std::iter::once(0)",
-                    "::std::iter::once(1)",
+                    "::core::iter::empty()",
+                    "::core::iter::once(0)",
+                    "::core::iter::once(1)",
                 ],
             ),
             ("[u8; 2]", vec!["[0; 2]", "[1; 2]"]),
             (
                 "[A; N]",
-                vec!["::std::array::from_fn(|_| Default::default())"],
+                vec!["::core::array::from_fn(|_| Default::default())"],
             ),
             ("(u8,)", vec!["(0,)", "(1,)"]),
             ("(bool, A, u8)", {
@@ -506,11 +532,83 @@ mod tests {
             ("A<B, C>", vec![DEFAULT]),
             ("<A as B>::C", vec![DEFAULT]),
             (
+                "b::Shared<'a, str>",
+                vec![
+                    DEFAULT,
+                    "b::Shared::new()",
+                    "::core::iter::once(\"\").collect()",
+                    "b::Shared::new(\"\")",
+                    "b::Shared::from(\"\")",
+                    "::core::iter::once(\"xyzzy\").collect()",
+                    "b::Shared::new(\"xyzzy\")",
+                    "b::Shared::from(\"xyzzy\")",
+                ],
+            ),
+            (
+                "Shared<[A]>",
+                vec![
+                    DEFAULT,
+                    "Shared::new()",
+                    "::core::iter::once(Vec::leak(Vec::new())).collect()",
+                    "Shared::new(Vec::leak(Vec::new()))",
+                    "Shared::from(Vec::leak(Vec::new()))",
+                    "::core::iter::once(Vec::leak(vec![Default::default()])).collect()",
+                    "Shared::new(Vec::leak(vec![Default::default()]))",
+                    "Shared::from(Vec::leak(vec![Default::default()]))",
+                ],
+            ),
+            ("Shared<dyn A>", vec![DEFAULT, "Shared::new()"]),
+            // `&OsStr` has a default, and it cannot be in a `Box` that is made here.
+            ("&'a OsStr", vec![DEFAULT]),
+            (
+                "Cow<'a, OsStr>",
+                vec![
+                    "Cow::Borrowed(Default::default())",
+                    "Cow::Owned(Default::default())",
+                ],
+            ),
+            (
+                "Cow<'a, ffi::CStr>",
+                vec![
+                    "Cow::Borrowed(Default::default())",
+                    "Cow::Owned(Default::default())",
+                ],
+            ),
+            // `&Path` has none, and a type of the project can have the same name.
+            (
+                "&Path",
+                vec!["Box::leak(Box::new(Default::default()))", "\"\".as_ref()"],
+            ),
+            (
+                "Cow<'a, std::path::Path>",
+                vec![
+                    "Cow::Borrowed(Box::leak(Box::new(Default::default())))",
+                    "Cow::Owned(Default::default())",
+                    "Cow::Borrowed(\"\".as_ref())",
+                ],
+            ),
+            (
+                "Cow<'a, A>",
+                vec![
+                    "Cow::Borrowed(Box::leak(Box::new(Default::default())))",
+                    "Cow::Owned(Default::default())",
+                ],
+            ),
+            (
+                "Cow<'a, [A]>",
+                vec![
+                    "Cow::Borrowed(Vec::leak(Vec::new()))",
+                    "Cow::Owned(Vec::leak(Vec::new()).to_owned())",
+                    "Cow::Borrowed(Vec::leak(vec![Default::default()]))",
+                    "Cow::Owned(Vec::leak(vec![Default::default()]).to_owned())",
+                ],
+            ),
+            (
                 "SmallVec<B>",
                 vec![
                     DEFAULT,
                     "SmallVec::new()",
-                    "::std::iter::once(Default::default()).collect()",
+                    "::core::iter::once(Default::default()).collect()",
                     "SmallVec::new(Default::default())",
                     "SmallVec::from(Default::default())",
                 ],
@@ -545,7 +643,7 @@ mod tests {
             let all = on_stack(STACK_BYTES, || values(&ty)).unwrap();
             assert_eq!(all.len(), MAX_VALUES, "{depth}");
             assert_eq!(all[0], DEFAULT);
-            assert_eq!(all[2], format!("::std::iter::once({DEFAULT}).collect()"));
+            assert_eq!(all[2], format!("::core::iter::once({DEFAULT}).collect()"));
         }
         let wide = format!("({})", "u8, ".repeat(3_000));
         assert_eq!(values(&wide).len(), MAX_VALUES);

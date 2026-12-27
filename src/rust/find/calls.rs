@@ -66,15 +66,27 @@ pub(in crate::rust) fn gives_a_part_of_a_temporary(name: &str, node: &ExprMethod
         "first" | "last" | "find" | "rfind" | "min_by_key" | "max_by_key" => {}
         // One of the two, and mostly a number.
         "min" | "max" if node.args.len() == 1 => {
-            return [&*node.receiver, &node.args[0]].into_iter().any(|one| {
-                matches!(without_brackets(one), Expr::Reference(_)) && is_temporary(one)
-            });
+            return refers_to_a_temporary(&node.receiver) || refers_to_a_temporary(&node.args[0]);
         }
         "min" | "max" => {}
         _ if trims(name, node.args.len()) => {}
         _ => return false,
     }
     is_temporary(&node.receiver)
+}
+
+/// Whether this shows that it is a reference into something temporary.
+fn refers_to_a_temporary(it: &Expr) -> bool {
+    match without_brackets(it) {
+        Expr::Reference(_) => is_temporary(it),
+        Expr::MethodCall(node) => {
+            let name = node.method.to_string();
+            let name = name.as_str();
+            gives_a_part_of_a_temporary(name, node)
+                || LOOKS.contains(&name) && is_temporary(&node.receiver)
+        }
+        _ => false,
+    }
 }
 
 /// Methods that give another look at what they are on.
@@ -176,6 +188,22 @@ pub(in crate::rust) fn holds_a_closure(mut node: &ExprMethodCall) -> bool {
             _ => return false,
         }
     }
+}
+
+/// Whether the methods in this say that it is an iterator.
+fn is_iterator(mut it: &Expr) -> bool {
+    while let Expr::MethodCall(node) = without_brackets(it) {
+        let name = node.method.to_string();
+        let name = name.as_str();
+        if ITERATORS.contains(&name) || is_adapter(name, node.args.len()) {
+            return true;
+        }
+        if !OF_BOTH.contains(&name) {
+            return false;
+        }
+        it = &node.receiver;
+    }
+    false
 }
 
 /// Whether what this gives, or what it is a part of, can be gone at the end of the switch around
@@ -351,7 +379,7 @@ impl Finder<'_> {
             && !self.too_long(Mutator::Logic, place_of(node.paren_token.span.open()))
         {
             // The other one does not have to be imported.
-            let name = (span_of(&*node.func), format!("::std::cmp::{other}"));
+            let name = (span_of(&*node.func), format!("::core::cmp::{other}"));
             let range = span_of(it);
             let text = self.splice(range, &[name]);
             self.emit(Mutator::Logic, range, text);
@@ -400,6 +428,10 @@ impl Finder<'_> {
             && self.too_long(kind, at)
         {
             return;
+        }
+        // By its name only: a method such as `values` can give a list, which does have a `first`.
+        if name == "last" && swap.is_some() && is_iterator(&node.receiver) {
+            return self.skip(Mutator::Unwrap, at, NO_FIRST);
         }
         let on_what = is_trim || changes_a_copy(name, count);
         if on_what && self.too_long(Mutator::Unwrap, at)
@@ -564,8 +596,8 @@ mod tests {
                 Logic
             ),
             [
-                "1:5 cmp::min(a, 1) -> ::std::cmp::max(a, 1)",
-                "1:25 max(a, b) -> ::std::cmp::min(a, b)"
+                "1:5 cmp::min(a, 1) -> ::core::cmp::max(a, 1)",
+                "1:25 max(a, b) -> ::core::cmp::min(a, b)"
             ]
         );
     }
@@ -741,12 +773,83 @@ mod tests {
             ),
             ("x = a.max(&b()).len();", Logic, "a.max(&b()).len()"),
             (
+                "x = a().trim().max(b).len();",
+                Logic,
+                "a().trim().max(b).len()",
+            ),
+            (
+                "x = a().as_str().min(b).len();",
+                Logic,
+                "a().as_str().min(b).len()",
+            ),
+            (
+                "x = b.max(a().trim()).len();",
+                Logic,
+                "b.max(a().trim()).len()",
+            ),
+            (
+                "x = a().trim().max(b).min(c).len();",
+                Logic,
+                "a().trim().max(b).min(c).len()",
+            ),
+            (
                 "x = *a().iter().max().unwrap();",
                 Logic,
                 "*a().iter().max().unwrap()",
             ),
         ] {
-            assert_eq!(held(src, kind), [expected], "{src}");
+            let all = held(src, kind);
+            assert!(
+                !all.is_empty() && all.iter().all(|one| one == expected),
+                "{src}: {all:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_largest_of_a_part_changes_with_the_chain_around_it() {
+        for src in [
+            "x = a().first().max(v.first()).unwrap().n;",
+            "x = a().iter().max().max(v.first()).unwrap().n;",
+            "x = v.first().max(a().first()).unwrap().n;",
+        ] {
+            let whole = src.trim_start_matches("x = ").trim_end_matches(';');
+            for change in held(src, Logic) {
+                assert_eq!(change, whole);
+            }
+        }
+        // Numbers, and parts of what stays.
+        for src in [
+            "x = a.len().max(b.len()).c();",
+            "x = v.trim().max(w.trim()).c();",
+        ] {
+            assert!(!held(src, Logic)[0].ends_with(".c()"), "{src}");
+        }
+    }
+
+    #[test]
+    fn an_iterator_has_a_last_and_no_first() {
+        for on in [
+            "a.lines()",
+            "a.iter().map(|b| b.c)",
+            "a().split(b).rev()",
+            "(a.b(c).skip(1))",
+        ] {
+            let src = format!("x = {on}.last();");
+            assert!(
+                made(&src, Unwrap).iter().all(|m| !m.contains("first")),
+                "{src}"
+            );
+            let noted = (1, "last".to_string(), Unwrap, NO_FIRST);
+            assert!(skipped(&src).contains(&noted), "{src}");
+        }
+        for src in [
+            "x = a.last();",
+            "x = a().as_slice().last();",
+            "x = a.values().first();",
+        ] {
+            assert_eq!(made(src, Unwrap).len(), 1, "{src}");
+            assert!(skipped(src).is_empty(), "{src}");
         }
     }
 
@@ -780,6 +883,9 @@ mod tests {
             ("println!(\"{}{a}\", @.n);", "@"),
             ("println!(\"{a}\", a = @.n);", "@"),
             ("assert_eq!(@.n, b);", "@"),
+            ("write!(@.n, \"\");", "@"),
+            ("writeln!(@.n, \"\");", "@"),
+            ("ensure!(@.n);", "@.n"),
             ("(@.n)(b);", "@"),
         ] {
             let src = src.replace('@', link);

@@ -36,7 +36,7 @@ const ONLY_BY_HAND: &[(&str, &str, &str)] = &[
     (
         "impl Trait and dyn",
         "{ (0..n).map(move |x| x + 1) }",
-        "{ ::std::iter::",
+        "{ ::core::iter::",
     ),
 ];
 

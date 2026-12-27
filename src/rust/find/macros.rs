@@ -134,9 +134,12 @@ impl Finder<'_> {
         else {
             return false;
         };
+        let name = name_of(&mac.path);
+        let is_test = matches!(name.as_str(), "assert" | "debug_assert" | "ensure");
         for (index, value) in values.iter().enumerate() {
-            // These macros look at what they get, except for a test.
-            self.is_place = format.is_some_and(|format| format != 1 || index > 0);
+            // These macros look at what they get, also where `write!` writes to. Only a test is a
+            // value.
+            self.is_place = format.is_some() && !(is_test && index == 0);
             match value {
                 Expr::Lit(ExprLit {
                     lit: Lit::Str(_), ..

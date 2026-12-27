@@ -265,8 +265,8 @@ impl Finder<'_> {
             Expr::Lit(literal) if kind == Mutator::Sign => Some(&literal.lit),
             _ => None,
         };
-        // Zero is the same with and without a sign.
-        let is_zero = number.is_some_and(literals::is_zero);
+        // A whole zero is the same with and without a sign. `-0.0` has other bits than `0.0`.
+        let is_zero = number.is_some_and(literals::is_whole_zero);
         if !is_zero && !self.too_long(kind, at) {
             let text = self.bare(&node.expr);
             self.emit(kind, span_of(it), text);
@@ -392,7 +392,10 @@ mod tests {
         assert_eq!(made("x = -a;", Sign), ["1:5 -a -> a"]);
         assert_eq!(made("x = -(a + 1);", Sign), ["1:5 -(a + 1) -> a + 1"]);
         assert_eq!(made("x = -1;", Sign), ["1:5 -1 -> 1"]);
-        assert!(made("x = -0; x = -0.0; x = *a; x = a - b;", Sign).is_empty());
+        assert!(made("x = -0; x = -0u8; x = *a; x = a - b;", Sign).is_empty());
+        // A floating zero has a sign of its own.
+        assert_eq!(made("x = -0.0;", Sign), ["1:5 -0.0 -> 0.0"]);
+        assert_eq!(made("x = -(0f64);", Sign), ["1:5 -(0f64) -> 0f64"]);
     }
 
     #[test]
