@@ -73,7 +73,8 @@ const NO_THREAD: &str = "cannot start a thread with enough stack to read the fil
 const BREAKS_FILE: &str = "the file cannot be read with it";
 const NOT_FOUND: &str = "not in the source";
 pub(super) const NO_COMPILE: &str = "the code does not compile with it";
-/// Then it can be the switch, at whose end something goes away.
+/// Then it can be the switch: something goes away at its end, or is moved or gets its first value
+/// only when the change is off.
 const NO_COMPILE_BEHIND: &str = "the code does not compile with it, or not with a switch for it";
 const KEEPS_CONST: &str = "a constant uses this function";
 const IN_ASSERT: &str = "a failed assert shows its code";
@@ -278,13 +279,20 @@ impl Writer<'_> {
         }
         if without.mutants.contains(&m.id) {
             let is_part = self.places.can_lose_what_it_gives(m.span);
-            return Err(if is_part {
+            return Err(if is_part || self.is_skipped(m) {
                 NO_COMPILE_BEHIND
             } else {
                 NO_COMPILE
             });
         }
         self.plan(m)
+    }
+
+    /// Whether it leaves a statement out, which is written as `if !on { .. }`.
+    fn is_skipped(&self, m: &Mutant) -> bool {
+        let is_statement = matches!(m.place, Place::Statement { .. });
+        let is_alone = self.places.assert_around(m.span).is_none();
+        is_statement && is_alone && m.mutator != Mutator::Condition
     }
 
     fn on(&self, id: u32) -> String {

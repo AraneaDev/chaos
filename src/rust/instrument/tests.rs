@@ -446,7 +446,8 @@ fn heads_in_heads_do_not_multiply() {
     assert!(deep(40) < 5 * deep(20), "{} {}", deep(40), deep(20));
 }
 
-/// The compiler refuses more with a switch than by hand: a value that is gone at its end.
+/// The compiler refuses more with a switch than by hand: a value that is gone at its end, or one that
+/// is moved away or gets its first value only when the change is off.
 #[test]
 fn what_only_a_switch_can_break_is_said_so() {
     let source = "fn f() { let Some(b) = a().first() else { return }; c(1 + 2); }";
@@ -464,9 +465,10 @@ fn what_only_a_switch_can_break_is_said_so() {
             .unwrap()
             .reason;
         let is_part = m.original == "a().first()";
+        let is_left_out = matches!(m.place, Place::Statement { .. });
         assert_eq!(
             reason,
-            if is_part {
+            if is_part || is_left_out {
                 NO_COMPILE_BEHIND
             } else {
                 NO_COMPILE
@@ -584,7 +586,7 @@ fn what_a_build_took_out_is_left_out() {
         made.left_out,
         [LeftOut {
             id: 2,
-            reason: NO_COMPILE
+            reason: NO_COMPILE_BEHIND
         }]
     );
     assert_eq!(made.switched.len(), found.mutants.len() - 1);
