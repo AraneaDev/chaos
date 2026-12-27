@@ -1,0 +1,326 @@
+//! Tests the changes of a Rust file. All of them are in one build, and each run turns one on.
+//!
+//! - Every test runs in a process of its own, first without a change. That tells what it reaches, how
+//!   long it takes and how much memory it uses.
+//! - A test that does not pass that way decides nothing. It is run on the file of the project too, to
+//!   tell why: it needs its neighbours, it reads the source, or the project is broken.
+//! - A process that was not told which change is on writes down what it reaches. Such a change is not
+//!   measured, unless a test noticed it.
+
+mod first_run;
+mod lane;
+
+use super::build::{
+    BuildContext, BuildError, BuildFolder, Built, DOES_NOT_COMPILE, build, build_original,
+    target_of_build,
+};
+use super::cargo::{Program, Workspace};
+use super::helper;
+use super::session::make_lost_file;
+use crate::config::Settings;
+use crate::find::Found;
+use crate::limits::{Machine, worker_count};
+use crate::mutant::{Mutant, Outcome};
+use crate::process::Signal;
+use crate::project::Project;
+use crate::sandbox::{CopyStates, PutBackError, Sandbox};
+use crate::schedule::bounds::{Bounds, Halt};
+use crate::schedule::{Failure, OfRust, Progress, Results, Tally, reason, stopped_later_note};
+use first_run::{LeftOut, Seen, first_run, list};
+use lane::Lane;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+/// What a test is taken to need before the first one has run.
+const USUAL_PEAK: u64 = 64 * 1024 * 1024;
+
+const NOT_JUDGED: &str = "its tests are not run with it yet";
+
+/// Everything that is known before the build.
+pub struct Context<'a> {
+    pub project: &'a Project,
+    pub workspace: &'a Workspace,
+    pub sandbox: &'a Sandbox,
+    /// The audited file as it is in the project.
+    pub source: &'a str,
+    /// What was found in `source`. Every change in it gets a switch.
+    pub found: &'a Found,
+    /// The changes to test. Nothing is said about the others.
+    pub mutants: &'a [Mutant],
+    pub settings: &'a Settings,
+    /// When the whole audit must be over.
+    pub deadline: Instant,
+    /// Asked for often. `Machine::now`, except in tests.
+    pub machine: &'a (dyn Fn() -> Machine + Sync),
+    /// A number of this audit, at least 1.
+    pub token: u32,
+    pub folder: &'a BuildFolder,
+}
+
+/// What every lane needs.
+struct Work<'a> {
+    ctx: &'a Context<'a>,
+    bounds: Bounds<'a>,
+    helper: OnceLock<PathBuf>,
+    /// Of the file with the changes in it, after the build.
+    programs: OnceLock<Vec<Program>>,
+    /// That file.
+    changed: OnceLock<String>,
+    /// The signals that have stopped a run which then ran again, and how often each did. Not those
+    /// that a change has sent to its own process.
+    stops: Mutex<Vec<(Signal, usize)>>,
+    /// What processes reached that were not told which change is on.
+    lost: Mutex<BTreeSet<u32>>,
+}
+
+impl Work<'_> {
+    fn programs(&self) -> &[Program] {
+        self.programs.get().map_or(&[], Vec::as_slice)
+    }
+
+    fn note_stop(&self, signal: Signal) {
+        let mut all = self.stops.lock().unwrap();
+        match all.iter_mut().find(|(other, _)| *other == signal) {
+            Some((_, count)) => *count += 1,
+            None => all.push((signal, 1)),
+        }
+    }
+
+    fn note_lost(&self, lost: &BTreeSet<u32>) {
+        self.lost.lock().unwrap().extend(lost);
+    }
+
+    fn build_context(&self) -> BuildContext<'_> {
+        let ctx = self.ctx;
+        BuildContext {
+            workspace: ctx.workspace,
+            sandbox: ctx.sandbox,
+            file: &ctx.project.file,
+            source: ctx.source,
+            found: ctx.found,
+            token: ctx.token,
+            folder: ctx.folder,
+            helper: self.helper.get().map_or(Path::new(""), PathBuf::as_path),
+            bounds: &self.bounds,
+            settings: ctx.settings,
+        }
+    }
+
+    /// Something with the copy, which can take a moment.
+    async fn copy<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&CopyStates) -> Result<T, PutBackError> + Send + 'static,
+    ) -> Result<T, Failure> {
+        let states = self.ctx.sandbox.states();
+        let done = tokio::task::spawn_blocking(move || work(&states)).await;
+        let done = done.map_err(|error| Failure::Runner {
+            text: format!("Chaos could not look at its copy of the project: {error}"),
+        })?;
+        Ok(done?)
+    }
+
+    /// Builds the file of the project, beside the programs with the changes.
+    async fn original_programs(&self) -> Result<Vec<Program>, Failure> {
+        self.copy(CopyStates::put_back_loaded).await?;
+        let programs = build_original(&self.build_context()).await;
+        // It has written the file anew.
+        self.copy(CopyStates::note_loaded).await?;
+        programs.map_err(failure)
+    }
+
+    /// Puts the file of the project in the copy, or the one with the changes. A test can read it.
+    async fn use_original(&self, is_original: bool) -> Result<(), Failure> {
+        let ctx = self.ctx;
+        self.copy(CopyStates::put_back_loaded).await?;
+        let changed = self.changed.get().map_or(ctx.source, String::as_str);
+        let text = if is_original { ctx.source } else { changed };
+        let put = ctx.sandbox.replace_file(&ctx.project.file, text);
+        put.map_err(|error| Failure::CannotPutBack {
+            text: error.to_string(),
+        })?;
+        self.copy(CopyStates::note_loaded).await
+    }
+}
+
+/// Whether the build has proven that a change cannot be made. Every other reason of the build, also
+/// one that is not known here, means that the change is not measured.
+fn is_invalid(reason: &str) -> bool {
+    reason == DOES_NOT_COMPILE
+}
+
+fn failure(error: BuildError) -> Failure {
+    match error {
+        BuildError::Halt(Halt::Failed(failure)) => failure,
+        error => Failure::Runner {
+            text: error.to_string(),
+        },
+    }
+}
+
+fn too_slow() -> Failure {
+    Failure::Runner {
+        text: "The tests take too long for the time limit. Set a higher `time_limit` in chaos.toml"
+            .to_string(),
+    }
+}
+
+/// Builds the project with all changes and tests those of the context. What a person should know
+/// about the tests is added to `notes`. No process that it has started is left when this returns,
+/// also when its future is dropped. That can then take a moment.
+pub async fn test_mutants(
+    ctx: &Context<'_>,
+    stop: CancellationToken,
+    progress: impl Fn(Progress),
+    notes: &mut Vec<String>,
+) -> Result<Results, Failure> {
+    let work = Work {
+        ctx,
+        bounds: Bounds::new(ctx.deadline, ctx.machine, stop),
+        helper: OnceLock::new(),
+        programs: OnceLock::new(),
+        changed: OnceLock::new(),
+        stops: Mutex::default(),
+        lost: Mutex::default(),
+    };
+    let tally = Mutex::new(Tally::new(ctx.mutants.len(), progress));
+    let results = {
+        let testing = audit(&work, &tally, notes);
+        tokio::select! {
+            biased;
+            results = testing => results,
+            () = work.bounds.watch.run() => unreachable!("it watches until it is dropped"),
+        }
+    };
+    if work.bounds.stop.is_cancelled() && !matches!(results, Err(Failure::StillRunning { .. })) {
+        return Err(Failure::Cancelled);
+    }
+    results
+}
+
+async fn build_all(work: &Work<'_>) -> Result<Built, Failure> {
+    let ctx = work.ctx;
+    let failed = |text: String| Failure::Runner { text };
+    let runtime = ctx.sandbox.runtime_dir();
+    let last = ctx.found.mutants.iter().map(|m| m.id).max().unwrap_or(0);
+    let lost = make_lost_file(runtime, last)
+        .map_err(|error| failed(format!("Chaos could not prepare the audit: {error}")))?;
+    let target = target_of_build(ctx.workspace);
+    let helper = helper::compile(&ctx.workspace.toolchain, target.as_deref(), runtime, &lost).await;
+    let _ = (work.helper).set(helper.map_err(|error| failed(error.to_string()))?);
+    build(&work.build_context()).await.map_err(failure)
+}
+
+async fn audit<'a, P: Fn(Progress)>(
+    work: &'a Work<'a>,
+    tally: &'a Mutex<Tally<P>>,
+    notes: &mut Vec<String>,
+) -> Result<Results, Failure> {
+    let ctx = work.ctx;
+    let set = |id, outcome| tally.lock().unwrap().set(id, outcome);
+    let began = Instant::now();
+    let mut built = build_all(work).await?;
+    let _ = work.programs.set(std::mem::take(&mut built.programs));
+    let _ = work.changed.set(built.instrumented.source.clone());
+    work.copy(CopyStates::note_loaded).await?;
+    let mut rust = OfRust {
+        programs: work.programs().iter().map(|p| p.target.clone()).collect(),
+        building: began.elapsed(),
+        ..OfRust::default()
+    };
+
+    let mut open: BTreeSet<u32> = ctx.mutants.iter().map(|m| m.id).collect();
+    let of_build = (built.left_out.iter()).map(|left_out| (left_out, is_invalid(left_out.reason)));
+    let own = (built.instrumented.left_out.iter()).map(|left_out| (left_out, true));
+    for (left_out, has_no_switch) in own.chain(of_build) {
+        if open.remove(&left_out.id) {
+            let reason = left_out.reason;
+            set(left_out.id, Outcome::NotMeasured { reason });
+            if has_no_switch {
+                rust.left_out.push(left_out.clone());
+            }
+        }
+    }
+    rust.not_compiled = std::mem::take(&mut built.left_out);
+    let finish = |results: Results, rust: OfRust| {
+        let outcomes = tally.lock().unwrap().take();
+        let not_run = |outcome: &Outcome| matches!(outcome, Outcome::NotRun { .. });
+        Results {
+            partial: results.partial || outcomes.values().any(not_run),
+            outcomes,
+            files_used: rust.programs.len(),
+            of_rust: Some(rust),
+            ..results
+        }
+    };
+    if open.is_empty() || work.bounds.left().is_zero() {
+        for &id in &open {
+            let reason = reason::TIME_UP;
+            set(id, Outcome::NotRun { reason });
+        }
+        let results = Results {
+            workers: 1,
+            ..Results::default()
+        };
+        return Ok(finish(results, rust));
+    }
+
+    let began = Instant::now();
+    let before = work.bounds.watch.machine();
+    let count = worker_count(&before, USUAL_PEAK, ctx.settings);
+    let mut lanes: Vec<Lane> = (0..count).map(|number| Lane::new(work, number)).collect();
+    let tests = list(work, &lanes[0]).await?;
+    let seen = first_run(work, &mut lanes, tests, notes).await?;
+    rust.first_run = began.elapsed();
+    rust.tests_run = seen.known.len() + seen.left_out.len();
+
+    let began = Instant::now();
+    if seen.one_lane.is_some() {
+        lanes.truncate(1);
+    } else {
+        let peak = work.bounds.watch.peak().max(USUAL_PEAK);
+        lanes.truncate(worker_count(&before, peak, ctx.settings));
+    }
+    let one_lane = seen.one_lane;
+    let workers = lanes.len();
+    let reached = seen.reached();
+    for &id in open.difference(&reached) {
+        set(
+            id,
+            match seen.why_unreached(id) {
+                Some(reason) => Outcome::NotMeasured { reason },
+                None => Outcome::NotReached,
+            },
+        );
+    }
+    for &id in open.intersection(&reached) {
+        set(id, Outcome::NotRun { reason: NOT_JUDGED });
+    }
+    rust.changes = began.elapsed();
+
+    notes.extend(stopped_later_note(&work.stops.lock().unwrap()));
+    let mut unreliable = BTreeSet::new();
+    let left_out = seen.left_out.iter();
+    // The others have a note of their own.
+    let of_first = left_out.filter(|(_, (why, _))| *why != LeftOut::SeesSwitches);
+    unreliable.extend(of_first.map(|(&test, _)| test));
+    let is_cut_short = !seen.not_run.is_empty();
+    let results = Results {
+        tests_used: seen.known.len(),
+        unreliable_tests: seen.names(unreliable.into_iter()),
+        no_test_loads_file: seen.reached().is_empty()
+            && seen.left_out.is_empty()
+            && work.lost.lock().unwrap().is_empty()
+            && !is_cut_short,
+        still_running: seen
+            .still_running
+            .map(|test| seen.tests[test].shown.clone()),
+        partial: is_cut_short,
+        workers,
+        one_worker_reason: one_lane.filter(|_| ctx.settings.workers != Some(1)),
+        ..Results::default()
+    };
+    Ok(finish(results, rust))
+}

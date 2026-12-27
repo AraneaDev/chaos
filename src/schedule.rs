@@ -22,6 +22,7 @@ use crate::python::instrument::Instrumented;
 use crate::python::session::still_running;
 use crate::sandbox::{PutBackError, Sandbox};
 use crate::select::Selection;
+use crate::switches::LeftOut;
 use confirm::{ToConfirm, confirm};
 use first_run::first_run;
 use lane::{Env, Lane};
@@ -96,6 +97,26 @@ pub struct Results {
     /// A vitest config above the package lists it and was not used, because of the mutants
     /// that were tested. Another choice of mutants can run the tests of its other projects too.
     pub config_above_unused: bool,
+    /// What only an audit of a Rust file has.
+    pub of_rust: Option<OfRust>,
+}
+
+/// What only an audit of a Rust file tells.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfRust {
+    /// The test programs that were built and run, by the name of their target.
+    pub programs: Vec<String>,
+    /// The tests of the first run.
+    pub tests_run: usize,
+    /// The changes that can have no switch, or that do not compile. Nothing can be said about the
+    /// tests for these.
+    pub left_out: Vec<LeftOut>,
+    /// Those that the build did not have in it, for whatever reason. Some are in `left_out` too.
+    pub not_compiled: Vec<LeftOut>,
+    /// How long each part took.
+    pub building: Duration,
+    pub first_run: Duration,
+    pub changes: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -299,6 +320,7 @@ async fn audit<'a, P: Fn(Progress)>(
             warm_off: None,
             warm_left_out: Vec::new(),
             config_above_unused: false,
+            of_rust: None,
         });
     }
     let began = Instant::now();
@@ -387,6 +409,7 @@ async fn audit<'a, P: Fn(Progress)>(
         warm_off: env.warm.off_reason(),
         warm_left_out: env.warm.left_out_names(),
         config_above_unused: false,
+        of_rust: None,
     })
 }
 

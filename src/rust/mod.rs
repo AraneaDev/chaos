@@ -8,5 +8,6 @@ pub mod helper;
 pub mod instrument;
 pub(crate) mod modules;
 pub mod parse;
+pub mod schedule;
 pub mod session;
 pub(crate) mod statements;

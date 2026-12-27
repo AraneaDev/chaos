@@ -1915,6 +1915,7 @@ Survived, worst first (10 of 10 places):
             warm_off: None,
             warm_left_out: Vec::new(),
             config_above_unused: false,
+            of_rust: None,
         };
         let report = Report::build(&Facts {
             file: "a.py".into(),
@@ -1977,6 +1978,7 @@ Survived, worst first (10 of 10 places):
                 warm_off: None,
                 warm_left_out: Vec::new(),
                 config_above_unused: false,
+                of_rust: None,
             }),
         })
     }
@@ -2089,6 +2091,7 @@ Survived, worst first (10 of 10 places):
             warm_off: None,
             warm_left_out: Vec::new(),
             config_above_unused: false,
+            of_rust: None,
         };
         let report = Report::build(&Facts {
             file: "a.py".into(),
