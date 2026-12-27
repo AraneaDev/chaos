@@ -23,6 +23,15 @@ pub fn pick(number: u32) -> &'static str {
     }
 }
 
+/// The head still runs when a change makes this false, so the top is gone.
+pub fn next(stack: &mut Vec<u32>) -> u32 {
+    if let Some(top) = stack.pop() {
+        top
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -38,5 +47,12 @@ mod tests {
     fn words() {
         assert_eq!(pick(5), "low");
         assert_eq!(pick(6), "high");
+    }
+
+    #[test]
+    fn a_stack() {
+        let mut stack = vec![5];
+        next(&mut stack);
+        assert!(stack.is_empty());
     }
 }

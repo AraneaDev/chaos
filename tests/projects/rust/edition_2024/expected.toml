@@ -145,6 +145,41 @@ mutator = "return"
 replacement = "0"
 outcome = "killed"
 
+[[mutant]]
+file = "src/lib.rs"
+line = 26
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 26
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "return"
+replacement = "0"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "return"
+replacement = "1"
+outcome = "not_reached"
+
 [[skipped]]
 file = "src/lib.rs"
 line = 5
@@ -160,5 +195,11 @@ reason = "a `let` cannot be a side of `||`"
 [[skipped]]
 file = "src/lib.rs"
 line = 16
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 26
 mutator = "call"
 reason = "a declaration cannot hold a switch"

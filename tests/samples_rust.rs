@@ -20,6 +20,7 @@ use chaos::rust::schedule::{Context, test_mutants};
 use chaos::sandbox::Sandbox;
 use common::expected::{Rows, rows_of};
 use common::sample::{Copy, copy_folder};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -183,6 +184,46 @@ async fn check_quiet(name: &str, file: &str) -> Audited {
     assert_eq!(audited.notes, [""; 0], "{name}/{file}");
     assert_eq!(audited.unreliable, [""; 0], "{name}/{file}");
     audited
+}
+
+/// A sample that no test names, or a file of one, would never be noticed.
+#[test]
+fn every_sample_is_audited() {
+    let words = |text: &str| Vec::from_iter(text.split_whitespace().map(String::from)).join(" ");
+    // rustfmt can put the arguments on lines of their own.
+    let tests = words(include_str!("samples_rust.rs")).replace("( ", "(");
+    let mut missing = Vec::new();
+    for sample in fs::read_dir(sample("")).unwrap() {
+        let sample = sample.unwrap().path();
+        let name = sample.file_name().unwrap().to_str().unwrap();
+        let mut seen = 0;
+        for entry in fs::read_dir(&sample).unwrap() {
+            let path = entry.unwrap().path();
+            let rows = path.file_name().unwrap().to_str().unwrap();
+            if !(rows.starts_with("expected") && rows.ends_with(".toml")) {
+                continue;
+            }
+            seen += 1;
+            let text = fs::read_to_string(&path).unwrap();
+            let files = text.lines().filter_map(|line| line.strip_prefix("file = "));
+            for file in BTreeSet::from_iter(files) {
+                let calls = match rows {
+                    "expected.toml" => vec![
+                        format!("check(\"{name}\", {file}"),
+                        format!("check_quiet(\"{name}\", {file}"),
+                    ],
+                    _ => vec![format!("expected_in(\"{name}\", \"{rows}\", {file}")],
+                };
+                if !calls.iter().any(|call| tests.contains(call)) {
+                    missing.push(format!("{name}/{rows}: {file}"));
+                }
+            }
+        }
+        if seen == 0 {
+            missing.push(format!("{name} has no expected.toml"));
+        }
+    }
+    assert_eq!(missing, [""; 0]);
 }
 
 #[tokio::test]

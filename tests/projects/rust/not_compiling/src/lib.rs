@@ -1,6 +1,6 @@
 //! Changes that the compiler does not take, and changes that it takes only without a switch.
 
-use std::ops::Add;
+use std::ops::{Add, Deref, Sub};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Metres(pub u32);
@@ -13,6 +13,31 @@ impl Add for Metres {
     }
 }
 
+/// The sum of two is a number and the difference a text.
+pub struct Steps(pub u32);
+
+impl Add for Steps {
+    type Output = u32;
+
+    fn add(self, other: Steps) -> u32 {
+        self.0 + other.0
+    }
+}
+
+impl Sub for Steps {
+    type Output = String;
+
+    fn sub(self, other: Steps) -> String {
+        (self.0 - other.0).to_string()
+    }
+}
+
+/// Both can be written out, and a switch between the two has no type.
+pub fn walked(a: Steps, b: Steps) -> String {
+    let steps = a + b;
+    steps.to_string()
+}
+
 /// These can only be added.
 pub fn far(a: Metres, b: Metres) -> Metres {
     a + b
@@ -23,9 +48,14 @@ pub fn half() -> &'static u32 {
     &(8 / 2)
 }
 
-/// The part that is trimmed lives as long as the call around it.
+/// The text is gone at the end of a switch around `trim`, so the switch goes around the whole call.
 pub fn width() -> usize {
     size(owned().trim())
+}
+
+/// The same, but `deref` does not show that it gives a part, and the switch is around `max` alone.
+pub fn latest(text: &str) -> usize {
+    text.max(owned().deref()).len()
 }
 
 fn owned() -> String {
@@ -75,6 +105,13 @@ mod tests {
     fn parts() {
         assert_eq!(*half(), 4);
         assert_eq!(width(), 2);
+        assert_eq!(latest("bcd"), 3);
+    }
+
+    #[test]
+    fn steps() {
+        assert_eq!(walked(Steps(7), Steps(3)), "10");
+        assert_eq!(Steps(7) - Steps(3), "4");
     }
 
     #[test]

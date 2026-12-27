@@ -35,14 +35,105 @@ outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 17
+line = 22
 mutator = "block"
-replacement = "{ Default::default() }"
+replacement = "{ 0 }"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 18
+line = 22
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 23
+mutator = "arithmetic"
+replacement = "(self.0) % (other.0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 23
+mutator = "arithmetic"
+replacement = "(self.0) * (other.0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 23
+mutator = "arithmetic"
+replacement = "(self.0) - (other.0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 23
+mutator = "arithmetic"
+replacement = "(self.0) / (other.0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 30
+mutator = "block"
+replacement = "{ \"xyzzy\".to_string() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 30
+mutator = "block"
+replacement = "{ String::new() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 31
+mutator = "arithmetic"
+replacement = "(self.0) % (other.0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 31
+mutator = "arithmetic"
+replacement = "(self.0) * (other.0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 31
+mutator = "arithmetic"
+replacement = "(self.0) + (other.0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 31
+mutator = "arithmetic"
+replacement = "(self.0) / (other.0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "block"
+replacement = "{ \"xyzzy\".to_string() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "block"
+replacement = "{ String::new() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 37
 mutator = "arithmetic"
 replacement = "(a) % (b)"
 outcome = "not_measured"
@@ -50,7 +141,7 @@ reason = "it does not compile"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 18
+line = 37
 mutator = "arithmetic"
 replacement = "(a) * (b)"
 outcome = "not_measured"
@@ -58,15 +149,15 @@ reason = "it does not compile"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 18
+line = 37
 mutator = "arithmetic"
 replacement = "(a) - (b)"
 outcome = "not_measured"
-reason = "it does not compile"
+reason = "a switch does not compile here"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 18
+line = 37
 mutator = "arithmetic"
 replacement = "(a) / (b)"
 outcome = "not_measured"
@@ -74,21 +165,67 @@ reason = "it does not compile"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 22
+line = 38
+mutator = "return"
+replacement = "String::new()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 42
+mutator = "block"
+replacement = "{ Default::default() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 43
+mutator = "arithmetic"
+replacement = "(a) % (b)"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 43
+mutator = "arithmetic"
+replacement = "(a) * (b)"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 43
+mutator = "arithmetic"
+replacement = "(a) - (b)"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 43
+mutator = "arithmetic"
+replacement = "(a) / (b)"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 47
 mutator = "block"
 replacement = "{ Box::leak(Box::new(0)) }"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 22
+line = 47
 mutator = "block"
 replacement = "{ Box::leak(Box::new(1)) }"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 23
+line = 48
 mutator = "arithmetic"
 replacement = "(8) % (2)"
 outcome = "not_measured"
@@ -96,7 +233,7 @@ reason = "a switch does not compile here"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 23
+line = 48
 mutator = "arithmetic"
 replacement = "(8) * (2)"
 outcome = "not_measured"
@@ -104,7 +241,7 @@ reason = "a switch does not compile here"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 23
+line = 48
 mutator = "arithmetic"
 replacement = "(8) + (2)"
 outcome = "not_measured"
@@ -112,7 +249,7 @@ reason = "a switch does not compile here"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 23
+line = 48
 mutator = "arithmetic"
 replacement = "(8) - (2)"
 outcome = "not_measured"
@@ -120,7 +257,7 @@ reason = "a switch does not compile here"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 23
+line = 48
 mutator = "number"
 replacement = "1"
 outcome = "not_measured"
@@ -128,7 +265,7 @@ reason = "a switch does not compile here"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 23
+line = 48
 mutator = "number"
 replacement = "3"
 outcome = "not_measured"
@@ -136,7 +273,7 @@ reason = "a switch does not compile here"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 23
+line = 48
 mutator = "number"
 replacement = "7"
 outcome = "not_measured"
@@ -144,7 +281,7 @@ reason = "a switch does not compile here"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 23
+line = 48
 mutator = "number"
 replacement = "9"
 outcome = "not_measured"
@@ -152,126 +289,148 @@ reason = "a switch does not compile here"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 27
+line = 52
 mutator = "block"
 replacement = "{ 0 }"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 27
+line = 52
 mutator = "block"
 replacement = "{ 1 }"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 28
+line = 53
 mutator = "unwrap"
 replacement = "&(owned())[..]"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 31
+line = 57
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 57
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 58
+mutator = "logic"
+replacement = "text.min(owned().deref())"
+outcome = "not_measured"
+reason = "a switch does not compile here"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 61
 mutator = "block"
 replacement = "{ \"xyzzy\".to_string() }"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 31
+line = 61
 mutator = "block"
 replacement = "{ String::new() }"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 35
+line = 65
 mutator = "block"
 replacement = "{ 0 }"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 35
+line = 65
 mutator = "block"
 replacement = "{ 1 }"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 40
+line = 70
 mutator = "block"
 replacement = "{ 0 }"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 40
+line = 70
 mutator = "block"
 replacement = "{ 1 }"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 42
+line = 72
 mutator = "boundary"
 replacement = "(amount) < (9)"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 42
+line = 72
 mutator = "boundary"
 replacement = "(amount) <= (9)"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 42
+line = 72
 mutator = "boundary"
 replacement = "(amount) == (9)"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 42
+line = 72
 mutator = "boundary"
 replacement = "(amount) >= (9)"
 outcome = "survived"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 42
+line = 72
 mutator = "condition"
 replacement = "false"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 42
+line = 72
 mutator = "condition"
 replacement = "true"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 42
+line = 72
 mutator = "number"
 replacement = "10"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 42
+line = 72
 mutator = "number"
 replacement = "8"
 outcome = "survived"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 43
+line = 73
 mutator = "assignment"
 replacement = ";"
 outcome = "not_measured"
@@ -279,21 +438,21 @@ reason = "the code does not compile with it, or not with a switch for it"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 43
+line = 73
 mutator = "number"
 replacement = "29"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 43
+line = 73
 mutator = "number"
 replacement = "31"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 45
+line = 75
 mutator = "assignment"
 replacement = ";"
 outcome = "not_measured"
@@ -301,28 +460,28 @@ reason = "the code does not compile with it, or not with a switch for it"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 45
+line = 75
 mutator = "number"
 replacement = "19"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 45
+line = 75
 mutator = "number"
 replacement = "21"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 47
+line = 77
 mutator = "return"
 replacement = "0"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 50
+line = 80
 mutator = "block"
 replacement = "{ 0 }"
 outcome = "not_measured"
@@ -330,7 +489,7 @@ reason = "a constant uses this function"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 50
+line = 80
 mutator = "block"
 replacement = "{ 1 }"
 outcome = "not_measured"
@@ -338,7 +497,7 @@ reason = "a constant uses this function"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 51
+line = 81
 mutator = "arithmetic"
 replacement = "(area) % (4)"
 outcome = "not_measured"
@@ -346,7 +505,7 @@ reason = "a constant uses this function"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 51
+line = 81
 mutator = "arithmetic"
 replacement = "(area) * (4)"
 outcome = "not_measured"
@@ -354,7 +513,7 @@ reason = "a constant uses this function"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 51
+line = 81
 mutator = "arithmetic"
 replacement = "(area) + (4)"
 outcome = "not_measured"
@@ -362,7 +521,7 @@ reason = "a constant uses this function"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 51
+line = 81
 mutator = "arithmetic"
 replacement = "(area) - (4)"
 outcome = "not_measured"
@@ -370,7 +529,7 @@ reason = "a constant uses this function"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 51
+line = 81
 mutator = "number"
 replacement = "3"
 outcome = "not_measured"
@@ -378,7 +537,7 @@ reason = "a constant uses this function"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 51
+line = 81
 mutator = "number"
 replacement = "5"
 outcome = "not_measured"
@@ -386,14 +545,14 @@ reason = "a constant uses this function"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 58
+line = 88
 mutator = "block"
 replacement = "{ Default::default() }"
 outcome = "killed"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 60
+line = 90
 mutator = "arithmetic"
 replacement = "(a) % (b)"
 outcome = "not_measured"
@@ -401,7 +560,7 @@ reason = "it does not compile"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 60
+line = 90
 mutator = "arithmetic"
 replacement = "(a) * (b)"
 outcome = "not_measured"
@@ -409,7 +568,7 @@ reason = "it does not compile"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 60
+line = 90
 mutator = "arithmetic"
 replacement = "(a) - (b)"
 outcome = "not_measured"
@@ -417,7 +576,7 @@ reason = "it does not compile"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 60
+line = 90
 mutator = "arithmetic"
 replacement = "(a) / (b)"
 outcome = "not_measured"
@@ -425,7 +584,7 @@ reason = "it does not compile"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 60
+line = 90
 mutator = "assignment"
 replacement = ";"
 outcome = "not_measured"
@@ -433,49 +592,61 @@ reason = "the code does not compile with it, or not with a switch for it"
 
 [[mutant]]
 file = "src/lib.rs"
-line = 61
+line = 91
 mutator = "return"
 replacement = "Default::default()"
 outcome = "killed"
 
 [[skipped]]
 file = "src/lib.rs"
-line = 17
+line = 36
 mutator = "call"
 reason = "a declaration cannot hold a switch"
 
 [[skipped]]
 file = "src/lib.rs"
-line = 22
+line = 42
 mutator = "call"
 reason = "a declaration cannot hold a switch"
 
 [[skipped]]
 file = "src/lib.rs"
-line = 27
+line = 47
 mutator = "call"
 reason = "a declaration cannot hold a switch"
 
 [[skipped]]
 file = "src/lib.rs"
-line = 40
+line = 52
 mutator = "call"
 reason = "a declaration cannot hold a switch"
 
 [[skipped]]
 file = "src/lib.rs"
-line = 50
+line = 57
 mutator = "call"
 reason = "a declaration cannot hold a switch"
 
 [[skipped]]
 file = "src/lib.rs"
-line = 55
+line = 70
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 80
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 85
 mutator = "number"
 reason = "a constant cannot hold a switch"
 
 [[skipped]]
 file = "src/lib.rs"
-line = 58
+line = 88
 mutator = "call"
 reason = "a declaration cannot hold a switch"

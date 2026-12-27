@@ -22,6 +22,11 @@ pub fn take(list: &Mutex<Vec<u32>>) -> u32 {
     }
 }
 
+/// The head does not run when a change makes this false, so the top stays.
+pub fn next(stack: &mut Vec<u32>) -> u32 {
+    if let Some(top) = stack.pop() { top } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,5 +44,12 @@ mod tests {
         assert_eq!(take(&list), 7);
         assert_eq!(take(&list), 1);
         assert_eq!(take(&list), 5);
+    }
+
+    #[test]
+    fn a_stack() {
+        let mut stack = vec![5];
+        next(&mut stack);
+        assert!(stack.is_empty());
     }
 }

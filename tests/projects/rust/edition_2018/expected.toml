@@ -187,6 +187,41 @@ mutator = "return"
 replacement = "\"\""
 outcome = "killed"
 
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "condition"
+replacement = "false"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 29
+mutator = "return"
+replacement = "0"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 31
+mutator = "return"
+replacement = "1"
+outcome = "not_reached"
+
 [[skipped]]
 file = "src/lib.rs"
 line = 3
@@ -216,3 +251,9 @@ file = "src/lib.rs"
 line = 21
 mutator = "number"
 reason = "a pattern cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 27
+mutator = "call"
+reason = "a declaration cannot hold a switch"
