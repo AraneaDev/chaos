@@ -24,6 +24,9 @@ mago-database = "=1.69.1"
 mago-span = "=1.69.1"
 mago-syntax = "=1.69.1"
 mago-syntax-core = "=1.69.1"
+proc-macro2 = { version = "=1.0.109", default-features = false, features = ["span-locations"] }
+quote = { version = "=1.0.47", default-features = false }
+syn = { version = "=3.0.10", default-features = false, features = ["clone-impls", "full", "parsing", "printing", "visit"] }
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11.3"
 minisign-verify = "0.3.2"
