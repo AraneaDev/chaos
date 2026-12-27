@@ -21,8 +21,9 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Of the files that this Chaos writes. Another one can mean something else with the same words.
-pub const VERSION: u32 = 3;
+/// Of the files that this Chaos writes. Another one can mean something else with the same words. Those
+/// up to 3 can say that a change was caught when only another worker was in the way of the test.
+pub const VERSION: u32 = 4;
 const KEPT: usize = 200;
 /// All of them together. That of a large file can take some megabytes.
 const MOST_MEGABYTES: u64 = 500;
@@ -717,7 +718,7 @@ mod tests {
             "",
             "{}",
             // The version of now, as a list, with nothing else.
-            "[3]",
+            "[4]",
             &whole[..whole.len() / 2],
             &whole.replace("7f3a2c", "../../x"),
             &whole.replace("7f3a2c", "aaaaaa"),
@@ -736,8 +737,8 @@ mod tests {
         }
         // Of a later version nothing else has to be as it is now.
         // Version 1 had no limit and no word on tests left out, version 2 no word on what the
-        // tests of that run found.
-        for version in [1, 2, 4] {
+        // tests of that run found, version 3 kills that only another worker caused.
+        for version in [1, 2, 3, 5] {
             fs::write(&path, format!(r#"{{"version": {version}, "id": 7}}"#)).unwrap();
             let text = error();
             assert!(text.contains("7f3a2c.json"), "{text}");
