@@ -18,6 +18,7 @@ pub(super) fn read_toml(file: &Path) -> Option<Table> {
 
 /// The config files that cargo reads when it starts in a folder, the one that counts most first: the
 /// nearest, then what it includes, then the next. What two of them say about one key is not joined.
+/// The path of an included one is as it was written, with its `..`: cargo counts folders in that.
 pub(super) struct Configs(Vec<(PathBuf, Table)>);
 
 impl Configs {
@@ -39,7 +40,7 @@ impl Configs {
     /// Reads a file and what it includes. Of those the last one counts most. A file that was read
     /// before has nothing to add, also when it includes itself, which cargo refuses.
     fn read(&mut self, file: PathBuf, seen: &mut BTreeSet<PathBuf>) {
-        if !seen.insert(file.clone()) {
+        if !seen.insert(without_dots(&file)) {
             return;
         }
         let Some(table) = read_toml(&file) else {
@@ -54,10 +55,14 @@ impl Configs {
 
     /// See `Workspace::includes_outside`.
     pub fn includes_outside(&self, top: &Path) -> Vec<(PathBuf, PathBuf)> {
-        let inside = self.0.iter().filter(|(file, _)| file.starts_with(top));
+        let files = self
+            .0
+            .iter()
+            .map(|(file, table)| (without_dots(file), table));
+        let inside = files.filter(|(file, _)| file.starts_with(top));
         let pairs = inside.flat_map(|(file, table)| {
-            let included = included(file, table).into_iter();
-            included.map(|other| (file.clone(), other))
+            let included = included(&file, table).into_iter();
+            included.map(move |other| (file.clone(), without_dots(&other)))
         });
         pairs
             .filter(|(_, other)| !other.starts_with(top) && other.is_file())
@@ -79,7 +84,7 @@ fn included(file: &Path, table: &Table) -> Vec<PathBuf> {
     let entries = table.get("include").and_then(Value::as_array);
     let paths = entries.into_iter().flatten().filter_map(|entry| {
         let path = entry.as_str().or_else(|| entry.get("path")?.as_str())?;
-        Some(without_dots(&file.parent()?.join(path)))
+        Some(file.parent()?.join(path))
     });
     paths.collect()
 }

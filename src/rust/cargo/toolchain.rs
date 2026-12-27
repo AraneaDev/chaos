@@ -4,13 +4,14 @@ use super::MANIFEST;
 use crate::config::{home_folder, load_user_cargo, passwd_home};
 use crate::project::{Answer, Project, SetupError, ask, ask_in};
 use crate::sandbox::cache_folder;
-use crate::typescript::runner::{can_run, folders_around, stays_outside};
+use crate::typescript::runner::{can_run, folders_around, stays_outside, without_dots};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+use toml::Table;
 
 /// The oldest Rust that Chaos runs with, and the same as text for messages.
 pub(crate) const RUST_OLDEST: (u32, u32) = (1, 94);
@@ -154,11 +155,16 @@ fn rustup_behind(program: &Path) -> Option<PathBuf> {
     if real.file_name()? == "rustup" {
         return Some(real);
     }
-    // Where it made no soft links, there are hard links or copies of it.
-    let rustup = program.with_file_name("rustup");
-    let (one, other) = (fs::metadata(&rustup).ok()?, fs::metadata(&real).ok()?);
-    let is_same = (one.dev(), one.ino()) == (other.dev(), other.ino()) || one.len() == other.len();
-    is_same.then_some(rustup)
+    // Where it made no soft links, there are hard links or copies of it, and a soft link from
+    // another folder can lead to one of those.
+    let other = fs::metadata(&real).ok()?;
+    let is_same = |rustup: &PathBuf| {
+        fs::metadata(rustup).is_ok_and(|one| {
+            (one.dev(), one.ino()) == (other.dev(), other.ino()) || one.len() == other.len()
+        })
+    };
+    let beside = [&real, program].map(|program| program.with_file_name("rustup"));
+    beside.into_iter().find(is_same)
 }
 
 /// Refuses a rustup that would download a toolchain, before anything else is asked of it. Gives the
@@ -243,7 +249,8 @@ pub(super) fn toolchain_by_path_with(
         return Ok(None);
     };
     let Some(rustup) = check_rustup(&rustc, timeout)? else {
-        return Ok(None);
+        // It can still be a script of a version manager that starts a rustup.
+        return Ok(path_in_file(root));
     };
     // This starts nothing of the toolchain. An override of the user cannot be a path.
     let mut command = Command::new(&rustup);
@@ -255,6 +262,26 @@ pub(super) fn toolchain_by_path_with(
     // Some versions say why it is active behind it.
     let name = line.rsplit_once(" (").map_or(line, |(name, _)| name);
     Ok(Some(PathBuf::from(name.trim())).filter(|name| name.is_absolute()))
+}
+
+/// The `path` in the nearest toolchain file, read as rustup does. The old form of the file is one
+/// line without a key.
+fn path_in_file(root: &Path) -> Option<PathBuf> {
+    let read = |folder: &Path| {
+        let names = ["rust-toolchain", "rust-toolchain.toml"];
+        let file = names.map(|name| folder.join(name)).into_iter();
+        let mut file = file.filter(|file| file.is_file());
+        fs::read_to_string(file.next()?).ok()
+    };
+    let (folder, text) = root
+        .ancestors()
+        .find_map(|folder| Some((folder, read(folder)?)))?;
+    let table = text.parse::<Table>().ok();
+    let path = match &table {
+        Some(table) => table.get("toolchain")?.get("path")?.as_str()?,
+        None => Some(text.trim()).filter(|line| line.contains('/') && !line.contains('\n'))?,
+    };
+    Some(without_dots(&folder.join(path)))
 }
 
 /// Asks in the folder of the project, because rustup chooses by the folder, and then uses the

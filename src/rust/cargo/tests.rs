@@ -5,6 +5,7 @@ use crate::host::HostCheck;
 use crate::project::{locate, open_project};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
+use std::process::Command;
 use tempfile::TempDir;
 
 struct Fixture {
@@ -754,6 +755,139 @@ fn a_package_outside_git_comes_with_its_workspace() {
 }
 
 #[test]
+fn a_rustup_is_known_however_its_programs_lead_to_it() {
+    let f = Fixture::new();
+    let usual = f.rustup(&["1.94.1"]);
+    let own = f.base.join("repo/own");
+    f.stand_in("repo/own/bin");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_rustup.sh");
+    for way in ["hard links", "copies"] {
+        let bin = f.base.join("tools/bin");
+        // Another process writes them. Linux starts no file that this one still has open.
+        let copy = |to: &Path| {
+            let status = Command::new("cp").arg(&script).arg(to).status().unwrap();
+            assert!(status.success());
+        };
+        for name in ["rustup", "cargo", "rustc"] {
+            fs::remove_file(bin.join(name)).unwrap();
+            match (way, name) {
+                ("copies", _) | (_, "rustup") => copy(&bin.join(name)),
+                _ => fs::hard_link(bin.join("rustup"), bin.join(name)).unwrap(),
+            }
+        }
+        for folder in ["tools/bin", "links"] {
+            let folder = f.base.join(folder);
+            if folder != bin {
+                let _ = fs::remove_dir_all(&folder);
+                fs::create_dir_all(&folder).unwrap();
+                for name in ["cargo", "rustc"] {
+                    symlink(bin.join(name), folder.join(name)).unwrap();
+                }
+            }
+            let source = Source {
+                path: Some(folder.clone().into_os_string()),
+                ..usual.clone()
+            };
+            let asked = || toolchain_by_path_with(&f.base.join("repo/a"), &source, TIMEOUT);
+            let shown = format!("{way} in {}", folder.display());
+            f.write("tools/rustup-version", "1.27.1");
+            f.write("repo/rust-toolchain", "1.97.0");
+            let message = f.toolchain(&source).expect_err(&shown);
+            assert!(message.contains("rustup 1.27.1 was found"), "{message}");
+            assert!(asked().is_err(), "{shown}");
+            assert!(!f.base.join("tools/downloads").exists(), "{shown}");
+            f.write("tools/rustup-version", "1.29.3");
+            f.write("repo/rust-toolchain", own.to_str().unwrap());
+            assert_eq!(asked().unwrap(), Some(own.clone()), "{shown}");
+            assert!(!own.join("starts").exists(), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn behind_an_unknown_program_the_toolchain_file_is_read() {
+    let f = Fixture::new();
+    let usual = f.rustup(&["1.94.1"]);
+    f.stand_in("repo/own/bin");
+    let own = f.base.join("repo/own");
+    let shim = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_shim.sh");
+    fs::create_dir_all(f.base.join("shims")).unwrap();
+    for name in ["cargo", "rustc"] {
+        symlink(&shim, f.base.join("shims").join(name)).unwrap();
+    }
+    let source = Source {
+        path: Some(f.base.join("shims").into_os_string()),
+        ..usual
+    };
+    let asked =
+        |source: &Source| toolchain_by_path_with(&f.base.join("repo/a"), source, TIMEOUT).unwrap();
+    assert_eq!(f.toolchain(&source).unwrap().version, (1, 94, 1));
+    assert_eq!(asked(&source), None);
+    let by_path = format!("[toolchain]\npath = \"{}\"\n", own.display());
+    let by_name = "[toolchain]\nchannel = \"1.94.1\"\n";
+    for (file, text) in [
+        ("rust-toolchain.toml", by_path.as_str()),
+        ("rust-toolchain", by_path.as_str()),
+        ("rust-toolchain", own.to_str().unwrap()),
+        ("rust-toolchain.toml", "[toolchain]\npath = \"own\"\n"),
+    ] {
+        let path = f.write(&format!("repo/{file}"), text);
+        assert_eq!(asked(&source), Some(own.clone()), "{file}: {text}");
+        let chosen = Source {
+            is_chosen: true,
+            ..source.clone()
+        };
+        assert_eq!(asked(&chosen), None);
+        // The nearest one counts.
+        let near = f.write("repo/a/rust-toolchain.toml", by_name);
+        assert_eq!(asked(&source), None);
+        fs::remove_file(near).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+    for (file, text) in [
+        ("rust-toolchain.toml", by_name),
+        ("rust-toolchain", "1.94.1\n"),
+    ] {
+        let path = f.write(&format!("repo/{file}"), text);
+        assert_eq!(asked(&source), None, "{file}: {text}");
+        fs::remove_file(path).unwrap();
+    }
+    assert!(!own.join("starts").exists());
+}
+
+#[test]
+fn a_package_behind_a_soft_link_is_read_too() {
+    let f = Fixture::new();
+    f.write(
+        "repo/Cargo.toml",
+        "[workspace]\nmembers = [\"a\", \"b\"]\nexclude = [\"x\", \"deep\"]\n",
+    );
+    f.package("repo/b", "[dependencies]\nx = { path = \"../x\" }\n");
+    // Cargo takes the path from the link, not from where it leads.
+    f.package(
+        "repo/deep/er/x",
+        "[dependencies]\na = { path = \"../a\" }\n",
+    );
+    symlink("deep/er/x", f.base.join("repo/x")).unwrap();
+    assert_eq!(f.find_in("repo/a").unwrap().dependents, ["b"]);
+    // The same folder by another name.
+    symlink("a", f.base.join("repo/same")).unwrap();
+    f.package(
+        "repo/deep/er/x",
+        "[dependencies]\na = { path = \"../same\" }\n",
+    );
+    assert_eq!(f.find_in("repo/a").unwrap().dependents, ["b"]);
+
+    f.package("out/y", "");
+    f.package(
+        "repo/deep/er/x",
+        "[dependencies]\ny = { path = \"../../out/y\" }\n",
+    );
+    let message = f.find_in("repo/a").unwrap_err();
+    assert!(message.contains("out/y"), "{message}");
+}
+
+#[test]
 fn dependents_are_found_through_a_package_outside_the_workspace() {
     let f = Fixture::new();
     f.write(
@@ -848,6 +982,20 @@ fn the_folder_of_the_build_can_be_in_an_included_config() {
     f.write("repo/conf/build.toml", "[build]\ntarget-dir = \"out\"\n");
     let project = f.project("repo/a", "src/lib.rs");
     assert_eq!(target_folder(&project), Some(f.base.join("repo/out")));
+    // Cargo goes two up from the path as it is written: `.cargo/../shared.toml`.
+    let shared = "[build]\ntarget-dir = \"out\"\nrustc-workspace-wrapper = \"wrap\"\n";
+    f.write("repo/shared.toml", shared);
+    f.write(
+        "repo/.cargo/config.toml",
+        "include = [\"../shared.toml\"]\n",
+    );
+    assert_eq!(
+        target_folder(&project),
+        Some(f.base.join("repo/.cargo/out"))
+    );
+    let message = f.find_in("repo/a").unwrap_err();
+    let file = f.base.join("repo/shared.toml");
+    assert!(message.contains(file.to_str().unwrap()), "{message}");
 }
 
 #[test]

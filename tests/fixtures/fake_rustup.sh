@@ -6,7 +6,16 @@
 # file `starts`. The file `rustup-version` makes it another rustup than 1.29.3. One before 1.28
 # installs a toolchain that is missing, and adds its name to the file `downloads`.
 me=$(basename "$0")
-bin=$(dirname "$0")
+self="$0"
+# A link from another folder leads to the rustup, and the link to this file does not count.
+while [ -L "$self" ]; do
+    next=$(readlink "$self")
+    case "$next" in
+    */fake_rustup.sh) break ;;
+    esac
+    self="$next"
+done
+bin=$(dirname "$self")
 home=$(dirname "$bin")
 echo "$me $*|$PWD|install=$RUSTUP_AUTO_INSTALL|toolchain=$RUSTUP_TOOLCHAIN" >> "$home/starts"
 case "$home" in

@@ -11,6 +11,8 @@
 //! - With `RUSTUP_AUTO_INSTALL=0` it ends with an error when that toolchain is not installed, and
 //!   downloads nothing.
 //!   An older rustup does not know that variable, see `check_rustup`.
+//!   One behind the shim of a version manager is not recognised, so an old one there can still
+//!   download a toolchain. That is a known limit.
 //! - `RUSTUP_TOOLCHAIN` can also be the path of a toolchain, for one that was linked.
 //! - `rustup show active-toolchain` starts nothing of the toolchain, and names one that comes from
 //!   `path` in rust-toolchain.toml by that path.
@@ -197,7 +199,7 @@ fn usable_toolchain(
         && !value.is_empty()
     {
         return Err(SetupError::RustcWorkspaceWrapper {
-            file: file.to_path_buf(),
+            file: without_dots(file),
             value: value.to_string(),
         });
     }
@@ -255,6 +257,9 @@ fn metadata(
         "--color",
         "never",
     ]);
+    // From its folder alone cargo would not know the soft link that led there, and it follows a
+    // `..` in the path of a dependency from the link.
+    command.arg("--manifest-path").arg(folder.join(MANIFEST));
     let answer = ask_in(
         folder,
         METADATA_CAP,
@@ -285,14 +290,21 @@ impl Metadata {
 
     /// `others` are packages outside the workspace that lead back into it.
     fn dependents(&self, own: &Package, others: &[Package]) -> Vec<String> {
-        let mut reached = BTreeSet::from([own.folder()]);
+        let mut reached = BTreeSet::from([real(&own.folder())]);
+        let members = self.packages.iter().map(|package| (package, true));
+        let all = members.chain(others.iter().map(|other| (other, false)));
+        // Each folder with those that it needs. One can have two names, by a soft link.
+        let all = all.map(|(package, is_member)| {
+            let needs = package.needs(is_member).into_iter();
+            let needs = needs.map(|(_, folder)| real(&folder));
+            (real(&package.folder()), needs.collect::<Vec<_>>())
+        });
+        let all: Vec<_> = all.collect();
         loop {
             let before = reached.len();
-            let members = self.packages.iter().map(|package| (package, true));
-            for (package, is_member) in members.chain(others.iter().map(|other| (other, false))) {
-                let mut needs = package.needs(is_member).into_iter();
-                if needs.any(|(_, folder)| reached.contains(&folder)) {
-                    reached.insert(package.folder());
+            for (folder, needs) in &all {
+                if needs.iter().any(|needed| reached.contains(needed)) {
+                    reached.insert(folder.clone());
                 }
             }
             if reached.len() == before {
@@ -300,7 +312,7 @@ impl Metadata {
             }
         }
         let others = self.packages.iter().filter(|package| {
-            package.manifest_path != own.manifest_path && reached.contains(&package.folder())
+            package.manifest_path != own.manifest_path && reached.contains(&real(&package.folder()))
         });
         others.map(|package| package.name.clone()).collect()
     }
@@ -462,7 +474,8 @@ fn check_copied(
         });
     }
     let rules = Rules::new(&settings.exclude);
-    let members: BTreeSet<PathBuf> = read.packages.iter().map(Package::folder).collect();
+    let members = read.packages.iter().map(|package| real(&package.folder()));
+    let members: BTreeSet<PathBuf> = members.collect();
     // Who needs a folder, and the folder. Cargo reads all packages of a workspace, whichever it
     // builds.
     let mut waiting = patched(&read.workspace_root);
@@ -492,12 +505,16 @@ fn check_copied(
                 exclude: settings.exclude.join(", "),
             });
         }
-        if members.contains(&folder) {
+        let there_really = real(&folder);
+        if members.contains(&there_really) {
             continue;
         }
         // What cargo cannot read alone shows in the build, with cargo's own words.
         if let Ok(there) = metadata(toolchain, &folder, timeout)
-            && let Some(at) = there.packages.iter().position(|p| p.folder() == folder)
+            && let Some(at) = there
+                .packages
+                .iter()
+                .position(|p| real(&p.folder()) == there_really)
         {
             let package = there.packages.into_iter().nth(at);
             waiting.extend(package.iter().flat_map(|package| package.needs(false)));
