@@ -12,12 +12,17 @@
 //! - A change has survived when each of these tests passed and reached it in that run.
 //! - What can come from another lane counts for nothing: a hang, a test that did not come to the
 //!   change, a failure that did not come back. The change is judged again when nothing else runs.
+//! - The tests of the survivors run once more without a change, see `whole`. One that does something
+//!   else now says nothing about a survivor.
+//! - When the file keeps values between calls, each survivor runs once with the whole programs of its
+//!   tests, because a test can see what another has left behind.
 //! - A process that was not told which change is on writes down what it reaches. Such a change is not
 //!   measured, unless a test noticed it.
 
 mod first_run;
 mod judge;
 mod lane;
+mod whole;
 
 use super::build::{
     BuildContext, BuildError, BuildFolder, Built, DOES_NOT_COMPILE, build, build_original,
@@ -307,12 +312,14 @@ async fn audit<'a, P: Fn(Progress)>(
         );
     }
     let ids: Vec<u32> = open.intersection(&reached).copied().collect();
+    let has_statics = built.instrumented.has_statics;
     let round = Judge::new(work, &seen, tally);
-    round.judge_all(&mut lanes, ids).await?;
+    let left = round.judge(&mut lanes, ids, has_statics).await?;
     tally.lock().unwrap().settle_all();
     say_less(work, &seen, &round);
     rust.changes = began.elapsed();
 
+    notes.extend(left.notes());
     notes.extend(stopped_later_note(&work.stops.lock().unwrap()));
     let mut unreliable: BTreeSet<usize> = round.unreliable.lock().unwrap().clone();
     let left_out = seen.left_out.iter();
@@ -330,7 +337,8 @@ async fn audit<'a, P: Fn(Progress)>(
         still_running: seen
             .still_running
             .map(|test| seen.tests[test].shown.clone()),
-        partial: is_cut_short,
+        partial: left.is_late || is_cut_short || !left.notes().is_empty(),
+        has_other_reason: !left.notes().is_empty(),
         workers,
         one_worker_reason: one_lane.filter(|_| ctx.settings.workers != Some(1)),
         ..Results::default()

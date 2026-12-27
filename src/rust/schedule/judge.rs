@@ -4,6 +4,7 @@
 use super::Work;
 use super::first_run::{Known, Seen};
 use super::lane::{Active, Lane, Ran, Said};
+use super::whole::Left;
 use crate::mutant::Outcome;
 use crate::rust::session::End;
 use crate::schedule::bounds::Halt;
@@ -82,6 +83,24 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
         }
     }
 
+    /// Judges these changes, and has the last looks at those that survive.
+    pub async fn judge(
+        &self,
+        lanes: &mut [Lane<'a>],
+        ids: Vec<u32>,
+        has_statics: bool,
+    ) -> Result<Left, Failure> {
+        let mut left = Left::default();
+        self.work.bounds.keep_free(Duration::ZERO);
+        self.judge_all(lanes, ids).await?;
+        self.look_again(lanes, &mut left).await?;
+        self.withdraw(&mut lanes[0]).await?;
+        if has_statics {
+            self.try_whole(lanes, &mut left).await?;
+        }
+        Ok(left)
+    }
+
     /// One that has survived is not done yet: the last looks can still notice it.
     pub fn set(&self, id: u32, outcome: Outcome) {
         let mut tally = self.tally.lock().unwrap();
@@ -92,7 +111,7 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
     }
 
     /// Judges all these changes, in all lanes.
-    pub async fn judge_all(&self, lanes: &mut [Lane<'a>], ids: Vec<u32>) -> Result<(), Failure> {
+    async fn judge_all(&self, lanes: &mut [Lane<'a>], ids: Vec<u32>) -> Result<(), Failure> {
         let later: Mutex<Vec<Later>> = Mutex::default();
         let count = lanes.len();
         // Every time there were too many for the memory one lane less goes on.

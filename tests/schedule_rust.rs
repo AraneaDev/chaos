@@ -287,6 +287,55 @@ async fn only_a_test_that_needs_its_neighbours_reaches_it() {
     audit.is_not_measured(DIVIDED, "only reached by tests that could not be used");
 }
 
+#[tokio::test]
+async fn a_neighbour_that_sees_a_kept_value_catches() {
+    let once = "static KEPT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+pub fn fill(a: i32, b: i32) { KEPT.get_or_init(|| a + b); }
+pub fn kept() -> Option<i32> { KEPT.get().copied() }";
+    let local = "thread_local! { static KEPT: std::cell::Cell<i32> = std::cell::Cell::new(0); }
+pub fn fill(a: i32, b: i32) { KEPT.set(a + b); }
+pub fn kept() -> Option<i32> { Some(KEPT.get()).filter(|kept| *kept != 0) }";
+    let tests = "
+    #[test] fn a() { fill(1, 2); }
+    #[test] fn b() { if let Some(kept) = kept() { assert_eq!(kept, 3); } }";
+    // The runner gives each test a thread of its own, also with one at a time. So no `cargo test`
+    // ever notices the second one.
+    for (code, is_seen) in [(once, true), (local, false)] {
+        let mut world = World::with(code, tests).await.workers(2);
+        let audit = world.audit(&[MINUS]).await;
+        if is_seen {
+            audit.is_killed_by(MINUS, "tests::b");
+        } else {
+            audit.has_survived(MINUS);
+        }
+        assert!(!audit.results.partial, "{:?}", world.notes);
+    }
+}
+
+#[tokio::test]
+async fn without_statics_no_whole_program_runs() {
+    // Each process adds the tests that it runs to a file of its own.
+    let tests = "
+    fn note() {
+        use std::io::Write;
+        let file = format!(\"OUTSIDE/pids/{}\", std::process::id());
+        let mut file = std::fs::File::options().append(true).create(true).open(file).unwrap();
+        file.write_all(b\"x\").unwrap();
+    }
+    #[test] fn a() { note(); add(1, 2); }
+    #[test] fn b() { note(); }";
+    let with = format!("{ADD}\npub static LAST: std::sync::Mutex<i32> = std::sync::Mutex::new(0);");
+    for (code, most) in [(ADD, 1), (&*with, 2)] {
+        let mut world = World::with(code, tests).await;
+        fs::create_dir(world.outside("pids")).unwrap();
+        let audit = world.audit(&[MINUS]).await;
+        audit.has_survived(MINUS);
+        let files = fs::read_dir(world.outside("pids")).unwrap();
+        let counts = files.map(|file| file.unwrap().metadata().unwrap().len());
+        assert_eq!(counts.max(), Some(most));
+    }
+}
+
 const READS: &str = "
 #[test]
 fn it_reads() {
