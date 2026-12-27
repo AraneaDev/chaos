@@ -188,6 +188,32 @@ fn processes_in(base: &Path) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn a_change_is_noticed_or_not() {
+    let code = format!("{ADD}\n{TIMES}\npub fn less(e: i32, f: i32) -> i32 {{ e - f }}");
+    let tests = "
+    #[test] fn sum() { assert_eq!(add(1, 2), 3); }
+    #[test] fn product() { times(4, 2); }
+    #[test] #[ignore] fn left() { assert_eq!(less(3, 1), 2); }";
+    let mut world = World::with(&code, tests).await.workers(4);
+    let less = ("e - f", "e + f");
+    let audit = world.audit(&[MINUS, DIVIDED, less]).await;
+    audit.is_killed_by(MINUS, "tests::sum");
+    assert_eq!(audit.of(DIVIDED), &Outcome::Survived { tests_run: 1 });
+    assert_eq!(audit.of(less), &Outcome::NotReached);
+    let results = &audit.results;
+    assert_eq!(results.tests_used, 2);
+    assert!(!results.partial && !results.no_test_loads_file);
+    assert_eq!(results.unreliable_tests, Vec::<String>::new());
+    let rust = results.of_rust.as_ref().unwrap();
+    assert_eq!(
+        (rust.tests_run, &*rust.programs),
+        (2, &["a".to_string()][..])
+    );
+    assert!(rust.left_out.is_empty() && rust.building > Duration::ZERO);
+    assert!(world.notes.is_empty(), "{:?}", world.notes);
+}
+
+#[tokio::test]
 async fn no_test_reaches_it() {
     let mut world = World::with(ADD, "    #[test] fn other() {}").await;
     let audit = world.audit(&[MINUS]).await;
@@ -225,6 +251,42 @@ async fn a_test_that_always_aborts_stops_the_audit() {
     }
 }
 
+#[tokio::test]
+async fn a_change_that_aborts_is_noticed() {
+    let tests = "    #[test] fn a() { if add(1, 2) != 3 { std::process::abort(); } }
+    #[test] fn b() { if times(4, 2) != 8 { std::process::exit(0); } }";
+    let mut world = World::with(&format!("{ADD}\n{TIMES}"), tests).await;
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    audit.is_killed_by(MINUS, "tests::a");
+    audit.is_killed_by(DIVIDED, "tests::b");
+}
+
+#[tokio::test]
+async fn a_test_that_needs_its_neighbours_is_named() {
+    let tests = "
+    static SEEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    #[test] fn a() { SEEN.lock().unwrap().push(1); assert_eq!(add(1, 2), 3); }
+    #[test] fn b() { assert!(!SEEN.lock().unwrap().is_empty()); times(4, 2); }
+    #[test] fn c() { times(4, 2); }";
+    let mut world = World::with(&format!("{ADD}\n{TIMES}"), tests).await;
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    assert_eq!(audit.results.unreliable_tests, ["tests::b"]);
+    audit.is_killed_by(MINUS, "tests::a");
+    audit.has_survived(DIVIDED);
+}
+
+#[tokio::test]
+async fn only_a_test_that_needs_its_neighbours_reaches_it() {
+    let tests = "
+    static SEEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    #[test] fn a() { SEEN.lock().unwrap().push(1); assert_eq!(add(1, 2), 3); }
+    #[test] fn b() { assert!(!SEEN.lock().unwrap().is_empty()); assert_eq!(times(4, 2), 8); }";
+    let mut world = World::with(&format!("{ADD}\n{TIMES}"), tests).await;
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    audit.is_killed_by(MINUS, "tests::a");
+    audit.is_not_measured(DIVIDED, "only reached by tests that could not be used");
+}
+
 const READS: &str = "
 #[test]
 fn it_reads() {
@@ -232,6 +294,23 @@ fn it_reads() {
     assert!(source.contains(\"-> i32 { c * d }\"));
     assert_eq!(a::times(4, 2), 8);
 }";
+
+#[tokio::test]
+async fn a_test_that_reads_the_source() {
+    let code = lib(
+        &format!("{ADD}\n{TIMES}"),
+        "    #[test] fn sum() { assert_eq!(add(1, 2), 3); }",
+    );
+    let mut world = World::new(&[("src/lib.rs", &code), ("tests/reads.rs", READS)]).await;
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    audit.is_killed_by(MINUS, "tests::sum");
+    audit.is_not_measured(DIVIDED, "");
+    let note = world.notes.join("\n");
+    assert!(
+        note.contains("it_reads") && note.contains("original file"),
+        "{note}"
+    );
+}
 
 #[tokio::test]
 async fn when_every_test_reads_the_source_the_audit_stops() {
@@ -252,6 +331,197 @@ const COUNT: &str = "
     }";
 
 #[tokio::test]
+async fn a_test_that_changes_its_mind_measures_nothing() {
+    let tests = format!("{COUNT}\n    #[test] fn a() {{ if count() % 2 == 0 {{ add(1, 2); }} }}");
+    let mut world = World::with(ADD, &tests).await;
+    let audit = world.audit(&[MINUS]).await;
+    audit.is_not_measured(MINUS, "does not do the same in every run");
+}
+
+#[tokio::test]
+async fn the_first_run_is_no_proof() {
+    let tests = format!(
+        "{COUNT}\n    #[test] fn a() {{ add(1, 2); times(3, 2); assert!(count() % 3 != 2); }}"
+    );
+    let mut world = World::with(&format!("{ADD}\n{TIMES}"), &tests).await;
+    let audit = world.audit(&[MINUS, ("a + b", "a * b"), DIVIDED]).await;
+    for (id, outcome) in &audit.results.outcomes {
+        assert!(
+            matches!(outcome, Outcome::NotMeasured { .. }),
+            "{id}: {outcome:?}"
+        );
+    }
+    assert_eq!(audit.results.unreliable_tests, ["tests::a"]);
+}
+
+/// `slow` waits for `holds` when both have their change on.
+#[tokio::test]
+async fn a_hang_beside_others_is_tried_alone() {
+    let tests = "
+    const LOCK: &str = \"OUTSIDE/lock\";
+    fn age() -> Option<u128> {
+        let made = std::fs::metadata(LOCK).ok()?.modified().ok()?;
+        Some(made.elapsed().unwrap_or_default().as_millis())
+    }
+    fn wait() { std::thread::sleep(std::time::Duration::from_millis(10)); }
+    #[test] fn holds() {
+        if times(4, 2) != 8 && age().is_none() {
+            std::fs::write(LOCK, \"\").unwrap();
+            loop { wait() }
+        }
+    }
+    #[test] fn slow() {
+        if add(1, 2) == 3 { return; }
+        for _ in 0..100 { if age().is_none() { wait() } }
+        while age().is_some_and(|age| age < 3500) { wait() }
+    }";
+    let mut world = World::with(&format!("{ADD}\n{TIMES}"), tests)
+        .await
+        .workers(2);
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    audit.has_survived(MINUS);
+    audit.has_survived(DIVIDED);
+}
+
+#[tokio::test]
+async fn a_test_that_runs_cargo() {
+    let test = "
+#[test]
+fn it_runs() {
+    let mut cargo = std::process::Command::new(env!(\"CARGO\"));
+    let folder = env!(\"CARGO_MANIFEST_DIR\");
+    let output = cargo.args([\"run\", \"-q\"]).current_dir(folder).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), \"3\\n\", \"{output:?}\");
+}";
+    let mut world = World::new(&[
+        ("src/lib.rs", ADD),
+        (
+            "src/main.rs",
+            "fn main() { println!(\"{}\", a::add(1, 2)); }",
+        ),
+        ("tests/runs.rs", test),
+    ])
+    .await;
+    let audit = world.audit(&[MINUS]).await;
+    let outcome = audit.of(MINUS);
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Killed { .. } | Outcome::NotMeasured { .. }
+        ),
+        "{outcome:?}"
+    );
+    if !matches!(outcome, Outcome::Killed { .. }) {
+        let named = audit.results.unreliable_tests.join(" ") + &world.notes.join(" ");
+        assert!(named.contains("it_runs"), "{named}");
+    }
+}
+
+#[tokio::test]
+async fn lost_is_not_measured() {
+    let code = lib(
+        &format!("{ADD}\n{TIMES}"),
+        "    #[test] fn product() { assert_eq!(times(4, 2), 8); }",
+    );
+    let test = "
+#[test]
+fn it_starts() {
+    let program = env!(\"CARGO_BIN_EXE_a\");
+    assert!(std::process::Command::new(program).env_clear().status().unwrap().success());
+}";
+    let main = "fn main() { println!(\"{}\", a::add(1, 2) + a::times(4, 2)); }";
+    let files = [
+        ("src/lib.rs", &*code),
+        ("src/main.rs", main),
+        ("tests/it.rs", test),
+    ];
+    let mut world = World::new(&files).await;
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    audit.is_not_measured(MINUS, "Chaos cannot switch mutants on");
+    audit.is_killed_by(DIVIDED, "tests::product");
+}
+
+#[tokio::test]
+async fn one_thread_or_many() {
+    let code = "
+pub fn add(a: i32, b: i32) -> i32 { a + b }
+pub fn times(c: i32, d: i32) -> i32 { c * d }
+pub fn most(e: i32, f: i32) -> i32 { if e > f { e } else { f } }
+pub fn is_small(g: i32) -> bool { g < 10 && g != 4 }
+pub fn never(h: i32) -> i32 { h - 1 }";
+    let tests = "
+    #[test] fn a() { assert_eq!(add(1, 2), 3); }
+    #[test] fn b() { times(4, 2); }
+    #[test] fn c() { assert_eq!(most(4, 2), 4); }
+    #[test] fn d() { assert_eq!(most(4, 4), 4); assert!(is_small(3)); }
+    #[test] fn e() { assert!(!is_small(30)); }";
+    let mut all = Vec::new();
+    for count in [1, 4] {
+        let mut world = World::with(code, tests).await.workers(count);
+        let audit = world.audit(&[]).await;
+        assert_eq!(audit.results.workers, count);
+        // Another test can be the quickest.
+        let words = audit
+            .results
+            .outcomes
+            .values()
+            .map(|outcome| match outcome {
+                Outcome::Killed { .. } => "killed".to_string(),
+                other => format!("{other:?}"),
+            });
+        all.push(words.collect::<Vec<_>>());
+    }
+    assert_eq!(all[0], all[1]);
+    assert!(all[0].len() > 10, "{:?}", all[0]);
+    for word in ["killed", "Survived { tests_run: 1 }", "NotReached"] {
+        assert!(all[0].iter().any(|it| it == word), "{word}: {:?}", all[0]);
+    }
+}
+
+#[tokio::test]
+async fn a_kill_by_memory_counts() {
+    let code = "pub fn fill(count: i64) -> usize {
+    let mut pages = Vec::new();
+    let mut at = 0i64;
+    while at != count { pages.push([1u8; 4096]); at = at + 1; }
+    pages.len()
+}";
+    let tests = "    #[test] fn a() { assert_eq!(fill(3), 3); }";
+    let mut world = World::with(code, tests).await;
+    let change = ("at + 1", "at - 1");
+    let audit = world.audit(&[change]).await;
+    audit.is_killed_by(change, "tests::a");
+}
+
+#[tokio::test]
+async fn a_change_that_never_ends_is_a_timeout() {
+    let code = "pub fn wait(count: i64) -> i64 {
+    let mut at = 0i64;
+    while at < count { at = at + 1; }
+    at
+}";
+    let tests = "    #[test] fn a() { assert_eq!(wait(3), 3); }";
+    let mut world = World::with(code, tests).await.workers(2);
+    let change = ("at + 1", "at * 1");
+    let audit = world.audit(&[change]).await;
+    assert_eq!(audit.of(change), &Outcome::TimedOut);
+}
+
+#[tokio::test]
+async fn tests_with_one_name_are_told_apart() {
+    let test = "#[test] fn sum() { a::add(1, 2); }";
+    let other = "#[test] fn sum() { assert_eq!(a::add(1, 2), 3); }";
+    let files = [
+        ("src/lib.rs", ADD),
+        ("tests/one.rs", test),
+        ("tests/two.rs", other),
+    ];
+    let mut world = World::new(&files).await;
+    let audit = world.audit(&[MINUS]).await;
+    audit.is_killed_by(MINUS, "sum (two)");
+}
+
+#[tokio::test]
 async fn an_audit_that_is_cancelled_leaves_nothing() {
     let tests = "    #[test] fn a() { add(1, 2); std::fs::write(\"OUTSIDE/on\", \"\").unwrap();
         std::thread::sleep(std::time::Duration::from_secs(600)); }";
@@ -266,6 +536,20 @@ async fn an_audit_that_is_cancelled_leaves_nothing() {
     let audit = world.try_audit(&[MINUS], stop.clone());
     let ((_, results), ()) = tokio::join!(audit, cancel);
     assert_eq!(results.unwrap_err(), Failure::Cancelled);
+}
+
+#[tokio::test]
+async fn a_test_without_a_turn_makes_the_audit_partial() {
+    let tests = "
+    #[test] fn a() { assert_eq!(add(1, 2), 3); }
+    #[test] fn b() { times(4, 2); std::thread::sleep(std::time::Duration::from_secs(600)); }";
+    let mut world = World::with(&format!("{ADD}\n{TIMES}"), tests).await;
+    world.settings.time_limit = Duration::from_secs(45);
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    audit.is_killed_by(MINUS, "tests::a");
+    audit.is_not_measured(DIVIDED, "no time for the others");
+    assert!(audit.results.partial);
+    assert_eq!(audit.results.still_running.as_deref(), Some("tests::b"));
 }
 
 /// Fifteen programs that keep one processor busy.
@@ -297,4 +581,48 @@ impl Drop for Others {
             program.wait().unwrap();
         }
     }
+}
+
+/// With the change on, the test asks for the busy programs and needs 400 ms of their processor. That
+/// takes 6 seconds beside them.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_time_limit_knows_a_busy_machine() {
+    let tests = "
+    unsafe extern \"C\" { fn sched_setaffinity(of: i32, size: usize, set: *const u64) -> i32; }
+    #[repr(C)] #[derive(Default)] struct Time { seconds: i64, nanos: i64 }
+    unsafe extern \"C\" { fn clock_gettime(clock: i32, time: *mut Time) -> i32; }
+    fn used() -> i64 {
+        let mut time = Time::default();
+        unsafe { clock_gettime(2, &mut time) };
+        time.seconds * 1000 + time.nanos / 1_000_000
+    }
+    #[test] fn a() {
+        if add(1, 2) == 3 { return; }
+        let mut set = [0u64; 16];
+        set[CPU / 64] = 1 << (CPU % 64);
+        assert_eq!(unsafe { sched_setaffinity(0, 128, set.as_ptr()) }, 0);
+        std::fs::write(\"OUTSIDE/busy\", \"\").unwrap();
+        while !std::fs::exists(\"OUTSIDE/on\").unwrap() { std::thread::yield_now(); }
+        let began = used();
+        while used() < began + 400 {}
+    }";
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let allowed = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
+    let first = allowed.unwrap().trim().split([',', '-']).next().unwrap();
+    let cpu: usize = first.parse().unwrap();
+    let mut world = World::with(ADD, &tests.replace("CPU", &cpu.to_string())).await;
+    let (busy, on) = (world.outside("busy"), world.outside("on"));
+    let begin = async {
+        while !busy.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let others = Others::on(cpu);
+        fs::write(on, "").unwrap();
+        others
+    };
+    let (audit, _others) = tokio::join!(world.audit(&[MINUS]), begin);
+    audit.has_survived(MINUS);
 }

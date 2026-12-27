@@ -4,10 +4,19 @@
 //!   long it takes and how much memory it uses.
 //! - A test that does not pass that way decides nothing. It is run on the file of the project too, to
 //!   tell why: it needs its neighbours, it reads the source, or the project is broken.
+//! - A change runs the tests that reached it, the quickest first, up to the first that notices it.
+//!   That counts when the same test fails again with the change and passes without it. A test that
+//!   fails without it decides nothing any more, and what it has proven before is judged again. One
+//!   that fails once with a change and never without one is still good for the others, up to the third
+//!   time. After three tests without a proof the change is not measured.
+//! - A change has survived when each of these tests passed and reached it in that run.
+//! - What can come from another lane counts for nothing: a hang, a test that did not come to the
+//!   change, a failure that did not come back. The change is judged again when nothing else runs.
 //! - A process that was not told which change is on writes down what it reaches. Such a change is not
 //!   measured, unless a test noticed it.
 
 mod first_run;
+mod judge;
 mod lane;
 
 use super::build::{
@@ -27,6 +36,7 @@ use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::{Failure, OfRust, Progress, Results, Tally, reason, stopped_later_note};
 use first_run::{LeftOut, Seen, first_run, list};
+use judge::Judge;
 use lane::Lane;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -37,7 +47,8 @@ use tokio_util::sync::CancellationToken;
 /// What a test is taken to need before the first one has run.
 const USUAL_PEAK: u64 = 64 * 1024 * 1024;
 
-const NOT_JUDGED: &str = "its tests are not run with it yet";
+const NOT_ALL_RAN: &str =
+    "there was no time to run every test, and one of the others can notice it";
 
 /// Everything that is known before the build.
 pub struct Context<'a> {
@@ -295,13 +306,15 @@ async fn audit<'a, P: Fn(Progress)>(
             },
         );
     }
-    for &id in open.intersection(&reached) {
-        set(id, Outcome::NotRun { reason: NOT_JUDGED });
-    }
+    let ids: Vec<u32> = open.intersection(&reached).copied().collect();
+    let round = Judge::new(work, &seen, tally);
+    round.judge_all(&mut lanes, ids).await?;
+    tally.lock().unwrap().settle_all();
+    say_less(work, &seen, &round);
     rust.changes = began.elapsed();
 
     notes.extend(stopped_later_note(&work.stops.lock().unwrap()));
-    let mut unreliable = BTreeSet::new();
+    let mut unreliable: BTreeSet<usize> = round.unreliable.lock().unwrap().clone();
     let left_out = seen.left_out.iter();
     // The others have a note of their own.
     let of_first = left_out.filter(|(_, (why, _))| *why != LeftOut::SeesSwitches);
@@ -323,4 +336,35 @@ async fn audit<'a, P: Fn(Progress)>(
         ..Results::default()
     };
     Ok(finish(results, rust))
+}
+
+/// Takes back what the tests cannot prove: a survivor, or a change that no test seems to reach.
+fn say_less<P: Fn(Progress)>(work: &Work<'_>, seen: &Seen, round: &Judge<'_, P>) {
+    let lost = work.lost.lock().unwrap().clone();
+    let unsteady = round.unsteady.lock().unwrap().clone();
+    let unreliable = round.unreliable.lock().unwrap().clone();
+    let reaches = |tests: &BTreeSet<usize>, id: u32| {
+        let mut known = tests.iter().filter_map(|test| seen.known.get(test));
+        known.any(|known| known.reached.contains(&id))
+    };
+    for mutant in work.ctx.mutants {
+        let id = mutant.id;
+        let outcome = round.tally.lock().unwrap().get(id).cloned();
+        let has_survived = matches!(outcome, Some(Outcome::Survived { .. }));
+        if !has_survived && outcome != Some(Outcome::NotReached) {
+            continue;
+        }
+        let reason = if lost.contains(&id) {
+            reason::LOST_PROCESS
+        } else if has_survived && reaches(&unsteady, id) {
+            reason::UNSTEADY
+        } else if has_survived && (reaches(&unreliable, id) || seen.is_reached_by_left_out(id)) {
+            reason::ALSO_UNRELIABLE
+        } else if has_survived && !seen.not_run.is_empty() {
+            NOT_ALL_RAN
+        } else {
+            continue;
+        };
+        round.set(id, Outcome::NotMeasured { reason });
+    }
 }
