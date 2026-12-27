@@ -10,12 +10,16 @@
 //!   that fails once with a change and never without one is still good for the others, up to the third
 //!   time. After three tests without a proof the change is not measured.
 //! - A change has survived when each of these tests passed and reached it in that run.
-//! - `cargo test` never runs a test beside itself or beside one of another program, so what happens
-//!   then proves nothing. No test ever runs beside itself. In the first run and the last look, only
-//!   tests of one program run side by side. With changes on, tests of all programs do, each of them
-//!   with another change. There a pass counts as a pass, and of anything else only that it was seen:
-//!   the change waits until nothing else runs. A test that failed beside others has to fail once more
-//!   then and pass without the change. One that does not fail again has passed.
+//! - One change is tried at a time. Its tests run as in `cargo test`: one program after the other, and
+//!   the tests of a program side by side. So no test ever runs beside itself or beside one with
+//!   another change, and a pass is worth as much as there. The same goes for the first run and the
+//!   last look, without a change.
+//! - The first test that fails, or passes without coming to the change, stops the others, and runs
+//!   again with nothing beside it. One that failed has to fail once more then and pass without the
+//!   change. When it passes instead, it has failed once: that is a doubt, not a pass, because
+//!   `cargo test` would have shown it. One that gives no result says nothing about the change.
+//! - The test that caught the change before runs first, by itself, when it comes to this one too. That
+//!   only saves time: when it passes, it runs again beside the others.
 //! - The tests of the survivors run once more without a change, see `whole`. One that does something
 //!   else now says nothing about a survivor.
 //! - When the file can keep something in the process, each survivor runs once with the whole programs

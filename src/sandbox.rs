@@ -125,8 +125,8 @@ impl CopyStates {
     }
 
     /// The first place where the copy is no longer as `put_back_loaded` makes it, relative to the
-    /// copy, or the full path when it is in another folder. Also something that was only there for a moment, since that changes the date of its
-    /// folder. Changes nothing.
+    /// copy, or the full path when it is in another folder. Also something that was only there for a
+    /// moment, since that changes the date of its folder. Changes nothing.
     pub fn changed(&self) -> Result<Option<PathBuf>, PutBackError> {
         self.with(States::changed)
     }

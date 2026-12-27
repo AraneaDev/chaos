@@ -267,33 +267,22 @@ async fn after_three_doubtful_tests_a_change_is_not_measured() {
     audit.is_not_measured(MINUS, "failed once with it and passed the next time");
 }
 
-/// `slow` waits for `holds` when both have their change on.
+/// Such as a lock that is gone the next time. `cargo test` would have shown it.
 #[tokio::test]
-async fn a_hang_beside_others_is_tried_alone() {
+async fn a_hang_that_does_not_come_back_is_a_doubt() {
     let tests = "
-    const LOCK: &str = \"OUTSIDE/lock\";
-    fn age() -> Option<u128> {
-        let made = std::fs::metadata(LOCK).ok()?.modified().ok()?;
-        Some(made.elapsed().unwrap_or_default().as_millis())
-    }
-    fn wait() { std::thread::sleep(std::time::Duration::from_millis(10)); }
     #[test] fn holds() {
-        if times(4, 2) != 8 && age().is_none() {
-            std::fs::write(LOCK, \"\").unwrap();
-            loop { wait() }
+        if times(4, 2) != 8 && std::fs::create_dir(\"OUTSIDE/lock\").is_ok() {
+            loop { std::thread::sleep(std::time::Duration::from_millis(10)); }
         }
     }
-    #[test] fn slow() {
-        if add(1, 2) == 3 { return; }
-        for _ in 0..100 { if age().is_none() { wait() } }
-        while age().is_some_and(|age| age < 3500) { wait() }
-    }";
+    #[test] fn sum() { add(1, 2); }";
     let mut world = World::with(&format!("{ADD}\n{TIMES}"), tests)
         .await
         .workers(2);
     let audit = world.audit(&[MINUS, DIVIDED]).await;
     audit.has_survived(MINUS);
-    audit.has_survived(DIVIDED);
+    audit.is_not_measured(DIVIDED, "failed once with it and passed the next time");
 }
 
 #[tokio::test]
@@ -676,6 +665,127 @@ async fn what_a_neighbour_does_with_its_change_is_no_proof() {
         let mut world = World::with(&code, &tests).await.workers(4);
         world.audit(&[]).await.all_have_survived();
     }
+}
+
+/// A port that nothing uses now.
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// Without its server `answers` fails, but the one of a neighbour with another change is as good.
+async fn a_server_of_another_change(has_two_programs: bool) {
+    let code = format!(
+        "pub fn start(port: u16) -> Option<std::net::TcpListener> {{ \
+         std::net::TcpListener::bind((\"127.0.0.1\", port)).ok() }}\n{SUMS}"
+    );
+    let port = free_port();
+    let answers = format!(
+        "#[test] fn answers() {{
+            let _server = a::start({port});
+            let connect = || std::net::TcpStream::connect((\"127.0.0.1\", {port})).is_ok();
+            assert!((0..20).any(|_| {{
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                connect()
+            }}));
+        }}\n"
+    );
+    let starts = format!(
+        "#[test] fn starts() {{
+            let _server = a::start({port});
+            a::sums(1, 2);
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }}\n"
+    );
+    let files = match has_two_programs {
+        true => vec![
+            ("src/lib.rs", code.clone()),
+            ("tests/answers.rs", answers),
+            ("tests/starts.rs", starts),
+        ],
+        false => vec![
+            ("src/lib.rs", code.clone()),
+            ("tests/both.rs", answers + &starts),
+        ],
+    };
+    let files: Vec<(&str, &str)> = files.iter().map(|(at, text)| (*at, &**text)).collect();
+    for _ in 0..2 {
+        let mut world = World::new(&files).await.workers(4);
+        let audit = world.audit(&[]).await;
+        let mut all = audit.opened.found.mutants.iter();
+        let none = all.find(|m| m.replacement.contains("None")).unwrap();
+        let outcome = &audit.results.outcomes[&none.id];
+        let killed = |by: &str| matches!(outcome, Outcome::Killed { test } if test == by);
+        assert!(killed("answers"), "{outcome:?}, {:?}", world.notes);
+        assert_eq!(audit.results.workers, 4);
+    }
+}
+
+#[tokio::test]
+async fn a_pass_beside_a_program_with_another_change_is_no_proof() {
+    a_server_of_another_change(true).await;
+}
+
+#[tokio::test]
+async fn a_pass_beside_a_test_with_another_change_is_no_proof() {
+    a_server_of_another_change(false).await;
+}
+
+const ONCE_WITH_EACH: &str = "std::fs::create_dir(format!(\"OUTSIDE/{id}\")).is_ok()";
+
+/// A test that fails now and then with a change on. Also when it passes the next time, with nothing
+/// beside it.
+async fn a_test_that_fails(when: &str, others: &str) {
+    let test = format!(
+        "{others}    #[test] fn flaky() {{
+        sums(1, 2);
+        let id = std::env::var(\"CHAOS_ACTIVE\").unwrap();
+        assert!(id == \"0\" || !{when});
+    }}\n"
+    );
+    let mut world = World::with(SUMS, &test).await.workers(4);
+    let audit = world.audit(&[]).await;
+    for (id, outcome) in &audit.results.outcomes {
+        let is_not_measured = matches!(outcome, Outcome::NotMeasured { .. });
+        assert!(is_not_measured, "{id}: {outcome:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_failure_of_the_only_test_is_not_forgotten() {
+    a_test_that_fails(ONCE_WITH_EACH, "").await;
+}
+
+#[tokio::test]
+async fn a_failure_beside_others_is_not_forgotten() {
+    a_test_that_fails(ONCE_WITH_EACH, "    #[test] fn quiet() { sums(1, 2); }\n").await;
+}
+
+/// The test that caught the change before runs first, and alone.
+#[tokio::test]
+async fn a_failure_of_the_likely_killer_is_not_forgotten() {
+    let tests = "
+    #[test] fn both() {
+        assert_eq!(add(1, 2), 3);
+        assert!(times(4, 2) == 8 || std::fs::create_dir(\"OUTSIDE/once\").is_err());
+    }
+    #[test] fn quiet() { times(4, 2); }";
+    let mut world = World::with(&format!("{ADD}\n{TIMES}"), tests)
+        .await
+        .workers(4);
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    audit.is_killed_by(MINUS, "tests::both");
+    audit.is_not_measured(DIVIDED, "failed once with it and passed the next time");
+}
+
+#[tokio::test]
+async fn a_failure_every_other_time_is_not_forgotten() {
+    let every_other_time = "{
+            let count = std::fs::read(\"OUTSIDE/count\").unwrap_or_default().len();
+            std::fs::write(\"OUTSIDE/count\", vec![0; count + 1]).unwrap();
+            count % 2 == 0
+        }";
+    a_test_that_fails(every_other_time, "").await;
 }
 
 #[tokio::test]

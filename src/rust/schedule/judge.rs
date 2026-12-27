@@ -11,20 +11,16 @@ use crate::schedule::bounds::Halt;
 use crate::schedule::queue::{Task, drain};
 use crate::schedule::trial::limit;
 use crate::schedule::{Failure, Progress, Tally, reason};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::sync::Notify;
 
 /// How many tests may fail with a change without a proof, before nothing is said about it.
 const MOST_DOUBTFUL: usize = 3;
 /// How often a test that failed once with a change and then passed runs without it, to tell whether
 /// it does that by itself.
 const LOOKS: usize = 3;
-/// After this many changes, what was noticed among them is tried again with nothing beside it. When
-/// the time is up, only those of the last part have no result.
-const PART: usize = 64;
 
 /// What the changes are judged with, for all lanes.
 pub struct Judge<'a, P> {
@@ -39,6 +35,8 @@ pub struct Judge<'a, P> {
     strikes: Mutex<BTreeMap<usize, usize>>,
     /// Each change that was noticed, and by which test.
     kills: Mutex<Vec<(u32, usize)>>,
+    /// The test that noticed the last of them. Often it notices the next one too.
+    last_killer: Mutex<Option<usize>>,
 }
 
 /// What came of a change.
@@ -58,82 +56,39 @@ enum Answer {
     Doubtful(&'static str),
 }
 
-/// A change that waits for a turn with nothing beside it.
-struct Later {
-    task: Task,
-    /// The test that did not just pass beside others.
-    first: Option<First>,
-}
-
+/// A test that did not just pass with a change, while others may have run beside it. It runs again
+/// with nothing beside it.
 #[derive(Clone, Copy)]
-struct First {
+struct Odd {
     test: usize,
-    /// It came to the change and did not pass. The same with nothing beside it is then the second
-    /// time.
     has_failed: bool,
+    /// It came to the change before that. Then the same with nothing beside it is the second time.
+    has_reached: bool,
 }
 
-impl Later {
-    fn new(id: u32) -> Later {
-        Later {
-            task: Task::new(id),
-            first: None,
-        }
-    }
-}
-
-/// A change in the first round, in which others are tested at the same time.
-struct Open {
-    task: Task,
-    /// The tests that have not run with it, the quickest first.
-    tests: VecDeque<usize>,
+/// What the tests of one change have said so far.
+#[derive(Default)]
+struct Heard {
     passed: usize,
+    doubtful: usize,
     why_not: Option<&'static str>,
 }
 
-/// The changes of the first round, and the tests that run now. No test runs beside itself: `cargo
-/// test` never does that, so two of one can be in each other's way.
-struct Board {
-    waiting: VecDeque<Open>,
-    busy: BTreeSet<usize>,
-}
-
-enum Turn {
-    Test(Open, usize),
-    /// All its tests have had their turn.
-    Done(Open),
-    /// Each test that comes next runs with another change.
-    Wait,
-    Over,
-}
-
-impl Board {
-    fn next(&mut self, unreliable: &BTreeSet<usize>) -> Turn {
-        for at in 0..self.waiting.len() {
-            let open = &mut self.waiting[at];
-            while let Some(test) = open.tests.front()
-                && unreliable.contains(test)
-            {
-                open.tests.pop_front();
-                open.why_not.get_or_insert(reason::ALSO_UNRELIABLE);
+impl Heard {
+    /// Gives back how the change was noticed, if it was.
+    fn note(&mut self, answer: Answer) -> Option<Outcome> {
+        match answer {
+            Answer::Passes => self.passed += 1,
+            Answer::Notices(outcome) => return Some(outcome),
+            Answer::Nothing(reason) => {
+                self.why_not.get_or_insert(reason);
             }
-            let test = open.tests.front().copied();
-            if test.is_some_and(|test| self.busy.contains(&test)) {
-                continue;
+            Answer::Doubtful(reason) => {
+                self.why_not.get_or_insert(reason);
+                self.doubtful += 1;
             }
-            let Some(mut open) = self.waiting.remove(at) else {
-                break;
-            };
-            let Some(test) = open.tests.pop_front() else {
-                return Turn::Done(open);
-            };
-            self.busy.insert(test);
-            return Turn::Test(open, test);
         }
-        match self.waiting.is_empty() && self.busy.is_empty() {
-            true => Turn::Over,
-            false => Turn::Wait,
-        }
+        None
     }
 }
 
@@ -147,6 +102,7 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
             unsteady: Mutex::default(),
             strikes: Mutex::default(),
             kills: Mutex::default(),
+            last_killer: Mutex::default(),
         }
     }
 
@@ -166,7 +122,7 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
             return Ok(left);
         }
         self.look_again(lanes, &mut left).await?;
-        self.withdraw(&mut lanes[0]).await?;
+        self.withdraw(lanes).await?;
         if has_statics {
             self.try_whole(&mut lanes[0], &mut left).await?;
         }
@@ -182,148 +138,39 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
         }
     }
 
-    /// Judges all these changes. In the first round all lanes work, and only what passes counts.
+    /// Judges these changes one after the other. Nothing with another change ever runs beside a test.
     async fn judge_all(&self, lanes: &mut [Lane<'a>], ids: Vec<u32>) -> Result<(), Failure> {
-        for part in ids.chunks(PART) {
-            let mut later = match lanes.len() {
-                1 => part.iter().copied().map(Later::new).collect(),
-                _ => self.judge_beside(lanes, part).await?,
-            };
-            later.sort_by_key(|later| later.task.id);
-            self.judge_alone(&mut lanes[0], later).await?;
+        for id in ids {
+            self.judge_one(lanes, id).await?;
         }
-        self.withdraw(&mut lanes[0]).await
+        self.withdraw(lanes).await
     }
 
-    /// Runs these changes side by side. Gives back those for which a test did anything but pass, or
-    /// for which there was too little memory.
-    async fn judge_beside(
-        &self,
-        lanes: &mut [Lane<'a>],
-        ids: &[u32],
-    ) -> Result<Vec<Later>, Failure> {
-        let open = |&id: &u32| Open {
-            task: Task::new(id),
-            tests: self.seen.reaching(id).into(),
-            passed: 0,
-            why_not: None,
-        };
-        let board = Mutex::new(Board {
-            waiting: ids.iter().map(open).collect(),
-            busy: BTreeSet::new(),
-        });
-        let (later, freed) = (Mutex::new(Vec::new()), Notify::new());
-        let count = lanes.len();
-        // Every time there were too many for the memory one lane less goes on.
-        let stays =
-            |number: usize| number == 0 || number + self.work.bounds.watch.too_many() < count;
-        drain(
-            lanes,
-            (0..count).collect(),
-            |_| true,
-            |lane, number| {
-                let (board, later, freed) = (&board, &later, &freed);
-                async move {
-                    while stays(number) {
-                        let mut changed = std::pin::pin!(freed.notified());
-                        changed.as_mut().enable();
-                        let turn = {
-                            let unreliable = self.unreliable.lock().unwrap();
-                            board.lock().unwrap().next(&unreliable)
-                        };
-                        match turn {
-                            Turn::Test(open, test) => {
-                                let ran = self.test_beside(&mut *lane, open, test, later).await;
-                                let mut board = board.lock().unwrap();
-                                board.busy.remove(&test);
-                                if let Some(open) = ran? {
-                                    board.waiting.push_front(open);
-                                }
-                                freed.notify_waiters();
-                            }
-                            Turn::Done(open) => {
-                                let outcome = conclude(open.passed, open.why_not);
-                                self.take(open.task.id, Ok(Tested::Outcome(outcome)), count)?;
-                                freed.notify_waiters();
-                            }
-                            Turn::Wait => changed.await,
-                            Turn::Over => break,
-                        }
-                    }
-                    Ok::<_, Failure>(lane)
-                }
-            },
-        )
-        .await?;
-        Ok(later.into_inner().unwrap())
-    }
-
-    /// `None` when the change is ready, or has to wait for a turn alone.
-    async fn test_beside(
-        &self,
-        lane: &mut Lane<'a>,
-        mut open: Open,
-        test: usize,
-        later: &Mutex<Vec<Later>>,
-    ) -> Result<Option<Open>, Failure> {
-        let id = open.task.id;
-        let active = Active {
-            id,
-            reruns_left: &open.task.reruns_left,
-        };
-        let ran = match self.run(lane, test, Some(active)).await {
-            Ok(ran) => ran,
-            Err(Halt::Memory) => {
-                let task = open.task;
-                later.lock().unwrap().push(Later { task, first: None });
-                return Ok(None);
-            }
-            Err(halt) => return self.take(id, Err(halt), 1).map(|()| None),
-        };
-        let reached = ran.end.reached.contains(&id);
-        let said = ran.said();
-        match said {
-            Said::Passes if reached => open.passed += 1,
-            Said::Nothing | Said::Ignored => {
-                open.why_not.get_or_insert(why_nothing(&ran));
-            }
-            Said::Passes | Said::Fails | Said::Hangs => {
-                let has_failed = reached && said != Said::Passes;
-                let first = Some(First { test, has_failed });
-                let task = open.task;
-                later.lock().unwrap().push(Later { task, first });
-                return Ok(None);
-            }
+    async fn judge_one(&self, lanes: &mut [Lane<'a>], id: u32) -> Result<(), Failure> {
+        let task = Task::new(id);
+        let mut tested = self.test(lanes, &task).await;
+        if matches!(tested, Err(Halt::Memory)) {
+            tested = self.test(&mut lanes[..1], &task).await;
         }
-        Ok(Some(open))
+        self.take(id, tested, lanes.len())
     }
 
     /// A test that turned out to fail by itself has proven nothing before that either.
-    async fn withdraw(&self, lane: &mut Lane<'a>) -> Result<(), Failure> {
+    async fn withdraw(&self, lanes: &mut [Lane<'a>]) -> Result<(), Failure> {
         loop {
-            let doubted: Vec<Later> = {
+            let doubted: Vec<u32> = {
                 let unreliable = self.unreliable.lock().unwrap();
                 let mut kills = self.kills.lock().unwrap();
                 let doubted = kills.extract_if(.., |(_, by)| unreliable.contains(by));
-                doubted.map(|(id, _)| Later::new(id)).collect()
+                doubted.map(|(id, _)| id).collect()
             };
             if doubted.is_empty() {
                 return Ok(());
             }
-            self.judge_alone(lane, doubted).await?;
-        }
-    }
-
-    /// Judges these changes with nothing beside them.
-    async fn judge_alone(&self, lane: &mut Lane<'a>, all: Vec<Later>) -> Result<(), Failure> {
-        for Later { task, first } in all {
-            let mut tested = self.test(lane, &task, first).await;
-            if matches!(tested, Err(Halt::Memory)) {
-                tested = self.test(lane, &task, first).await;
+            for id in doubted {
+                self.judge_one(lanes, id).await?;
             }
-            self.take(task.id, tested, 1)?;
         }
-        Ok(())
     }
 
     fn take(&self, id: u32, tested: Result<Tested, Halt>, lanes: usize) -> Result<(), Failure> {
@@ -371,50 +218,138 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
             .collect()
     }
 
-    /// Tests a change with every test that reached it, up to the first that notices it. Nothing else
-    /// may run.
-    async fn test(
-        &self,
-        lane: &mut Lane<'a>,
-        task: &Task,
-        first: Option<First>,
-    ) -> Result<Tested, Halt> {
-        let mut tests = self.seen.reaching(task.id);
-        // The sort leaves all others in their order.
-        tests.sort_by_key(|&test| first.is_none_or(|first| first.test != test));
-        let (mut passed, mut doubtful, mut why_not) = (0, 0, None);
-        for test in tests {
-            if self.unreliable.lock().unwrap().contains(&test) {
-                why_not.get_or_insert(reason::ALSO_UNRELIABLE);
-                continue;
-            }
-            let has_failed = first.is_some_and(|it| it.test == test && it.has_failed);
-            match self.ask(lane, task, test, has_failed).await? {
-                Answer::Passes => passed += 1,
-                Answer::Notices(outcome) => return Ok(Tested::Killed { outcome, by: test }),
-                Answer::Nothing(reason) => {
-                    why_not.get_or_insert(reason);
-                }
-                Answer::Doubtful(reason) => {
-                    why_not.get_or_insert(reason);
-                    doubtful += 1;
-                    if doubtful == MOST_DOUBTFUL {
-                        break;
+    /// Tests a change with every test that reached it, up to the first that notices it: one program
+    /// after the other, and the tests of a program side by side, as in `cargo test`.
+    async fn test(&self, lanes: &mut [Lane<'a>], task: &Task) -> Result<Tested, Halt> {
+        let mut heard = Heard::default();
+        if let Some(test) = self.likely_killer(task.id) {
+            let odd = Odd {
+                test,
+                has_failed: false,
+                has_reached: false,
+            };
+            match self.ask(&mut lanes[0], task, odd).await? {
+                // It runs again beside the others, where it can still fail.
+                Answer::Passes => {}
+                answer => {
+                    if let Some(outcome) = heard.note(answer) {
+                        return Ok(Tested::Killed { outcome, by: test });
                     }
                 }
             }
         }
-        Ok(Tested::Outcome(conclude(passed, why_not)))
+        for mut waiting in self.in_turn(task.id) {
+            while !waiting.is_empty() {
+                let odd = self
+                    .test_beside(lanes, task, &mut waiting, &mut heard)
+                    .await?;
+                for odd in odd {
+                    let answer = self.ask(&mut lanes[0], task, odd).await?;
+                    if let Some(outcome) = heard.note(answer) {
+                        let by = odd.test;
+                        *self.last_killer.lock().unwrap() = Some(by);
+                        return Ok(Tested::Killed { outcome, by });
+                    }
+                    if heard.doubtful >= MOST_DOUBTFUL {
+                        return Ok(Tested::Outcome(conclude(&heard)));
+                    }
+                }
+            }
+        }
+        Ok(Tested::Outcome(conclude(&heard)))
     }
 
-    /// Asks one test about a change. `has_failed` says that it did so before, beside others.
-    async fn ask(
+    /// Trying that one alone first saves the others, and most of all one that hangs side by side.
+    fn likely_killer(&self, id: u32) -> Option<usize> {
+        let last = *self.last_killer.lock().unwrap();
+        last.filter(|test| {
+            let reaches = self.seen.known[test].reached.contains(&id);
+            reaches && !self.unreliable.lock().unwrap().contains(test)
+        })
+    }
+
+    /// The tests that reached a change, by program. First the program with the quickest one, and in
+    /// each the quickest first.
+    fn in_turn(&self, id: u32) -> Vec<Vec<usize>> {
+        let mut programs: Vec<(usize, Vec<usize>)> = Vec::new();
+        for test in self.seen.reaching(id) {
+            let program = self.seen.tests[test].program;
+            match programs.iter_mut().find(|(other, _)| *other == program) {
+                Some((_, tests)) => tests.push(test),
+                None => programs.push((program, vec![test])),
+            }
+        }
+        programs.into_iter().map(|(_, tests)| tests).collect()
+    }
+
+    /// Runs these tests of one program side by side, until one does anything but pass. Then the
+    /// others that run come to their end, and what has not begun is left in `waiting`. What passes
+    /// counts: it had the same beside it as in `cargo test`.
+    async fn test_beside(
         &self,
-        lane: &mut Lane<'a>,
+        lanes: &mut [Lane<'a>],
         task: &Task,
-        test: usize,
-        has_failed: bool,
-    ) -> Result<Answer, Halt> {
+        waiting: &mut Vec<usize>,
+        heard: &mut Heard,
+    ) -> Result<Vec<Odd>, Halt> {
+        let active = Active {
+            id: task.id,
+            reruns_left: &task.reruns_left,
+        };
+        let count = lanes.len();
+        // Every time there were too many for the memory one lane less goes on.
+        let stays =
+            |number: usize| number == 0 || number + self.work.bounds.watch.too_many() < count;
+        let (odd, left, heard) = (Mutex::default(), Mutex::default(), Mutex::new(heard));
+        drain(
+            lanes,
+            std::mem::take(waiting),
+            stays,
+            |lane, test: usize| {
+                let (odd, left, heard): (&Mutex<Vec<Odd>>, &Mutex<Vec<usize>>, _) =
+                    (&odd, &left, &heard);
+                async move {
+                    if !odd.lock().unwrap().is_empty() {
+                        left.lock().unwrap().push(test);
+                        return Ok(lane);
+                    }
+                    if self.unreliable.lock().unwrap().contains(&test) {
+                        let mut heard = heard.lock().unwrap();
+                        heard.why_not.get_or_insert(reason::ALSO_UNRELIABLE);
+                        return Ok(lane);
+                    }
+                    let (said, reached) = match self.run(&mut *lane, test, Some(active)).await {
+                        Ok(ran) if matches!(ran.said(), Said::Nothing | Said::Ignored) => {
+                            let mut heard = heard.lock().unwrap();
+                            heard.why_not.get_or_insert(why_nothing(&ran));
+                            return Ok(lane);
+                        }
+                        Ok(ran) => (ran.said(), ran.end.reached.contains(&task.id)),
+                        // It gets another turn, with all memory for itself.
+                        Err(Halt::Memory) => (Said::Nothing, false),
+                        Err(halt) => return Err(halt),
+                    };
+                    if said == Said::Passes && reached {
+                        heard.lock().unwrap().passed += 1;
+                    } else {
+                        odd.lock().unwrap().push(Odd {
+                            test,
+                            has_failed: matches!(said, Said::Fails | Said::Hangs),
+                            has_reached: reached,
+                        });
+                    }
+                    Ok(lane)
+                }
+            },
+        )
+        .await?;
+        *waiting = left.into_inner().unwrap();
+        Ok(odd.into_inner().unwrap())
+    }
+
+    /// Asks one test about a change, with nothing beside it.
+    async fn ask(&self, lane: &mut Lane<'a>, task: &Task, odd: Odd) -> Result<Answer, Halt> {
+        let test = odd.test;
         let active = Active {
             id: task.id,
             reruns_left: &task.reruns_left,
@@ -422,6 +357,10 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
         let first = self.run(lane, test, Some(active)).await?;
         let reached = first.end.reached.contains(&task.id);
         match first.said() {
+            // `cargo test` would have failed that time.
+            Said::Passes if odd.has_failed => {
+                return self.doubt(lane, test, reason::FAILED_ONCE).await;
+            }
             Said::Passes if reached => return Ok(Answer::Passes),
             Said::Passes => return self.did_not_come(lane, active, test).await,
             Said::Nothing | Said::Ignored => return Ok(Answer::Nothing(why_nothing(&first))),
@@ -432,7 +371,7 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
             return self.doubt(lane, test, reason::OTHER_CAUSE).await;
         }
         let mut last = first;
-        if !has_failed {
+        if !(odd.has_failed && odd.has_reached) {
             let again = self.run(lane, test, Some(active)).await?;
             match again.said() {
                 Said::Fails | Said::Hangs if again.end.reached.contains(&task.id) => {}
@@ -519,8 +458,9 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
 }
 
 /// What the tests of a change say together when none notices it.
-fn conclude(passed: usize, why_not: Option<&'static str>) -> Outcome {
-    match why_not {
+fn conclude(heard: &Heard) -> Outcome {
+    let passed = heard.passed;
+    match heard.why_not {
         None => Outcome::Survived { tests_run: passed },
         Some(reason::ALSO_UNRELIABLE) if passed == 0 => Outcome::NotMeasured {
             reason: reason::UNRELIABLE,
@@ -535,45 +475,5 @@ pub fn why_nothing(ran: &Ran) -> &'static str {
         (Some(signal), _) => reason::stopped(signal),
         (None, End::NotDone { .. }) if !ran.end.other_build => reason::NO_JOB,
         _ => reason::NO_RESULT,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn no_test_is_given_out_while_it_runs() {
-        let open = |id: u32, tests: &[usize]| Open {
-            task: Task::new(id),
-            tests: tests.iter().copied().collect(),
-            passed: 0,
-            why_not: None,
-        };
-        let mut board = Board {
-            waiting: VecDeque::from([open(1, &[5, 6]), open(2, &[5]), open(3, &[7, 6])]),
-            busy: BTreeSet::new(),
-        };
-        let none = BTreeSet::new();
-        let next = |board: &mut Board, unreliable: &BTreeSet<usize>| {
-            let turn = board.next(unreliable);
-            match &turn {
-                Turn::Test(open, test) => ("test", open.task.id, *test),
-                Turn::Done(open) => ("done", open.task.id, 0),
-                Turn::Wait => ("wait", 0, 0),
-                Turn::Over => ("over", 0, 0),
-            }
-        };
-        assert_eq!(next(&mut board, &none), ("test", 1, 5));
-        // The second one waits for the same test.
-        assert_eq!(next(&mut board, &none), ("test", 3, 7));
-        assert_eq!(next(&mut board, &none), ("wait", 0, 0));
-        board.busy.remove(&5);
-        board.waiting.push_front(open(1, &[6]));
-        assert_eq!(next(&mut board, &none), ("test", 1, 6));
-        assert_eq!(next(&mut board, &BTreeSet::from([5])), ("done", 2, 0));
-        assert_eq!(next(&mut board, &none), ("wait", 0, 0));
-        board.busy.clear();
-        assert_eq!(next(&mut board, &none), ("over", 0, 0));
     }
 }
