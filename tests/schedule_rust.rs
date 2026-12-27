@@ -403,6 +403,40 @@ async fn the_first_run_is_no_proof() {
     assert_eq!(audit.results.unreliable_tests, ["tests::a"]);
 }
 
+/// It passes in the first run and with the change, and fails when it runs once more at the end.
+#[tokio::test]
+async fn the_tests_of_a_survivor_run_once_more() {
+    let tests = format!("{COUNT}\n    #[test] fn a() {{ add(1, 2); assert!(count() != 2); }}");
+    let mut world = World::with(ADD, &tests).await;
+    let audit = world.audit(&[MINUS]).await;
+    audit.is_not_measured(MINUS, "does not do the same in every run");
+    assert_eq!(audit.results.unreliable_tests, ["tests::a"]);
+}
+
+/// Three tests fail once with the change and never again. The fourth is the slowest, and would
+/// notice it.
+#[tokio::test]
+async fn after_three_doubtful_tests_a_change_is_not_measured() {
+    let doubtful = |name: &str| {
+        let count = COUNT.replace("count()", &format!("count_{name}()"));
+        let count = count.replace("/count\"", &format!("/count_{name}\""));
+        format!("{count}\n    #[test] fn {name}() {{ add(1, 2); assert!(count_{name}() != 1); }}\n")
+    };
+    let slow = "    #[test] fn d() {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert_eq!(add(1, 2), 3);
+    }";
+    let two = doubtful("a") + &doubtful("b");
+    let mut world = World::with(ADD, &format!("{two}{slow}")).await;
+    let audit = world.audit(&[MINUS]).await;
+    audit.is_killed_by(MINUS, "tests::d");
+    drop(world);
+    let three = two + &doubtful("c");
+    let mut world = World::with(ADD, &format!("{three}{slow}")).await;
+    let audit = world.audit(&[MINUS]).await;
+    audit.is_not_measured(MINUS, "failed once with it and passed the next time");
+}
+
 /// `slow` waits for `holds` when both have their change on.
 #[tokio::test]
 async fn a_hang_beside_others_is_tried_alone() {
