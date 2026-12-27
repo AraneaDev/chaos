@@ -1,5 +1,17 @@
 use super::*;
 
+/// As `super::verdict`, for output that was read to its end.
+fn verdict(code: Option<i32>, tests: Tests, output: &str) -> End {
+    super::verdict(code, tests, &text(output, true))
+}
+
+fn text(text: &str, is_whole: bool) -> Text {
+    Text {
+        text: text.to_string(),
+        is_whole,
+    }
+}
+
 const PASSED: &str = "\nrunning 1 test\ntest a::t ... ok\n\nsuccesses:\n\nsuccesses:\n    a::t\n\n\
     test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s\n\n";
 const FAILED: &str = "\nrunning 2 tests\ntest a::t ... FAILED\ntest a::t2 ... ok\n\nsuccesses:\n\n\
@@ -58,6 +70,16 @@ fn a_pass_needs_the_line_the_name_and_the_code() {
     }
     // The rest is not kept, so nobody knows.
     assert_eq!(one(0, &"x\n".repeat(KEPT)), End::Unclear);
+}
+
+/// Something that a test has left behind had stdout open, and reading it was given up.
+#[test]
+fn output_that_was_not_read_to_its_end_proves_no_early_exit() {
+    let one =
+        |code, output: &str| super::verdict(Some(code), Tests::One("a::t"), &text(output, false));
+    assert_eq!(one(0, "\nrunning 1 test\n"), End::Unclear);
+    assert_eq!(one(0, PASSED), passed(1));
+    assert_eq!(one(101, "\nrunning 1 test\n"), ended(101));
 }
 
 #[test]

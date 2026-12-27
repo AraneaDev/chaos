@@ -11,10 +11,11 @@
 //! writes there. That must not look like `exit(0)`, which a test can notice a change by. With
 //! `--show-output` the harness always writes `AT_ITS_END` when all tests are done, in one write
 //! that nothing can come between. Without that text the program ended early. With it, and without a
-//! closing part that is whole, nobody can tell.
+//! closing part that is whole, nobody can tell. Neither can anybody when stdout could not be read to
+//! its end, because something that a test has left behind still had it open.
 
 use crate::limits::{Process, Starved, usage, with_memory_limit};
-use crate::process::{Signal, Started};
+use crate::process::{Signal, Started, Text};
 use crate::rust::cargo::Program;
 use crate::rust::helper::{ACTIVE, ANOTHER_BUILD, REACH, TOKEN, make_reach_file};
 use crate::sandbox::Runtime;
@@ -299,9 +300,10 @@ impl Session {
     }
 
     /// Runs the tests of `job` in one process and one thread, and once more in what is left of
-    /// `limit` when the end is `Unclear`. What is told is then of the second run. When that takes
-    /// longer than `limit`, or `stop` is cancelled, or this future is dropped, the process and
-    /// everything it started are killed. Time in which other programs had all processors does not
+    /// `limit` when the end is `Unclear`. What is told is then of the second run, or of the first
+    /// with the time of both when the second one was too slow. When a run takes longer than `limit`,
+    /// or `stop` is cancelled, or this future is dropped, the process and everything it started are
+    /// killed. Time in which other programs had all processors does not
     /// count. Must run in a tokio runtime with IO and time enabled.
     pub async fn run(&mut self, job: &Job<'_>, limit: Duration, stop: CancellationToken) -> JobEnd {
         self.run_and_tell(job, limit, stop, |_| {}).await
@@ -324,7 +326,13 @@ impl Session {
         let second = self.run_once(job, left, &stop, &mut started).await;
         // It only had what the first one left.
         if second.end == End::TimedOut {
-            return first;
+            return JobEnd {
+                // That file only grows.
+                lost: second.lost,
+                took: first.took + second.took,
+                starved: first.starved + second.starved,
+                ..first
+            };
         }
         second
     }
@@ -366,7 +374,7 @@ impl Session {
         let took = began.elapsed();
         // What a test has left running could change the next run, or still reach something.
         let left = process.end().await;
-        let (output, errors) = (process.output().await, process.errors().await);
+        let (output, errors) = (process.whole_output().await, process.errors().await);
         let mut end = JobEnd {
             took,
             peak: waited.peak,
@@ -396,7 +404,7 @@ impl Session {
                 }
             }
         };
-        end.output = message(&output, &errors);
+        end.output = message(&output.text, &errors);
         end
     }
 
@@ -540,7 +548,7 @@ async fn wait(process: &mut Started, limit: Duration, stop: &CancellationToken) 
     }
 }
 
-fn how(ended: Ended, job: &Job, output: &str) -> End {
+fn how(ended: Ended, job: &Job, output: &Text) -> End {
     let status = match ended {
         Ended::TimedOut => return End::TimedOut,
         // That is what Chaos sends.
@@ -640,9 +648,14 @@ fn closing(output: &str) -> Option<Closing<'_>> {
     })
 }
 
-fn verdict(code: Option<i32>, tests: Tests, output: &str) -> End {
+/// A program that closes its own stdout and ends with code 0 has no text at its end either. That is
+/// taken for an early exit too: only a change can make a test do so, since it passed without one.
+fn verdict(code: Option<i32>, tests: Tests, output: &Text) -> End {
+    let Text { text, is_whole } = output;
+    let output = text.as_str();
     // See the top of this file.
-    let is_unclear = code == Some(0) && (output.len() >= KEPT || output.contains(AT_ITS_END));
+    let can_lack_the_end = !is_whole || output.len() >= KEPT;
+    let is_unclear = code == Some(0) && (can_lack_the_end || output.contains(AT_ITS_END));
     let ended = if is_unclear {
         End::Unclear
     } else {

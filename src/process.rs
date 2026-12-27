@@ -38,11 +38,22 @@ impl Printed {
         Ok(Printed { kept, reader })
     }
 
-    async fn text(&mut self) -> String {
-        let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.reader).await;
+    async fn text(&mut self) -> Text {
+        let wait = tokio::time::timeout(Duration::from_secs(1), &mut self.reader).await;
         let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        String::from_utf8_lossy(&kept).into_owned()
+        Text {
+            text: String::from_utf8_lossy(&kept).into_owned(),
+            is_whole: matches!(wait, Ok(Ok(()))),
+        }
     }
+}
+
+/// What a process has printed.
+pub(crate) struct Text {
+    pub text: String,
+    /// It was read to its end. Otherwise something still had the pipe open after a second, so there
+    /// can be more. What was cut off at the beginning does not count here.
+    pub is_whole: bool,
 }
 
 /// A process that runs tests, and everything it starts.
@@ -153,13 +164,18 @@ impl Started {
 
     /// The end of what it printed. Call it when it has ended.
     pub async fn output(&mut self) -> String {
+        self.whole_output().await.text
+    }
+
+    /// As `output`, and whether that was read to its end.
+    pub async fn whole_output(&mut self) -> Text {
         self.output.text().await
     }
 
     /// As `output`, of what came on stderr. Empty without `start_apart`.
     pub async fn errors(&mut self) -> String {
         match &mut self.errors {
-            Some(errors) => errors.text().await,
+            Some(errors) => errors.text().await.text,
             None => String::new(),
         }
     }

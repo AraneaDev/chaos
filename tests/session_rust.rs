@@ -606,9 +606,18 @@ async fn an_unclear_end_is_tried_once_more() {
         mutant: None,
         memory: None,
     };
-    assert_eq!(
-        run_job(&job, Duration::from_secs(1)).await.end,
-        End::Unclear
-    );
+    let limit = Duration::from_secs(1);
+    let both = run_job(&job, limit).await;
+    assert_eq!(both.end, End::Unclear);
+    assert!(both.took >= limit, "the time of both: {:?}", both.took);
     assert_eq!(count(), 2);
+}
+
+/// It cannot be found, so it is not ended, and it keeps the pipe of the test open.
+#[tokio::test]
+async fn what_is_left_behind_with_the_output_open_makes_the_end_unclear() {
+    let folder = TempDir::new().unwrap();
+    let text = "env -i setsid sleep 4 &\necho; echo running 1 test";
+    let ran = run(&script(folder.path(), text), "a::t", None).await;
+    assert_eq!(ran.end, End::Unclear);
 }
