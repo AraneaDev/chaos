@@ -1,7 +1,8 @@
 //! When two audits saw the same project, so that the results of one can stand for the other.
 //!
 //! A fingerprint holds whatever can change a result: every file of the copy, the settings, the
-//! interpreter, Node or PHP with the runner, the installed packages, Chaos itself and the environment.
+//! interpreter, Node, PHP or Rust with the runner, the installed packages, Chaos itself and the
+//! environment.
 //! When in doubt something is in it: a needless test costs time, a wrong result costs trust.
 
 use crate::config::Settings;
@@ -11,6 +12,8 @@ use crate::php;
 use crate::php::runner::Remembered;
 use crate::project::{Language, Project, ask};
 use crate::runs::{RunId, SavedResult, SavedRun};
+use crate::rust::build::is_lasting;
+use crate::rust::cargo::{Configs, Homes, Workspace};
 use crate::sandbox::{
     Choice, Copied, Packages, PhpLink, Rules, built_in, cache_folder, own_places, package_has,
 };
@@ -97,11 +100,22 @@ pub fn fingerprint_php(
     fingerprint_with(project, settings, Tests::Php(runner))
 }
 
+/// As `fingerprint`, for a Rust project. Which versions the dependencies have is only known from
+/// `Cargo.lock`, so whether that names all of them is for the caller, see `lock`.
+pub fn fingerprint_rust(
+    project: &Project,
+    workspace: &Workspace,
+    settings: &Settings,
+) -> Result<String, String> {
+    fingerprint_with(project, settings, Tests::Cargo(workspace))
+}
+
 /// What runs the tests.
 enum Tests<'a> {
     Pytest,
     Node(&'a Runner),
     Php(&'a php::runner::Runner),
+    Cargo(&'a Workspace),
 }
 
 fn fingerprint_with(
@@ -140,6 +154,7 @@ fn take(print: &mut Print, project: &Project, settings: &Settings, tests: Tests)
         Tests::Pytest => print.python(project, &copy_root)?,
         Tests::Node(runner) => print.node(runner, &copy_root)?,
         Tests::Php(runner) => print.php(runner)?,
+        Tests::Cargo(workspace) => print.rust(workspace, &copy_root)?,
     }
     print.part("environment");
     print.environment(std::env::vars_os());
@@ -160,7 +175,8 @@ pub(crate) struct Earlier {
 /// first. A change that was caught was caught in any run. One that was missed only counts from a
 /// run that did not stop early and ran every test that could catch it. A time-out, and whatever
 /// said nothing about the tests, is tested again. That a change cannot be switched is no test
-/// result, and stays as it was. Of the results that may be used, the newest counts: an older catch
+/// result, and stays as it was. So does what the build of a Rust project says about a change, unless
+/// the time was up. Of the results that may be used, the newest counts: an older catch
 /// never overrules a miss measured since, as after `--fresh`.
 pub(crate) fn reusable(runs: &[SavedRun]) -> HashMap<MutantKey, Earlier> {
     let may_be_used = |result: &SavedResult, run: &SavedRun| match result {
@@ -168,6 +184,7 @@ pub(crate) fn reusable(runs: &[SavedRun]) -> HashMap<MutantKey, Earlier> {
         SavedResult::Survived { .. } | SavedResult::NotReached => {
             !run.partial && !run.left_tests_out
         }
+        SavedResult::NotMeasured { reason } => is_lasting(reason),
         _ => false,
     };
     let mut found: HashMap<MutantKey, Earlier> = HashMap::new();
@@ -459,6 +476,32 @@ impl Print {
         let lock = runner.root.join("composer.lock");
         if lock.is_file() {
             self.content(&lock, &mut 0)?;
+        }
+        Some(())
+    }
+
+    /// Of a Rust project: the toolchain, what cargo says about the workspace, and every config file
+    /// that cargo reads, also those above the project. The files of the workspace are in `files`
+    /// already, and so is `Cargo.lock`, which has a checksum of each package from elsewhere.
+    fn rust(&mut self, workspace: &Workspace, copy_root: &Path) -> Option<()> {
+        self.part("rust");
+        self.program(&workspace.toolchain.cargo)?;
+        self.program(&workspace.toolchain.rustc)?;
+        // With `rustc -vV` and the features.
+        self.field(format!("{workspace:?}").as_bytes());
+        let cargo_home = Homes::of_this_process().of_cargo();
+        let configs = Configs::around(&workspace.folder, cargo_home.as_deref());
+        for file in configs.files() {
+            self.field(file.as_os_str().as_bytes());
+            self.content(file, &mut 0)?;
+        }
+        if let Some((config, folder)) = configs.package_outside(copy_root) {
+            return self.cannot(format!(
+                "{} names the package in {}, which lies outside the project, without a version that \
+                 says when its code changes",
+                config.display(),
+                folder.display()
+            ));
         }
         Some(())
     }

@@ -69,6 +69,27 @@ impl Configs {
             .collect()
     }
 
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        self.0.iter().map(|(file, _)| file.as_path())
+    }
+
+    /// A folder outside `top` from which one of them takes a package, with `paths` or `[patch]`, and
+    /// that file. A relative path counts from the folder that `.cargo` is in.
+    pub fn package_outside(&self, top: &Path) -> Option<(&Path, PathBuf)> {
+        self.0.iter().find_map(|(file, table)| {
+            let from = file.parent()?.parent()?;
+            let paths = table.get("paths").and_then(Value::as_array);
+            let paths = paths.into_iter().flatten().filter_map(Value::as_str);
+            let patches = table.get("patch").and_then(Value::as_table);
+            let patches = patches.into_iter().flat_map(Table::values);
+            let patches = patches.filter_map(Value::as_table).flat_map(Table::values);
+            let patches = patches.filter_map(|patch| patch.get("path")?.as_str());
+            let mut folders = paths.chain(patches).map(|path| from.join(path));
+            let outside = folders.find(|folder| !real(&without_dots(folder)).starts_with(top))?;
+            Some((file.as_path(), without_dots(&outside)))
+        })
+    }
+
     /// Whether one of them says how many jobs a build has.
     pub fn sets_jobs(&self) -> bool {
         let mut builds = self.0.iter().filter_map(|(_, table)| table.get("build"));

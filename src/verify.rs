@@ -1,7 +1,9 @@
 //! Tests again what an earlier audit had missed, after somebody has added tests. The steps are
 //! those of an audit, with fewer mutants.
 
-use crate::audit::{AuditError, Job, Reuse, STILL_LOOKING, Tested, blocking, shown_name};
+use crate::audit::{
+    AuditError, Job, Reuse, STILL_LOOKING, Tested, blocking, remove_builds, shown_name,
+};
 use crate::config::{UserSettings, load_settings};
 use crate::identity::{MutantKey, Subset, keys};
 use crate::ignored::load_ignored;
@@ -12,11 +14,13 @@ use crate::report::{
     no_test_loads, rank, stopped_at_time_limit, unreliable,
 };
 use crate::runs::{self, RunId, SavedMutant, SavedResult, SavedRun, results_of};
+use crate::rust::build::BuildFolders;
 use crate::schedule::{Failure, Progress, Results};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -127,6 +131,7 @@ pub async fn verify(
     }
 
     let mut notes = location.notes.clone();
+    let builds = Arc::new(BuildFolders::default());
     let tested = async {
         let mut settings = load_settings(&location.root)?;
         if let Some(limit) = time_limit {
@@ -147,6 +152,7 @@ pub async fn verify(
             settings,
             began,
             reuse: Reuse::Never,
+            builds: &builds,
         };
         let language = location.language;
         let tested = job
@@ -164,6 +170,7 @@ pub async fn verify(
         blocking(compare).await?
     }
     .await;
+    remove_builds(builds).await?;
     let mut report = tested.map_err(|error: AuditError| error.noted(&notes))?;
     notes.append(&mut report.notes);
     report.notes = notes;

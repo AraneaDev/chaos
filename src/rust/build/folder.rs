@@ -8,6 +8,7 @@
 //!     d/     the doc tests that rustdoc has compiled
 //! ```
 
+use crate::rust::cargo::Workspace;
 use crate::sandbox::{
     free_space, make_unique_folder, own_folder, remove_tree, remove_unused, report,
 };
@@ -16,6 +17,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub(crate) const BUILDS_DIR: &str = "builds";
 const WHAT: &str = "the build folder";
@@ -87,6 +89,77 @@ impl BuildFolder {
     }
 }
 
+/// The build folders of one command: one for each workspace and toolchain, so that the dependencies
+/// are built once for all files. They are made when they are needed. Whoever makes this calls
+/// `remove` at the end, and dropping it does the same.
+#[derive(Debug, Default)]
+pub struct BuildFolders(Mutex<Vec<(Key, Arc<BuildFolder>)>>);
+
+/// The top of the workspace, the compiler and what it says about itself.
+type Key = (PathBuf, PathBuf, String);
+
+impl BuildFolders {
+    /// The folder for this workspace, with nothing in it of a file that was audited before, except
+    /// libraries. Blocking.
+    pub(crate) fn of(&self, workspace: &Workspace, cache: &Path) -> io::Result<Arc<BuildFolder>> {
+        let toolchain = &workspace.toolchain;
+        let key = (
+            workspace.root.clone(),
+            toolchain.rustc.clone(),
+            toolchain.verbose.clone(),
+        );
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, folder)) = all.iter().find(|(known, _)| *known == key) {
+            folder.clear_programs()?;
+            check_space(&folder.folder, LEAST_SPACE)?;
+            return Ok(Arc::clone(folder));
+        }
+        let folder = Arc::new(BuildFolder::create(cache)?);
+        all.push((key, Arc::clone(&folder)));
+        Ok(folder)
+    }
+
+    /// Whether nothing was built yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.is_empty()
+    }
+
+    /// Deletes them all. Blocking.
+    pub(crate) fn remove(&self) {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.clear();
+    }
+}
+
+impl BuildFolder {
+    /// Removes the programs of the file that was audited before, so that none of them can run for
+    /// the next one, and their many megabytes go. Libraries and build scripts stay. Cargo gives what
+    /// it builds of another copy other names, so it does not miss them.
+    fn clear_programs(&self) -> io::Result<()> {
+        for other in ["o", "u"] {
+            let other = self.folder.join(other);
+            if other.exists() {
+                remove_tree(&other)?;
+            }
+        }
+        clear_programs_in(&self.target)
+    }
+}
+
+fn clear_programs_in(folder: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let (path, meta) = (entry.path(), entry.metadata()?);
+        if meta.is_dir() {
+            clear_programs_in(&path)?;
+        } else if is_test_program(&path, &meta) {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 impl Drop for BuildFolder {
     fn drop(&mut self) {
         if let Err(error) = remove_tree(&self.folder) {
@@ -150,8 +223,7 @@ fn copy_built(from: &Path, to: &Path) -> io::Result<()> {
             if is_library(&from) && fs::hard_link(&from, &to).is_ok() {
                 continue;
             }
-            let is_program = from.extension().is_none() && meta.permissions().mode() & 0o100 != 0;
-            if is_program && !is_of_build_script(&from) {
+            if is_test_program(&from, &meta) {
                 continue;
             }
             fs::copy(&from, &to)?;
@@ -159,6 +231,12 @@ fn copy_built(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A program of the project or of its tests.
+fn is_test_program(file: &Path, meta: &fs::Metadata) -> bool {
+    let is_program = file.extension().is_none() && meta.permissions().mode() & 0o100 != 0;
+    meta.is_file() && is_program && !is_of_build_script(file)
 }
 
 /// Whether it is a build script, or something that one has made. The compiler writes a list of the
@@ -251,5 +329,41 @@ mod tests {
         assert_eq!(date.unwrap(), old);
         assert!(!copied.join("a-1").exists());
         assert!(program.exists());
+    }
+
+    #[test]
+    fn the_programs_of_one_file_are_gone_for_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = create_with(tmp.path(), 0).unwrap();
+        let deps = folder.path().join("debug/deps");
+        let script = folder.path().join("debug/build/dep-1");
+        fs::create_dir_all(&deps).unwrap();
+        fs::create_dir_all(script.join("out")).unwrap();
+        let write = |file: PathBuf, mode| {
+            fs::write(&file, "").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let programs = [folder.path().join("debug/a"), deps.join("a-1")];
+        for program in &programs {
+            write(program.clone(), 0o755);
+            write(program.with_extension("d"), 0o644);
+        }
+        let stay = [
+            deps.join("libdep-1.rlib"),
+            deps.join("libmacro-1.so"),
+            script.join("build-script-build"),
+            script.join("build_script_build-1"),
+            // A build script has made it.
+            script.join("out/tool"),
+        ];
+        for file in &stay {
+            write(file.clone(), 0o755);
+        }
+        write(script.join("build_script_build-1.d"), 0o644);
+        let other = folder.for_original()().unwrap();
+        folder.clear_programs().unwrap();
+        assert!(!other.exists());
+        assert!(programs.iter().all(|program| !program.exists()));
+        assert!(stay.iter().all(|file| file.exists()));
     }
 }

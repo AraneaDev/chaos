@@ -29,7 +29,7 @@ mod rounds;
 mod wrapper;
 
 use super::cargo::{Program, Workspace};
-use super::instrument::{Instrumented, NO_COMPILE, Without, instrument};
+use super::instrument::{Instrumented, NO_COMPILE, NO_COMPILE_BEHIND, Without, instrument};
 use crate::config::Settings;
 use crate::find::Found;
 use crate::sandbox::Sandbox;
@@ -38,8 +38,8 @@ use crate::switches::LeftOut;
 pub use doc_tests::{DocTest, DocTests, Examples, doc_tests, fail_without_changes, has_doc_tests};
 pub use doc_tests::{run_without_changes, shows_example, without_const};
 use errors::Fault;
-pub use folder::BuildFolder;
 pub(crate) use folder::{BUILDS_DIR, remove_left_behind};
+pub use folder::{BuildFolder, BuildFolders};
 use names::ConstNames;
 use rounds::{Known, MOST_ROUNDS, Next, Search};
 use std::collections::BTreeSet;
@@ -58,8 +58,11 @@ use wrapper::{Cargo, Holds, Round, cannot_prepare};
 pub const DOES_NOT_COMPILE: &str = "it does not compile";
 /// It has failed with others in, and nothing has shown that it also fails without them.
 pub const NOT_WITH_OTHERS: &str = "it does not compile together with another change";
-/// There was no round or no time left to try it alone.
+/// There was no round left to try it alone.
 pub const NOT_TRIED: &str = "not tried: the build failed with it and others together";
+/// The same, because there was no time left.
+pub const NO_TIME_TO_TRY: &str =
+    "no time to try it alone: the build failed with it and others together";
 /// Without a switch it is fine, or there was no round left to see that. See `edits`.
 pub const NO_SWITCH_HERE: &str = "a switch does not compile here";
 pub const NOT_COMPILED_HERE: &str = "not compiled here: another system or a feature that is off";
@@ -68,6 +71,26 @@ const NOT_BUILT: &str =
     "no `mod` in the package names it, or only for another system or with a feature that is off";
 const ONLY_READ: &str =
     "it is only read as text, or all of it is for another system or a feature that is off";
+/// Whether a change that was not measured for this reason is not measured the next time either, when
+/// nothing in the project has changed. What the time or the load of the machine has a part in is not
+/// here, nor is a fault.
+pub(crate) fn is_lasting(reason: &str) -> bool {
+    is_of_build(reason) || super::instrument::is_of_source(reason)
+}
+
+/// Whether only the build gives this reason.
+pub(crate) fn is_of_build(reason: &str) -> bool {
+    [
+        DOES_NOT_COMPILE,
+        NOT_WITH_OTHERS,
+        NOT_TRIED,
+        NO_SWITCH_HERE,
+        NOT_COMPILED_HERE,
+        NO_COMPILE_BEHIND,
+    ]
+    .contains(&reason)
+}
+
 /// The warnings that name the switches can be among what could not be read.
 const NOT_KNOWN: &str = "not known whether it was compiled: some messages of cargo cannot be read";
 /// Of the errors, for a message.
@@ -478,7 +501,7 @@ mod tests {
 
     #[test]
     fn a_reason_that_says_more_stays() {
-        let behind = "the code does not compile with it, or not with a switch for it";
+        let behind = NO_COMPILE_BEHIND;
         assert_eq!(
             reason_of(Some(DOES_NOT_COMPILE), NO_COMPILE),
             DOES_NOT_COMPILE

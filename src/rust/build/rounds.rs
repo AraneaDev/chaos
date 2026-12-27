@@ -12,7 +12,7 @@ use super::edits::{Edits, is_of_new_code};
 use super::errors::{Blame, Fault, blame, function_of, holds};
 use super::names::{ConstNames, Needed};
 use super::proof::proven;
-use super::{DOES_NOT_COMPILE, NO_SWITCH_HERE, NOT_TRIED, NOT_WITH_OTHERS};
+use super::{DOES_NOT_COMPILE, NO_SWITCH_HERE, NO_TIME_TO_TRY, NOT_TRIED, NOT_WITH_OTHERS};
 use crate::rust::instrument::{Instrumented, Without};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,6 +93,8 @@ pub(super) struct Search {
     /// An error named none of the groups, so they are tried one after the other.
     one_by_one: bool,
     splits: usize,
+    /// The time for the search was up once, so with more of it something else can come out.
+    is_late: bool,
     reasons: BTreeMap<u32, &'static str>,
     edits: Edits,
     /// What the last build that worked was without.
@@ -178,6 +180,7 @@ impl Search {
             groups: BTreeMap::new(),
             one_by_one: false,
             splits: 0,
+            is_late: false,
             reasons: BTreeMap::new(),
             edits: Edits::default(),
             worked: None,
@@ -248,6 +251,7 @@ impl Search {
         has_time: bool,
     ) -> Next {
         self.rounds += 1;
+        self.is_late |= !has_time;
         let built = self.without();
         let has_edited = self.stage == Stage::Editing;
         if faults.is_none() && !has_edited {
@@ -271,8 +275,9 @@ impl Search {
             }
             (Stage::Closing, Some(_)) => {
                 self.stage = Stage::GoingBack;
+                let not_tried = self.not_tried();
                 for id in self.without().mutants {
-                    self.reasons.entry(id).or_insert(NOT_TRIED);
+                    self.reasons.entry(id).or_insert(not_tried);
                 }
                 return Next::Build;
             }
@@ -622,13 +627,22 @@ impl Search {
         }
     }
 
+    fn not_tried(&self) -> &'static str {
+        if self.is_late {
+            NO_TIME_TO_TRY
+        } else {
+            NOT_TRIED
+        }
+    }
+
     /// Gives what was not found good a reason.
     fn close(&mut self) {
         self.stage = Stage::Closing;
+        let not_tried = self.not_tried();
         for (_, group) in std::mem::take(&mut self.groups) {
             let parts = group.waiting.into_iter().chain(group.tried);
             for id in parts.flat_map(|part| part.ids).chain(group.alone) {
-                self.reasons.insert(id, NOT_TRIED);
+                self.reasons.insert(id, not_tried);
             }
         }
     }
@@ -835,7 +849,7 @@ mod tests {
         let rest = written(&functions, &search.without());
         assert_eq!(rest.switched, [0; 0]);
         assert_eq!(search.after(None, &rest, false), Next::Done);
-        assert_eq!(search.reason(1), Some(NOT_TRIED));
+        assert_eq!(search.reason(1), Some(NO_TIME_TO_TRY));
     }
 
     #[test]

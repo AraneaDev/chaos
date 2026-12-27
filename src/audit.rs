@@ -5,7 +5,9 @@
 use crate::changed::{ChangedError, ChangedLines, changed_lines, checked_base};
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::find::{FindError, FindOptions, Found};
-use crate::fingerprint::{Earlier, fingerprint, fingerprint_php, reason, reusable};
+use crate::fingerprint::{
+    Earlier, fingerprint, fingerprint_php, fingerprint_rust, reason, reusable,
+};
 use crate::identity::{MutantKey, Split, Subset, keys};
 use crate::ignored::{Entry, IgnoredChange, IgnoredError, load_ignored};
 use crate::mutant::{Mutant, Mutator, Outcome, Skipped};
@@ -16,16 +18,18 @@ use crate::python::parse::NoStack;
 use crate::python::select::select_tests;
 use crate::report::{Facts, LineRange, Report, Reused};
 use crate::runs::{self, Limit, RunError, RunId, SavedMutant, SavedResult, SavedRun};
+use crate::rust::build::BuildFolders;
 use crate::rust::cargo::{Workspace, find_workspace};
+use crate::rust::lock::Lock;
 use crate::sandbox::Sandbox;
-use crate::schedule::{Context, Failure, Progress, Results, test_mutants};
+use crate::schedule::{Context, Failure, OfRust, Progress, Results, test_mutants};
 use crate::switches::LeftOut;
 use crate::typescript::runner::{Runner, find_runner};
 use crate::{php, python, rust, typescript};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -385,14 +389,44 @@ pub async fn audit(
     stop: CancellationToken,
     progress: impl Fn(Progress),
 ) -> Result<Report, AuditError> {
+    let builds = Arc::new(BuildFolders::default());
+    let report = audit_with(request, user, stop, progress, &builds).await;
+    remove_builds(builds).await?;
+    report
+}
+
+/// Deleting many files takes a while.
+pub(crate) async fn remove_builds(builds: Arc<BuildFolders>) -> Result<(), AuditError> {
+    blocking(move || builds.remove()).await
+}
+
+/// One audit of several, which share `builds`. Whoever made that removes it.
+pub(crate) async fn audit_with(
+    request: AuditRequest,
+    user: &UserSettings,
+    stop: CancellationToken,
+    progress: impl Fn(Progress),
+    builds: &Arc<BuildFolders>,
+) -> Result<Report, AuditError> {
     // The limit covers everything, so the clock starts here.
     let began = Instant::now();
     request.check_base()?;
     let location = locate(&request.file, user)?;
     let mut notes = location.notes.clone();
-    audit_located(request, user, stop, progress, began, location, &mut notes)
+    let located = Located {
+        location,
+        began,
+        builds,
+    };
+    audit_located(request, user, stop, progress, located, &mut notes)
         .await
         .map_err(|error| error.noted(&notes))
+}
+
+struct Located<'a> {
+    location: Location,
+    began: Instant,
+    builds: &'a Arc<BuildFolders>,
 }
 
 /// The audit once the file is located. `notes` holds the notes about the copy so far, so
@@ -402,10 +436,14 @@ async fn audit_located(
     user: &UserSettings,
     stop: CancellationToken,
     progress: impl Fn(Progress),
-    began: Instant,
-    location: Location,
+    located: Located<'_>,
     notes: &mut Vec<String>,
 ) -> Result<Report, AuditError> {
+    let Located {
+        location,
+        began,
+        builds,
+    } = located;
     let mut settings = load_settings(&location.root)?;
     if let Some(strings) = request.strings {
         settings.strings = strings;
@@ -459,6 +497,7 @@ async fn audit_located(
         } else {
             Reuse::Yes
         },
+        builds,
     };
     let language = location.language;
     let Tested {
@@ -599,6 +638,8 @@ pub(crate) struct Job<'a> {
     /// The time limit counts from here.
     pub began: Instant,
     pub reuse: Reuse,
+    /// Where a Rust project is built. Whoever made it removes it.
+    pub builds: &'a Arc<BuildFolders>,
 }
 
 /// What a job does with the results of earlier audits.
@@ -645,6 +686,7 @@ impl Job<'_> {
             subset,
             began,
             reuse,
+            builds,
         } = self;
         let language = location.language;
         let deadline = began + settings.time_limit;
@@ -703,8 +745,6 @@ impl Job<'_> {
         // Before the copy, so that a change after this shows in the one after the tests.
         let print = match reuse {
             Reuse::Never => None,
-            // Not yet for Rust.
-            _ if language == Language::Rust => None,
             Reuse::Fresh | Reuse::Yes => {
                 let (project, settings, runner) =
                     (project.clone(), settings.clone(), runner.clone());
@@ -718,7 +758,7 @@ impl Job<'_> {
                             Reuse::Yes => {
                                 format!("Results are not reused or saved for reuse: {why}.")
                             }
-                            _ => format!("This run is not saved for reuse: {why}."),
+                            _ => not_for_reuse(&why),
                         });
                         None
                     }
@@ -760,8 +800,12 @@ impl Job<'_> {
             repeat_notes(&earlier_runs, &carriers, notes);
             // With no test run, what those runs found out about the tests is all there is.
             let results = Results {
-                outcomes: carried.outcomes,
                 no_test_loads_file: no_test_loads_in(&earlier_runs, &carriers),
+                of_rust: (language == Language::Rust).then(|| OfRust {
+                    not_compiled: carried.not_compiled(),
+                    ..OfRust::default()
+                }),
+                outcomes: carried.outcomes,
                 ..Results::default()
             };
             return Ok(Tested {
@@ -794,6 +838,7 @@ impl Job<'_> {
                 to_test: &to_test,
                 token: &random_token(),
                 deadline,
+                builds,
             };
             match &runner {
                 TestRunner::Pytest => steps.python(stop, progress).await,
@@ -813,8 +858,13 @@ impl Job<'_> {
                 results.outcomes.extend(carried.outcomes);
                 repeat_notes(&earlier_runs, &carriers, notes);
                 // Saved with the results only when nothing changed while the tests ran.
-                let print = match print {
-                    Some(before) => {
+                let not_locked = (results.of_rust.as_mut()).and_then(|of| of.not_locked.take());
+                let print = match (print, not_locked) {
+                    (Some(_), Some(why)) => {
+                        notes.push(not_for_reuse(&why));
+                        None
+                    }
+                    (Some(before), None) => {
                         let source = read.source.clone();
                         let (project, settings) = (project.clone(), settings.clone());
                         let after = blocking(move || {
@@ -829,12 +879,12 @@ impl Job<'_> {
                         match why {
                             None => Some(before),
                             Some(why) => {
-                                notes.push(format!("This run is not saved for reuse: {why}."));
+                                notes.push(not_for_reuse(&why));
                                 None
                             }
                         }
                     }
-                    None => None,
+                    (None, _) => None,
                 };
                 Ok(Tested {
                     project,
@@ -858,6 +908,10 @@ impl Job<'_> {
 
 fn not_saved(why: &dyn std::fmt::Display) -> String {
     format!("This audit is not saved as a run: {why}")
+}
+
+fn not_for_reuse(why: &str) -> String {
+    format!("This run is not saved for reuse: {why}.")
 }
 
 /// What an audit has to save, before its mutants have keys.
@@ -947,15 +1001,16 @@ impl TestRunner {
         })
     }
 
-    /// For the fingerprint after the tests. The runner of PHP holds what PHP said about itself, so
-    /// PHP is asked again. The others are looked at when the fingerprint is taken.
+    /// For the fingerprint after the tests. The runner of PHP holds what PHP said about itself, and
+    /// that of Rust what cargo and rustup said, so they are asked again. The others are looked at
+    /// when the fingerprint is taken.
     fn asked_again(self, project: &Project, settings: &Settings) -> Result<TestRunner, String> {
-        match self {
-            TestRunner::PhpUnit(_) => {
-                TestRunner::find(project, settings, Language::Php).map_err(|e| e.to_string())
-            }
-            other => Ok(other),
-        }
+        let language = match self {
+            TestRunner::PhpUnit(_) => Language::Php,
+            TestRunner::Cargo(_) => Language::Rust,
+            other => return Ok(other),
+        };
+        TestRunner::find(project, settings, language).map_err(|e| e.to_string())
     }
 }
 
@@ -969,6 +1024,7 @@ struct Steps<'a> {
     to_test: &'a [Mutant],
     token: &'a str,
     deadline: Instant,
+    builds: &'a Arc<BuildFolders>,
 }
 
 impl Steps<'_> {
@@ -1091,12 +1147,17 @@ impl Steps<'_> {
         progress: impl Fn(Progress),
         notes: &mut Vec<String>,
     ) -> Result<(Results, Vec<LeftOut>), AuditError> {
-        let cache = self.sandbox.cache().to_path_buf();
-        let folder = blocking(move || rust::build::BuildFolder::create(&cache)).await?;
+        let folder = blocking({
+            let (cache, workspace) = (self.sandbox.cache().to_path_buf(), workspace.clone());
+            let builds = Arc::clone(self.builds);
+            move || builds.of(&workspace, &cache)
+        })
+        .await?;
         let folder = folder.map_err(|error| Failure::Runner {
             text: format!("Chaos could not make a folder to build in: {error}"),
         })?;
         notes.extend(workspace.not_run_note());
+        let locked = Lock::of_copy(self.sandbox, workspace);
         let context = rust::schedule::Context {
             project: self.project,
             workspace,
@@ -1110,12 +1171,12 @@ impl Steps<'_> {
             token: crate::sandbox::random_u32().max(1),
             folder: &folder,
         };
-        let results = rust::schedule::test_mutants(&context, stop, progress, notes).await;
-        // Deleting many files takes a while.
-        blocking(move || drop(folder)).await?;
-        let results = results?;
-        let of_rust = results.of_rust.as_ref();
-        let left_out = of_rust.map_or_else(Vec::new, |of| of.left_out.clone());
+        let mut results = rust::schedule::test_mutants(&context, stop, progress, notes).await?;
+        let mut left_out = Vec::new();
+        if let Some(of_rust) = &mut results.of_rust {
+            left_out.clone_from(&of_rust.left_out);
+            of_rust.not_locked = locked.is_incomplete(&Lock::of_copy(self.sandbox, workspace));
+        }
         Ok((results, left_out))
     }
 }

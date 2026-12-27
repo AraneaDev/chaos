@@ -2,12 +2,14 @@
 //! weakest. Each file gets the same `audit` as on its own, one after another, and its own saved
 //! run. What is here: which files, in which order, how the time is shared, and the table.
 
-use crate::audit::{AuditError, AuditRequest, audit, blocking, list};
+use crate::audit::{AuditError, AuditRequest, audit_with, blocking, list, remove_builds};
 use crate::changed::{ChangedError, changed_files, checked_base};
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::ignored::{FILE, load_ignored};
 use crate::project::{Language, SetupError, allowed_folder, git, language_off, locate};
 use crate::report::{ProgressText, Report, Shown, Survivor, copy_is_left, name};
+use crate::rust::build::BuildFolders;
+use crate::rust::is_never_audited;
 use crate::sandbox::Rules;
 use crate::schedule::Progress;
 use schemars::JsonSchema;
@@ -17,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -323,6 +325,19 @@ pub async fn triage(
     stop: CancellationToken,
     progress: impl Fn(TriageProgress) + Sync,
 ) -> Result<TriageReport, AuditError> {
+    let builds = Arc::new(BuildFolders::default());
+    let report = triage_with(request, user, stop, progress, &builds).await;
+    remove_builds(builds).await?;
+    report
+}
+
+async fn triage_with(
+    request: TriageRequest,
+    user: &UserSettings,
+    stop: CancellationToken,
+    progress: impl Fn(TriageProgress) + Sync,
+    builds: &Arc<BuildFolders>,
+) -> Result<TriageReport, AuditError> {
     let began = Instant::now();
     if request.paths.is_empty() && request.diff_base.is_none() {
         return Err(AuditError::Triage(
@@ -402,7 +417,15 @@ pub async fn triage(
     for (index, name) in chosen.iter().enumerate() {
         let left = request.time_limit.saturating_sub(began.elapsed());
         let planned = &by_name[name];
-        let limit = share(left, chosen.len() - index, planned.limit);
+        // The first Rust file waits for the build of all dependencies, which the next ones have.
+        let builds_all = Language::of(&planned.file) == Some(Language::Rust) && builds.is_empty();
+        let files_left = chosen.len() - index;
+        let shares = if builds_all {
+            files_left.min(2)
+        } else {
+            files_left
+        };
+        let limit = share(left, shares, planned.limit);
         let why = match limit {
             _ if stop.is_cancelled() => Some(STOPPED),
             None => Some(TIME_UP),
@@ -417,7 +440,8 @@ pub async fn triage(
         let limit = limit.unwrap_or(left);
         tracker.start(index);
         let ask = file_request(&request, &planned.file, Some(limit));
-        match audit(ask, user, stop.clone(), |done| tracker.audit(done)).await {
+        let on = |done| tracker.audit(done);
+        match audit_with(ask, user, stop.clone(), on, builds).await {
             Ok(report) if report.mutants == 0 => nothing_to_change += 1,
             Ok(report) => {
                 take_notes(&mut notes, &report, name);
@@ -881,6 +905,11 @@ fn holds_php_packages(folder: &Path) -> bool {
     folder.join("composer/installed.json").is_file()
 }
 
+/// Whether `cargo vendor` has put a package here.
+fn is_vendored_crate(folder: &Path) -> bool {
+    folder.join(".cargo-checksum.json").is_file()
+}
+
 /// Every file below `folder`, without entering links, hidden folders, packages or environments.
 /// A folder that holds `.git` is listed as git keeps it, so what that repository ignores, such
 /// as its build output, stays out.
@@ -936,7 +965,7 @@ fn walk(folder: &Path, files: &mut Vec<PathBuf>, skipped: &mut Skipped, stop: &C
 }
 
 /// Folders whose files are tests, test doubles, fixtures or generated, by the custom of pytest,
-/// vitest, jest and Django.
+/// vitest, jest, cargo and Django.
 const NOT_SOURCE_FOLDERS: [&str; 7] = [
     "tests",
     "test",
@@ -989,10 +1018,6 @@ fn kind_of(file: &Path, folder: &Path) -> Kind {
     let (Ok(rel), Some(language)) = (file.strip_prefix(folder), Language::of(file)) else {
         return Kind::NoSource;
     };
-    // Not audited yet, so it takes no place from a file that is.
-    if language == Language::Rust {
-        return Kind::NoSource;
-    }
     if fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Kind::Link;
     }
@@ -1035,7 +1060,8 @@ fn kind_of(file: &Path, folder: &Path) -> Kind {
                 || name.starts_with("_ide_helper")
                 || ["rector.php", "ecs.php", "scoper.inc.php"].contains(&name)
         }
-        Language::Rust => false,
+        // By the place in the package, and by the `mod` that names the file.
+        Language::Rust => is_never_audited(file),
     };
     if in_folder || by_name || language.is_test_file(rel) {
         Kind::ByName
@@ -1056,7 +1082,12 @@ fn is_left_out(file: &Path, root: &Path, copy_root: &Path, settings: &Settings) 
         .ancestors()
         .skip(1)
         .take_while(|f| f.starts_with(copy_root));
-    if Language::of(file) == Some(Language::Php) && folders.any(holds_php_packages) {
+    let is_of_package = match Language::of(file) {
+        Some(Language::Php) => folders.any(holds_php_packages),
+        Some(Language::Rust) => folders.any(is_vendored_crate),
+        _ => false,
+    };
+    if is_of_package {
         return true;
     }
     let tests = settings.tests.iter().flatten();

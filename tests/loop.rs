@@ -1,6 +1,7 @@
-//! The daily loop, through the real `chaos mcp`, once for each of pytest, vitest and PHPUnit: triage a
-//! project, audit its weakest file, add a test, verify, ignore what no test needs to notice,
-//! audit again, change the statement of the ignored change, and audit the changed lines.
+//! The daily loop, through the real `chaos mcp`, once for each of pytest, vitest, PHPUnit and cargo:
+//! triage a project, audit its weakest file, add a test, verify, ignore what no test needs to notice,
+//! audit again, change the statement of the ignored change, and audit the changed lines. After it what
+//! is different for Rust: what a build costs, and tests in the file itself.
 
 mod common;
 
@@ -11,7 +12,9 @@ use rmcp::service::RunningService;
 use rmcp::transport::TokioChildProcess;
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::{Value, json};
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// What differs between the languages. The code is the same in all: `discount` misses the
 /// limit at 100, and its statement `amount > 100` is on `line`.
@@ -24,6 +27,9 @@ struct Sample {
     /// The tests with one that uses exactly 100.
     tests_with_limit: String,
     amount: &'static str,
+    /// What two changes make of `amount > 100`, and of its 100.
+    at_limit: &'static str,
+    above: &'static str,
     /// The statement of the limit, and the same statement changed.
     statement: (&'static str, &'static str),
     line: u64,
@@ -44,6 +50,8 @@ fn python() -> Sample {
         tests: "tests/test_price.py",
         tests_with_limit: format!("{PRICE_TESTS}{limit}"),
         amount: "amount",
+        at_limit: "amount >= 100",
+        above: "100 + 1",
         statement: ("if amount > 100:", "if amount > 100 and amount < 10000:"),
         line: 6,
     }
@@ -68,6 +76,8 @@ fn vitest() -> Sample {
         tests: "price.test.ts",
         tests_with_limit: format!("{PRICE_TS_TESTS}{limit}"),
         amount: "amount",
+        at_limit: "amount >= 100",
+        above: "100 + 1",
         statement: (
             "if (amount > 100) {",
             "if (amount > 100 && amount < 10000) {",
@@ -132,11 +142,45 @@ fn phpunit() -> Sample {
         tests: "tests/PriceTest.php",
         tests_with_limit: test("Price", &format!("{discount}{limit}")),
         amount: "$amount",
+        at_limit: "$amount >= 100",
+        above: "100 + 1",
         statement: (
             "if ($amount > 100) {",
             "if ($amount > 100 && $amount < 10000) {",
         ),
         line: 7,
+    }
+}
+
+fn cargo() -> Sample {
+    let project = Project::priced_rust();
+    project.write("src/lib.rs", "pub mod price;\npub mod tax;\n");
+    project.write(
+        "src/price.rs",
+        "pub fn discount(amount: i32) -> i32 {\n    if amount > 100 {\n        \
+         return amount - 10;\n    }\n    amount\n}\n",
+    );
+    project.write(
+        "src/tax.rs",
+        "pub fn tax(amount: i32) -> i32 {\n    amount * 3\n}\n",
+    );
+    let tax = "#[test]\nfn tax() {\n    assert_eq!(price::tax::tax(2), 6);\n}\n";
+    project.write("tests/tax.rs", tax);
+    let tests = "use price::price::discount;\n\n#[test]\nfn a_discount() {\n    \
+                 assert_eq!(discount(200), 190);\n    assert_eq!(discount(50), 50);\n}\n";
+    project.write("tests/price.rs", tests);
+    let limit = "\n#[test]\nfn the_limit() {\n    assert_eq!(discount(100), 100);\n}\n";
+    Sample {
+        project,
+        file: "src/price.rs",
+        other: "src/tax.rs",
+        tests: "tests/price.rs",
+        tests_with_limit: format!("{tests}{limit}"),
+        amount: "amount",
+        at_limit: "(amount) >= (100)",
+        above: "101",
+        statement: ("if amount > 100 {", "if amount > 100 && amount < 10000 {"),
+        line: 2,
     }
 }
 
@@ -195,7 +239,6 @@ fn has_change(list: &Value, replacement: &str) -> bool {
 async fn daily_loop(sample: Sample) {
     let Sample { project, file, .. } = &sample;
     let limit = format!("{} > 100", sample.amount);
-    let limit_too = format!("{} >= 100", sample.amount);
     for args in [
         &["init", "-q"][..],
         &["add", "-A"],
@@ -236,8 +279,11 @@ async fn daily_loop(sample: Sample) {
     let audit = call(&client, "audit", json!({"file": file})).await;
     let report = &audit["structuredContent"];
     let run = report["run"].as_str().unwrap();
-    assert!(survivor(report, &limit, &limit_too).is_some(), "{audit}");
-    let above = survivor(report, "100", "100 + 1").expect("101 is not tested");
+    assert!(
+        survivor(report, &limit, sample.at_limit).is_some(),
+        "{audit}"
+    );
+    let above = survivor(report, "100", sample.above).expect("101 is not tested");
     assert!(
         text(&audit).ends_with(&format!("\nAfter adding tests: verify {run}\n")),
         "{audit}"
@@ -248,8 +294,14 @@ async fn daily_loop(sample: Sample) {
     project.write(sample.tests, &sample.tests_with_limit);
     let verify = call(&client, "verify", json!({"runId": run})).await;
     let checked = &verify["structuredContent"];
-    assert!(has_change(&checked["now_caught"], &limit_too), "{verify}");
-    assert!(has_change(&checked["still_missed"], "100 + 1"), "{verify}");
+    assert!(
+        has_change(&checked["now_caught"], sample.at_limit),
+        "{verify}"
+    );
+    assert!(
+        has_change(&checked["still_missed"], sample.above),
+        "{verify}"
+    );
     assert_eq!(checked["gone"], json!([]), "{verify}");
 
     // No caller passes 101, so that change is set aside.
@@ -265,8 +317,8 @@ async fn daily_loop(sample: Sample) {
     assert_eq!(report["mutants"].as_u64(), Some(mutants), "{again}");
     assert_eq!(report["not_scored"]["ignored"], 1, "{again}");
     assert_eq!(report["ignored_mutants"][0]["reason"], reason, "{again}");
-    assert_eq!(survivor(report, "100", "100 + 1"), None, "{again}");
-    assert_eq!(survivor(report, &limit, &limit_too), None, "{again}");
+    assert_eq!(survivor(report, "100", sample.above), None, "{again}");
+    assert_eq!(survivor(report, &limit, sample.at_limit), None, "{again}");
     assert_eq!(report["outdated_ignored"], json!([]), "{again}");
 
     // A changed statement is other code: its change of 101 is tested again, and the entry
@@ -279,7 +331,7 @@ async fn daily_loop(sample: Sample) {
     let changed = call(&client, "audit", json!({"file": file})).await;
     let report = &changed["structuredContent"];
     assert_eq!(report["not_scored"]["ignored"], 0, "{changed}");
-    assert!(survivor(report, "100", "100 + 1").is_some(), "{changed}");
+    assert!(survivor(report, "100", sample.above).is_some(), "{changed}");
     assert_eq!(report["outdated_ignored"][0]["reason"], reason, "{changed}");
     assert!(
         text(&changed).contains("matches nothing in this file any more"),
@@ -300,7 +352,7 @@ async fn daily_loop(sample: Sample) {
     );
     let places = report["survivors"].as_array().unwrap();
     assert!(places.iter().all(|place| place["line"] == line), "{diff}");
-    assert!(survivor(report, "100", "100 + 1").is_some(), "{diff}");
+    assert!(survivor(report, "100", sample.above).is_some(), "{diff}");
     let fewer = report["mutants"].as_u64().unwrap();
     assert!(0 < fewer && fewer < whole, "{diff}");
     assert_eq!(project.sandboxes(), 0);
@@ -330,4 +382,325 @@ async fn the_daily_loop_with_phpunit() {
     let places = report["survivors"].as_array().unwrap();
     assert!(!places.is_empty(), "{audit}");
     assert!(places.iter().all(|place| place["line"] == 7), "{audit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daily_loop_with_cargo() {
+    daily_loop(cargo()).await;
+}
+
+/// Runs `chaos` with `--json` and gives what it says.
+fn chaos_json(project: &Project, args: &[&str]) -> Value {
+    let output = project.chaos(args).arg("--json").output().unwrap();
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(output.status.success(), "{args:?}: {err}");
+    assert_eq!(folders_of_builds(project), 0, "{args:?}");
+    assert_eq!(project.sandboxes(), 0, "{args:?}");
+    serde_json::from_str(&out).unwrap()
+}
+
+fn folders_of_builds(project: &Project) -> usize {
+    let folder = project.base().join(".cache/chaos/builds");
+    std::fs::read_dir(folder).map_or(0, |entries| entries.count())
+}
+
+/// A build script that leaves a line in `file` each time that it runs.
+fn counting(file: &Path) -> String {
+    format!(
+        "use std::io::Write;\nfn main() {{\n    let file = std::fs::OpenOptions::new()\
+         .create(true).append(true).open({file:?});\n    writeln!(file.unwrap(), \"1\").unwrap();\n}}\n"
+    )
+}
+
+fn lines_in(file: &Path) -> usize {
+    std::fs::read_to_string(file).map_or(0, |text| text.lines().count())
+}
+
+/// Of the changes one does not compile, one is for another system, some are caught, one survives and
+/// some are not reached.
+const EVERY_KIND_RS: &str = "\
+#[derive(Debug, PartialEq)]
+pub struct N(i32);
+impl std::ops::Add for N {
+    type Output = N;
+    fn add(self, o: N) -> N {
+        N(self.0 + o.0)
+    }
+}
+pub fn sum(a: N, b: N) -> N {
+    a + b
+}
+#[cfg(windows)]
+pub fn elsewhere(a: i32) -> i32 {
+    a + 1
+}
+pub fn is_large(a: i32) -> bool {
+    a > 100
+}
+pub fn unused(a: i32) -> i32 {
+    a * 2
+}
+#[test]
+fn adds() {
+    assert_eq!(sum(N(1), N(2)), N(3));
+    assert!(is_large(200) && !is_large(3));
+}
+";
+
+#[test]
+fn a_second_audit_of_a_rust_file_builds_nothing() {
+    let project = Project::priced_rust();
+    let count = project.base().join("count");
+    project.write("build.rs", &counting(&count));
+    project.write("src/lib.rs", EVERY_KIND_RS);
+    let before = project.fingerprint();
+
+    let first = chaos_json(&project, &["audit", "src/lib.rs"]);
+    let reasons: Vec<&str> = (first["not_compiled"].as_array().unwrap().iter())
+        .map(|change| change["reason"].as_str().unwrap())
+        .collect();
+    for reason in ["it does not compile", "not compiled here"] {
+        assert!(reasons.iter().any(|r| r.starts_with(reason)), "{first}");
+    }
+    assert!(first["survived"].as_u64() > Some(0), "{first}");
+    assert!(first["not_reached"].as_u64() > Some(0), "{first}");
+    assert!(first["phases_ms"]["building"].as_u64() > Some(0), "{first}");
+    let built = lines_in(&count);
+    assert!(built > 0);
+
+    // What cargo leaves in the project changes nothing.
+    project.write("target/CACHEDIR.TAG", "");
+    project.write("target/debug/price", "1");
+    let second = chaos_json(&project, &["audit", "src/lib.rs"]);
+    assert_eq!(lines_in(&count), built, "it was built again: {second}");
+    assert_eq!(second["phases_ms"]["building"], 0, "{second}");
+    assert_eq!(second["reused_from"][0]["run"], first["run"], "{second}");
+    for key in [
+        "score",
+        "killed",
+        "survived",
+        "not_reached",
+        "not_scored",
+        "survivors",
+        "not_compiled",
+        "partial",
+    ] {
+        assert_eq!(second[key], first[key], "{key}");
+    }
+    let output = project.chaos(&["audit", "src/lib.rs"]).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("come from an earlier audit"), "{text}");
+    assert!(
+        !text.contains("Ran 0") && !text.contains("not reused"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(project.repo.join("target")).unwrap();
+    assert_eq!(project.fingerprint(), before);
+
+    // Another audit is needed after any change, also one in the build script.
+    project.write("build.rs", &(counting(&count) + "// changed\n"));
+    let third = chaos_json(&project, &["audit", "src/lib.rs"]);
+    assert_eq!(third["reused"], 0, "{third}");
+    assert!(lines_in(&count) > built);
+}
+
+#[test]
+fn a_new_test_in_the_same_rust_file() {
+    let project = Project::priced_rust();
+    let source = std::fs::read_to_string(project.repo.join("src/lib.rs")).unwrap();
+    let audit = chaos_json(&project, &["audit", "src/lib.rs"]);
+    let run = audit["run"].as_str().unwrap();
+    let above = survivor(&audit, "100", "101").unwrap();
+    assert!(survivor(&audit, "price > 100", "(price) >= (100)").is_some());
+
+    // Set aside before the tests change, and it stays so after that.
+    let number = above.to_string();
+    let args = ["ignore", run, &number, "--reason", "No price is 101."];
+    project.chaos(&args).assert().success();
+    let limit =
+        "    #[test]\n    fn the_limit() {\n        assert_eq!(reduced(100), 100);\n    }\n}\n";
+    let with_limit = source.trim_end().strip_suffix('}').unwrap().to_string() + limit;
+    project.write("src/lib.rs", &with_limit);
+    let verify = chaos_json(&project, &["verify", run]);
+    assert!(
+        has_change(&verify["now_caught"], "(price) >= (100)"),
+        "{verify}"
+    );
+    assert!(
+        has_change(&verify["still_missed"], "(price) != (3)"),
+        "{verify}"
+    );
+    assert_eq!(verify["gone"], json!([]), "{verify}");
+    assert_eq!(verify["ignored"], 1, "{verify}");
+
+    let again = chaos_json(&project, &["audit", "src/lib.rs"]);
+    assert_eq!(again["not_scored"]["ignored"], 1, "{again}");
+    assert_eq!(again["outdated_ignored"], json!([]), "{again}");
+
+    // Only some lines, as a person names them.
+    let lines = chaos_json(&project, &["audit", "src/lib.rs", "--lines", "13"]);
+    assert_eq!(lines["lines"], json!([{"from": 13, "to": 13}]), "{lines}");
+    assert_eq!(lines["not_scored"]["ignored"], 1, "{lines}");
+    assert_eq!(lines["not_reached"], 0, "{lines}");
+    assert!(lines["mutants"].as_u64() < again["mutants"].as_u64());
+}
+
+/// A dependency that lies outside the project and stays there, as those in the folder of cargo do. Its
+/// build script counts.
+fn with_dependency(project: &Project, count: &Path) -> String {
+    let checksum = "0".repeat(64);
+    let manifest = |name: &str, more: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2021\"\n{more}")
+    };
+    let config = format!(
+        "[source.crates-io]\nreplace-with = \"vendored\"\n\
+         [source.vendored]\ndirectory = {:?}\n",
+        project.base().join("vendor")
+    );
+    for (file, text) in [
+        (
+            "Cargo.toml",
+            manifest("price", "[dependencies]\ndep = \"1\"\n"),
+        ),
+        (".cargo/config.toml", config),
+        ("../vendor/dep/Cargo.toml", manifest("dep", "")),
+        ("../vendor/dep/build.rs", counting(count)),
+        (
+            "../vendor/dep/src/lib.rs",
+            "pub fn three() -> i32 { 3 }\n".to_string(),
+        ),
+        (
+            "../vendor/dep/.cargo-checksum.json",
+            format!("{{\"files\": {{}}, \"package\": \"{checksum}\"}}"),
+        ),
+    ] {
+        project.write(file, &text);
+    }
+    format!(
+        "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"1.0.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"{checksum}\"\n\n\
+         [[package]]\nname = \"price\"\nversion = \"1.0.0\"\ndependencies = [\n \"dep\",\n]\n"
+    )
+}
+
+#[test]
+fn dependencies_are_built_once() {
+    let project = Project::priced_rust();
+    let count = project.base().join("count");
+    let lock = with_dependency(&project, &count);
+    project.write("Cargo.lock", &lock);
+    project.write(
+        "src/lib.rs",
+        "pub mod a;\npub mod b;\n#[cfg(test)]\nmod testutil;\n",
+    );
+    project.write("src/testutil.rs", "pub fn two() -> i32 {\n    1 + 1\n}\n");
+    for name in ["a", "b"] {
+        let text = "pub fn f(a: i32) -> i32 {\n    a * dep::three()\n}\n\
+                    #[test]\nfn is_six() {\n    assert_eq!(f(crate::testutil::two()), 6);\n}\n";
+        project.write(&format!("src/{name}.rs"), text);
+    }
+    let triage = chaos_json(&project, &["triage", "."]);
+    let rows = triage["files"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{triage}");
+    assert!(rows.iter().all(|row| row["score"] == 100), "{triage}");
+    assert_eq!(triage["failed"], json!([]), "{triage}");
+    assert_eq!(lines_in(&count), 1, "{triage}");
+
+    // Each file has its own run, which the next audit uses.
+    let audit = chaos_json(&project, &["audit", "src/a.rs"]);
+    assert_eq!(audit["phases_ms"]["building"], 0, "{audit}");
+    assert_eq!(lines_in(&count), 1);
+}
+
+#[test]
+fn without_a_whole_lock_file_nothing_is_reused() {
+    let project = Project::priced_rust();
+    let count = project.base().join("count");
+    let lock = with_dependency(&project, &count);
+    for (round, has_lock) in [(1, false), (2, false), (3, true), (4, true)] {
+        if has_lock {
+            project.write("Cargo.lock", &lock);
+        }
+        let audit = chaos_json(&project, &["audit", "src/lib.rs"]);
+        let notes = audit["notes"].to_string();
+        let expected =
+            "This run is not saved for reuse: Cargo.lock does not say which version of dep";
+        assert_eq!(notes.contains(expected), !has_lock, "{round}: {notes}");
+        assert_eq!(audit["reused"] != 0, round == 4, "{round}: {audit}");
+    }
+    assert_eq!(lines_in(&count), 3);
+}
+
+/// In both orders: the file with the most changes is first.
+#[test]
+fn the_next_file_gets_its_own_program() {
+    let tested = |more: &str| {
+        format!(
+            "pub fn f(a: i32) -> i32 {{\n    a * 3\n}}\n{more}\
+             #[test]\nfn is_six() {{\n    assert_eq!(f(2), 6);\n}}\n"
+        )
+    };
+    let missed = |more: &str| {
+        format!(
+            "pub fn g(a: i32) -> bool {{\n    a > 100\n}}\n{more}\
+             #[test]\nfn is_large() {{\n    assert!(g(200) && !g(3));\n}}\n"
+        )
+    };
+    let more = "pub fn more(a: i32, b: i32) -> i32 {\n    a + b * 7 - a / 2 + 5\n}\n";
+    let mut firsts = vec![];
+    for (a, b) in [(tested(more), missed("")), (tested(""), missed(more))] {
+        let project = Project::priced_rust();
+        project.write("src/lib.rs", "pub mod a;\npub mod b;\n");
+        project.write("src/a.rs", &a);
+        project.write("src/b.rs", &b);
+        let triage = chaos_json(&project, &["triage", "src", "--fresh"]);
+        let rows = triage["files"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{triage}");
+        for row in rows {
+            let file = row["file"].as_str().unwrap();
+            let alone = chaos_json(&project, &["audit", file, "--fresh"]);
+            for key in ["score", "mutants", "survived", "not_reached", "partial"] {
+                assert_eq!(row[key], alone[key], "{key} of {file}");
+            }
+        }
+        assert_ne!(rows[0]["score"], rows[1]["score"], "{triage}");
+        let first = rows.iter().max_by_key(|row| row["mutants"].as_u64());
+        firsts.push(first.unwrap()["file"].clone());
+    }
+    assert_eq!(firsts, ["src/a.rs", "src/b.rs"]);
+}
+
+#[test]
+fn a_stopped_triage_of_rust_files_leaves_nothing() {
+    let project = Project::priced_rust();
+    let marker = project.base().join("runs");
+    project.write("src/lib.rs", "pub mod a;\npub mod b;\n");
+    for name in ["a", "b"] {
+        let text = format!(
+            "pub fn f(a: i32) -> i32 {{\n    a * 3\n}}\n#[test]\nfn is_six() {{\n    \
+             std::fs::write({marker:?}, \"1\").unwrap();\n    \
+             std::thread::sleep(std::time::Duration::from_secs(60));\n    assert_eq!(f(2), 6);\n}}\n"
+        );
+        project.write(&format!("src/{name}.rs"), &text);
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
+    command.args(["triage", "src"]);
+    project.env(&mut command);
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = command.spawn().unwrap();
+    let began = Instant::now();
+    while !marker.exists() {
+        assert!(began.elapsed() < Duration::from_secs(120), "no test ran");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(folders_of_builds(&project), 1);
+    // SAFETY: the pid is that of a child that is still waited for.
+    unsafe { libc::kill(i32::try_from(child.id()).unwrap(), libc::SIGINT) };
+    child.wait().unwrap();
+    assert_eq!(folders_of_builds(&project), 0);
+    assert_eq!(project.sandboxes(), 0);
 }

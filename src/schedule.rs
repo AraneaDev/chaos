@@ -118,6 +118,8 @@ pub struct OfRust {
     pub building: Duration,
     pub first_run: Duration,
     pub changes: Duration,
+    /// Why another audit of the same files can have other packages, as the end of a sentence.
+    pub not_locked: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

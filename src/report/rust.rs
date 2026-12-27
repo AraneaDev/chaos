@@ -78,14 +78,17 @@ impl RustReport {
 
     pub(super) fn lines(&self, out: &mut String) {
         let programs = self.test_programs.len();
-        let _ = writeln!(
-            out,
-            "Ran {} {} in {programs} {}: {}.",
-            self.tests_run,
-            if self.tests_run == 1 { "test" } else { "tests" },
-            if programs == 1 { "program" } else { "programs" },
-            self.test_programs.join(", ")
-        );
+        // Without one all results come from an earlier audit.
+        if programs > 0 {
+            let _ = writeln!(
+                out,
+                "Ran {} {} in {programs} {}: {}.",
+                self.tests_run,
+                if self.tests_run == 1 { "test" } else { "tests" },
+                if programs == 1 { "program" } else { "programs" },
+                self.test_programs.join(", ")
+            );
+        }
         if self.doc_tests > 0 {
             let tests = if self.doc_tests == 1 { "test" } else { "tests" };
             let _ = writeln!(out, "Ran {} doc {tests}.", self.doc_tests);

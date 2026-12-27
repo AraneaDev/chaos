@@ -2,6 +2,7 @@
 //! and what those runs said about the tests.
 
 use super::*;
+use crate::rust::build::is_of_build;
 
 /// The fingerprint of the project, when the file is still the one that was read: else the
 /// mutants are of another file than the one in the fingerprint. The error is why not, as the end
@@ -16,7 +17,7 @@ pub(super) fn fingerprint_of(
         TestRunner::Pytest => fingerprint(project, settings, None)?,
         TestRunner::Node(runner) => fingerprint(project, settings, Some(runner))?,
         TestRunner::PhpUnit(runner) => fingerprint_php(project, settings, runner)?,
-        TestRunner::Cargo(_) => return Err("not yet for Rust".to_string()),
+        TestRunner::Cargo(workspace) => fingerprint_rust(project, workspace, settings)?,
     };
     let changed = || format!("{} changed while Chaos read it", project.file.display());
     let bytes = std::fs::read(&project.file).map_err(|_| changed())?;
@@ -149,10 +150,26 @@ impl Carried {
                 self.outcomes.insert(id, Outcome::NotMeasured { reason });
                 return true;
             }
+            // Of these only what the build of a Rust project says comes here.
+            SavedResult::NotMeasured { reason: text } => {
+                let reason = reason(text);
+                self.outcomes.insert(id, Outcome::NotMeasured { reason });
+                return true;
+            }
             _ => return false,
         };
         self.outcomes.insert(id, outcome);
         self.reused.push((id, earlier.run.clone()));
         true
+    }
+
+    /// The changes among them that an earlier build of a Rust project did not have in it.
+    pub(super) fn not_compiled(&self) -> Vec<LeftOut> {
+        let outcomes = self.outcomes.iter();
+        let not_compiled = outcomes.filter_map(|(&id, outcome)| match outcome {
+            Outcome::NotMeasured { reason } if is_of_build(reason) => Some(LeftOut { id, reason }),
+            _ => None,
+        });
+        not_compiled.collect()
     }
 }

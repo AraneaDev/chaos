@@ -123,17 +123,65 @@ fn the_source_files_of_a_php_project_are_audited() {
     assert_eq!(folder.sources(), ["src/Cart/Total.php", "src/Shop.php"]);
 }
 
-/// Until Chaos audits Rust, its files take no place from the others.
 #[test]
-fn rust_files_change_nothing_for_the_others() {
+fn tests_and_testutil_are_no_candidates() {
+    let folder = Folder::new();
+    let manifest = "[package]\nname = \"a\"\n";
+    for (rel, text) in [
+        ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
+        ("a/Cargo.toml", manifest),
+        (
+            "a/src/lib.rs",
+            "mod cart; mod build; #[cfg(test)] mod testutil; #[cfg(test)] mod tests;",
+        ),
+        ("a/src/cart.rs", "mod total; #[cfg(test)] mod rows;"),
+        ("a/src/cart/total.rs", ""),
+        ("a/src/build.rs", ""),
+        ("a/src/bin/tool.rs", "fn main() {}"),
+        // Only there for the tests, by their `mod` or by their place.
+        ("a/src/testutil.rs", "mod deep;"),
+        ("a/src/testutil/deep.rs", ""),
+        ("a/src/tests.rs", ""),
+        ("a/src/cart/rows.rs", ""),
+        ("a/tests/it.rs", ""),
+        ("a/tests/common/mod.rs", ""),
+        ("a/benches/fast.rs", ""),
+        ("a/examples/show.rs", ""),
+        ("a/build.rs", "fn main() {}"),
+        // Built, and from elsewhere.
+        ("target/CACHEDIR.TAG", ""),
+        ("target/debug/build/x/out/made.rs", ""),
+        ("vendor/dep/Cargo.toml", manifest),
+        ("vendor/dep/.cargo-checksum.json", "{}"),
+        ("vendor/dep/src/lib.rs", ""),
+    ] {
+        folder.write(rel, text);
+    }
+    let expected = [
+        "a/src/bin/tool.rs",
+        "a/src/build.rs",
+        "a/src/cart.rs",
+        "a/src/cart/total.rs",
+        "a/src/lib.rs",
+    ];
+    let (names, notes) = folder.found();
+    assert_eq!(names, expected);
+    let notes = notes.join("\n");
+    assert!(notes.contains("9 files skipped as tests"), "{notes}");
+    assert!(notes.contains("1 file the project leaves out"), "{notes}");
+    repository(&folder.root);
+    assert_eq!(folder.sources(), expected);
+}
+
+/// Python and Rust in one folder.
+#[test]
+fn rust_files_are_audited_beside_the_others() {
     let folder = Folder::new();
     folder.write("pyproject.toml", "");
     folder.write("a.py", "a = 1\n");
-    let before = folder.found();
     folder.write("Cargo.toml", "[package]\nname = \"a\"\n");
     folder.write("src/lib.rs", "pub fn f() {}\n");
-    folder.write("tests/it.rs", "");
-    assert_eq!(folder.found(), before);
+    assert_eq!(folder.sources(), ["a.py", "src/lib.rs"]);
 }
 
 /// A folder that Composer installs in is only one for PHP, outside git and in it.

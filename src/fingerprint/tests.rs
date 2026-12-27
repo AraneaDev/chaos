@@ -1,6 +1,7 @@
 use super::*;
 use crate::mutant::Mutator;
 use crate::runs::{Limit, SavedMutant, VERSION};
+use crate::rust::cargo::{Edition, Features, Toolchain};
 use std::os::unix::fs::symlink;
 
 fn key(number: u32) -> MutantKey {
@@ -82,6 +83,31 @@ fn a_partial_run_gives_only_its_kills() {
     assert_eq!(numbers(&[run("aaaaaa", every_result())]), [1, 2, 3, 7]);
 }
 
+/// Also from a run that stopped early: the build was over then.
+#[test]
+fn what_the_build_says_is_used_again_unless_the_time_was_up() {
+    use crate::rust::build as reasons;
+    for (reason, is_used) in [
+        (reasons::NOT_WITH_OTHERS, true),
+        (reasons::NOT_TRIED, true),
+        (reasons::NO_SWITCH_HERE, true),
+        (reasons::NOT_COMPILED_HERE, true),
+        (reasons::NO_TIME_TO_TRY, false),
+        (crate::schedule::reason::LOST_PROCESS, false),
+        (crate::schedule::reason::TIME_UP, false),
+    ] {
+        let result = SavedResult::NotMeasured {
+            reason: reason.into(),
+        };
+        let mut run = run("aaaaaa", vec![result]);
+        for partial in [false, true] {
+            run.partial = partial;
+            let expected: &[u32] = if is_used { &[1] } else { &[] };
+            assert_eq!(numbers(std::slice::from_ref(&run)), expected, "{reason}");
+        }
+    }
+}
+
 #[test]
 fn the_newest_result_that_may_be_used_counts_and_names_the_run_that_measured_it() {
     let killed = || vec![SavedResult::Killed { test: "t".into() }];
@@ -138,7 +164,17 @@ fn only_variables_of_the_terminal_do_not_count() {
         ("INVOCATION_ID", "4043233c95494d748093e10ddc4fd92a"),
     ];
     assert_eq!(base, of_environment(&terminal));
-    for other in [("PATH", "/usr/bin"), ("PYTHONHASHSEED", "0"), ("TZ", "UTC")] {
+    for other in [
+        ("PATH", "/usr/bin"),
+        ("PYTHONHASHSEED", "0"),
+        ("TZ", "UTC"),
+        ("RUSTFLAGS", "-C opt-level=1"),
+        ("RUSTDOCFLAGS", "--test-threads=1"),
+        ("CARGO_ENCODED_RUSTFLAGS", "--cfg=a"),
+        ("CARGO_PROFILE_DEV_OPT_LEVEL", "1"),
+        ("CARGO_BUILD_TARGET", "x"),
+        ("CARGO_BUILD_RUSTFLAGS", "--cfg=a"),
+    ] {
         let vars = [("PATH", "/bin"), ("HOME", "/h"), other];
         assert_ne!(base, of_environment(&vars), "{other:?}");
     }
@@ -529,4 +565,137 @@ fn what_phpunit_remembers_does_not_count() {
     // Also when it is a folder of the project.
     config("<phpunit cacheDirectory=\"src\"></phpunit>");
     check(&["src/test-results"], &["src/New.php"]);
+}
+
+/// A workspace of two packages, with a toolchain that only has to be there.
+struct RustFolder {
+    folder: Folder,
+    base: PathBuf,
+}
+
+impl RustFolder {
+    fn new() -> RustFolder {
+        let folder = Folder::new();
+        let base = folder.root.parent().unwrap().to_path_buf();
+        let f = RustFolder { folder, base };
+        for file in [
+            "p/Cargo.toml",
+            "p/Cargo.lock",
+            "p/a/Cargo.toml",
+            "p/a/src/lib.rs",
+            "p/b/Cargo.toml",
+            "p/b/src/lib.rs",
+            "bin/cargo",
+            "bin/rustc",
+        ] {
+            f.write(file, "");
+        }
+        f
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        self.folder.write(&format!("../{rel}"), text);
+    }
+
+    fn take_with(&self, verbose: &str, features: &[&str]) -> Result<String, String> {
+        let root = self.folder.root.clone();
+        let project = Project {
+            file: root.join("a/src/lib.rs"),
+            copy_root: root.clone(),
+            root: root.join("a"),
+            python: PathBuf::new(),
+            python_version: (0, 0),
+            pytest_version: (0, 0),
+            plugins: Vec::new(),
+            notes: Vec::new(),
+        };
+        let features: Vec<String> = features.iter().map(|f| f.to_string()).collect();
+        let settings = Settings {
+            features: Features::Named(features),
+            ..Settings::default()
+        };
+        let workspace = Workspace {
+            toolchain: Toolchain {
+                cargo: self.base.join("bin/cargo"),
+                rustc: self.base.join("bin/rustc"),
+                version: (1, 94, 1),
+                verbose: verbose.to_string(),
+                host: "h".to_string(),
+                name: None,
+            },
+            package: "a".to_string(),
+            folder: root.join("a"),
+            edition: Edition::E2021,
+            targets: vec![],
+            chosen: vec![],
+            dependents: vec![],
+            members: vec![root.join("a"), root.join("b")],
+            features: settings.features.clone(),
+            configs_above: vec![],
+            includes_outside: vec![],
+            root,
+        };
+        fingerprint_rust(&project, &workspace, &settings)
+    }
+
+    fn take(&self) -> Result<String, String> {
+        self.take_with("rustc 1.94.1", &[])
+    }
+}
+
+#[test]
+fn what_cargo_builds_with_counts() {
+    let f = RustFolder::new();
+    let first = f.take().unwrap();
+    assert_eq!(f.take().unwrap(), first);
+    assert_ne!(f.take_with("rustc 1.94.2", &[]).unwrap(), first);
+    assert_ne!(f.take_with("rustc 1.94.1", &["x"]).unwrap(), first);
+    let mut last = first;
+    for (file, text) in [
+        ("p/a/src/lib.rs", "// 1"),
+        ("p/b/src/lib.rs", "// 1"),
+        ("p/b/src/deep/new.rs", ""),
+        ("p/Cargo.toml", "# 1"),
+        ("p/b/Cargo.toml", "# 1"),
+        ("p/Cargo.lock", "# 1"),
+        ("p/.cargo/config.toml", "# 1"),
+        ("p/rust-toolchain.toml", "# 1"),
+        // Above the project, and what it includes.
+        (".cargo/config.toml", "include = [\"more.toml\"]"),
+        (".cargo/more.toml", "# 1"),
+        (".cargo/more.toml", "# 2"),
+        ("bin/rustc", "1"),
+        ("bin/cargo", "1"),
+        // Without the mark of cargo it is a folder like another.
+        ("p/a/src/target/mod.rs", ""),
+    ] {
+        f.write(file, text);
+        let now = f.take().unwrap();
+        assert_ne!(now, last, "{file}");
+        last = now;
+    }
+    for file in ["p/target/CACHEDIR.TAG", "p/target/debug/a", "other/a.rs"] {
+        f.write(file, "1");
+        assert_eq!(f.take().unwrap(), last, "{file}");
+    }
+}
+
+#[test]
+fn a_package_that_a_config_file_takes_from_outside_is_not_seen() {
+    let f = RustFolder::new();
+    f.write("out/Cargo.toml", "");
+    for (text, is_seen) in [
+        ("paths = [\"p/b\"]", true),
+        ("paths = [\"p/b\", \"out\"]", false),
+        ("[patch.crates-io]\nb = { path = \"p/b\" }", true),
+        ("[patch.crates-io]\nb = { path = \"p/../out\" }", false),
+        ("[patch.crates-io]\nb = { git = \"https://x\" }", true),
+    ] {
+        f.write(".cargo/config.toml", text);
+        let taken = f.take();
+        assert_eq!(taken.is_ok(), is_seen, "{text}");
+        if let Err(why) = taken {
+            assert!(why.contains("outside the project"), "{why}");
+        }
+    }
 }
