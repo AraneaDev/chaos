@@ -7,7 +7,7 @@ use crate::config::{Settings, UserSettings};
 use crate::host::Off;
 use crate::limits::stop_tree;
 use crate::php;
-use crate::rust::cargo::{self, RUST_OLDEST_TEXT};
+use crate::rust::cargo::{self, RUST_OLDEST_TEXT, RUSTUP_OLDEST_TEXT};
 use crate::sandbox::{Choice, Packages, Rules, cache_folder, own_places};
 use crate::typescript::workspace;
 use std::fs;
@@ -358,9 +358,16 @@ pub enum SetupError {
     #[error("{0} is an example, and no test runs it. Audit the code it shows instead.")]
     Example(String),
     #[error(
-        "Rust was not found: there is no `cargo` on your path or in the folder where rustup puts it, or it has no toolchain. Chaos does not use one from inside the project. Install Rust {RUST_OLDEST_TEXT} or newer from https://rustup.rs, or set `cargo` to its path in your own settings file ({USER_FILE})."
+        "Rust was not found: there is no `cargo` on your path or in the folder where rustup puts it, or it has no toolchain. Chaos does not take a `cargo` that is inside the project. Install Rust {RUST_OLDEST_TEXT} or newer from https://rustup.rs, or set `cargo` to its path in your own settings file ({USER_FILE})."
     )]
     NoCargo,
+    #[error("rustup {found} was found ({}). Chaos needs rustup {RUSTUP_OLDEST_TEXT} or newer, because an older one downloads a toolchain that is missing. Run `rustup self update` first, or update it the way you installed it.", .rustup.display())]
+    OldRustup { rustup: PathBuf, found: String },
+    #[error(
+        "The project sets `path` in rust-toolchain.toml to {}, which runs a program from the project. Chaos only does that when allow_project_commands is true in your own settings file ({USER_FILE}).",
+        .0.display()
+    )]
+    ToolchainNeedsPermission(PathBuf),
     #[error("There is no `rustc` next to {} or on your path. Install Rust {RUST_OLDEST_TEXT} or newer from https://rustup.rs.", .0.display())]
     NoRustc(PathBuf),
     #[error("The Rust that {} uses is not on this machine: {said}. Chaos does not download it. Run `rustup toolchain install` in that folder first.", .folder.display())]
@@ -860,7 +867,14 @@ pub fn open_project_with(
         }
         // A project can have a toolchain of its own, by rust-toolchain.toml or an override, and
         // the check asked for the default one. `rust::cargo::find_workspace` finds the right one.
-        Language::Rust => (PathBuf::new(), Probe::default()),
+        Language::Rust => {
+            if !user.allow_project_commands
+                && let Some(path) = cargo::toolchain_by_path(&location.root)?
+            {
+                return Err(SetupError::ToolchainNeedsPermission(path));
+            }
+            (PathBuf::new(), Probe::default())
+        }
     };
     let mut notes = std::mem::take(&mut location.notes);
     if location.in_git && !nested_repositories_noted(&location, &mut notes) {

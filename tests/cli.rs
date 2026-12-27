@@ -3513,3 +3513,59 @@ fn a_rust_file_is_refused_with_the_reason_that_comes_first() {
     let line = out.lines().rfind(|line| line.starts_with("Rust:")).unwrap();
     assert!(line.contains("cargo test 1."), "{line}");
 }
+
+/// Even `chaos check` would start it.
+#[test]
+fn a_toolchain_of_the_project_needs_permission() {
+    let project = Project::priced();
+    project.write(
+        "crate/Cargo.toml",
+        "[package]\nname = \"a\"\nedition = \"2021\"\n",
+    );
+    project.write("crate/src/lib.rs", "pub fn f() {}\n");
+    let own = project.base().join("repo/own/toolchains/1.99.0");
+    project.write("crate/rust-toolchain", own.to_str().unwrap());
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_rustup.sh");
+    let rustup = project.base().join("rustup");
+    let usual = rustup.join("toolchains/1.94.1");
+    for (folder, names) in [
+        (&rustup, &["rustup", "cargo", "rustc"][..]),
+        (&usual, &["cargo", "rustc"]),
+        (&own, &["cargo", "rustc"]),
+    ] {
+        fs::create_dir_all(folder.join("bin")).unwrap();
+        for name in names {
+            std::os::unix::fs::symlink(&script, folder.join("bin").join(name)).unwrap();
+        }
+    }
+    fs::write(rustup.join("default"), "1.94.1").unwrap();
+    let path = format!("{}:/usr/bin:/bin", rustup.join("bin").display());
+    let chaos = |args: &[&str]| {
+        let mut command = project.chaos(args);
+        // Cargo sets it for these tests, and then the file in the project does not count.
+        command.env("PATH", &path).env_remove("RUSTUP_TOOLCHAIN");
+        let output = command.output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (text(output.stdout), text(output.stderr))
+    };
+    let settings = project.base().join("cfg/chaos/config.toml");
+    let allowed = fs::read_to_string(&settings).unwrap();
+    let refused = allowed.replace("commands = true", "commands = false");
+    assert_ne!(allowed, refused);
+    fs::write(&settings, refused).unwrap();
+    let message = format!(
+        "sets `path` in rust-toolchain.toml to {}, which runs a program from the project",
+        own.display()
+    );
+    let (out, err) = chaos(&["check", "crate"]);
+    assert!(out.contains(&message), "{out}{err}");
+    let (out, err) = chaos(&["audit", "crate/src/lib.rs"]);
+    assert!(err.contains(&message), "{out}{err}");
+    assert!(!own.join("starts").exists(), "it was started");
+
+    fs::write(&settings, allowed).unwrap();
+    let (out, err) = chaos(&["check", "crate"]);
+    assert!(!out.contains(&message), "{out}{err}");
+    assert!(own.join("starts").exists(), "{out}{err}");
+}

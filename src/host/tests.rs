@@ -454,7 +454,9 @@ impl Machine {
     fn rustup(&self, folder: &str, version: &str) -> PathBuf {
         let bin = self.base.join(folder).join("bin");
         fs::create_dir_all(&bin).unwrap();
-        symlink(fixture("fake_rustup.sh"), bin.join("cargo")).unwrap();
+        for name in ["cargo", "rustup"] {
+            symlink(fixture("fake_rustup.sh"), bin.join(name)).unwrap();
+        }
         fs::write(self.base.join(folder).join("default"), version).unwrap();
         fs::create_dir_all(self.base.join(folder).join("toolchains").join(version)).unwrap();
         bin.join("cargo")
@@ -478,8 +480,11 @@ fn rust_is_checked_like_the_others() {
         assert_eq!(found.version.as_deref(), Some(version));
         assert_eq!(found.off.is_none(), on, "{found:?}");
         let starts = fs::read_to_string(machine.base.join("starts")).unwrap();
-        assert!(starts.starts_with("cargo --version|"), "{starts}");
-        assert!(starts.contains("|install=0|"), "{starts}");
+        assert!(starts.contains("cargo --version|"), "{starts}");
+        assert!(
+            starts.lines().all(|line| line.contains("|install=0|")),
+            "{starts}"
+        );
         let text = host.text();
         if on {
             assert!(
@@ -530,8 +535,8 @@ fn cargo_can_be_named_or_found_where_rustup_puts_it_and_rust_can_be_off() {
     let named = machine.rustup("own", "1.100.1");
     let env = Env {
         homes: Homes {
-            cargo: None,
             user: Some(machine.base.join("home")),
+            ..Homes::default()
         },
         ..machine.env()
     };
@@ -567,4 +572,28 @@ fn the_supported_rust_reads_as_its_numbers() {
         RUST_OLDEST_TEXT,
         format!("{}.{}", RUST_OLDEST.0, RUST_OLDEST.1)
     );
+}
+
+#[test]
+fn an_old_rustup_is_named_and_downloads_nothing() {
+    let machine = Machine::new();
+    let cargo = machine.rustup("own", "1.94.1");
+    fs::write(machine.base.join("own/default"), "stable").unwrap();
+    fs::write(machine.base.join("own/rustup-version"), "1.27.1").unwrap();
+    let env = Env {
+        cargo: Some(cargo.clone()),
+        ..machine.env()
+    };
+    let found = check_rust(&user(), &env);
+    assert_eq!(found.off, Some(Off::OldRustup("1.27.1".to_string())));
+    let why = found.why().unwrap();
+    assert!(
+        why.contains(&format!("{} is of rustup 1.27.1", cargo.display())),
+        "{why}"
+    );
+    assert!(
+        why.contains("rustup 1.28 or newer") && why.contains("`rustup self update`"),
+        "{why}"
+    );
+    assert!(!machine.base.join("own/downloads").exists());
 }

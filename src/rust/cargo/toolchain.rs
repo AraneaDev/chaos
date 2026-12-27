@@ -7,6 +7,7 @@ use crate::sandbox::cache_folder;
 use crate::typescript::runner::{can_run, folders_around, stays_outside};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -14,6 +15,12 @@ use std::time::Duration;
 /// The oldest Rust that Chaos runs with, and the same as text for messages.
 pub(crate) const RUST_OLDEST: (u32, u32) = (1, 94);
 pub(crate) const RUST_OLDEST_TEXT: &str = "1.94";
+
+/// The oldest rustup that is started. By its changelog and its source, 1.28.0 never installs a
+/// toolchain because a program of it is started, and from 1.28.1 on `RUSTUP_AUTO_INSTALL=0` keeps it
+/// from that. Up to 1.27.1 nothing does.
+const RUSTUP_OLDEST: (u32, u32) = (1, 28);
+pub(crate) const RUSTUP_OLDEST_TEXT: &str = "1.28";
 
 /// The cargo and rustc of the project, not rustup, which stands in front of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +56,8 @@ pub(super) struct Source {
     /// `cargo` from the user's own settings file.
     pub configured: Option<PathBuf>,
     pub home: Homes,
+    /// Whether `RUSTUP_TOOLCHAIN` is set. It comes before what a project asks for.
+    pub is_chosen: bool,
     /// The cache folder, which the copy is in.
     pub cache: Option<PathBuf>,
 }
@@ -59,14 +68,20 @@ pub(super) struct Source {
 pub struct Homes {
     /// `CARGO_HOME`.
     pub cargo: Option<PathBuf>,
+    /// `RUSTUP_HOME`.
+    pub rustup: Option<PathBuf>,
     pub user: Option<PathBuf>,
 }
 
 impl Homes {
     pub(crate) fn of_this_process() -> Homes {
-        let set = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+        let set = |name: &str| {
+            let folder = std::env::var_os(name).map(PathBuf::from);
+            folder.filter(|folder| folder.is_absolute())
+        };
         Homes {
-            cargo: set.filter(|folder| folder.is_absolute()),
+            cargo: set("CARGO_HOME"),
+            rustup: set("RUSTUP_HOME"),
             user: home_folder().or_else(passwd_home),
         }
     }
@@ -76,6 +91,13 @@ impl Homes {
         let usual = || self.user.as_ref().map(|home| home.join(".cargo"));
         self.cargo.clone().or_else(usual)
     }
+
+    /// Where rustup keeps the toolchains that it installed, under their names.
+    fn of_toolchains(&self) -> Option<PathBuf> {
+        let usual = || self.user.as_ref().map(|home| home.join(".rustup"));
+        let home = self.rustup.clone().or_else(usual)?;
+        home.join("toolchains").canonicalize().ok()
+    }
 }
 
 impl Source {
@@ -84,6 +106,7 @@ impl Source {
             path: std::env::var_os("PATH"),
             configured: load_user_cargo()?,
             home: Homes::of_this_process(),
+            is_chosen: std::env::var_os("RUSTUP_TOOLCHAIN").is_some_and(|name| !name.is_empty()),
             cache: cache_folder().ok(),
         })
     }
@@ -125,14 +148,60 @@ fn not_installed(said: &str) -> Option<&str> {
     Some(line.trim_start_matches("error:").trim())
 }
 
-/// Asks in the folder of the project, because rustup chooses by the folder, and then uses the
-/// toolchain itself, so that the choice holds in the copy too.
-pub(super) fn find_toolchain(
-    project: &Project,
-    source: &Source,
+/// The rustup that `program` is, when it only stands in front of a toolchain.
+fn rustup_behind(program: &Path) -> Option<PathBuf> {
+    let real = program.canonicalize().ok()?;
+    if real.file_name()? == "rustup" {
+        return Some(real);
+    }
+    // Where it made no soft links, there are hard links or copies of it.
+    let rustup = program.with_file_name("rustup");
+    let (one, other) = (fs::metadata(&rustup).ok()?, fs::metadata(&real).ok()?);
+    let is_same = (one.dev(), one.ino()) == (other.dev(), other.ino()) || one.len() == other.len();
+    is_same.then_some(rustup)
+}
+
+/// Refuses a rustup that would download a toolchain, before anything else is asked of it. Gives the
+/// rustup, or `None` when `program` is none.
+pub(crate) fn check_rustup(
+    program: &Path,
     timeout: Duration,
-) -> Result<Toolchain, SetupError> {
-    let inside = folders_around(&project.copy_root, &[".git", MANIFEST]);
+) -> Result<Option<PathBuf>, SetupError> {
+    let Some(rustup) = rustup_behind(program) else {
+        return Ok(None);
+    };
+    // With its version it also tells that of the active rustc, and an old one installs it for that.
+    // It never installs a toolchain that is chosen by its path.
+    let mut command = Command::new(&rustup);
+    command
+        .arg("--version")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .env("RUSTUP_TOOLCHAIN", "/dev/null/none");
+    let answer = ask(&mut command, &rustup, timeout)?;
+    // The version comes first. What fails after it is that toolchain.
+    let said = answer.stdout.trim();
+    let found = said.strip_prefix("rustup ");
+    let found = found.and_then(|rest| rest.split_whitespace().next());
+    let version = found.and_then(|found| Some((found, numbers(found)?)));
+    let Some((found, (major, minor, _))) = version else {
+        let detail = format!("unexpected answer: {said} {}", answer.stderr.trim());
+        return Err(SetupError::InterpreterFailed {
+            program: rustup,
+            detail,
+        });
+    };
+    if (major, minor) < RUSTUP_OLDEST {
+        return Err(SetupError::OldRustup {
+            found: found.to_string(),
+            rustup,
+        });
+    }
+    Ok(Some(rustup))
+}
+
+/// The cargo to start, and the rustc that belongs to it.
+fn programs(project: &Path, source: &Source) -> Result<(PathBuf, PathBuf), SetupError> {
+    let inside = folders_around(project, &[".git", MANIFEST]);
     let path = source.path.as_deref();
     let cargo = match &source.configured {
         Some(cargo) if can_run(cargo) => cargo.clone(),
@@ -151,7 +220,52 @@ pub(super) fn find_toolchain(
     let rustc = beside
         .or_else(|| program_in("rustc", path, &source.home, &inside))
         .ok_or_else(|| SetupError::NoRustc(cargo.clone()))?;
+    Ok((cargo, rustc))
+}
 
+/// The toolchain that a project names by its path in rust-toolchain.toml. That starts a program that
+/// the project chose, so it is asked before any of it is started. One with a name is installed or
+/// linked by the user.
+pub(crate) fn toolchain_by_path(root: &Path) -> Result<Option<PathBuf>, SetupError> {
+    toolchain_by_path_with(root, &Source::of_this_process()?, super::TIMEOUT)
+}
+
+pub(super) fn toolchain_by_path_with(
+    root: &Path,
+    source: &Source,
+    timeout: Duration,
+) -> Result<Option<PathBuf>, SetupError> {
+    if source.is_chosen {
+        return Ok(None);
+    }
+    // `find_toolchain` says what is wrong when there is none.
+    let Ok((_, rustc)) = programs(root, source) else {
+        return Ok(None);
+    };
+    let Some(rustup) = check_rustup(&rustc, timeout)? else {
+        return Ok(None);
+    };
+    // This starts nothing of the toolchain. An override of the user cannot be a path.
+    let mut command = Command::new(&rustup);
+    command
+        .args(["show", "active-toolchain"])
+        .env("RUSTUP_AUTO_INSTALL", "0");
+    let answer = ask_in(root, SMALL_CAP, &mut command, &rustup, timeout)?;
+    let line = answer.stdout.lines().next().unwrap_or("");
+    // Some versions say why it is active behind it.
+    let name = line.rsplit_once(" (").map_or(line, |(name, _)| name);
+    Ok(Some(PathBuf::from(name.trim())).filter(|name| name.is_absolute()))
+}
+
+/// Asks in the folder of the project, because rustup chooses by the folder, and then uses the
+/// toolchain itself, so that the choice holds in the copy too.
+pub(super) fn find_toolchain(
+    project: &Project,
+    source: &Source,
+    timeout: Duration,
+) -> Result<Toolchain, SetupError> {
+    let (cargo, rustc) = programs(&project.copy_root, source)?;
+    check_rustup(&rustc, timeout)?;
     let mut command = Command::new(&rustc);
     command
         .args(["--print", "sysroot"])
@@ -168,7 +282,7 @@ pub(super) fn find_toolchain(
             .filter(|program| can_run(program))
             .unwrap_or(asked)
     };
-    let name = name_for_rustup(&sysroot, &rustc);
+    let name = name_for_rustup(&sysroot, &rustc, &source.home);
     let mut toolchain = Toolchain {
         cargo: own("cargo", cargo),
         rustc: own("rustc", rustc),
@@ -226,16 +340,14 @@ fn no_answer(project: &Project, rustc: &Path, answer: &Answer) -> SetupError {
 }
 
 /// How rustup knows the toolchain at `sysroot`, which `asked` led to. The path is a name too, and
-/// the only one that is known for a toolchain that was linked.
-pub(super) fn name_for_rustup(sysroot: &Path, asked: &Path) -> Option<String> {
-    let folder = sysroot.parent().and_then(Path::file_name);
-    if folder.is_some_and(|folder| folder == "toolchains") {
-        return Some(sysroot.file_name()?.to_str()?.to_string());
+/// the only one that is known for a toolchain that rustup did not install itself.
+pub(super) fn name_for_rustup(sysroot: &Path, asked: &Path, home: &Homes) -> Option<String> {
+    let real = sysroot.canonicalize().ok()?;
+    if real.parent().map(Path::to_path_buf) == home.of_toolchains() {
+        return Some(real.file_name()?.to_str()?.to_string());
     }
-    let real = asked.canonicalize().ok()?;
-    let is_rustup = real.file_name().is_some_and(|name| name == "rustup")
-        || (can_run(&asked.with_file_name("rustup")) && !real.starts_with(sysroot));
-    is_rustup.then(|| sysroot.to_str().map(String::from))?
+    rustup_behind(asked)?;
+    sysroot.to_str().map(String::from)
 }
 
 /// `1.94.1`, `1.101.0-nightly` and `1.95.0-beta.3`.

@@ -4,9 +4,10 @@ use super::real;
 use super::toolchain::{Homes, Source};
 use crate::project::Project;
 use crate::typescript::runner::without_dots;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use toml::Table;
+use toml::{Table, Value};
 
 /// `None` for a file that is not there or cannot be read. Cargo tells about it when it matters.
 pub(super) fn read_toml(file: &Path) -> Option<Table> {
@@ -15,7 +16,8 @@ pub(super) fn read_toml(file: &Path) -> Option<Table> {
     text.parse().ok()
 }
 
-/// The config files that cargo reads when it starts in a folder, the nearest first.
+/// The config files that cargo reads when it starts in a folder, the one that counts most first: the
+/// nearest, then what it includes, then the next. What two of them say about one key is not joined.
 pub(super) struct Configs(Vec<(PathBuf, Table)>);
 
 impl Configs {
@@ -26,11 +28,40 @@ impl Configs {
         {
             files.push(file);
         }
-        let read = files.into_iter().filter_map(|file| {
-            let table = read_toml(&file)?;
-            Some((file, table))
+        let mut configs = Configs(vec![]);
+        let mut seen = BTreeSet::new();
+        for file in files {
+            configs.read(file, &mut seen);
+        }
+        configs
+    }
+
+    /// Reads a file and what it includes. Of those the last one counts most. A file that was read
+    /// before has nothing to add, also when it includes itself, which cargo refuses.
+    fn read(&mut self, file: PathBuf, seen: &mut BTreeSet<PathBuf>) {
+        if !seen.insert(file.clone()) {
+            return;
+        }
+        let Some(table) = read_toml(&file) else {
+            return;
+        };
+        let included = included(&file, &table);
+        self.0.push((file, table));
+        for file in included.into_iter().rev() {
+            self.read(file, seen);
+        }
+    }
+
+    /// See `Workspace::includes_outside`.
+    pub fn includes_outside(&self, top: &Path) -> Vec<(PathBuf, PathBuf)> {
+        let inside = self.0.iter().filter(|(file, _)| file.starts_with(top));
+        let pairs = inside.flat_map(|(file, table)| {
+            let included = included(file, table).into_iter();
+            included.map(|other| (file.clone(), other))
         });
-        Configs(read.collect())
+        pairs
+            .filter(|(_, other)| !other.starts_with(top) && other.is_file())
+            .collect()
     }
 
     /// A text below `[build]`, from the nearest file that has it, with that file.
@@ -40,6 +71,17 @@ impl Configs {
             Some((file.as_path(), value))
         })
     }
+}
+
+/// The files that `include` names, from the folder of the file that has it: a list of paths, or of
+/// tables with a `path`. Cargo itself complains about one that is not there and not `optional`.
+fn included(file: &Path, table: &Table) -> Vec<PathBuf> {
+    let entries = table.get("include").and_then(Value::as_array);
+    let paths = entries.into_iter().flatten().filter_map(|entry| {
+        let path = entry.as_str().or_else(|| entry.get("path")?.as_str())?;
+        Some(without_dots(&file.parent()?.join(path)))
+    });
+    paths.collect()
 }
 
 fn config_in(folder: &Path) -> Option<PathBuf> {
@@ -78,7 +120,7 @@ pub(crate) fn target_folder(project: &Project) -> Option<PathBuf> {
     let cargo_home = Homes::of_this_process().of_cargo();
     let configs = Configs::around(&project.root, cargo_home.as_deref());
     let (file, set) = configs.build("target-dir")?;
-    // Beside the folder `.cargo`.
+    // Beside the folder of the file, which usually is `.cargo`.
     let base = file.parent()?.parent()?;
     let folder = real(&without_dots(&base.join(set)));
     let holds_source = project.root.starts_with(&folder) || project.file.starts_with(&folder);

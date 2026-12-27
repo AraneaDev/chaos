@@ -1,4 +1,4 @@
-use super::toolchain::name_for_rustup;
+use super::toolchain::{name_for_rustup, toolchain_by_path_with};
 use super::*;
 use crate::config::{UserSettings, home_folder};
 use crate::host::HostCheck;
@@ -73,7 +73,9 @@ impl Fixture {
             home: Homes {
                 cargo: Some(self.base.join("cargo-home")),
                 user: home_folder(),
+                rustup: None,
             },
+            is_chosen: false,
             cache: Some(self.base.join("cache")),
         }
     }
@@ -95,6 +97,10 @@ impl Fixture {
         self.stand_in("tools/bin");
         Source {
             path: Some(self.base.join("tools/bin").into_os_string()),
+            home: Homes {
+                rustup: Some(self.base.join("tools")),
+                ..Homes::default()
+            },
             ..Source::default()
         }
     }
@@ -102,7 +108,7 @@ impl Fixture {
     fn stand_in(&self, folder: &str) {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         fs::create_dir_all(self.base.join(folder)).unwrap();
-        for name in ["cargo", "rustc"] {
+        for name in ["cargo", "rustc", "rustup"] {
             let link = self.base.join(folder).join(name);
             symlink(fixtures.join("fake_rustup.sh"), link).unwrap();
         }
@@ -176,7 +182,7 @@ fn the_toolchain_is_that_of_the_project() {
     let starts = fs::read_to_string(f.base.join("tools/starts")).unwrap();
     let folder = f.base.join("repo/a");
     let asked = format!("rustc --print sysroot|{}|install=0|", folder.display());
-    assert!(starts.starts_with(&asked), "{starts}");
+    assert!(starts.contains(&asked), "{starts}");
 
     // What is started elsewhere, such as in the copy, keeps to it.
     let command = found.command(&found.cargo);
@@ -252,6 +258,7 @@ fn cargo_is_found_with_a_short_path_too() {
     let homes = |cargo: Option<&str>| Homes {
         cargo: cargo.map(|folder| f.base.join(folder)),
         user: Some(f.base.join("home")),
+        rustup: None,
     };
     let project = [f.base.join("repo")];
     let find = |path: &Option<OsString>, home: &Homes| {
@@ -302,25 +309,83 @@ fn the_cargo_of_the_settings_comes_first() {
 }
 
 #[test]
-fn a_rust_without_rustup_has_no_name() {
+fn only_what_rustup_installed_is_known_by_its_name() {
     let f = Fixture::new();
-    f.rustup(&["1.94.1"]);
-    fs::rename(f.base.join("tools/toolchains/1.94.1"), f.base.join("usr")).unwrap();
+    let home = f.rustup(&["1.94.1"]).home;
+    let name = |sysroot: &str, asked: &str| {
+        name_for_rustup(&f.base.join(sysroot), &f.base.join(asked), &home)
+    };
+    let path = |folder: &str| Some(f.base.join(folder).to_str().unwrap().to_string());
+    let own = "tools/toolchains/1.94.1";
+    assert_eq!(name(own, "tools/bin/rustc").as_deref(), Some("1.94.1"));
+    // Linked with `rustup toolchain link`, also from a folder with the usual name.
+    for folder in ["usr", "work/toolchains/mine"] {
+        fs::create_dir_all(f.base.join(folder).join("bin")).unwrap();
+        fs::write(f.base.join(folder).join("bin/rustc"), "a program").unwrap();
+        assert_eq!(name(folder, "tools/bin/rustc"), path(folder));
+        // And without rustup there is no name.
+        assert_eq!(name(folder, &format!("{folder}/bin/rustc")), None);
+    }
+}
+
+#[test]
+fn an_old_rustup_is_refused_before_it_downloads_anything() {
+    for (version, is_old) in [
+        ("1.24.3", true),
+        ("1.27.1", true),
+        ("1.28.0", false),
+        ("1.29.3", false),
+    ] {
+        let f = Fixture::new();
+        let source = f.rustup(&["1.94.1"]);
+        f.write("tools/rustup-version", version);
+        f.write("tools/default", "stable");
+        f.write("repo/rust-toolchain", "1.97.0");
+        let message = f.toolchain(&source).unwrap_err();
+        let asked = toolchain_by_path_with(&f.base.join("repo/a"), &source, TIMEOUT);
+        if is_old {
+            for message in [message, asked.unwrap_err().to_string()] {
+                assert!(
+                    message.contains(&format!("rustup {version} was found")),
+                    "{message}"
+                );
+                assert!(message.contains("rustup 1.28 or newer"), "{message}");
+                assert!(message.contains("`rustup self update`"), "{message}");
+            }
+        } else {
+            assert!(message.contains("'1.97.0' is not installed"), "{message}");
+            assert_eq!(asked.unwrap(), None);
+        }
+        assert!(!f.base.join("tools/downloads").exists(), "{version}");
+    }
+}
+
+#[test]
+fn a_toolchain_that_the_project_names_by_its_path_is_found_before_it_runs() {
+    let f = Fixture::new();
+    let source = f.rustup(&["1.94.1"]);
+    let own = f.base.join("repo/toolchains/1.99.0");
+    f.stand_in("repo/toolchains/1.99.0/bin");
+    let asked =
+        |source: &Source| toolchain_by_path_with(&f.base.join("repo/a"), source, TIMEOUT).unwrap();
+    assert_eq!(asked(&source), None, "the default one");
+    f.write("repo/rust-toolchain", "1.94.1");
+    assert_eq!(asked(&source), None, "one that has a name");
+    f.write("repo/rust-toolchain", own.to_str().unwrap());
+    assert_eq!(asked(&source), Some(own.clone()));
+    assert!(!own.join("starts").exists());
+    let chosen = Source {
+        is_chosen: true,
+        ..source.clone()
+    };
+    assert_eq!(asked(&chosen), None, "the user has chosen another one");
+    // With permission it is used.
+    let found = f.toolchain(&source).unwrap();
     assert_eq!(
-        name_for_rustup(&f.base.join("usr"), &f.base.join("usr/bin/rustc")),
-        None
+        (found.version, found.rustc),
+        ((1, 99, 0), own.join("bin/rustc"))
     );
-    // One that was linked with `rustup toolchain link` is known by its path.
-    symlink(
-        f.base.join("usr/bin/rustc"),
-        f.base.join("tools/bin/rustup"),
-    )
-    .unwrap();
-    let linked = name_for_rustup(&f.base.join("usr"), &f.base.join("tools/bin/rustc"));
-    assert_eq!(
-        linked,
-        Some(f.base.join("usr").to_str().unwrap().to_string())
-    );
+    assert_eq!(found.name.as_deref(), own.to_str());
 }
 
 #[test]
@@ -579,7 +644,7 @@ fn config_above_the_project_counts() {
     let of_cargo = Source {
         home: Homes {
             cargo: Some(f.base.join(".cargo")),
-            user: home_folder(),
+            ..Homes::default()
         },
         ..away
     };
@@ -686,4 +751,118 @@ fn a_package_outside_git_comes_with_its_workspace() {
     );
     let alone = f.base.join("repo/alone");
     assert_eq!(open("repo/alone/src/lib.rs", "repo").copy_root, alone);
+}
+
+#[test]
+fn dependents_are_found_through_a_package_outside_the_workspace() {
+    let f = Fixture::new();
+    f.write(
+        "repo/Cargo.toml",
+        "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nexclude = [\"x\", \"y\"]\n",
+    );
+    f.package("repo/b", "[dependencies]\nx = { path = \"../x\" }\n");
+    f.package("repo/x", "[dependencies]\na = { path = \"../a\" }\n");
+    // Its tests are not run, so what only they need leads nowhere.
+    f.package("repo/c", "[dependencies]\ny = { path = \"../y\" }\n");
+    f.package("repo/y", "[dev-dependencies]\na = { path = \"../a\" }\n");
+    assert_eq!(f.find_in("repo/a").unwrap().dependents, ["b"]);
+}
+
+#[test]
+fn a_program_that_two_entries_pick_runs_once() {
+    let f = Fixture::empty();
+    f.package("repo", "[lib]\ntest = false\n");
+    for entries in [["src/lib.rs", "."], [".", "src/lib.rs"]] {
+        let settings = Settings {
+            tests: Some(entries.map(String::from).to_vec()),
+            ..Settings::default()
+        };
+        let found = f.find(&f.project("repo", "src/lib.rs"), &settings).unwrap();
+        let shown: Vec<_> = found.chosen.iter().map(|t| (t.test, t.doctest)).collect();
+        assert_eq!(shown, [(true, true)], "{entries:?}");
+    }
+}
+
+#[test]
+fn included_config_files_count() {
+    let wrapper = "[build]\nrustc-workspace-wrapper = \"wrap\"\n";
+    let refused = |config: &str, other: &str| {
+        let f = Fixture::new();
+        f.write("repo/.cargo/config.toml", config);
+        f.write("repo/.cargo/more.toml", other);
+        f.write("shared/wrap.toml", wrapper);
+        f.write(
+            "shared/off.toml",
+            "[build]\nrustc-workspace-wrapper = \"\"\n",
+        );
+        f.find_in("repo/a").err()
+    };
+    // Every form, and through another file.
+    for (config, other) in [
+        ("include = [\"more.toml\"]\n", wrapper),
+        ("include = [{ path = \"more.toml\" }]\n", wrapper),
+        (
+            "include = [{ path = \"gone.toml\", optional = true }, { path = \"more.toml\", optional = true }]\n",
+            wrapper,
+        ),
+        ("include = [\"../../shared/wrap.toml\"]\n", ""),
+        (
+            "include = [\"more.toml\"]\n",
+            "include = [\"../../shared/wrap.toml\"]\n",
+        ),
+        // The last one wins.
+        (
+            "include = [\"../../shared/off.toml\", \"more.toml\"]\n",
+            wrapper,
+        ),
+    ] {
+        let message = refused(config, other).expect(config);
+        assert!(
+            message.contains("`rustc-workspace-wrapper` to `wrap`"),
+            "{message}"
+        );
+        assert!(
+            message.contains("more.toml") || message.contains("shared/wrap.toml"),
+            "{message}"
+        );
+    }
+    let off = "include = [\"more.toml\", \"../../shared/off.toml\"]\n";
+    assert_eq!(refused(off, wrapper), None);
+    let own = "include = [\"more.toml\"]\n[build]\nrustc-workspace-wrapper = \"\"\n";
+    assert_eq!(refused(own, wrapper), None);
+    // Cargo refuses a circle. It must not keep us busy.
+    let circle = refused(
+        "include = [\"more.toml\"]\n",
+        "include = [\"config.toml\"]\n",
+    );
+    assert!(circle.unwrap().contains("Cargo cannot read the project"));
+}
+
+#[test]
+fn the_folder_of_the_build_can_be_in_an_included_config() {
+    let f = Fixture::new();
+    f.write(
+        "repo/.cargo/config.toml",
+        "include = [\"../conf/build.toml\"]\n",
+    );
+    f.write("repo/conf/build.toml", "[build]\ntarget-dir = \"out\"\n");
+    let project = f.project("repo/a", "src/lib.rs");
+    assert_eq!(target_folder(&project), Some(f.base.join("repo/out")));
+}
+
+#[test]
+fn an_included_config_outside_of_the_copy_is_told() {
+    let f = Fixture::new();
+    let near = f.write(
+        "repo/.cargo/near.toml",
+        "include = [\"../../shared/far.toml\"]\n",
+    );
+    f.write(
+        "repo/.cargo/config.toml",
+        "include = [\"near.toml\", { path = \"../../gone.toml\", optional = true }]\n",
+    );
+    let far = f.write("shared/far.toml", "");
+    // One above is given to cargo from where it is.
+    f.write(".cargo/config.toml", "include = [\"../shared/far.toml\"]\n");
+    assert_eq!(f.find_in("repo/a").unwrap().includes_outside, [(near, far)]);
 }

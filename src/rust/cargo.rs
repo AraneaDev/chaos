@@ -10,7 +10,13 @@
 //!   folder it is started in, and `RUSTUP_TOOLCHAIN` before both.
 //! - With `RUSTUP_AUTO_INSTALL=0` it ends with an error when that toolchain is not installed, and
 //!   downloads nothing.
+//!   An older rustup does not know that variable, see `check_rustup`.
 //! - `RUSTUP_TOOLCHAIN` can also be the path of a toolchain, for one that was linked.
+//! - `rustup show active-toolchain` starts nothing of the toolchain, and names one that comes from
+//!   `path` in rust-toolchain.toml by that path.
+//! - `cargo metadata --no-deps` starts none of the programs that a config can set: not `rustc`,
+//!   `rustc-wrapper`, `rustc-workspace-wrapper`, `rustdoc` or a credential provider, not one from
+//!   `[env]`, and an alias called `metadata` is passed over. A build does start them.
 //!
 //! The copy that is built lies elsewhere, so neither rustup nor cargo would find there what belongs
 //! to the folder of the project. That is why all of it is looked up here.
@@ -31,7 +37,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use toml::{Table, Value};
 pub use toolchain::{Homes, Toolchain};
-pub(crate) use toolchain::{RUST_OLDEST, RUST_OLDEST_TEXT, cargo_in, has_no_toolchain};
+pub(crate) use toolchain::{
+    RUST_OLDEST, RUST_OLDEST_TEXT, RUSTUP_OLDEST_TEXT, cargo_in, check_rustup, has_no_toolchain,
+    toolchain_by_path,
+};
 use toolchain::{Source, find_toolchain};
 
 /// What `cargo metadata` can answer at most. A workspace of hundreds of packages has megabytes.
@@ -90,6 +99,9 @@ pub struct Workspace {
     /// them from the copy, so they are given to it with `--config`. There the last one wins, and all
     /// win over the files that cargo finds, so one inside the copy has to follow them.
     pub configs_above: Vec<PathBuf>,
+    /// Config files in the copy with a file from outside it that they include. A relative path leads
+    /// nowhere from the copy, and then cargo stops, so the one in the copy has to name the full path.
+    pub includes_outside: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Which features are on, from `features` in chaos.toml.
@@ -139,7 +151,7 @@ fn find_workspace_with(
     };
     let edition = own.edition()?;
     own.refuse_if_never_tested(project)?;
-    check_copied(project, settings, &toolchain, &read, timeout)?;
+    let others = check_copied(project, settings, &toolchain, &read, timeout)?;
     let targets = own.targets();
     Ok(Workspace {
         chosen: chosen(project, settings, &read, &targets)?,
@@ -147,10 +159,11 @@ fn find_workspace_with(
         edition,
         package: own.name.clone(),
         folder: own.folder(),
-        dependents: read.dependents(own),
+        dependents: read.dependents(own, &others),
         members: read.packages.iter().map(Package::folder).collect(),
         features: settings.features.clone(),
         configs_above: configs_above(project, source),
+        includes_outside: Configs::around(&project.root, None).includes_outside(&project.copy_root),
         root: read.workspace_root,
         toolchain,
     })
@@ -270,13 +283,15 @@ impl Metadata {
         packages.find(|package| real(&package.folder()) == folder)
     }
 
-    fn dependents(&self, own: &Package) -> Vec<String> {
+    /// `others` are packages outside the workspace that lead back into it.
+    fn dependents(&self, own: &Package, others: &[Package]) -> Vec<String> {
         let mut reached = BTreeSet::from([own.folder()]);
         loop {
             let before = reached.len();
-            for package in &self.packages {
-                let mut paths = package.dependencies.iter().filter_map(|d| d.path.as_ref());
-                if paths.any(|path| reached.contains(path)) {
+            let members = self.packages.iter().map(|package| (package, true));
+            for (package, is_member) in members.chain(others.iter().map(|other| (other, false))) {
+                let mut needs = package.needs(is_member).into_iter();
+                if needs.any(|(_, folder)| reached.contains(&folder)) {
                     reached.insert(package.folder());
                 }
             }
@@ -411,8 +426,14 @@ fn chosen(
             });
         };
         for target in picked {
-            if !chosen.contains(&target) {
-                chosen.push(target);
+            let known = chosen.iter_mut().find(|known| {
+                (&known.package, known.kind, &known.name)
+                    == (&target.package, target.kind, &target.name)
+            });
+            match known {
+                // Named by one entry, and only in the folder of another.
+                Some(known) => known.test |= target.test,
+                None => chosen.push(target),
             }
         }
     }
@@ -420,14 +441,14 @@ fn chosen(
 }
 
 /// Whether everything that cargo reads for the build is in the copy: the whole workspace, and the
-/// packages from other folders.
+/// packages from other folders. Gives those of them that are not of the workspace.
 fn check_copied(
     project: &Project,
     settings: &Settings,
     toolchain: &Toolchain,
     read: &Metadata,
     timeout: Duration,
-) -> Result<(), SetupError> {
+) -> Result<Vec<Package>, SetupError> {
     let top = real(&project.copy_root);
     let is_inside = |folder: &Path| {
         let written = folder.starts_with(&top) || folder.starts_with(&project.copy_root);
@@ -449,6 +470,7 @@ fn check_copied(
         waiting.push((read.workspace_root.clone(), package.folder()));
         waiting.extend(package.needs(true));
     }
+    let mut others = vec![];
     let mut seen = BTreeSet::new();
     while let Some((needed_by, folder)) = waiting.pop() {
         if !seen.insert(folder.clone()) {
@@ -475,12 +497,14 @@ fn check_copied(
         }
         // What cargo cannot read alone shows in the build, with cargo's own words.
         if let Ok(there) = metadata(toolchain, &folder, timeout)
-            && let Some(package) = there.package_in(&folder)
+            && let Some(at) = there.packages.iter().position(|p| p.folder() == folder)
         {
-            waiting.extend(package.needs(false));
+            let package = there.packages.into_iter().nth(at);
+            waiting.extend(package.iter().flat_map(|package| package.needs(false)));
+            others.extend(package);
         }
     }
-    Ok(())
+    Ok(others)
 }
 
 impl Package {

@@ -15,7 +15,8 @@ use crate::project::{
     open_project,
 };
 use crate::rust::cargo::{
-    Homes, RUST_OLDEST, RUST_OLDEST_TEXT, cargo_in, check_folder, has_no_toolchain,
+    Homes, RUST_OLDEST, RUST_OLDEST_TEXT, RUSTUP_OLDEST_TEXT, cargo_in, check_folder, check_rustup,
+    has_no_toolchain,
 };
 use crate::typescript::runner::{
     OLDEST_NODE, OLDEST_NODE_TEXT, can_run, find_runner, node_on_path,
@@ -61,6 +62,8 @@ pub enum Off {
         found: String,
         needs: &'static str,
     },
+    /// Cargo is of a rustup, by its version, that downloads a toolchain when it is asked something.
+    OldRustup(String),
     /// The interpreter gave no answer that has a version in it.
     Unreadable(String),
 }
@@ -169,12 +172,16 @@ fn check_rust(user: &UserSettings, env: &Env) -> LanguageCheck {
     let (version, problem) = match &program {
         None => (None, Some(Off::Missing)),
         Some(cargo) if !can_run(cargo) => (None, Some(Off::Missing)),
-        Some(cargo) => {
-            let mut command = Command::new(cargo);
-            // Rustup would download a toolchain that is missing.
-            command.arg("--version").env("RUSTUP_AUTO_INSTALL", "0");
-            ask_version(&mut command, cargo, env.timeout, "cargo ", rust_needs)
-        }
+        Some(cargo) => match check_rustup(cargo, env.timeout) {
+            Ok(_) => {
+                let mut command = Command::new(cargo);
+                // Rustup would download a toolchain that is missing.
+                command.arg("--version").env("RUSTUP_AUTO_INSTALL", "0");
+                ask_version(&mut command, cargo, env.timeout, "cargo ", rust_needs)
+            }
+            Err(SetupError::OldRustup { found, .. }) => (None, Some(Off::OldRustup(found))),
+            Err(error) => (None, Some(Off::Unreadable(error.to_string()))),
+        },
     };
     if let Some(Off::Unreadable(said)) = &problem
         && has_no_toolchain(said)
@@ -389,6 +396,10 @@ impl Off {
                 "{} is of Rust {found}, and Chaos supports Rust {RUST_OLDEST_TEXT} and newer. Run `rustup update`, or set `cargo` to the path of a newer one in your own settings file ({file}). A project with a toolchain of its own (by rust-toolchain.toml or `rustup override`) is still audited with that one. {LOOKS_AGAIN}",
                 shown(program)
             ),
+            (Off::OldRustup(found), _) => format!(
+                "{} is of rustup {found}. Chaos needs rustup {RUSTUP_OLDEST_TEXT} or newer, because an older one downloads a toolchain that is missing. Run `rustup self update`, or update it the way you installed it. {LOOKS_AGAIN}",
+                shown(program)
+            ),
             (Off::Unreadable(detail), Language::Rust) => format!(
                 "`{} --version` gave no version that Chaos can read ({detail}). Chaos supports Rust {RUST_OLDEST_TEXT} and newer, on your path or as `cargo` in your own settings file ({file}). {LOOKS_AGAIN}",
                 shown(program)
@@ -437,7 +448,7 @@ impl Off {
         match self {
             Off::Setting => "setting",
             Off::Missing => "missing",
-            Off::TooOld { .. } => "too_old",
+            Off::TooOld { .. } | Off::OldRustup(_) => "too_old",
             Off::TooNew { .. } => "too_new",
             Off::Unreadable(_) => "unreadable",
         }
