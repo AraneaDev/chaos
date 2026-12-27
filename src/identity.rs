@@ -5,7 +5,7 @@ use crate::audit::AuditError;
 use crate::mutant::{Mutant, Mutator, Place, Span};
 use crate::project::{Language, SetupError};
 use crate::stack::on_stack;
-use crate::{php, python, typescript};
+use crate::{php, python, rust, typescript};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
@@ -66,6 +66,18 @@ pub fn keys(
             ))
         }),
     };
+    keys?.ok_or_else(|| AuditError::Internal("the file cannot be read again".to_string()))
+}
+
+/// As `keys`, for a Rust file. It is a function of its own until `Language` has Rust, and is the
+/// arm of `keys` for that.
+#[cfg_attr(not(test), expect(dead_code, reason = "no audit of Rust calls it yet"))]
+pub(crate) fn rust_keys(source: &str, mutants: &[Mutant]) -> Result<Vec<MutantKey>, AuditError> {
+    let keys = on_stack(rust::parse::STACK_BYTES, || {
+        let mut code = rust::statements::read(source)?;
+        let pieces_of = &rust::statements::pieces_of;
+        Some(keys_in(source, &mut code, mutants, pieces_of))
+    });
     keys?.ok_or_else(|| AuditError::Internal("the file cannot be read again".to_string()))
 }
 
