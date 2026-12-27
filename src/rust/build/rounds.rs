@@ -4,9 +4,11 @@
 //! suspicion: the compiler often points at one change for the error of another. After that they
 //! come back in groups, all functions in the same round, since an error in a body stays in its
 //! function. A group that does not build is split, until one change is left. That one is tried with
-//! all others of its function out. Only when it fails there it does not compile: an error with
-//! others in can come from them, also when it does not name them.
+//! all others of its function out. Only when it fails there it can be one that does not compile: an
+//! error with others in can come from them, also when it does not name them. When the error can be of
+//! the switch, the edit is made without one at the end. See `edits`.
 
+use super::edits::{failed, is_of_new_code};
 use super::errors::{Blame, Fault, blame, function_of, holds};
 use super::names::{ConstNames, Needed};
 use super::proof::proven;
@@ -25,6 +27,8 @@ const EXACT_ROUNDS: usize = 5;
 pub(super) enum Next {
     /// Once more, with what `without` gives now.
     Build,
+    /// The source without a switch, with edits of those that `unsure` gives.
+    Edit,
     /// The last build is the one to use.
     Done,
     /// It also fails without any change.
@@ -48,6 +52,8 @@ enum Stage {
     Empty,
     /// What was taken out comes back.
     Trying,
+    /// Edits are made without a switch.
+    Editing,
     /// The last build, of all that was found good.
     Closing,
     /// That did not build, so it is the one of before that did.
@@ -58,8 +64,8 @@ enum Stage {
 #[derive(Debug, Default)]
 pub(super) struct Known {
     pub names: ConstNames,
-    /// The changes that are written as an expression of their own.
-    pub expressions: BTreeSet<u32>,
+    /// Those of `edits::replaceable`.
+    pub replaceable: BTreeSet<u32>,
     /// Those of `proof::closed`.
     pub closed: BTreeSet<u32>,
 }
@@ -86,6 +92,8 @@ pub(super) struct Search {
     one_by_one: bool,
     splits: usize,
     reasons: BTreeMap<u32, &'static str>,
+    /// The switch does not compile, and nothing is known of the edit.
+    unsure: BTreeSet<u32>,
     /// What the last build that worked was without.
     worked: Option<Without>,
 }
@@ -170,12 +178,17 @@ impl Search {
             one_by_one: false,
             splits: 0,
             reasons: BTreeMap::new(),
+            unsure: BTreeSet::new(),
             worked: None,
         }
     }
 
     pub fn rounds(&self) -> usize {
         self.rounds
+    }
+
+    pub fn unsure(&self) -> &BTreeSet<u32> {
+        &self.unsure
     }
 
     /// `None` for one that `instrument` has a reason for, or that can stay.
@@ -229,7 +242,8 @@ impl Search {
     ) -> Next {
         self.rounds += 1;
         let built = self.without();
-        if faults.is_none() {
+        let has_edited = self.stage == Stage::Editing;
+        if faults.is_none() && !has_edited {
             self.worked = Some(built.clone());
         }
         match (self.stage, faults) {
@@ -244,6 +258,7 @@ impl Search {
             (Stage::Suspecting | Stage::Empty, None) => self.begin_to_try(),
             (Stage::Trying, None) => self.has_built(),
             (Stage::Trying, Some(faults)) => self.has_failed(faults, written),
+            (Stage::Editing, _) => self.has_edited(faults, written),
             (Stage::Closing, Some(_)) => {
                 self.stage = Stage::GoingBack;
                 for id in self.without().mutants {
@@ -255,13 +270,19 @@ impl Search {
             (Stage::Empty | Stage::GoingBack, Some(_)) => return Next::Unexplained,
         }
         // One that fails, the one that closes, and the one to go back to.
-        if has_time && self.rounds + 3 <= self.most && self.put_back() {
-            return Next::Build;
+        if has_time && self.rounds + 3 <= self.most {
+            if self.put_back() {
+                return Next::Build;
+            }
+            if !self.unsure.is_empty() {
+                self.stage = Stage::Editing;
+                return Next::Edit;
+            }
         }
         self.close();
         let rest = self.without();
         let is_same = rest.mutants == built.mutants && rest.keep_const == built.keep_const;
-        if faults.is_none() && is_same {
+        if faults.is_none() && is_same && !has_edited {
             Next::Done
         } else {
             Next::Build
@@ -546,15 +567,17 @@ impl Search {
             None
         };
         if let Some(id) = alone.or(one) {
-            let is_of_switch = || faults.iter().any(|fault| fault.is_of_switch(id, pieces));
             // The other one is of another function.
             let has_other = in_new_code.iter().any(|other| *other != id);
             let reason = if tried.builds_alone || has_other {
                 NOT_WITH_OTHERS
-            } else if self.known.expressions.contains(&id) && is_of_switch() {
-                NO_SWITCH_HERE
-            } else {
+            } else if is_of_new_code(faults, id, pieces) {
                 DOES_NOT_COMPILE
+            } else {
+                if self.known.replaceable.contains(&id) {
+                    self.unsure.insert(id);
+                }
+                NO_SWITCH_HERE
             };
             self.reasons.insert(id, reason);
             return;
@@ -586,6 +609,22 @@ impl Search {
         } else {
             self.splits += 1;
             group.waiting.extend(Part::of(tried).halves(self.splits));
+        }
+    }
+
+    /// An error in one function can hide those of another, so the others are made once more.
+    fn has_edited(&mut self, faults: Option<&BTreeSet<Fault>>, made: &Instrumented) {
+        let Some(faults) = faults else {
+            self.unsure.retain(|id| !made.switched.contains(id));
+            return;
+        };
+        let failed = failed(faults, made);
+        if failed.is_empty() {
+            self.unsure.clear();
+        }
+        for id in failed {
+            self.unsure.remove(&id);
+            self.reasons.insert(id, DOES_NOT_COMPILE);
         }
     }
 
@@ -687,6 +726,7 @@ mod tests {
             assert!(search.rounds() <= most);
             match next {
                 Next::Build => {}
+                Next::Edit => panic!("no change is known to be replaceable"),
                 Next::Unexplained => panic!("unexplained"),
                 Next::Done => {
                     // What is used is what was built last, and all else has a reason.
@@ -699,8 +739,9 @@ mod tests {
         }
     }
 
-    fn all_invalid(ids: &[u32]) -> BTreeMap<u32, &'static str> {
-        ids.iter().map(|id| (*id, DOES_NOT_COMPILE)).collect()
+    /// The errors here are of borrows.
+    fn all_out(ids: &[u32]) -> BTreeMap<u32, &'static str> {
+        ids.iter().map(|id| (*id, NO_SWITCH_HERE)).collect()
     }
 
     #[test]
@@ -711,14 +752,14 @@ mod tests {
                 has_one.then(|| error(0, None)).into_iter().collect()
             };
             let (out, _) = search(&[(1..=8).collect()], MOST_ROUNDS, errors);
-            assert_eq!(out, all_invalid(&bad));
+            assert_eq!(out, all_out(&bad));
         }
         let errors = |is_in: &BTreeSet<u32>| {
             let bad = is_in.contains(&470);
             bad.then(|| error(0, None)).into_iter().collect()
         };
         let (out, rounds) = search(&[(1..=600).collect()], MOST_ROUNDS, errors);
-        assert_eq!(out, all_invalid(&[470]));
+        assert_eq!(out, all_out(&[470]));
         // Ten halvings, most with a build of each half.
         assert!(rounds <= 24, "{rounds}");
     }
@@ -744,7 +785,7 @@ mod tests {
             bad.then(|| error(0, at)).into_iter().collect()
         };
         let (out, _) = search(&[vec![1, 2, 3]], MOST_ROUNDS, errors);
-        assert_eq!(out, all_invalid(&[2]));
+        assert_eq!(out, all_out(&[2]));
     }
 
     #[test]
@@ -766,7 +807,7 @@ mod tests {
             bad.then_some(far).into_iter().collect()
         };
         let (out, _) = search(&functions, MOST_ROUNDS, errors);
-        assert_eq!(out, all_invalid(&[4]));
+        assert_eq!(out, all_out(&[4]));
     }
 
     #[test]
@@ -787,7 +828,7 @@ mod tests {
         let (out, _) = search(&[(1..=600).collect()], 24, errors);
         assert!(out.len() < 100, "{}", out.len());
         let (out, _) = search(&[(1..=600).collect()], 60, errors);
-        assert_eq!(out, all_invalid(&bad));
+        assert_eq!(out, all_out(&bad));
     }
 
     #[test]
@@ -831,7 +872,7 @@ mod tests {
             bad.then_some(fault).into_iter().collect()
         };
         let (out, rounds) = search(&[(1..=5).collect(), vec![6]], MOST_ROUNDS, errors);
-        assert_eq!(out, all_invalid(&[5]));
+        assert_eq!(out, all_out(&[5]));
         // Six until the first build that works, and six to find it.
         assert!(rounds <= 12, "{rounds}");
     }
@@ -851,7 +892,7 @@ mod tests {
             }
         };
         let (out, _) = search(&functions, MOST_ROUNDS, errors);
-        assert_eq!(out, all_invalid(&[4]));
+        assert_eq!(out, all_out(&[4]));
     }
 
     #[test]

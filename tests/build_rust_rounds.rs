@@ -5,9 +5,11 @@
 mod common;
 
 use chaos::config::Settings;
+use chaos::mutant::Place;
 use chaos::rust::build::{Built, DOES_NOT_COMPILE, NO_SWITCH_HERE, NOT_TRIED, NOT_WITH_OTHERS};
 use common::{Opened, Repo, manifest, run};
 use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
 
 fn left_out(built: &Built) -> Vec<(u32, &'static str)> {
     let left_out = built.left_out.iter();
@@ -30,10 +32,59 @@ impl Out {
 }
 
 /// Builds a library with these changes, or with all. Checks that it still passes its tests, and
-/// that each reason is true of the change alone: one that does not compile fails there too, and one
-/// that only fails with others builds.
+/// that each reason is true of the change alone: one that does not compile fails there too, also when
+/// the edit is made by hand, one without a switch builds by hand, and one that only fails with
+/// others builds.
 async fn built_with(source: &str, changes: &[(&str, &str)]) -> Out {
-    built_in(&Repo::package(&[("src/lib.rs", source)]), changes).await
+    let out = built_in(&Repo::package(&[("src/lib.rs", source)]), changes).await;
+    for (id, &reason) in &out.reasons {
+        if [DOES_NOT_COMPILE, NO_SWITCH_HERE].contains(&reason) {
+            let compiles = compiles_by_hand(&out.opened, *id);
+            assert_eq!(compiles, reason == NO_SWITCH_HERE, "{id}: {reason}");
+        }
+    }
+    out
+}
+
+/// Makes the change as somebody would write it, without a switch, and compiles the file.
+fn compiles_by_hand(opened: &Opened, id: u32) -> bool {
+    let mut all = opened.found.mutants.iter();
+    let m = all.find(|m| m.id == id).unwrap();
+    let source = &opened.source;
+    let (end, code) = match m.place {
+        Place::Expression => (m.span.end, format!("({})", m.code())),
+        Place::FunctionBody { .. } => (m.span.end, format!("{{ {} }}", m.code())),
+        // The arms here end with their line.
+        Place::MatchCase { .. } => {
+            let line = source[m.span.end..].find('\n').unwrap();
+            (m.span.end + line, String::new())
+        }
+        _ => (m.span.end, m.code().to_string()),
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("lib.rs");
+    let edited = format!("{}{code}{}", &source[..m.span.start], &source[end..]);
+    std::fs::write(&file, &edited).unwrap();
+    let mut rustc = Command::new("rustc");
+    rustc.args(["--edition=2021", "--crate-type=lib", "--emit=metadata"]);
+    let ran = rustc
+        .arg("--out-dir")
+        .arg(folder.path())
+        .arg(&file)
+        .output();
+    ran.unwrap().status.success()
+}
+
+/// Builds with these changes, which all compile by hand and not as a switch.
+async fn only_a_switch_fails(source: &str, changes: &[(&str, &str)]) {
+    let out = built_with(source, changes).await;
+    let reasons = changes.iter().map(|(original, new)| {
+        let id = out.opened.id(original, new);
+        assert!(compiles_by_hand(&out.opened, id), "{original} to {new}");
+        (original, new, out.reasons.get(&id).copied())
+    });
+    let expected = changes.iter().map(|(a, b)| (a, b, Some(NO_SWITCH_HERE)));
+    assert_eq!(reasons.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
 }
 
 /// As `built_with`, for the library of a project.
@@ -112,7 +163,8 @@ fn adds() { assert_eq!(sum(N(1), N(2)), \"3\"); }
 ";
     let (opened, out, rounds) = taken_out(source, &[("a + b", "a - b")]).await;
     assert_eq!(out, [opened.id("a + b", "a - b")]);
-    assert_eq!(rounds, 4);
+    // One more than above, for the edit without a switch.
+    assert_eq!(rounds, 5);
 }
 
 #[tokio::test]
@@ -157,6 +209,10 @@ fn makes_one() {
 }
 ";
     let (opened, out, rounds) = taken_out(source, &[]).await;
+    assert!(compiles_by_hand(
+        &opened,
+        opened.id("V::Map(map)", "never matches")
+    ));
     let shown: Vec<_> = (out.iter())
         .map(|id| opened.found.mutants.iter().find(|m| m.id == *id).unwrap())
         .map(|m| (m.original.as_str(), m.replacement.as_str()))
@@ -312,10 +368,16 @@ fn t() {
 }
 ";
     let out = built_with(source, &[]).await;
-    let mut reasons = out.reasons.values();
-    assert!(reasons.all(|reason| *reason == DOES_NOT_COMPILE));
+    // An empty iterator is another type than the one behind the `impl`, and fine by hand.
+    let empty = out
+        .opened
+        .id("{ [N(a)].into_iter() }", "{ ::core::iter::empty }");
+    assert_eq!(out.reasons.get(&empty), Some(&NO_SWITCH_HERE));
+    let mut reasons = out.reasons.iter().filter(|(id, _)| **id != empty);
+    assert!(reasons.all(|(_, reason)| *reason == DOES_NOT_COMPILE));
     assert!(out.reasons.len() > 5, "{}", out.reasons.len());
-    assert!(out.rounds <= 6, "{}", out.rounds);
+    // The last but one is for the edit without a switch.
+    assert!(out.rounds <= 7, "{}", out.rounds);
 }
 
 /// Puts the body of a function, or of each function of an `impl`, in a closure. Its type follows
@@ -435,4 +497,117 @@ fn t() { assert_eq!((X, two()), (18, 2)); }
     assert_eq!(out.reason("1 + 1", "1 - 1"), None);
     let reasons: BTreeSet<_> = out.reasons.values().copied().collect();
     assert_eq!(reasons, ["a constant uses this function"].into());
+}
+
+/// What `a + b` and `a - b` give is not the same type.
+const TWO_TYPES: &str = "use std::ops::{Add, Sub};
+#[derive(Clone, Copy)]
+pub struct N(pub i32);
+impl Add for N { type Output = i32; fn add(self, o: N) -> i32 { self.0 + o.0 } }
+impl Sub for N { type Output = String; fn sub(self, _: N) -> String { String::new() } }
+fn show<T: ToString>(it: T) -> String { it.to_string() }
+";
+
+#[tokio::test]
+async fn a_type_that_follows_from_the_value_cannot_be_two() {
+    let source = format!(
+        "{TWO_TYPES}pub fn by_let(a: N, b: N) -> String {{ let sum = a + b; sum.to_string() }}
+pub fn by_argument(c: N, d: N) -> String {{ show(c + d) }}
+pub fn by_closure(e: N, f: N) -> String {{ let sum = || e + f; show(sum()) }}
+pub fn by_block(g: N, h: N) {{ let _sum = async move {{ show(async move {{ g + h }}.await) }}; }}
+#[test]
+fn t() {{
+    by_block(N(1), N(2));
+    let all = [by_let(N(1), N(2)), by_argument(N(1), N(2)), by_closure(N(1), N(2))];
+    assert_eq!(all, [\"3\", \"3\", \"3\"]);
+}}
+"
+    );
+    let changes = [
+        ("a + b", "a - b"),
+        ("c + d", "c - d"),
+        ("e + f", "e - f"),
+        ("g + h", "g - h"),
+    ];
+    only_a_switch_fails(&source, &changes).await;
+}
+
+/// The errors are the same as above, and what is done with the value is not.
+#[tokio::test]
+async fn two_types_that_fail_by_hand_too() {
+    let source = format!(
+        "{TWO_TYPES}pub fn upper(words: &[&str]) -> Vec<String> {{
+    words.iter().map(|word| word.to_uppercase()).collect()
+}}
+pub fn mixed(c: N, d: N) -> i32 {{
+    let text = (c + d).to_string();
+    let sum = d + c;
+    sum + text.len() as i32
+}}
+#[test]
+fn t() {{ assert_eq!((upper(&[\"a\"]), mixed(N(1), N(2))), (vec![\"A\".to_string()], 4)); }}
+"
+    );
+    let owned = ("word.to_uppercase()", "word.to_owned");
+    let changes = [owned, ("c + d", "c - d"), ("d + c", "d - c")];
+    let out = built_with(&source, &changes).await;
+    let reasons = changes.map(|(original, new)| out.reason(original, new));
+    let expected = [DOES_NOT_COMPILE, NO_SWITCH_HERE, DOES_NOT_COMPILE].map(Some);
+    assert_eq!(reasons, expected);
+}
+
+#[tokio::test]
+async fn an_impl_in_the_output_is_one_type() {
+    let source =
+        "pub fn some(a: Vec<u8>) -> Option<impl Iterator<Item = u8>> { Some(a.into_iter()) }
+pub fn evens(end: u32) -> impl Iterator<Item = u32> {
+    let start = end / 2;
+    (start..end).filter(|n| n % 2 == 0)
+}
+#[test]
+fn t() {
+    assert_eq!(some(vec![5]).unwrap().next(), Some(5));
+    assert_eq!(evens(6).collect::<Vec<_>>(), [4]);
+}
+";
+    let changes = [
+        ("{ Some(a.into_iter()) }", "{ Some::core::iter::empty }"),
+        ("(start..end).filter(|n| n % 2 == 0)", "::core::iter::empty"),
+    ];
+    only_a_switch_fails(source, &changes).await;
+}
+
+/// The change is on in one round of the loop and off in the next, for the compiler. By hand it is
+/// always on, so what is moved in the original code is never moved.
+#[tokio::test]
+async fn a_loop_goes_through_both_sides_of_a_switch() {
+    let source = "fn same(n: usize) -> usize { n }
+pub fn f(all: &[u8]) -> usize {
+    let (mut text, mut sum) = (String::from(\"ab\"), 0);
+    for one in all {
+        let n = same({ text = String::from(\"abc\"); if *one == 1 { drop(text); continue; } 1 }) > 0 || *one == 2;
+        sum += text.len() + usize::from(n);
+    }
+    sum
+}
+#[test]
+fn t() { assert_eq!(f(&[0, 1, 2]), 8); }
+";
+    let old = "same({ text = String::from(\"abc\"); if *one == 1 { drop(text); continue; } 1 }) > 0 || *one == 2";
+    only_a_switch_fails(source, &[(old, "true")]).await;
+}
+
+/// By hand it has no value there either.
+#[tokio::test]
+async fn a_value_that_is_not_there_in_the_new_code() {
+    let source = "pub fn f(n: i32) -> i32 {
+    let x;
+    if n > 1 && { x = n; true } { x } else { 0 }
+}
+#[test]
+fn t() { assert_eq!((f(1), f(2)), (0, 2)); }
+";
+    let change = ("n > 1 && { x = n; true }", "n > 1 || { x = n; true }");
+    let out = built_with(source, &[change]).await;
+    assert_eq!(out.reason(change.0, change.1), Some(DOES_NOT_COMPILE));
 }

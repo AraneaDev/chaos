@@ -20,6 +20,7 @@
 //!   unchanged file is built in a folder of its own.
 
 mod doc_tests;
+mod edits;
 mod errors;
 mod folder;
 mod names;
@@ -31,7 +32,6 @@ use super::cargo::{Program, Workspace};
 use super::instrument::{Instrumented, NO_COMPILE, Without, instrument};
 use crate::config::Settings;
 use crate::find::Found;
-use crate::mutant::Place;
 use crate::sandbox::Sandbox;
 pub use crate::schedule::bounds::{Bounds, Halt};
 use crate::switches::LeftOut;
@@ -51,8 +51,8 @@ pub use wrapper::target_of_build;
 use wrapper::{Cargo, Holds, Round, cannot_prepare};
 
 /// Reasons in `Built::left_out`. Only this one makes a change invalid, so that it does not count in
-/// the score: with no other change in its function it does not build. All others say that it was not
-/// measured.
+/// the score: with no other change in its function it does not build, and neither does the edit without
+/// a switch. All others say that it was not measured.
 /// There are two more, of `instrument`, for what a constant uses and for a place where the switch
 /// can be what does not compile.
 pub const DOES_NOT_COMPILE: &str = "it does not compile";
@@ -60,7 +60,7 @@ pub const DOES_NOT_COMPILE: &str = "it does not compile";
 pub const NOT_WITH_OTHERS: &str = "it does not compile together with another change";
 /// There was no round or no time left to try it alone.
 pub const NOT_TRIED: &str = "not tried: the build failed with it and others together";
-/// Such as in `&(switch)`, which does not live as long as the constant that was there.
+/// Without a switch it is fine, or there was no round left to see that. See `edits`.
 pub const NO_SWITCH_HERE: &str = "a switch does not compile here";
 pub const NOT_COMPILED_HERE: &str = "not compiled here: another system or a feature that is off";
 
@@ -178,6 +178,7 @@ pub async fn build(ctx: &BuildContext<'_>) -> Result<Built, BuildError> {
         let faults = (!round.is_built).then(|| faults(&cargo, &round));
         match search.after(faults.as_ref(), &written, has_time) {
             Next::Build => written = write(ctx, &input, &search.without()).await?,
+            Next::Edit => written = edit(ctx, &input, search.unsure()).await?,
             Next::Done => break round,
             Next::Unexplained => {
                 let text = text_of(&faults.unwrap_or_default(), &round);
@@ -235,12 +236,9 @@ async fn new_search(
     let input = Arc::clone(input);
     let reading = move || {
         let (source, mutants) = (&input.0, &input.1.mutants);
-        let expressions = mutants
-            .iter()
-            .filter(|m| matches!(m.place, Place::Expression));
         Known {
             names: ConstNames::of(source),
-            expressions: expressions.map(|m| m.id).collect(),
+            replaceable: edits::replaceable(mutants),
             closed: proof::closed(source, mutants),
         }
     };
@@ -315,6 +313,19 @@ async fn write(
     let writing = move || instrument(&input.0, &input.1, &without, token, edition);
     let written = tokio::task::spawn_blocking(writing).await;
     written.map_err(|error| cannot_prepare(io::Error::other(error)))
+}
+
+/// As `write`, with edits of some of these changes and without a switch.
+async fn edit(
+    ctx: &BuildContext<'_>,
+    input: &Arc<(String, Found)>,
+    unsure: &BTreeSet<u32>,
+) -> Result<Instrumented, BuildError> {
+    let (input, unsure) = (Arc::clone(input), unsure.clone());
+    let (token, edition) = (ctx.token, ctx.workspace.edition);
+    let editing = move || edits::make(&input.0, &input.1, &unsure, token, edition);
+    let made = tokio::task::spawn_blocking(editing).await;
+    made.map_err(|error| cannot_prepare(io::Error::other(error)))
 }
 
 /// Errors of the round. Most come twice, from the program and from its tests.

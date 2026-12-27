@@ -428,16 +428,14 @@ async fn a_list_that_grows_for_ever() {
     check_quiet("memory", "src/lib.rs").await;
 }
 
-/// Chaos calls the arm invalid, and it is the switch that does not compile.
+/// Only the switch does not compile: the arm still borrows in its pattern.
 #[tokio::test]
-#[ignore = "a fault in Chaos: a change that compiles by hand is called invalid"]
 async fn an_arm_that_borrows_what_is_matched() {
     check_quiet("borrowed_arm", "src/lib.rs").await;
 }
 
-/// Chaos calls each other iterator invalid, and it is the switch that does not compile.
+/// Only the switch does not compile: it would need two types behind the `impl`.
 #[tokio::test]
-#[ignore = "a fault in Chaos: a change that compiles by hand is called invalid"]
 async fn functions_that_give_an_iterator_back() {
     check_quiet("given_iterators", "src/lib.rs").await;
 }

@@ -53,8 +53,6 @@ pub(super) struct Fault {
     pub text: String,
 }
 
-/// Something does not live long enough: E0515, E0597 and E0716.
-const TOO_SHORT: [&str; 3] = ["E0515", "E0597", "E0716"];
 const OF_BORROWS: [&str; 8] = [
     "E0381", "E0382", "E0499", "E0502", "E0505", "E0506", "E0597", "E0716",
 ];
@@ -83,17 +81,10 @@ impl Fault {
         OF_BORROWS.contains(&self.code.as_str())
     }
 
-    /// Whether it is the switch of this change that does not compile, and not the change: what was
-    /// a constant or lived until the end of the statement ends with the `if` now.
-    pub fn is_of_switch(&self, id: u32, pieces: &[Piece]) -> bool {
-        let touches = |piece: &Piece, &(start, end): &(usize, usize)| {
-            piece.at.start < end && start < piece.at.end
-        };
-        let own = || pieces.iter().filter(|piece| piece.id == id);
-        let on = |place| own().any(|piece| !piece.is_new_code && touches(piece, place));
-        TOO_SHORT.contains(&self.code.as_str())
-            && (self.main.iter()).all(|place| new_code_at(pieces, place).is_none())
-            && self.main.iter().any(on)
+    /// Whether a main place is in the new code of this change.
+    pub fn has_main_in(&self, id: u32, pieces: &[Piece]) -> bool {
+        let mut main = self.main.iter();
+        main.any(|place| new_code_at(pieces, place) == Some(id))
     }
 }
 
@@ -253,7 +244,10 @@ fn only_switch_in(pieces: &[Piece], &(start, end): &(usize, usize)) -> Option<Ve
 }
 
 /// The smallest one that has changes.
-fn function_around<'w>(functions: &'w [Function], place: &(usize, usize)) -> Option<&'w Function> {
+pub(super) fn function_around<'w>(
+    functions: &'w [Function],
+    place: &(usize, usize),
+) -> Option<&'w Function> {
     let around = functions
         .iter()
         .filter(|function| !function.mutants.is_empty() && holds(&function.at, place));
@@ -342,21 +336,6 @@ mod tests {
         assert_eq!(blamed(&[(85, 86)], &[]), Some(Blame::Function(vec![4])));
         assert_eq!(blamed(&[(150, 151)], &[]), None);
         assert_eq!(blamed(&[], &[]), None);
-    }
-
-    #[test]
-    fn the_switch_is_to_blame_only_when_it_ends_something_too_soon() {
-        let written = written();
-        let is_of_switch = |code: &str, main: &[_]| {
-            let mut fault = fault(main, &[]);
-            fault.code = code.to_string();
-            fault.is_of_switch(3, &written.pieces)
-        };
-        assert!(is_of_switch("E0515", &[(49, 60)]));
-        assert!(is_of_switch("E0716", &[(52, 53)]));
-        assert!(!is_of_switch("E0308", &[(49, 60)]));
-        assert!(!is_of_switch("E0515", &[(61, 65)]));
-        assert!(!is_of_switch("E0515", &[(8, 9), (49, 60)]));
     }
 
     #[test]
