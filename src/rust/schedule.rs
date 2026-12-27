@@ -182,8 +182,8 @@ impl Work<'_> {
     }
 }
 
-/// Whether the build has proven that a change cannot be made. Every other reason of the build, also
-/// one that is not known here, means that the change is not measured.
+/// Whether the build has proven that a change cannot be made. Every other reason, of the build or of
+/// `instrument`, means that the change is not measured. So does one that is not known here.
 fn is_invalid(reason: &str) -> bool {
     reason == DOES_NOT_COMPILE
 }
@@ -270,13 +270,11 @@ async fn audit<'a, P: Fn(Progress)>(
     };
 
     let mut open: BTreeSet<u32> = ctx.mutants.iter().map(|m| m.id).collect();
-    let of_build = (built.left_out.iter()).map(|left_out| (left_out, is_invalid(left_out.reason)));
-    let own = (built.instrumented.left_out.iter()).map(|left_out| (left_out, true));
-    for (left_out, has_no_switch) in own.chain(of_build) {
+    for left_out in built.left_out.iter().chain(&built.instrumented.left_out) {
         if open.remove(&left_out.id) {
             let reason = left_out.reason;
             set(left_out.id, Outcome::NotMeasured { reason });
-            if has_no_switch {
+            if is_invalid(reason) {
                 rust.left_out.push(left_out.clone());
             }
         }

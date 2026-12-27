@@ -3669,6 +3669,13 @@ pub fn twice(x: i32) -> i32 { x * 2 }
     };
     assert_eq!(why(1, "a + b"), "it does not compile");
     assert!(why(2, "x + 1").starts_with("not compiled here"), "{out}");
+    // Only the first kind is proven to be no change at all.
+    let all = left_out.iter();
+    let invalid = all
+        .filter(|it| it["reason"] == "it does not compile")
+        .count();
+    let of = |key: &str| report["not_scored"][key].as_u64().unwrap() as usize;
+    assert_eq!(of("not_measured"), left_out.len() - invalid, "{out}");
 }
 
 /// The checks of the project come first, so that their messages are there before the rest is.
