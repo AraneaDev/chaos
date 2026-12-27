@@ -29,7 +29,9 @@ mod rounds;
 mod wrapper;
 
 use super::cargo::{Program, Workspace};
-use super::instrument::{Instrumented, NO_COMPILE, NO_COMPILE_BEHIND, Without, instrument};
+use super::instrument::{
+    Instrumented, KEEPS_CONST, NO_COMPILE, NO_COMPILE_BEHIND, Without, instrument,
+};
 use crate::config::Settings;
 use crate::find::Found;
 use crate::sandbox::Sandbox;
@@ -87,6 +89,7 @@ pub(crate) fn is_of_build(reason: &str) -> bool {
         NO_SWITCH_HERE,
         NOT_COMPILED_HERE,
         NO_COMPILE_BEHIND,
+        KEEPS_CONST,
     ]
     .contains(&reason)
 }

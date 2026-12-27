@@ -77,7 +77,8 @@ pub(super) const NO_COMPILE: &str = "the code does not compile with it";
 /// only when the change is off.
 pub(super) const NO_COMPILE_BEHIND: &str =
     "the code does not compile with it, or not with a switch for it";
-const KEEPS_CONST: &str = "a constant uses this function";
+/// Only the build finds this out.
+pub(super) const KEEPS_CONST: &str = "a constant uses this function";
 const IN_ASSERT: &str = "a failed assert shows its code";
 const TOO_LARGE: &str = "in an assert with too much code in it";
 const TOO_LONG_BEHIND: &str = "in the head of something with too much code in it";
@@ -85,13 +86,7 @@ const WORKS_ON_COPY: &str = "a switch would change a copy here";
 
 /// Whether a change has no switch for a reason that is in the source alone.
 pub(super) fn is_of_source(reason: &str) -> bool {
-    let known = [
-        KEEPS_CONST,
-        IN_ASSERT,
-        TOO_LARGE,
-        TOO_LONG_BEHIND,
-        WORKS_ON_COPY,
-    ];
+    let known = [IN_ASSERT, TOO_LARGE, TOO_LONG_BEHIND, WORKS_ON_COPY];
     known.contains(&reason)
 }
 

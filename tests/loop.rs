@@ -419,8 +419,8 @@ fn lines_in(file: &Path) -> usize {
     std::fs::read_to_string(file).map_or(0, |text| text.lines().count())
 }
 
-/// Of the changes one does not compile, one is for another system, some are caught, one survives and
-/// some are not reached.
+/// Of the changes one does not compile, one is for another system, some are in a function that a
+/// constant uses, some are caught, one survives and some are not reached.
 const EVERY_KIND_RS: &str = "\
 #[derive(Debug, PartialEq)]
 pub struct N(i32);
@@ -443,6 +443,10 @@ pub fn is_large(a: i32) -> bool {
 pub fn unused(a: i32) -> i32 {
     a * 2
 }
+pub const fn twice(a: usize) -> usize {
+    a * 2
+}
+pub const SIZES: [u8; twice(2)] = [0; 4];
 #[test]
 fn adds() {
     assert_eq!(sum(N(1), N(2)), N(3));
@@ -462,7 +466,11 @@ fn a_second_audit_of_a_rust_file_builds_nothing() {
     let reasons: Vec<&str> = (first["not_compiled"].as_array().unwrap().iter())
         .map(|change| change["reason"].as_str().unwrap())
         .collect();
-    for reason in ["it does not compile", "not compiled here"] {
+    for reason in [
+        "it does not compile",
+        "not compiled here",
+        "a constant uses this function",
+    ] {
         assert!(reasons.iter().any(|r| r.starts_with(reason)), "{first}");
     }
     assert!(first["survived"].as_u64() > Some(0), "{first}");
@@ -505,6 +513,22 @@ fn a_second_audit_of_a_rust_file_builds_nothing() {
     let third = chaos_json(&project, &["audit", "src/lib.rs"]);
     assert_eq!(third["reused"], 0, "{third}");
     assert!(lines_in(&count) > built);
+}
+
+#[test]
+fn what_a_build_left_out_is_told_when_only_some_is_reused() {
+    let project = Project::priced_rust();
+    project.write("src/lib.rs", EVERY_KIND_RS);
+    // The first lines, with the change that does not compile.
+    let some = chaos_json(&project, &["audit", "src/lib.rs", "--lines", "1-11"]);
+    let some = some["not_compiled"].as_array().unwrap().len();
+    let all = chaos_json(&project, &["audit", "src/lib.rs"]);
+    let fresh = chaos_json(&project, &["audit", "src/lib.rs", "--fresh"]);
+    assert!(all["reused"].as_u64() > Some(0), "{all}");
+    assert!(all["phases"]["building"].as_u64() > Some(0), "{all}");
+    let of_fresh = fresh["not_compiled"].as_array().unwrap().len();
+    assert!(0 < some && some < of_fresh, "{some} of {fresh}");
+    assert_eq!(all["not_compiled"], fresh["not_compiled"]);
 }
 
 #[test]
