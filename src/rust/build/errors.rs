@@ -43,7 +43,7 @@ pub(super) struct Expansion {
 }
 
 /// An error, with only the places that are in the changed file.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Fault {
     pub code: String,
     pub message: String,
@@ -53,8 +53,34 @@ pub(super) struct Fault {
     pub text: String,
 }
 
-/// A constant needs something that is not a `const fn`.
-const NOT_CONST: &str = "E0015";
+/// Something does not live long enough: E0515, E0597 and E0716.
+const TOO_SHORT: [&str; 3] = ["E0515", "E0597", "E0716"];
+
+impl Fault {
+    /// The main ones first.
+    pub fn places(&self) -> impl Iterator<Item = &(usize, usize)> {
+        self.main.iter().chain(&self.others)
+    }
+
+    /// The changes that have a place in their new code.
+    pub fn in_new_code(&self, pieces: &[Piece]) -> BTreeSet<u32> {
+        let named = self.places().filter_map(|place| new_code_at(pieces, place));
+        named.collect()
+    }
+
+    /// Whether it is the switch of this change that does not compile, and not the change: what was
+    /// a constant or lived until the end of the statement ends with the `if` now.
+    pub fn is_of_switch(&self, id: u32, pieces: &[Piece]) -> bool {
+        let touches = |piece: &Piece, &(start, end): &(usize, usize)| {
+            piece.at.start < end && start < piece.at.end
+        };
+        let own = || pieces.iter().filter(|piece| piece.id == id);
+        let on = |place| own().any(|piece| !piece.is_new_code && touches(piece, place));
+        TOO_SHORT.contains(&self.code.as_str())
+            && (self.main.iter()).all(|place| new_code_at(pieces, place).is_none())
+            && self.main.iter().any(on)
+    }
+}
 
 impl Diagnostic {
     /// `None` when it is no error, or only counts the others.
@@ -88,20 +114,26 @@ impl Diagnostic {
         })
     }
 
-    /// The change whose switch this names. The switches ask a function that is marked as
-    /// deprecated, so there is such a warning for each one that was compiled.
+    /// Where a switch is that was compiled. The switches ask a function that is marked as
+    /// deprecated, so there is such a warning for each of them.
+    pub fn switch_places(&self, is_changed_file: &dyn Fn(&str) -> bool) -> Vec<(usize, usize)> {
+        let mut places = vec![];
+        let is_deprecated = (self.code.as_ref()).is_some_and(|code| code.code == "deprecated");
+        if is_deprecated && self.message.contains("chaos_rt::on") {
+            for place in &self.spans {
+                place.add_to(&mut places, is_changed_file);
+            }
+        }
+        places
+    }
+
+    /// The change whose switch this names.
     pub fn compiled_switch(
         &self,
         is_changed_file: &dyn Fn(&str) -> bool,
         pieces: &[Piece],
     ) -> Option<u32> {
-        if self.code.as_ref()?.code != "deprecated" || !self.message.contains("chaos_rt::on") {
-            return None;
-        }
-        let mut places = vec![];
-        for place in &self.spans {
-            place.add_to(&mut places, is_changed_file);
-        }
+        let places = self.switch_places(is_changed_file);
         places.iter().find_map(|place| new_code_at(pieces, place))
     }
 }
@@ -119,40 +151,39 @@ impl Place {
     }
 }
 
-/// What to take out for an error.
+/// Whose error it can be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Blame {
-    /// The error is in what this change puts in.
-    Change(u32),
-    /// Functions that have to stay `const`, by where the word is in the original source.
-    Const(Vec<usize>),
-    /// One of these, or all of them together: the changes of one expression.
+    /// The error is in what these changes put in. Another change can still be the reason.
+    Changes(BTreeSet<u32>),
+    /// The changes of one expression.
     Switch(Vec<u32>),
-    /// One or more of these: the changes of one function.
+    /// The changes of one function.
     Function(Vec<u32>),
 }
 
-/// The change or changes that an error is about, `None` when no change explains it.
+/// `None` when there is no change near the error.
 pub(super) fn blame(fault: &Fault, written: &Instrumented) -> Option<Blame> {
-    if fault.code == NOT_CONST {
-        let functions = made_not_const(fault, written);
-        if !functions.is_empty() {
-            return Some(Blame::Const(functions));
+    let pieces = &written.pieces;
+    for places in [&fault.main, &fault.others] {
+        let ids = places.iter().filter_map(|place| new_code_at(pieces, place));
+        let ids: BTreeSet<u32> = ids.collect();
+        if !ids.is_empty() {
+            return Some(Blame::Changes(ids));
         }
-    }
-    let all = || fault.main.iter().chain(&fault.others);
-    if let Some(id) = all().find_map(|place| new_code_at(&written.pieces, place)) {
-        return Some(Blame::Change(id));
     }
     // Such as `&(switch)`, which no longer lives as long as the program.
     let mut main = fault.main.iter();
-    if let Some(ids) = main.find_map(|place| only_switch_in(&written.pieces, place)) {
+    if let Some(ids) = main.find_map(|place| only_switch_in(pieces, place)) {
         return Some(Blame::Switch(ids));
     }
-    if let Some(ids) = all().find_map(|place| switch_around(&written.pieces, place)) {
+    if let Some(ids) = fault
+        .places()
+        .find_map(|place| switch_around(pieces, place))
+    {
         return Some(Blame::Switch(ids));
     }
-    let function = all().find_map(|place| function_around(&written.functions, place))?;
+    let function = (fault.places()).find_map(|place| function_around(&written.functions, place))?;
     Some(Blame::Function(function.mutants.clone()))
 }
 
@@ -163,7 +194,7 @@ pub(super) fn function_of(id: u32, written: &Instrumented) -> Vec<u32> {
     own.map_or_else(|| vec![id], |function| function.mutants.clone())
 }
 
-fn holds(range: &Range<usize>, &(start, end): &(usize, usize)) -> bool {
+pub(super) fn holds(range: &Range<usize>, &(start, end): &(usize, usize)) -> bool {
     range.start <= start && end <= range.end
 }
 
@@ -212,45 +243,6 @@ fn function_around<'w>(functions: &'w [Function], place: &(usize, usize)) -> Opt
         .iter()
         .filter(|function| !function.mutants.is_empty() && holds(&function.at, place));
     around.min_by_key(|function| function.at.len())
-}
-
-/// The functions that lost their `const` to a switch and that the error can be about. It is told at
-/// the place that calls the function, also in another file, and names it.
-fn made_not_const(fault: &Fault, written: &Instrumented) -> Vec<usize> {
-    let Some(name) = called(&fault.message) else {
-        return vec![];
-    };
-    let functions = written.functions.iter().filter(|function| {
-        let text = written.source.get(function.at.clone()).unwrap_or("");
-        !function.mutants.is_empty() && name_of(text) == Some(&name)
-    });
-    functions.filter_map(|function| function.const_at).collect()
-}
-
-/// `f` in "cannot call non-const method `S::<T>::f` in constants".
-fn called(message: &str) -> Option<String> {
-    let path = message.split('`').nth(1)?;
-    let mut depth = 0;
-    let mut plain = String::new();
-    for sign in path.chars() {
-        match sign {
-            '<' => depth += 1,
-            '>' => depth -= 1,
-            _ if depth == 0 => plain.push(sign),
-            _ => {}
-        }
-    }
-    let mut parts = plain.rsplit("::").filter(|part| !part.is_empty());
-    Some(parts.next()?.trim_start_matches("r#").to_string())
-}
-
-/// The name of the function that this is the text of.
-fn name_of(function: &str) -> Option<&str> {
-    let mut words = function
-        .split(|sign: char| !(sign.is_alphanumeric() || sign == '_' || sign == '#'))
-        .filter(|word| !word.is_empty());
-    words.find(|word| *word == "fn")?;
-    words.next().map(|name| name.trim_start_matches("r#"))
 }
 
 #[cfg(test)]
@@ -310,8 +302,14 @@ mod tests {
     fn the_first_rule_that_names_a_change_counts() {
         let written = written();
         let blamed = |main: &[_], others: &[_]| blame(&fault(main, others), &written);
-        assert_eq!(blamed(&[(8, 9)], &[(5, 6)]), Some(Blame::Change(2)));
-        assert_eq!(blamed(&[(15, 16)], &[(5, 6)]), Some(Blame::Change(1)));
+        assert_eq!(
+            blamed(&[(8, 9)], &[(5, 6)]),
+            Some(Blame::Changes([2].into()))
+        );
+        assert_eq!(
+            blamed(&[(15, 16)], &[(5, 6)]),
+            Some(Blame::Changes([1].into()))
+        );
         assert_eq!(
             blamed(&[(15, 16)], &[(45, 46)]),
             Some(Blame::Switch(vec![1, 2]))
@@ -329,6 +327,21 @@ mod tests {
         assert_eq!(blamed(&[(85, 86)], &[]), Some(Blame::Function(vec![4])));
         assert_eq!(blamed(&[(150, 151)], &[]), None);
         assert_eq!(blamed(&[], &[]), None);
+    }
+
+    #[test]
+    fn the_switch_is_to_blame_only_when_it_ends_something_too_soon() {
+        let written = written();
+        let is_of_switch = |code: &str, main: &[_]| {
+            let mut fault = fault(main, &[]);
+            fault.code = code.to_string();
+            fault.is_of_switch(3, &written.pieces)
+        };
+        assert!(is_of_switch("E0515", &[(49, 60)]));
+        assert!(is_of_switch("E0716", &[(52, 53)]));
+        assert!(!is_of_switch("E0308", &[(49, 60)]));
+        assert!(!is_of_switch("E0515", &[(61, 65)]));
+        assert!(!is_of_switch("E0515", &[(8, 9), (49, 60)]));
     }
 
     #[test]
@@ -358,58 +371,5 @@ mod tests {
         assert!(!is_fault("error", "aborting due to 2 previous errors"));
         assert!(!is_fault("warning", "unused"));
         assert!(!is_fault("failure-note", "For more information"));
-    }
-
-    #[test]
-    fn the_name_of_a_called_function_is_found_in_every_form() {
-        for (message, name) in [
-            ("cannot call non-const function `f` in constants", "f"),
-            (
-                "cannot call non-const function `a::b::f::<i32>` in statics",
-                "f",
-            ),
-            (
-                "cannot call non-const method `S::<a::T>::len` in constants",
-                "len",
-            ),
-            (
-                "cannot call non-const associated function `<S as T>::new` in constants",
-                "new",
-            ),
-            ("cannot call non-const function `r#in` in constants", "in"),
-        ] {
-            assert_eq!(called(message).as_deref(), Some(name), "{message}");
-        }
-        assert_eq!(called("something else"), None);
-        assert_eq!(
-            name_of("pub(crate) unsafe extern \"C\" fn r#in<T>()"),
-            Some("in")
-        );
-        assert_eq!(name_of(" fn f(){ g() }"), Some("f"));
-    }
-
-    #[test]
-    fn a_function_with_that_name_keeps_its_const() {
-        let source = "        fn f(){ on }        fn f(){}        fn g(){ on }".to_string();
-        let function = |at, const_at, mutants| Function {
-            at,
-            const_at,
-            mutants,
-        };
-        let written = Instrumented {
-            functions: vec![
-                function(0..20, Some(0), vec![1]),
-                function(20..36, Some(18), vec![]),
-                function(36..56, Some(30), vec![2]),
-            ],
-            source,
-            ..written()
-        };
-        let mut error = fault(&[(200, 201)], &[]);
-        error.code = NOT_CONST.to_string();
-        error.message = "cannot call non-const function `m::f` in constants".to_string();
-        assert_eq!(blame(&error, &written), Some(Blame::Const(vec![0])));
-        error.message = "cannot call non-const function `h` in constants".to_string();
-        assert_eq!(blame(&error, &written), None);
     }
 }

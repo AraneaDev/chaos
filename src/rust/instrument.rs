@@ -72,7 +72,7 @@ const NO_THREAD: &str = "cannot start a thread with enough stack to read the fil
 /// A fault of Chaos, since the mutants come from the same source.
 const BREAKS_FILE: &str = "the file cannot be read with it";
 const NOT_FOUND: &str = "not in the source";
-const NO_COMPILE: &str = "the code does not compile with it";
+pub(super) const NO_COMPILE: &str = "the code does not compile with it";
 /// Then it can be the switch, at whose end something goes away.
 const NO_COMPILE_BEHIND: &str = "the code does not compile with it, or not with a switch for it";
 const KEEPS_CONST: &str = "a constant uses this function";

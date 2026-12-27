@@ -15,7 +15,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
@@ -83,6 +83,8 @@ pub(super) struct Round {
     pub is_built: bool,
     pub said: Vec<Diagnostic>,
     pub artifacts: Vec<Artifact>,
+    /// Lines of cargo that could not be read, so that nobody knows what they said.
+    pub unread: usize,
     /// The end of what cargo says besides.
     pub text: String,
 }
@@ -174,6 +176,7 @@ impl<'a> Cargo<'a> {
             round.is_built = more.is_built;
             round.said.extend(more.said);
             round.artifacts.extend(more.artifacts);
+            round.unread += more.unread;
             round.text = more.text;
         }
         if !round.is_built
@@ -267,16 +270,19 @@ impl<'a> Cargo<'a> {
     pub fn holds_file(&self, artifacts: &[Artifact]) -> Holds {
         let file = real(&self.ctx.sandbox.path_of(self.ctx.file));
         let top = self.ctx.sandbox.path_of(&self.ctx.workspace.root);
-        let has_it = |list: PathBuf| {
+        let has_it = |list: &Path| {
             let text = fs::read_to_string(list).unwrap_or_default();
             let mut named = listed(&text).into_iter();
             named.any(|named| {
                 named.file_name() == file.file_name() && real(&top.join(named)) == file
             })
         };
-        let found = artifacts.iter().filter_map(|artifact| {
-            let mut files = artifact.filenames.iter().chain(&artifact.executable);
-            let is_in = files.any(|built| has_it(built.with_extension("d")));
+        let is_script = |artifact: &Artifact| artifact.target.kind == ["custom-build"];
+        let programs = artifacts.iter().filter(|artifact| !is_script(artifact));
+        let found = programs.filter_map(|artifact| {
+            let files = artifact.filenames.iter().chain(&artifact.executable);
+            let lists: BTreeSet<PathBuf> = files.filter_map(|built| list_of(built)).collect();
+            let is_in = lists.iter().any(|list| has_it(list));
             is_in.then_some(if artifact.profile.test {
                 Holds::OnlyTests
             } else {
@@ -473,8 +479,10 @@ impl Round {
                 self.said.push(message);
             }
             Ok(Line::CompilerArtifact(artifact)) => self.artifacts.push(artifact),
-            // Not from cargo, or nothing that matters here.
-            Ok(Line::Other) | Err(_) => {}
+            Ok(Line::Other) => {}
+            // What a build script prints does not come here, so other lines are not from cargo.
+            Err(_) if line.starts_with(b"{\"reason\"") => self.unread += 1,
+            Err(_) => {}
         }
     }
 }
@@ -538,6 +546,44 @@ fn picking(targets: &[&Target]) -> Vec<OsString> {
         [Some(OsString::from(option)), name]
     });
     args.flatten().collect()
+}
+
+/// The list of source files that the compiler has written for something that it built. Cargo puts
+/// some of that also under a plain name, with a list of its own beside it: that one has the files of
+/// the build script too, so it does not say what is in the program.
+fn list_of(built: &Path) -> Option<PathBuf> {
+    let beside = |built: &Path| {
+        let name = built.file_stem()?.to_str()?;
+        let names = [name, name.strip_prefix("lib").unwrap_or(name)];
+        let mut lists = names
+            .map(|name| built.with_file_name(format!("{name}.d")))
+            .into_iter();
+        lists.find(|list| list.exists())
+    };
+    let folder = built.parent()?;
+    if ["deps", "out"].iter().any(|name| folder.ends_with(name)) {
+        return beside(built);
+    }
+    let own = fs::metadata(built).ok()?;
+    let is_same = |file: &Path| {
+        fs::metadata(file).is_ok_and(|meta| (meta.dev(), meta.ino()) == (own.dev(), own.ino()))
+    };
+    // From cargo 1.100 on each package has folders of its own.
+    let mut folders = vec![folder.join("deps")];
+    for package in entries(&folder.join("build")) {
+        folders.extend(entries(&package).into_iter().map(|unit| unit.join("out")));
+    }
+    let mut files = folders.iter().flat_map(|folder| entries(folder));
+    // Without the plain name as a second one of the same file, only the list of cargo is left.
+    let first = files
+        .find(|file| is_same(file))
+        .and_then(|file| beside(&file));
+    first.or_else(|| beside(built))
+}
+
+fn entries(folder: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.map(|entry| entry.path()).collect()
 }
 
 fn is_kind(kind: TargetKind, said: &[String]) -> bool {
@@ -739,6 +785,44 @@ fn shell_words(command: &str) -> Vec<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_that_cannot_be_read_is_counted() {
+        let mut round = Round::default();
+        round.read(b"{\"reason\":\"build-finished\",\"success\":true}\n");
+        round.read(b"warning: something\n");
+        assert_eq!(round.unread, 0);
+        round.read(b"{\"reason\":\"compiler-message\",\"message\":{\"spans\":7}}\n");
+        assert_eq!(round.unread, 1);
+        assert!(round.said.is_empty());
+    }
+
+    #[test]
+    fn the_list_of_the_compiler_goes_before_that_of_cargo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let debug = tmp.path();
+        for folder in ["deps", "build/a/01/out"] {
+            fs::create_dir_all(debug.join(folder)).unwrap();
+        }
+        for list in ["a.d", "liba.d", "deps/a-01.d", "build/a/01/out/b.d"] {
+            fs::write(debug.join(list), "").unwrap();
+        }
+        fs::write(debug.join("deps/liba-01.rlib"), "").unwrap();
+        fs::hard_link(debug.join("deps/liba-01.rlib"), debug.join("liba.rlib")).unwrap();
+        fs::write(debug.join("build/a/01/out/b"), "").unwrap();
+        fs::hard_link(debug.join("build/a/01/out/b"), debug.join("b")).unwrap();
+        let list = |built: &str| {
+            list_of(&debug.join(built))
+                .map(|list| list.strip_prefix(debug).unwrap().display().to_string())
+        };
+        assert_eq!(list("deps/liba-01.rmeta").as_deref(), Some("deps/a-01.d"));
+        assert_eq!(list("liba.rlib").as_deref(), Some("deps/a-01.d"));
+        assert_eq!(list("b").as_deref(), Some("build/a/01/out/b.d"));
+        // Copied and not linked.
+        fs::write(debug.join("a"), "").unwrap();
+        assert_eq!(list("a").as_deref(), Some("a.d"));
+        assert_eq!(list("c"), None);
+    }
 
     #[test]
     fn the_scripts_take_any_path() {

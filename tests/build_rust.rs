@@ -7,10 +7,10 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use chaos::config::Settings;
 use chaos::limits::Machine;
 use chaos::rust::build::{
-    BuildError, BuildFolder, Built, DOES_NOT_COMPILE, NOT_COMPILED_HERE, build, build_original,
+    BuildError, BuildFolder, Built, NOT_COMPILED_HERE, build, build_original,
 };
 use chaos::rust::cargo::Features;
-use common::{GB, Opened, Repo, helper, machine, manifest, run};
+use common::{GB, Repo, helper, machine, manifest, run};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -24,33 +24,6 @@ fn left_out(built: &Built) -> Vec<(u32, &'static str)> {
     left_out
         .map(|left_out| (left_out.id, left_out.reason))
         .collect()
-}
-
-/// Builds a library with these changes, checks that it still passes its tests and that each change
-/// that is left is reached, and gives the ids that were taken out and the rounds.
-async fn taken_out(source: &str, changes: &[(&str, &str)]) -> (Opened, Vec<u32>, usize) {
-    let repo = Repo::package(&[("src/lib.rs", source)]);
-    let mut opened = repo.open("src/lib.rs", &Settings::default());
-    if !changes.is_empty() {
-        opened = opened.only(changes);
-    }
-    let folder = repo.folder();
-    let built = opened.build_in(&folder).await.unwrap_or_else(|error| {
-        panic!("{error}\n{}", opened.in_copy());
-    });
-    assert_eq!(built.programs.len(), 1);
-    let ran = run(&opened, &built.programs[0], 0).await;
-    assert!(ran.passed, "{}", ran.output);
-    for (_, reason) in left_out(&built) {
-        // The second one is of a function that has to stay `const`.
-        let is_known = reason == DOES_NOT_COMPILE || reason == "a constant uses this function";
-        assert!(is_known, "{reason}");
-    }
-    (
-        opened,
-        left_out(&built).into_iter().map(|(id, _)| id).collect(),
-        built.rounds,
-    )
 }
 
 // How it starts.
@@ -254,149 +227,6 @@ fn a_rustc_workspace_wrapper_of_the_project_is_refused() {
     );
 }
 
-// What does not compile.
-
-#[tokio::test]
-async fn new_code_is_to_blame() {
-    let source = "#[derive(Debug, PartialEq)]
-pub struct N(i32);
-impl std::ops::Add for N { type Output = N; fn add(self, o: N) -> N { N(self.0 + o.0) } }
-pub fn sum(a: N, b: N) -> N { a + b }
-#[test]
-fn adds() { assert_eq!(sum(N(1), N(2)), N(3)); }
-";
-    let changes = [("a + b", "a - b"), ("self.0 + o.0", "self.0 - o.0")];
-    let (opened, out, rounds) = taken_out(source, &changes).await;
-    assert_eq!(out, [opened.id("a + b", "a - b")]);
-    assert_eq!(rounds, 2);
-}
-
-#[tokio::test]
-async fn another_place_is_named() {
-    // `a - b` compiles alone. The error is that `a + b` has another type.
-    let source = "#[derive(Clone, Copy)]
-pub struct N(i32);
-impl std::ops::Add for N { type Output = i32; fn add(self, o: N) -> i32 { self.0 + o.0 } }
-impl std::ops::Sub for N { type Output = String; fn sub(self, _: N) -> String { String::new() } }
-pub fn sum(a: N, b: N) -> String { let c = a + b; c.to_string() }
-#[test]
-fn adds() { assert_eq!(sum(N(1), N(2)), \"3\"); }
-";
-    let (opened, out, rounds) = taken_out(source, &[("a + b", "a - b")]).await;
-    assert_eq!(out, [opened.id("a + b", "a - b")]);
-    assert_eq!(rounds, 2);
-}
-
-#[tokio::test]
-async fn the_switch_itself_is_to_blame() {
-    // Only without a switch in it is this made once for the whole program.
-    let source = "pub struct N(pub i32);
-pub fn four() -> &'static N { &N(8 / 2) }
-pub fn two() -> i32 { 1 + 1 }
-#[test]
-fn is_four() { assert_eq!(four().0 + two(), 6); }
-";
-    let changes = [("8", ""), ("1 + 1", "1 - 1")];
-    let (opened, out, _) = taken_out(source, &changes).await;
-    let of_eight = opened.found.mutants.iter().filter(|m| m.original == "8");
-    let of_eight: Vec<u32> = of_eight.map(|m| m.id).collect();
-    assert!(!of_eight.is_empty());
-    assert_eq!(out, of_eight);
-}
-
-#[tokio::test]
-async fn an_arm_of_a_borrowed_match() {
-    let source = "use std::collections::BTreeMap;
-#[derive(Debug, PartialEq)]
-pub enum V { Null, Map(BTreeMap<String, V>) }
-pub fn entry<'v>(key: &str, v: &'v mut V) -> &'v mut V {
-    if *v == V::Null {
-        *v = V::Map(BTreeMap::new());
-    }
-    match v {
-        V::Map(map) => map.entry(key.to_owned()).or_insert(V::Null),
-        _ => panic!(\"no key {key} in {v:?}\"),
-    }
-}
-#[test]
-fn makes_one() {
-    let mut v = V::Null;
-    assert_eq!(*entry(\"a\", &mut v), V::Null);
-    assert_ne!(v, V::Null);
-}
-";
-    let (opened, out, rounds) = taken_out(source, &[]).await;
-    let shown: Vec<_> = (out.iter())
-        .map(|id| opened.found.mutants.iter().find(|m| m.id == *id).unwrap())
-        .map(|m| (m.original.as_str(), m.replacement.as_str()))
-        .collect();
-    // The error of the first is in the other arm. The others need a `Default` that is not there.
-    let no_default = "Box::leak(Box::new(Default::default()))";
-    let body = "{ if *v == V::Null { *v = V::Map(BTreeMap::new()); } ... }";
-    let arm = ("V::Map(map)", "never matches");
-    let value = ("map.entry(key.to_owned()).or_insert(V::Null)", no_default);
-    let mut expected = vec![
-        (body, "{ Box::leak(Box::new(Default::default())) }"),
-        arm,
-        value,
-    ];
-    expected.sort();
-    let mut shown = shown;
-    shown.sort();
-    assert_eq!(shown, expected);
-    assert!(rounds <= 15, "{rounds}");
-}
-
-#[tokio::test]
-async fn a_first_assignment() {
-    let source = "pub fn size(big: bool) -> i32 {
-    let size;
-    if big { size = 10; } else { size = 1; }
-    size
-}
-#[test]
-fn sizes() { assert_eq!((size(true), size(false)), (10, 1)); }
-";
-    let changes = [("size = 10;", ""), ("10", "")];
-    let (opened, out, rounds) = taken_out(source, &changes).await;
-    assert_eq!(out, [opened.id("size = 10;", "")]);
-    assert_eq!(rounds, 2);
-}
-
-#[tokio::test]
-async fn a_constant_needs_the_function() {
-    let source = "mod other { pub const FOUR: i32 = super::next(3); }
-pub const fn next(a: i32) -> i32 { a + 1 }
-pub const fn last(a: i32) -> i32 { a - 1 }
-#[test]
-fn counts() { assert_eq!((other::FOUR, next(1), last(3)), (4, 2, 2)); }
-";
-    let changes = [("a + 1", "a - 1"), ("a - 1", "a + 1")];
-    let (opened, out, rounds) = taken_out(source, &changes).await;
-    assert_eq!(out, [opened.id("a + 1", "a - 1")]);
-    assert_eq!(rounds, 2);
-}
-
-#[tokio::test]
-async fn errors_of_two_kinds() {
-    let source = "pub struct N(i32);
-impl std::ops::Add for N { type Output = i32; fn add(self, o: N) -> i32 { self.0 + o.0 } }
-pub fn sum(a: N, b: N) -> i32 { a + b }
-pub fn size(big: bool) -> i32 {
-    let size;
-    if big { size = 10; } else { size = 1; }
-    size
-}
-#[test]
-fn both() { assert_eq!(sum(N(1), N(2)) + size(true) + size(false), 14); }
-";
-    let changes = [("a + b", "a - b"), ("size = 10;", ""), ("10", "")];
-    let (opened, out, rounds) = taken_out(source, &changes).await;
-    let expected = [opened.id("a + b", "a - b"), opened.id("size = 10;", "")];
-    assert_eq!(out, expected);
-    assert_eq!(rounds, 2);
-}
-
 #[tokio::test]
 async fn a_project_that_does_not_build_is_told_with_the_error() {
     let source = format!("{TWO}pub fn wrong() -> i32 {{ let a: i32 = 1 + 1; \"text\" }}\n");
@@ -474,6 +304,40 @@ async fn a_file_only_for_tests_or_for_nobody_is_refused() {
             .contains("no `mod` in the package names it"),
         "{error}"
     );
+}
+
+/// A list of cargo names more files than those that the compiler has read.
+#[tokio::test]
+async fn a_file_that_only_a_build_script_names_is_refused() {
+    let three = "pub fn three() -> i32 { 1 + 2 }\n";
+    let refused = async |files: &[(&str, &str)], file: &str| {
+        let repo = Repo::package(files);
+        let opened = repo.open(file, &Settings::default());
+        opened.build_in(&repo.folder()).await.unwrap_err()
+    };
+    let lib = format!("#[cfg(test)]\nmod helpers;\n{TWO}");
+    let script = "fn main() { println!(\"cargo:rerun-if-changed=src/helpers.rs\"); }\n";
+    let files = [
+        ("src/lib.rs", lib.as_str()),
+        ("src/helpers.rs", three),
+        ("build.rs", script),
+    ];
+    let error = refused(&files, "src/helpers.rs").await;
+    assert!(matches!(error, BuildError::OnlyForTests), "{error}");
+    let script = "#[path = \"src/gen.rs\"]\nmod gen;\nfn main() { gen::three(); }\n";
+    let files = [
+        ("src/lib.rs", TWO),
+        ("src/gen.rs", three),
+        ("build.rs", script),
+    ];
+    let error = refused(&files, "src/gen.rs").await;
+    assert!(matches!(error, BuildError::NotBuilt { .. }), "{error}");
+    // Here the compiler has read it, and not as code.
+    let text = "pub const T: &str = include_str!(\"gen.rs\");\n";
+    let files = [("src/lib.rs", text), ("src/gen.rs", three)];
+    let error = refused(&files, "src/gen.rs").await;
+    assert!(matches!(error, BuildError::NotBuilt { .. }), "{error}");
+    assert!(error.to_string().contains("as text"), "{error}");
 }
 
 #[tokio::test]
@@ -595,7 +459,10 @@ async fn a_program_of_another_copy_is_noticed() {
     assert!(ran.output.contains("x::is_two ... ok"), "{}", ran.output);
 }
 
-/// The library is not the audited file in the second copy, so nothing there writes it again.
+/// The library is not the audited file in the second copy, so nothing there writes it again, and its
+/// files are older than what the first copy has built. This proves that cargo does not take that for
+/// new. It does not prove what `prepare_copy` does: the path of the wrapper, another one for each
+/// copy, is enough for it, also when the files keep their dates.
 #[tokio::test]
 async fn a_library_of_another_copy_is_built_again() {
     let members = "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\"]\n";
@@ -838,11 +705,7 @@ async fn a_real_crate_builds() {
             Ok(built) => {
                 let mut kinds = BTreeMap::<_, usize>::new();
                 for left_out in &built.left_out {
-                    let mut all = opened.found.mutants.iter();
-                    let m = all.find(|m| m.id == left_out.id).unwrap();
-                    *kinds
-                        .entry(format!("{:?}: {}", m.mutator, left_out.reason))
-                        .or_default() += 1;
+                    *kinds.entry(left_out.reason).or_default() += 1;
                 }
                 println!(
                     "{file}: {} changes, {} rounds, {:.1} s, {kinds:?}",

@@ -21,20 +21,23 @@
 
 mod errors;
 mod folder;
+mod names;
 mod rounds;
 mod wrapper;
 
 use super::cargo::{Program, Workspace};
-use super::instrument::{Instrumented, Without, instrument};
+use super::instrument::{Instrumented, NO_COMPILE, Without, instrument};
 use crate::config::Settings;
 use crate::find::Found;
+use crate::mutant::Place;
 use crate::sandbox::Sandbox;
 pub use crate::schedule::bounds::{Bounds, Halt};
 use crate::switches::LeftOut;
 use errors::Fault;
 pub use folder::BuildFolder;
 pub(crate) use folder::{BUILDS_DIR, remove_left_behind};
-use rounds::{MOST_ROUNDS, Search};
+use names::ConstNames;
+use rounds::{MOST_ROUNDS, Next, Search};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -43,13 +46,26 @@ use std::time::{Duration, Instant};
 pub use wrapper::target_of_build;
 use wrapper::{Cargo, Holds, Round, cannot_prepare};
 
-/// Reasons in `Built::left_out`. The first one makes a change invalid, so that it does not count
-/// in the score. There is one more, for the changes of a function that a constant uses.
+/// Reasons in `Built::left_out`. Only this one makes a change invalid, so that it does not count in
+/// the score: with no other change in its function it does not build. All others say that it was not
+/// measured.
+/// There are two more, of `instrument`, for what a constant uses and for a place where the switch
+/// can be what does not compile.
 pub const DOES_NOT_COMPILE: &str = "it does not compile";
+/// Alone it does.
+pub const NOT_WITH_OTHERS: &str = "it does not compile together with another change";
+/// There was no round or no time left to try it alone.
+pub const NOT_TRIED: &str = "not tried: the build failed with it and others together";
+/// Such as in `&(switch)`, which does not live as long as the constant that was there.
+pub const NO_SWITCH_HERE: &str = "a switch does not compile here";
 pub const NOT_COMPILED_HERE: &str = "not compiled here: another system or a feature that is off";
 
 const NOT_BUILT: &str =
     "no `mod` in the package names it, or only for another system or with a feature that is off";
+const ONLY_READ: &str =
+    "it is only read as text, or all of it is for another system or a feature that is off";
+/// The warnings that name the switches can be among what could not be read.
+const NOT_KNOWN: &str = "not known whether it was compiled: some messages of cargo cannot be read";
 /// Of the errors, for a message.
 const MOST_TEXT: usize = 4000;
 
@@ -63,7 +79,10 @@ pub struct Built {
     /// Those of the build, with their reason, in id order. The ones of `instrument` are in
     /// `instrumented`. One that is not compiled here still has a switch in the source.
     pub left_out: Vec<LeftOut>,
+    /// How many builds it took until this one.
     pub rounds: usize,
+    /// Messages of cargo about the last build that could not be read.
+    pub unread: usize,
     pub took: Duration,
 }
 
@@ -123,7 +142,8 @@ fn halt_text(halt: &Halt) -> String {
 }
 
 /// Builds the changes of the file into the project, round after round until all that is left
-/// compiles, and leaves the changed file in the copy. Takes at most half of the time limit.
+/// compiles, and leaves the changed file in the copy. Takes at most half of the time limit, and
+/// looks for more changes that can stay only in the first half of that.
 pub async fn build(ctx: &BuildContext<'_>) -> Result<Built, BuildError> {
     let began = Instant::now();
     let time = ctx.settings.time_limit / 2;
@@ -131,35 +151,25 @@ pub async fn build(ctx: &BuildContext<'_>) -> Result<Built, BuildError> {
     let target = ctx.folder.path().to_path_buf();
     let mut cargo = Cargo::new(ctx, target, began + time).map_err(cannot_prepare)?;
     let input = Arc::new((ctx.source.to_string(), ctx.found.clone()));
-    let mut search = Search::default();
-    let mut without_switch = None;
-    let mut rounds = 0;
-    let (written, round) = loop {
-        let written = write(ctx, &input, &search.without).await?;
-        // The first one has taken nothing out, so what it leaves out is no matter of the build.
-        without_switch.get_or_insert_with(|| ids(&written.left_out));
+    let mut written = write(ctx, &input, &Without::default()).await?;
+    // The first one has taken nothing out, so what it leaves out is no matter of the build.
+    let without_switch = ids(&written.left_out);
+    let mut search = new_search(ctx, &input, &written).await?;
+    let mut round = loop {
         put(ctx, &written.source)?;
+        let round_began = Instant::now();
         let round = cargo.build().await?;
-        rounds += 1;
-        // What was guessed is only looked at again when there is time for it.
-        let may_try = rounds < MOST_ROUNDS && began.elapsed() < time / 2;
-        if round.is_built {
-            search.has_built();
-            if !may_try || !search.try_more() {
-                break (written, round);
+        // A round that is stopped ends all, so there has to be room for the next ones.
+        let has_time =
+            began.elapsed() < time / 2 && began.elapsed() + 3 * round_began.elapsed() < time;
+        let faults = (!round.is_built).then(|| faults(&cargo, &round));
+        match search.after(faults.as_ref(), &written, has_time) {
+            Next::Build => written = write(ctx, &input, &search.without()).await?,
+            Next::Done => break round,
+            Next::Unexplained => {
+                let text = text_of(&faults.unwrap_or_default(), &round);
+                return Err(unexplained(ctx, &mut cargo, text).await);
             }
-            continue;
-        }
-        let faults = faults(&cargo, &round);
-        if search.is_trying() {
-            if may_try {
-                search.has_failed(&faults, &written, rounds);
-                search.try_more();
-            } else {
-                search.give_up();
-            }
-        } else if rounds >= MOST_ROUNDS || !search.has_failed(&faults, &written, rounds) {
-            return Err(unexplained(ctx, &mut cargo, text_of(&faults, &round)).await);
         }
     };
     match cargo.holds_file(&round.artifacts) {
@@ -167,17 +177,65 @@ pub async fn build(ctx: &BuildContext<'_>) -> Result<Built, BuildError> {
         Holds::OnlyTests => return Err(BuildError::OnlyForTests),
         Holds::Program => {}
     }
-    let compiled = compiled(&cargo, &round, &written);
+    let mut compiled = compiled(&cargo, &round, &written);
+    if compiled.is_empty() && !written.switched.is_empty() && round.unread == 0 {
+        if !is_code(ctx, &mut cargo, &written).await? {
+            return Err(BuildError::NotBuilt { why: ONLY_READ });
+        }
+        put(ctx, &written.source)?;
+        round = cargo.build().await?;
+        if !round.is_built {
+            let text = text_of(&faults(&cargo, &round), &round);
+            return Err(unexplained(ctx, &mut cargo, text).await);
+        }
+        compiled = self::compiled(&cargo, &round, &written);
+    }
+    let elsewhere = if round.unread > 0 {
+        NOT_KNOWN
+    } else {
+        NOT_COMPILED_HERE
+    };
     let programs = cargo.programs(&round.artifacts).await?;
-    let without_switch = without_switch.unwrap_or_default();
-    let (instrumented, left_out) = sort_out(written, &without_switch, &search.without, &compiled);
+    let (instrumented, left_out) =
+        sort_out(written, &without_switch, &search, &compiled, elsewhere);
     Ok(Built {
         instrumented,
         programs,
         left_out,
-        rounds,
+        rounds: search.rounds(),
+        unread: round.unread,
         took: began.elapsed(),
     })
+}
+
+async fn new_search(
+    ctx: &BuildContext<'_>,
+    input: &Arc<(String, Found)>,
+    written: &Instrumented,
+) -> Result<Search, BuildError> {
+    let input = Arc::clone(input);
+    let names = tokio::task::spawn_blocking(move || ConstNames::of(&input.0)).await;
+    let names = names.map_err(|error| cannot_prepare(io::Error::other(error)))?;
+    let mutants = ctx.found.mutants.iter();
+    let expressions = mutants.filter(|m| matches!(m.place, Place::Expression));
+    let expressions = expressions.map(|m| m.id).collect();
+    Ok(Search::new(written, names, expressions, MOST_ROUNDS))
+}
+
+/// Whether the compiler reads the file as code, and not only with `include_str!`. For when it has
+/// compiled no switch of it, which is also so when each of them is for another system.
+async fn is_code(
+    ctx: &BuildContext<'_>,
+    cargo: &mut Cargo<'_>,
+    written: &Instrumented,
+) -> Result<bool, BuildError> {
+    let end = written.source.len();
+    let probe = "\nfn chaos_probe() { ::chaos_rt::on(0); }\n";
+    put(ctx, &format!("{}{probe}", written.source))?;
+    let round = cargo.build().await?;
+    let is_file = cargo.is_audited_file();
+    let mut places = (round.said.iter()).flat_map(|said| said.switch_places(&is_file));
+    Ok(!round.is_built || round.unread > 0 || places.any(|(start, _)| start > end))
 }
 
 /// The unchanged file, for tests that fail without a change. Puts the changed one back afterwards.
@@ -237,7 +295,7 @@ fn compiled(cargo: &Cargo<'_>, round: &Round, written: &Instrumented) -> BTreeSe
         .collect()
 }
 
-/// The errors as the compiler shows them, or else what cargo says.
+/// The errors as the compiler shows them, or else what cargo says, and how much of it is missing.
 fn text_of(faults: &BTreeSet<Fault>, round: &Round) -> String {
     let mut text = String::new();
     for fault in faults {
@@ -249,6 +307,12 @@ fn text_of(faults: &BTreeSet<Fault>, round: &Round) -> String {
     }
     if text.is_empty() {
         text.push_str(&round.text);
+    }
+    if round.unread > 0 {
+        text.push_str(&format!(
+            "\n{} messages of cargo could not be read.",
+            round.unread
+        ));
     }
     text.trim().to_string()
 }
@@ -272,24 +336,33 @@ async fn unexplained(ctx: &BuildContext<'_>, cargo: &mut Cargo<'_>, text: String
 fn sort_out(
     mut written: Instrumented,
     without_switch: &BTreeSet<u32>,
-    without: &Without,
+    search: &Search,
     compiled: &BTreeSet<u32>,
+    elsewhere: &'static str,
 ) -> (Instrumented, Vec<LeftOut>) {
     let (own, mut of_build): (Vec<_>, Vec<_>) =
         (written.left_out.into_iter()).partition(|left_out| without_switch.contains(&left_out.id));
     written.left_out = own;
     for left_out in &mut of_build {
-        if without.mutants.contains(&left_out.id) {
-            left_out.reason = DOES_NOT_COMPILE;
-        }
+        left_out.reason = reason_of(search.reason(left_out.id), left_out.reason);
     }
-    let elsewhere = written.switched.iter().filter(|id| !compiled.contains(id));
-    of_build.extend(elsewhere.map(|&id| LeftOut {
+    let not_compiled = written.switched.iter().filter(|id| !compiled.contains(id));
+    of_build.extend(not_compiled.map(|&id| LeftOut {
         id,
-        reason: NOT_COMPILED_HERE,
+        reason: elsewhere,
     }));
     of_build.sort_by_key(|left_out| left_out.id);
     (written, of_build)
+}
+
+/// `own` is what `instrument` says of a change that the search has taken out.
+fn reason_of(found: Option<&'static str>, own: &'static str) -> &'static str {
+    match found {
+        // It says more there: the switch can be what does not compile.
+        Some(DOES_NOT_COMPILE | NO_SWITCH_HERE) if own != NO_COMPILE => own,
+        Some(found) => found,
+        None => own,
+    }
 }
 
 /// Makes the copy ready for cargo.
@@ -333,4 +406,23 @@ fn renew_dates(folder: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_that_says_more_stays() {
+        let behind = "the code does not compile with it, or not with a switch for it";
+        assert_eq!(
+            reason_of(Some(DOES_NOT_COMPILE), NO_COMPILE),
+            DOES_NOT_COMPILE
+        );
+        assert_eq!(reason_of(Some(NO_SWITCH_HERE), NO_COMPILE), NO_SWITCH_HERE);
+        assert_eq!(reason_of(Some(DOES_NOT_COMPILE), behind), behind);
+        assert_eq!(reason_of(Some(NOT_TRIED), behind), NOT_TRIED);
+        let constant = "a constant uses this function";
+        assert_eq!(reason_of(None, constant), constant);
+    }
 }

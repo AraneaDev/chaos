@@ -145,7 +145,8 @@ fn is_of_build_script(program: &Path) -> bool {
 }
 
 fn is_library(file: &Path) -> bool {
-    let known = ["rlib", "rmeta", "so", "dylib", "a"];
+    // Not those that a program loads: one that replaces it in place would do that here too.
+    let known = ["rlib", "rmeta", "a"];
     let extension = file.extension().and_then(OsStr::to_str);
     extension.is_some_and(|extension| known.contains(&extension))
 }
