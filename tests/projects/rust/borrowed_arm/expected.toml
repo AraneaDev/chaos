@@ -1,0 +1,55 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "block"
+replacement = "{ Box::leak(Box::new(Vec::new())) }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "block"
+replacement = "{ Box::leak(Box::new(vec![0])) }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "block"
+replacement = "{ Box::leak(Box::new(vec![1])) }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "match"
+replacement = "never matches"
+outcome = "not_measured"
+reason = "a switch does not compile here"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "return"
+replacement = "Box::leak(Box::new(Vec::new()))"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "block"
+replacement = "{ true }"
+outcome = "survived"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"
