@@ -16,6 +16,7 @@ pub(super) fn fingerprint_of(
         TestRunner::Pytest => fingerprint(project, settings, None)?,
         TestRunner::Node(runner) => fingerprint(project, settings, Some(runner))?,
         TestRunner::PhpUnit(runner) => fingerprint_php(project, settings, runner)?,
+        TestRunner::Cargo(_) => return Err("not yet for Rust".to_string()),
     };
     let changed = || format!("{} changed while Chaos read it", project.file.display());
     let bytes = std::fs::read(&project.file).map_err(|_| changed())?;

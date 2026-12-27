@@ -57,6 +57,43 @@ test('discount', () => {
 });
 ";
 
+pub const PRICE_RS: &str = "\
+pub struct Order {
+    pub price: i32,
+    pub amount: i32,
+}
+
+impl Order {
+    pub fn total(&self) -> i32 {
+        self.price * self.amount
+    }
+}
+
+pub fn reduced(price: i32) -> i32 {
+    if price > 100 { price - 10 } else { price }
+}
+
+pub fn unused(price: i32) -> bool {
+    price == 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn total_is_right() {
+        assert_eq!(Order { price: 3, amount: 2 }.total(), 6);
+    }
+
+    #[test]
+    fn a_high_price_is_reduced() {
+        assert_eq!(reduced(200), 190);
+        assert_eq!(reduced(50), 50);
+    }
+}
+";
+
 pub struct Project {
     // Short on purpose: a socket path is limited to about 100 bytes on macOS.
     pub tmp: TempDir,
@@ -115,6 +152,16 @@ impl Project {
         project.write("price.ts", PRICE_TS);
         project.write("price.test.ts", PRICE_TS_TESTS);
         super::link_vitest(5, &project.repo.join("node_modules"));
+        project
+    }
+
+    /// A crate with the same gap in its tests, and a function that no test calls.
+    pub fn priced_rust() -> Project {
+        let project = Project::new();
+        let manifest = "[package]\nname = \"price\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        project.write("Cargo.toml", manifest);
+        project.write("chaos.toml", "workers = 1\ntime_limit = 300\n");
+        project.write("src/lib.rs", PRICE_RS);
         project
     }
 

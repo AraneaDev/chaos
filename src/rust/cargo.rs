@@ -107,6 +107,39 @@ pub struct Workspace {
     pub includes_outside: Vec<(PathBuf, PathBuf)>,
 }
 
+/// How many packages a note names.
+const NAMED: usize = 3;
+
+impl Workspace {
+    /// Tells which packages depend on this one while none of their tests run.
+    pub(crate) fn not_run_note(&self) -> Option<String> {
+        let runs = |name: &&String| self.chosen.iter().any(|target| target.package == **name);
+        let mut names: Vec<&str> = (self.dependents.iter())
+            .filter(|name| !runs(name))
+            .map(String::as_str)
+            .collect();
+        let more = names.len().saturating_sub(NAMED);
+        names.truncate(NAMED);
+        let last = if more > 0 {
+            format!("{more} more")
+        } else {
+            names.pop()?.to_string()
+        };
+        Some(if names.is_empty() {
+            format!(
+                "{last} depends on this package. Its tests did not run. Name it in the setting \
+                 `tests`."
+            )
+        } else {
+            format!(
+                "{} and {last} depend on this package. Their tests did not run. Name them in the \
+                 setting `tests`.",
+                names.join(", ")
+            )
+        })
+    }
+}
+
 /// Which features are on, from `features` in chaos.toml.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Features {

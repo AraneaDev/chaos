@@ -557,6 +557,31 @@ async fn a_panic_in_verify_is_a_tool_error() {
     assert_eq!(result["isError"], json!(false), "{result}");
 }
 
+/// The same crate and numbers as in `cli.rs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_of_a_rust_file() {
+    let project = Project::priced_rust();
+    let server = Server::start(&project).await;
+    let result = call(&server, json!({"file": "src/lib.rs"})).await;
+    assert_eq!(result["isError"], json!(false), "{result}");
+    let text = text_of(&result);
+    assert!(
+        text.starts_with("src/lib.rs   score 69   36 mutants   "),
+        "{text}"
+    );
+    let data = &result["structuredContent"];
+    for (key, count) in [
+        ("killed", 23),
+        ("survived", 3),
+        ("not_reached", 7),
+        ("tests_run", 2),
+    ] {
+        assert_eq!(data[key], count, "{key} in {data}");
+    }
+    assert!(data["phases"]["building"].as_u64().unwrap() > 0, "{data}");
+    assert_eq!(project.sandboxes(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn audit_returns_text_and_structured_data() {
     let project = Project::priced();

@@ -2,6 +2,8 @@
 //!
 //! Both forms come from the same `Report`, so they never disagree about a number.
 
+mod rust;
+
 use crate::audit::Listing;
 use crate::ignored::{Entry, FILE, IgnoredChange};
 use crate::mutant::{FIRST_SIDE, LAST_SIDE, Mutant, Mutator, Outcome, Place, RAISES, Skipped};
@@ -9,6 +11,7 @@ use crate::project::Language;
 use crate::schedule::{Progress, Results, STOPPED_BY_SETTING, reason};
 use crate::switches::{LeftOut, NOT_VALID};
 use crate::typescript::instrument::BREAKS_FILE;
+use rust::RustReport;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -142,7 +145,8 @@ fn php_hint(mutant: &Mutant) -> Option<&'static str> {
 
 pub(crate) fn hint_in(mutant: &Mutant, language: Language) -> &'static str {
     match language {
-        Language::Python | Language::Rust => hint_of(mutant),
+        Language::Python => hint_of(mutant),
+        Language::Rust => rust::hint(mutant).unwrap_or_else(|| hint_of(mutant)),
         Language::TypeScript => typescript_hint(mutant).unwrap_or_else(|| hint_of(mutant)),
         Language::Php => php_hint(mutant)
             .or_else(|| typescript_hint(mutant))
@@ -299,7 +303,7 @@ pub struct Report {
     /// lines is one of them. Empty when none changed. Absent when the file is new since then, so
     /// all of it changed. With `lines` as well, a change had to meet both.
     pub changed_lines: Option<Vec<LineRange>>,
-    /// Test files that were run for the mutants.
+    /// Test files that were run for the mutants. For Rust, the test programs.
     pub test_files_used: usize,
     /// Test files that can load the file and were not used.
     pub test_files_left_out: usize,
@@ -345,6 +349,9 @@ pub struct Report {
     /// What you should know about the project and its tests, such as a folder that is not copied,
     /// tests that fail without any change, or which config of a workspace was used.
     pub notes: Vec<String>,
+    /// Its fields are beside the others. They are absent for another language.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub of_rust: Option<RustReport>,
 }
 
 /// A result that was not tested again, and the run that measured it.
@@ -609,6 +616,8 @@ impl Report {
             reused_from: Vec::new(),
             sandbox_left_behind: None,
             notes: vec![],
+            of_rust: (results.and_then(|r| r.of_rust.as_ref()))
+                .map(|of| RustReport::new(of, &by_id)),
         }
     }
 
@@ -650,7 +659,9 @@ impl Report {
                 if outdated == 1 { "it" } else { "them" }
             );
         }
-        if self.test_files_used > 0 || self.test_files_left_out > 0 {
+        if let Some(rust) = &self.of_rust {
+            rust.lines(&mut out);
+        } else if self.test_files_used > 0 || self.test_files_left_out > 0 {
             let _ = write!(out, "Used {}.", files(self.test_files_used));
             if self.test_files_left_out > 0 {
                 let more = self.test_files_left_out;
@@ -782,9 +793,14 @@ impl Report {
             out.push('\n');
         }
         if let Some(test) = &self.still_running {
+            let what = if self.of_rust.is_some() {
+                "tests"
+            } else {
+                "test files"
+            };
             let _ = writeln!(
                 out,
-                "No time for the other test files: {test} was still running."
+                "No time for the other {what}: {test} was still running."
             );
         }
         if self.test_files_not_tried > 0 {
@@ -946,7 +962,8 @@ pub(crate) fn copy_is_left(path: &str) -> String {
 
 pub(crate) fn no_test_loads(language: Language) -> &'static str {
     match language {
-        Language::Python | Language::Rust => "No test loads this file.",
+        Language::Python => "No test loads this file.",
+        Language::Rust => "No test runs any code of this file.",
         // Such a process does not have to say anything.
         Language::Php => {
             "No test was seen to load this file. A program that a test starts can have used the \
@@ -1494,6 +1511,7 @@ mod tests {
             reused_from: Vec::new(),
             sandbox_left_behind: None,
             notes: vec![],
+            of_rust: None,
         }
     }
 

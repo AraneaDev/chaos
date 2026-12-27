@@ -351,8 +351,6 @@ pub enum SetupError {
         real: PathBuf,
         top: PathBuf,
     },
-    #[error("Chaos cannot audit Rust yet, so it did not audit {}. It audits Python, TypeScript, JavaScript and PHP.", .0.display())]
-    RustNotYet(PathBuf),
     #[error(
         "{0} is a build script. Cargo runs it before any test, so no test can notice a change in it. Audit a file that the tests use instead."
     )]

@@ -16,7 +16,7 @@ use crate::python::parse::NoStack;
 use crate::python::select::select_tests;
 use crate::report::{Facts, LineRange, Report, Reused};
 use crate::runs::{self, Limit, RunError, RunId, SavedMutant, SavedResult, SavedRun};
-use crate::rust::cargo::find_workspace;
+use crate::rust::cargo::{Workspace, find_workspace};
 use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, Results, test_mutants};
 use crate::switches::LeftOut;
@@ -655,11 +655,13 @@ impl Job<'_> {
         })
         .await??;
         notes.clone_from(&project.notes);
+        // For Rust this looks at much more than the runner, and at whether the file can be audited at
+        // all. That is said before anything about its text.
+        let mut runner = None;
         if language == Language::Rust {
-            // What cannot be audited in any case is said first.
-            let file = project.file.clone();
-            blocking(move || find_workspace(&project, &settings)).await??;
-            return Err(SetupError::RustNotYet(file).into());
+            let (project, settings) = (project.clone(), settings.clone());
+            let find = move || TestRunner::find(&project, &settings, language);
+            runner = Some(blocking(find).await??);
         }
         // A large file takes a while, and the runtime may have to answer somebody meanwhile.
         let read = blocking({
@@ -688,17 +690,21 @@ impl Job<'_> {
             });
         }
 
-        let runner = blocking({
-            let (project, settings) = (project.clone(), settings.clone());
-            move || TestRunner::find(&project, &settings, language)
-        })
-        .await??;
+        let runner = match runner {
+            Some(runner) => runner,
+            None => {
+                let (project, settings) = (project.clone(), settings.clone());
+                blocking(move || TestRunner::find(&project, &settings, language)).await??
+            }
+        };
         if let TestRunner::Node(runner) = &runner {
             notes.extend(runner.notes.iter().cloned());
         }
         // Before the copy, so that a change after this shows in the one after the tests.
         let print = match reuse {
             Reuse::Never => None,
+            // Not yet for Rust.
+            _ if language == Language::Rust => None,
             Reuse::Fresh | Reuse::Yes => {
                 let (project, settings, runner) =
                     (project.clone(), settings.clone(), runner.clone());
@@ -793,6 +799,7 @@ impl Job<'_> {
                 TestRunner::Pytest => steps.python(stop, progress).await,
                 TestRunner::Node(runner) => steps.typescript(runner, stop, progress, notes).await,
                 TestRunner::PhpUnit(runner) => steps.php(runner, stop, progress, notes).await,
+                TestRunner::Cargo(workspace) => steps.rust(workspace, stop, progress, notes).await,
             }
         }
         .await;
@@ -923,6 +930,7 @@ enum TestRunner {
     Pytest,
     Node(Runner),
     PhpUnit(php::runner::Runner),
+    Cargo(Box<Workspace>),
 }
 
 impl TestRunner {
@@ -935,7 +943,7 @@ impl TestRunner {
             Language::Python => TestRunner::Pytest,
             Language::TypeScript => TestRunner::Node(find_runner(project, settings)?),
             Language::Php => TestRunner::PhpUnit(php::runner::find_runner(project, settings)?),
-            Language::Rust => return Err(SetupError::RustNotYet(project.file.clone())),
+            Language::Rust => TestRunner::Cargo(Box::new(find_workspace(project, settings)?)),
         })
     }
 
@@ -1074,6 +1082,41 @@ impl Steps<'_> {
         };
         let results = php::schedule::test_mutants(&context, stop, progress, notes).await?;
         Ok((results, instrumented.left_out))
+    }
+
+    async fn rust(
+        self,
+        workspace: &Workspace,
+        stop: CancellationToken,
+        progress: impl Fn(Progress),
+        notes: &mut Vec<String>,
+    ) -> Result<(Results, Vec<LeftOut>), AuditError> {
+        let cache = self.sandbox.cache().to_path_buf();
+        let folder = blocking(move || rust::build::BuildFolder::create(&cache)).await?;
+        let folder = folder.map_err(|error| Failure::Runner {
+            text: format!("Chaos could not make a folder to build in: {error}"),
+        })?;
+        notes.extend(workspace.not_run_note());
+        let context = rust::schedule::Context {
+            project: self.project,
+            workspace,
+            sandbox: self.sandbox,
+            source: &self.read.source,
+            found: &self.read.found,
+            mutants: self.to_test,
+            settings: self.settings,
+            deadline: self.deadline,
+            machine: &crate::limits::Machine::now,
+            token: crate::sandbox::random_u32().max(1),
+            folder: &folder,
+        };
+        let results = rust::schedule::test_mutants(&context, stop, progress, notes).await;
+        // Deleting many files takes a while.
+        blocking(move || drop(folder)).await?;
+        let results = results?;
+        let of_rust = results.of_rust.as_ref();
+        let left_out = of_rust.map_or_else(Vec::new, |of| of.left_out.clone());
+        Ok((results, left_out))
     }
 }
 

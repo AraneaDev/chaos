@@ -3554,6 +3554,123 @@ fn list_of_a_rust_file_as_json_has_the_place_of_each_mutant_and_why_others_are_n
     );
 }
 
+/// The numbers are counted by hand. All 7 changes of `total` are noticed, and 16 of the 19 of
+/// `reduced`: not that of `>` in `>=`, and not those of 100 in 99 and 101. No test calls `unused`,
+/// which has 7. The word `const` cannot go in front of the 3 functions.
+#[test]
+fn an_audit_of_a_rust_file() {
+    let project = Project::priced_rust();
+    let (code, out, err) = run(&project, &["audit", "src/lib.rs"]);
+    assert_eq!(code, 0, "{err}");
+    let first = out.lines().next().unwrap();
+    assert!(
+        first.starts_with("src/lib.rs   score 69   36 mutants   "),
+        "{out}"
+    );
+    let mut lines = out.lines().skip(1);
+    for expected in [
+        "23 caught, 0 timed out, 3 survived, 7 not reached by the tests that ran",
+        "3 not scored: 3 could not be switched. String mutations are off.",
+        "Ran 2 tests in 1 program: price.",
+        "",
+        "Survived, worst first (2 of 2 places):",
+    ] {
+        assert_eq!(lines.next(), Some(expected), "{out}");
+    }
+    assert!(
+        !out.contains("does not compile") && !out.contains("Partial"),
+        "{out}"
+    );
+
+    let (code, out, err) = run(&project, &["audit", "--json", "src/lib.rs"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    for (key, count) in [
+        ("score", 69),
+        ("mutants", 36),
+        ("killed", 23),
+        ("timed_out", 0),
+        ("survived", 3),
+        ("not_reached", 7),
+        ("tests_run", 2),
+        ("test_files_used", 1),
+        ("workers", 1),
+    ] {
+        assert_eq!(report[key], count, "{key} in {out}");
+    }
+    assert_eq!(report["test_programs"], serde_json::json!(["price"]));
+    assert_eq!(report["not_compiled"], serde_json::json!([]));
+    assert!(report["run"].is_string(), "{out}");
+    for phase in ["building", "first_run", "changes"] {
+        assert!(
+            report["phases"][phase].as_u64().unwrap() > 0,
+            "{phase} in {out}"
+        );
+    }
+    assert_eq!(project.sandboxes(), 0);
+    let builds = fs::read_dir(project.base().join(".cache/chaos/builds")).unwrap();
+    assert_eq!(
+        builds
+            .filter(|e| e.as_ref().unwrap().path().is_dir())
+            .count(),
+        0
+    );
+    assert!(!project.base().join("repo/target").exists());
+}
+
+/// What the build left out is told by name, and which tests of the workspace did not run.
+#[test]
+fn an_audit_of_a_rust_file_tells_what_did_not_run() {
+    let project = Project::new();
+    let manifest = |name: &str, more: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{more}")
+    };
+    project.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+    );
+    project.write("a/Cargo.toml", &manifest("a", ""));
+    project.write(
+        "b/Cargo.toml",
+        &manifest("b", "[dependencies]\na = { path = \"../a\" }\n"),
+    );
+    project.write(
+        "b/src/lib.rs",
+        "#[test] fn uses() { assert_eq!(a::twice(2), 4); }\n",
+    );
+    // A time minus a time is fine and a time by a time is nothing. The other system is not this one.
+    project.write(
+        "a/src/lib.rs",
+        "use std::time::Duration; pub fn both(a: Duration, b: Duration) -> Duration { a + b }
+#[cfg(windows)] pub fn there(x: i32) -> i32 { x + 1 }
+pub fn twice(x: i32) -> i32 { x * 2 }
+#[test] fn it() { both(Duration::ZERO, Duration::ZERO); }
+",
+    );
+    let (code, out, err) = run(&project, &["audit", "--json", "a/src/lib.rs"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let note = "b depends on this package. Its tests did not run. Name it in the setting `tests`.";
+    assert!(
+        report["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it == note),
+        "{out}"
+    );
+    let left_out = report["not_compiled"].as_array().unwrap();
+    let why = |line: u64, original: &str| {
+        let mut all = left_out.iter();
+        let it = all.find(|it| it["line"] == line && it["original"] == original);
+        it.unwrap_or_else(|| panic!("{original} not in {out}"))["reason"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(why(1, "a + b"), "it does not compile");
+    assert!(why(2, "x + 1").starts_with("not compiled here"), "{out}");
+}
+
 /// The checks of the project come first, so that their messages are there before the rest is.
 #[test]
 fn a_rust_file_is_refused_with_the_reason_that_comes_first() {
@@ -3571,8 +3688,13 @@ fn a_rust_file_is_refused_with_the_reason_that_comes_first() {
         "crate/Cargo.toml",
         "[package]\nname = \"a\"\nedition = \"2021\"\n",
     );
-    let err = audit(&["audit", "crate/src/lib.rs"]);
-    assert!(err.contains("Chaos cannot audit Rust yet"), "{err}");
+    project.write("crate/src/lib.rs", "#[cfg(test)] mod help;\n");
+    project.write("crate/src/help.rs", "pub fn f() -> i32 { 1 + 2 }\n");
+    let err = audit(&["audit", "crate/src/help.rs"]);
+    assert!(err.contains("only compiled for tests"), "{err}");
+    let (code, out, err) = run(&project, &["audit", "crate/src/lib.rs"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("nothing to test"), "{out}");
     let (code, out, err) = run(&project, &["check", "crate"]);
     assert_eq!(code, 0, "{err}");
     let line = out.lines().rfind(|line| line.starts_with("Rust:")).unwrap();
