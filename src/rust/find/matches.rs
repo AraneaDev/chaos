@@ -13,7 +13,7 @@ fn parts(arm: &Arm) -> (&Pat, Option<&Expr>) {
 
 impl Finder<'_> {
     pub(super) fn r#match(&mut self, node: &ExprMatch) {
-        self.visit_expr(&node.expr);
+        self.in_place(None, &node.expr);
         let arms: Vec<&Arm> = (node.arms.iter())
             .filter(|arm| !is_test(&arm.attrs))
             .collect();

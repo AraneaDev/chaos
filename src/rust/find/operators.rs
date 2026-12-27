@@ -111,12 +111,23 @@ impl Finder<'_> {
         } else {
             self.calculation(it, node, sign);
         }
+        let is_comparison = is_order(sign) || is_equality(sign);
+        // What a comparison gives holds on to nothing.
+        let whole = (is_comparison && !self.is_long()).then(|| span_of(it));
         self.operators += 1;
         for side in [&node.left, &node.right] {
             if is_logical {
                 self.role = side_role(&node.op);
             }
-            self.visit_expr(side);
+            if is_comparison {
+                self.in_place(whole, side);
+            } else {
+                // The left of `a += b`. For a calculation it makes no difference: what it takes
+                // is copied or a value of its own.
+                self.is_place =
+                    !is_logical && sign.ends_with('=') && std::ptr::eq(side, &node.left);
+                self.visit_expr(side);
+            }
         }
         self.operators -= 1;
     }

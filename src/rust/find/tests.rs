@@ -103,6 +103,17 @@ fn constants_are_noted() {
             "{file}"
         );
     }
+    for file in [
+        "const _: () = assert!(1 + B > a);",
+        "static A: B = vec![1 + B];",
+        "const A: bool = matches!(a, _ if 1 + B > c);",
+    ] {
+        assert!(made_in(file, Arithmetic).is_empty(), "{file}");
+        assert!(
+            skipped_in(file).contains(&constant("1 + B", Arithmetic)),
+            "{file}"
+        );
+    }
     assert_eq!(made_in("const fn f() -> u8 { a + 1 }", Number).len(), 2);
 }
 

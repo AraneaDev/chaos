@@ -79,8 +79,7 @@ impl Finder<'_> {
     pub(super) fn read_macro(&mut self, mac: &Macro) {
         let name = name_of(&mac.path);
         let name = name.as_str();
-        // There the reason is that it is a constant, and nobody knows what is in it.
-        if mac.tokens.is_empty() || self.blocked == Some(CONSTANT) {
+        if mac.tokens.is_empty() {
             return;
         }
         let was_read = match (name, values_before_format(name)) {
@@ -89,7 +88,9 @@ impl Finder<'_> {
             (_, Some(format)) => self.values(mac, Some(format)),
             _ => {
                 let is_log = calls::is_of_a_logger(&mac.path) || LOGS.contains(&name);
-                if !is_log && !NOTHING_RUNS.contains(&name) {
+                // In a constant nothing could change either, whatever is in it.
+                let is_constant = self.blocked == Some(CONSTANT);
+                if !is_log && !is_constant && !NOTHING_RUNS.contains(&name) {
                     self.skip(Mutator::Call, span_of(mac), UNKNOWN_MACRO);
                 }
                 return;
@@ -134,10 +135,12 @@ impl Finder<'_> {
             return false;
         };
         for (index, value) in values.iter().enumerate() {
+            // These macros look at what they get, except for a test.
+            self.is_place = format.is_some_and(|format| format != 1 || index > 0);
             match value {
                 Expr::Lit(ExprLit {
                     lit: Lit::Str(_), ..
-                }) if format == Some(index) => {}
+                }) if format == Some(index) => self.is_place = false,
                 // `a = 1` gives a value a name.
                 Expr::Assign(named) if format.is_some_and(|format| index > format) => {
                     self.visit_expr(&named.right);

@@ -59,12 +59,123 @@ fn changes_a_copy(name: &str, arguments: usize) -> bool {
     }
 }
 
-/// Methods that can give a part of what they are on, or a reference to an item of it.
-fn gives_a_part(name: &str) -> bool {
-    matches!(
-        name,
-        "first" | "last" | "find" | "rfind" | "min" | "max" | "min_by_key" | "max_by_key"
-    )
+/// Whether this can give a part of something that is gone at the end of the switch around it, or a
+/// reference to an item of it.
+fn gives_a_part_of_a_temporary(name: &str, node: &ExprMethodCall) -> bool {
+    match name {
+        "first" | "last" | "find" | "rfind" | "min_by_key" | "max_by_key" => {}
+        // One of the two, and mostly a number.
+        "min" | "max" if node.args.len() == 1 => {
+            return [&*node.receiver, &node.args[0]].into_iter().any(|one| {
+                matches!(without_brackets(one), Expr::Reference(_)) && is_temporary(one)
+            });
+        }
+        "min" | "max" => {}
+        _ if trims(name, node.args.len()) => {}
+        _ => return false,
+    }
+    is_temporary(&node.receiver)
+}
+
+/// Methods that give another look at what they are on.
+const LOOKS: [&str; 6] = [
+    "as_bytes",
+    "as_mut",
+    "as_mut_slice",
+    "as_ref",
+    "as_slice",
+    "as_str",
+];
+
+/// Methods that give an iterator.
+const ITERATORS: [&str; 15] = [
+    "bytes",
+    "char_indices",
+    "chars",
+    "chunks",
+    "drain",
+    "into_iter",
+    "iter",
+    "iter_mut",
+    "keys",
+    "lines",
+    "rsplit",
+    "split",
+    "split_whitespace",
+    "values",
+    "values_mut",
+];
+
+/// Methods that give another iterator, and that nothing else has.
+const ADAPTERS: [&str; 15] = [
+    "by_ref",
+    "chain",
+    "cycle",
+    "enumerate",
+    "filter_map",
+    "flat_map",
+    "fuse",
+    "map_while",
+    "peekable",
+    "rev",
+    "scan",
+    "skip",
+    "skip_while",
+    "step_by",
+    "take_while",
+];
+
+/// The same, but an `Option` has these too.
+const OF_BOTH: [&str; 7] = [
+    "cloned", "copied", "filter", "flatten", "inspect", "map", "zip",
+];
+
+/// Methods that give an iterator with items of its own.
+const OWN_ITEMS: [&str; 7] = [
+    "bytes",
+    "char_indices",
+    "chars",
+    "cloned",
+    "copied",
+    "drain",
+    "into_iter",
+];
+
+fn is_adapter(name: &str, arguments: usize) -> bool {
+    ADAPTERS.contains(&name) || name == "take" && arguments == 1
+}
+
+/// Whether what comes out can stay when what this gives goes away, as with an iterator.
+fn looks_through(name: &str, arguments: usize) -> bool {
+    trims(name, arguments)
+        || is_adapter(name, arguments)
+        || [&LOOKS[..], &ITERATORS, &OF_BOTH]
+            .iter()
+            .any(|all| all.contains(&name))
+}
+
+/// Whether this is an iterator with a closure in it. Two of those are never of the same type, so
+/// they cannot be the two sides of a switch. `a.first().map(|b| c)` is none.
+fn holds_a_closure(mut node: &ExprMethodCall) -> bool {
+    let (mut has_closure, mut is_iterator) = (false, false);
+    loop {
+        let name = node.method.to_string();
+        let name = name.as_str();
+        let starts = ITERATORS.contains(&name);
+        let is_adapter = is_adapter(name, node.args.len());
+        if !starts && !is_adapter && !OF_BOTH.contains(&name) {
+            return false;
+        }
+        has_closure |= (node.args.iter()).any(|it| matches!(it, Expr::Closure(_)));
+        is_iterator |= starts || is_adapter;
+        if starts || has_closure && is_iterator {
+            return has_closure;
+        }
+        match without_brackets(&node.receiver) {
+            Expr::MethodCall(on) => node = on,
+            _ => return false,
+        }
+    }
 }
 
 /// Whether what this gives, or what it is a part of, can be gone at the end of the switch around
@@ -72,7 +183,20 @@ fn gives_a_part(name: &str) -> bool {
 fn is_temporary(mut it: &Expr) -> bool {
     loop {
         it = match without_brackets(it) {
-            Expr::Path(_) | Expr::Lit(_) => return false,
+            Expr::Path(_) | Expr::Lit(_) | Expr::Range(_) => return false,
+            Expr::MethodCall(node) => {
+                let name = node.method.to_string();
+                let joins = matches!(name.as_str(), "chain" | "zip");
+                if OWN_ITEMS.contains(&name.as_str()) {
+                    return false;
+                }
+                if !looks_through(&name, node.args.len())
+                    || joins && node.args.iter().any(is_temporary)
+                {
+                    return true;
+                }
+                &node.receiver
+            }
             Expr::Field(node) => &node.base,
             Expr::Index(node) => &node.expr,
             Expr::Reference(node) => &node.expr,
@@ -233,6 +357,8 @@ impl Finder<'_> {
             self.emit(Mutator::Logic, range, text);
         }
         self.operators += 1;
+        // `(a.b)(c)` calls `b` where it is.
+        self.is_place = true;
         visit::visit_expr_call(self, node);
         self.operators -= 1;
     }
@@ -245,10 +371,10 @@ impl Finder<'_> {
         role: Role,
         chain: Option<Span>,
     ) {
-        let whole = if self.is_long() {
+        let whole = if chain.is_some() || self.is_long() || holds_a_closure(node) {
             chain
         } else {
-            chain.or_else(|| Some(span_of(it)))
+            Some(span_of(it))
         };
         self.method(it, node, role, chain);
         self.operators += 1;
@@ -283,8 +409,7 @@ impl Finder<'_> {
         }
         // It can give a part of something that is gone at the end of the switch. That has to stay
         // for the rest of the chain.
-        let is_part = is_trim || gives_a_part(name);
-        let around = chain.filter(|_| is_part && is_temporary(&node.receiver));
+        let around = chain.filter(|_| gives_a_part_of_a_temporary(name, node));
 
         let mut changes = Vec::new();
         if on_what {
@@ -524,6 +649,191 @@ mod tests {
             ["1:5 a.trim() -> &(a)[..]"]
         );
         assert_eq!(made("x = c(a().trim());", Unwrap).len(), 1);
+    }
+
+    /// What changes for `src`, in this kind: the text that the switch is around.
+    fn held(src: &str, kind: Mutator) -> Vec<std::string::String> {
+        (made(src, kind).iter())
+            .map(|change| change.split(" -> ").next().unwrap())
+            .map(|change| change.split_once(' ').unwrap().1.to_string())
+            .collect()
+    }
+
+    /// An iterator over a variable can go away, its items stay.
+    #[test]
+    fn an_item_of_what_stays_changes_on_its_own() {
+        for (src, kind, expected) in [
+            (
+                "x = v.iter().max().unwrap().name == b;",
+                Logic,
+                "v.iter().max()",
+            ),
+            (
+                "x = &v.iter().find(c).unwrap().name;",
+                Unwrap,
+                "v.iter().find(c)",
+            ),
+            (
+                "println!(\"{}\", v.iter().max_by_key(c).unwrap().name);",
+                Logic,
+                "v.iter().max_by_key(c)",
+            ),
+            (
+                "v.iter_mut().find(c).unwrap().n += 1;",
+                Unwrap,
+                "v.iter_mut().find(c)",
+            ),
+            (
+                "for i in v.iter().max().into_iter().map(|p| p.n) {}",
+                Logic,
+                "v.iter().max()",
+            ),
+            (
+                "x = a.b.iter().rev().filter(|p| p.c).min().unwrap().n;",
+                Logic,
+                "a.b.iter().rev().filter(|p| p.c).min()",
+            ),
+            (
+                "x = a.values().zip(b.keys()).max().c();",
+                Logic,
+                "a.values().zip(b.keys()).max()",
+            ),
+            (
+                "x = a().into_iter().max().unwrap().n;",
+                Logic,
+                "a().into_iter().max()",
+            ),
+            (
+                "x = a().chars().rev().find(b).c();",
+                Unwrap,
+                "a().chars().rev().find(b)",
+            ),
+            ("x = (0..n).find(b).c();", Unwrap, "(0..n).find(b)"),
+            (
+                "x = a.as_slice().first().c();",
+                Unwrap,
+                "a.as_slice().first()",
+            ),
+            (
+                "x = a.as_str().trim().trim_matches(b).c();",
+                Unwrap,
+                "a.as_str().trim().trim_matches(b)",
+            ),
+            ("x = a.len().max(1).c();", Logic, "a.len().max(1)"),
+        ] {
+            assert_eq!(held(src, kind)[0], expected, "{src}");
+        }
+        for (src, kind, expected) in [
+            (
+                "x = a().iter().max().unwrap().n;",
+                Logic,
+                "a().iter().max().unwrap().n",
+            ),
+            (
+                "x = a.lock().unwrap().iter().min().unwrap().n;",
+                Logic,
+                "a.lock().unwrap().iter().min().unwrap().n",
+            ),
+            (
+                "x = a.iter().zip(b().iter()).max().c();",
+                Logic,
+                "a.iter().zip(b().iter()).max().c()",
+            ),
+            ("x = a.max(&b()).len();", Logic, "a.max(&b()).len()"),
+            (
+                "x = *a().iter().max().unwrap();",
+                Logic,
+                "*a().iter().max().unwrap()",
+            ),
+        ] {
+            assert_eq!(held(src, kind), [expected], "{src}");
+        }
+    }
+
+    /// A switch gives a value, and cannot stand where a place is needed or move out of one.
+    #[test]
+    fn a_chain_that_ends_in_a_place_is_held_where_it_can_be_a_value() {
+        let link = "a().first().unwrap()";
+        for (src, expected) in [
+            ("x = @.n;", "@.n"),
+            ("x = @.n + 1;", "@.n"),
+            ("let x: u8 = @.n;", "@.n"),
+            ("f(@.n[0]);", "@.n[0]"),
+            ("assert!(@.n);", "@.n"),
+            ("x = @.n.len();", "@.n.len()"),
+            ("x = &@.n.len();", "@.n.len()"),
+            ("x = @.n == b;", "@.n == b"),
+            ("x = b < &@.n[1..];", "b < &@.n[1..]"),
+            ("x = (*@).n != b;", "(*@).n != b"),
+            ("x = @ == b;", "@ == b"),
+            ("x = &@.n;", "@"),
+            ("x = &mut (@.n[0]);", "@"),
+            ("x = &@.b[1..];", "@"),
+            ("@.n = 1;", "@"),
+            ("@.n.m += 1;", "@"),
+            ("*@.n += 1;", "@"),
+            ("match @.n { _ => {} }", "@"),
+            ("if let b = @.n {}", "@"),
+            ("let ref x = @.n;", "@"),
+            ("let S { x } = @.n;", "@"),
+            ("let _ = @.n;", "@"),
+            ("println!(\"{}{a}\", @.n);", "@"),
+            ("println!(\"{a}\", a = @.n);", "@"),
+            ("assert_eq!(@.n, b);", "@"),
+            ("(@.n)(b);", "@"),
+        ] {
+            let src = src.replace('@', link);
+            assert_eq!(held(&src, Unwrap), [expected.replace('@', link)], "{src}");
+        }
+        assert_eq!(
+            made("x = a().trim() == b;", Unwrap),
+            ["1:5 a().trim() == b -> (&(a())[..]) == b"]
+        );
+    }
+
+    /// Two closures are never of the same type, and an iterator has the one it is made with in its
+    /// own.
+    #[test]
+    fn a_chain_that_holds_a_closure_is_not_the_end_of_a_switch() {
+        for (src, expected) in [
+            ("x = a().trim().chars().map(|c| c);", "a().trim().chars()"),
+            (
+                "x = a().trim().split(b).rev().filter(|c| d).map(|c| c).skip(e);",
+                "a().trim().split(b).rev()",
+            ),
+            (
+                "x = a().trim().chars().map(|c| c).collect();",
+                "a().trim().chars().map(|c| c).collect()",
+            ),
+            (
+                "x = a().trim().chars().map(b);",
+                "a().trim().chars().map(b)",
+            ),
+            (
+                "x = a().trim().split_once(b).map(|c| c);",
+                "a().trim().split_once(b).map(|c| c)",
+            ),
+        ] {
+            assert_eq!(held(src, Unwrap)[0], expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_logger_in_a_comparison_is_left_alone() {
+        for src in [
+            "x = log::a().trim() == b;",
+            "x = *log::a().trim();",
+            "x = &log::a(1).b;",
+        ] {
+            let found = found_in(&format!("fn f() {{ {src} }}"), &FindOptions::default());
+            assert!(
+                !found
+                    .mutants
+                    .iter()
+                    .any(|m| m.mutator == Unwrap || m.original == "1"),
+                "{src}"
+            );
+        }
     }
 
     #[test]

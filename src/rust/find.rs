@@ -120,6 +120,9 @@ struct Finder<'t> {
     role: Role,
     /// Set just before the walk goes to what a method, a field or a `?` is on: the whole chain.
     chain: Option<Span>,
+    /// Set just before the walk goes to something that is not moved or copied there, such as `a` in
+    /// `&a` and `a = b`. A switch gives a value, so it cannot stand there.
+    is_place: bool,
     /// The loops and named blocks around, the nearest last.
     around: Vec<Around>,
     /// What can take the place of a value that is given back here. Nothing when the type is not
@@ -150,6 +153,7 @@ impl<'t> Finder<'t> {
             operators: 0,
             role: Role::Value,
             chain: None,
+            is_place: false,
             around: Vec::new(),
             instead: Vec::new(),
             in_default: false,
@@ -317,6 +321,16 @@ impl<'t> Finder<'t> {
         self.chain = whole;
         self.visit_expr(on);
         self.chain = None;
+    }
+
+    /// Goes to something that is used where it is. `whole` is what can be a value around it.
+    fn in_place(&mut self, whole: Option<Span>, on: &Expr) {
+        // The end of a chain looks for this, and here that is not `on`.
+        if whole.is_some() && calls::is_on_a_logger(on) {
+            return;
+        }
+        self.is_place = true;
+        self.link(whole, on);
     }
 
     fn named(&mut self, name: String, walk: impl FnOnce(&mut Self)) {
@@ -600,6 +614,23 @@ impl<'ast> Visit<'ast> for Finder<'_> {
         }
     }
 
+    fn visit_local(&mut self, it: &'ast Local) {
+        self.visit_pat(&it.pat);
+        let Some(init) = &it.init else {
+            return;
+        };
+        let name = match &it.pat {
+            Pat::Type(typed) => &*typed.pat,
+            other => other,
+        };
+        // Only a name takes the value. The others look at it, or take a part.
+        self.is_place = !matches!(name, Pat::Ident(name) if name.by_ref.is_none());
+        self.visit_expr(&init.expr);
+        if let Some((_, other)) = &init.diverge {
+            self.visit_expr(other);
+        }
+    }
+
     fn visit_block(&mut self, it: &'ast Block) {
         // All but the last can only give `()` when there is no `;` behind them.
         if let Some((_, before)) = it.stmts.split_last() {
@@ -642,25 +673,44 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     fn visit_expr(&mut self, it: &'ast Expr) {
         let role = std::mem::take(&mut self.role);
         let chain = self.chain.take();
+        let is_place = std::mem::take(&mut self.is_place) && chain.is_none();
         // The end of a chain knows this for all of it.
         if is_test(own_attributes(it)) || chain.is_none() && calls::is_on_a_logger(it) {
             return;
         }
-        // The whole chain, for what this one is on.
-        let whole = |this: &Self| chain.or_else(|| (!this.is_long()).then(|| span_of(it)));
+        // The whole chain, for what this one is on. In a place that is only what comes before.
+        let whole =
+            |this: &Self| chain.or_else(|| (!is_place && !this.is_long()).then(|| span_of(it)));
         match it {
             Expr::Paren(node) => {
-                (self.role, self.chain) = (role, chain);
+                (self.role, self.chain, self.is_place) = (role, chain, is_place);
                 self.visit_expr(&node.expr);
             }
             Expr::Group(node) => {
-                (self.role, self.chain) = (role, chain);
+                (self.role, self.chain, self.is_place) = (role, chain, is_place);
                 self.visit_expr(&node.expr);
             }
-            Expr::Field(node) => self.link(whole(self), &node.base),
+            Expr::Field(node) => {
+                self.is_place = is_place;
+                self.link(whole(self), &node.base);
+            }
+            Expr::Unary(node) if matches!(node.op, UnOp::Deref(_)) => {
+                self.in_place(whole(self), &node.expr);
+            }
+            Expr::Reference(node) => self.in_place(chain, &node.expr),
+            Expr::RawAddr(node) => self.in_place(None, &node.expr),
+            Expr::Assign(node) => {
+                self.in_place(None, &node.left);
+                self.visit_expr(&node.right);
+            }
+            Expr::Let(node) => {
+                self.visit_pat(&node.pat);
+                self.in_place(None, &node.expr);
+            }
             Expr::Await(node) => self.link(whole(self), &node.base),
             Expr::Try(node) => self.link(whole(self), &node.expr),
             Expr::Index(node) => {
+                self.is_place = is_place;
                 self.link(whole(self), &node.expr);
                 self.visit_expr(&node.index);
             }

@@ -55,11 +55,14 @@ impl Finder<'_> {
             values.retain(|value| !value.contains(DEFAULT));
         }
         self.emptied(attributes, signature, body, &values, count);
-        if let ReturnType::Type(_, ty) = &signature.output
-            && cut
-            && !body.stmts.is_empty()
-        {
-            self.skip(Mutator::Block, span_of(ty), MANY_VALUES);
+        if cut && !body.stmts.is_empty() {
+            // One of the two that have these values.
+            let kind = if self.wanted(Mutator::Block) {
+                Mutator::Block
+            } else {
+                Mutator::Return
+            };
+            self.values_left_out(kind, &signature.output);
         }
         let is_unit = is_unit(&signature.output);
         if is_unit {
@@ -117,6 +120,12 @@ impl Finder<'_> {
         }
     }
 
+    fn values_left_out(&mut self, kind: Mutator, output: &ReturnType) {
+        if let ReturnType::Type(_, ty) = output {
+            self.skip(kind, span_of(ty), MANY_VALUES);
+        }
+    }
+
     /// Goes through code with a `return` and loops of its own.
     pub(super) fn body_of_its_own(&mut self, instead: Vec<String>, walk: impl FnOnce(&mut Self)) {
         let instead = std::mem::replace(&mut self.instead, instead);
@@ -136,7 +145,11 @@ impl Finder<'_> {
         let instead = if is_unit {
             Vec::new()
         } else {
-            of_return(&node.output).texts
+            let values = of_return(&node.output);
+            if values.cut {
+                self.values_left_out(Mutator::Return, &node.output);
+            }
+            values.texts
         };
         self.body_of_its_own(instead, |this| {
             this.given_back(&node.body);
@@ -326,6 +339,20 @@ mod tests {
             assert_eq!(skipped_in(&file), [noted]);
         }
         assert!(skipped_in("fn f() -> A<A<A<B>>> { a }").is_empty());
+        let ty = "A<A<A<A<B>>>>";
+        let noted = |kind| [(1, ty.to_string(), kind, MANY_VALUES)];
+        assert_eq!(skipped(&format!("x = |a| -> {ty} {{ a }};")), noted(Return));
+        let options = FindOptions {
+            off: vec![Block],
+            ..FindOptions::default()
+        };
+        let found = found_in(&format!("fn f() -> {ty} {{ a }}"), &options);
+        let kinds: Vec<_> = found
+            .skipped
+            .iter()
+            .map(|s| (s.mutator, s.reason))
+            .collect();
+        assert_eq!(kinds, [(Return, MANY_VALUES)]);
     }
 
     #[test]
