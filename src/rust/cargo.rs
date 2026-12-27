@@ -30,8 +30,8 @@ use crate::config::Settings;
 use crate::project::{Project, SetupError, ask_in};
 use crate::sandbox::Rules;
 use crate::typescript::runner::without_dots;
-pub(crate) use configs::target_folder;
-use configs::{Configs, configs_above, read_toml};
+pub(crate) use configs::{Configs, config_in};
+use configs::{configs_above, read_toml};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -203,6 +203,12 @@ fn usable_toolchain(
             value: value.to_string(),
         });
     }
+    if let Some((name, value)) = &source.workspace_wrapper {
+        return Err(SetupError::RustcWorkspaceWrapperSet {
+            name,
+            value: value.clone(),
+        });
+    }
     find_toolchain(project, source, timeout)
 }
 
@@ -215,6 +221,7 @@ const MANIFEST: &str = "Cargo.toml";
 struct Metadata {
     packages: Vec<Package>,
     workspace_root: PathBuf,
+    target_directory: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -277,7 +284,33 @@ fn metadata(
     serde_json::from_str(&answer.stdout).map_err(|error| failed(&error.to_string()))
 }
 
-fn real(path: &Path) -> PathBuf {
+/// The folder in which the project is built when a setting names it, for the copy to leave out. Cargo
+/// marks the one that it makes itself, so this is for one that was there before. `None` when the
+/// audited file or its package is in it.
+///
+/// Cargo itself is asked, because its versions do not agree on the folder that a relative path in an
+/// included config file counts from. Without a setting it is `target`, and nothing is started.
+pub(crate) fn target_folder(project: &Project) -> Option<PathBuf> {
+    target_folder_with(project, &Source::of_this_process().ok()?)
+}
+
+fn target_folder_with(project: &Project, source: &Source) -> Option<PathBuf> {
+    let configs = Configs::around(&project.root, source.home.of_cargo().as_deref());
+    let variables = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"];
+    let is_set = variables
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+    if !is_set && configs.build("target-dir").is_none() {
+        return None;
+    }
+    let toolchain = find_toolchain(project, source, TIMEOUT).ok()?;
+    let read = metadata(&toolchain, &project.root, TIMEOUT).ok()?;
+    let folder = real(&read.target_directory);
+    let holds_source = project.root.starts_with(&folder) || project.file.starts_with(&folder);
+    (!holds_source).then_some(folder)
+}
+
+pub(crate) fn real(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 

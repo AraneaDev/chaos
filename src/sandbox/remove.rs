@@ -20,7 +20,7 @@ pub(super) const DIR_FLAGS: libc::c_int =
 
 /// One line on stderr, when `what` at `path` could not be deleted. It never panics, so it is
 /// safe in `drop`.
-pub(super) fn report(what: &str, path: &Path, error: &io::Error) {
+pub(crate) fn report(what: &str, path: &Path, error: &io::Error) {
     let _ = writeln!(
         io::stderr(),
         "chaos: cannot delete {what} {}: {error}",
@@ -66,12 +66,13 @@ pub(super) fn c_string(name: &OsStr) -> CString {
     CString::new(name.as_bytes()).unwrap_or_default()
 }
 
-/// Deletes the sandboxes that nobody uses. Only folders directly inside `sandboxes`, not
-/// links, owned by this user, named `<pid>-<8 hex digits>` and holding the lock file, and
-/// only when nobody holds the lock. The pid in the name decides nothing: a process that has
-/// gone released its lock, and a process that is running holds it. Two processes may run
-/// this at once, since the one that gets the lock is the one that deletes.
-pub(super) fn remove_unused(sandboxes: &Path) {
+/// Deletes the sandboxes that nobody uses, or the build folders, which have the same names and
+/// lock. `what` is for messages. Only folders directly inside `sandboxes`, not links, owned by
+/// this user, named `<pid>-<8 hex digits>` and holding the lock file, and only when nobody holds
+/// the lock. The pid in the name decides nothing: a process that has gone released its lock, and a
+/// process that is running holds it. Two processes may run this at once, since the one that gets
+/// the lock is the one that deletes.
+pub(crate) fn remove_unused(sandboxes: &Path, what: &str) {
     let Ok(entries) = fs::read_dir(sandboxes) else {
         return;
     };
@@ -92,7 +93,7 @@ pub(super) fn remove_unused(sandboxes: &Path) {
             continue;
         };
         if let Err(e) = remove_tree(&path) {
-            report("the sandbox", &path, &e);
+            report(what, &path, &e);
         }
     }
 }
@@ -177,7 +178,7 @@ struct Frame {
 ///
 /// The lock file goes last, so a deletion that is interrupted or refused leaves the marker
 /// that a later run needs to find the folder again.
-pub(super) fn remove_tree(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

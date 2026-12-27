@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 /// How much of the output of a process is kept for error messages.
@@ -76,6 +77,21 @@ impl Started {
         let output = Printed::read(read, most)?;
         let errors = Printed::read(read_errors, OUTPUT_LIMIT)?;
         Started::start_with(command, folder, (write, write_errors), output, Some(errors))
+    }
+
+    /// As `start`, for a program whose standard output is to be read, line by line. The lines end
+    /// when everything that can write there has ended. `output` gives what it says besides.
+    pub fn start_and_read(
+        command: Command,
+        folder: &Path,
+    ) -> io::Result<(Started, mpsc::Receiver<Vec<u8>>)> {
+        let ((read_lines, write_lines), (read, write)) = (io::pipe()?, io::pipe()?);
+        let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(read_lines.into())?;
+        let (sender, lines) = mpsc::channel(64);
+        tokio::spawn(send_lines(pipe, sender));
+        let output = Printed::read(read, OUTPUT_LIMIT)?;
+        let started = Started::start_with(command, folder, (write_lines, write), output, None)?;
+        Ok((started, lines))
     }
 
     fn start_with(
@@ -202,6 +218,18 @@ async fn keep_last(mut pipe: impl AsyncRead + Unpin, kept: Arc<Mutex<Vec<u8>>>, 
         kept.extend_from_slice(&chunk[..count]);
         let too_many = kept.len().saturating_sub(most);
         kept.drain(..too_many);
+    }
+}
+
+/// Until the end, or until nobody takes the lines any more.
+async fn send_lines(pipe: impl AsyncRead + Unpin, lines: mpsc::Sender<Vec<u8>>) {
+    let mut pipe = BufReader::new(pipe);
+    loop {
+        let mut line = Vec::new();
+        let read = pipe.read_until(b'\n', &mut line).await;
+        if !matches!(read, Ok(1..)) || lines.send(line).await.is_err() {
+            return;
+        }
     }
 }
 

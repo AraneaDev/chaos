@@ -1,0 +1,800 @@
+//! Starts cargo on the copy, so that it builds with the helper and changes nothing else, and asks it
+//! how it starts the test programs.
+
+use super::errors::Diagnostic;
+use super::{BuildContext, BuildError};
+use crate::limits::{Slot, worker_count};
+use crate::process::{Started, private_folder};
+use crate::rust::cargo::{Configs, Features, Homes, Program, Target, TargetKind, config_in, real};
+use crate::schedule::Failure;
+use crate::schedule::bounds::Halt;
+use crate::typescript::runner::without_dots;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use toml::Value;
+
+const GB: u64 = 1024 * 1024 * 1024;
+/// How long to wait for the rest of the output when cargo has ended.
+const LAST_LINES: Duration = Duration::from_secs(10);
+
+/// What cargo gets from us, and a test program does not get from cargo. The wrapper itself is
+/// passed on: a test that starts cargo on the package needs it to build the switches.
+const NOT_FOR_TESTS: [&str; 9] = [
+    MARK,
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "CARGO_INCREMENTAL",
+    "CARGO_TERM_QUIET",
+    // Those are of the script that wrote the environment down.
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "_",
+];
+/// Only for `Started`, which finds by its value what a build has started.
+const MARK: &str = "CHAOS_BUILD";
+
+/// One line that cargo prints with `--message-format json`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "reason", rename_all = "kebab-case")]
+enum Line {
+    CompilerMessage {
+        message: Diagnostic,
+    },
+    CompilerArtifact(Artifact),
+    #[serde(other)]
+    Other,
+}
+
+/// Something that cargo has built, now or before.
+#[derive(Debug, Deserialize)]
+pub(super) struct Artifact {
+    target: ArtifactTarget,
+    profile: ArtifactProfile,
+    filenames: Vec<PathBuf>,
+    executable: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtifactTarget {
+    name: String,
+    kind: Vec<String>,
+    src_path: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtifactProfile {
+    test: bool,
+}
+
+/// What came of one start of cargo.
+#[derive(Debug, Default)]
+pub(super) struct Round {
+    pub is_built: bool,
+    pub said: Vec<Diagnostic>,
+    pub artifacts: Vec<Artifact>,
+    /// The end of what cargo says besides.
+    pub text: String,
+}
+
+/// In which programs the audited file is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Holds {
+    Nowhere,
+    OnlyTests,
+    Program,
+}
+
+pub(super) struct Cargo<'a> {
+    ctx: &'a BuildContext<'a>,
+    /// With the scripts and what they write, below the runtime folder.
+    scripts: PathBuf,
+    target_dir: PathBuf,
+    target: Option<String>,
+    configs: Vec<PathBuf>,
+    /// The number of jobs comes from the user.
+    has_jobs: bool,
+    one_job: bool,
+    end: Instant,
+}
+
+impl<'a> Cargo<'a> {
+    pub fn new(ctx: &'a BuildContext<'a>, target_dir: PathBuf, end: Instant) -> io::Result<Self> {
+        let scripts = ctx.sandbox.runtime_dir().join("build");
+        private_folder(&scripts)?;
+        let configs = configs_around(ctx);
+        let has_jobs = std::env::var_os("CARGO_BUILD_JOBS").is_some() || configs.sets_jobs();
+        let cargo = Cargo {
+            ctx,
+            scripts,
+            target_dir,
+            target: target_of_build(ctx.workspace),
+            configs: configs_for_copy(ctx),
+            has_jobs,
+            one_job: false,
+            end,
+        };
+        cargo.write_script("wrapper.sh", &wrapper(ctx.helper))?;
+        cargo.write_script("runner.sh", &recorder(&cargo.recorded()))?;
+        Ok(cargo)
+    }
+
+    fn write_script(&self, name: &str, text: &[u8]) -> io::Result<()> {
+        let path = self.scripts.join(name);
+        // A test that starts cargo can be using it.
+        if fs::read(&path).is_ok_and(|old| old == text) {
+            return Ok(());
+        }
+        fs::write(&path, text)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+
+    fn recorded(&self) -> PathBuf {
+        self.scripts.join("programs")
+    }
+
+    /// Builds the programs and the tests. Only errors in the code end in a `Round` that is not
+    /// built.
+    pub async fn build(&mut self) -> Result<Round, BuildError> {
+        let workspace = self.ctx.workspace;
+        let mut args = self.common("build");
+        args.extend(["--keep-going", "--message-format", "json"].map(OsString::from));
+        // As in `cargo test`, or that would build all of it again.
+        args.extend(["--profile", "test"].map(OsString::from));
+        // Without tests too: what is only in a test build cannot be missed by a test.
+        let is_lib = |t: &Target| matches!(t.kind, TargetKind::Lib | TargetKind::ProcMacro);
+        if workspace.targets.iter().any(is_lib) {
+            args.push("--lib".into());
+        }
+        args.push("--bins".into());
+        let run: Vec<&Target> = workspace.chosen.iter().filter(|t| t.test).collect();
+        let is_chosen = self.ctx.settings.tests.is_some();
+        if run.iter().any(|t| t.kind != TargetKind::Test) || (!is_chosen && !run.is_empty()) {
+            args.push("--tests".into());
+        } else {
+            args.extend(picking(&run));
+        }
+        let mut round = self.run(&args).await?;
+        // `cargo build` passes over what has `test = false`, also when chaos.toml names it.
+        if round.is_built && is_chosen && !run.is_empty() {
+            let mut args = self.common("test");
+            args.extend(["--no-run", "--message-format", "json"].map(OsString::from));
+            args.extend(picking(&run));
+            let more = self.run(&args).await?;
+            round.is_built = more.is_built;
+            round.said.extend(more.said);
+            round.artifacts.extend(more.artifacts);
+            round.text = more.text;
+        }
+        if !round.is_built
+            && let Some(said) = missing_crate(&round.text)
+        {
+            let folder = workspace.root.clone();
+            return Err(BuildError::MissingCrate { said, folder });
+        }
+        Ok(round)
+    }
+
+    /// The chosen test programs, and how cargo starts them, which it tells by starting a script in
+    /// their place. For after a build.
+    pub async fn programs(&mut self, artifacts: &[Artifact]) -> Result<Vec<Program>, BuildError> {
+        let run: Vec<&Target> = self.ctx.workspace.chosen.iter().collect();
+        let run: Vec<&Target> = run.into_iter().filter(|target| target.test).collect();
+        if run.is_empty() {
+            return Ok(vec![]);
+        }
+        let targets = picking(&run);
+        let mut args = self.common("test");
+        args.extend(["--no-run", "-v", "--message-format", "short"].map(OsString::from));
+        args.extend(targets.iter().cloned());
+        let shown = self.run_well(&args).await?;
+
+        let recorded = self.recorded();
+        let made = fs::remove_dir_all(&recorded).or_else(|error| match error.kind() {
+            io::ErrorKind::NotFound => Ok(()),
+            _ => Err(error),
+        });
+        (made.and_then(|()| private_folder(&recorded))).map_err(cannot_prepare)?;
+        let triple = (self.target.as_ref()).unwrap_or(&self.ctx.workspace.toolchain.host);
+        let script = toml_text(&self.scripts.join("runner.sh"));
+        // Last, so that it goes before a runner in a config file.
+        let mut args = vec![
+            OsString::from("--config"),
+            format!("target.{triple}.runner=[{script}]").into(),
+        ];
+        args.extend(self.common("test"));
+        args.extend(targets);
+        self.run_well(&args).await?;
+        let starts = read_starts(&recorded).map_err(cannot_prepare)?;
+
+        let mut programs = vec![];
+        for target in run {
+            let source = real(&self.ctx.sandbox.path_of(&target.source));
+            let built = artifacts.iter().find(|artifact| {
+                artifact.profile.test
+                    && artifact.target.name == target.name
+                    && real(&artifact.target.src_path) == source
+                    && is_kind(target.kind, &artifact.target.kind)
+            });
+            // One with `required-features` that are off is not built.
+            let Some(file) = built.and_then(|artifact| artifact.executable.as_ref()) else {
+                continue;
+            };
+            let start = starts.iter().find(|start| start.file == *file);
+            let Some(Start { folder, env, .. }) = start.cloned() else {
+                return Err(cannot_prepare(io::Error::other(format!(
+                    "cargo does not start {}",
+                    file.display()
+                ))));
+            };
+            programs.push(Program {
+                target: target.name.clone(),
+                kind: target.kind,
+                runner: runner_of(&shown.text, file),
+                file: file.clone(),
+                folder,
+                env,
+                harness: target.harness,
+            });
+        }
+        Ok(programs)
+    }
+
+    /// For what has to work after a build that did.
+    async fn run_well(&mut self, args: &[OsString]) -> Result<Round, BuildError> {
+        let round = self.run(args).await?;
+        if round.is_built {
+            return Ok(round);
+        }
+        let text = format!(
+            "cargo does not tell how it starts the tests: {}",
+            round.text
+        );
+        Err(cannot_prepare(io::Error::other(text)))
+    }
+
+    /// Which programs have the audited file in them, by the lists of files that the compiler writes.
+    pub fn holds_file(&self, artifacts: &[Artifact]) -> Holds {
+        let file = real(&self.ctx.sandbox.path_of(self.ctx.file));
+        let top = self.ctx.sandbox.path_of(&self.ctx.workspace.root);
+        let has_it = |list: PathBuf| {
+            let text = fs::read_to_string(list).unwrap_or_default();
+            let mut named = listed(&text).into_iter();
+            named.any(|named| {
+                named.file_name() == file.file_name() && real(&top.join(named)) == file
+            })
+        };
+        let found = artifacts.iter().filter_map(|artifact| {
+            let mut files = artifact.filenames.iter().chain(&artifact.executable);
+            let is_in = files.any(|built| has_it(built.with_extension("d")));
+            is_in.then_some(if artifact.profile.test {
+                Holds::OnlyTests
+            } else {
+                Holds::Program
+            })
+        });
+        found.max().unwrap_or(Holds::Nowhere)
+    }
+
+    /// Whether a name that the compiler gives is that of the audited file. A relative one counts
+    /// from the top of the workspace.
+    pub fn is_audited_file(&self) -> impl Fn(&str) -> bool + use<> {
+        let file = real(&self.ctx.sandbox.path_of(self.ctx.file));
+        let top = self.ctx.sandbox.path_of(&self.ctx.workspace.root);
+        let known = std::cell::RefCell::new(BTreeMap::<String, bool>::new());
+        move |name| {
+            let mut known = known.borrow_mut();
+            if let Some(answer) = known.get(name) {
+                return *answer;
+            }
+            let answer = real(&top.join(name)) == file;
+            known.insert(name.to_string(), answer);
+            answer
+        }
+    }
+
+    /// The command with what it has in every start, but for the number of jobs.
+    fn common(&self, command: &str) -> Vec<OsString> {
+        let workspace = self.ctx.workspace;
+        let mut args: Vec<OsString> = vec![command.into(), "--target-dir".into()];
+        args.push(self.target_dir.clone().into());
+        if let Some(target) = &self.target {
+            args.extend(["--target".into(), target.into()]);
+        }
+        let mut packages = vec![&workspace.package];
+        packages.extend(workspace.chosen.iter().map(|target| &target.package));
+        packages.sort();
+        packages.dedup();
+        for package in packages {
+            args.extend(["-p".into(), package.into()]);
+        }
+        match &workspace.features {
+            Features::Default => {}
+            Features::All => args.push("--all-features".into()),
+            Features::Named(names) => {
+                args.extend(["--features".into(), names.join(",").into()]);
+            }
+        }
+        args
+    }
+
+    fn command(&self, args: &[OsString]) -> Command {
+        let toolchain = &self.ctx.workspace.toolchain;
+        let mut command = toolchain.command(&toolchain.cargo);
+        command
+            .current_dir(self.ctx.sandbox.path_of(&self.ctx.workspace.folder))
+            .env("RUSTC", &toolchain.rustc)
+            // One that answers from a store could give the program of another build.
+            .env("RUSTC_WRAPPER", "")
+            .env("RUSTC_WORKSPACE_WRAPPER", self.scripts.join("wrapper.sh"))
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_TERM_QUIET", "false")
+            .env(MARK, self.mark().join("x"))
+            .args(["--offline", "--color", "never"]);
+        for config in &self.configs {
+            command.arg("--config").arg(config);
+        }
+        let folder = toml_text(&self.target_dir);
+        for setting in [
+            "profile.dev.debug=false",
+            "profile.test.debug=false",
+            // It can be apart from the target folder, and then shared with other copies.
+            &format!("build.build-dir={folder}"),
+        ] {
+            command.args(["--config", setting]);
+        }
+        command.args(args);
+        if let Some(jobs) = self.jobs() {
+            command.args(["-j", &jobs.to_string()]);
+        }
+        command.into()
+    }
+
+    fn jobs(&self) -> Option<usize> {
+        if self.one_job {
+            return Some(1);
+        }
+        let machine = self.ctx.bounds.watch.machine();
+        (!self.has_jobs).then(|| worker_count(&machine, GB, self.ctx.settings))
+    }
+
+    fn mark(&self) -> PathBuf {
+        self.scripts.join("mark")
+    }
+
+    /// Starts cargo, and once more with one job when the memory runs short.
+    async fn run(&mut self, args: &[OsString]) -> Result<Round, BuildError> {
+        let bounds = self.ctx.bounds;
+        loop {
+            let left = self.end.saturating_duration_since(Instant::now());
+            let (command, mark) = (self.command(args), self.mark());
+            let run = bounds
+                .limited(left, None, async |stop, slot| {
+                    run_once(command, &mark, stop, slot, |processes| {
+                        bounds.note_left(processes);
+                    })
+                    .await
+                })
+                .await
+                .map_err(halted)?;
+            let is_short = match run.halt {
+                Some(Halt::Memory) => true,
+                Some(halt) => return Err(halted(halt)),
+                None => false,
+            };
+            let round = run.result.map_err(cannot_prepare)?;
+            match round {
+                // The kernel ends a compiler too, and then cargo says so.
+                Some(round) if !is_short && !was_killed(&round) => return Ok(round),
+                None if !is_short => return Err(BuildError::TooSlow),
+                _ if self.one_job => return Err(BuildError::NoMemory),
+                _ => self.one_job = true,
+            }
+        }
+    }
+}
+
+fn was_killed(round: &Round) -> bool {
+    !round.is_built && round.text.contains("(signal: 9, SIGKILL")
+}
+
+fn halted(halt: Halt) -> BuildError {
+    match halt {
+        Halt::Deadline => BuildError::TooSlow,
+        Halt::Memory => BuildError::NoMemory,
+        halt => BuildError::Halt(halt),
+    }
+}
+
+pub(super) fn cannot_prepare(error: io::Error) -> BuildError {
+    let text = format!("Chaos cannot build the copy of the project: {error}");
+    BuildError::Halt(Halt::Failed(Failure::Runner { text }))
+}
+
+/// `None` when it was stopped.
+async fn run_once(
+    command: Command,
+    mark: &Path,
+    stop: CancellationToken,
+    slot: &Slot<'_>,
+    note_left: impl Fn(Vec<crate::limits::Process>),
+) -> io::Result<Option<Round>> {
+    let (mut started, mut lines) = Started::start_and_read(command, mark)?;
+    slot.set_pytest(started.id());
+    let mut round = Round::default();
+    let mut is_open = true;
+    let status = loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => break None,
+            line = lines.recv(), if is_open => match line {
+                Some(line) => round.read(&line),
+                None => is_open = false,
+            },
+            status = started.wait() => break Some(status?),
+        }
+    };
+    // Also what a build script has left behind.
+    note_left(started.end().await);
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    round.read_rest(&mut lines).await?;
+    round.is_built = status.success();
+    round.text = started.output().await;
+    Ok(Some(round))
+}
+
+impl Round {
+    async fn read_rest(&mut self, lines: &mut mpsc::Receiver<Vec<u8>>) -> io::Result<()> {
+        while let Some(line) = tokio::time::timeout(LAST_LINES, lines.recv()).await? {
+            self.read(&line);
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, line: &[u8]) {
+        match serde_json::from_slice(line) {
+            Ok(Line::CompilerMessage { mut message }) => {
+                if message.level == "warning" {
+                    // There is one for each switch.
+                    message.rendered = None;
+                }
+                self.said.push(message);
+            }
+            Ok(Line::CompilerArtifact(artifact)) => self.artifacts.push(artifact),
+            // Not from cargo, or nothing that matters here.
+            Ok(Line::Other) | Err(_) => {}
+        }
+    }
+}
+
+// What cargo is given.
+
+/// `rustc` for the packages of the workspace. The path of the real one is the first argument.
+fn wrapper(helper: &Path) -> Vec<u8> {
+    let folder = helper.parent().unwrap_or(helper);
+    let mut text = b"#!/bin/sh\nexec \"$@\" --extern chaos_rt=".to_vec();
+    text.extend(for_shell(helper.as_os_str()));
+    text.extend(b" -L dependency=");
+    text.extend(for_shell(folder.as_os_str()));
+    // The project can forbid warnings. The switches ask something deprecated, so the compiler names
+    // each one that it has compiled.
+    text.extend(b" --cap-lints warn -A warnings --force-warn deprecated\n");
+    text
+}
+
+/// Writes down how it is started, in a new folder in `into`.
+fn recorder(into: &Path) -> Vec<u8> {
+    let mut text = b"#!/bin/sh\nfolder=$(mktemp -d ".to_vec();
+    text.extend(for_shell(into.join("XXXXXX").as_os_str()));
+    text.extend(
+        br#") || exit 1
+pwd > "$folder/folder"
+printf '%s\0' "$@" > "$folder/arguments"
+env -0 > "$folder/env" 2>/dev/null ||
+    perl -e 'print map {"$_=$ENV{$_}\0"} keys %ENV' > "$folder/env"
+"#,
+    );
+    text
+}
+
+fn for_shell(text: &OsStr) -> Vec<u8> {
+    let mut quoted = vec![b'\''];
+    for &byte in text.as_bytes() {
+        match byte {
+            b'\'' => quoted.extend(b"'\\''"),
+            byte => quoted.push(byte),
+        }
+    }
+    quoted.push(b'\'');
+    quoted
+}
+
+fn toml_text(path: &Path) -> String {
+    Value::String(path.display().to_string()).to_string()
+}
+
+/// What picks these targets alone in `cargo test`. Two packages can have one of the same name.
+fn picking(targets: &[&Target]) -> Vec<OsString> {
+    let each = targets.iter().map(|target| match target.kind {
+        TargetKind::Lib | TargetKind::ProcMacro => ("--lib", None),
+        TargetKind::Bin => ("--bin", Some(&target.name)),
+        TargetKind::Test => ("--test", Some(&target.name)),
+    });
+    let each: BTreeSet<(&str, Option<&String>)> = each.collect();
+    let args = each.into_iter().flat_map(|(option, name)| {
+        let name = name.map(OsString::from);
+        [Some(OsString::from(option)), name]
+    });
+    args.flatten().collect()
+}
+
+fn is_kind(kind: TargetKind, said: &[String]) -> bool {
+    let first = said.first().map_or("", String::as_str);
+    match kind {
+        TargetKind::Bin => first == "bin",
+        TargetKind::Test => first == "test",
+        TargetKind::Lib | TargetKind::ProcMacro => first != "bin" && first != "test",
+    }
+}
+
+fn configs_around(ctx: &BuildContext<'_>) -> Configs {
+    let cargo_home = Homes::of_this_process().of_cargo();
+    Configs::around(&ctx.workspace.folder, cargo_home.as_deref())
+}
+
+/// What the project is built for when that is not simply this machine: the helper has to be built
+/// for the same.
+pub fn target_of_build(workspace: &crate::rust::cargo::Workspace) -> Option<String> {
+    let set = std::env::var("CARGO_BUILD_TARGET").ok();
+    let cargo_home = Homes::of_this_process().of_cargo();
+    let configs = Configs::around(&workspace.folder, cargo_home.as_deref());
+    let target = set.or_else(|| Some(configs.build("target")?.1.to_string()));
+    target.filter(|target| !target.is_empty())
+}
+
+/// The files to give with `--config`, the last one counts most. Those win over what cargo finds by
+/// itself, so when there is one from above the project, the ones in the copy follow it.
+fn configs_for_copy(ctx: &BuildContext<'_>) -> Vec<PathBuf> {
+    let above = &ctx.workspace.configs_above;
+    if above.is_empty() {
+        return vec![];
+    }
+    let folder = ctx.sandbox.path_of(&ctx.workspace.folder);
+    let inside = folder.ancestors();
+    let inside = inside.take_while(|folder| folder.starts_with(ctx.sandbox.copy()));
+    let nearest_first = inside.filter_map(config_in).chain(above.iter().cloned());
+    let mut configs: Vec<PathBuf> = nearest_first.collect();
+    configs.reverse();
+    configs
+}
+
+/// Names what the config file includes from outside the copy by its full path, in the copy: a
+/// relative one leads nowhere from there. `config` is the file in the project.
+pub(super) fn name_outside(ctx: &BuildContext<'_>, config: &Path) -> io::Result<()> {
+    let text = fs::read_to_string(ctx.sandbox.path_of(config))?;
+    let Ok(mut table) = text.parse::<toml_edit::DocumentMut>() else {
+        return Ok(());
+    };
+    let outside = &ctx.workspace.includes_outside;
+    let folder = config.parent().unwrap_or(config);
+    let full = |path: Option<&str>| {
+        let path = without_dots(&folder.join(path?));
+        let is_outside = outside
+            .iter()
+            .any(|(own, other)| own == config && *other == path);
+        is_outside.then(|| path.display().to_string())
+    };
+    match table.get_mut("include") {
+        Some(toml_edit::Item::Value(toml_edit::Value::Array(entries))) => {
+            for entry in entries.iter_mut() {
+                if let Some(path) = full(entry.as_str()) {
+                    *entry = path.into();
+                } else if let Some(entry) = entry.as_inline_table_mut()
+                    && let Some(path) = full(entry.get("path").and_then(|path| path.as_str()))
+                {
+                    entry.insert("path", path.into());
+                }
+            }
+        }
+        Some(toml_edit::Item::ArrayOfTables(entries)) => {
+            for entry in entries.iter_mut() {
+                if let Some(path) = full(entry.get("path").and_then(|path| path.as_str())) {
+                    entry.insert("path", toml_edit::value(path));
+                }
+            }
+        }
+        _ => return Ok(()),
+    }
+    ctx.sandbox.replace_file(config, &table.to_string())
+}
+
+// What cargo and the script tell.
+
+/// The sentence of cargo about a crate that it would have to download.
+fn missing_crate(text: &str) -> Option<String> {
+    const SIGNS: [&str; 4] = [
+        "no matching package named",
+        "failed to download",
+        "but --offline was specified",
+        "failed to select a version for the requirement",
+    ];
+    if !text.contains("offline") {
+        return None;
+    }
+    let mut lines = text.lines().map(str::trim);
+    let line = lines.find(|line| SIGNS.iter().any(|sign| line.contains(sign)))?;
+    Some(line.trim_start_matches("error:").trim().to_string())
+}
+
+/// The files in a list that the compiler or cargo has written for make.
+fn listed(text: &str) -> Vec<PathBuf> {
+    let lines = text.lines().filter(|line| !line.starts_with('#'));
+    let files = lines.filter_map(|line| line.split_once(": "));
+    let names = files.flat_map(|(_, files)| {
+        // A space in a name has a `\` before it.
+        let whole = files.replace("\\ ", "\0");
+        let names = whole.split(' ').filter(|name| !name.is_empty());
+        let names = names.map(|name| PathBuf::from(name.replace('\0', " ")));
+        names.collect::<Vec<_>>()
+    });
+    names.collect()
+}
+
+#[derive(Debug, Clone)]
+struct Start {
+    file: PathBuf,
+    folder: PathBuf,
+    env: Vec<(OsString, OsString)>,
+}
+
+/// What `recorder` has written.
+fn read_starts(recorded: &Path) -> io::Result<Vec<Start>> {
+    let own: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    let mut starts = vec![];
+    for entry in fs::read_dir(recorded)? {
+        let written = entry?.path();
+        let read = |name: &str| fs::read(written.join(name));
+        let first = |bytes: Vec<u8>, end: u8| {
+            let mut parts = bytes.split(|&byte| byte == end);
+            PathBuf::from(OsString::from_vec(parts.next().unwrap_or(b"").to_vec()))
+        };
+        starts.push(Start {
+            file: first(read("arguments")?, 0),
+            folder: first(read("folder")?, b'\n'),
+            env: changed_variables(&read("env")?, &own),
+        });
+    }
+    Ok(starts)
+}
+
+/// The variables that differ from those of Chaos, which a program gets anyway.
+fn changed_variables(
+    written: &[u8],
+    own: &BTreeMap<OsString, OsString>,
+) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<_> = written
+        .split(|&byte| byte == 0)
+        .filter_map(|entry| {
+            let at = entry.iter().position(|&byte| byte == b'=')?;
+            let text = |bytes: &[u8]| OsString::from_vec(bytes.to_vec());
+            Some((text(&entry[..at]), text(&entry[at + 1..])))
+        })
+        .filter(|(name, value)| own.get(name) != Some(value))
+        .filter(|(name, _)| !NOT_FOR_TESTS.iter().any(|not| name == not))
+        .collect();
+    env.sort();
+    env
+}
+
+/// What the project has in front of its test programs, from the command that cargo shows with
+/// `--no-run -v`.
+fn runner_of(shown: &str, file: &Path) -> Vec<OsString> {
+    let file = file.as_os_str();
+    let commands = shown.lines().filter_map(|line| {
+        let command = line.trim().strip_prefix("Executable `")?;
+        Some(shell_words(command.strip_suffix('`')?))
+    });
+    for mut words in commands {
+        if let Some(at) = words.iter().position(|word| word == file) {
+            words.truncate(at);
+            return words;
+        }
+    }
+    vec![]
+}
+
+/// The words of a command as cargo shows it: quoted with `'`, and a `\` before what is left.
+fn shell_words(command: &str) -> Vec<OsString> {
+    let mut words = vec![];
+    let mut word: Option<String> = None;
+    let mut is_quoted = false;
+    let mut signs = command.chars();
+    while let Some(sign) = signs.next() {
+        match sign {
+            '\'' => {
+                is_quoted = !is_quoted;
+                word.get_or_insert_default();
+            }
+            '\\' if !is_quoted => word.get_or_insert_default().extend(signs.next()),
+            ' ' if !is_quoted => words.extend(word.take()),
+            sign => word.get_or_insert_default().push(sign),
+        }
+    }
+    words.extend(word);
+    words.into_iter().map(OsString::from).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scripts_take_any_path() {
+        let text = wrapper(Path::new("/a b/it's/libchaos_rt.rlib"));
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("--extern chaos_rt='/a b/it'\\''s/libchaos_rt.rlib' -L"),
+            "{text}"
+        );
+        assert!(
+            text.contains("-L dependency='/a b/it'\\''s' --cap"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_script_writes_down_how_it_was_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let recorded = base.join("it's here");
+        fs::create_dir(&recorded).unwrap();
+        let script = base.join("runner.sh");
+        fs::write(&script, recorder(&recorded)).unwrap();
+        let status = std::process::Command::new("sh")
+            .args([
+                script.as_os_str(),
+                OsStr::new("/x y/a-1"),
+                OsStr::new("arg"),
+            ])
+            .current_dir(&base)
+            .env("TWO_LINES", "one\ntwo=3")
+            .status();
+        assert!(status.unwrap().success());
+        let starts = read_starts(&recorded).unwrap();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].file, Path::new("/x y/a-1"));
+        assert_eq!(starts[0].folder, base);
+        assert_eq!(starts[0].env, [("TWO_LINES".into(), "one\ntwo=3".into())]);
+    }
+
+    #[test]
+    fn the_runner_is_what_stands_before_the_program() {
+        let shown = "   Compiling a\n  Executable `env 'A=b c' /t/deps/a-1`\n  Executable `/t/deps/b-2`\n  Executable `'/r '\\''x'\\''' '/t/d e/c-3'`\n";
+        let runner = |file: &str| runner_of(shown, Path::new(file));
+        assert_eq!(runner("/t/deps/a-1"), ["env", "A=b c"]);
+        assert_eq!(runner("/t/deps/b-2"), [""; 0]);
+        assert_eq!(runner("/t/d e/c-3"), ["/r 'x'"]);
+        assert_eq!(runner("/t/other"), [""; 0]);
+    }
+
+    #[test]
+    fn a_list_of_files_is_read() {
+        let text = "/t/liba.rlib: src/lib.rs src/a\\ b.rs\n\nsrc/lib.rs:\n# env-dep:X=a: b\n";
+        assert_eq!(
+            listed(text),
+            [Path::new("src/lib.rs"), Path::new("src/a b.rs")]
+        );
+    }
+}

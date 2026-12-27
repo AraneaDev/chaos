@@ -390,6 +390,10 @@ pub enum SetupError {
     RustHelper { rustc: PathBuf, detail: String },
     #[error("{} sets `rustc-workspace-wrapper` to `{value}`. Chaos needs that setting for itself, to build the changes, so it cannot audit this project. Take the setting out to audit it.", .file.display())]
     RustcWorkspaceWrapper { file: PathBuf, value: String },
+    #[error(
+        "The environment variable {name} is set to `{value}`. Chaos needs that setting for itself, to build the changes, so it cannot audit a Rust project. Start Chaos without it."
+    )]
+    RustcWorkspaceWrapperSet { name: &'static str, value: String },
     #[error("{} is part of the workspace in {}, which is outside {}, the folder that Chaos copies. The build needs both. Put them in one git repository, or, outside git, allow the folder of the workspace in `allowed_folders` in your own settings file ({USER_FILE}).", .folder.display(), .root.display(), .top.display())]
     WorkspaceOutside {
         folder: PathBuf,

@@ -1,7 +1,7 @@
 //! The config files of cargo around a project.
 
 use super::real;
-use super::toolchain::{Homes, Source};
+use super::toolchain::Source;
 use crate::project::Project;
 use crate::typescript::runner::without_dots;
 use std::collections::BTreeSet;
@@ -18,8 +18,8 @@ pub(super) fn read_toml(file: &Path) -> Option<Table> {
 
 /// The config files that cargo reads when it starts in a folder, the one that counts most first: the
 /// nearest, then what it includes, then the next. What two of them say about one key is not joined.
-/// The path of an included one is as it was written, with its `..`: cargo counts folders in that.
-pub(super) struct Configs(Vec<(PathBuf, Table)>);
+/// The path of an included one is as it was written, with its `..`.
+pub(crate) struct Configs(Vec<(PathBuf, Table)>);
 
 impl Configs {
     pub fn around(folder: &Path, cargo_home: Option<&Path>) -> Configs {
@@ -69,6 +69,12 @@ impl Configs {
             .collect()
     }
 
+    /// Whether one of them says how many jobs a build has.
+    pub fn sets_jobs(&self) -> bool {
+        let mut builds = self.0.iter().filter_map(|(_, table)| table.get("build"));
+        builds.any(|build| build.get("jobs").is_some())
+    }
+
     /// A text below `[build]`, from the nearest file that has it, with that file.
     pub fn build(&self, key: &str) -> Option<(&Path, &str)> {
         self.0.iter().find_map(|(file, table)| {
@@ -89,7 +95,7 @@ fn included(file: &Path, table: &Table) -> Vec<PathBuf> {
     paths.collect()
 }
 
-fn config_in(folder: &Path) -> Option<PathBuf> {
+pub(crate) fn config_in(folder: &Path) -> Option<PathBuf> {
     config_of(&folder.join(".cargo"))
 }
 
@@ -116,18 +122,4 @@ pub(super) fn configs_above(project: &Project, source: &Source) -> Vec<PathBuf> 
         .filter(|folder| !found_there(folder))
         .filter_map(config_in)
         .collect()
-}
-
-/// The folder that `build.target-dir` names, for the copy to leave out. Cargo marks the one that it
-/// makes itself, so this is for one that was there before. `None` when the audited file or its
-/// package is in it.
-pub(crate) fn target_folder(project: &Project) -> Option<PathBuf> {
-    let cargo_home = Homes::of_this_process().of_cargo();
-    let configs = Configs::around(&project.root, cargo_home.as_deref());
-    let (file, set) = configs.build("target-dir")?;
-    // Beside the folder of the file, which usually is `.cargo`.
-    let base = file.parent()?.parent()?;
-    let folder = real(&without_dots(&base.join(set)));
-    let holds_source = project.root.starts_with(&folder) || project.file.starts_with(&folder);
-    (!holds_source).then_some(folder)
 }

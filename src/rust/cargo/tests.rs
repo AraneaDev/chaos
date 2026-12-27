@@ -78,6 +78,7 @@ impl Fixture {
             },
             is_chosen: false,
             cache: Some(self.base.join("cache")),
+            workspace_wrapper: None,
         }
     }
 
@@ -973,29 +974,51 @@ fn included_config_files_count() {
 }
 
 #[test]
-fn the_folder_of_the_build_can_be_in_an_included_config() {
+fn cargo_tells_the_folder_of_the_build() {
     let f = Fixture::new();
+    let project = f.project("repo/a", "src/lib.rs");
+    let folder = || target_folder_with(&project, &f.source());
+    // The usual one is known by what is in it.
+    assert_eq!(folder(), None);
     f.write(
         "repo/.cargo/config.toml",
         "include = [\"../conf/build.toml\"]\n",
     );
     f.write("repo/conf/build.toml", "[build]\ntarget-dir = \"out\"\n");
-    let project = f.project("repo/a", "src/lib.rs");
-    assert_eq!(target_folder(&project), Some(f.base.join("repo/out")));
-    // Cargo goes two up from the path as it is written: `.cargo/../shared.toml`.
-    let shared = "[build]\ntarget-dir = \"out\"\nrustc-workspace-wrapper = \"wrap\"\n";
+    assert_eq!(folder(), Some(f.base.join("repo/out")));
+    // Never the one with the file in it.
+    f.write("repo/conf/build.toml", "[build]\ntarget-dir = \"a\"\n");
+    assert_eq!(folder(), None);
+}
+
+#[test]
+fn an_included_config_is_named_without_dots() {
+    let f = Fixture::new();
+    let shared = "[build]\nrustc-workspace-wrapper = \"wrap\"\n";
     f.write("repo/shared.toml", shared);
     f.write(
         "repo/.cargo/config.toml",
         "include = [\"../shared.toml\"]\n",
     );
-    assert_eq!(
-        target_folder(&project),
-        Some(f.base.join("repo/.cargo/out"))
-    );
     let message = f.find_in("repo/a").unwrap_err();
     let file = f.base.join("repo/shared.toml");
     assert!(message.contains(file.to_str().unwrap()), "{message}");
+}
+
+#[test]
+fn a_wrapper_from_the_environment_is_refused() {
+    let f = Fixture::new();
+    let source = Source {
+        workspace_wrapper: Some(("RUSTC_WORKSPACE_WRAPPER", "wrap".to_string())),
+        ..f.source()
+    };
+    let project = f.project("repo/a", "src/lib.rs");
+    let found = find_workspace_with(&project, &Settings::default(), &source, TIMEOUT);
+    let message = found.unwrap_err().to_string();
+    assert!(
+        message.contains("RUSTC_WORKSPACE_WRAPPER is set to `wrap`"),
+        "{message}"
+    );
 }
 
 #[test]

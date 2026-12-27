@@ -61,6 +61,9 @@ pub(super) struct Source {
     pub is_chosen: bool,
     /// The cache folder, which the copy is in.
     pub cache: Option<PathBuf>,
+    /// The environment variable that sets a wrapper for the compiler, and the wrapper. One in a
+    /// config file is looked up there.
+    pub workspace_wrapper: Option<(&'static str, String)>,
 }
 
 /// The folders where rustup puts cargo, for when the path does not have it: an MCP server often
@@ -109,8 +112,24 @@ impl Source {
             home: Homes::of_this_process(),
             is_chosen: std::env::var_os("RUSTUP_TOOLCHAIN").is_some_and(|name| !name.is_empty()),
             cache: cache_folder().ok(),
+            workspace_wrapper: workspace_wrapper(|name| std::env::var_os(name)),
         })
     }
+}
+
+/// The first name goes first in cargo, and an empty value turns the wrapper off.
+fn workspace_wrapper(
+    variable: impl Fn(&str) -> Option<OsString>,
+) -> Option<(&'static str, String)> {
+    let names = [
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    ];
+    let mut set = names
+        .iter()
+        .filter_map(|name| Some((*name, variable(name)?)));
+    let (name, value) = set.next()?;
+    (!value.is_empty()).then(|| (name, value.display().to_string()))
 }
 
 /// The `cargo` of the path, else the one in the folders where rustup puts it, by the rules that
@@ -382,4 +401,28 @@ fn numbers(release: &str) -> Option<(u32, u32, u32)> {
     let plain = release.split('-').next()?;
     let mut parts = plain.split('.').map(|part| part.parse().ok());
     Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wrapper_of_the_environment_is_found() {
+        let set = |variables: &[(&str, &str)]| {
+            workspace_wrapper(|asked| {
+                let mut set = variables.iter();
+                set.find(|(name, _)| *name == asked)
+                    .map(|(_, value)| value.into())
+            })
+        };
+        let (first, second) = (
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        );
+        assert_eq!(set(&[]), None);
+        assert_eq!(set(&[(first, "a")]), Some((first, "a".to_string())));
+        assert_eq!(set(&[(second, "b")]), Some((second, "b".to_string())));
+        assert_eq!(set(&[(first, ""), (second, "b")]), None);
+    }
 }

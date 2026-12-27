@@ -18,13 +18,15 @@ mod vendor;
 
 use crate::config::{home_folder, passwd_home};
 use crate::project::{Language, Project, SetupError};
+use crate::rust::build::{BUILDS_DIR, remove_left_behind};
 use crate::rust::cargo::target_folder;
 use packages::OwnCode;
 pub use remove::JobFolders;
 use remove::{
     DIR_FLAGS, LOCK_FILE, c_string, fchmod, fstat, lock_exclusive, open_checked, open_plain_dir,
-    openat, remove_tree, remove_unused, report,
+    openat,
 };
+pub(crate) use remove::{remove_tree, remove_unused, report};
 pub use restore::PutBackError;
 use restore::{Contents, Holds, Node, Stamp, States};
 pub use session_folder::{Runtime, SessionFolder};
@@ -178,7 +180,8 @@ impl Sandbox {
         }
 
         let sandboxes = prepare_sandboxes_dir(cache)?;
-        remove_unused(&sandboxes);
+        remove_unused(&sandboxes, "the sandbox");
+        remove_left_behind(cache);
         let (folder, lock) = make_unique_folder(&sandboxes)?;
         let mut sandbox = Sandbox {
             cache: cache.to_path_buf(),
@@ -307,16 +310,8 @@ impl Sandbox {
     }
 
     /// How many bytes can still be written where the sandboxes are.
-    #[allow(clippy::unnecessary_cast)]
     pub fn free_space(&self) -> io::Result<u64> {
-        let path = c_string(self.folder.as_os_str());
-        // SAFETY: zeroes are valid for this plain structure.
-        let mut answer: libc::statvfs = unsafe { std::mem::zeroed() };
-        // SAFETY: the path is a valid C string and `answer` a valid place to write to.
-        if unsafe { libc::statvfs(path.as_ptr(), &mut answer) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok((answer.f_bavail as u64).saturating_mul(answer.f_frsize as u64))
+        free_space(&self.folder)
     }
 
     /// A file of the project that was changed between the making of this copy and `other`,
@@ -334,6 +329,11 @@ impl Sandbox {
     /// The place in the copy that matches `Project::root`.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The copy of all that `Project::copy_root` holds.
+    pub(crate) fn copy(&self) -> &Path {
+        &self.copy
     }
 
     /// For sockets and other files of the run. Not part of the copy.
@@ -462,6 +462,19 @@ impl Drop for Sandbox {
             self.remove();
         }
     }
+}
+
+/// How many bytes can still be written where `folder` is.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn free_space(folder: &Path) -> io::Result<u64> {
+    let path = c_string(folder.as_os_str());
+    // SAFETY: zeroes are valid for this plain structure.
+    let mut answer: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is a valid C string and `answer` a valid place to write to.
+    if unsafe { libc::statvfs(path.as_ptr(), &mut answer) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((answer.f_bavail as u64).saturating_mul(answer.f_frsize as u64))
 }
 
 /// The path below `base` as normal components only, `None` when it is not inside it or
@@ -686,7 +699,8 @@ impl Choice<'_> {
             return Copied::Modules;
         }
         let is_skipped = self.rules.skips_entry(rel, path, kind.is_dir());
-        let is_own = path == self.sandboxes || path == self.runs;
+        let is_builds = name == BUILDS_DIR && path.parent() == self.runs.parent();
+        let is_own = path == self.sandboxes || path == self.runs || is_builds;
         let is_built = self.built == Some(path);
         if !is_skipped && !is_own && !is_built && !(self.node && packages::is_store(rel)) {
             return Copied::Yes;
@@ -1080,10 +1094,10 @@ pub(crate) fn own_folder(cache: &Path, name: &str) -> Result<PathBuf, String> {
         .map_err(|e| format!("cannot use {}: {e}", dir.display()))
 }
 
-/// A new sandbox folder with its lock file, locked. The lock is taken before anyone else
+/// A new sandbox or build folder with its lock file, locked. The lock is taken before anyone else
 /// can, and checked to still be the file in the folder, since a cleaner that was faster may
 /// have deleted it.
-fn make_unique_folder(sandboxes: &Path) -> Result<(PathBuf, fs::File), SetupError> {
+pub(crate) fn make_unique_folder(sandboxes: &Path) -> Result<(PathBuf, fs::File), SetupError> {
     let problem = |text: String| SetupError::SandboxProblem(text);
     for _ in 0..50 {
         let folder = sandboxes.join(format!("{}-{:08x}", std::process::id(), random_u32()));
