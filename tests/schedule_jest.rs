@@ -3,11 +3,24 @@
 
 mod common;
 
+use chaos::config::{Settings, UserSettings};
+use chaos::find::FindOptions;
+use chaos::limits::Machine;
+use chaos::mutant::{Mutant, Outcome};
+use chaos::project::{locate, open_project};
+use chaos::sandbox::Sandbox;
+use chaos::schedule::Results;
+use chaos::typescript::find::find_mutants;
+use chaos::typescript::instrument::instrument;
+use chaos::typescript::runner::find_runner;
+use chaos::typescript::schedule::{Context, test_mutants};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 const PRICE: &str = "\
 export function total(a: number, b: number) {
@@ -88,6 +101,46 @@ impl World {
         command
     }
 
+    /// An audit by three workers, however many cores this machine has.
+    async fn audit_by_three(&self) -> (Vec<Mutant>, Results) {
+        let user = UserSettings {
+            allowed_folders: vec![self.base.clone()],
+            allow_project_commands: false,
+            languages_off: vec![],
+            host: chaos::host::HostCheck::default(),
+        };
+        let settings = Settings {
+            workers: Some(3),
+            ..Settings::default()
+        };
+        let location = locate(&self.repo.join("src/price.ts"), &user).unwrap();
+        let project = open_project(location, &settings, &user).unwrap();
+        let runner = find_runner(&project, &settings).unwrap();
+        let sandbox = Sandbox::create_in(&project, &[], &self.base.join(".cache")).unwrap();
+        let source = fs::read_to_string(&project.file).unwrap();
+        let found = find_mutants(&source, &project.file, &FindOptions::default()).unwrap();
+        let context = Context {
+            project: &project,
+            runner: &runner,
+            sandbox: &sandbox,
+            source: &source,
+            instrumented: &instrument(&source, &project.file, &found, "tok").unwrap(),
+            token: "tok",
+            mutants: &found.mutants,
+            settings: &settings,
+            deadline: Instant::now() + settings.time_limit,
+            machine: &|| Machine {
+                cores: 4,
+                available: 8 << 30,
+                ..Machine::now()
+            },
+        };
+        let stop = CancellationToken::new();
+        let results = test_mutants(&context, stop, |_| {}, &mut Vec::new()).await;
+        assert_eq!(processes_in(&self.base), Vec::<String>::new());
+        (found.mutants, results.unwrap())
+    }
+
     /// What it says when there can be no report.
     fn refused(&self) -> String {
         let output = self.command().output().unwrap();
@@ -128,6 +181,79 @@ fn survivors(json: &Value) -> Vec<String> {
         .flat_map(|s| s["replacements"].as_array().unwrap())
         .map(|text| text.as_str().unwrap().to_string())
         .collect()
+}
+
+/// Some functions and a test that calls them all. When one of them is wrong it needs a folder that
+/// only one test can have, and keeps it until another one wanted it too, or for half a second. So
+/// beside another worker it always fails, and alone it passes. It asserts nothing about them, but
+/// for what is in `asserts`.
+fn disturbs_itself(asserts: &str) -> World {
+    let functions =
+        (0..8).map(|n| format!("export function f{n}(a: number, b: number) {{ return a + b; }}\n"));
+    let test = format!(
+        r#"import {{ existsSync, mkdirSync, rmdirSync, writeFileSync }} from "node:fs";
+import * as price from "../src/price";
+test("shares", async () => {{
+  const seen = [price.f0, price.f1, price.f2, price.f3, price.f4, price.f5, price.f6, price.f7]
+    .map((f) => f(3, 2));
+  if (seen.some((sum) => sum !== 5)) {{
+    try {{
+      mkdirSync("OUTSIDE/taken");
+    }} catch (error) {{
+      writeFileSync("OUTSIDE/wanted", "");
+      throw error;
+    }}
+    for (let i = 0; i < 50 && !existsSync("OUTSIDE/wanted"); i++) {{
+      await new Promise((done) => setTimeout(done, 10));
+    }}
+    await new Promise((done) => setTimeout(done, 200));
+    rmdirSync("OUTSIDE/taken");
+  }}
+  {asserts}
+}});
+"#
+    );
+    let source: String = functions.collect();
+    World::new(&[("src/price.ts", &*source), ("tests/price.test.ts", &test)])
+}
+
+#[tokio::test]
+async fn a_test_that_disturbs_itself_kills_nothing() {
+    let world = disturbs_itself("expect(seen.length).toBe(8);");
+    let (_, results) = world.audit_by_three().await;
+    assert_eq!((results.workers, results.one_worker_reason), (3, None));
+    let survives = |outcome: &Outcome| matches!(outcome, Outcome::Survived { .. });
+    assert!(results.outcomes.values().all(survives), "{results:#?}");
+    assert!(
+        results.unreliable_tests.is_empty() && !results.partial,
+        "{results:#?}"
+    );
+    // Each says so once, and then one worker does the rest.
+    let disturbed = &results.disturbed;
+    assert_eq!(
+        disturbed.tests,
+        BTreeSet::from(["tests/price.test.ts > shares".to_string()])
+    );
+    assert!(
+        disturbed.changes >= 3 && disturbed.one_worker_after,
+        "{disturbed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_true_kill_by_a_test_that_disturbs_itself_stays() {
+    let world = disturbs_itself("expect(seen.slice(4)).toEqual([5, 5, 5, 5]);");
+    let (mutants, results) = world.audit_by_three().await;
+    assert_eq!(results.workers, 3);
+    for mutant in &mutants {
+        let outcome = &results.outcomes[&mutant.id];
+        let is_right = match outcome {
+            Outcome::Survived { .. } => mutant.line <= 4,
+            Outcome::Killed { .. } => mutant.line > 4,
+            _ => false,
+        };
+        assert!(is_right, "{mutant:?} {results:#?}");
+    }
 }
 
 #[test]

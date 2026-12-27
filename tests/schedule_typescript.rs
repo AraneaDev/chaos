@@ -14,7 +14,7 @@ use chaos::typescript::instrument::instrument;
 use chaos::typescript::runner::find_runner;
 use chaos::typescript::schedule::{Context, test_mutants};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -55,22 +55,14 @@ test("total", () => { expect(total(1, 2)).toBe(3); });
 test("discount", () => { expect(discount(200)).toBe(190); expect(discount(50)).toBe(50); });
 "#;
 
-/// This machine's memory, with enough cores for the two workers that the tests ask for. One core
-/// is always left free, so with two of them there would be one worker.
-fn roomy() -> Machine {
-    let real = Machine::now();
-    Machine {
-        cores: real.cores.max(3),
-        ..real
-    }
-}
-
 /// A project in a temporary folder, with room beside it for what tests keep outside of it.
 struct World {
     tmp: TempDir,
     repo: PathBuf,
     /// Only these changes of `src/price.ts` are tested, as original and replacement.
     only: Vec<(String, String)>,
+    /// The machine has at least this much memory left.
+    memory: u64,
     /// Of those that are in the file, only the ones on this line are tested.
     line: Option<u32>,
     settings: Settings,
@@ -104,6 +96,7 @@ impl World {
             tmp,
             repo,
             only: Vec::new(),
+            memory: 0,
             line: None,
             settings: Settings {
                 workers: Some(2),
@@ -156,6 +149,15 @@ impl World {
         self.mutants = found.mutants.clone();
         (self.mutants).retain(|m| self.line.is_none_or(|line| m.line == line));
         let instrumented = instrument(&source, &project.file, &found, TOKEN).unwrap();
+        // One lane less than cores is used.
+        let machine = || {
+            let now = Machine::now();
+            Machine {
+                cores: 4,
+                available: now.available.max(self.memory),
+                ..now
+            }
+        };
         let context = Context {
             project: &project,
             runner: &runner,
@@ -166,7 +168,7 @@ impl World {
             mutants: &self.mutants,
             settings: &self.settings,
             deadline: Instant::now() + self.settings.time_limit,
-            machine: &roomy,
+            machine: &machine,
         };
         let results = test_mutants(&context, stop.clone(), |_| {}, &mut self.notes).await;
         drop(sandbox);
@@ -863,6 +865,84 @@ async fn the_workers_share_the_test_files() {
             let outcome = world.outcome(&results, from, to);
             assert_eq!(letter(outcome), letter_of, "{from} -> {to}: {outcome:?}");
         }
+    }
+}
+
+/// Some functions and a test that calls them all. When one of them is wrong it needs a folder that
+/// only one test can have, and keeps it until another one wanted it too, or for half a second. So
+/// beside another worker it always fails, and alone it passes. It asserts nothing about them, but
+/// for what is in `asserts`.
+async fn disturbs_itself(major: u32, asserts: &str) -> World {
+    let functions =
+        (0..8).map(|n| format!("export function f{n}(a: number, b: number) {{ return a + b; }}\n"));
+    let test = format!(
+        r#"import {{ expect, test }} from "vitest";
+import {{ existsSync, mkdirSync, rmdirSync, writeFileSync }} from "node:fs";
+import * as price from "../src/price";
+test("shares", async () => {{
+  const seen = [price.f0, price.f1, price.f2, price.f3, price.f4, price.f5, price.f6, price.f7]
+    .map((f) => f(3, 2));
+  if (seen.some((sum) => sum !== 5)) {{
+    try {{
+      mkdirSync("OUTSIDE/taken");
+    }} catch (error) {{
+      writeFileSync("OUTSIDE/wanted", "");
+      throw error;
+    }}
+    for (let i = 0; i < 50 && !existsSync("OUTSIDE/wanted"); i++) {{
+      await new Promise((done) => setTimeout(done, 10));
+    }}
+    await new Promise((done) => setTimeout(done, 200));
+    rmdirSync("OUTSIDE/taken");
+  }}
+  {asserts}
+}});
+"#
+    );
+    let source: String = functions.collect();
+    let files = [("src/price.ts", &*source), ("tests/price.test.ts", &test)];
+    let mut world = World::new(major, &files).await;
+    world.settings.workers = Some(3);
+    // Its tests need little, and with less than three workers they would show nothing.
+    world.memory = 8 << 30;
+    world
+}
+
+#[tokio::test]
+async fn a_test_that_disturbs_itself_kills_nothing() {
+    for major in VERSIONS {
+        let mut world = disturbs_itself(major, "expect(seen.length).toBe(8);").await;
+        let results = world.audit().await.unwrap();
+        assert_eq!((results.workers, results.one_worker_reason), (3, None));
+        let survives = |outcome: &Outcome| matches!(outcome, Outcome::Survived { .. });
+        assert!(results.outcomes.values().all(survives), "{results:#?}");
+        assert!(
+            results.unreliable_tests.is_empty() && !results.partial,
+            "{results:#?}"
+        );
+        // Each says so once, and then one worker does the rest.
+        let disturbed = &results.disturbed;
+        assert_eq!(
+            disturbed.tests,
+            BTreeSet::from(["tests/price.test.ts > shares".to_string()])
+        );
+        assert!(
+            disturbed.changes >= 3 && disturbed.one_worker_after,
+            "{disturbed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_true_kill_by_a_test_that_disturbs_itself_stays() {
+    let asserts = "expect(seen.slice(4)).toEqual([5, 5, 5, 5]);";
+    let mut world = disturbs_itself(5, asserts).await;
+    let results = world.audit().await.unwrap();
+    assert_eq!(results.workers, 3);
+    for mutant in &world.mutants {
+        let expected = if mutant.line <= 4 { 'S' } else { 'K' };
+        let outcome = &results.outcomes[&mutant.id];
+        assert_eq!(letter(outcome), expected, "{mutant:?} {results:#?}");
     }
 }
 

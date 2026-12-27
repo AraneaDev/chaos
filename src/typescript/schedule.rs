@@ -6,10 +6,13 @@
 //!   done again in a new session.
 //! - Each mutant runs first what is likely to notice it soon, and then all that can. It has
 //!   survived only when all of that has passed and has reached it.
+//! - What notices a mutant while other lanes are busy has to do so again when nothing else runs, see
+//!   `schedule::beside`. All lanes wait for that now and then.
 //! - At the end the tests that killed run once more without a mutant. What went wrong since is
 //!   the work of something outside of the project, and those mutants are tested again.
 
 mod above;
+mod alone;
 mod first_run;
 mod lane;
 mod plan;
@@ -20,6 +23,7 @@ use crate::mutant::{Mutant, Outcome};
 use crate::process::Signal;
 use crate::project::Project;
 use crate::sandbox::Sandbox;
+use crate::schedule::beside::{Disturbed, Parts, is_worth_it};
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::signals::MOST_RERUNS;
 use crate::schedule::together::{
@@ -256,7 +260,7 @@ async fn audit<'a, P: Fn(Progress)>(
             }),
         );
     }
-    fewer_lanes(work, lanes, &before, tasks.len()).await;
+    fewer_lanes(work, lanes, &before, &known, &tasks).await;
     if lanes.len() > 1
         && let Some(why_not) = side_by_side(work, lanes, &tasks).await?
     {
@@ -271,6 +275,9 @@ async fn audit<'a, P: Fn(Progress)>(
         tally,
         checks: Mutex::default(),
         kills: Mutex::default(),
+        alone: Mutex::default(),
+        disturbed: Mutex::default(),
+        kept_free: Mutex::default(),
     };
     // Those with a session of their own come last, because each closes the one that is open.
     let (own, shared): (Vec<Task>, Vec<Task>) =
@@ -288,6 +295,7 @@ async fn audit<'a, P: Fn(Progress)>(
         partial: !checked,
         workers,
         one_worker_reason,
+        disturbed: round.disturbed.into_inner().unwrap(),
         ..Results::default()
     }))
 }
@@ -334,11 +342,25 @@ async fn more_lanes<'a>(
 }
 
 /// Leaves as many lanes as there is memory for, now that it is known what each needs.
-async fn fewer_lanes(work: &Work<'_>, lanes: &mut Vec<Lane<'_>>, before: &Machine, tasks: usize) {
+/// Without `workers` in the settings that is one when more do not save time.
+async fn fewer_lanes(
+    work: &Work<'_>,
+    lanes: &mut Vec<Lane<'_>>,
+    before: &Machine,
+    known: &Known<'_>,
+    tasks: &[Task],
+) {
     // With a global setup the next session starts while the one before it still runs.
     let sessions = if work.first().global_setup { 2 } else { 1 };
     let each = lanes[0].memory() * sessions + work.bounds.watch.peak();
-    let count = worker_count(before, each, work.ctx.settings).min(tasks.max(1));
+    let count = worker_count(before, each, work.ctx.settings).min(tasks.len().max(1));
+    let whole = tasks.iter().map(|task| known.cost(&task.plan.whole)).sum();
+    let once_more = tasks.iter().map(|task| known.usual_cost(&task.plan.whole));
+    let is_chosen = work.ctx.settings.workers.is_some();
+    let count = match is_chosen || is_worth_it(count, whole, once_more.sum(), Duration::ZERO) {
+        true => count,
+        false => 1,
+    };
     if count < lanes.len() {
         close_all(&mut lanes[count..]).await;
         lanes.truncate(count);
@@ -437,14 +459,39 @@ struct Round<'a, P> {
     checks: Mutex<HashMap<Selection, Arc<OnceCell<Checked>>>>,
     /// How many mutants each test file has noticed.
     kills: Mutex<BTreeMap<(String, PathBuf), usize>>,
+    /// As `checks`, for runs with nothing beside them.
+    alone: Mutex<HashMap<Selection, Checked>>,
+    disturbed: Mutex<Disturbed>,
+    /// The time that is kept free to test alone what was noticed beside others.
+    kept_free: Mutex<Duration>,
+}
+
+/// A mutant that was noticed while other lanes were busy, with what did so.
+struct Caught {
+    task: Task,
+    by: By,
+    tests: Selection,
+    took: Duration,
+}
+
+/// What came of the mutants of one lane.
+#[derive(Default)]
+struct Found {
+    /// The mutants that each selection has killed.
+    killed: BTreeMap<Selection, Vec<Task>>,
+    caught: Vec<Caught>,
+    /// Those that are tested again when all others are done.
+    again: Vec<Task>,
 }
 
 /// What came of a mutant.
 enum Tested {
     Outcome(Outcome),
     Killed {
-        outcome: Outcome,
+        by: By,
         tests: Selection,
+        /// How long the run was in which that happened, with the start of its session.
+        took: Duration,
     },
     /// What else ran, or the session, can be the reason of what happened. It is tested again
     /// when nothing else runs.
@@ -456,57 +503,112 @@ fn not_measured(reason: &'static str) -> Tested {
 }
 
 impl<'a, P: Fn(Progress)> Round<'a, P> {
-    /// Tests all mutants, in all lanes. False when there was no time for the last check.
+    /// Tests all mutants, in all lanes. False when there was no time for the last check. Now and
+    /// then all lanes wait, and what was noticed beside others is tested alone.
     async fn test_all(&self, lanes: &mut [Lane<'a>], tasks: Vec<Task>) -> Result<bool, Failure> {
-        let queue = Mutex::new(VecDeque::from(tasks));
-        let again = Mutex::new(Vec::new());
-        let count = lanes.len();
-        let test = async |lane: &mut Lane<'a>| -> Result<bool, Failure> {
-            // The mutants that each selection has killed in this lane.
-            let mut killed: BTreeMap<Selection, Vec<Task>> = BTreeMap::new();
-            loop {
-                // Every time there were too many for the memory one worker less goes on.
-                let number = lane.number();
-                if number > 0 && number + self.work.bounds.watch.too_many() >= count {
-                    break;
+        let mut left = VecDeque::from(tasks);
+        let mut all = Found::default();
+        let mut count = lanes.len();
+        let mut parts = Parts::new(count);
+        while !left.is_empty() {
+            let size = parts.next(count, left.len());
+            let queue = Mutex::new(left.drain(..size).collect::<VecDeque<_>>());
+            let testing = lanes[..count].iter_mut();
+            let testing = testing.map(|lane| Box::pin(self.test_some(lane, &queue, count)));
+            for found in try_join_all(testing.collect()).await? {
+                for (tests, tasks) in found.killed {
+                    all.killed.entry(tests).or_default().extend(tasks);
                 }
-                let (task, more) = {
-                    let mut queue = queue.lock().unwrap();
-                    let task = queue.pop_front();
-                    let more = queue.front().is_some_and(|next| !next.plan.from_start);
-                    (task, more)
-                };
-                let Some(task) = task else { break };
-                lane.others_ran = false;
-                match self.test(lane, &task, more).await {
-                    Ok(Tested::Outcome(outcome)) => self.set(task.id, outcome),
-                    Ok(Tested::Killed { outcome, tests }) => {
-                        self.set(task.id, outcome);
-                        killed.entry(tests).or_default().push(task);
-                    }
-                    Ok(Tested::Unsure) | Err(Halt::Memory) => again.lock().unwrap().push(task),
-                    Err(Halt::Deadline) => self.not_run(task.id, reason::TIME_UP),
-                    Err(Halt::Failed(failure)) => return Err(failure),
-                }
+                all.caught.extend(found.caught);
+                all.again.extend(found.again);
             }
-            let (checked, doubted) = self.check_again(lane, killed).await?;
-            again.lock().unwrap().extend(doubted);
-            lane.close().await;
-            Ok(checked)
-        };
-        let all = lanes.iter_mut().map(|lane| Box::pin(test(lane))).collect();
-        let checked = try_join_all(all).await?.into_iter().all(|checked| checked);
-        let mut again = again.into_inner().unwrap();
+            all.caught.sort_by_key(|caught| caught.task.id);
+            while !all.caught.is_empty() {
+                let caught = all.caught.remove(0);
+                self.keep_free(all.caught.iter().map(|caught| caught.took).sum());
+                self.test_caught(&mut lanes[0], caught, &mut all.killed)
+                    .await?;
+            }
+            if count > 1 && self.disturbed.lock().unwrap().is_too_much() {
+                self.go_on_alone(!left.is_empty());
+                close_all(&mut lanes[1..]).await;
+                count = 1;
+            }
+        }
+        close_all(&mut lanes[1..]).await;
+        let lane = &mut lanes[0];
+        let (checked, doubted) = self.check_again(lane, all.killed).await?;
+        let mut again = all.again;
+        again.extend(doubted);
         again.sort_by_key(|task| task.id);
         for task in again {
-            match self.test_alone(&mut lanes[0], &task).await {
-                Ok(outcome) => self.set(task.id, outcome),
-                Err(Halt::Memory) => self.not_run(task.id, reason::NO_MEMORY),
+            let outcome = self.outcome_alone(lane, &task).await?;
+            self.set(task.id, outcome);
+        }
+        Ok(checked)
+    }
+
+    /// From now on one lane does the rest, if there is more to do.
+    fn go_on_alone(&self, has_more: bool) {
+        self.disturbed.lock().unwrap().one_worker_after = has_more;
+        // What failed beside others is no longer looked at again alone.
+        let is_sure = |checked: &Checked| checked.clean && !checked.only_untouched;
+        let mut checks = self.checks.lock().unwrap();
+        checks.retain(|_, cell| cell.get().is_some_and(is_sure));
+    }
+
+    fn keep_free(&self, time: Duration) {
+        *self.kept_free.lock().unwrap() = time;
+        self.work.bounds.keep_free(time);
+    }
+
+    /// Tests mutants from the queue in one of `count` lanes, until it is empty.
+    async fn test_some(
+        &self,
+        lane: &mut Lane<'a>,
+        queue: &Mutex<VecDeque<Task>>,
+        count: usize,
+    ) -> Result<Found, Failure> {
+        let mut found = Found::default();
+        loop {
+            // Every time there were too many for the memory one worker less goes on.
+            let number = lane.number();
+            if number > 0 && number + self.work.bounds.watch.too_many() >= count {
+                lane.close().await;
+                return Ok(found);
+            }
+            let (task, more) = {
+                let mut queue = queue.lock().unwrap();
+                let task = queue.pop_front();
+                let more = queue.front().is_some_and(|next| !next.plan.from_start);
+                (task, more)
+            };
+            let Some(task) = task else {
+                return Ok(found);
+            };
+            lane.others_ran = false;
+            match self.test(lane, &task, more, count > 1).await {
+                Ok(Tested::Outcome(outcome)) => self.set(task.id, outcome),
+                // With one lane it is only the next session that starts beside it.
+                Ok(Tested::Killed { by, tests, took }) if count > 1 && lane.others_ran => {
+                    let kept_free = *self.kept_free.lock().unwrap();
+                    self.keep_free(kept_free + took);
+                    found.caught.push(Caught {
+                        task,
+                        by,
+                        tests,
+                        took,
+                    });
+                }
+                Ok(Tested::Killed { by, tests, .. }) => {
+                    self.set(task.id, killed(&by));
+                    found.killed.entry(tests).or_default().push(task);
+                }
+                Ok(Tested::Unsure) | Err(Halt::Memory) => found.again.push(task),
                 Err(Halt::Deadline) => self.not_run(task.id, reason::TIME_UP),
                 Err(Halt::Failed(failure)) => return Err(failure),
             }
         }
-        Ok(checked)
     }
 
     fn set(&self, id: u32, outcome: Outcome) {
@@ -527,7 +629,14 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         }
     }
 
-    async fn test(&self, lane: &mut Lane<'a>, task: &Task, more: bool) -> Result<Tested, Halt> {
+    /// Tests a mutant in one lane. `is_one_of_more` is set when others are busy too.
+    async fn test(
+        &self,
+        lane: &mut Lane<'a>,
+        task: &Task,
+        more: bool,
+        is_one_of_more: bool,
+    ) -> Result<Tested, Halt> {
         let place = self.place(&task.plan);
         let selections = {
             let kills = self.kills.lock().unwrap();
@@ -561,7 +670,9 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             {
                 job.place = Where::Untouched;
             }
+            let began = Instant::now();
             let mut ran = lane.run(job).await?;
+            let took = began.elapsed();
             if matches!(ran.end, JobEnd::Failed { .. }) && job.place == Where::Open {
                 // The session can be broken in a way that another one is not.
                 job.place = Where::New;
@@ -603,12 +714,15 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 Said::Passed { reached: false } => not_measured(reason::NOT_REACHED_AGAIN),
                 Said::OtherCause => not_measured(reason::OTHER_CAUSE),
                 Said::Nothing => Tested::Unsure,
-                Said::Noticed(by) if !checked.confirms(&by) => not_measured(reason::NOT_CONFIRMED),
+                // The run without the mutant can have failed because of another lane.
+                Said::Noticed(by) if !checked.confirms(&by) => match is_one_of_more {
+                    true => Tested::Unsure,
+                    false => not_measured(reason::NOT_CONFIRMED),
+                },
                 Said::Noticed(by) if self.can_be_load(&by, &ran.end) => Tested::Unsure,
                 Said::Noticed(by) => {
                     self.count_kill(&by);
-                    let outcome = killed(&by);
-                    return Ok(Tested::Killed { outcome, tests });
+                    return Ok(Tested::Killed { by, tests, took });
                 }
             };
         }
@@ -728,8 +842,11 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             Some(false) => {}
         }
         for (tests, tasks) in killed {
-            let was_clean = (self.checks.lock().unwrap().get(&tests))
-                .and_then(|cell| cell.get().map(|checked| checked.clean));
+            let alone = self.alone.lock().unwrap().get(&tests).map(|c| c.clean);
+            let was_clean = alone.or_else(|| {
+                let checks = self.checks.lock().unwrap();
+                checks.get(&tests)?.get().map(|checked| checked.clean)
+            });
             if was_clean != Some(true) {
                 // It had a failing test all along, which the kills took into account.
                 continue;
@@ -741,54 +858,6 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             }
         }
         Ok((true, doubted))
-    }
-
-    /// The last try, while nothing else runs: all tests that can notice the mutant, in a new
-    /// session, and the same without it when they do.
-    async fn test_alone(&self, lane: &mut Lane<'a>, task: &Task) -> Result<Outcome, Halt> {
-        let tests: Selection = Arc::new(task.plan.whole.clone());
-        let checked = self.run_off(lane, &tests, Where::Untouched).await?;
-        let job = Job {
-            mutant: Some(task.id),
-            tests: &tests,
-            limit: checked.limit(),
-            place: Where::Untouched,
-            from_start: task.plan.from_start,
-            more: false,
-            reruns_left: Some(&task.reruns_left),
-        };
-        let ran = lane.run(job).await?;
-        let not_measured = |reason| Outcome::NotMeasured { reason };
-        if let Some(signal) = ran.stopped_by {
-            return Ok(not_measured(reason::stopped(signal)));
-        }
-        Ok(match Said::of(&ran.end) {
-            Said::Survived(tests_run) => Outcome::Survived { tests_run },
-            Said::Passed { .. } => not_measured(reason::NOT_REACHED_AGAIN),
-            Said::OtherCause => not_measured(reason::OTHER_CAUSE),
-            Said::Nothing => not_measured(reason::NO_JOB),
-            Said::Noticed(by) => {
-                let starved = match (&by, &ran.end) {
-                    (
-                        By::Test {
-                            timed_out: Some(after),
-                            ..
-                        },
-                        JobEnd::Done(result),
-                    ) => can_be_load(*after, 0, result.starved),
-                    _ => false,
-                };
-                if let Some(signal) = checked.stopped_by {
-                    not_measured(reason::stopped(signal))
-                } else if starved {
-                    not_measured(reason::BUSY)
-                } else if !checked.confirms(&by) {
-                    not_measured(reason::NOT_CONFIRMED)
-                } else {
-                    killed(&by)
-                }
-            }
-        })
     }
 }
 
