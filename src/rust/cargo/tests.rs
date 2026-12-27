@@ -1,0 +1,687 @@
+use super::*;
+use crate::config::UserSettings;
+use crate::host::HostCheck;
+use crate::project::{locate, open_project};
+use std::os::unix::fs::{MetadataExt, symlink};
+use tempfile::TempDir;
+
+struct Fixture {
+    _tmp: TempDir,
+    base: PathBuf,
+}
+
+impl Fixture {
+    /// The workspace `repo` with the packages `a` and `b`, of which `b` needs `a`.
+    fn new() -> Fixture {
+        let f = Fixture::empty();
+        f.write(
+            "repo/Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\"]\n",
+        );
+        f.package("repo/a", "");
+        f.package("repo/b", "[dependencies]\na = { path = \"../a\" }\n");
+        f
+    }
+
+    fn empty() -> Fixture {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("repo")).unwrap();
+        Fixture { _tmp: tmp, base }
+    }
+
+    fn write(&self, relative: &str, text: &str) -> PathBuf {
+        let path = self.base.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// A package of edition 2021, named after its folder, with `more` in its manifest.
+    fn package(&self, folder: &str, more: &str) {
+        let name = Path::new(folder).file_name().unwrap().to_str().unwrap();
+        self.write(
+            &format!("{folder}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{more}"
+            ),
+        );
+        self.write(&format!("{folder}/src/lib.rs"), "pub fn f() {}\n");
+    }
+
+    /// The project that the file in the package `root` belongs to, with all of `repo` copied.
+    fn project(&self, root: &str, file: &str) -> Project {
+        Project {
+            copy_root: self.base.join("repo"),
+            root: self.base.join(root),
+            file: self.base.join(root).join(file),
+            python: PathBuf::new(),
+            python_version: (0, 0),
+            pytest_version: (0, 0),
+            plugins: vec![],
+            notes: vec![],
+        }
+    }
+
+    /// The real cargo of this machine.
+    fn source(&self) -> Source {
+        Source {
+            path: std::env::var_os("PATH"),
+            configured: None,
+            home: Homes {
+                cargo: Some(self.base.join("cargo-home")),
+                user: home_folder(),
+            },
+            cache: Some(self.base.join("cache")),
+        }
+    }
+
+    fn find(&self, project: &Project, settings: &Settings) -> Result<Workspace, String> {
+        find_workspace_with(project, settings, &self.source(), TIMEOUT).map_err(|e| e.to_string())
+    }
+
+    fn find_in(&self, root: &str) -> Result<Workspace, String> {
+        self.find(&self.project(root, "src/lib.rs"), &Settings::default())
+    }
+
+    /// A rustup in `tools` with these toolchains, the last of them the default.
+    fn rustup(&self, versions: &[&str]) -> Source {
+        for version in versions {
+            self.stand_in(&format!("tools/toolchains/{version}/bin"));
+            self.write("tools/default", version);
+        }
+        self.stand_in("tools/bin");
+        Source {
+            path: Some(self.base.join("tools/bin").into_os_string()),
+            ..Source::default()
+        }
+    }
+
+    fn stand_in(&self, folder: &str) {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        fs::create_dir_all(self.base.join(folder)).unwrap();
+        for name in ["cargo", "rustc"] {
+            let link = self.base.join(folder).join(name);
+            symlink(fixtures.join("fake_rustup.sh"), link).unwrap();
+        }
+    }
+
+    fn toolchain(&self, source: &Source) -> Result<Toolchain, String> {
+        find_toolchain(&self.project("repo/a", "src/lib.rs"), source, TIMEOUT)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Every entry below `folder` with what a write would change.
+fn entries(folder: &Path) -> Vec<(PathBuf, i64, i64, i64, i64, u64)> {
+    let mut found = vec![];
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.is_dir() {
+            found.extend(entries(&path));
+        }
+        let changed = (meta.ctime(), meta.ctime_nsec());
+        found.push((
+            path,
+            meta.mtime(),
+            meta.mtime_nsec(),
+            changed.0,
+            changed.1,
+            meta.len(),
+        ));
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn asking_cargo_changes_nothing() {
+    let f = Fixture::new();
+    // One that only the network has, so that there is something to write down.
+    f.package("repo/a", "[dependencies]\nserde = \"1\"\n");
+    let repo = f.base.join("repo");
+    let before = entries(&repo);
+    f.find_in("repo/b").unwrap();
+    assert_eq!(entries(&repo), before);
+    assert!(!repo.join("Cargo.lock").exists());
+    // An outdated one is kept as it is too.
+    f.write("repo/Cargo.lock", "version = 3\n");
+    let before = entries(&repo);
+    f.find_in("repo/b").unwrap();
+    assert_eq!(entries(&repo), before);
+}
+
+#[test]
+fn the_toolchain_is_that_of_the_project() {
+    let f = Fixture::new();
+    let source = f.rustup(&["1.94.1", "1.100.1"]);
+    f.write("repo/rust-toolchain", "1.94.1");
+    let found = f.toolchain(&source).unwrap();
+    assert_eq!(found.version, (1, 94, 1));
+    let bin = f.base.join("tools/toolchains/1.94.1/bin");
+    assert_eq!(
+        (found.cargo.clone(), found.rustc.clone()),
+        (bin.join("cargo"), bin.join("rustc"))
+    );
+    assert_eq!(found.name.as_deref(), Some("1.94.1"));
+    assert_eq!(found.host, "x86_64-unknown-linux-gnu");
+    assert!(
+        found.verbose.contains("release: 1.94.1"),
+        "{}",
+        found.verbose
+    );
+    let starts = fs::read_to_string(f.base.join("tools/starts")).unwrap();
+    let folder = f.base.join("repo/a");
+    let asked = format!("rustc --print sysroot|{}|install=0|", folder.display());
+    assert!(starts.starts_with(&asked), "{starts}");
+
+    // What is started elsewhere, such as in the copy, keeps to it.
+    let command = found.command(&found.cargo);
+    let set: Vec<_> = command.get_envs().collect();
+    let expected = [("RUSTUP_AUTO_INSTALL", "0"), ("RUSTUP_TOOLCHAIN", "1.94.1")];
+    assert_eq!(
+        set,
+        expected.map(|(k, v)| (OsStr::new(k), Some(OsStr::new(v))))
+    );
+
+    fs::remove_file(f.base.join("repo/rust-toolchain")).unwrap();
+    assert_eq!(
+        f.toolchain(&source).unwrap().version,
+        (1, 100, 1),
+        "the default one"
+    );
+}
+
+#[test]
+fn versions() {
+    for (version, expected) in [
+        ("1.94.0", Ok((1, 94, 0))),
+        ("1.95.0-beta.3", Ok((1, 95, 0))),
+        ("1.100.1", Ok((1, 100, 1))),
+        ("1.250.0", Ok((1, 250, 0))),
+        ("1.101.0-nightly", Ok((1, 101, 0))),
+        (
+            "1.93.0",
+            Err("Rust 1.93.0 was found. Chaos supports Rust 1.94 and newer"),
+        ),
+        ("1.9.0", Err("Rust 1.9.0 was found")),
+    ] {
+        let f = Fixture::new();
+        let found = f.toolchain(&f.rustup(&[version]));
+        match expected {
+            Ok(numbers) => assert_eq!(found.unwrap().version, numbers),
+            Err(text) => {
+                let message = found.unwrap_err();
+                assert!(message.contains(text), "{message}");
+                assert!(message.contains("repo/a"), "{message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_toolchain_that_is_missing_is_named_and_not_downloaded() {
+    let f = Fixture::new();
+    let source = f.rustup(&["1.100.1"]);
+    f.write("repo/rust-toolchain", "1.97.0");
+    let message = f.toolchain(&source).unwrap_err();
+    assert!(
+        message.contains("toolchain '1.97.0' is not installed"),
+        "{message}"
+    );
+    assert!(message.contains("`rustup toolchain install`"), "{message}");
+    fs::remove_file(f.base.join("repo/rust-toolchain")).unwrap();
+    f.write("tools/default", "");
+    let message = f.toolchain(&source).unwrap_err();
+    assert!(message.contains("Rust was not found"), "{message}");
+    assert!(message.contains("https://rustup.rs"), "{message}");
+}
+
+#[test]
+fn cargo_is_found_with_a_short_path_too() {
+    let f = Fixture::new();
+    let on_path = f.rustup(&["1.94.1"]).path;
+    f.stand_in("home/.cargo/bin");
+    f.stand_in("cargo-home/bin");
+    f.stand_in("own/bin");
+    f.stand_in("repo/tools");
+    let short = Some(f.base.join("nothing").into_os_string());
+    let homes = |cargo: Option<&str>| Homes {
+        cargo: cargo.map(|folder| f.base.join(folder)),
+        user: Some(f.base.join("home")),
+    };
+    let project = [f.base.join("repo")];
+    let find = |path: &Option<OsString>, home: &Homes| {
+        let found = cargo_in(path.as_deref(), home, &project)?;
+        Some(
+            found
+                .strip_prefix(&f.base)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+        )
+    };
+    let found = |text: &str| Some(text.to_string());
+    assert_eq!(
+        find(&on_path, &homes(Some("cargo-home"))),
+        found("tools/bin/cargo")
+    );
+    assert_eq!(
+        find(&short, &homes(Some("cargo-home"))),
+        found("cargo-home/bin/cargo")
+    );
+    assert_eq!(find(&short, &homes(None)), found("home/.cargo/bin/cargo"));
+    assert_eq!(find(&None, &Homes::default()), None);
+    // Never one that the project has a say in.
+    let inside = Some(f.base.join("repo/tools").into_os_string());
+    assert_eq!(find(&inside, &Homes::default()), None);
+}
+
+#[test]
+fn the_cargo_of_the_settings_comes_first() {
+    let f = Fixture::new();
+    let source = f.rustup(&["1.94.1"]);
+    f.stand_in("own/bin");
+    f.stand_in("own/toolchains/1.100.1/bin");
+    f.write("own/default", "1.100.1");
+    let configured = Source {
+        configured: Some(f.base.join("own/bin/cargo")),
+        ..source.clone()
+    };
+    assert_eq!(f.toolchain(&configured).unwrap().version, (1, 100, 1));
+    let gone = Source {
+        configured: Some(f.base.join("nowhere/cargo")),
+        ..source
+    };
+    let message = f.toolchain(&gone).unwrap_err();
+    assert!(message.contains("nowhere/cargo"), "{message}");
+}
+
+#[test]
+fn a_rust_without_rustup_has_no_name() {
+    let f = Fixture::new();
+    f.rustup(&["1.94.1"]);
+    fs::rename(f.base.join("tools/toolchains/1.94.1"), f.base.join("usr")).unwrap();
+    assert_eq!(
+        name_for_rustup(&f.base.join("usr"), &f.base.join("usr/bin/rustc")),
+        None
+    );
+    // One that was linked with `rustup toolchain link` is known by its path.
+    symlink(
+        f.base.join("usr/bin/rustc"),
+        f.base.join("tools/bin/rustup"),
+    )
+    .unwrap();
+    let linked = name_for_rustup(&f.base.join("usr"), &f.base.join("tools/bin/rustc"));
+    assert_eq!(
+        linked,
+        Some(f.base.join("usr").to_str().unwrap().to_string())
+    );
+}
+
+#[test]
+fn edition_2015_is_refused() {
+    for edition in ["edition = \"2015\"\n", ""] {
+        let f = Fixture::empty();
+        let manifest = format!("[package]\nname = \"a\"\nversion = \"0.1.0\"\n{edition}");
+        f.write("repo/Cargo.toml", &manifest);
+        f.write("repo/src/lib.rs", "");
+        let message = f.find_in("repo").unwrap_err();
+        assert!(
+            message.contains("repo/Cargo.toml has edition 2015"),
+            "{message}"
+        );
+        assert!(message.contains("2018, 2021 and 2024"), "{message}");
+    }
+    for (text, edition) in [
+        ("2018", Edition::E2018),
+        ("2021", Edition::E2021),
+        ("2024", Edition::E2024),
+    ] {
+        let f = Fixture::empty();
+        let manifest = format!("[package]\nname = \"a\"\nedition = \"{text}\"\n");
+        f.write("repo/Cargo.toml", &manifest);
+        f.write("repo/src/lib.rs", "");
+        assert_eq!(f.find_in("repo").unwrap().edition, edition);
+    }
+}
+
+#[test]
+fn the_package_is_the_nearest_one() {
+    let f = Fixture::new();
+    // It needs `a` through `b`.
+    f.write(
+        "repo/Cargo.toml",
+        "[workspace]\nmembers = [\"a\", \"b\", \"c\", \"d\"]\n",
+    );
+    f.package("repo/c", "[dev-dependencies]\nb = { path = \"../b\" }\n");
+    f.package("repo/d", "");
+    let b = f.find_in("repo/b").unwrap();
+    assert_eq!((b.package.as_str(), b.folder), ("b", f.base.join("repo/b")));
+    assert_eq!(b.root, f.base.join("repo"));
+    assert_eq!(b.dependents, ["c"]);
+    let a = f.find_in("repo/a").unwrap();
+    assert_eq!(a.dependents, ["b", "c"]);
+    let members = ["a", "b", "c", "d"].map(|name| f.base.join("repo").join(name));
+    assert_eq!(a.members, members);
+    assert_eq!(f.find_in("repo/d").unwrap().dependents, [""; 0]);
+}
+
+#[test]
+fn harness_and_doctest_come_from_the_manifest() {
+    let f = Fixture::empty();
+    f.package(
+        "repo",
+        "[lib]\ndoctest = false\n[[test]]\nname = \"own\"\nharness = false\n[[bin]]\nname = \"tool\"\npath = \"src/tool.rs\"\ntest = false\n",
+    );
+    for file in [
+        "tests/own.rs",
+        "tests/usual.rs",
+        "src/tool.rs",
+        "examples/e.rs",
+        "build.rs",
+    ] {
+        f.write(&format!("repo/{file}"), "fn main() {}\n");
+    }
+    let found = f.find_in("repo").unwrap();
+    let shown: Vec<_> = (found.targets.iter())
+        .map(|t| (t.name.as_str(), t.kind, t.harness, t.test, t.doctest))
+        .collect();
+    let expected = [
+        ("repo", TargetKind::Lib, true, true, false),
+        ("tool", TargetKind::Bin, true, false, false),
+        ("own", TargetKind::Test, false, true, false),
+        ("usual", TargetKind::Test, true, true, false),
+    ];
+    assert_eq!(shown, expected);
+    assert_eq!(found.targets[1].source, f.base.join("repo/src/tool.rs"));
+    let names: Vec<_> = found.chosen.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["repo", "own", "usual"],
+        "not what `cargo test` passes over"
+    );
+}
+
+#[test]
+fn a_procedural_macro_is_told_apart() {
+    let f = Fixture::empty();
+    f.package("repo", "[lib]\nproc-macro = true\nharness = false\n");
+    let targets = f.find_in("repo").unwrap().targets;
+    assert_eq!(
+        (targets[0].kind, targets[0].harness),
+        (TargetKind::ProcMacro, false)
+    );
+}
+
+#[test]
+fn tests_picks_programs_and_packages() {
+    let f = Fixture::new();
+    f.write("repo/a/tests/it.rs", "");
+    f.write("repo/a/tests/other.rs", "");
+    f.write("repo/a/src/main.rs", "fn main() {}\n");
+    f.write("repo/b/tests/far.rs", "");
+    let pick = |entries: &[&str]| {
+        let settings = Settings {
+            tests: Some(entries.iter().map(|e| e.to_string()).collect()),
+            ..Settings::default()
+        };
+        let found = f.find(&f.project("repo/a", "src/lib.rs"), &settings)?;
+        let shown = found
+            .chosen
+            .iter()
+            .map(|t| format!("{}/{}", t.package, t.name));
+        Ok::<_, String>(shown.collect::<Vec<_>>().join(" "))
+    };
+    assert_eq!(pick(&["tests/it.rs"]).unwrap(), "a/it");
+    assert_eq!(pick(&["tests"]).unwrap(), "a/it a/other");
+    assert_eq!(pick(&["."]).unwrap(), "a/a a/a a/it a/other");
+    assert_eq!(
+        pick(&["b"]).unwrap(),
+        "b/b b/far",
+        "from the top of the workspace"
+    );
+    assert_eq!(
+        pick(&["src/lib.rs", "b/tests/far.rs", "tests/it.rs", "tests"]).unwrap(),
+        "a/a b/far a/it a/other"
+    );
+    let message = pick(&["tests/it.rs", "tests/gone.rs"]).unwrap_err();
+    assert!(
+        message.contains("a/chaos.toml: `tests` must be"),
+        "{message}"
+    );
+    assert!(message.contains("`tests/gone.rs`"), "{message}");
+}
+
+#[test]
+fn files_that_no_test_runs_are_refused_wherever_they_are() {
+    let f = Fixture::empty();
+    f.package(
+        "repo",
+        "build = \"src/make.rs\"\n[[bench]]\nname = \"speed\"\npath = \"src/speed.rs\"\n[[example]]\nname = \"show\"\npath = \"src/show.rs\"\n[[test]]\nname = \"check\"\npath = \"src/check.rs\"\n",
+    );
+    for (file, text) in [
+        ("src/make.rs", "src/make.rs is a build script"),
+        ("src/speed.rs", "src/speed.rs is a benchmark"),
+        ("src/show.rs", "src/show.rs is an example"),
+        ("src/check.rs", "src/check.rs is a test file"),
+    ] {
+        f.write(&format!("repo/{file}"), "fn main() {}\n");
+        let message = f
+            .find(&f.project("repo", file), &Settings::default())
+            .unwrap_err();
+        assert!(message.contains(text), "{message}");
+    }
+}
+
+#[test]
+fn a_path_dependency_outside_of_the_repository_is_refused() {
+    let f = Fixture::empty();
+    f.package(
+        "repo/app",
+        "[dependencies]\nnear = { path = \"../near\" }\n",
+    );
+    f.package(
+        "repo/near",
+        "[dependencies]\nfar = { path = \"../../far\" }\n",
+    );
+    f.package("far", "");
+    let message = f.find_in("repo/app").unwrap_err();
+    let far = f.base.join("far").display().to_string();
+    assert!(
+        message.contains(&format!("needs the package in {far}")),
+        "{message}"
+    );
+    assert!(message.contains("repo/near needs"), "{message}");
+
+    // Inside the repository it is copied, also when it is of no workspace.
+    f.package(
+        "repo/near",
+        "[dev-dependencies]\nfar = { path = \"../../far\" }\n",
+    );
+    let found = f.find_in("repo/app").unwrap();
+    assert_eq!(found.members, [f.base.join("repo/app")]);
+
+    // One that takes the place of a package from elsewhere counts too, and so does a link.
+    f.package(
+        "repo/app",
+        "[patch.crates-io]\nfar = { path = \"../../far\" }\n",
+    );
+    assert!(f.find_in("repo/app").unwrap_err().contains(&far));
+    symlink(f.base.join("far"), f.base.join("repo/link")).unwrap();
+    f.package("repo/app", "[dependencies]\nfar = { path = \"../link\" }\n");
+    let message = f.find_in("repo/app").unwrap_err();
+    assert!(message.contains("repo/link"), "{message}");
+}
+
+#[test]
+fn what_the_build_needs_has_to_be_copied() {
+    let f = Fixture::new();
+    let mut project = f.project("repo/a", "src/lib.rs");
+    let settings = Settings {
+        exclude: vec!["b".to_string()],
+        ..Settings::default()
+    };
+    let message = f.find(&project, &settings).unwrap_err();
+    assert!(message.contains("repo/b is needed"), "{message}");
+    assert!(message.contains("`exclude`"), "{message}");
+    project.copy_root = f.base.join("repo/a");
+    let message = f.find(&project, &Settings::default()).unwrap_err();
+    assert!(message.contains("is part of the workspace in"), "{message}");
+}
+
+#[test]
+fn a_file_without_a_package_is_refused() {
+    let f = Fixture::new();
+    let message = f.find_in("repo").unwrap_err();
+    assert!(message.contains("belongs to no package"), "{message}");
+    let f = Fixture::empty();
+    let message = f.find_in("repo").unwrap_err();
+    assert!(message.contains("There is no Cargo.toml in"), "{message}");
+    f.write("repo/Cargo.toml", "[package\n");
+    let message = f.find_in("repo").unwrap_err();
+    assert!(
+        message.contains("Cargo cannot read the project"),
+        "{message}"
+    );
+}
+
+#[test]
+fn config_above_the_project_counts() {
+    let f = Fixture::new();
+    let above = f.write(
+        ".cargo/config.toml",
+        "[build]\nrustflags = [\"--cfg=above\"]\n",
+    );
+    f.write("repo/.cargo/config.toml", "[build]\n");
+    let project = f.project("repo/a", "src/lib.rs");
+    let configs = |source: &Source| {
+        find_workspace_with(&project, &Settings::default(), source, TIMEOUT)
+            .unwrap()
+            .configs_above
+    };
+    // The cache is somewhere else.
+    let away = Source {
+        cache: Some(PathBuf::from("/nowhere/cache")),
+        ..f.source()
+    };
+    assert_eq!(
+        configs(&away),
+        [above],
+        "the one in the repository is copied"
+    );
+    // From the copy cargo finds these itself.
+    assert_eq!(configs(&f.source()), [""; 0].map(PathBuf::from));
+    let of_cargo = Source {
+        home: Homes {
+            cargo: Some(f.base.join(".cargo")),
+            user: home_folder(),
+        },
+        ..away
+    };
+    assert_eq!(configs(&of_cargo), [""; 0].map(PathBuf::from));
+}
+
+#[test]
+fn a_rustc_workspace_wrapper_of_the_project_is_refused() {
+    let set = "[build]\nrustc-workspace-wrapper = \"tools/wrap\"\n";
+    for place in [
+        "repo/a/.cargo/config.toml",
+        "repo/.cargo/config",
+        ".cargo/config.toml",
+        "cargo-home/config.toml",
+    ] {
+        let f = Fixture::new();
+        f.write(place, set);
+        let message = f.find_in("repo/a").unwrap_err();
+        assert!(
+            message.contains("`rustc-workspace-wrapper` to `tools/wrap`"),
+            "{message}"
+        );
+        assert!(message.contains(place), "{message}");
+    }
+    // The nearest one counts, and nothing in it turns it off.
+    let f = Fixture::new();
+    f.write(".cargo/config.toml", set);
+    f.write(
+        "repo/.cargo/config.toml",
+        "[build]\nrustc-workspace-wrapper = \"\"\n",
+    );
+    assert!(f.find_in("repo/a").is_ok());
+}
+
+#[test]
+fn features_come_from_the_settings() {
+    let f = Fixture::new();
+    let settings = Settings {
+        features: Features::Named(vec!["x".to_string()]),
+        ..Settings::default()
+    };
+    let found = f
+        .find(&f.project("repo/a", "src/lib.rs"), &settings)
+        .unwrap();
+    assert_eq!(found.features, settings.features);
+}
+
+#[test]
+fn names_that_say_what_a_file_is() {
+    for name in [
+        "tests.rs",
+        "src/a/tests.rs",
+        "src/a_test.rs",
+        "src/a_tests.rs",
+        "tests/common/mod.rs",
+        "src/tests/a.rs",
+        "benches/b.rs",
+        "examples/e/main.rs",
+    ] {
+        assert!(is_test_file(Path::new(name)), "{name}");
+    }
+    for name in [
+        "src/lib.rs",
+        "src/test.rs",
+        "src/latest.rs",
+        "src/contests.rs",
+        "src/build.rs",
+        "src/examples.rs",
+    ] {
+        assert!(!is_test_file(Path::new(name)), "{name}");
+        assert!(refused(Path::new(name)).is_none(), "{name}");
+    }
+}
+
+/// Outside git the whole workspace is copied, as far as Chaos may.
+#[test]
+fn a_package_outside_git_comes_with_its_workspace() {
+    let f = Fixture::new();
+    f.package("repo/alone", "[workspace]\n");
+    let user = |allowed: &str| UserSettings {
+        allowed_folders: vec![f.base.join(allowed)],
+        allow_project_commands: false,
+        languages_off: vec![],
+        host: HostCheck::default(),
+    };
+    let open = |file: &str, allowed: &str| {
+        let user = user(allowed);
+        let location = locate(&f.base.join(file), &user).unwrap();
+        open_project(location, &Settings::default(), &user).unwrap()
+    };
+    let project = open("repo/b/src/lib.rs", "repo");
+    assert_eq!(
+        (project.root, project.copy_root),
+        (f.base.join("repo/b"), f.base.join("repo"))
+    );
+    assert!(
+        project.notes[0].contains("is part of the workspace"),
+        "{:?}",
+        project.notes
+    );
+    assert_eq!(
+        open("repo/b/src/lib.rs", "repo/b").copy_root,
+        f.base.join("repo/b")
+    );
+    let alone = f.base.join("repo/alone");
+    assert_eq!(open("repo/alone/src/lib.rs", "repo").copy_root, alone);
+}

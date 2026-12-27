@@ -18,6 +18,7 @@ mod vendor;
 
 use crate::config::{home_folder, passwd_home};
 use crate::project::{Language, Project, SetupError};
+use crate::rust::cargo::target_folder;
 use packages::OwnCode;
 pub use remove::JobFolders;
 use remove::{
@@ -218,6 +219,7 @@ impl Sandbox {
             let choice = Choice {
                 rules: &rules,
                 node: false,
+                built: None,
                 sandboxes: &sandboxes,
                 runs: &runs,
             };
@@ -233,6 +235,7 @@ impl Sandbox {
             sandboxes: &sandboxes,
             runs,
             node: is_node,
+            built: built_in(project),
             packages,
             made: Mutex::new(BTreeMap::new()),
             own_code: if is_node {
@@ -589,6 +592,8 @@ struct Copier<'a> {
     runs: PathBuf,
     /// Whether the tests run in Node and need `node_modules`.
     node: bool,
+    /// See `built_in`.
+    built: Option<PathBuf>,
     /// What the links of a PHP project lead to, `None` for any other project.
     packages: Option<Packages>,
     /// The real folders made for what `node_modules` leads to, by the place they stand for.
@@ -665,6 +670,8 @@ pub(crate) struct Choice<'a> {
     pub rules: &'a Rules,
     /// Whether the tests run in Node.
     pub node: bool,
+    /// See `built_in`.
+    pub built: Option<&'a Path>,
     /// Where all sandboxes live, and the saved runs next to them. Never copied: other audits
     /// write there.
     pub sandboxes: &'a Path,
@@ -680,7 +687,8 @@ impl Choice<'_> {
         }
         let is_skipped = self.rules.skips_entry(rel, path, kind.is_dir());
         let is_own = path == self.sandboxes || path == self.runs;
-        if !is_skipped && !is_own && !(self.node && packages::is_store(rel)) {
+        let is_built = self.built == Some(path);
+        if !is_skipped && !is_own && !is_built && !(self.node && packages::is_store(rel)) {
             return Copied::Yes;
         }
         let is_history = [".git", ".hg"].iter().any(|history| name == *history);
@@ -688,6 +696,13 @@ impl Choice<'_> {
             is_skipped && self.node && kind.is_dir() && !is_history && !self.rules.is_excluded(rel);
         Copied::No { tests_there }
     }
+}
+
+/// The folder in which a Rust project is built when it says so itself. It is left out like a
+/// `target`, and it can have any name.
+pub(crate) fn built_in(project: &Project) -> Option<PathBuf> {
+    let is_rust = Language::of(&project.file) == Some(Language::Rust);
+    is_rust.then(|| target_folder(project))?
 }
 
 /// `<cache>/chaos/sandboxes` and `<cache>/chaos/runs` as a copy compares them, made or not: the
@@ -711,6 +726,7 @@ impl Copier<'_> {
         Choice {
             rules: self.rules,
             node: self.node,
+            built: self.built.as_deref(),
             sandboxes: self.sandboxes,
             runs: &self.runs,
         }

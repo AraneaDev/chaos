@@ -142,7 +142,7 @@ fn php_hint(mutant: &Mutant) -> Option<&'static str> {
 
 pub(crate) fn hint_in(mutant: &Mutant, language: Language) -> &'static str {
     match language {
-        Language::Python => hint_of(mutant),
+        Language::Python | Language::Rust => hint_of(mutant),
         Language::TypeScript => typescript_hint(mutant).unwrap_or_else(|| hint_of(mutant)),
         Language::Php => php_hint(mutant)
             .or_else(|| typescript_hint(mutant))
@@ -946,7 +946,7 @@ pub(crate) fn copy_is_left(path: &str) -> String {
 
 pub(crate) fn no_test_loads(language: Language) -> &'static str {
     match language {
-        Language::Python => "No test loads this file.",
+        Language::Python | Language::Rust => "No test loads this file.",
         // Such a process does not have to say anything.
         Language::Php => {
             "No test was seen to load this file. A program that a test starts can have used the \

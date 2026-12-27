@@ -4,6 +4,7 @@ mod common;
 
 use chaos::config::{Settings, UserSettings};
 use chaos::project::{locate, open_project};
+use chaos::rust::cargo::{Workspace, find_workspace};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -713,5 +714,108 @@ fn a_php_package_that_is_copied_from_elsewhere_is_told() {
     assert!(
         notes.contains(&place("repo/vendor/acme/out")) && notes.contains(&place("out")),
         "{notes}"
+    );
+}
+
+fn rust_package(w: &GitWorld, folder: &str, more: &str) {
+    let name = folder.rsplit('/').next().unwrap();
+    let manifest = format!("[package]\nname = \"{name}\"\nedition = \"2021\"\n{more}");
+    w.write(&format!("{folder}/Cargo.toml"), &manifest);
+    w.write(&format!("{folder}/src/lib.rs"), "pub fn f() {}\n");
+}
+
+fn rust_user(w: &GitWorld) -> UserSettings {
+    php_user(w.base.join("repo"))
+}
+
+/// The real cargo, in a repository with a workspace of two packages.
+fn rust_workspace(w: &GitWorld, file: &str) -> Result<Workspace, String> {
+    let user = rust_user(w);
+    let location = locate(&w.base.join("repo").join(file), &user).map_err(|e| e.to_string())?;
+    let settings = Settings::default();
+    let project = open_project(location, &settings, &user).map_err(|e| e.to_string())?;
+    find_workspace(&project, &settings).map_err(|e| e.to_string())
+}
+
+fn rust_repository() -> GitWorld {
+    let w = GitWorld::new();
+    w.write(
+        "repo/Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\"]\n",
+    );
+    rust_package(&w, "repo/a", "");
+    rust_package(&w, "repo/b", "[dependencies]\na = { path = \"../a\" }\n");
+    common::git(&w.base.join("repo"), &["init", "-q"]);
+    common::git(&w.base.join("repo"), &["add", "-A"]);
+    common::git(&w.base.join("repo"), &["commit", "-q", "-m", "start"]);
+    w
+}
+
+#[test]
+fn a_rust_file_leads_to_its_package_and_a_toolchain() {
+    let w = rust_repository();
+    let found = rust_workspace(&w, "a/src/lib.rs").unwrap();
+    assert_eq!(found.package, "a");
+    assert_eq!(found.dependents, ["b"]);
+    assert_eq!(found.root, w.base.join("repo"));
+    assert!(found.toolchain.version >= (1, 94, 0));
+    assert!(found.toolchain.cargo.is_file() && found.toolchain.rustc.is_file());
+    assert!(!w.base.join("repo/Cargo.lock").exists());
+}
+
+#[test]
+fn these_are_no_files_to_audit() {
+    let w = rust_repository();
+    for (file, text) in [
+        ("a/build.rs", "build.rs is a build script"),
+        ("a/tests/it.rs", "tests/it.rs is a test file"),
+        ("a/src/tests.rs", "src/tests.rs is a test file"),
+        ("a/benches/speed.rs", "benches/speed.rs is a benchmark"),
+        (
+            "a/examples/show/main.rs",
+            "examples/show/main.rs is an example",
+        ),
+    ] {
+        w.write(&format!("repo/{file}"), "fn main() {}\n");
+        let message = rust_workspace(&w, file).unwrap_err();
+        assert!(message.contains(text), "{message}");
+    }
+    // Only below the folder of the package: this one is called so itself.
+    rust_package(&w, "repo/tests", "[workspace]\n");
+    assert_eq!(
+        rust_workspace(&w, "tests/src/lib.rs").unwrap().package,
+        "tests"
+    );
+}
+
+/// Cargo marks a `target` that it makes itself, but not one that was there before.
+#[test]
+fn the_folder_that_rust_is_built_in_is_not_copied() {
+    let w = rust_repository();
+    w.write(
+        "repo/.cargo/config.toml",
+        "[build]\ntarget-dir = \"out/rust\"\n",
+    );
+    w.write("repo/out/rust/debug/a", "a program");
+    w.write("repo/out/kept.txt", "");
+    w.write("repo/a/target/CACHEDIR.TAG", "");
+    w.write("repo/a/out/rust/kept.txt", "");
+    let user = rust_user(&w);
+    let settings = Settings::default();
+    let location = locate(&w.base.join("repo/a/src/lib.rs"), &user).unwrap();
+    let project = open_project(location, &settings, &user).unwrap();
+    let cache = w.base.join("k");
+    let sandbox = chaos::sandbox::Sandbox::create_in(&project, &[], &cache).unwrap();
+    let files = files_below(&cache);
+    drop(sandbox);
+    let has = |end: &str| files.iter().any(|file| file.ends_with(end));
+    assert!(!has("debug/a") && !has("CACHEDIR.TAG"), "{files:?}");
+    assert!(
+        has("p/out/kept.txt") && has("a/out/rust/kept.txt"),
+        "{files:?}"
+    );
+    assert!(
+        has(".cargo/config.toml") && has("p/b/src/lib.rs"),
+        "{files:?}"
     );
 }

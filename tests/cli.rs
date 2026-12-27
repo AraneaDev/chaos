@@ -3361,7 +3361,7 @@ fn check_as_json_lists_every_language() {
         .iter()
         .map(|l| l["language"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["python", "typescript", "php"], "{report}");
+    assert_eq!(names, ["python", "typescript", "php", "rust"], "{report}");
     for language in languages {
         assert!(language["on"].is_boolean(), "{report}");
     }
@@ -3482,4 +3482,34 @@ fn check_counts_a_python_newer_than_supported_as_off() {
         python["why"].as_str().unwrap().contains("3.11 to 3.15"),
         "{report}"
     );
+}
+
+/// The checks of the project come first, so that their messages are there before the rest is.
+#[test]
+fn a_rust_file_is_refused_with_the_reason_that_comes_first() {
+    let project = Project::priced();
+    project.write("crate/Cargo.toml", "[package]\nname = \"a\"\n");
+    project.write("crate/src/lib.rs", "pub fn f() {}\n");
+    let audit = |args: &[&str]| {
+        let (code, out, err) = run(&project, args);
+        assert_eq!((code, out.as_str()), (1, ""), "{err}");
+        err
+    };
+    let err = audit(&["audit", "crate/src/lib.rs"]);
+    assert!(err.contains("has edition 2015"), "{err}");
+    project.write(
+        "crate/Cargo.toml",
+        "[package]\nname = \"a\"\nedition = \"2021\"\n",
+    );
+    for args in [
+        &["audit", "crate/src/lib.rs"][..],
+        &["audit", "--list", "crate/src/lib.rs"],
+    ] {
+        let err = audit(args);
+        assert!(err.contains("Chaos cannot audit Rust yet"), "{err}");
+    }
+    let (code, out, err) = run(&project, &["check", "crate"]);
+    assert_eq!(code, 0, "{err}");
+    let line = out.lines().rfind(|line| line.starts_with("Rust:")).unwrap();
+    assert!(line.contains("cargo test 1."), "{line}");
 }

@@ -123,6 +123,19 @@ fn the_source_files_of_a_php_project_are_audited() {
     assert_eq!(folder.sources(), ["src/Cart/Total.php", "src/Shop.php"]);
 }
 
+/// Until Chaos audits Rust, its files take no place from the others.
+#[test]
+fn rust_files_change_nothing_for_the_others() {
+    let folder = Folder::new();
+    folder.write("pyproject.toml", "");
+    folder.write("a.py", "a = 1\n");
+    let before = folder.found();
+    folder.write("Cargo.toml", "[package]\nname = \"a\"\n");
+    folder.write("src/lib.rs", "pub fn f() {}\n");
+    folder.write("tests/it.rs", "");
+    assert_eq!(folder.found(), before);
+}
+
 /// A folder that Composer installs in is only one for PHP, outside git and in it.
 #[test]
 fn a_folder_of_composer_holds_no_packages_of_other_languages() {

@@ -17,6 +17,7 @@ pub mod python;
 pub mod release;
 pub mod report;
 pub mod runs;
+pub mod rust;
 pub mod sandbox;
 pub mod schedule;
 pub mod select;

@@ -7,6 +7,7 @@ use crate::config::{Settings, UserSettings};
 use crate::host::Off;
 use crate::limits::stop_tree;
 use crate::php;
+use crate::rust::cargo::{self, RUST_OLDEST_TEXT};
 use crate::sandbox::{Choice, Packages, Rules, cache_folder, own_places};
 use crate::typescript::workspace;
 use std::fs;
@@ -26,10 +27,16 @@ pub enum Language {
     /// JavaScript too: it is read the same way.
     TypeScript,
     Php,
+    Rust,
 }
 
 impl Language {
-    pub const ALL: [Language; 3] = [Language::Python, Language::TypeScript, Language::Php];
+    pub const ALL: [Language; 4] = [
+        Language::Python,
+        Language::TypeScript,
+        Language::Php,
+        Language::Rust,
+    ];
 
     /// As `languages_off` and the JSON of `chaos check` name it.
     pub fn key(self) -> &'static str {
@@ -37,6 +44,7 @@ impl Language {
             Language::Python => "python",
             Language::TypeScript => "typescript",
             Language::Php => "php",
+            Language::Rust => "rust",
         }
     }
 
@@ -46,6 +54,7 @@ impl Language {
             Language::Python => "Python",
             Language::TypeScript => "TypeScript and JavaScript",
             Language::Php => "PHP",
+            Language::Rust => "Rust",
         }
     }
 
@@ -58,6 +67,7 @@ impl Language {
                 Some(Language::TypeScript)
             }
             "php" => Some(Language::Php),
+            "rs" => Some(Language::Rust),
             _ => None,
         }
     }
@@ -74,9 +84,11 @@ impl Language {
             ],
             Language::TypeScript => &["package.json"],
             Language::Php => &["composer.json"],
+            Language::Rust => &["Cargo.toml"],
         }
     }
 
+    /// `file` is the path from the folder of the project. Only Rust looks at more than its name.
     pub(crate) fn is_test_file(self, file: &Path) -> bool {
         let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
             return false;
@@ -90,7 +102,17 @@ impl Language {
                 stem.ends_with(".test") || stem.ends_with(".spec")
             }
             Language::Php => name.ends_with("Test.php"),
+            Language::Rust => cargo::is_test_file(file),
         }
+    }
+
+    /// Why a file is not one to audit, by its path from the folder of the project.
+    fn refused(self, file: &Path) -> Option<SetupError> {
+        if self == Language::Rust {
+            return cargo::refused(file);
+        }
+        self.is_test_file(file)
+            .then(|| SetupError::TestFile(file.display().to_string()))
     }
 }
 
@@ -325,6 +347,52 @@ pub enum SetupError {
         real: PathBuf,
         top: PathBuf,
     },
+    #[error("Chaos cannot audit Rust yet, so it did not audit {}. It audits Python, TypeScript, JavaScript and PHP.", .0.display())]
+    RustNotYet(PathBuf),
+    #[error(
+        "{0} is a build script. Cargo runs it before any test, so no test can notice a change in it. Audit a file that the tests use instead."
+    )]
+    BuildScript(String),
+    #[error("{0} is a benchmark, and no test runs it. Audit the code it measures instead.")]
+    Benchmark(String),
+    #[error("{0} is an example, and no test runs it. Audit the code it shows instead.")]
+    Example(String),
+    #[error(
+        "Rust was not found: there is no `cargo` on your path or in the folder where rustup puts it, or it has no toolchain. Chaos does not use one from inside the project. Install Rust {RUST_OLDEST_TEXT} or newer from https://rustup.rs, or set `cargo` to its path in your own settings file ({USER_FILE})."
+    )]
+    NoCargo,
+    #[error("There is no `rustc` next to {} or on your path. Install Rust {RUST_OLDEST_TEXT} or newer from https://rustup.rs.", .0.display())]
+    NoRustc(PathBuf),
+    #[error("The Rust that {} uses is not on this machine: {said}. Chaos does not download it. Run `rustup toolchain install` in that folder first.", .folder.display())]
+    ToolchainNotInstalled { folder: PathBuf, said: String },
+    #[error("Rust {found} was found. Chaos supports Rust {RUST_OLDEST_TEXT} and newer. This is the Rust that {} uses. Run `rustup update`, or name a newer one in the rust-toolchain.toml of the project.", .folder.display())]
+    UnsupportedRust { folder: PathBuf, found: String },
+    #[error("{} has edition {found}{}, which is not supported. Chaos supports the editions 2018, 2021 and 2024.{}",
+        .manifest.display(),
+        if .found == "2015" { ", which also counts when `edition` is missing" } else { "" },
+        if .found == "2015" { " `cargo fix --edition` helps to move to a newer one." } else { "" },
+    )]
+    UnsupportedEdition { manifest: PathBuf, found: String },
+    #[error("There is no Cargo.toml in {} or in a folder above it, up to {}. Chaos needs one to build the tests.", .folder.display(), .top.display())]
+    NoCargoToml { folder: PathBuf, top: PathBuf },
+    #[error("{} belongs to no package: the nearest Cargo.toml, {}, has only a workspace.", .file.display(), .manifest.display())]
+    NoRustPackage { file: PathBuf, manifest: PathBuf },
+    #[error("Cargo cannot read the project in {}: {detail}", .folder.display())]
+    CargoFailed { folder: PathBuf, detail: String },
+    #[error("{} sets `rustc-workspace-wrapper` to `{value}`. Chaos needs that setting for itself, to build the changes, so it cannot audit this project. Take the setting out to audit it.", .file.display())]
+    RustcWorkspaceWrapper { file: PathBuf, value: String },
+    #[error("{} is part of the workspace in {}, which is outside {}, the folder that Chaos copies. The build needs both. Put them in one git repository, or, outside git, allow the folder of the workspace in `allowed_folders` in your own settings file ({USER_FILE}).", .folder.display(), .root.display(), .top.display())]
+    WorkspaceOutside {
+        folder: PathBuf,
+        root: PathBuf,
+        top: PathBuf,
+    },
+    #[error("{} needs the package in {}, which is outside {}, the folder that Chaos copies. Put both in one git repository, or in one Cargo workspace.", .needed_by.display(), .folder.display(), .top.display())]
+    PackageOutside {
+        needed_by: PathBuf,
+        folder: PathBuf,
+        top: PathBuf,
+    },
     #[error("Cannot copy {} to the sandbox: {source}. If the tests do not need it, list it in `exclude` in chaos.toml.", .path.display())]
     CopyFailed {
         path: PathBuf,
@@ -344,7 +412,7 @@ pub enum SetupError {
 /// Why a language is off, without the file, so that triage can tell files alike once.
 pub(crate) fn language_off(language: Language, why: &str) -> String {
     let is = match language {
-        Language::Python | Language::Php => "is",
+        Language::Python | Language::Php | Language::Rust => "is",
         Language::TypeScript => "are",
     };
     format!(
@@ -358,13 +426,13 @@ pub struct Project {
     /// Everything below this folder is copied to the sandbox.
     pub copy_root: PathBuf,
     /// Where pytest runs from, inside `copy_root`. For TypeScript the folder with the nearest
-    /// `package.json`, and for PHP with the nearest `composer.json`. The `Runner` of each says
-    /// where the tests run from.
+    /// `package.json`, for PHP with the nearest `composer.json`, and for Rust with the nearest
+    /// `Cargo.toml`. The `Runner` of the first two says where the tests run from.
     pub root: PathBuf,
     /// The real path of the file to audit.
     pub file: PathBuf,
     /// As found, links kept: a virtual environment's `bin/python` is a link. Empty for a
-    /// TypeScript or PHP project, and the versions below are zero.
+    /// project in another language, and the versions below are zero.
     pub python: PathBuf,
     pub python_version: (u8, u8),
     pub pytest_version: (u16, u16),
@@ -535,8 +603,8 @@ fn boundary_of<'a>(
 
 /// For `chaos check` of a folder: the project of `language` around it, as an audit of a file
 /// in that folder would find it, but only its own folder as the copy. `folder` is a real path.
-/// `None` for TypeScript without a `package.json` and PHP without a `composer.json`. Python needs
-/// no project file, so without one the folder itself is the project.
+/// `None` for a language other than Python without its project file. Python needs none, so then the
+/// folder itself is the project.
 pub(crate) fn locate_folder(
     folder: &Path,
     language: Language,
@@ -555,7 +623,7 @@ pub(crate) fn locate_folder(
     let root = match (project_file_dir(folder, boundary, names), language) {
         (Some(root), _) => root,
         (None, Language::Python) => folder.to_path_buf(),
-        (None, Language::TypeScript | Language::Php) => return Ok(None),
+        (None, Language::TypeScript | Language::Php | Language::Rust) => return Ok(None),
     };
     // A file in the project's own folder, as the file an audit starts from.
     let file = names
@@ -674,9 +742,8 @@ pub(crate) fn locate_with(
         copy_root = narrower;
     }
     let in_git = git_usable.as_ref().is_some_and(|g| *g == copy_root);
-    if language.is_test_file(&real) {
-        let shown = real.strip_prefix(&root).unwrap_or(&real);
-        return Err(SetupError::TestFile(shown.display().to_string()));
+    if let Some(refused) = language.refused(real.strip_prefix(&root).unwrap_or(&real)) {
+        return Err(refused);
     }
     Ok(Location {
         file: real,
@@ -791,6 +858,9 @@ pub fn open_project_with(
             off(true)?;
             (PathBuf::new(), Probe::default())
         }
+        // A project can have a toolchain of its own, by rust-toolchain.toml or an override, and
+        // the check asked for the default one. `rust::cargo::find_workspace` finds the right one.
+        Language::Rust => (PathBuf::new(), Probe::default()),
     };
     let mut notes = std::mem::take(&mut location.notes);
     if location.in_git && !nested_repositories_noted(&location, &mut notes) {
@@ -798,7 +868,7 @@ pub fn open_project_with(
         // only the project's own folder is copied then.
         location.copy_root = location.root.clone();
     }
-    if !location.in_git && location.language == Language::TypeScript {
+    if !location.in_git && matches!(location.language, Language::TypeScript | Language::Rust) {
         widen_to_workspace(&mut location, user, &mut notes);
     }
     if location.language == Language::Php {
@@ -817,12 +887,15 @@ pub fn open_project_with(
     })
 }
 
-/// Outside git only the folder with the nearest `package.json` is copied, which is too
-/// little for a package of a workspace. No folder comes in that is not allowed.
+/// Outside git only the folder with the nearest `package.json` or `Cargo.toml` is copied, which is
+/// too little for a package of a workspace. No folder comes in that is not allowed.
 fn widen_to_workspace(location: &mut Location, user: &UserSettings, notes: &mut Vec<String>) {
     let allowed = allowed_folders(user);
     let wider = widest_around(&allowed, &location.root)
-        .and_then(|boundary| workspace::around(&location.root, boundary))
+        .and_then(|boundary| match location.language {
+            Language::Rust => cargo::workspace_around(&location.root, boundary),
+            _ => workspace::around(&location.root, boundary),
+        })
         .filter(|folder| WideFolders::of_this_process().why(folder).is_none());
     let Some(wider) = wider else {
         return;
@@ -906,6 +979,7 @@ fn check_packages(
     let choice = Choice {
         rules: &Rules::new(&settings.exclude),
         node: false,
+        built: None,
         sandboxes: &sandboxes,
         runs: &runs,
     };
@@ -1167,8 +1241,19 @@ pub(crate) fn ask_for_up_to(
     program: &Path,
     timeout: Duration,
 ) -> Result<Answer, SetupError> {
+    ask_in(&std::env::temp_dir(), cap, command, program, timeout)
+}
+
+/// As `ask_for_up_to`, in a folder where the program has to look around itself.
+pub(crate) fn ask_in(
+    folder: &Path,
+    cap: usize,
+    command: &mut Command,
+    program: &Path,
+    timeout: Duration,
+) -> Result<Answer, SetupError> {
     let mut child = command
-        .current_dir(std::env::temp_dir())
+        .current_dir(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -45,6 +45,8 @@ impl Machine {
             path: Some(self.base.join("bin").into_os_string()),
             node: None,
             php: None,
+            cargo: None,
+            homes: Homes::default(),
             timeout: Duration::from_secs(5),
         }
     }
@@ -312,7 +314,7 @@ fn json_lists_every_language() {
     let host = check(&user(), &machine.env());
     let json = serde_json::to_value(host.report()).unwrap();
     let languages = json["languages"].as_array().unwrap();
-    assert_eq!(languages.len(), 3);
+    assert_eq!(languages.len(), 4);
     assert_eq!(languages[0]["language"], "python");
     assert_eq!(languages[0]["on"], true);
     assert_eq!(languages[0]["version"], "3.12.0");
@@ -323,6 +325,8 @@ fn json_lists_every_language() {
     assert!(languages[1].get("note").is_none());
     assert_eq!(languages[2]["language"], "php");
     assert_eq!(languages[2]["off"], "missing");
+    assert_eq!(languages[3]["language"], "rust");
+    assert_eq!(languages[3]["off"], "missing");
 }
 
 #[test]
@@ -443,4 +447,124 @@ fn the_php_setting_comes_before_the_path_and_the_language_can_be_off() {
     let found = check_php(&user, &env);
     assert_eq!(found.off, Some(Off::Setting));
     assert!(found.why().unwrap().contains("Take `php` out"));
+}
+
+impl Machine {
+    /// A rustup in `folder`, whose default toolchain is `version`, or without one.
+    fn rustup(&self, folder: &str, version: &str) -> PathBuf {
+        let bin = self.base.join(folder).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        symlink(fixture("fake_rustup.sh"), bin.join("cargo")).unwrap();
+        fs::write(self.base.join(folder).join("default"), version).unwrap();
+        fs::create_dir_all(self.base.join(folder).join("toolchains").join(version)).unwrap();
+        bin.join("cargo")
+    }
+}
+
+#[test]
+fn rust_is_checked_like_the_others() {
+    for (version, on) in [
+        ("1.94.0", true),
+        ("1.100.1", true),
+        ("1.101.0-nightly", true),
+        ("1.93.1", false),
+    ] {
+        let machine = Machine::new();
+        let cargo = machine.rustup(".", version).canonicalize().unwrap();
+        let host = check(&user(), &machine.env());
+        let found = of(&host, Language::Rust);
+        let program = found.program.as_ref().unwrap();
+        assert_eq!(program.canonicalize().unwrap(), cargo);
+        assert_eq!(found.version.as_deref(), Some(version));
+        assert_eq!(found.off.is_none(), on, "{found:?}");
+        let starts = fs::read_to_string(machine.base.join("starts")).unwrap();
+        assert!(starts.starts_with("cargo --version|"), "{starts}");
+        assert!(starts.contains("|install=0|"), "{starts}");
+        let text = host.text();
+        if on {
+            assert!(
+                text.contains(&format!("Rust: on, cargo {version} at ")),
+                "{text}"
+            );
+        } else {
+            let why = found.why().unwrap();
+            assert!(
+                why.contains("Rust 1.93.1, and Chaos supports Rust 1.94 and newer"),
+                "{why}"
+            );
+            assert!(why.contains("rust-toolchain.toml"), "{why}");
+        }
+    }
+}
+
+#[test]
+fn a_machine_without_a_rust_that_runs_says_what_to_install() {
+    let nothing = Machine::new();
+    let without = nothing.env();
+    // Rustup is there, but it stands in front of nothing.
+    let empty = Machine::new();
+    empty.rustup(".", "");
+    let gone = Machine::new();
+    gone.rustup(".", "1.94.1");
+    fs::write(gone.base.join("default"), "1.95.0").unwrap();
+    let mut texts = vec![];
+    for env in [without, empty.env(), gone.env()] {
+        let host = check(&user(), &env);
+        let found = of(&host, Language::Rust);
+        assert_eq!((&found.off, &found.program), (&Some(Off::Missing), &None));
+        texts.push(found.why().unwrap());
+    }
+    assert!(
+        texts[0].contains("Install Rust 1.94 or newer from https://rustup.rs"),
+        "{}",
+        texts[0]
+    );
+    assert!(texts[0].contains("`cargo`"), "{}", texts[0]);
+    assert!(texts.iter().all(|text| *text == texts[0]), "{texts:?}");
+}
+
+#[test]
+fn cargo_can_be_named_or_found_where_rustup_puts_it_and_rust_can_be_off() {
+    let machine = Machine::new();
+    let usual = machine.rustup("home/.cargo", "1.94.1");
+    let named = machine.rustup("own", "1.100.1");
+    let env = Env {
+        homes: Homes {
+            cargo: None,
+            user: Some(machine.base.join("home")),
+        },
+        ..machine.env()
+    };
+    let found = check_rust(&user(), &env);
+    assert_eq!((found.program, found.off), (Some(usual), None));
+    let env = Env {
+        cargo: Some(named.clone()),
+        ..env
+    };
+    let found = check_rust(&user(), &env);
+    assert_eq!((found.program, found.off), (Some(named), None));
+    let gone = Env {
+        cargo: Some(machine.base.join("nowhere/cargo")),
+        ..env.clone()
+    };
+    let why = check_rust(&user(), &gone).why().unwrap();
+    assert!(
+        why.contains("nowhere/cargo") && why.contains("`cargo`"),
+        "{why}"
+    );
+    let user = UserSettings {
+        languages_off: vec![Language::Rust],
+        ..user()
+    };
+    let found = check_rust(&user, &env);
+    assert_eq!(found.off, Some(Off::Setting));
+    assert!(found.why().unwrap().contains("Take `rust` out"));
+}
+
+#[test]
+fn the_supported_rust_reads_as_its_numbers() {
+    assert_eq!(
+        RUST_OLDEST_TEXT,
+        format!("{}.{}", RUST_OLDEST.0, RUST_OLDEST.1)
+    );
 }

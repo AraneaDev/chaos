@@ -12,7 +12,7 @@ use crate::php::runner::Remembered;
 use crate::project::{Language, Project, ask};
 use crate::runs::{RunId, SavedResult, SavedRun};
 use crate::sandbox::{
-    Choice, Copied, Packages, PhpLink, Rules, cache_folder, own_places, package_has,
+    Choice, Copied, Packages, PhpLink, Rules, built_in, cache_folder, own_places, package_has,
 };
 use crate::typescript::runner::Runner;
 use sha2::{Digest, Sha256};
@@ -320,9 +320,11 @@ impl Print {
         let cache = cache_folder().ok()?;
         let (sandboxes, runs) = own_places(&cache);
         let rules = Rules::new(&settings.exclude);
+        let built = built_in(project);
         let choice = Choice {
             rules: &rules,
             node,
+            built: built.as_deref(),
             sandboxes: &sandboxes,
             runs: &runs,
         };

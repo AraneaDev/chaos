@@ -16,6 +16,7 @@ use crate::python::parse::NoStack;
 use crate::python::select::select_tests;
 use crate::report::{Facts, LineRange, Report, Reused};
 use crate::runs::{self, Limit, RunError, RunId, SavedMutant, SavedResult, SavedRun};
+use crate::rust::cargo::find_workspace;
 use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, Results, test_mutants};
 use crate::switches::LeftOut;
@@ -238,6 +239,7 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
         Language::Php => {
             php::instrument::instrument(&source, &found, "list", Path::new("/")).left_out
         }
+        Language::Rust => return Err(SetupError::RustNotYet(location.file).into()),
     };
     let reasons: HashMap<u32, &'static str> = left_out.iter().map(|l| (l.id, l.reason)).collect();
     let (mut mutants, mut left_out) = (Vec::new(), Vec::new());
@@ -310,7 +312,7 @@ fn read_and_find(
     })?;
     let decoded = match language {
         Language::Python => decode_source(&bytes),
-        Language::TypeScript | Language::Php => {
+        Language::TypeScript | Language::Php | Language::Rust => {
             String::from_utf8(bytes).map_err(|_| DecodeError::Invalid)
         }
     };
@@ -364,6 +366,7 @@ pub(crate) fn find_in(
         Language::Python => python::find::find_mutants_until(source, &options, time_is_up),
         Language::TypeScript => typescript::find::find_mutants(source, file, &options),
         Language::Php => php::find::find_mutants(source, file, &options),
+        Language::Rust => return Err(SetupError::RustNotYet(file.to_path_buf()).into()),
     }
     .map_err(|error| {
         let file = file.to_path_buf();
@@ -647,6 +650,12 @@ impl Job<'_> {
         })
         .await??;
         notes.clone_from(&project.notes);
+        if language == Language::Rust {
+            // What cannot be audited in any case is said first.
+            let file = project.file.clone();
+            blocking(move || find_workspace(&project, &settings)).await??;
+            return Err(SetupError::RustNotYet(file).into());
+        }
         // A large file takes a while, and the runtime may have to answer somebody meanwhile.
         let read = blocking({
             let (file, settings) = (project.file.clone(), settings.clone());
@@ -921,6 +930,7 @@ impl TestRunner {
             Language::Python => TestRunner::Pytest,
             Language::TypeScript => TestRunner::Node(find_runner(project, settings)?),
             Language::Php => TestRunner::PhpUnit(php::runner::find_runner(project, settings)?),
+            Language::Rust => return Err(SetupError::RustNotYet(project.file.clone())),
         })
     }
 
@@ -1138,6 +1148,7 @@ mod tests {
                         let runtime = Path::new("/");
                         php::instrument::instrument(&read.source, &read.found, "t", runtime).source
                     }
+                    Language::Rust => unreachable!("not in the list above"),
                 };
                 (source, read.chosen)
             };

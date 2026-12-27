@@ -1,7 +1,7 @@
 use super::*;
 use crate::find::FindOptions;
 use crate::{php, python, typescript};
-use Language::{Php, Python, TypeScript};
+use Language::{Php, Python, Rust, TypeScript};
 use sha2::Digest;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ fn found(source: &str, language: Language, path: &Path) -> Vec<Mutant> {
         Python => python::find::find_mutants(source, &options),
         TypeScript => typescript::find::find_mutants(source, path, &options),
         Php => php::find::find_mutants(source, path, &options),
+        Rust => unreachable!("not audited yet"),
     };
     let found = found.unwrap_or_else(|error| panic!("{error} in {source}"));
     found.mutants
@@ -676,6 +677,7 @@ fn text_of(source: &str, language: Language, path: &str) -> String {
         Python => python::statements::read(source),
         TypeScript => typescript::statements::read(source, path),
         Php => php::statements::read(source),
+        Rust => unreachable!("not audited yet"),
     }
     .unwrap_or_else(|| panic!("not valid: {source}"));
     sort(&mut code.pieces);

@@ -622,3 +622,49 @@ fn only_the_user_file_can_name_php() {
     let message = load_user_php_at(&file, None).unwrap_err().to_string();
     assert!(message.contains("`php` must be an absolute"), "{message}");
 }
+
+#[test]
+fn features_are_names_or_all_of_them() {
+    let read = |text: &str| load_settings(project_with(text).path()).unwrap().features;
+    assert_eq!(read(""), Features::Default);
+    assert_eq!(read("features = \"all\"\n"), Features::All);
+    let named = ["x", "dep/y"].map(String::from).to_vec();
+    assert_eq!(
+        read("features = [\"x\", \"dep/y\"]\n"),
+        Features::Named(named)
+    );
+    for wrong in [
+        "\"x\"",
+        "true",
+        "[1]",
+        "[\"\"]",
+        "[\"--release\"]",
+        "[\"x,y\"]",
+        "[\"x y\"]",
+    ] {
+        let message = error_of(&format!("features = {wrong}\n"));
+        assert!(
+            message.contains(
+                "`features` must be a list of the names of features, or the text \"all\""
+            ),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn only_the_user_file_can_name_cargo() {
+    let message = error_of("cargo = \"tools/cargo\"\n");
+    assert!(
+        message.contains("`cargo` cannot be set in a project"),
+        "{message}"
+    );
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let text = "cargo = \"~/.cargo/bin/cargo\"\nlanguages_off = [\"rust\"]\n";
+    let file = user_file(home, text);
+    let cargo = load_user_cargo_at(&file, Some(home)).unwrap();
+    assert_eq!(cargo, Some(home.join(".cargo/bin/cargo")));
+    let user = load_user_settings_at(home, &file, None).unwrap();
+    assert_eq!(user.languages_off, [Language::Rust]);
+}

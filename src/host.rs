@@ -3,14 +3,19 @@
 //! and nothing of it is kept for the next start, so a Node installed later is simply found.
 //!
 //! This is the answer for the machine. Which interpreter an audit uses is still decided per
-//! project, in `project::open_project`, `typescript::runner` and `php::runner`.
+//! project, in `project::open_project`, `typescript::runner`, `php::runner` and `rust::cargo`.
 
-use crate::config::{UserSettings, load_settings, load_user_node, load_user_php, user_config_path};
+use crate::config::{
+    UserSettings, load_settings, load_user_cargo, load_user_node, load_user_php, user_config_path,
+};
 use crate::php::runner::{find_runner as find_phpunit, php_on_path};
 use crate::project::{
     Language, PHP_NEWEST, PHP_OLDEST, PHP_RANGE_TEXT, PYTHON_NEWEST, PYTHON_OLDEST,
     PYTHON_OLDEST_TEXT, PYTHON_RANGE_TEXT, SetupError, ask, language_off, locate_folder,
     open_project,
+};
+use crate::rust::cargo::{
+    Homes, RUST_OLDEST, RUST_OLDEST_TEXT, cargo_in, check_folder, has_no_toolchain,
 };
 use crate::typescript::runner::{
     OLDEST_NODE, OLDEST_NODE_TEXT, can_run, find_runner, node_on_path,
@@ -44,7 +49,8 @@ pub struct LanguageCheck {
 pub enum Off {
     /// `languages_off` in the user's own settings file.
     Setting,
-    /// No interpreter on the path, or none where the `node` or `php` setting points.
+    /// No interpreter on the path, or none where the `node`, `php` or `cargo` setting
+    /// points. For Rust also a rustup without a toolchain.
     Missing,
     /// Newer than Chaos supports: `supports` names the versions it does.
     TooNew {
@@ -68,6 +74,10 @@ pub struct Env {
     pub node: Option<PathBuf>,
     /// `php` from there.
     pub php: Option<PathBuf>,
+    /// `cargo` from there.
+    pub cargo: Option<PathBuf>,
+    /// Where rustup puts cargo.
+    pub homes: Homes,
     /// For each `--version`.
     pub timeout: Duration,
 }
@@ -78,20 +88,23 @@ impl Env {
             path: std::env::var_os("PATH"),
             node: load_user_node()?,
             php: load_user_php()?,
+            cargo: load_user_cargo()?,
+            homes: Homes::of_this_process(),
             timeout: Duration::from_secs(5),
         })
     }
 }
 
 /// Checks each language: Python with the first `python3` on the path, TypeScript and
-/// JavaScript with the Node that Chaos would pick, and PHP with the PHP that it would. Each is
-/// asked `--version` once.
+/// JavaScript with the Node that Chaos would pick, and PHP and Rust with the PHP and the cargo that
+/// it would. Each is asked `--version` once.
 pub fn check(user: &UserSettings, env: &Env) -> HostCheck {
     HostCheck {
         languages: vec![
             check_python(user, env),
             check_typescript(user, env),
             check_php(user, env),
+            check_rust(user, env),
         ],
     }
 }
@@ -148,6 +161,30 @@ fn check_php(user: &UserSettings, env: &Env) -> LanguageCheck {
     LanguageCheck::new(Language::Php, user, program, version, problem)
 }
 
+fn check_rust(user: &UserSettings, env: &Env) -> LanguageCheck {
+    let program = match &env.cargo {
+        Some(cargo) => Some(cargo.clone()),
+        None => cargo_in(env.path.as_deref(), &env.homes, &[]),
+    };
+    let (version, problem) = match &program {
+        None => (None, Some(Off::Missing)),
+        Some(cargo) if !can_run(cargo) => (None, Some(Off::Missing)),
+        Some(cargo) => {
+            let mut command = Command::new(cargo);
+            // Rustup would download a toolchain that is missing.
+            command.arg("--version").env("RUSTUP_AUTO_INSTALL", "0");
+            ask_version(&mut command, cargo, env.timeout, "cargo ", rust_needs)
+        }
+    };
+    if let Some(Off::Unreadable(said)) = &problem
+        && has_no_toolchain(said)
+    {
+        // Rustup alone runs nothing, so there is no cargo either.
+        return LanguageCheck::new(Language::Rust, user, None, None, Some(Off::Missing));
+    }
+    LanguageCheck::new(Language::Rust, user, program, version, problem)
+}
+
 /// `3.12.0+` is 3.12: whatever follows the digits of a part is left out.
 fn python_needs(version: &str) -> Option<Option<Off>> {
     let found = major_minor(version)?;
@@ -180,6 +217,11 @@ fn php_needs(version: &str) -> Option<Option<Off>> {
 fn node_needs(version: &str) -> Option<Option<Off>> {
     let (major, _) = major_minor(version)?;
     Some((major < OLDEST_NODE).then(|| too_old(version, OLDEST_NODE_TEXT)))
+}
+
+fn rust_needs(version: &str) -> Option<Option<Off>> {
+    let found = major_minor(version)?;
+    Some((found < RUST_OLDEST).then(|| too_old(version, RUST_OLDEST_TEXT)))
 }
 
 fn too_old(found: &str, needs: &'static str) -> Off {
@@ -303,6 +345,7 @@ impl Off {
     pub fn why(&self, language: Language, program: Option<&Path>) -> String {
         let shown = |program: Option<&Path>| match program {
             Some(program) => program.display().to_string(),
+            None if language == Language::Rust => "cargo".to_string(),
             None => language.key().to_string(),
         };
         let file = settings_file();
@@ -332,6 +375,24 @@ impl Off {
                     "PHP was not found on your path. Install PHP {PHP_RANGE_TEXT}, or set `php` to its path in your own settings file ({file}). {LOOKS_AGAIN}"
                 ),
             },
+            (Off::Missing, Language::Rust) => match program {
+                Some(cargo) => format!(
+                    "`cargo` in your own settings file ({file}) names {}, which is not a program that can run. Set `cargo` to the path of the cargo of Rust {RUST_OLDEST_TEXT} or newer. {LOOKS_AGAIN}",
+                    cargo.display()
+                ),
+                None => format!(
+                    "Rust was not found: there is no `cargo` on your path or in the folder where rustup puts it, or it has no toolchain. Install Rust {RUST_OLDEST_TEXT} or newer from https://rustup.rs, or set `cargo` to its path in your own settings file ({file}). {LOOKS_AGAIN}"
+                ),
+            },
+            // Rust has no newest version, so the first is not found today.
+            (Off::TooNew { found, .. } | Off::TooOld { found, .. }, Language::Rust) => format!(
+                "{} is of Rust {found}, and Chaos supports Rust {RUST_OLDEST_TEXT} and newer. Run `rustup update`, or set `cargo` to the path of a newer one in your own settings file ({file}). A project with a toolchain of its own (by rust-toolchain.toml or `rustup override`) is still audited with that one. {LOOKS_AGAIN}",
+                shown(program)
+            ),
+            (Off::Unreadable(detail), Language::Rust) => format!(
+                "`{} --version` gave no version that Chaos can read ({detail}). Chaos supports Rust {RUST_OLDEST_TEXT} and newer, on your path or as `cargo` in your own settings file ({file}). {LOOKS_AGAIN}",
+                shown(program)
+            ),
             (Off::TooNew { found, supports }, Language::Php) => format!(
                 "{} is PHP {found}, which is newer than Chaos supports: PHP {supports}. Put a supported `php` first on your path, or set `php` to its path in your own settings file ({file}). {LOOKS_AGAIN}",
                 shown(program)
@@ -414,7 +475,7 @@ impl HostCheck {
 /// What `chaos check` and the `check` tool answer.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct CheckReport {
-    /// Python, then TypeScript, which covers JavaScript too, then PHP.
+    /// Python, then TypeScript, which covers JavaScript too, then PHP, then Rust.
     pub languages: Vec<LanguageReport>,
     /// What an audit in the folder would use, when a folder was given.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -423,7 +484,7 @@ pub struct CheckReport {
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct LanguageReport {
-    /// `python`, `typescript` or `php`.
+    /// `python`, `typescript`, `php` or `rust`.
     pub language: String,
     pub on: bool,
     /// The interpreter that was asked.
@@ -458,14 +519,14 @@ pub struct FolderReport {
 /// What runs the tests of one language in the folder, or why nothing can.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct ToolReport {
-    /// `python`, `typescript` or `php`.
+    /// `python`, `typescript`, `php` or `rust`.
     pub language: String,
     /// The folder of the project, where its tests run from.
     pub project: Option<String>,
-    /// `pytest`, `vitest`, `jest` or `phpunit`.
+    /// `pytest`, `vitest`, `jest`, `phpunit` or `cargo test`.
     pub runner: Option<String>,
     pub version: Option<String>,
-    /// The Python, Node or PHP that runs the runner.
+    /// The Python, Node or PHP that runs the runner, or cargo itself.
     pub interpreter: Option<String>,
     /// Why an audit there could not run, or that there is no project of this language.
     pub problem: Option<String>,
@@ -482,6 +543,7 @@ impl CheckReport {
                         Language::Python => "Python",
                         Language::TypeScript => "Node",
                         Language::Php => "PHP",
+                        Language::Rust => "cargo",
                     };
                     format!(
                         "{}: on, {interpreter} {version} at {program}.",
@@ -571,6 +633,7 @@ fn tool_in(folder: &Path, language: Language, user: &UserSettings) -> ToolReport
         Ok(None) => {
             let name = match language {
                 Language::Php => "composer.json",
+                Language::Rust => "Cargo.toml",
                 Language::Python | Language::TypeScript => "package.json",
             };
             tool.problem = Some(format!(
@@ -608,6 +671,15 @@ fn tool_in(folder: &Path, language: Language, user: &UserSettings) -> ToolReport
                     "phpunit".to_string(),
                     format!("{major}.{minor}.{patch}"),
                     runner.php,
+                ))
+            }
+            Language::Rust => {
+                let toolchain = check_folder(&project)?;
+                let (major, minor, patch) = toolchain.version;
+                Ok((
+                    "cargo test".to_string(),
+                    format!("{major}.{minor}.{patch}"),
+                    toolchain.cargo,
                 ))
             }
         }

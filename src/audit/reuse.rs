@@ -21,7 +21,9 @@ pub(super) fn fingerprint_of(
     let bytes = std::fs::read(&project.file).map_err(|_| changed())?;
     let now = match Language::of(&project.file) {
         Some(Language::Python) => decode_source(&bytes).ok(),
-        Some(Language::TypeScript | Language::Php) => String::from_utf8(bytes).ok(),
+        Some(Language::TypeScript | Language::Php | Language::Rust) => {
+            String::from_utf8(bytes).ok()
+        }
         None => None,
     };
     match now {

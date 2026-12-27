@@ -3,6 +3,7 @@
 use crate::host::HostCheck;
 use crate::mutant::Mutator;
 use crate::project::{Language, SetupError, WideFolders, git_root};
+use crate::rust::cargo::Features;
 use crate::typescript::runner::RunnerKind;
 use serde::Deserialize;
 use std::io::Read;
@@ -27,6 +28,8 @@ pub struct Settings {
     /// The config file of that runner, relative to the folder of `chaos.toml`. `None` for
     /// the one that the `test` script uses.
     pub runner_config: Option<PathBuf>,
+    /// For Rust.
+    pub features: Features,
     /// Sessions for mutants that work while the file loads are forked from a process that
     /// has imported the installed modules. No setting of its own: the others only to compare
     /// and to test.
@@ -56,6 +59,7 @@ impl Default for Settings {
             python: None,
             runner: None,
             runner_config: None,
+            features: Features::Default,
             warm_start: WarmStart::WhenItPays,
         }
     }
@@ -74,11 +78,12 @@ pub struct UserSettings {
 
 /// Keys that only the user's own settings file may hold. A project that could set them
 /// would decide for itself what Chaos is allowed to copy and run.
-const USER_ONLY_KEYS: [&str; 5] = [
+const USER_ONLY_KEYS: [&str; 6] = [
     "allowed_folders",
     "allow_project_commands",
     "node",
     "php",
+    "cargo",
     "languages_off",
 ];
 
@@ -95,6 +100,7 @@ struct RawSettings {
     max_survivors: Option<i64>,
     runner: Option<String>,
     runner_config: Option<PathBuf>,
+    features: Option<toml::Value>,
     python: Option<PathBuf>,
 }
 
@@ -105,6 +111,7 @@ struct RawUserSettings {
     allow_project_commands: Option<bool>,
     node: Option<String>,
     php: Option<String>,
+    cargo: Option<String>,
     languages_off: Option<Vec<String>>,
 }
 
@@ -227,6 +234,9 @@ pub fn load_settings(project_root: &Path) -> Result<Settings, SetupError> {
         return Err(invalid(&file, "runner_config", allowed));
     }
     settings.runner_config = raw.runner_config;
+    if let Some(value) = &raw.features {
+        settings.features = features_of(&file, value)?;
+    }
     settings.runner = match raw.runner.as_deref() {
         None | Some("pytest" | "phpunit") => None,
         Some("vitest") => Some(RunnerKind::Vitest),
@@ -237,6 +247,29 @@ pub fn load_settings(project_root: &Path) -> Result<Settings, SetupError> {
         }
     };
     Ok(settings)
+}
+
+/// A list of names, or the text `"all"`. Cargo itself says whether the project has them.
+fn features_of(file: &Path, value: &toml::Value) -> Result<Features, SetupError> {
+    if value.as_str() == Some("all") {
+        return Ok(Features::All);
+    }
+    // Cargo splits a name at a comma or a space, and takes a dash for an option.
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && !name.starts_with('-')
+            && !name.contains(|c: char| c == ',' || c.is_whitespace())
+    };
+    let names = value.as_array().and_then(|names| {
+        let names = names
+            .iter()
+            .map(|name| name.as_str().filter(|n| is_name(n)));
+        names.map(|name| name.map(String::from)).collect()
+    });
+    let allowed = "a list of the names of features, or the text \"all\"";
+    names
+        .map(Features::Named)
+        .ok_or_else(|| invalid(file, "features", allowed))
 }
 
 const FILE_CAP: u64 = 64 * 1024;
@@ -365,6 +398,15 @@ pub(crate) fn load_user_php() -> Result<Option<PathBuf>, SetupError> {
     }
 }
 
+/// The cargo that the user's own settings file names.
+pub(crate) fn load_user_cargo() -> Result<Option<PathBuf>, SetupError> {
+    let home = home_folder().or_else(passwd_home);
+    match user_config_path() {
+        Some(file) => load_user_cargo_at(&file, home.as_deref()),
+        None => Ok(None),
+    }
+}
+
 /// As `load_user_node`, with the file and the home folder given.
 fn load_user_node_at(file: &Path, home: Option<&Path>) -> Result<Option<PathBuf>, SetupError> {
     load_user_program_at(file, home, "node", |raw| raw.node)
@@ -373,6 +415,11 @@ fn load_user_node_at(file: &Path, home: Option<&Path>) -> Result<Option<PathBuf>
 /// As `load_user_php`, with the file and the home folder given.
 fn load_user_php_at(file: &Path, home: Option<&Path>) -> Result<Option<PathBuf>, SetupError> {
     load_user_program_at(file, home, "php", |raw| raw.php)
+}
+
+/// As `load_user_cargo`, with the file and the home folder given.
+fn load_user_cargo_at(file: &Path, home: Option<&Path>) -> Result<Option<PathBuf>, SetupError> {
+    load_user_program_at(file, home, "cargo", |raw| raw.cargo)
 }
 
 fn load_user_program_at(
@@ -460,13 +507,13 @@ fn load_user_settings_with(
     })
 }
 
-/// `python`, `typescript`, which covers JavaScript too, and `php`.
+/// `python`, `typescript`, which covers JavaScript too, `php` and `rust`.
 fn languages_of(file: &Path, names: Vec<String>) -> Result<Vec<Language>, SetupError> {
     let mut languages = vec![];
     for name in names {
         let Some(language) = Language::ALL.into_iter().find(|l| l.key() == name) else {
             let allowed = format!(
-                "a list of `python`, `typescript`, which covers JavaScript too, and `php` (got `{name}`)"
+                "a list of `python`, `typescript`, which covers JavaScript too, `php` and `rust` (got `{name}`)"
             );
             return Err(invalid(file, "languages_off", allowed));
         };

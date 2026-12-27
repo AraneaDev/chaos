@@ -3,7 +3,7 @@
 
 use crate::audit::AuditError;
 use crate::mutant::{Mutant, Mutator, Place, Span};
-use crate::project::Language;
+use crate::project::{Language, SetupError};
 use crate::stack::on_stack;
 use crate::{php, python, typescript};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,7 @@ pub fn keys(
     mutants: &[Mutant],
 ) -> Result<Vec<MutantKey>, AuditError> {
     let keys = match language {
+        Language::Rust => return Err(SetupError::RustNotYet(path.to_path_buf()).into()),
         Language::Python => on_stack(python::parse::STACK_BYTES, || {
             let mut code = python::statements::read(source)?;
             Some(keys_in(

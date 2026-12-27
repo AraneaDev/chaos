@@ -989,6 +989,10 @@ fn kind_of(file: &Path, folder: &Path) -> Kind {
     let (Ok(rel), Some(language)) = (file.strip_prefix(folder), Language::of(file)) else {
         return Kind::NoSource;
     };
+    // Not audited yet, so it takes no place from a file that is.
+    if language == Language::Rust {
+        return Kind::NoSource;
+    }
     if fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Kind::Link;
     }
@@ -1031,8 +1035,9 @@ fn kind_of(file: &Path, folder: &Path) -> Kind {
                 || name.starts_with("_ide_helper")
                 || ["rector.php", "ecs.php", "scoper.inc.php"].contains(&name)
         }
+        Language::Rust => false,
     };
-    if in_folder || by_name || language.is_test_file(file) {
+    if in_folder || by_name || language.is_test_file(rel) {
         Kind::ByName
     } else {
         Kind::Source
