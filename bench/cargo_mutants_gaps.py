@@ -63,7 +63,11 @@ NO_SUCH_VALUES = [
     (r"\bBox<", r"\[", r"\bBox::new\((Box|Vec)::leak\("),
     (r"\bBox<", r"dyn\b", r"(?<!leak\()\bBox::new\(Default::default\(\)\)"),
     (r"&", r"(?:'\w+ )?(?:mut )?\(?dyn\b", r"\bBox::leak\(Box::new\(Default::default\(\)\)\)"),
+    # `&OsStr` has a default itself. No `OsStr` fits in a `Box` that is made here.
+    (r"&", r"(?:'\w+ )?(?:mut )?(?:::)?(?:\w+::)*(?:OsStr|CStr)\b", r"\bBox::leak\(Box::new\(Default::default\(\)\)\)"),
     (r"\bCow<", r"", r"\bCow::Owned\(Default::default\(\)\.to_owned"),
+    # Of the types of `std`, only a reference to one of these has a default.
+    (r"\bCow<(?:'\w+, )?", r"(?!\[|(?:::)?(?:\w+::)*(?:str|OsStr|CStr)\b)", r"\bCow::Borrowed\(Default::default\(\)\)"),
 ]
 COLLECTIONS = "HashSet|BTreeSet|HashMap|BTreeMap|VecDeque|BinaryHeap|LinkedList"
 # As in src/rust/find.rs. It is about one value, and the other reasons for `block` about all of them.
@@ -106,6 +110,8 @@ def shown(code):
 def in_other_words(value):
     """A value with one way to write what can be written in several."""
     text = " ".join(each.text for each in tokens(value))
+    # `core` is a part of `std` with the same paths.
+    text = re.sub(r"\bcore ::", "std ::", text)
     # The type is that of the function either way, and `collect` finds it by itself.
     text = re.sub(r"(?:(?:(?<!\S):: )?\b[a-z]\w* :: )+(?=[A-Z])", "", text)
     text = text.replace("vec ! [ ]", "Vec :: new ( )").replace(". into ( )", ". to_string ( )")

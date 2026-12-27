@@ -105,6 +105,9 @@ class Gaps(unittest.TestCase):
             ("{ for a in b { c - d } }", (BINARY, "-", "+"), ("arithmetic", "c - d", "(c) + (d)")),
             ("{ !a.b() }", (UNARY, "!", ""), ("logic", "!a.b()", "a.b()")),
             ("{ !(a || b) }", (UNARY, "!", ""), ("logic", "!(a || b)", "a || b")),
+            ("{ f(- 0.) }", (UNARY, "-", ""), ("sign", "- 0.", "0.")),
+            ("{ f(-0e0) }", (UNARY, "-", ""), ("sign", "-0e0", "0e0")),
+            ("{ f(-0., 1) }", (UNARY, "-", ""), ("sign", "-0.", "0.")),
             ("{ f(-a) }", (UNARY, "-", ""), ("sign", "-a", "a")),
             ("fn f() { a(); }", (VALUE, "a();", "()"), ("block", "{ a(); }", "{}")),
             ("fn f() -> u8 { a(); 5 }", (VALUE, "a(); 5", "0"), ("block", "{ a(); 5 }", "{ 0 }")),
@@ -157,9 +160,12 @@ class Gaps(unittest.TestCase):
     def test_an_exception_for_the_same_value_in_another_way(self):
         for new, own in [
             ("vec![]", "Vec::new()"), ('"xyzzy".into()', '"xyzzy".to_string()'), ("Ok(vec![])", "Ok(Vec::new())"),
-            ("P::from_iter([a(1)])", "::std::iter::once(a(1)).collect()"),
-            ("Some(P::from_iter([Q::from_iter([1])]))", "Some(::std::iter::once(::std::iter::once(1).collect()).collect())"),
-            ("([a(1); 2], [vec![1]; N])", "(::std::array::from_fn(|_| a(1)), ::std::array::from_fn(|_| vec![1]))"),
+            ("P::from_iter([a(1)])", "::core::iter::once(a(1)).collect()"),
+            ("Some(P::from_iter([Q::from_iter([1])]))", "Some(::core::iter::once(::core::iter::once(1).collect()).collect())"),
+            ("([a(1); 2], [vec![1]; N])", "(::core::array::from_fn(|_| a(1)), ::core::array::from_fn(|_| vec![1]))"),
+            ("::std::iter::empty()", "::core::iter::empty()"),
+            ("Some(::std::iter::once(1))", "Some(::core::iter::once(1))"),
+            ("P::from_iter([1])", "::std::iter::once(1).collect()"),
             ("1.try_into().unwrap()", "::std::num::NonZeroU8::new(1).unwrap()"),
             ("Some((-1).try_into().unwrap())", "Some(NonZero::<i8>::new(-1).unwrap())"),
             ("HashSet::from_iter([1])", "std::collections::HashSet::from([1])"),
@@ -181,6 +187,9 @@ class Gaps(unittest.TestCase):
             ("Option<Box<dyn Error>>", "Some(Box::new(Default::default()))"),
             ("Option<&'static (dyn Error)>", "Some(Box::leak(Box::new(Default::default())))"),
             ("Cow<'_, T>", "Cow::Owned(Default::default().to_owned())"),
+            ("Cow<'_, Text>", "Cow::Borrowed(Default::default())"),
+            ("Option<&'a OsStr>", "Some(Box::leak(Box::new(Default::default())))"),
+            ("&std::ffi::CStr", "Box::leak(Box::new(Default::default()))"),
             ("(Box<str>, Box<str>)", '(Box::new(""), Box::new("xyzzy"))'),
         ]:
             self.assertEqual(reason(returned, value), ["exception: " + gaps.NO_SUCH_VALUE], returned)
@@ -188,6 +197,10 @@ class Gaps(unittest.TestCase):
         self.assertEqual(reason("Box<str>", "Default::default()"), [])
         # `&OsStr` has a default.
         self.assertEqual(reason("Cow<'static, OsStr>", "Cow::Borrowed(Default::default())"), [])
+        self.assertEqual(reason("Cow<'_, std::ffi::CStr>", "Cow::Borrowed(Default::default())"), [])
+        self.assertEqual(reason("Cow<'_, [u8]>", "Cow::Borrowed(Default::default())"), [])
+        self.assertEqual(reason("&OsString", "Box::leak(Box::new(Default::default()))"), [])
+        self.assertEqual(reason("(&T, &OsStr)", "(Box::leak(Box::new(Default::default())), Default::default())"), [])
         # The value may be for the part of the type where it is right.
         self.assertEqual(reason("(Box<&str>, Box<str>)", '(Box::new(""), "".into())'), [])
         self.assertEqual(reason("Result<&T, Box<dyn Error>>", "Ok(Box::leak(Box::new(Default::default())))"), [])
@@ -230,6 +243,9 @@ class Gaps(unittest.TestCase):
             "fn f<'a, #[cfg(all(test, unix))] A: B<C<u8>>>() { b + c }",
             "fn f() { g(|#[cfg(all(test, unix))] a| { b + c }) }",
             "fn f() { g(|a, #[cfg(all(test, unix))] b: u8| { b + c }) }",
+            "struct A(#[cfg(all(test, unix))] fn(), [u8; b + c]);",
+            "struct A<#[cfg(all(test, unix))] T: B<u8>=u8> { a: [T; b + c] }",
+            "fn f() { g(|#[cfg(all(test, unix))] a: u8|| b + c) }",
             "#[cfg(all(test, unix))] proptest! { fn a() {} } fn f() { b + c }",
             "struct A { #[cfg(all(test, unix))] union: u8, b: [u8; 1] } fn f() { b + c }",
         ]:

@@ -19,7 +19,7 @@ TOKEN = re.compile(
   | '[A-Za-z_\x80-\xff][\w\x80-\xff]*
   | (?:r\#)?[A-Za-z_\x80-\xff][\w\x80-\xff]*
   | 0x\w+
-  | \d\w*(?:\.\d\w*)?(?:(?<=[eE])[+-]\d\w*)?
+  | \d\w*(?:\.\d\w*|\.(?![.\w\x80-\xff]))?(?:(?<=[eE])[+-]\d\w*)?
   | <<=|>>=|\.\.\.|\.\.=|::|->|=>|==|!=|<=|>=|&&|\|\||[-+*/%^&|]=|<<|>>|\.\.
   | .
     """,
@@ -281,7 +281,7 @@ def end_of(found, at):
     is none. What is taken for too long hides one. Each way past such a place is named here."""
     texts = [each.text for each in found] + [""] * 4
     # Something in a row, which can be in `<..>` or be an input of a closure. No bracket ends those,
-    # so a `>` that closes and a `|` do. No item or statement stands here.
+    # so a `>` that closes and a `|` or `||` do. No item or statement stands here.
     in_row = token_before(found, at) in ("<", ",", "|")
     angles = 0
     if texts[at] == "pub":
@@ -292,7 +292,8 @@ def end_of(found, at):
     while texts[word] in QUALIFIERS or (texts[word].endswith('"') and texts[word - 1] == "extern"):
         word += 1
     # Past a `,`: the head of an item, up to its block or its `;`.
-    is_headed = not in_row and texts[word] in HEADED
+    # `fn(` is a type.
+    is_headed = not in_row and texts[word] in HEADED and texts[word : word + 2] != ["fn", "("]
     # Past a `,` and past a `}`: these always have a `;`. `const {`, `const |a|` and `static ||` are
     # expressions, and a constant has a type.
     name = at + 2 if texts[at + 1] == "mut" else at + 1
@@ -300,9 +301,10 @@ def end_of(found, at):
     has_end = has_end and not in_row
     while at < len(found):
         text = texts[at]
-        if text in ("<", ">", "<<", ">>"):
+        # `T: A<u8>=u8` has a `>=` that closes. As a comparison it ends too early.
+        if text in ("<", ">", "<<", ">>", ">=", ">>="):
             angles += text.count("<") - text.count(">")
-        if text in CLOSING or (in_row and (angles < 0 or text == "|")):
+        if text in CLOSING or (in_row and (angles < 0 or text in ("|", "||"))):
             return at
         if text == ";" or (text == "," and not is_headed and not has_end):
             return at + 1

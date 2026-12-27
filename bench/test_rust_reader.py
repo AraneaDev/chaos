@@ -11,6 +11,7 @@ class Tokens(unittest.TestCase):
             ("a/*/* b */*/+c // d\n- e", ["a", "+", "c", "-", "e"]),
             (r"""r#"a"b"# b"\"" 'a' '\'' 'a b'c'""", ['r#"a"b"#', r'b"\""', "'a'", r"'\''", "'a", "b'c'"]),
             ("0..=1.5e-3 a.0.1 1.max(2)", ["0", "..=", "1.5e-3", "a", ".", "0.1", "1", ".", "max", "(", "2", ")"]),
+            ("(-0.) 0.. 0.a 0./1", ["(", "-", "0.", ")", "0", "..", "0", ".", "a", "0.", "/", "1"]),
             ("a<<=b>>c::<d>", ["a", "<<=", "b", ">>", "c", "::", "<", "d", ">"]),
             ("r#type br\"a\\\"", ["r#type", 'br"a\\"']),
         ]:
@@ -69,6 +70,8 @@ class Tokens(unittest.TestCase):
             ("if a { b } else { c }", "d"),
             ("for a in b { c }", "d"),
             ("1,", "a + b"),
+            ("fn(A) -> B,", "u8) ; fn c() { d }"),
+            ("pub fn(A) -> B,", "u8) ; fn c() { d }"),
         ]:
             with self.subTest(thing):
                 self.ends(thing, behind)
