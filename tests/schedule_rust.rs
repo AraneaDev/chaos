@@ -422,8 +422,10 @@ async fn after_three_doubtful_tests_a_change_is_not_measured() {
         let count = count.replace("/count\"", &format!("/count_{name}\""));
         format!("{count}\n    #[test] fn {name}() {{ add(1, 2); assert!(count_{name}() != 1); }}\n")
     };
-    let slow = "    #[test] fn d() {
-        std::thread::sleep(std::time::Duration::from_millis(700));
+    // Only the first run decides about the order, and nothing in it comes near these seconds.
+    let slow = COUNT.replace("count", "count_d")
+        + "\n    #[test] fn d() {
+        if count_d() == 0 { std::thread::sleep(std::time::Duration::from_secs(4)); }
         assert_eq!(add(1, 2), 3);
     }";
     let two = doubtful("a") + &doubtful("b");
@@ -785,6 +787,70 @@ impl Audited {
 }
 
 #[tokio::test]
+async fn a_test_never_runs_beside_itself() {
+    let test = uses_a_file("a", "\"OUTSIDE/out.txt\"", "sums(1, 2);", 25);
+    for _ in 0..3 {
+        let mut world = World::with(SUMS, &test).await.workers(4);
+        let audit = world.audit(&[]).await;
+        audit.all_have_survived();
+        assert_eq!(audit.results.workers, 4);
+        assert!(world.notes.is_empty(), "{:?}", world.notes);
+    }
+}
+
+/// `cargo test` runs one program after the other too.
+#[tokio::test]
+async fn programs_do_not_run_beside_each_other() {
+    let file = "\"OUTSIDE/out.txt\"";
+    let one = uses_a_file("one", file, "a::sums(1, 2);", 400);
+    let two = uses_a_file("two", file, "a::sums(1, 2);", 400);
+    let files = [
+        ("src/lib.rs", SUMS),
+        ("tests/one.rs", &one),
+        ("tests/two.rs", &two),
+    ];
+    let mut world = World::new(&files).await.workers(4);
+    let audit = world.audit(&[("a + b", "a - b")]).await;
+    audit.has_survived(("a + b", "a - b"));
+    let results = &audit.results;
+    assert_eq!((results.workers, results.one_worker_reason), (4, None));
+    assert!(results.unreliable_tests.is_empty() && world.notes.is_empty());
+}
+
+/// Nothing notices a change, and none makes the code panic. `a` and `b` only disturb each other with
+/// a change on, and not every time.
+#[tokio::test]
+async fn what_a_neighbour_does_with_its_change_is_no_proof() {
+    let one = |name: &str, at: usize| {
+        format!("pub fn {name}{at}(a: i32, b: i32) -> i32 {{ a + b + {at} }}\n")
+    };
+    let code: String = (1..7).map(|at| one("a", at) + &one("b", at)).collect();
+    let test = |name: &str| {
+        let calls: Vec<String> = (1..7).map(|at| format!("{name}{at}(1, 2)")).collect();
+        format!(
+            "    #[test] fn {name}() {{
+        let is_right = [{}] == [4, 5, 6, 7, 8, 9];
+        let file = \"OUTSIDE/shared\";
+        let _ = std::fs::remove_file(file);
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+        for _ in 0..10 {{
+            if !is_right && now % 2 == 0 {{ std::fs::write(file, \"{name}\").unwrap(); }}
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            let other = std::fs::read_to_string(file).unwrap_or_default();
+            assert!(other.is_empty() || other == \"{name}\");
+        }}
+    }}\n",
+            calls.join(", ")
+        )
+    };
+    let tests = test("a") + &test("b");
+    for _ in 0..3 {
+        let mut world = World::with(&code, &tests).await.workers(4);
+        world.audit(&[]).await.all_have_survived();
+    }
+}
+
+#[tokio::test]
 async fn the_folder_of_cargo_for_tests_is_a_part_of_the_copy() {
     let file = "concat!(env!(\"CARGO_TARGET_TMPDIR\"), \"/out.txt\")";
     let test = uses_a_file("a", file, "a::sums(1, 2);", 25);
@@ -808,4 +874,137 @@ async fn the_folder_of_cargo_for_tests_is_a_part_of_the_copy() {
     let files = [("src/lib.rs", SUMS), ("tests/it.rs", leaves)];
     let mut world = World::new(&files).await;
     world.audit(&[]).await.all_have_survived();
+}
+
+/// It fails twice with the change, and without it as well.
+#[tokio::test]
+async fn a_test_that_goes_on_failing_proves_nothing() {
+    let tests =
+        format!("{COUNT}\n    #[test] fn a() {{ add(1, 2); times(4, 2); assert!(count() == 0); }}");
+    let mut world = World::with(&format!("{ADD}\n{TIMES}"), &tests).await;
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    audit.is_not_measured(MINUS, "now also fails without it");
+    audit.is_not_measured(DIVIDED, "could not be used");
+    assert_eq!(audit.results.unreliable_tests, ["tests::a"]);
+}
+
+#[tokio::test]
+async fn tests_that_only_clash_with_each_other_get_one_lane() {
+    let file = "\"OUTSIDE/out.txt\"";
+    let tests =
+        uses_a_file("a", file, "add(1, 2);", 500) + &uses_a_file("b", file, "times(4, 2);", 500);
+    let mut world = World::with(&format!("{ADD}\n{TIMES}"), &tests)
+        .await
+        .workers(4);
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    audit.has_survived(MINUS);
+    audit.has_survived(DIVIDED);
+    let results = &audit.results;
+    assert_eq!(results.workers, 1);
+    let why = results.one_worker_reason.unwrap();
+    assert!(why.contains("side by side"), "{why}");
+    assert_eq!(results.unreliable_tests, Vec::<String>::new());
+}
+
+/// The count is of the runs in which `b` can see what `a` has kept, so of the whole program: one
+/// without the change, two with it, and one without it.
+#[tokio::test]
+async fn a_whole_program_needs_the_same_proof() {
+    let code = "static KEPT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+pub fn fill(a: i32, b: i32) { KEPT.get_or_init(|| a + b); }
+pub fn is_filled() -> bool { KEPT.get().is_some() }";
+    let cases = [
+        ("assert!(count() != 1);", "", "passed the next time"),
+        ("assert!(count() == 0);", "", "now also fails without it"),
+        // First `b` fails and then `c`.
+        (
+            "assert!(count() != 1);",
+            "assert!(count_c() != 2);",
+            "not do the same in every run",
+        ),
+    ];
+    for (b, c, why) in cases {
+        let count_c = COUNT.replace("count", "count_c");
+        let tests = format!(
+            "{COUNT}{count_c}
+    #[test] fn a() {{ fill(1, 2); }}
+    #[test] fn b() {{ if is_filled() {{ {b} }} }}
+    #[test] fn c() {{ if is_filled() {{ {c} }} }}"
+        );
+        let mut world = World::with(code, &tests).await;
+        let audit = world.audit(&[MINUS]).await;
+        audit.is_not_measured(MINUS, why);
+    }
+}
+
+/// Alone each test is quick. Together they do not end.
+#[tokio::test]
+async fn whole_programs_without_time_are_named() {
+    let code = "static KEPT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+pub fn fill(a: i32, b: i32) { KEPT.get_or_init(|| a + b); }
+pub fn is_filled() -> bool { KEPT.get().is_some() }";
+    let tests = "
+    #[test] fn a() { fill(1, 2); }
+    #[test] fn b() { while is_filled() { std::thread::yield_now(); } }";
+    let mut world = World::with(code, tests).await;
+    world.settings.time_limit = Duration::from_secs(30);
+    let audit = world.audit(&[MINUS]).await;
+    audit.has_survived(MINUS);
+    assert!(audit.results.partial);
+    let notes = world.notes.join("\n");
+    assert!(
+        notes.starts_with("1 change that survived was not tried with all tests in one process"),
+        "{notes}"
+    );
+}
+
+#[tokio::test]
+async fn a_changed_environment_is_kept_too() {
+    let code = "pub fn set_mode(a: i32, b: i32) {
+    unsafe { std::env::set_var(\"A_MODE\", (a + b).to_string()) }
+}";
+    let tests = "
+    #[test] fn a() { set_mode(1, 2); }
+    #[test] fn b() { if let Ok(mode) = std::env::var(\"A_MODE\") { assert_eq!(mode, \"3\"); } }";
+    let mut world = World::with(code, tests).await;
+    world.audit(&[MINUS]).await.is_killed_by(MINUS, "tests::b");
+}
+
+#[tokio::test]
+async fn what_another_file_can_keep_is_told() {
+    let code = "pub mod cache;\npub fn fill(a: i32, b: i32) { cache::fill(a + b); }";
+    let once = "static KEPT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+pub fn fill(a: i32) { KEPT.get_or_init(|| a); }
+pub fn kept() -> Option<i32> { KEPT.get().copied() }";
+    let fixed = "static NAMES: &[&str] = &[\"a\"];
+pub fn fill(a: i32) { std::hint::black_box((a, NAMES)); }
+pub fn kept() -> Option<i32> { None }";
+    let both = "
+    #[test] fn a() { fill(1, 2); }
+    #[test] fn b() { if let Some(kept) = cache::kept() { assert_eq!(kept, 3); } }";
+    let noticed = "
+    #[test] fn a() { fill(1, 2); assert!(cache::kept().is_none_or(|kept| kept == 3)); }
+    #[test] fn b() {}";
+    let alone = "    #[test] fn a() { fill(1, 2); }";
+    let cases = [
+        (once, both, true),
+        (fixed, both, false),
+        (once, noticed, false),
+        (once, alone, false),
+    ];
+    for (cache, tests, is_told) in cases {
+        let files = [("src/lib.rs", &*lib(code, tests)), ("src/cache.rs", cache)];
+        let mut world = World::new(&files).await;
+        let audit = world.audit(&[MINUS]).await;
+        assert!(!audit.results.partial);
+        let notes = world.notes.join("\n");
+        if is_told {
+            audit.has_survived(MINUS);
+            assert_eq!(world.notes.len(), 1, "{notes}");
+            assert!(notes.starts_with("1 change that survived"), "{notes}");
+            assert!(notes.contains("src/cache.rs"), "{notes}");
+        } else {
+            assert_eq!(notes, "");
+        }
+    }
 }

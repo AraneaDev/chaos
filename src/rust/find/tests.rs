@@ -174,32 +174,6 @@ fn a_function_has_the_name_of_what_it_is_in() {
 }
 
 #[test]
-fn a_static_outside_of_tests_is_found() {
-    let has =
-        |source: &str| on_stack(STACK_BYTES, || has_statics(&read(source).unwrap().file)).unwrap();
-    for source in [
-        "static A: u8 = 1;",
-        "mod a { static mut A: u8 = 1; }",
-        "fn f() { static A: u8 = 1; }",
-        "thread_local! { static A: u8 = 1; }",
-        "impl A { fn f() { std::thread_local!(static A: u8 = 1); } }",
-        "lazy_static! { static ref A: u8 = 1; }",
-    ] {
-        assert!(has(source), "{source}");
-    }
-    for source in [
-        "const A: &'static str = \"static\";",
-        "#[cfg(test)] mod a { static A: u8 = 1; }",
-        "#[test] fn f() { static A: u8 = 1; }",
-        "#![cfg(test)] static A: u8 = 1;",
-        "a! { static A }",
-        "fn f() { #[cfg(test)] { static A: u8 = 1; } }",
-    ] {
-        assert!(!has(source), "{source}");
-    }
-}
-
-#[test]
 fn what_rust_can_do_is_walked_through() {
     let file = r##"#![allow(x)]
 extern crate a;

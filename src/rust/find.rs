@@ -61,35 +61,6 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, FindError> {
     })
 }
 
-/// Whether there is a `static` or a `thread_local!` outside of test code, so that one test can
-/// leave something behind for the next. `lazy_static!` makes statics too.
-pub fn has_statics(file: &File) -> bool {
-    struct Statics(bool);
-    impl<'ast> Visit<'ast> for Statics {
-        fn visit_item(&mut self, it: &'ast Item) {
-            if !is_test(attributes_of_item(it)) {
-                visit::visit_item(self, it);
-            }
-        }
-        fn visit_stmt(&mut self, it: &'ast Stmt) {
-            if !is_test_statement(it) {
-                visit::visit_stmt(self, it);
-            }
-        }
-        fn visit_item_static(&mut self, _: &'ast ItemStatic) {
-            self.0 = true;
-        }
-        fn visit_macro(&mut self, it: &'ast Macro) {
-            self.0 |= ["thread_local", "lazy_static"].contains(&name_of(&it.path).as_str());
-        }
-    }
-    let mut statics = Statics(false);
-    if !is_test(&file.attrs) {
-        statics.visit_file(file);
-    }
-    statics.0
-}
-
 const LONG_CHAIN: &str = "one of more than 200 operators or calls in a row";
 const CONSTANT: &str = "a constant cannot hold a switch";
 const PATTERN: &str = "a pattern cannot hold a switch";

@@ -6,6 +6,7 @@ pub mod cargo;
 pub mod find;
 pub mod helper;
 pub mod instrument;
+pub(crate) mod kept;
 pub(crate) mod modules;
 pub mod parse;
 pub mod schedule;

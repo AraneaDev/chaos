@@ -1,7 +1,7 @@
 //! The last looks at the changes that have survived: their tests once more without a change, and
 //! whole programs in which one test can see what another has left behind.
 
-use super::first_run::LeftOut;
+use super::first_run::{LeftOut, by_program};
 use super::judge::Judge;
 use super::lane::{Active, Lane, Ran, Said};
 use crate::mutant::Outcome;
@@ -19,6 +19,8 @@ use std::time::Duration;
 pub struct Left {
     /// There was no time for all of it.
     pub is_late: bool,
+    /// The survivors that were not tried with whole programs for that reason.
+    untried: BTreeSet<u32>,
     has_no_memory: bool,
     /// The programs that do not pass as a whole without a change.
     failing: BTreeSet<String>,
@@ -35,6 +37,12 @@ impl Left {
                     .to_string(),
             );
         }
+        if !self.untried.is_empty() {
+            notes.push(format!(
+                "{} not tried with all tests in one process: there was not enough time.",
+                these(self.untried.len())
+            ));
+        }
         if !self.failing.is_empty() {
             let failing: Vec<&str> = self.failing.iter().map(String::as_str).collect();
             notes.push(format!(
@@ -44,6 +52,14 @@ impl Left {
             ));
         }
         notes
+    }
+}
+
+/// The beginning of a note.
+pub fn these(survivors: usize) -> String {
+    match survivors {
+        1 => "1 change that survived was".to_string(),
+        count => format!("{count} changes that survived were"),
     }
 }
 
@@ -67,7 +83,6 @@ enum Answer {
     Notices(Outcome),
     /// Something else can be the reason, or it did not come back.
     Unsure(&'static str),
-    Alone,
 }
 
 impl<'a, P: Fn(Progress)> Judge<'a, P> {
@@ -78,6 +93,7 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
         let done = self.unsteady.lock().unwrap().clone();
         let tests = self.tests_of_survivors().into_iter();
         let tests: Vec<usize> = tests.filter(|test| !done.contains(test)).collect();
+        let tests = by_program(&self.seen.tests, tests);
         let (late, again) = (Mutex::new(&mut *left), Mutex::new(Vec::new()));
         // What unsteady tests reach now, and did not before.
         let more: Mutex<BTreeSet<u32>> = Mutex::default();
@@ -116,12 +132,14 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
         let (count, look) = (lanes.len(), &look);
         let stays =
             |number: usize| number == 0 || number + self.work.bounds.watch.too_many() < count;
-        drain(lanes, tests, stays, |lane, test: usize| async move {
-            let ran = self.run(&mut *lane, test, None).await;
-            look(ran, test, false)?;
-            Ok::<_, Failure>(lane)
-        })
-        .await?;
+        for tests in tests {
+            drain(lanes, tests, stays, |lane, test: usize| async move {
+                let ran = self.run(&mut *lane, test, None).await;
+                look(ran, test, false)?;
+                Ok::<_, Failure>(lane)
+            })
+            .await?;
+        }
         let alone = std::mem::take(&mut *again.lock().unwrap());
         for test in alone {
             let ran = self.run(&mut lanes[0], test, None).await;
@@ -141,86 +159,78 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
         Ok(())
     }
 
-    /// Runs each survivor with the whole programs of its tests, in one process and one thread.
-    pub async fn try_whole(&self, lanes: &mut [Lane<'a>], left: &mut Left) -> Result<(), Failure> {
+    /// Runs each survivor with the whole programs of its tests, in one process and one thread. One
+    /// after the other: a program never runs beside itself or beside another one.
+    pub async fn try_whole(&self, lane: &mut Lane<'a>, left: &mut Left) -> Result<(), Failure> {
         let mut wholes: BTreeMap<usize, (Vec<String>, Whole)> = BTreeMap::new();
-        let of_survivors = self.tests_of_survivors();
-        let program_of = |test: &usize| self.seen.tests[*test].program;
-        let programs: BTreeSet<usize> = of_survivors.iter().map(program_of).collect();
-        for program in programs {
+        // The programs that got no time.
+        let mut late: BTreeSet<usize> = BTreeSet::new();
+        let of_survivors = self.programs_of(self.tests_of_survivors());
+        for program in of_survivors {
             let names = self.whole_program(program);
             // One test alone is what was run already.
             if names.len() < 2 {
                 continue;
             }
-            let name = &self.work.programs()[program].target;
-            match self.whole_without(&mut lanes[0], program, &names).await {
+            match self.whole_without(lane, program, &names).await {
                 Ok(Some(whole)) => {
                     wholes.insert(program, (names, whole));
                 }
                 Ok(None) => {
+                    let name = &self.work.programs()[program].target;
                     left.failing.insert(name.clone());
                 }
-                Err(Halt::Deadline) => left.is_late = true,
+                Err(Halt::Deadline) => {
+                    late.insert(program);
+                }
                 Err(Halt::Memory) => left.has_no_memory = true,
                 Err(Halt::Failed(failure)) => return Err(failure),
             }
         }
-        let mut tasks = Vec::new();
         for id in self.survivors() {
-            let programs: BTreeSet<usize> =
-                (self.seen.reaching(id).iter().map(program_of)).collect();
-            let with = programs.into_iter().filter(|it| wholes.contains_key(it));
-            tasks.extend(with.map(|program| (Task::new(id), program)));
-        }
-        let (rest, later) = (Mutex::new(&mut *left), Mutex::new(Vec::new()));
-        let (wholes, count) = (&wholes, lanes.len());
-        let stays =
-            |number: usize| number == 0 || number + self.work.bounds.watch.too_many() < count;
-        drain(lanes, tasks, stays, |lane, (task, program)| {
-            let (rest, later) = (&rest, &later);
-            async move {
-                match self.ask_whole(&mut *lane, &task, program, wholes).await {
-                    Ok(Answer::Alone) | Err(Halt::Memory) => {
-                        later.lock().unwrap().push((task, program));
-                    }
-                    answer => self.take_whole(&task, answer, *rest.lock().unwrap())?,
+            let task = Task::new(id);
+            let mut is_late = false;
+            for program in self.programs_of(self.seen.reaching(id)) {
+                is_late |= late.contains(&program);
+                if !wholes.contains_key(&program) || !self.is_survivor(id) {
+                    continue;
                 }
-                Ok::<_, Failure>(lane)
+                let mut answer = self.ask_whole(lane, &task, program, &wholes).await;
+                if matches!(answer, Err(Halt::Memory)) {
+                    answer = self.ask_whole(lane, &task, program, &wholes).await;
+                }
+                match answer {
+                    Ok(Answer::Nothing) => {}
+                    Ok(Answer::Notices(outcome)) => self.set(id, outcome),
+                    Ok(Answer::Unsure(reason)) => self.set(id, Outcome::NotMeasured { reason }),
+                    Err(Halt::Deadline) => is_late = true,
+                    Err(Halt::Memory) => left.has_no_memory = true,
+                    Err(Halt::Failed(failure)) => return Err(failure),
+                }
             }
-        })
-        .await?;
-        for (task, program) in later.into_inner().unwrap() {
-            let answer = self.ask_whole(&mut lanes[0], &task, program, wholes).await;
-            self.take_whole(&task, answer, left)?;
+            if is_late && self.is_survivor(id) {
+                left.is_late = true;
+                left.untried.insert(id);
+            }
         }
         Ok(())
     }
 
-    fn take_whole(
-        &self,
-        task: &Task,
-        answer: Result<Answer, Halt>,
-        left: &mut Left,
-    ) -> Result<(), Failure> {
-        match answer {
-            Ok(Answer::Nothing) => {}
-            Ok(Answer::Notices(outcome)) => self.set(task.id, outcome),
-            Ok(answer @ (Answer::Unsure(_) | Answer::Alone)) => {
-                let reason = match answer {
-                    Answer::Unsure(reason) => reason,
-                    _ => reason::BUSY,
-                };
-                // Another program can have noticed it.
-                if self.is_survivor(task.id) {
-                    self.set(task.id, Outcome::NotMeasured { reason });
-                }
-            }
-            Err(Halt::Deadline) => left.is_late = true,
-            Err(Halt::Memory) => left.has_no_memory = true,
-            Err(Halt::Failed(failure)) => return Err(failure),
-        }
-        Ok(())
+    fn programs_of(&self, tests: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
+        let tests = tests.into_iter();
+        tests.map(|test| self.seen.tests[test].program).collect()
+    }
+
+    /// How many survivors have tests in a program with more tests than that one.
+    pub fn with_neighbours(&self) -> usize {
+        let mut has_more: BTreeMap<usize, bool> = BTreeMap::new();
+        let survivors = self.survivors().into_iter();
+        let with = survivors.filter(|&id| {
+            let mut programs = self.programs_of(self.seen.reaching(id)).into_iter();
+            programs
+                .any(|it| *(has_more.entry(it)).or_insert_with(|| self.whole_program(it).len() > 1))
+        });
+        with.count()
     }
 
     fn is_survivor(&self, id: u32) -> bool {
@@ -276,9 +286,6 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
         program: usize,
         wholes: &BTreeMap<usize, (Vec<String>, Whole)>,
     ) -> Result<Answer, Halt> {
-        if !self.is_survivor(task.id) {
-            return Ok(Answer::Nothing);
-        }
         let (names, whole) = &wholes[&program];
         let of = &self.work.programs()[program];
         let active = Active {
@@ -299,7 +306,6 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
                 Said::Nothing | Said::Ignored => {
                     return Ok(Answer::Unsure(super::judge::why_nothing(&ran)));
                 }
-                Said::Hangs if ran.others_ran => return Ok(Answer::Alone),
                 Said::Hangs => Shows::Hang,
                 Said::Fails => match &ran.end.end {
                     End::Failed { names } => Shows::Fail(names.clone()),
@@ -325,7 +331,6 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
             (Said::Passes, _) => Answer::Notices(Outcome::Killed {
                 test: format!("all tests of {} in one process", of.target),
             }),
-            (Said::Hangs, _) if without.others_ran => Answer::Alone,
             _ => Answer::Unsure(reason::NOT_CONFIRMED),
         })
     }

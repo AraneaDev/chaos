@@ -2,10 +2,11 @@
 
 use crate::mutant::Span;
 use crate::rust::find::{
-    MAX_OPERATORS, gives_a_part_of_a_temporary, has_statics, holds_a_closure, name_of,
-    without_brackets,
+    MAX_OPERATORS, gives_a_part_of_a_temporary, holds_a_closure, name_of, without_brackets,
 };
+use crate::rust::kept::keeps_something;
 use crate::rust::parse::{place_of, span_of};
+use quote::ToTokens;
 use std::collections::{HashMap, HashSet};
 use syn::parse::ParseStream;
 use syn::punctuated::Punctuated;
@@ -104,7 +105,7 @@ impl Places {
     pub fn of(file: &File) -> Places {
         let mut reader = Reader {
             places: Places {
-                has_statics: has_statics(file),
+                has_statics: keeps_something(file.to_token_stream()),
                 ..Places::default()
             },
             ..Reader::default()

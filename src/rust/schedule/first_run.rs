@@ -206,6 +206,16 @@ fn known(work: &Work<'_>, passed: BTreeMap<usize, JobEnd>) -> BTreeMap<usize, Kn
     known.collect()
 }
 
+/// These tests, in parts of one program each. Only such tests run side by side: `cargo test` runs one
+/// program after the other too.
+pub fn by_program(tests: &[Test], which: Vec<usize>) -> Vec<Vec<usize>> {
+    let mut parts: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for test in which {
+        parts.entry(tests[test].program).or_default().push(test);
+    }
+    parts.into_values().collect()
+}
+
 async fn run_all<'a>(
     work: &'a Work<'a>,
     lanes: &mut [Lane<'a>],
@@ -216,14 +226,16 @@ async fn run_all<'a>(
     let pass = Mutex::new(Pass::default());
     let count = lanes.len();
     let stays = |number: usize| number == 0 || number + work.bounds.watch.too_many() < count;
-    drain(lanes, which, stays, |lane, test: usize| {
-        let pass = &pass;
-        async move {
-            run_into(lane, tests, test, until, pass).await?;
-            Ok::<_, Failure>(lane)
-        }
-    })
-    .await?;
+    for which in by_program(tests, which) {
+        drain(lanes, which, stays, |lane, test: usize| {
+            let pass = &pass;
+            async move {
+                run_into(lane, tests, test, until, pass).await?;
+                Ok::<_, Failure>(lane)
+            }
+        })
+        .await?;
+    }
     // With nothing beside them.
     let short = std::mem::take(&mut pass.lock().unwrap().short);
     for test in short {

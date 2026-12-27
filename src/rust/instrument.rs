@@ -64,7 +64,7 @@ pub struct Instrumented {
     pub pieces: Vec<Piece>,
     /// All functions with a body, in the order of the source.
     pub functions: Vec<Function>,
-    /// As in `find::has_statics`.
+    /// It can leave something behind for the next test, see `kept`.
     pub has_statics: bool,
 }
 

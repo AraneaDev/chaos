@@ -624,11 +624,11 @@ fn the_number_of_the_build_is_in_each_switch() {
 
 #[test]
 fn what_is_no_code_stays_as_it_is() {
-    let source = "\u{feff}#!/bin/a\r\n//! é\r\nstatic A: u8 = 1; // a + b\r\n/* c\r\n */ fn f() -> u8 {\r\n\t// a\r\n\td /* e */ + 1 // f\r\n}\r\n";
+    let source = "\u{feff}#!/bin/a\r\n//! é\r\nstatic A: Lock = 1; // a + b\r\n/* c\r\n */ fn f() -> u8 {\r\n\t// a\r\n\td /* e */ + 1 // f\r\n}\r\n";
     let made = all(source, E2021);
     assert!(made.has_statics);
     assert!(made.source.starts_with(
-        "\u{feff}#!/bin/a\r\n//! é\r\nstatic A: u8 = 1; // a + b\r\n/* c\r\n */ fn f() -> u8 {if"
+        "\u{feff}#!/bin/a\r\n//! é\r\nstatic A: Lock = 1; // a + b\r\n/* c\r\n */ fn f() -> u8 {if"
     ));
     assert!(made.source.ends_with("d /* e */ + (if ::chaos_rt::on(0x100000007){2}else if ::chaos_rt::on(0x100000008){0}else {1})}) // f\r\n}\r\n"), "{}", made.source);
 }

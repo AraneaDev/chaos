@@ -10,12 +10,17 @@
 //!   that fails once with a change and never without one is still good for the others, up to the third
 //!   time. After three tests without a proof the change is not measured.
 //! - A change has survived when each of these tests passed and reached it in that run.
-//! - What can come from another lane counts for nothing: a hang, a test that did not come to the
-//!   change, a failure that did not come back. The change is judged again when nothing else runs.
+//! - `cargo test` never runs a test beside itself or beside one of another program, so what happens
+//!   then proves nothing. No test ever runs beside itself. In the first run and the last look, only
+//!   tests of one program run side by side. With changes on, tests of all programs do, each of them
+//!   with another change. There a pass counts as a pass, and of anything else only that it was seen:
+//!   the change waits until nothing else runs. A test that failed beside others has to fail once more
+//!   then and pass without the change. One that does not fail again has passed.
 //! - The tests of the survivors run once more without a change, see `whole`. One that does something
 //!   else now says nothing about a survivor.
-//! - When the file keeps values between calls, each survivor runs once with the whole programs of its
-//!   tests, because a test can see what another has left behind.
+//! - When the file can keep something in the process, each survivor runs once with the whole programs
+//!   of its tests, because a test can see what another has left behind. When only another file can, a
+//!   note says so. See `kept`.
 //! - A process that was not told which change is on writes down what it reaches. Such a change is not
 //!   measured, unless a test noticed it.
 //! - All lanes use one copy of the project, and one folder of cargo for what the tests write. When the
@@ -32,6 +37,7 @@ use super::build::{
 };
 use super::cargo::{Program, Workspace};
 use super::helper;
+use super::kept::first_that_keeps;
 use super::session::make_lost_file;
 use crate::config::Settings;
 use crate::find::Found;
@@ -51,6 +57,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
+use whole::these;
 
 /// What a test is taken to need before the first one has run.
 const USUAL_PEAK: u64 = 64 * 1024 * 1024;
@@ -366,6 +373,9 @@ async fn audit<'a, P: Fn(Progress)>(
     rust.changes = began.elapsed();
 
     notes.extend(left.notes());
+    if !has_statics {
+        notes.extend(kept_elsewhere(work, round.with_neighbours()).await?);
+    }
     notes.extend(stopped_later_note(&work.stops.lock().unwrap()));
     let mut unreliable: BTreeSet<usize> = round.unreliable.lock().unwrap().clone();
     let left_out = seen.left_out.iter();
@@ -390,6 +400,31 @@ async fn audit<'a, P: Fn(Progress)>(
         ..Results::default()
     };
     Ok(finish(results, rust))
+}
+
+/// Tells that another file can keep something from one test to the next. Whole programs with each
+/// survivor can take longer than the rest of the audit, so that only happens for the audited file.
+async fn kept_elsewhere(work: &Work<'_>, survivors: usize) -> Result<Option<String>, Failure> {
+    if survivors == 0 {
+        return Ok(None);
+    }
+    let workspace = work.ctx.workspace;
+    let mut folders = vec![workspace.folder.clone()];
+    folders.extend(workspace.members.iter().cloned());
+    let found = tokio::task::spawn_blocking(move || first_that_keeps(&folders)).await;
+    let found = found.map_err(|error| Failure::Runner {
+        text: format!("Chaos could not look through the sources: {error}"),
+    })?;
+    Ok(found.map(|file| {
+        let shown = file.strip_prefix(&workspace.root).unwrap_or(&file);
+        format!(
+            "{} not tried with all tests in one process. {} can keep something from one test to \
+             the next, so `cargo test` may still notice {}.",
+            these(survivors),
+            shown.display(),
+            if survivors == 1 { "it" } else { "them" }
+        )
+    }))
 }
 
 /// Takes back what the tests cannot prove: a survivor, or a change that no test seems to reach.
