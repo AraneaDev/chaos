@@ -1,0 +1,170 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "block"
+replacement = "{}"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "arithmetic"
+replacement = "(percent) % (1)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "arithmetic"
+replacement = "(percent) * (1)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "arithmetic"
+replacement = "(percent) - (1)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "arithmetic"
+replacement = "(percent) / (1)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "call"
+replacement = ";"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "number"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "number"
+replacement = "2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "block"
+replacement = "{ None }"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "block"
+replacement = "{ Some(0) }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "block"
+replacement = "{ Some(1) }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 21
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 21
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "arithmetic"
+replacement = "(CALLS.get()) % (2)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "arithmetic"
+replacement = "(CALLS.get()) * (2)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "arithmetic"
+replacement = "(CALLS.get()) - (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "arithmetic"
+replacement = "(CALLS.get()) / (2)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "call"
+replacement = ";"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "number"
+replacement = "3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 23
+mutator = "return"
+replacement = "0"
+outcome = "survived"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 8
+mutator = "call"
+reason = "the arguments of a macro that Chaos does not read"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 13
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 17
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 21
+mutator = "call"
+reason = "a declaration cannot hold a switch"

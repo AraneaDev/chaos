@@ -1,0 +1,242 @@
+[[mutant]]
+file = "src/main.rs"
+line = 5
+mutator = "block"
+replacement = "{ Default::default() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 6
+mutator = "number"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 6
+mutator = "number"
+replacement = "2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 8
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 8
+mutator = "number"
+replacement = "3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 8
+mutator = "return"
+replacement = "Default::default()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 10
+mutator = "condition"
+replacement = "false"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/main.rs"
+line = 10
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 10
+mutator = "equality"
+replacement = "(word) != (\"alone\")"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 15
+mutator = "return"
+replacement = "Default::default()"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/main.rs"
+line = 18
+mutator = "block"
+replacement = "{ \"xyzzy\".to_string() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 18
+mutator = "block"
+replacement = "{ String::new() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 20
+mutator = "boundary"
+replacement = "(name.len()) < (5)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 20
+mutator = "boundary"
+replacement = "(name.len()) <= (5)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 20
+mutator = "boundary"
+replacement = "(name.len()) == (5)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 20
+mutator = "boundary"
+replacement = "(name.len()) >= (5)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/main.rs"
+line = 20
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 20
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 20
+mutator = "number"
+replacement = "4"
+outcome = "survived"
+
+[[mutant]]
+file = "src/main.rs"
+line = 20
+mutator = "number"
+replacement = "6"
+outcome = "survived"
+
+[[mutant]]
+file = "src/main.rs"
+line = 21
+mutator = "return"
+replacement = "String::new()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 21
+mutator = "unwrap"
+replacement = "(greeting).to_owned()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 23
+mutator = "return"
+replacement = "String::new()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/main.rs"
+line = 26
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/main.rs"
+line = 26
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/main.rs"
+line = 27
+mutator = "arithmetic"
+replacement = "(3) % (3)"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/main.rs"
+line = 27
+mutator = "arithmetic"
+replacement = "(3) + (3)"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/main.rs"
+line = 27
+mutator = "arithmetic"
+replacement = "(3) - (3)"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/main.rs"
+line = 27
+mutator = "arithmetic"
+replacement = "(3) / (3)"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/main.rs"
+line = 27
+mutator = "number"
+replacement = "2"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/main.rs"
+line = 27
+mutator = "number"
+replacement = "2"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/main.rs"
+line = 27
+mutator = "number"
+replacement = "4"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/main.rs"
+line = 27
+mutator = "number"
+replacement = "4"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"

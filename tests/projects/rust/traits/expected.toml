@@ -1,0 +1,172 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "block"
+replacement = "{ true }"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "equality"
+replacement = "(self.sides()) != (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "block"
+replacement = "{ \"xyzzy\".to_string() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "block"
+replacement = "{ String::new() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "block"
+replacement = "{ \"xyzzy\".to_string() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "block"
+replacement = "{ String::new() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 37
+mutator = "number"
+replacement = "3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 37
+mutator = "number"
+replacement = "5"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 43
+mutator = "number"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 43
+mutator = "number"
+replacement = "2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 48
+mutator = "block"
+replacement = "{ Ok(Default::default()) }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 53
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 53
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 42
+mutator = "block"
+reason = "`Default::default()` would call itself here"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 53
+mutator = "call"
+reason = "a declaration cannot hold a switch"

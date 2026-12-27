@@ -1,0 +1,212 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ Vec::new() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ vec![0] }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ vec![1] }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(price * percent) % (100)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(price * percent) * (100)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(price * percent) + (100)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(price * percent) - (100)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(price) % (percent)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(price) + (percent)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(price) - (percent)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(price) / (percent)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "number"
+replacement = "101"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "number"
+replacement = "99"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "arithmetic"
+replacement = "(price) % (cut(*price))"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "arithmetic"
+replacement = "(price) * (cut(*price))"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "arithmetic"
+replacement = "(price) + (cut(*price))"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "arithmetic"
+replacement = "(price) / (cut(*price))"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "return"
+replacement = "Vec::new()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "arithmetic"
+replacement = "(number) % (step)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "arithmetic"
+replacement = "(number) * (step)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "arithmetic"
+replacement = "(number) - (step)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "arithmetic"
+replacement = "(number) / (step)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "block"
+replacement = "{}"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 3
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 8
+mutator = "block"
+reason = "no value can be made up for this type"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 8
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 12
+mutator = "call"
+reason = "a declaration cannot hold a switch"

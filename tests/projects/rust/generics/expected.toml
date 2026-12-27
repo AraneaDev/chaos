@@ -1,0 +1,263 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "block"
+replacement = "{ Default::default() }"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "block"
+replacement = "{ true }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "boundary"
+replacement = "(self.items.len()) < (self.room)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "boundary"
+replacement = "(self.items.len()) <= (self.room)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "boundary"
+replacement = "(self.items.len()) == (self.room)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "boundary"
+replacement = "(self.items.len()) > (self.room)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 18
+mutator = "return"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 20
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 21
+mutator = "return"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "equality"
+replacement = "(*other) != (item)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "unwrap"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "block"
+replacement = "{ None }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "block"
+replacement = "{ Some(Box::leak(Box::new(Default::default()))) }"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 29
+mutator = "unwrap"
+replacement = "self.items.first()"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 33
+mutator = "block"
+replacement = "{ Default::default() }"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 35
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "boundary"
+replacement = "(*value) < (best)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "boundary"
+replacement = "(*value) <= (best)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "boundary"
+replacement = "(*value) == (best)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "boundary"
+replacement = "(*value) >= (best)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 37
+mutator = "assignment"
+replacement = ";"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 40
+mutator = "return"
+replacement = "Default::default()"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 44
+mutator = "block"
+replacement = "{ Default::default() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 45
+mutator = "unwrap"
+replacement = "values.last()"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 16
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 24
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 28
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 33
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 44
+mutator = "call"
+reason = "a declaration cannot hold a switch"

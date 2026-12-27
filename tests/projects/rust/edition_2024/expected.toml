@@ -1,0 +1,164 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "boundary"
+replacement = "(text.len()) <= (4)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "boundary"
+replacement = "(text.len()) == (4)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "boundary"
+replacement = "(text.len()) > (4)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "boundary"
+replacement = "(text.len()) >= (4)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "number"
+replacement = "3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "number"
+replacement = "5"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "return"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 18
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 20
+mutator = "call"
+replacement = ";"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 20
+mutator = "number"
+replacement = "4"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 20
+mutator = "number"
+replacement = "6"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 21
+mutator = "number"
+replacement = "2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 21
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 5
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 7
+mutator = "logic"
+reason = "a `let` cannot be a side of `||`"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 16
+mutator = "call"
+reason = "a declaration cannot hold a switch"

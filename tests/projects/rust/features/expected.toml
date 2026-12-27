@@ -1,0 +1,302 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "number"
+replacement = "101"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "number"
+replacement = "99"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 10
+mutator = "number"
+replacement = "11"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 10
+mutator = "number"
+replacement = "13"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "arithmetic"
+replacement = "(level) % (2)"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "arithmetic"
+replacement = "(level) + (2)"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "arithmetic"
+replacement = "(level) - (2)"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "arithmetic"
+replacement = "(level) / (2)"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "number"
+replacement = "1"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "number"
+replacement = "3"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 18
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 18
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 19
+mutator = "condition"
+replacement = "!cfg!(feature = \"loud\")"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 19
+mutator = "condition"
+replacement = "false"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 19
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 20
+mutator = "return"
+replacement = "0"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "arithmetic"
+replacement = "(length) % (unit())"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "arithmetic"
+replacement = "(length) * (unit())"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "arithmetic"
+replacement = "(length) + (unit())"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "arithmetic"
+replacement = "(length) - (unit())"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 26
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 26
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "arithmetic"
+replacement = "(volume(length)) % (1)"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "arithmetic"
+replacement = "(volume(length)) * (1)"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "arithmetic"
+replacement = "(volume(length)) - (1)"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "arithmetic"
+replacement = "(volume(length)) / (1)"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "number"
+replacement = "0"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 27
+mutator = "number"
+replacement = "2"
+outcome = "not_measured"
+reason = "not compiled here: another system or a feature that is off"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 31
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 32
+mutator = "number"
+replacement = "1"
+outcome = "not_reached"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 4
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 9
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 14
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 18
+mutator = "call"
+reason = "a declaration cannot hold a switch"

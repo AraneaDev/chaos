@@ -1,0 +1,125 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "block"
+replacement = "{ Vec::new() }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "block"
+replacement = "{ vec![0] }"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "block"
+replacement = "{ vec![1] }"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "arithmetic"
+replacement = "(n) * (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "arithmetic"
+replacement = "(n) + (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "arithmetic"
+replacement = "(n) - (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "arithmetic"
+replacement = "(n) / (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "equality"
+replacement = "(n % 2) != (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "number"
+replacement = "3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 9
+mutator = "unwrap"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "logic"
+replacement = "::core::cmp::max(a, b)"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 8
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 12
+mutator = "call"
+reason = "a declaration cannot hold a switch"

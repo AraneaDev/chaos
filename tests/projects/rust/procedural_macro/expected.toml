@@ -1,0 +1,82 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "unwrap"
+replacement = "&(part)[..]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 14
+mutator = "block"
+replacement = "{ Default::default() }"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "arithmetic"
+replacement = "(sum) % (0)"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "arithmetic"
+replacement = "(sum) * (0)"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "arithmetic"
+replacement = "(sum) - (0)"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "arithmetic"
+replacement = "(sum) / (0)"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "number"
+replacement = "1"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "return"
+replacement = "Default::default()"
+outcome = "not_measured"
+reason = "the tests start a process in which Chaos cannot switch mutants on"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 14
+mutator = "call"
+reason = "a declaration cannot hold a switch"

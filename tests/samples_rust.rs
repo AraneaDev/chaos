@@ -252,3 +252,137 @@ async fn conditions_that_are_turned_around() {
 async fn errors_that_the_code_catches_itself() {
     check_quiet("unnoticed", "src/lib.rs").await;
 }
+
+/// A function for each kind of type that has values of its own.
+#[tokio::test]
+async fn each_return_type_has_its_values() {
+    check_quiet("values", "src/lib.rs").await;
+}
+
+/// What the compiler never takes is left out as invalid. What it only does not take with a switch
+/// is not measured.
+#[tokio::test]
+async fn changes_that_do_not_compile() {
+    check_quiet("not_compiling", "src/lib.rs").await;
+}
+
+#[tokio::test]
+async fn types_that_are_not_known() {
+    check_quiet("generics", "src/lib.rs").await;
+}
+
+#[tokio::test]
+async fn a_trait_with_methods_of_its_own() {
+    check_quiet("traits", "src/lib.rs").await;
+}
+
+#[tokio::test]
+async fn closures_that_are_kept_and_given_back() {
+    check_quiet("closures", "src/lib.rs").await;
+}
+
+#[tokio::test]
+async fn iterators_and_what_they_let_through() {
+    check_quiet("iterators", "src/lib.rs").await;
+}
+
+/// The executor asks for ever when a change keeps the answer from it.
+#[tokio::test]
+async fn async_functions_with_an_executor_of_their_own() {
+    check_quiet("async_code", "src/lib.rs").await;
+}
+
+#[tokio::test]
+async fn code_behind_a_feature() {
+    check_quiet("features", "src/lib.rs").await;
+}
+
+#[tokio::test]
+async fn a_feature_that_the_project_asks_for() {
+    let copy = copy_of("features");
+    copy.write("chaos.toml", "features = [\"loud\"]\n");
+    let expected = expected_in("features", "expected_with_loud.toml", "src/lib.rs");
+    audit_as(&copy, "src/lib.rs", &expected).await;
+}
+
+#[tokio::test]
+async fn code_for_another_system() {
+    check_quiet("cfg", "src/lib.rs").await;
+}
+
+/// The other package uses this one, and its tests only run when the project asks for them.
+#[tokio::test]
+async fn a_package_of_a_workspace() {
+    let audited = check_quiet("workspace", "money/src/lib.rs").await;
+    assert_eq!(audited.dependents, ["app"]);
+}
+
+#[tokio::test]
+async fn the_tests_of_another_package() {
+    let copy = copy_of("workspace");
+    copy.write("chaos.toml", "tests = [\"money\", \"app\"]\n");
+    let expected = expected_in("workspace", "expected_with_app.toml", "money/src/lib.rs");
+    let audited = audit_as(&copy, "money/src/lib.rs", &expected).await;
+    assert_eq!(audited.notes, [""; 0]);
+}
+
+/// Each change counts once, and the tests of both programs can notice it.
+#[tokio::test]
+async fn a_module_of_the_library_and_the_program() {
+    check_quiet("lib_and_bin", "src/table.rs").await;
+}
+
+/// One of the tests starts it with an empty environment.
+#[tokio::test]
+async fn a_program_that_the_tests_start() {
+    check_quiet("own_program", "src/main.rs").await;
+}
+
+#[tokio::test]
+async fn a_test_program_without_a_harness() {
+    check_quiet("no_harness", "src/lib.rs").await;
+}
+
+#[tokio::test]
+#[ignore = "Chaos does not run doc tests yet"]
+async fn examples_in_the_comments() {
+    check_quiet("doc_tests", "src/lib.rs").await;
+}
+
+/// One test sees what another has left behind, but not in a value that each thread has.
+#[tokio::test]
+async fn values_that_are_kept_between_calls() {
+    check_quiet("statics", "src/lib.rs").await;
+}
+
+#[tokio::test]
+async fn functions_that_can_run_in_the_compiler() {
+    check_quiet("const_fn", "src/lib.rs").await;
+}
+
+#[tokio::test]
+async fn code_without_the_standard_library() {
+    check_quiet("no_std", "src/lib.rs").await;
+}
+
+/// It also runs while other code is compiled, where no change can be on.
+#[tokio::test]
+async fn a_procedural_macro() {
+    check_quiet("procedural_macro", "src/lib.rs").await;
+}
+
+#[tokio::test]
+async fn code_of_2018() {
+    check_quiet("edition_2018", "src/lib.rs").await;
+}
+
+#[tokio::test]
+async fn code_of_2024() {
+    check_quiet("edition_2024", "src/lib.rs").await;
+}
+
+/// `chaos.toml` lets a test have 200 MB.
+#[tokio::test]
+async fn a_list_that_grows_for_ever() {
+    check_quiet("memory", "src/lib.rs").await;
+}

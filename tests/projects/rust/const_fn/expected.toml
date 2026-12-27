@@ -1,0 +1,232 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "not_measured"
+reason = "a constant uses this function"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "not_measured"
+reason = "a constant uses this function"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "arithmetic"
+replacement = "(rows) % (4)"
+outcome = "not_measured"
+reason = "a constant uses this function"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "arithmetic"
+replacement = "(rows) + (4)"
+outcome = "not_measured"
+reason = "a constant uses this function"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "arithmetic"
+replacement = "(rows) - (4)"
+outcome = "not_measured"
+reason = "a constant uses this function"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "arithmetic"
+replacement = "(rows) / (4)"
+outcome = "not_measured"
+reason = "a constant uses this function"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "number"
+replacement = "3"
+outcome = "not_measured"
+reason = "a constant uses this function"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "number"
+replacement = "5"
+outcome = "not_measured"
+reason = "a constant uses this function"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "block"
+replacement = "{ true }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "condition"
+replacement = "!(row == 0 && column == 0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "condition"
+replacement = "!(row == 0) && !(column == 0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "equality"
+replacement = "(column) != (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "equality"
+replacement = "(row) != (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "logic"
+replacement = "(row == 0) || (column == 0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "arithmetic"
+replacement = "(cells(rows)) % (cells(rows))"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "arithmetic"
+replacement = "(cells(rows)) * (cells(rows))"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "arithmetic"
+replacement = "(cells(rows)) - (cells(rows))"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "arithmetic"
+replacement = "(cells(rows)) / (cells(rows))"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 4
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+reason = "a constant cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+reason = "a constant cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 8
+mutator = "number"
+reason = "a constant cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 11
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 16
+mutator = "call"
+reason = "a declaration cannot hold a switch"

@@ -1,0 +1,218 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 4
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "number"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "number"
+replacement = "2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "number"
+replacement = "3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "number"
+replacement = "3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 5
+mutator = "number"
+replacement = "5"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "assignment"
+replacement = "sum %= number"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "assignment"
+replacement = "sum *= number"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "assignment"
+replacement = "sum -= number"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "assignment"
+replacement = "sum /= number"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "number"
+replacement = "10"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "number"
+replacement = "8"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 19
+mutator = "block"
+replacement = "{ \"\" }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 19
+mutator = "block"
+replacement = "{ \"xyzzy\" }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 21
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 21
+mutator = "return"
+replacement = "\"\""
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 22
+mutator = "return"
+replacement = "\"\""
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 3
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 11
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 19
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 21
+mutator = "number"
+reason = "a pattern cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 21
+mutator = "number"
+reason = "a pattern cannot hold a switch"

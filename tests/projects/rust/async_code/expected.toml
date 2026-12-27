@@ -1,0 +1,354 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 8
+mutator = "block"
+replacement = "{ Default::default() }"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 11
+mutator = "return"
+replacement = "Default::default()"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 12
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 13
+mutator = "return"
+replacement = "Default::default()"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "block"
+replacement = "{ ::core::iter::once(()).collect() }"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "block"
+replacement = "{ Default::default() }"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "block"
+replacement = "{ Poll::from(()) }"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "block"
+replacement = "{ Poll::new(()) }"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "block"
+replacement = "{ Poll::new() }"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "condition"
+replacement = "!self.0"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "condition"
+replacement = "false"
+outcome = "timed_out"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "condition"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 26
+mutator = "return"
+replacement = "Default::default()"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "assignment"
+replacement = ";"
+outcome = "timed_out"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 28
+mutator = "boolean"
+replacement = "false"
+outcome = "timed_out"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 29
+mutator = "call"
+replacement = ";"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 30
+mutator = "return"
+replacement = "Default::default()"
+outcome = "not_measured"
+reason = "it does not compile"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 34
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 34
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 35
+mutator = "boolean"
+replacement = "true"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 35
+mutator = "call"
+replacement = ";"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "arithmetic"
+replacement = "(count) % (4)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "arithmetic"
+replacement = "(count) + (4)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "arithmetic"
+replacement = "(count) - (4)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "arithmetic"
+replacement = "(count) / (4)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "number"
+replacement = "3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "number"
+replacement = "5"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 36
+mutator = "return"
+replacement = "0"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 39
+mutator = "block"
+replacement = "{ Ok(0) }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 39
+mutator = "block"
+replacement = "{ Ok(1) }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 40
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 41
+mutator = "loop"
+replacement = "[]"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 42
+mutator = "assignment"
+replacement = "sum %= price(*count).await"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 42
+mutator = "assignment"
+replacement = "sum *= price(*count).await"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 42
+mutator = "assignment"
+replacement = "sum -= price(*count).await"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 42
+mutator = "assignment"
+replacement = "sum /= price(*count).await"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 44
+mutator = "boundary"
+replacement = "(sum) < (100)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 44
+mutator = "boundary"
+replacement = "(sum) <= (100)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 44
+mutator = "boundary"
+replacement = "(sum) == (100)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 44
+mutator = "boundary"
+replacement = "(sum) >= (100)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 44
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 44
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 44
+mutator = "number"
+replacement = "101"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 44
+mutator = "number"
+replacement = "99"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 45
+mutator = "return"
+replacement = "Ok(0)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 47
+mutator = "return"
+replacement = "Ok(0)"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 8
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 9
+mutator = "call"
+reason = "the arguments of a macro that Chaos does not read"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 34
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 39
+mutator = "call"
+reason = "a declaration cannot hold a switch"

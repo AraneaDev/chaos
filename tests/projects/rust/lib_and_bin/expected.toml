@@ -1,0 +1,123 @@
+[[mutant]]
+file = "src/table.rs"
+line = 3
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/table.rs"
+line = 3
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/table.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(columns) % (8)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/table.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(columns) + (8)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/table.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(columns) - (8)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/table.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(columns) / (8)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/table.rs"
+line = 4
+mutator = "number"
+replacement = "7"
+outcome = "killed"
+
+[[mutant]]
+file = "src/table.rs"
+line = 4
+mutator = "number"
+replacement = "9"
+outcome = "killed"
+
+[[mutant]]
+file = "src/table.rs"
+line = 7
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/table.rs"
+line = 7
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/table.rs"
+line = 8
+mutator = "arithmetic"
+replacement = "(rows) % (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/table.rs"
+line = 8
+mutator = "arithmetic"
+replacement = "(rows) * (2)"
+outcome = "survived"
+
+[[mutant]]
+file = "src/table.rs"
+line = 8
+mutator = "arithmetic"
+replacement = "(rows) - (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/table.rs"
+line = 8
+mutator = "arithmetic"
+replacement = "(rows) / (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/table.rs"
+line = 8
+mutator = "number"
+replacement = "1"
+outcome = "survived"
+
+[[mutant]]
+file = "src/table.rs"
+line = 8
+mutator = "number"
+replacement = "3"
+outcome = "survived"
+
+[[skipped]]
+file = "src/table.rs"
+line = 3
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/table.rs"
+line = 7
+mutator = "call"
+reason = "a declaration cannot hold a switch"

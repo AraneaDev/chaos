@@ -1,0 +1,137 @@
+[[mutant]]
+file = "money/src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 3
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(amount) % (5)"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(amount) % (amount / 5)"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(amount) * (5)"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(amount) * (amount / 5)"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(amount) + (5)"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(amount) - (5)"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(amount) - (amount / 5)"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 4
+mutator = "arithmetic"
+replacement = "(amount) / (amount / 5)"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 4
+mutator = "number"
+replacement = "4"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 4
+mutator = "number"
+replacement = "6"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 7
+mutator = "block"
+replacement = "{ false }"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 7
+mutator = "block"
+replacement = "{ true }"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 8
+mutator = "condition"
+replacement = "false"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 8
+mutator = "condition"
+replacement = "true"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 8
+mutator = "equality"
+replacement = "(amount) != (0)"
+outcome = "killed"
+
+[[mutant]]
+file = "money/src/lib.rs"
+line = 8
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[skipped]]
+file = "money/src/lib.rs"
+line = 3
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "money/src/lib.rs"
+line = 7
+mutator = "call"
+reason = "a declaration cannot hold a switch"

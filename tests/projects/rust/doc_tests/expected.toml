@@ -1,0 +1,185 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 6
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "arithmetic"
+replacement = "(number) % (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "arithmetic"
+replacement = "(number) + (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "arithmetic"
+replacement = "(number) - (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "arithmetic"
+replacement = "(number) / (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 7
+mutator = "number"
+replacement = "3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 15
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "arithmetic"
+replacement = "(number) % (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "arithmetic"
+replacement = "(number) * (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "arithmetic"
+replacement = "(number) + (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "arithmetic"
+replacement = "(number) - (2)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "number"
+replacement = "1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 16
+mutator = "number"
+replacement = "3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "block"
+replacement = "{ 0 }"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 24
+mutator = "block"
+replacement = "{ 1 }"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "arithmetic"
+replacement = "(number) % (3)"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "arithmetic"
+replacement = "(number) * (3)"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "arithmetic"
+replacement = "(number) + (3)"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "arithmetic"
+replacement = "(number) - (3)"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "number"
+replacement = "2"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 25
+mutator = "number"
+replacement = "4"
+outcome = "not_reached"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 6
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 15
+mutator = "call"
+reason = "a declaration cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 24
+mutator = "call"
+reason = "a declaration cannot hold a switch"
