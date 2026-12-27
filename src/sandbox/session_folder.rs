@@ -28,7 +28,7 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub(super) fn open(path: &Path) -> io::Result<Runtime> {
+    pub(crate) fn open(path: &Path) -> io::Result<Runtime> {
         Ok(Runtime {
             folder: Arc::new(open_plain_dir(libc::AT_FDCWD, path)?),
             path: path.to_path_buf(),

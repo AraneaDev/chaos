@@ -108,6 +108,30 @@ pub(crate) fn tree(root: libc::pid_t) -> Vec<libc::pid_t> {
     below(&list(), root).into_iter().chain([root]).collect()
 }
 
+/// What a process and all its descendants use now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Usage {
+    pub pids: Vec<libc::pid_t>,
+    /// The memory of all of them.
+    pub memory: u64,
+    /// The most that one of them could write to, used or not, which is what a memory limit counts.
+    /// 0 when the system does not tell.
+    pub writable: u64,
+}
+
+pub(crate) fn usage(root: libc::pid_t) -> Usage {
+    let all = list();
+    let pids: Vec<libc::pid_t> = below(&all, root).into_iter().chain([root]).collect();
+    let infos = pids.iter().filter_map(|pid| all.get(pid));
+    let memory = infos.map(|info| info.resident).sum();
+    let writable = pids.iter().filter_map(|&pid| system::writable(pid)).max();
+    Usage {
+        memory,
+        writable: writable.unwrap_or(0),
+        pids,
+    }
+}
+
 /// All descendants of `root`, without itself.
 pub(super) fn below(processes: &Processes, root: libc::pid_t) -> HashSet<libc::pid_t> {
     below_without(processes, root, &HashSet::new())
@@ -395,6 +419,12 @@ mod system {
         u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096)
     }
 
+    pub fn writable(pid: libc::pid_t) -> Option<u64> {
+        let text = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let pages: u64 = text.split_ascii_whitespace().nth(5)?.parse().ok()?;
+        Some(pages * page_size())
+    }
+
     /// Memory that others share counts for its part.
     pub fn own_share(pid: libc::pid_t) -> Option<u64> {
         let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
@@ -482,6 +512,10 @@ mod system {
             ended: basic.pbi_status == libc::SZOMB,
             resident: memory.map_or(0, |memory| memory.pti_resident_size),
         })
+    }
+
+    pub fn writable(_: libc::pid_t) -> Option<u64> {
+        None
     }
 
     pub fn own_share(_: libc::pid_t) -> Option<u64> {

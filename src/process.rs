@@ -2,7 +2,7 @@
 //! and ended, what they print, and the files that Chaos gives them.
 
 use crate::limits::{Process, end_strays, end_tree, tree, without_dumps};
-use std::io;
+use std::io::{self, PipeReader, PipeWriter};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -23,6 +23,27 @@ pub enum Signal {
     Unknown,
 }
 
+/// The last of what comes out of a pipe.
+struct Printed {
+    kept: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
+}
+
+impl Printed {
+    fn read(pipe: PipeReader, most: usize) -> io::Result<Printed> {
+        let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(pipe.into())?;
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let reader = tokio::spawn(keep_last(pipe, Arc::clone(&kept), most));
+        Ok(Printed { kept, reader })
+    }
+
+    async fn text(&mut self) -> String {
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.reader).await;
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&kept).into_owned()
+    }
+}
+
 /// A process that runs tests, and everything it starts.
 pub(crate) struct Started {
     child: Child,
@@ -32,44 +53,59 @@ pub(crate) struct Started {
     leader: Vec<Process>,
     /// What everything below it has in its environment, unless a test took it out.
     folder: PathBuf,
-    output: Arc<Mutex<Vec<u8>>>,
-    reader: JoinHandle<()>,
+    /// What it prints to both, or with `start_apart` to stdout.
+    output: Printed,
+    errors: Option<Printed>,
     /// Nothing of it runs any more, as far as it could be ended.
     ended: bool,
 }
 
 impl Started {
     /// `folder` is that of the run. Must be called on a thread that stays, see `end_with_parent`.
-    pub fn start(mut command: Command, folder: &Path) -> io::Result<Started> {
-        // One pipe for both, so that the text stays in order. Chaos's own output can carry
-        // MCP messages, so nothing may end up there.
+    pub fn start(command: Command, folder: &Path) -> io::Result<Started> {
+        // One pipe for both, so that the text stays in order.
         let (read, write) = io::pipe()?;
+        let output = Printed::read(read, OUTPUT_LIMIT)?;
+        Started::start_with(command, folder, (write.try_clone()?, write), output, None)
+    }
+
+    /// As `start`, with stdout and stderr apart, for when the text on stdout has to be read. Of
+    /// stdout the last `most` bytes are kept.
+    pub fn start_apart(command: Command, folder: &Path, most: usize) -> io::Result<Started> {
+        let ((read, write), (read_errors, write_errors)) = (io::pipe()?, io::pipe()?);
+        let output = Printed::read(read, most)?;
+        let errors = Printed::read(read_errors, OUTPUT_LIMIT)?;
+        Started::start_with(command, folder, (write, write_errors), output, Some(errors))
+    }
+
+    fn start_with(
+        mut command: Command,
+        folder: &Path,
+        (stdout, stderr): (PipeWriter, PipeWriter),
+        output: Printed,
+        errors: Option<Printed>,
+    ) -> io::Result<Started> {
+        // Chaos's own output can carry MCP messages, so nothing may end up there.
         command
             .process_group(0)
             .stdin(Stdio::null())
-            .stdout(write.try_clone()?)
-            .stderr(write);
+            .stdout(stdout)
+            .stderr(stderr);
         end_with_parent(&mut command);
         without_dumps(&mut command);
         let child = command.spawn()?;
-        // It holds the write end of the pipe, which would keep the reader waiting.
+        // It holds the write ends of the pipes, which would keep the readers waiting.
         drop(command);
         let id = child.id().map_or(0, |id| id as libc::pid_t);
-        let output = Arc::new(Mutex::new(Vec::new()));
-        let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(read.into());
-        let kept = Arc::clone(&output);
-        let mut started = Started {
+        Ok(Started {
             leader: Process::with_id(id).into_iter().collect(),
             child,
             id,
             folder: folder.to_path_buf(),
             output,
-            reader: tokio::spawn(async {}),
+            errors,
             ended: false,
-        };
-        // Only now, since dropping `started` ends the process when this fails.
-        started.reader = tokio::spawn(keep_end(pipe?, kept));
-        Ok(started)
+        })
     }
 
     pub fn id(&self) -> libc::pid_t {
@@ -101,9 +137,15 @@ impl Started {
 
     /// The end of what it printed. Call it when it has ended.
     pub async fn output(&mut self) -> String {
-        let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.reader).await;
-        let output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
-        String::from_utf8_lossy(&output).into_owned()
+        self.output.text().await
+    }
+
+    /// As `output`, of what came on stderr. Empty without `start_apart`.
+    pub async fn errors(&mut self) -> String {
+        match &mut self.errors {
+            Some(errors) => errors.text().await,
+            None => String::new(),
+        }
     }
 }
 
@@ -149,12 +191,16 @@ pub(crate) fn end_with_parent(command: &mut Command) {
 pub(crate) fn end_with_parent(_command: &mut Command) {}
 
 /// Reads to the end, so that the process never blocks on a full pipe, and keeps the last part.
-pub(crate) async fn keep_end(mut pipe: impl AsyncRead + Unpin, kept: Arc<Mutex<Vec<u8>>>) {
+pub(crate) async fn keep_end(pipe: impl AsyncRead + Unpin, kept: Arc<Mutex<Vec<u8>>>) {
+    keep_last(pipe, kept, OUTPUT_LIMIT).await;
+}
+
+async fn keep_last(mut pipe: impl AsyncRead + Unpin, kept: Arc<Mutex<Vec<u8>>>, most: usize) {
     let mut chunk = vec![0; 8192];
     while let Ok(count @ 1..) = pipe.read(&mut chunk).await {
         let mut kept = kept.lock().unwrap();
         kept.extend_from_slice(&chunk[..count]);
-        let too_many = kept.len().saturating_sub(OUTPUT_LIMIT);
+        let too_many = kept.len().saturating_sub(most);
         kept.drain(..too_many);
     }
 }

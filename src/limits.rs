@@ -5,7 +5,7 @@ mod starved;
 mod watch;
 
 pub use processes::{Process, stop_tree};
-pub(crate) use processes::{end_orphans, end_strays, end_tree, orphans, tree};
+pub(crate) use processes::{end_orphans, end_strays, end_tree, orphans, tree, usage};
 pub use starved::Starved;
 pub use watch::{Slot, Waiting, Watch};
 
@@ -37,6 +37,37 @@ pub(crate) fn without_dumps(command: &mut Command) {
             }
             limit.rlim_cur = DUMP_LIMIT.min(limit.rlim_max);
             if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Lets this process, and each one that it starts, take no more than this much memory. After that
+/// it gets none, which ends most programs.
+///
+/// Tried on Linux with 512 MB, `RLIMIT_DATA` beside `RLIMIT_AS`. Both stop a `Vec` that keeps
+/// growing. Only the first leaves 8 GB alone that are set aside and cannot be written to yet, and
+/// 64 usual threads, for which the C library sets aside 4 GB. Neither allows 2 GB of zeros or of
+/// stacks that nobody touches, since a program can write there. So the limit for a program that has
+/// those must be above them, see `Usage::writable`.
+///
+/// macOS takes the call and does not keep the limit. There `Watch` is the only guard.
+pub(crate) fn with_memory_limit(command: &mut Command, bytes: u64) {
+    let bytes = libc::rlim_t::try_from(bytes).unwrap_or(libc::RLIM_INFINITY);
+    // SAFETY: as in `without_dumps`.
+    unsafe {
+        command.pre_exec(move || {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_DATA, &mut limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            limit.rlim_cur = limit.rlim_cur.min(bytes);
+            if libc::setrlimit(libc::RLIMIT_DATA, &limit) != 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
