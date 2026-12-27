@@ -61,7 +61,7 @@ fn changes_a_copy(name: &str, arguments: usize) -> bool {
 
 /// Whether this can give a part of something that is gone at the end of the switch around it, or a
 /// reference to an item of it.
-fn gives_a_part_of_a_temporary(name: &str, node: &ExprMethodCall) -> bool {
+pub(in crate::rust) fn gives_a_part_of_a_temporary(name: &str, node: &ExprMethodCall) -> bool {
     match name {
         "first" | "last" | "find" | "rfind" | "min_by_key" | "max_by_key" => {}
         // One of the two, and mostly a number.
@@ -156,7 +156,7 @@ fn looks_through(name: &str, arguments: usize) -> bool {
 
 /// Whether this is an iterator with a closure in it. Two of those are never of the same type, so
 /// they cannot be the two sides of a switch. `a.first().map(|b| c)` is none.
-fn holds_a_closure(mut node: &ExprMethodCall) -> bool {
+pub(in crate::rust) fn holds_a_closure(mut node: &ExprMethodCall) -> bool {
     let (mut has_closure, mut is_iterator) = (false, false);
     loop {
         let name = node.method.to_string();

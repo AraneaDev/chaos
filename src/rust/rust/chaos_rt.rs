@@ -116,15 +116,20 @@ extern "C" fn start() {
 #[cfg_attr(target_vendor = "apple", link_section = "__DATA,__mod_init_func")]
 static START: extern "C" fn() = start;
 
-fn mark(at: usize) {
+/// Whether the file has a byte for this. When it has none, that is noted as another build is.
+fn mark(at: usize) -> bool {
     let reached = REACHED.load(Acquire);
-    if !reached.is_null() && at < LENGTH.load(Relaxed) {
-        let byte = unsafe { AtomicU8::from_ptr(reached.add(at)) };
-        // Reading does not take the byte away from other threads.
-        if byte.load(Relaxed) == 0 {
-            byte.store(1, Relaxed);
-        }
+    if reached.is_null() {
+        return false;
     }
+    let has_one = at < LENGTH.load(Relaxed);
+    let at = if has_one { at } else { 0 };
+    let byte = unsafe { AtomicU8::from_ptr(reached.add(at)) };
+    // Reading does not take the byte away from other threads.
+    if byte.load(Relaxed) == 0 {
+        byte.store(1, Relaxed);
+    }
+    has_one
 }
 
 /// Whether the change with this number is on. The upper half is the build, the lower half the
@@ -141,6 +146,6 @@ pub fn on(n: u64) -> bool {
         mark(0);
         return false;
     }
-    mark(n as u32 as usize);
-    ACTIVE.load(Relaxed) == n
+    // A change that cannot say that it was reached stays off.
+    mark(n as u32 as usize) && ACTIVE.load(Relaxed) == n
 }

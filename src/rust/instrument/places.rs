@@ -1,7 +1,10 @@
 //! What the tree says about the places where a switch cannot stand right around the change.
 
 use crate::mutant::Span;
-use crate::rust::find::has_statics;
+use crate::rust::find::{
+    MAX_OPERATORS, gives_a_part_of_a_temporary, has_statics, holds_a_closure, name_of,
+    without_brackets,
+};
 use crate::rust::parse::{place_of, span_of};
 use std::collections::{HashMap, HashSet};
 use syn::parse::ParseStream;
@@ -11,7 +14,7 @@ use syn::*;
 
 /// How much code can be written once more for each change in it. Without an end a table of
 /// thousands of numbers would be in the file thousands of times.
-const MAX_COPY: usize = 10_000;
+pub(super) const MAX_COPY: usize = 10_000;
 
 /// Macros that show the code of their only argument when they fail.
 const SHOWS_CODE: [&str; 3] = ["assert", "debug_assert", "ensure"];
@@ -37,6 +40,29 @@ pub(super) struct IfLet {
     pub is_else: bool,
 }
 
+/// Where the switch of an expression goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Around {
+    At(Span),
+    /// The code that it would have to go around is too long to be there once more.
+    TooLong,
+    /// It would be around a place, and give a copy of that.
+    Copy,
+}
+
+/// The outermost expression at whose end goes away what is made in it.
+#[derive(Clone, Copy)]
+struct Whole {
+    span: Span,
+    /// The `match`, `if let`, `while let` or `for` in it whose head the walk is in, the outermost.
+    /// What a head makes goes away at the end of the whole too, not at the end of the head.
+    with_head: Option<Span>,
+    /// Whether it is a place that is looked at and not taken.
+    is_place: bool,
+    /// Its value has a type of its own, so a switch cannot have it on both sides.
+    has_closure: bool,
+}
+
 /// What changes `inside` is written around `around`.
 struct Held {
     inside: Span,
@@ -56,11 +82,11 @@ pub(super) struct Places {
     asserts: Vec<Span>,
     /// In the order of the source, none in another.
     held: Vec<Held>,
-    /// Chains of calls that can give a part of something that they made themselves, and the
-    /// expression at whose end that goes away. `None` for a place that would become a copy.
-    parts: HashMap<Span, Option<Span>>,
-    /// Expressions with nothing behind them where brackets need a sign there.
-    needs_sign: HashMap<Span, &'static str>,
+    /// Chains of calls that can give a part of something that they made themselves. Their switch
+    /// goes around the expression at whose end that goes away.
+    parts: HashMap<Span, Around>,
+    /// What has to stand around brackets that take the place of these expressions.
+    signs: HashMap<Span, (&'static str, &'static str)>,
 }
 
 fn holds(outer: Span, inner: Span) -> bool {
@@ -106,17 +132,21 @@ impl Places {
         (found != span).then_some(found)
     }
 
-    /// What the switch of an expression goes around. `None` when it would work on a copy.
-    pub fn around(&self, span: Span) -> Option<Span> {
+    pub fn around(&self, span: Span) -> Around {
         if let Some(held) = around(&self.held, |it| it.inside, span) {
-            return Some(held.around);
+            return Around::At(held.around);
         }
-        self.parts.get(&span).copied().unwrap_or(Some(span))
+        self.parts.get(&span).copied().unwrap_or(Around::At(span))
     }
 
-    /// What has to stand behind the brackets around an expression.
-    pub fn sign_behind(&self, span: Span) -> &'static str {
-        self.needs_sign.get(&span).copied().unwrap_or_default()
+    /// Whether this can give a part of something that is gone at the end of a switch around it.
+    pub fn can_lose_what_it_gives(&self, span: Span) -> bool {
+        self.parts.contains_key(&span)
+    }
+
+    /// What has to stand in front of and behind the brackets around an expression.
+    pub fn signs_around(&self, span: Span) -> (&'static str, &'static str) {
+        self.signs.get(&span).copied().unwrap_or_default()
     }
 }
 
@@ -125,10 +155,14 @@ struct Reader {
     places: Places,
     /// The functions around, the innermost last.
     functions: Vec<usize>,
-    /// The outermost expression at whose end goes away what is made where the walk is.
-    whole: Option<Span>,
+    /// Around where the walk is. None where one begins.
+    whole: Option<Whole>,
     /// Set just before the walk goes to what a method, a field or a `?` is on.
     is_base: bool,
+    /// How many calls of the same chain are behind that.
+    calls: usize,
+    /// Whether what the walk was last in can give a part of something that it made itself.
+    gives_a_part: bool,
     /// Set just before the walk goes to what stands behind an `else`.
     is_else: bool,
     /// Whether the walk is in one of `held`.
@@ -137,23 +171,9 @@ struct Reader {
     is_shown: bool,
 }
 
-fn without_brackets(mut it: &Expr) -> &Expr {
-    loop {
-        it = match it {
-            Expr::Paren(node) => &node.expr,
-            Expr::Group(node) => &node.expr,
-            _ => return it,
-        };
-    }
-}
-
-fn last_name(path: &Path) -> String {
-    (path.segments.last()).map_or_else(String::new, |last| last.ident.to_string())
-}
-
 /// `A`, `a::B` or `None`: a constant, or a variant.
 fn names_a_constant(it: &Expr) -> bool {
-    matches!(it, Expr::Path(node) if last_name(&node.path).starts_with(char::is_uppercase))
+    matches!(it, Expr::Path(node) if name_of(&node.path).starts_with(char::is_uppercase))
 }
 
 /// Whether the compiler can put this into the program itself, so that `&` in front of it gives a
@@ -206,7 +226,7 @@ fn typed_by_cast(it: &Expr) -> Option<Span> {
     }
 }
 
-/// Whether one of the tests in a row of `&&` is a `let`.
+/// Whether this is a `let`, or one of the tests in a row of `&&` is.
 fn has_let(mut it: &Expr) -> bool {
     while let Expr::Binary(node) = it {
         if matches!(*node.right, Expr::Let(_)) {
@@ -229,13 +249,30 @@ fn base_of(it: &Expr) -> Option<&Expr> {
     }
 }
 
-/// Methods that `find` changes and that can give a part of what they are on.
-fn gives_a_part(name: &str) -> bool {
-    name.starts_with("trim")
-        || matches!(
-            name,
-            "first" | "last" | "find" | "rfind" | "min" | "max" | "min_by_key" | "max_by_key"
-        )
+/// Whether this names something that is there, so that a pattern looks at that and not at a copy.
+fn is_place(it: &Expr) -> bool {
+    match without_brackets(it) {
+        Expr::Field(_) | Expr::Index(_) => true,
+        Expr::Unary(node) => matches!(node.op, UnOp::Deref(_)),
+        _ => false,
+    }
+}
+
+fn can_be_copied(span: Span) -> bool {
+    span.end - span.start <= MAX_COPY
+}
+
+impl Whole {
+    fn of(it: &Expr) -> Whole {
+        Whole {
+            span: span_of(it),
+            with_head: None,
+            is_place: false,
+            has_closure: matches!(
+                without_brackets(it), Expr::MethodCall(node) if holds_a_closure(node)
+            ),
+        }
+    }
 }
 
 /// Methods whose result is never a part of what they are on.
@@ -261,40 +298,6 @@ fn gives_its_own(name: &str) -> bool {
                 | "to_uppercase"
                 | "to_vec"
         )
-}
-
-/// Whether all of this stays after the expression that it is in.
-fn stays(mut it: &Expr) -> bool {
-    loop {
-        it = match without_brackets(it) {
-            Expr::Path(_) | Expr::Lit(_) => return true,
-            Expr::Field(node) => &node.base,
-            Expr::Index(node) => &node.expr,
-            Expr::Reference(node) => &node.expr,
-            Expr::Unary(node) if matches!(node.op, UnOp::Deref(_)) => &node.expr,
-            _ => return false,
-        };
-    }
-}
-
-/// Whether the value of a whole chain can be a part of something that the chain made itself.
-fn can_borrow_from_itself(chain: &Expr) -> bool {
-    let mut it = chain;
-    loop {
-        if let Expr::MethodCall(node) = it {
-            let name = node.method.to_string();
-            if gives_its_own(&name) {
-                return false;
-            }
-            if gives_a_part(&name) && !stays(&node.receiver) {
-                return true;
-            }
-        }
-        match base_of(it) {
-            Some(base) => it = without_brackets(base),
-            None => return false,
-        }
-    }
 }
 
 /// Whether nobody has to write a comma behind this in an arm.
@@ -340,10 +343,38 @@ impl Reader {
         self.apart(|this| this.visit_expr(it));
     }
 
+    /// Goes to what `it` looks at, such as the `a` of `match a {}`.
+    fn head(&mut self, it: &Expr, head: &Expr) {
+        let whole = self.whole;
+        if let Some(whole) = &mut self.whole {
+            whole.with_head.get_or_insert_with(|| span_of(it));
+        }
+        self.visit_expr(head);
+        self.whole = whole;
+    }
+
+    /// Goes to a test. When there is a `let` in it, that is a head of `it`.
+    fn test(&mut self, it: &Expr, test: &Expr) {
+        if has_let(test) {
+            self.head(it, test);
+        } else {
+            self.value(test);
+        }
+    }
+
+    /// Goes to what this link of a chain is on, and says whether that can give a part of something
+    /// that it made itself.
+    fn base(&mut self, on: &Expr, calls: usize) -> bool {
+        (self.is_base, self.calls) = (true, calls);
+        self.visit_expr(on);
+        self.is_base = false;
+        std::mem::take(&mut self.gives_a_part)
+    }
+
     fn held(&mut self, it: &Expr) {
         let whole = |it: &Expr| {
             let span = span_of(it);
-            (span.end - span.start <= MAX_COPY).then_some(span)
+            can_be_copied(span).then_some(span)
         };
         let found = match it {
             Expr::Reference(_) if is_constant(it) => whole(it).map(|span| (span, span)),
@@ -356,21 +387,23 @@ impl Reader {
         }
     }
 
-    fn chain(&mut self, it: &Expr) {
-        if can_borrow_from_itself(it) {
-            let is_place = matches!(it, Expr::Field(_) | Expr::Index(_));
-            let span = span_of(it);
-            let whole = self.whole.filter(|whole| *whole != span);
-            let around = match whole {
-                Some(whole) if whole.end - whole.start <= MAX_COPY => Some(whole),
-                // All that is wrong then is that it does not compile.
-                _ => (!is_place).then_some(span),
-            };
-            self.places.parts.insert(span, around);
-        }
+    /// Notes where the switch goes for something that can give a part of what it made itself.
+    fn part(&mut self, span: Span) {
+        let Some(whole) = self.whole else { return };
+        let can_be_whole = !whole.has_closure && can_be_copied(whole.span);
+        let around = match whole.with_head {
+            _ if whole.span == span => Around::At(span),
+            _ if whole.is_place => Around::Copy,
+            _ if can_be_whole => Around::At(whole.span),
+            Some(with_head) if can_be_copied(with_head) => Around::At(with_head),
+            Some(_) => Around::TooLong,
+            // It can still be a part of something else, and then it compiles.
+            None => Around::At(span),
+        };
+        self.places.parts.insert(span, around);
     }
 
-    fn r#if(&mut self, node: &ExprIf) {
+    fn r#if(&mut self, it: &Expr, node: &ExprIf) {
         let is_else = std::mem::take(&mut self.is_else);
         if let Expr::Let(test) = &*node.cond {
             let start = place_of(node.if_token.span).start;
@@ -388,10 +421,13 @@ impl Reader {
                 },
             );
         }
-        self.value(&node.cond);
+        self.test(it, &node.cond);
         self.visit_block(&node.then_branch);
         if let Some((_, other)) = &node.else_branch {
             self.is_else = matches!(&**other, Expr::If(_));
+            if self.is_else {
+                self.places.signs.insert(span_of(&**other), ("{", "}"));
+            }
             self.value(other);
             self.is_else = false;
         }
@@ -401,14 +437,14 @@ impl Reader {
     fn read_macro(&mut self, mac: &Macro, whole: Span, is_closed: bool) {
         let list = Punctuated::<Expr, Token![,]>::parse_terminated;
         if let Ok(values) = mac.parse_body_with(list) {
-            let shows = values.len() == 1 && SHOWS_CODE.contains(&last_name(&mac.path).as_str());
+            let shows = values.len() == 1 && SHOWS_CODE.contains(&name_of(&mac.path).as_str());
             let is_first = shows && !self.is_shown;
             if is_first {
                 self.places.asserts.push(whole);
                 self.is_shown = true;
             }
             if is_closed {
-                self.places.needs_sign.insert(whole, ";");
+                self.places.signs.insert(whole, ("", ";"));
             }
             values.iter().for_each(|value| self.visit_expr(value));
             if is_first {
@@ -431,7 +467,7 @@ impl Reader {
             input.parse::<Option<Token![,]>>()?;
             Ok([None, guard])
         });
-        let is_vec = last_name(&mac.path) == "vec";
+        let is_vec = name_of(&mac.path) == "vec";
         for value in others.into_iter().flatten().flatten() {
             if is_vec {
                 self.visit_expr(&value);
@@ -471,12 +507,32 @@ impl<'ast> Visit<'ast> for Reader {
     }
 
     fn visit_block(&mut self, it: &'ast Block) {
+        if let Some((_, before)) = it.stmts.split_last() {
+            for statement in before {
+                // Such as a `match`. Behind brackets the next one could be read as a part of it.
+                if let Stmt::Expr(value, None) = statement {
+                    self.places.signs.insert(span_of(value), ("", ";"));
+                }
+            }
+        }
         self.apart(|this| visit::visit_block(this, it));
     }
 
     fn visit_local(&mut self, it: &'ast Local) {
         if let Some(init) = &it.init {
+            let name = match &it.pat {
+                Pat::Type(typed) => &*typed.pat,
+                other => other,
+            };
+            let takes = matches!(name, Pat::Ident(name) if name.by_ref.is_none());
             match &*init.expr {
+                other if !takes && is_place(other) => self.apart(|this| {
+                    this.whole = Some(Whole {
+                        is_place: true,
+                        ..Whole::of(other)
+                    });
+                    this.visit_expr(other);
+                }),
                 // What is made behind this `&` stays for the rest of the block.
                 Expr::Reference(node)
                     if !is_constant(&init.expr) && base_of(&node.expr).is_none() =>
@@ -495,7 +551,12 @@ impl<'ast> Visit<'ast> for Reader {
         self.apart(|this| match it {
             Stmt::Macro(node) => {
                 let whole = span_of(&node.mac);
-                this.whole = Some(whole);
+                this.whole = Some(Whole {
+                    span: whole,
+                    with_head: None,
+                    is_place: false,
+                    has_closure: false,
+                });
                 let is_closed = node.semi_token.is_none()
                     && matches!(node.mac.delimiter, MacroDelimiter::Brace(_));
                 this.read_macro(&node.mac, whole, is_closed);
@@ -512,71 +573,74 @@ impl<'ast> Visit<'ast> for Reader {
             self.value(&node.guard);
         }
         if it.comma.is_none() && is_like_a_block(&it.body) {
-            self.places.needs_sign.insert(span_of(&*it.body), ",");
+            self.places.signs.insert(span_of(&*it.body), ("", ","));
         }
         self.value(&it.body);
     }
 
     fn visit_expr(&mut self, it: &'ast Expr) {
         let is_base = std::mem::take(&mut self.is_base);
-        if self.whole.is_none() {
-            self.whole = Some(span_of(it));
+        let calls = if is_base { self.calls } else { 0 };
+        // Nothing can be around a `let`, as in the guard of an arm.
+        if self.whole.is_none() && !has_let(it) {
+            self.whole = Some(Whole::of(it));
         }
+        let mut gives_a_part = false;
         let was_held = self.is_held;
         if !was_held {
             let before = self.places.held.len();
             self.held(it);
             self.is_held = self.places.held.len() > before;
         }
-        if !is_base && base_of(it).is_some() {
-            self.chain(it);
-        }
         match it {
-            Expr::Paren(node) => {
-                self.is_base = is_base;
-                self.visit_expr(&node.expr);
-            }
-            Expr::Group(node) => {
-                self.is_base = is_base;
-                self.visit_expr(&node.expr);
+            Expr::Paren(node) => gives_a_part = self.base(&node.expr, calls),
+            Expr::Group(node) => gives_a_part = self.base(&node.expr, calls),
+            Expr::Reference(node) => gives_a_part = self.base(&node.expr, calls),
+            Expr::Unary(node) if matches!(node.op, UnOp::Deref(_)) => {
+                gives_a_part = self.base(&node.expr, calls);
             }
             Expr::MethodCall(node) => {
-                self.is_base = true;
-                self.visit_expr(&node.receiver);
-                self.is_base = false;
+                let name = node.method.to_string();
+                gives_a_part = self.base(&node.receiver, calls + 1) && !gives_its_own(&name)
+                    || gives_a_part_of_a_temporary(&name, node);
                 node.args.iter().for_each(|value| self.visit_expr(value));
             }
             Expr::Index(node) => {
-                self.is_base = true;
-                self.visit_expr(&node.expr);
-                self.is_base = false;
+                gives_a_part = self.base(&node.expr, calls);
                 self.visit_expr(&node.index);
             }
-            Expr::Field(_) | Expr::Await(_) | Expr::Try(_) => {
-                self.is_base = true;
-                base_of(it).into_iter().for_each(|on| self.visit_expr(on));
-                self.is_base = false;
-            }
+            Expr::Field(ExprField { base, .. })
+            | Expr::Await(ExprAwait { base, .. })
+            | Expr::Try(ExprTry { expr: base, .. }) => gives_a_part = self.base(base, calls),
             Expr::Binary(node) if matches!(node.op, BinOp::And(_) | BinOp::Or(_)) => {
-                self.value(&node.left);
-                self.value(&node.right);
+                for side in [&node.left, &node.right] {
+                    if has_let(side) {
+                        self.visit_expr(side);
+                    } else {
+                        self.value(side);
+                    }
+                }
             }
             Expr::Assign(node) => {
                 self.visit_expr(&node.left);
                 self.value(&node.right);
             }
-            Expr::If(node) => self.r#if(node),
-            Expr::Let(node) => self.value(&node.expr),
+            Expr::If(node) => self.r#if(it, node),
+            Expr::Let(node) => self.visit_expr(&node.expr),
             Expr::Match(node) => {
-                self.value(&node.expr);
+                self.head(it, &node.expr);
                 self.apart(|this| node.arms.iter().for_each(|arm| this.visit_arm(arm)));
             }
             Expr::ForLoop(node) => {
-                self.value(&node.expr);
+                self.head(it, &node.expr);
                 self.visit_block(&node.body);
             }
             Expr::While(node) => {
-                self.value(&node.cond);
+                // Each round ends what is made in it.
+                self.apart(|this| {
+                    this.whole = Some(Whole::of(it));
+                    this.test(it, &node.cond);
+                });
                 self.visit_block(&node.body);
             }
             Expr::Closure(node) => self.value(&node.body),
@@ -587,5 +651,11 @@ impl<'ast> Visit<'ast> for Reader {
             _ => visit::visit_expr(self, it),
         }
         self.is_held = was_held;
+        // `find` changes nothing behind more calls than that.
+        if gives_a_part && calls <= MAX_OPERATORS && !matches!(it, Expr::Paren(_) | Expr::Group(_))
+        {
+            self.part(span_of(it));
+        }
+        self.gives_a_part = gives_a_part;
     }
 }

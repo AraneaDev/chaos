@@ -11,7 +11,7 @@ use chaos::find::{FindOptions, Found};
 use chaos::mutant::{Mutant, Mutator, Place, Span};
 use chaos::rust::cargo::{Edition, Toolchain};
 use chaos::rust::find::find_mutants;
-use chaos::rust::helper::{self, ACTIVE, ANOTHER_BUILD, REACH, TOKEN, reach_len};
+use chaos::rust::helper::{self, ACTIVE, ANOTHER_BUILD, REACH, TOKEN};
 use chaos::rust::instrument::{Instrumented, Without, instrument};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -299,7 +299,7 @@ fn at_once<T: Sync>(work: &[T], each: impl Fn(&T) + Sync) {
 
 fn reach_file(folder: &Path, name: &str, last: u32) -> PathBuf {
     let file = folder.join(name);
-    fs::write(&file, vec![0; reach_len(last) as usize]).unwrap();
+    helper::make_reach_file(&file, last).unwrap();
     file
 }
 
@@ -308,8 +308,9 @@ struct Change {
     mutant: Mutant,
 }
 
-/// Builds and compares every change of every snippet, and gives how many there were.
-fn compare(edition: Edition) -> usize {
+/// Builds and compares every change of every snippet, and gives how many there were and how many
+/// of them do something.
+fn compare(edition: Edition) -> (usize, usize) {
     let snippets = snippets();
     let base = TempDir::new().unwrap();
     let folder = |name: &str| {
@@ -474,6 +475,17 @@ fn compare(edition: Edition) -> usize {
             }
             let reached = fs::read(&reach).unwrap();
             assert_eq!(reached[ANOTHER_BUILD], 0);
+            let Ended::With(Some(_), text) = &by_hand else {
+                panic!(
+                    "{} does not end by itself: {by_hand:?}",
+                    snippets[index].name
+                );
+            };
+            assert!(
+                !text.is_empty() && reached.contains(&1),
+                "{}",
+                snippets[index].name
+            );
             (index, (by_hand, reached))
         })
         .collect();
@@ -508,11 +520,12 @@ fn compare(edition: Edition) -> usize {
             wrong.lock().unwrap().push(text);
         }
     });
+    let noticed = noticed.into_inner();
     println!(
         "{}: {} changes compared, {} that do something here, {} that do not compile by hand",
         name_of(edition),
         numbered.len(),
-        noticed.into_inner(),
+        noticed,
         not_by_hand.len(),
     );
     let mut wrong = wrong.into_inner().unwrap();
@@ -526,14 +539,15 @@ fn compare(edition: Edition) -> usize {
         wrong.len(),
         shown.join("\n\n")
     );
-    numbered.len()
+    (numbered.len(), noticed)
 }
 
 #[test]
 fn every_change_does_the_same_as_the_edit_by_hand() {
     for edition in [Edition::E2024, Edition::E2021, Edition::E2018] {
-        let count = compare(edition);
-        assert!(count > 1000, "{count}");
+        let (compared, noticed) = compare(edition);
+        // It was 2680 of which 2250 did something. Fewer says that something did not run.
+        assert!(compared > 2600 && noticed > 2200, "{compared}, {noticed}");
     }
 }
 
@@ -714,6 +728,20 @@ fn a_child_that_lost_it_says_so() {
     let (text, reached) = asks.run("asks", &["bare child"]);
     assert_eq!((text.as_str(), reached), ("false false\n", vec![0, 0, 0]));
     assert_eq!(asks.lost(), [0, 1, 1]);
+}
+
+/// The change would be on and nobody would know that it was reached.
+#[test]
+fn a_change_without_a_byte_stays_off_and_is_noticed() {
+    let asks = Asks::new();
+    let reach = reach_file(asks.folder.path(), "reach", 0);
+    let output = Command::new(asks.path("asks"))
+        .envs([(ACTIVE, "1"), (TOKEN, "7")])
+        .env(REACH, &reach)
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, b"false false\n");
+    assert_eq!(fs::read(reach).unwrap(), [1]);
 }
 
 #[test]

@@ -29,6 +29,7 @@ use super::parse::{STACK_BYTES, Token, TokenKind, place_of, read, span_of};
 use crate::find::{FindError, FindOptions, Found, LineStarts, line_starts, normalise, numbered};
 use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
+pub(super) use calls::{gives_a_part_of_a_temporary, holds_a_closure};
 use conditions::Role;
 use loops::Around;
 use std::borrow::Cow;
@@ -100,7 +101,7 @@ const BYTES: &str = "an empty text of bytes has another type";
 
 /// How many operators and calls around another one still let it have mutants. Each mutant
 /// holds the whole text of its operator, which adds up in a long chain.
-const MAX_OPERATORS: usize = 200;
+pub(super) const MAX_OPERATORS: usize = 200;
 
 /// A byte order mark is no part of the first line.
 const BOM: &str = "\u{feff}";
@@ -352,11 +353,11 @@ pub(super) fn splice(
 }
 
 /// The last name of a path, without the types behind it.
-fn name_of(path: &Path) -> String {
+pub(super) fn name_of(path: &Path) -> String {
     (path.segments.last()).map_or_else(String::new, |last| last.ident.to_string())
 }
 
-fn without_brackets(mut it: &Expr) -> &Expr {
+pub(super) fn without_brackets(mut it: &Expr) -> &Expr {
     loop {
         it = match it {
             Expr::Paren(node) => &node.expr,

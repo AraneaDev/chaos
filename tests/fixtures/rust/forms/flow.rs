@@ -95,3 +95,38 @@ fn f(a: Option<i32>, b: u8) -> i32 { let x = match a { Some(x) => x, None => ret
 fn main() { println!("{} {} {}", f(None, 1), f(Some(5), 3), f(Some(1), 4)); f(Some(1), 1); }
 //= bindings of an if let
 fn main() { let mut a = Some(3); if let Some(ref mut x) = a { *x += 1; } if let w @ Some(4) = a { println!("{:?}", w); } let v = [1, 2, 3]; if let [first, .., last] = v { println!("{}", first + last); } else { println!("no"); } if let (Some(x), 2 | 3) = (a, v.len()) { println!("{}", x); } let c = |o: Option<i32>| if let Some(x) = o { x + 1 } else { 0 }; println!("{} {}", c(a), c(None)); let t = a; let u = { if let Some(x) = t { x } else { 1 } }; println!("{}", u); }
+//= an if let that is not alone
+fn a(x: Option<bool>, z: bool) -> bool { z && if let Some(a) = x { a } else { false } }
+fn b(x: Option<bool>) -> i32 { if if let Some(a) = x { a } else { false } { 1 } else { 2 } }
+fn c(mut x: Option<i32>) -> i32 { let mut n = 0; while if let Some(a) = x { a > 1 } else { false } { x = x.map(|a| a - 1); n += 1; } n }
+fn d(x: Option<bool>, z: bool) -> i32 { if z && if let Some(a) = x { a } else { true } { 1 } else { 2 } }
+fn e(x: Option<i32>, y: Option<i32>) -> i32 { let r = if let Some(a) = x { a + 1 } else if let Some(b) = y { b } else { 3 } * 2; r }
+fn f(x: Option<i32>) -> i32 { if let Some(a) = if let Some(q) = x { Some(q + 1) } else { None } { a } else { 0 } }
+fn main() { println!("{} {} {}", a(Some(true), true), a(None, true), a(Some(true), false)); println!("{} {} {}", b(Some(true)), b(None), c(Some(4))); println!("{} {} {}", d(None, true), d(Some(false), true), d(None, false)); println!("{} {} {} {}", e(Some(1), None), e(None, Some(5)), f(Some(1)), f(None)); }
+//= what is made in a head stays until the end
+use std::cell::RefCell;
+type Cell = RefCell<Vec<i32>>;
+fn a(s: &Cell) -> i32 { match s.borrow().first() { Some(x) => *x, None => 0 } }
+fn b(s: &Cell) -> i32 { if let Some(x) = s.borrow().first() { *x } else { 0 } }
+fn c(s: &Cell) -> i32 { if let Some(x) = s.borrow().iter().max() { return *x; } 0 }
+fn d(s: String) -> usize { let mut n = 0; for l in s.to_lowercase().trim().lines() { n += l.len(); } n }
+fn e(p: &std::path::Path) -> usize { match p.to_string_lossy().trim() { "a" => 1, x => x.len() } }
+fn main() { let s = RefCell::new(vec![1, 2]); println!("{} {} {}", a(&s), b(&s), c(&s)); println!("{} {} {}", d(" A\nBc ".to_string()), e("a ".as_ref()), e(" bcd".as_ref())); let s = RefCell::new(vec![]); println!("{} {} {}", a(&s), b(&s), c(&s)); }
+//= heads with all kinds of code behind them
+use std::cell::RefCell;
+type Cell = RefCell<Vec<i32>>;
+struct D(&'static str); impl Drop for D { fn drop(&mut self) { println!("drop {}", self.0); } } impl D { fn all(&self) -> Vec<i32> { vec![1, 3, 2] } }
+fn a(s: &Cell, t: String) -> Option<String> { let mut n = 0; 'a: for i in 0..5 { match s.borrow().first() { Some(1) if i < 2 => continue, Some(2) => break 'a, Some(x) => { n += x; if n > 3 { break; } } None => { s.borrow().get(1)?; } } n += 1; } match s.borrow().last() { Some(3) => return Some(t), Some(_) => drop(t), None => return None } Some(n.to_string()) }
+fn b(s: &Cell) -> i32 { let mut n = 0; 'b: while let Some(x) = s.borrow().iter().max() { n += x; if n > 7 { break 'b; } } n }
+fn c(s: &Cell, k: bool) -> i32 { if k { 1 } else if let Some(x) = s.borrow().first() { *x + 5 } else if let Some(y) = Some(3) { y } else { 9 } }
+fn d(s: &Cell) -> i32 { let r = match s.borrow().first() { Some(x) => x + 1, None => 7 }.max(2); r * 2 }
+fn e(s: &Cell) -> bool { matches!(s.borrow().first(), Some(x) if *x > 1) }
+fn f(s: &Cell) -> i32 { match match s.borrow().first() { Some(x) => Some(*x + 1), None => None } { Some(y) => match s.borrow().last() { Some(z) => y * z, None => 1 }, None => 4 } }
+fn g() -> i32 { if let Some(x) = D("head").all().iter().max() { println!("in {}", x); *x } else { println!("else"); 0 } }
+fn h() -> i32 { let n = match D("whole").all().first() { Some(x) => { println!("arm"); *x } None => 2 }; println!("behind"); n }
+fn main() { for v in [vec![1, 3], vec![2, 4], vec![3], vec![]] { let s = RefCell::new(v); println!("{:?} {} {} {}", a(&s, "t".to_string()), c(&s, false), c(&s, true), d(&s)); println!("{} {}", e(&s), f(&s)); } println!("{}", b(&RefCell::new(vec![2, 3]))); println!("{} {}", g(), h()); }
+//= heads with a place
+struct S { n: i32, name: String }
+struct T(Vec<S>);
+impl T { fn all(&mut self) -> Vec<&mut S> { self.0.iter_mut().collect() } fn sorted(&self) -> Vec<S> { self.0.iter().map(|s| S { n: s.n, name: s.name.clone() }).collect() } }
+fn main() { let mut t = T(vec![S { n: 3, name: "c".to_string() }, S { n: 1, name: "aa".to_string() }]); match t.all().first_mut().unwrap().n { ref mut n => *n += 1 } match t.sorted().iter().max_by_key(|s| s.n).unwrap().name { ref name => println!("{}", name) } if let S { n, .. } = t.sorted().last().unwrap() { println!("{}", n); } let n = t.sorted().last().unwrap().n; println!("{} {}", n, t.0[0].n); let S { n: m, .. } = t.0.iter().max_by_key(|s| s.name.len()).unwrap(); println!("{}", m); }

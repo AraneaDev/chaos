@@ -332,20 +332,166 @@ fn a_part_of_what_goes_away_changes_with_all_around_it() {
 
 #[test]
 fn a_place_is_not_copied() {
-    let chain = "a.iter_mut().max().unwrap().b";
-    let other = "(a.iter_mut().min()).unwrap().b";
+    // `max` gives a part of what `a.b()` made, and its `d` is changed where it is.
+    let chain = "a.b().iter_mut().max().unwrap()";
+    let other = "(a.b().iter_mut().min()).unwrap()";
+    for around in ["g(&mut @.d)", "@.d = 1"] {
+        assert_eq!(
+            one(&format!("{};", around.replace('@', chain)), chain, other),
+            format!(
+                "(if on{{{}}}else {{{}}});",
+                around.replace('@', &format!("({other})")),
+                around.replace('@', chain)
+            )
+        );
+    }
+    for pattern in ["S { d }", "ref mut d"] {
+        let body = format!("let {pattern} = {chain}.d;");
+        assert_eq!(reason(&body, chain, other), WORKS_ON_COPY);
+    }
+    // Here the value itself is taken.
     assert_eq!(
-        one(&format!("g(&mut {chain});"), chain, other),
-        format!("(if on{{g(&mut ({other}))}}else {{g(&mut {chain})}});")
+        one(&format!("let d = {chain};"), chain, other),
+        format!("let d = (if on{{{other}}}else {{{chain}}});")
     );
+}
+
+/// What the head of a `match` makes goes away behind the whole of it.
+#[test]
+fn a_head_changes_with_all_behind_it() {
+    let (chain, other) = ("a().first()", "a().last()");
+    for (before, whole, behind) in [
+        ("x = ", "match @ { b => c }", ";"),
+        ("let x = ", "match @ { b => c }", ";"),
+        ("return ", "match @ { b => c }", ";"),
+        ("x = ", "match @.d { ref mut b => c }", ";"),
+        ("x = ", "match @ { b => c }.d(1..)", ";"),
+        ("match b { c => ", "match @ { b => c }", ", }"),
+    ] {
+        let (copy, whole) = (
+            whole.replace('@', &format!("({other})")),
+            whole.replace('@', chain),
+        );
+        assert_eq!(
+            one(&format!("{before}{whole}{behind}"), chain, other),
+            format!("{before}(if on{{({copy})}}else {{({whole})}}){behind}")
+        );
+    }
+    for (body, expected) in [
+        // Without a sign behind it, it would be called with what follows.
+        (
+            "for b in @ {} (c)()",
+            "(if on{(for b in (a().last()) {})}else {(for b in a().first() {})}); (c)()",
+        ),
+        (
+            "if b {} else if let c = @ {}",
+            "if b {} else {(if on{(if let c = (a().last()) {})}else {(if let c = a().first() {})})}",
+        ),
+        (
+            "d && if let c = @ { e } else { f }",
+            "d && (if on{(if let c = (a().last()) { e } else { f })}else {(if let c = a().first() { e } else { f })})",
+        ),
+        (
+            "'b: while let c = @ { break 'b; }",
+            "(if on{('b: while let c = (a().last()) { break 'b; })}else {('b: while let c = a().first() { break 'b; })})",
+        ),
+        // Each round of a loop and each test ends what is made in it.
+        ("if @ {}", "if (if on{a().last()}else {a().first()}) {}"),
+    ] {
+        assert_eq!(one(&body.replace('@', chain), chain, other), expected);
+    }
+    // What is there for good can change where it is.
     assert_eq!(
-        one(&format!("{chain} = 1;"), chain, other),
-        format!("(if on{{({other}) = 1}}else {{{chain} = 1}});")
+        one("match a.first() {}", "a.first()", "a.last()"),
+        "match (if on{a.last()}else {a.first()}) {}"
     );
-    assert_eq!(
-        reason(&format!("match {chain} {{ ref mut c => d }}"), chain, other),
-        WORKS_ON_COPY
-    );
+}
+
+#[test]
+fn a_head_with_too_much_behind_it_is_left_out() {
+    let rest = "d();".repeat(places::MAX_COPY / 4);
+    let source = |head: &str| format!("{head} {{ {rest} }}");
+    for head in [
+        "match a().first()",
+        "for b in a().first()",
+        "if let b = a().first()",
+    ] {
+        let mut body = source(head);
+        if head.starts_with("match") {
+            body = format!("{head} {{ b => {{ {rest} }} }}");
+        }
+        assert_eq!(reason(&body, "a().first()", "a().last()"), TOO_LONG_BEHIND);
+    }
+}
+
+#[test]
+fn heads_in_heads_do_not_multiply() {
+    let deep = |times: usize| {
+        let source = format!(
+            "fn f() {{ x = {}a().first(){}; }}",
+            "match ".repeat(times),
+            " { b => c().last() }".repeat(times)
+        );
+        all(&source, E2021).source.len()
+    };
+    assert!(deep(40) < 5 * deep(20), "{} {}", deep(40), deep(20));
+    let deep = |times: usize| {
+        let source = format!(
+            "fn f() {{ x = {}a{}; }}",
+            "match a().first() { b => ".repeat(times),
+            " }".repeat(times)
+        );
+        all(&source, E2021).source.len()
+    };
+    assert!(deep(40) < 5 * deep(20), "{} {}", deep(40), deep(20));
+}
+
+/// The compiler refuses more with a switch than by hand: a value that is gone at its end.
+#[test]
+fn what_only_a_switch_can_break_is_said_so() {
+    let source = "fn f() { let Some(b) = a().first() else { return }; c(1 + 2); }";
+    let found = found(source);
+    let without = Without {
+        mutants: found.mutants.iter().map(|m| m.id).collect(),
+        ..Without::default()
+    };
+    let made = instrument(source, &found, &without, 1, E2021);
+    for m in &found.mutants {
+        let reason = made
+            .left_out
+            .iter()
+            .find(|it| it.id == m.id)
+            .unwrap()
+            .reason;
+        let is_part = m.original == "a().first()";
+        assert_eq!(
+            reason,
+            if is_part {
+                NO_COMPILE_BEHIND
+            } else {
+                NO_COMPILE
+            }
+        );
+    }
+}
+
+/// Before edition 2024 an `if let` becomes a `match`, and other switches can go around the same.
+#[test]
+fn an_if_let_with_a_switch_around_it_is_written_inside_of_that() {
+    for source in [
+        "fn c(x: Option<bool>, z: bool) -> bool { z && if let Some(a) = x { a } else { false } }",
+        "fn c() { if if let a = b { c } else { false } {} }",
+        "fn c() { while if let a = b { c } else { false } {} }",
+        "fn c() { if z && if let a = b { c } else { false } {} }",
+        "fn c() { x = if let a = b().first() { c } else { d }; }",
+        "fn c() { if a {} else if let a = b().first() { c } else { d } }",
+        "fn c() { for a in b().first() {} for a in b().last() {} }",
+    ] {
+        for edition in [E2018, E2021, E2024] {
+            let made = all(source, edition);
+            assert_eq!(made.left_out, [], "{source}");
+        }
+    }
 }
 
 #[test]

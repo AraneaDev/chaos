@@ -20,7 +20,7 @@ use crate::find::Found;
 use crate::mutant::{Mutant, Mutator, Place, Span};
 use crate::stack::on_stack;
 use crate::switches::LeftOut;
-use places::{IfLet, Places};
+use places::{Around, IfLet, Places};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -73,9 +73,12 @@ const NO_THREAD: &str = "cannot start a thread with enough stack to read the fil
 const BREAKS_FILE: &str = "the file cannot be read with it";
 const NOT_FOUND: &str = "not in the source";
 const NO_COMPILE: &str = "the code does not compile with it";
+/// Then it can be the switch, at whose end something goes away.
+const NO_COMPILE_BEHIND: &str = "the code does not compile with it, or not with a switch for it";
 const KEEPS_CONST: &str = "a constant uses this function";
 const IN_ASSERT: &str = "a failed assert shows its code";
 const TOO_LARGE: &str = "in an assert with too much code in it";
+const TOO_LONG_BEHIND: &str = "in the head of something with too much code in it";
 const WORKS_ON_COPY: &str = "a switch would change a copy here";
 
 /// The most code of an `assert!` that is written once more for each change in it.
@@ -148,6 +151,8 @@ struct Edit {
     ids: Vec<u32>,
     /// The function that this is.
     function: Option<usize>,
+    /// It changes the words of what it is around, so all others around the same go around it.
+    is_innermost: bool,
 }
 
 impl Edit {
@@ -159,6 +164,7 @@ impl Edit {
             replaces: false,
             ids: Vec::new(),
             function: None,
+            is_innermost: false,
         }
     }
 
@@ -271,7 +277,12 @@ impl Writer<'_> {
             return Err(KEEPS_CONST);
         }
         if without.mutants.contains(&m.id) {
-            return Err(NO_COMPILE);
+            let is_part = self.places.can_lose_what_it_gives(m.span);
+            return Err(if is_part {
+                NO_COMPILE_BEHIND
+            } else {
+                NO_COMPILE
+            });
         }
         self.plan(m)
     }
@@ -297,7 +308,11 @@ impl Writer<'_> {
         let on = self.on(m.id);
         let edits = match m.place {
             Place::Expression => {
-                let around = self.places.around(m.span).ok_or(WORKS_ON_COPY)?;
+                let around = match self.places.around(m.span) {
+                    Around::At(around) => around,
+                    Around::TooLong => return Err(TOO_LONG_BEHIND),
+                    Around::Copy => return Err(WORKS_ON_COPY),
+                };
                 let code = if around == m.span {
                     m.code().to_string()
                 } else {
@@ -371,7 +386,10 @@ impl Writer<'_> {
             None => format!(" _ => {{}}}}{close}"),
         };
         let mut edits = vec![
-            Edit::around(whole, id, open.to_string(), rest),
+            Edit {
+                is_innermost: true,
+                ..Edit::around(whole, id, open.to_string(), rest)
+            },
             Edit::instead_of(parts.head, New::of(id, head)),
             Edit::at(
                 parts.block.start,
@@ -387,7 +405,8 @@ impl Writer<'_> {
     /// The switches of one expression, with the original last.
     fn switch(&self, span: Span, codes: Vec<(u32, String)>) -> Edit {
         let ids = codes.iter().map(|(id, _)| *id).collect();
-        let mut open = vec![New::plain("(")];
+        let (front, behind_all) = self.places.signs_around(span);
+        let mut open = vec![New::plain(&format!("{front}("))];
         for (id, code) in codes {
             let (before, behind) = in_a_block(&code);
             let text = format!("if {}{{{before}{code}{behind}}}", self.on(id));
@@ -396,7 +415,7 @@ impl Writer<'_> {
         }
         let (before, behind) = in_a_block(&self.source[span.start..span.end]);
         open.push(New::plain(&format!("{{{before}")));
-        let close = format!("{behind}}}){}", self.places.sign_behind(span));
+        let close = format!("{behind}}}){behind_all}");
         Edit {
             open,
             close: vec![New::plain(&close)],
@@ -489,7 +508,14 @@ fn write(source: &str, mut edits: Vec<Edit>, functions: usize) -> Written {
     // What goes in at one place stands in front of all that begins there.
     edits.sort_by_key(|edit| {
         let Span { start, end } = edit.span;
-        (start, end > start, Reverse(end), edit.function.is_none())
+        let is_function = edit.function.is_some();
+        (
+            start,
+            end > start,
+            Reverse(end),
+            !is_function,
+            edit.is_innermost,
+        )
     });
     let mut out = Output {
         source,
