@@ -65,10 +65,22 @@ enum Line {
 /// Something that cargo has built, now or before.
 #[derive(Debug, Deserialize)]
 pub(super) struct Artifact {
+    #[serde(default)]
+    package_id: String,
     target: ArtifactTarget,
     profile: ArtifactProfile,
     filenames: Vec<PathBuf>,
     executable: Option<PathBuf>,
+}
+
+/// Kinds of what runs during the build.
+const SCRIPT: &str = "custom-build";
+const MACRO: &str = "proc-macro";
+
+impl Artifact {
+    fn is(&self, kind: &str) -> bool {
+        self.target.kind == [kind]
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -311,21 +323,11 @@ impl<'a> Cargo<'a> {
 
     /// Which programs have the audited file in them, by the lists of files that the compiler writes.
     pub fn holds_file(&self, artifacts: &[Artifact]) -> Holds {
-        let file = real(&self.ctx.sandbox.path_of(self.ctx.file));
-        let top = self.ctx.sandbox.path_of(&self.ctx.workspace.root);
-        let has_it = |list: &Path| {
-            let text = fs::read_to_string(list).unwrap_or_default();
-            let mut named = listed(&text).into_iter();
-            named.any(|named| {
-                named.file_name() == file.file_name() && real(&top.join(named)) == file
-            })
-        };
-        let is_script = |artifact: &Artifact| artifact.target.kind == ["custom-build"];
-        let programs = artifacts.iter().filter(|artifact| !is_script(artifact));
+        let programs = artifacts.iter().filter(|artifact| !artifact.is(SCRIPT));
         let found = programs.filter_map(|artifact| {
             let files = artifact.filenames.iter().chain(&artifact.executable);
             let lists: BTreeSet<PathBuf> = files.filter_map(|built| list_of(built)).collect();
-            let is_in = lists.iter().any(|list| has_it(list));
+            let is_in = lists.iter().any(|list| self.names_file(list));
             is_in.then_some(if artifact.profile.test {
                 Holds::OnlyTests
             } else {
@@ -333,6 +335,32 @@ impl<'a> Cargo<'a> {
             })
         });
         found.max().unwrap_or(Holds::Nowhere)
+    }
+
+    /// Whether the compiler has read the audited file for what this list is of.
+    fn names_file(&self, list: &Path) -> bool {
+        let file = real(&self.ctx.sandbox.path_of(self.ctx.file));
+        let top = self.ctx.sandbox.path_of(&self.ctx.workspace.root);
+        let text = fs::read_to_string(list).unwrap_or_default();
+        let mut named = listed(&text).into_iter();
+        named.any(|named| named.file_name() == file.file_name() && real(&top.join(named)) == file)
+    }
+
+    /// Whether the audited file can run while cargo builds: in a macro or a build script, of this
+    /// package or of one that uses it.
+    pub fn runs_file(&self, artifacts: &[Artifact]) -> bool {
+        let runs = |artifact: &&Artifact| artifact.is(SCRIPT) || artifact.is(MACRO);
+        artifacts.iter().filter(runs).any(|artifact| {
+            // A script has another name than its list, in the same folder.
+            let folders = artifact.filenames.iter().filter_map(|built| built.parent());
+            let beside = folders.flat_map(entries);
+            let mut lists = (artifact.filenames.iter().filter_map(|built| list_of(built))).chain(
+                beside.filter(|file| artifact.is(SCRIPT) && file.extension() == Some("d".as_ref())),
+            );
+            let mut dependents = self.ctx.workspace.dependents.iter();
+            let package = package_of(&artifact.package_id);
+            dependents.any(|name| name == package) || lists.any(|list| self.names_file(&list))
+        })
     }
 
     /// Whether a name that the compiler gives is that of the audited file. A relative one counts
@@ -617,6 +645,15 @@ fn picking(targets: &[&Target]) -> Vec<OsString> {
         [Some(OsString::from(option)), name]
     });
     args.flatten().collect()
+}
+
+/// The name in `path+file:///folder/name#0.1.0`, or in `..#name@0.1.0` when the folder has another.
+fn package_of(id: &str) -> &str {
+    let (place, version) = id.rsplit_once('#').unwrap_or((id, ""));
+    match version.split_once('@') {
+        Some((name, _)) => name,
+        None => place.rsplit('/').next().unwrap_or(place),
+    }
 }
 
 /// The list of source files that the compiler has written for something that it built. Cargo puts

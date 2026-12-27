@@ -176,9 +176,12 @@ pub async fn build(ctx: &BuildContext<'_>) -> Result<Built, BuildError> {
             (search.rounds() > 0).then(|| round_began.elapsed()),
         );
         let faults = (!round.is_built).then(|| faults(&cargo, &round));
+        if round.is_built && cargo.runs_file(&round.artifacts) {
+            search.make_no_edits();
+        }
         match search.after(faults.as_ref(), &written, has_time) {
             Next::Build => written = write(ctx, &input, &search.without()).await?,
-            Next::Edit => written = edit(ctx, &input, search.unsure()).await?,
+            Next::Edit => written = edit(ctx, &input, search.edits()).await?,
             Next::Done => break round,
             Next::Unexplained => {
                 let text = text_of(&faults.unwrap_or_default(), &round);
@@ -239,6 +242,7 @@ async fn new_search(
         Known {
             names: ConstNames::of(source),
             replaceable: edits::replaceable(mutants),
+            leaking: proof::leaking(source, mutants),
             closed: proof::closed(source, mutants),
         }
     };
@@ -319,11 +323,11 @@ async fn write(
 async fn edit(
     ctx: &BuildContext<'_>,
     input: &Arc<(String, Found)>,
-    unsure: &BTreeSet<u32>,
+    changes: BTreeSet<u32>,
 ) -> Result<Instrumented, BuildError> {
-    let (input, unsure) = (Arc::clone(input), unsure.clone());
+    let input = Arc::clone(input);
     let (token, edition) = (ctx.token, ctx.workspace.edition);
-    let editing = move || edits::make(&input.0, &input.1, &unsure, token, edition);
+    let editing = move || edits::make(&input.0, &input.1, &changes, token, edition);
     let made = tokio::task::spawn_blocking(editing).await;
     made.map_err(|error| cannot_prepare(io::Error::other(error)))
 }

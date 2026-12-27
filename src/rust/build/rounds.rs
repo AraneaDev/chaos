@@ -8,7 +8,7 @@
 //! error with others in can come from them, also when it does not name them. When the error can be of
 //! the switch, the edit is made without one at the end. See `edits`.
 
-use super::edits::{failed, is_of_new_code};
+use super::edits::{Edits, is_of_new_code};
 use super::errors::{Blame, Fault, blame, function_of, holds};
 use super::names::{ConstNames, Needed};
 use super::proof::proven;
@@ -27,7 +27,7 @@ const EXACT_ROUNDS: usize = 5;
 pub(super) enum Next {
     /// Once more, with what `without` gives now.
     Build,
-    /// The source without a switch, with edits of those that `unsure` gives.
+    /// The source without a switch, with what `edits` gives.
     Edit,
     /// The last build is the one to use.
     Done,
@@ -66,6 +66,8 @@ pub(super) struct Known {
     pub names: ConstNames,
     /// Those of `edits::replaceable`.
     pub replaceable: BTreeSet<u32>,
+    /// Those of `proof::leaking`.
+    pub leaking: BTreeSet<u32>,
     /// Those of `proof::closed`.
     pub closed: BTreeSet<u32>,
 }
@@ -92,8 +94,7 @@ pub(super) struct Search {
     one_by_one: bool,
     splits: usize,
     reasons: BTreeMap<u32, &'static str>,
-    /// The switch does not compile, and nothing is known of the edit.
-    unsure: BTreeSet<u32>,
+    edits: Edits,
     /// What the last build that worked was without.
     worked: Option<Without>,
 }
@@ -178,7 +179,7 @@ impl Search {
             one_by_one: false,
             splits: 0,
             reasons: BTreeMap::new(),
-            unsure: BTreeSet::new(),
+            edits: Edits::default(),
             worked: None,
         }
     }
@@ -187,8 +188,14 @@ impl Search {
         self.rounds
     }
 
-    pub fn unsure(&self) -> &BTreeSet<u32> {
-        &self.unsure
+    pub fn edits(&self) -> BTreeSet<u32> {
+        self.edits.next(&self.known.leaking)
+    }
+
+    /// For a file that runs during the build.
+    pub fn make_no_edits(&mut self) {
+        self.known.replaceable.clear();
+        self.edits.clear();
     }
 
     /// `None` for one that `instrument` has a reason for, or that can stay.
@@ -258,7 +265,10 @@ impl Search {
             (Stage::Suspecting | Stage::Empty, None) => self.begin_to_try(),
             (Stage::Trying, None) => self.has_built(),
             (Stage::Trying, Some(faults)) => self.has_failed(faults, written),
-            (Stage::Editing, _) => self.has_edited(faults, written),
+            (Stage::Editing, _) => {
+                let failed = self.edits.after(faults, written).into_iter();
+                (self.reasons).extend(failed.map(|id| (id, DOES_NOT_COMPILE)));
+            }
             (Stage::Closing, Some(_)) => {
                 self.stage = Stage::GoingBack;
                 for id in self.without().mutants {
@@ -274,7 +284,7 @@ impl Search {
             if self.put_back() {
                 return Next::Build;
             }
-            if !self.unsure.is_empty() {
+            if !self.edits().is_empty() {
                 self.stage = Stage::Editing;
                 return Next::Edit;
             }
@@ -575,7 +585,7 @@ impl Search {
                 DOES_NOT_COMPILE
             } else {
                 if self.known.replaceable.contains(&id) {
-                    self.unsure.insert(id);
+                    self.edits.add(id);
                 }
                 NO_SWITCH_HERE
             };
@@ -609,22 +619,6 @@ impl Search {
         } else {
             self.splits += 1;
             group.waiting.extend(Part::of(tried).halves(self.splits));
-        }
-    }
-
-    /// An error in one function can hide those of another, so the others are made once more.
-    fn has_edited(&mut self, faults: Option<&BTreeSet<Fault>>, made: &Instrumented) {
-        let Some(faults) = faults else {
-            self.unsure.retain(|id| !made.switched.contains(id));
-            return;
-        };
-        let failed = failed(faults, made);
-        if failed.is_empty() {
-            self.unsure.clear();
-        }
-        for id in failed {
-            self.unsure.remove(&id);
-            self.reasons.insert(id, DOES_NOT_COMPILE);
         }
     }
 

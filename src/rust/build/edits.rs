@@ -17,8 +17,9 @@
 //!
 //! None of these says whether the edit compiles. For `let sum = a - b;` that follows from what is
 //! done with `sum`. So the edit is made and compiled, for one change of each function at a time.
+//! Nothing can turn an edit off, so none is made in what runs during a build, such as a macro.
 
-use super::errors::{Fault, function_around, holds};
+use super::errors::{Fault, function_around};
 use crate::find::Found;
 use crate::mutant::{Mutant, Place};
 use crate::rust::cargo::Edition;
@@ -121,21 +122,80 @@ pub(super) fn make(
     made
 }
 
-/// The edits that these errors are of. An error names only the function that it is in at its main
-/// place, and there is one edit in each.
-pub(super) fn failed(faults: &BTreeSet<Fault>, made: &Instrumented) -> BTreeSet<u32> {
-    let places = faults.iter().flat_map(|fault| &fault.main);
-    let failed = places.filter_map(|place| {
-        let own = made.pieces.iter().find(|piece| holds(&piece.at, place));
-        let function = || {
-            function_around(&made.functions, place)?
-                .mutants
-                .first()
-                .copied()
+/// The changes whose switch does not compile, and whose edit was not made yet.
+///
+/// An edit can give an error in another function, such as when what is behind an `impl` can no longer
+/// go to another thread. One that can do so is made alone, since others can also hide that error.
+/// The other edits go together. Then an error is only believed in the new code of an edit. For any
+/// other error the edit that is nearest to it is made alone.
+#[derive(Debug, Default)]
+pub(super) struct Edits {
+    unsure: BTreeSet<u32>,
+    alone: Option<u32>,
+}
+
+impl Edits {
+    pub fn add(&mut self, id: u32) {
+        self.unsure.insert(id);
+    }
+
+    pub fn clear(&mut self) {
+        *self = Edits::default();
+    }
+
+    /// What to make now, for `make`, which can leave some for later. `leaking` are those of
+    /// `proof::leaking`.
+    pub fn next(&self, leaking: &BTreeSet<u32>) -> BTreeSet<u32> {
+        if let Some(id) = self.alone {
+            return [id].into();
+        }
+        let together: BTreeSet<u32> = self.unsure.difference(leaking).copied().collect();
+        if together.is_empty() {
+            self.unsure.first().copied().into_iter().collect()
+        } else {
+            together
+        }
+    }
+
+    /// After the build of `made`, `None` when it worked. Gives the changes that do not compile.
+    pub fn after(
+        &mut self,
+        faults: Option<&BTreeSet<Fault>>,
+        made: &Instrumented,
+    ) -> BTreeSet<u32> {
+        self.alone = None;
+        let tried = &made.switched;
+        let Some(faults) = faults else {
+            self.unsure.retain(|id| !tried.contains(id));
+            return BTreeSet::new();
         };
-        own.map(|piece| piece.id).or_else(function)
-    });
-    failed.collect()
+        // The linker and cargo itself can fail too, without a code or a place.
+        let faults = || {
+            let is_of_code = |fault: &&Fault| !fault.code.is_empty() || !fault.main.is_empty();
+            faults.iter().filter(is_of_code)
+        };
+        if faults().next().is_none() {
+            self.clear();
+            return BTreeSet::new();
+        }
+        let failed: BTreeSet<u32> = if let [id] = tried[..] {
+            // Wherever the error is: nothing else has changed.
+            [id].into()
+        } else {
+            let in_new_code = |id: &&u32| faults().any(|f| f.has_main_in(**id, &made.pieces));
+            tried.iter().filter(in_new_code).copied().collect()
+        };
+        if failed.is_empty() {
+            let mut places = faults().flat_map(|fault| &fault.main);
+            let near = places.find_map(|place| {
+                let function = function_around(&made.functions, place)?;
+                function.mutants.first().copied()
+            });
+            self.alone = near.or_else(|| tried.first().copied());
+        }
+        self.unsure.retain(|id| !failed.contains(id));
+        failed
+    }
 }
 
 #[cfg(test)]
@@ -191,17 +251,60 @@ const fn last(c: u8) -> u8 { c * 7 }";
         switched.sort_unstable();
         assert_eq!(switched, expected);
         assert!(!made.source.contains("chaos_rt"));
-        let fault_at = |text: &str| {
+        let edits = || Edits {
+            unsure: made.switched.iter().copied().collect(),
+            alone: None,
+        };
+        let after = |made: &Instrumented, code: &str, text: &str| {
             let at = made.source.find(text).unwrap();
             let fault = Fault {
+                code: code.to_string(),
                 main: vec![(at, at + text.len())],
                 ..Fault::default()
             };
-            failed(&[fault].into(), &made)
+            let mut edits = edits();
+            let failed = edits.after(Some(&[fault].into()), made);
+            (failed, edits.next(&BTreeSet::new()))
         };
-        assert_eq!(fault_at("fn inner(b: u8)"), [inner[0]].into());
-        assert_eq!(fault_at("(a: u8)"), [outer[0]].into());
-        assert_eq!(fault_at("c: u8"), [last[0]].into());
+        let rest = |id: u32| -> BTreeSet<u32> {
+            made.switched
+                .iter()
+                .copied()
+                .filter(|it| *it != id)
+                .collect()
+        };
+        // In the new code it is sure, and elsewhere in the function that one is tried alone.
+        let changed = found.mutants.iter().find(|m| m.id == outer[0]).unwrap();
+        let new_code = format!("({})", changed.code());
+        assert_eq!(
+            after(&made, "E0308", &new_code),
+            ([outer[0]].into(), rest(outer[0]))
+        );
+        for (text, id) in [
+            ("fn inner(b: u8)", inner[0]),
+            ("(a: u8)", outer[0]),
+            ("c: u8", last[0]),
+        ] {
+            assert_eq!(
+                after(&made, "E0308", text),
+                ([].into(), [id].into()),
+                "{text}"
+            );
+        }
+        // Alone it is the reason of every error.
+        let alone = make(source, &found, &[last[0]].into(), 1, Edition::E2021);
+        assert_eq!(
+            after(&alone, "E0277", "(a: u8)"),
+            ([last[0]].into(), rest(last[0]))
+        );
+        let mut edits = edits();
+        assert_eq!(edits.next(&[outer[0]].into()), rest(outer[0]));
+        // Without a place in the code it says nothing.
+        assert_eq!(
+            edits.after(Some(&[Fault::default()].into()), &alone),
+            BTreeSet::new()
+        );
+        assert_eq!(edits.next(&BTreeSet::new()), BTreeSet::new());
         // A body with an edit of its own in it has to wait for that one.
         let bodies = replaceable(&found.mutants);
         let made = make(source, &found, &bodies, 1, Edition::E2021);

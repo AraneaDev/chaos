@@ -611,3 +611,104 @@ fn t() { assert_eq!((f(1), f(2)), (0, 2)); }
     let out = built_with(source, &[change]).await;
     assert_eq!(out.reason(change.0, change.1), Some(DOES_NOT_COMPILE));
 }
+
+/// Whether what a function gives can go to another thread is seen where it is used, and follows from
+/// the body when there is an `impl` in the output or the function is `async`.
+#[tokio::test]
+async fn an_error_in_another_function_is_of_the_hidden_type() {
+    let source = "use std::fmt::Display;
+use std::ops::{Add, Sub};
+use std::rc::Rc;
+#[derive(Clone, Copy)]
+pub struct M(pub i32);
+impl Add for M { type Output = i32; fn add(self, o: M) -> i32 { self.0 + o.0 } }
+impl Sub for M { type Output = Rc<i32>; fn sub(self, o: M) -> Rc<i32> { Rc::new(self.0 - o.0) } }
+pub fn made(a: M, b: M) -> impl Display { a + b }
+pub fn on_a_thread(c: M, d: M) -> String {
+    let made = made(c, d);
+    let text = std::thread::spawn(move || made.to_string()).join().unwrap();
+    let sum = c + d;
+    text + &sum.to_string()
+}
+async fn wait() {}
+pub async fn later(e: M, f: M) -> String {
+    let sum = e + f;
+    wait().await;
+    sum.to_string()
+}
+fn is_sent<T: Send>(_: T) {}
+pub fn send(g: M, h: M) -> String {
+    is_sent(later(g, h));
+    let sum = g + h;
+    sum.to_string()
+}
+#[test]
+fn t() { assert_eq!((on_a_thread(M(1), M(2)), send(M(1), M(2))), (\"33\".to_string(), \"3\".to_string())); }
+";
+    let changes = [
+        ("a + b", "a - b"),
+        ("c + d", "c - d"),
+        ("e + f", "e - f"),
+        ("g + h", "g - h"),
+    ];
+    let out = built_with(source, &changes).await;
+    let reasons = changes.map(|(original, new)| out.reason(original, new));
+    let (bad, fine) = (Some(DOES_NOT_COMPILE), Some(NO_SWITCH_HERE));
+    assert_eq!(reasons, [bad, fine, bad, fine]);
+}
+
+/// Without a switch nothing can turn off what never ends, so no edit is made in what runs during the
+/// build. This one fails by hand, which is not found out then.
+async fn is_not_edited(files: &[(&str, &str)], more: &str) {
+    let mut source = format!(
+        "{more}
+{TWO_TYPES}pub(crate) fn sum(a: N, b: N) -> i32 {{ let sum = a + b; sum }}
+#[test]
+fn t() {{ assert_eq!(sum(N(1), N(2)), 3); assert_eq!(show(1), \"1\"); }}
+"
+    );
+    if files[0].1.contains("proc-macro") {
+        // Such a library gives nothing but macros.
+        source = source.replace("pub ", "");
+    }
+    let mut all = vec![("src/lib.rs", source.as_str())];
+    all.extend(files);
+    let out = built_in(&Repo::new(&all), &[("a + b", "a - b")]).await;
+    assert_eq!(out.reason("a + b", "a - b"), Some(NO_SWITCH_HERE));
+}
+
+#[tokio::test]
+async fn no_edit_is_made_in_a_macro() {
+    let manifest = manifest("a", "[lib]\nproc-macro = true\n");
+    is_not_edited(&[("Cargo.toml", &manifest)], "").await;
+}
+
+#[tokio::test]
+async fn no_edit_is_made_in_a_file_of_a_build_script() {
+    let script = "#[path = \"src/lib.rs\"] mod lib;
+fn main() { assert_eq!(lib::sum(lib::N(1), lib::N(2)), 3); }
+";
+    let files = [("Cargo.toml", &*manifest("a", "")), ("build.rs", script)];
+    is_not_edited(&files, "").await;
+}
+
+/// The tests use a macro that is made with the library.
+#[tokio::test]
+async fn no_edit_is_made_in_what_a_macro_uses() {
+    let more = "[dev-dependencies]\nm = { path = \"m\" }\n[workspace]\nmembers = [\"m\"]\n";
+    let own = "[lib]\nproc-macro = true\n[dependencies]\na = { path = \"..\" }\n";
+    let with_macro = "#[proc_macro]
+pub fn three(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    a::three().to_string().parse().unwrap()
+}
+";
+    let files = [
+        ("Cargo.toml", &*manifest("a", more)),
+        ("m/Cargo.toml", &*manifest("m", own)),
+        ("m/src/lib.rs", with_macro),
+    ];
+    let more = "pub fn three() -> i32 { sum(N(1), N(2)) }
+#[test]
+fn m() { assert_eq!(m::three!(), 3); }";
+    is_not_edited(&files, more).await;
+}

@@ -62,14 +62,7 @@ const BOUNDS: [&str; 3] = [": Default`", ": From<", "cannot be built from"];
 
 /// The changes whose own type error is a proof.
 pub(super) fn closed(source: &str, mutants: &[Mutant]) -> BTreeSet<u32> {
-    let bodies = on_stack(STACK_BYTES, || {
-        let mut reader = Reader::default();
-        if let Ok(parsed) = read(source) {
-            reader.visit_file(&parsed.file);
-        }
-        reader.bodies
-    });
-    let bodies = bodies.unwrap_or_default();
+    let bodies = reader_of(source).bodies;
     let closed = mutants.iter().filter(|m| {
         let names = bodies.get(&(m.span.start, m.span.end));
         let code = m.code().parse::<TokenStream>();
@@ -105,10 +98,37 @@ fn needs_nothing(code: TokenStream, names: &BTreeSet<String>) -> bool {
     })
 }
 
-/// By the place of the body, with its brackets: the names of the parameters.
+/// The changes whose types can be seen in another function: behind an `impl` in the output, in what
+/// an `async fn` waits with, or in a constant. An unknown attribute can make any of these.
+pub(super) fn leaking(source: &str, mutants: &[Mutant]) -> BTreeSet<u32> {
+    let reader = reader_of(source);
+    let leaking = mutants.iter().filter(|m| {
+        let around = (reader.leaks.iter())
+            .filter(|((start, end), _)| *start <= m.span.start && m.span.end <= *end);
+        let body = around.min_by_key(|((start, end), _)| end - start);
+        body.is_none_or(|(_, leaks)| *leaks)
+    });
+    leaking.map(|m| m.id).collect()
+}
+
+fn reader_of(source: &str) -> Reader {
+    let reader = on_stack(STACK_BYTES, || {
+        let mut reader = Reader::default();
+        if let Ok(parsed) = read(source) {
+            reader.visit_file(&parsed.file);
+        }
+        reader
+    });
+    reader.unwrap_or_default()
+}
+
+/// By the place of the body, with its brackets.
 #[derive(Default)]
 struct Reader {
+    /// The names of the parameters, of those that `closed` can say something of.
     bodies: BTreeMap<(usize, usize), BTreeSet<String>>,
+    /// Of every function, as `leaking` means it.
+    leaks: BTreeMap<(usize, usize), bool>,
     /// In something that an attribute can write anew.
     is_unknown: bool,
 }
@@ -125,7 +145,12 @@ impl Reader {
 
     fn note(&mut self, signature: &Signature, body: &Block) {
         let output = signature.output.to_token_stream();
-        if self.is_unknown || signature.asyncness.is_some() || !is_plain_type(output) {
+        let place = place_of(body.brace_token.span.join());
+        let place = (place.start, place.end);
+        let is_hidden = self.is_unknown || signature.asyncness.is_some() || !is_plain_type(output);
+        let leaks = is_hidden || signature.constness.is_some();
+        self.leaks.insert(place, leaks);
+        if is_hidden {
             return;
         }
         let mut names = Names::default();
@@ -134,8 +159,7 @@ impl Reader {
                 names.visit_pat(&input.pat);
             }
         }
-        let place = place_of(body.brace_token.span.join());
-        self.bodies.insert((place.start, place.end), names.0);
+        self.bodies.insert(place, names.0);
     }
 }
 
