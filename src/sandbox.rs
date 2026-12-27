@@ -118,12 +118,19 @@ impl CopyStates {
         self.with(States::put_back_loaded)
     }
 
-    fn with(
+    /// The first place where the copy is no longer as `put_back_loaded` makes it, relative to the
+    /// copy. Also something that was only there for a moment, since that changes the date of its
+    /// folder. Changes nothing.
+    pub fn changed(&self) -> Result<Option<PathBuf>, PutBackError> {
+        self.with(States::changed)
+    }
+
+    fn with<T: Default>(
         &self,
-        change: impl FnOnce(&mut States) -> Result<(), PutBackError>,
-    ) -> Result<(), PutBackError> {
+        work: impl FnOnce(&mut States) -> Result<T, PutBackError>,
+    ) -> Result<T, PutBackError> {
         // Without states the sandbox is being deleted, and nobody waits for the answer.
-        self.lock().as_mut().map_or(Ok(()), change)
+        self.lock().as_mut().map_or(Ok(T::default()), work)
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<States>> {

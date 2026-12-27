@@ -296,6 +296,34 @@ fn change_right_after_the_state_was_noted_shows() {
     }
 }
 
+/// Asking changes nothing, also for a folder that keeps its owner out.
+#[test]
+fn what_is_no_longer_as_it_was_is_named() {
+    let world = World::new();
+    let states = world.states();
+    let changed = || states.changed().unwrap();
+    assert_eq!(changed(), None);
+    chmod(&world.copy("pkg/deep"), 0o000);
+    states.note_loaded().unwrap();
+    for _ in 0..2 {
+        assert_eq!(changed(), None);
+    }
+    let place = |path: &str| Some(PathBuf::from(path));
+    fs::write(world.copy("data/one.txt"), "one").unwrap();
+    assert_eq!(changed(), place("data/one.txt"), "also with the same text");
+    states.put_back_loaded().unwrap();
+    assert_eq!(changed(), None);
+    // It was there for a moment, and tests side by side can both want it.
+    fs::write(world.copy("data/new"), "").unwrap();
+    fs::remove_file(world.copy("data/new")).unwrap();
+    assert_eq!(changed(), place("data"));
+    states.put_back_loaded().unwrap();
+    fs::remove_file(world.copy("pkg/a.py")).unwrap();
+    assert_eq!(changed(), place("pkg"));
+    states.put_back_loaded().unwrap();
+    assert_eq!(changed(), None);
+}
+
 #[test]
 fn file_stays_the_same_file_for_who_has_it_open() {
     let world = World::new();

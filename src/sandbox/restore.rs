@@ -236,6 +236,25 @@ impl States {
         result
     }
 
+    /// The first entry that is not as in the state that `put_back_loaded` goes back to.
+    pub(super) fn changed(&mut self) -> Result<Option<PathBuf>, PutBackError> {
+        let top = self.top()?;
+        let path = self.copy();
+        let state = self.loaded.as_mut().unwrap_or(&mut self.copied);
+        let mut compare = Compare {
+            clock: &self.clock,
+            place: PathBuf::new(),
+        };
+        let is_changed = compare.entry(&top, &self.name, state);
+        let is_changed = is_changed.map_err(|source| PutBackError::Failed {
+            path: path.join(&compare.place),
+            source,
+        })?;
+        let place = compare.place;
+        self.settle()?;
+        Ok(is_changed.then_some(place))
+    }
+
     fn put_back(&self, state: &mut Node) -> Result<(), PutBackError> {
         let top = self.top()?;
         let mut work = PutBack {
@@ -547,6 +566,44 @@ fn copy_contents(input: &mut fs::File, output: &mut fs::File) -> io::Result<()> 
         io::copy(input, output)?;
     }
     Ok(())
+}
+
+/// Looks for the first entry that is not as a state says.
+struct Compare<'a> {
+    clock: &'a Clock,
+    /// The entry it is at, below the copy.
+    place: PathBuf,
+}
+
+impl Compare<'_> {
+    fn entry(&mut self, parent: &Folder, name: &CStr, node: &mut Node) -> io::Result<bool> {
+        let now = parent.stamp_of(name)?;
+        let same_kind = |now: Stamp| now.same_entry(&node.stamp) && now.mode == node.stamp.mode;
+        if matches!(node.holds, Holds::Other) {
+            // Use changes the times of these, which says nothing.
+            return Ok(!now.is_some_and(same_kind));
+        }
+        if now != Some(node.stamp) {
+            return Ok(true);
+        }
+        let Holds::Folder(children) = &mut node.holds else {
+            return Ok(false);
+        };
+        let folder = parent.open(name)?;
+        for (child, node) in children {
+            self.place.push(OsStr::from_bytes(child.to_bytes()));
+            if self.entry(&folder, child, node)? {
+                return Ok(true);
+            }
+            self.place.pop();
+        }
+        // One that keeps its owner out had to be opened up.
+        if folder.touched.get() {
+            node.stamp = folder.finish(&node.stamp)?;
+            self.clock.note(&node.stamp);
+        }
+        Ok(false)
+    }
 }
 
 /// Makes the copy what a state says, and updates the stamps in it.
