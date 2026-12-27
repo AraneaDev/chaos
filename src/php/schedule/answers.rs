@@ -54,6 +54,8 @@ pub struct Sum {
     pub no_answer: Option<NoAnswer>,
     /// Other lanes were busy at the same time.
     pub others_ran: bool,
+    /// A test failed without the mutant while other lanes were busy.
+    pub fails_beside: bool,
 }
 
 impl<'a, P: Fn(Progress)> Round<'a, P> {

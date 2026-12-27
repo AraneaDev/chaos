@@ -2077,6 +2077,79 @@ async fn two_workers_give_the_same_outcomes() {
     assert_eq!(two.one_worker_reason, None);
 }
 
+/// Some functions and a test that calls them all. When one of them is wrong it needs a folder that
+/// only one test can have, and keeps it until another one wanted it too, or for half a second. So
+/// beside another worker it always fails, and alone it passes. It asserts nothing about them, but
+/// for what is in `asserts`.
+async fn disturbs_itself(asserts: &str) -> World {
+    let functions = (0..8).map(|n| {
+        format!("    public static function f{n}(int $a, int $b): int {{ return $a + $b; }}\n")
+    });
+    let functions: String = functions.collect();
+    let price = format!("<?php\nnamespace App;\nfinal class Price\n{{\n{functions}}}\n");
+    let body = format!(
+        "public function testShares(): void {{
+        $seen = array_map(fn ($n) => Price::{{\"f$n\"}}(3, 2), range(0, 7));
+        if ($seen !== array_fill(0, 8, 5)) {{
+            if (!@mkdir('OUTSIDE/taken')) {{
+                touch('OUTSIDE/wanted');
+                self::fail('taken');
+            }}
+            for ($i = 0; $i < 50 && !file_exists('OUTSIDE/wanted'); $i++) {{
+                usleep(10000);
+                clearstatcache();
+            }}
+            usleep(300000);
+            rmdir('OUTSIDE/taken');
+        }}
+        {asserts}
+        self::assertTrue(true);
+    }}"
+    );
+    let mut world = World::with(&body, &[("src/Price.php", &price)]).await;
+    world.settings.workers = Some(3);
+    world
+}
+
+#[tokio::test]
+async fn a_test_that_disturbs_itself_kills_nothing() {
+    let mut world = disturbs_itself("").await;
+    let results = world.audit().await;
+    assert_eq!((results.workers, results.one_worker_reason), (3, None));
+    let letters: BTreeSet<char> = results.outcomes.values().map(letter).collect();
+    assert_eq!(letters, BTreeSet::from(['S']), "{results:#?}");
+    assert!(
+        results.unreliable_tests.is_empty() && !results.partial,
+        "{results:#?}"
+    );
+    // Each says so once, and then one worker does the rest.
+    let disturbed = &results.disturbed;
+    assert_eq!(
+        disturbed.tests,
+        BTreeSet::from(["Tests\\ATest::testShares".to_string()])
+    );
+    assert!(
+        disturbed.changes >= 3 && disturbed.one_worker_after,
+        "{disturbed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_true_kill_by_a_test_that_disturbs_itself_stays() {
+    let asserts = "self::assertSame([5, 5, 5, 5], array_slice($seen, 4));";
+    let mut world = disturbs_itself(asserts).await;
+    let results = world.audit().await;
+    assert_eq!(results.workers, 3);
+    for line in 5..=12 {
+        let expected = if line < 9 { "S" } else { "K" };
+        assert_eq!(
+            world.letters(&results, line),
+            expected,
+            "{line} {results:#?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn tests_that_share_something_get_one_worker() {
     let body = "

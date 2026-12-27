@@ -1,0 +1,126 @@
+//! Testing mutants again with nothing beside them, when other lanes can be why a test failed.
+
+use super::known::{Said, Tests};
+use super::lane::Lane;
+use super::{Beside, Round, Task, Tested, Without, noticed};
+use crate::mutant::Outcome;
+use crate::schedule::bounds::Halt;
+use crate::schedule::{Failure, Progress, reason};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+/// A mutant of which the result can be the work of another lane.
+pub struct Doubted {
+    pub task: Task,
+    /// The outcome when it was noticed, with what did so and how long that took.
+    pub kill: Option<(Outcome, Tests, Duration)>,
+}
+
+impl<'a, P: Fn(Progress)> Round<'a, P> {
+    /// Tests these while nothing else runs.
+    pub(super) async fn test_doubted(
+        &self,
+        lane: &mut Lane<'a>,
+        mut doubted: Vec<Doubted>,
+    ) -> Result<(), Failure> {
+        doubted.sort_by_key(|doubted| doubted.task.id);
+        for Doubted { task, kill } in doubted {
+            let name = self.failed_beside.lock().unwrap().remove(&task.id);
+            if let Some((_, by, took)) = &kill {
+                {
+                    let mut kept_free = self.kept_free.lock().unwrap();
+                    *kept_free = kept_free.saturating_sub(*took);
+                }
+                self.keep_time_for(lane, by);
+                match self.notices_alone(lane, &task, by).await {
+                    Ok(Some(outcome)) => {
+                        self.set(task.id, outcome);
+                        self.kills.lock().unwrap().push((by.clone(), task));
+                        continue;
+                    }
+                    // `outcome_alone` says what is missing.
+                    Ok(None) | Err(Halt::Memory | Halt::Deadline) => {}
+                    Err(Halt::Failed(failure)) => return Err(failure),
+                }
+            }
+            let outcome = self.outcome_alone(lane, &task).await?;
+            // One that needs the tests before it notices the mutant again, and one that fails
+            // alone in any case is not disturbed either. Without time nobody knows.
+            let fails_anyway = |by| {
+                let alone = self.alone.lock().unwrap();
+                matches!(alone.get(by), Some(Without::Fail))
+            };
+            let is_disturbed = match (&kill, &outcome) {
+                (_, Outcome::TimedOut | Outcome::NotRun { .. }) => false,
+                (Some((before, by, _)), now) => before != now && !fails_anyway(by),
+                (None, now) => matches!(now, Outcome::Survived { .. }),
+            };
+            if let Some(name) = name.filter(|_| is_disturbed) {
+                self.disturbed.lock().unwrap().add(name);
+            }
+            self.set(task.id, outcome);
+        }
+        Ok(())
+    }
+
+    /// The outcome when these tests notice a mutant while nothing else runs, and pass without it.
+    async fn notices_alone(
+        &self,
+        lane: &mut Lane<'a>,
+        task: &Task,
+        tests: &Tests,
+    ) -> Result<Option<Outcome>, Halt> {
+        let Ok(run) = self.run(lane, task, tests).await? else {
+            return Ok(None);
+        };
+        let Said::Defect(defect) = &run.said else {
+            return Ok(None);
+        };
+        if !run.reached {
+            return Ok(None);
+        }
+        let known = self.alone.lock().unwrap().get(tests).cloned();
+        let without = match known {
+            Some(known) => known,
+            None => self.without_alone(lane, tests).await?,
+        };
+        Ok(match without {
+            Without::Pass(_) => Some(noticed(defect, defect.is_hang)),
+            Without::Fail | Without::Stopped(_) => None,
+        })
+    }
+
+    /// The last try, with all tests.
+    pub(super) async fn outcome_alone(
+        &self,
+        lane: &mut Lane<'a>,
+        task: &Task,
+    ) -> Result<Outcome, Failure> {
+        Ok(match self.test(lane, task, Beside::Nothing).await {
+            Ok(Tested::Outcome(outcome) | Tested::Killed { outcome, .. }) => outcome,
+            Ok(Tested::Unsure(reason)) => Outcome::NotMeasured { reason },
+            Err(Halt::Memory) => Outcome::NotRun {
+                reason: reason::NO_MEMORY,
+            },
+            Err(Halt::Deadline) => Outcome::NotRun {
+                reason: reason::TIME_UP,
+            },
+            Err(Halt::Failed(failure)) => return Err(failure),
+        })
+    }
+
+    /// How these tests do now without a mutant. That is kept when there is more than one lane.
+    pub(super) async fn without_alone(
+        &self,
+        lane: &mut Lane<'a>,
+        tests: &Tests,
+    ) -> Result<Without, Halt> {
+        let without = self.run_without(lane, tests).await?;
+        let is_kept = self.has_lanes.load(Ordering::Relaxed) && !lane.others_ran;
+        if is_kept && !matches!(without, Without::Stopped(_)) {
+            let mut alone = self.alone.lock().unwrap();
+            alone.insert(tests.clone(), without.clone());
+        }
+        Ok(without)
+    }
+}
