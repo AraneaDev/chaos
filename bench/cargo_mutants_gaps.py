@@ -20,10 +20,11 @@ unless it changes nothing, as `vec![]` in a function that is only `Vec::new()`, 
   sign in the text, so `a + b % c` becomes `(a * b) % c`. Chaos makes `a * (b % c)`, which is the
   same sign at the same place. The two can give other values, so a test can catch only one of them.
   "the same value, written in another way": `vec![]` and `Vec::new()`, `"xyzzy".into()` and
-  `"xyzzy".to_string()`, `T::from_iter([a])` and `once(a).collect()`, `[a; 2]` and `from_fn(|_| a)`.
+  `"xyzzy".to_string()`, `T::from_iter([a])` and `once(a).collect()`, `[a; 2]` and `from_fn(|_| a)`,
+  `1.try_into().unwrap()` and `NonZeroU8::new(1).unwrap()`.
   "a value that does not compile for this type": `Box::new("")`
   is no `Box<str>`, and Chaos makes `"".into()`. The same for a `Box` of a slice, and for a `Cow`.
-  A `Box<dyn ..>` has no value that can be made up.
+  A `Box<dyn ..>` or a `&dyn ..` has no value that can be made up.
   "test code behind a `cfg` that cargo-mutants does not know": such as `#[cfg(all(test, unix))]`.
   It only knows `#[cfg(test)]`, and no test tests such code.
 - What Chaos lists itself as left out or skipped, with its reason, for that place and that kind of
@@ -59,6 +60,7 @@ NO_SUCH_VALUES = [
     (r"\bBox<str>", r"\bBox::new\(\""),
     (r"\bBox<\[", r"\bBox::new\((Box|Vec)::leak\("),
     (r"\bBox<dyn\b", r"\bBox::new\(Default::default\(\)\)"),
+    (r"&(?:'\w+ )?(?:mut )?\(?dyn\b", r"\bBox::leak\(Box::new\(Default::default\(\)\)\)"),
     (r"\bCow<", r"\bCow::(Borrowed\(Default::default\(\)\)|Owned\(Default::default\(\)\.to_owned)"),
 ]
 COLLECTIONS = "HashSet|BTreeSet|HashMap|BTreeMap|VecDeque|BinaryHeap|LinkedList"
@@ -346,6 +348,8 @@ def in_other_words(value):
     while found := re.search(rf"\b(?:\w+ :: from_iter|(?:{COLLECTIONS}) :: from) \( \[ ", text):
         end = closing(text, found.end() - 2)
         text = f"{text[: found.start()]}once ( {text[found.end() : end].rstrip(' ,')} ) . collect ( ){text[end + 3 :]}"
+    text = re.sub(r"\bNonZero\w* (?::: < \w+ > )?:: new \( (-? ?\w+) \) \. unwrap", r"\1 . try_into ( ) . unwrap", text)
+    text = re.sub(r"\( (- \w+) \) \. try_into", r"\1 . try_into", text)
     for found in reversed(list(re.finditer(r"(?<!! )\[ ", text))):
         end = closing(text, found.start())
         if each := re.fullmatch(r"(.*) ; \w+ ", text[found.end() : end]):
@@ -421,6 +425,11 @@ class File:
             if depth == 0:
                 return at
         return None
+
+    def line_before(self, offset):
+        """The line of the last token before this place."""
+        before = self.tokens[max(0, bisect.bisect_left(self.starts, offset) - 1)]
+        return self.source.count("\n", 0, before.start) + 1
 
     def with_edit(self, piece, edit):
         start, end, new = edit

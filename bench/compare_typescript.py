@@ -519,6 +519,13 @@ def thin(args, dest, write):
     return selection
 
 
+def track_all(dest):
+    """Makes a repository of a copy. Chaos copies the whole one around it when git says that the
+    project is part of it."""
+    for command in (["init", "-q"], ["add", "-A", "-f"]):
+        subprocess.run(["git", *command], cwd=dest, check=True, capture_output=True, env={**shared.git_env(), "PWD": dest})
+
+
 def new_copy(args, work, name):
     dest = os.path.join(work, name)
     shared.copy_project(args.project, dest, args.use_git)
@@ -532,9 +539,7 @@ def new_copy(args, work, name):
         if not os.path.isfile(os.path.join(dest, needed)):
             raise SetupError(f"`{needed}` is no file in the copy of the project (is it tracked in git?)")
     if args.use_git:
-        # Chaos copies the whole repository when git says that the project is part of it.
-        for command in (["init", "-q"], ["add", "-A", "-f"]):
-            subprocess.run(["git", *command], cwd=dest, check=True, capture_output=True, env={**shared.git_env(), "PWD": dest})
+        track_all(dest)
     copy_packages(args.project, dest)
     shared.refuse_links(dest)
     if args.keep_every > 1:
@@ -550,8 +555,8 @@ def configure_chaos(copies, more=""):
         f.write(f"allowed_folders = {shared.toml_list([os.path.join(copies.work, 'k')])}\n")
         f.write("allow_project_commands = true\n")
     settings = (
-        f"tests = {shared.toml_list(copies.tests)}\n"
-        f"workers = {copies.args.workers}\nstrings = false\ntime_limit = 86400\n"
+        (f"tests = {shared.toml_list(copies.tests)}\n" if copies.tests else "")
+        + f"workers = {copies.args.workers}\nstrings = false\ntime_limit = 86400\n"
         f"max_survivors = {shared.SURVIVOR_LIMIT}\n{more}"
     )
     shared.write_file(copies.work, os.path.join(copies.chaos, "chaos.toml"), settings)
@@ -618,7 +623,7 @@ def ask_chaos(args, copies, *options):
     """`(code, answer or None, stderr, seconds)` of `chaos audit FILE --json`."""
     # A list tests nothing, so there Chaos refuses it.
     fresh = [] if "--list" in options else ["--fresh"]
-    command = [args.chaos, "audit", copies.file, "--json", *fresh, *options]
+    command = [*getattr(args, "sandbox", []), args.chaos, "audit", copies.file, "--json", *fresh, *options]
     code, out, err, seconds = shared.run_process(command, copies.chaos, chaos_env(args, copies.work))
     try:
         answer = json.loads(out) if code == 0 else None
@@ -808,12 +813,13 @@ def write_results(base, header, result, chaos_runs, stryker_runs, other="stryker
     return text
 
 
-def argument_parser(about):
-    """What this script and compare_php.py both take."""
+def argument_parser(about, with_tests=True):
+    """What this script, compare_php.py and compare_rust.py all take."""
     parser = argparse.ArgumentParser(description=about.split("\n\n")[0])
     parser.add_argument("project", help="the project folder, never written to")
     parser.add_argument("file", help="the audited file, relative to the project folder")
-    parser.add_argument("--tests", nargs="+", required=True, help="test files, relative to the project folder")
+    if with_tests:
+        parser.add_argument("--tests", nargs="+", required=True, help="test files, relative to the project folder")
     parser.add_argument("--keep-every", type=int, default=1, metavar="N", help="keep test functions 1, N+1, 2N+1 and so on in each test file, in the copies only (default 1, all)")
     parser.add_argument("--runs", type=int, default=3, help="runs per tool (default 3)")
     parser.add_argument("--workers", type=int, default=2, help="workers of each tool (default 2)")

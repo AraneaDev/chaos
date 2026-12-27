@@ -691,7 +691,7 @@ def working_folder(args):
 def copy_project(project, dest, use_git):
     """A git project is copied from `git ls-files` (tracked files, current state), so no
     ignored files such as .env or databases come along. Another project is copied whole,
-    without caches and virtual environments."""
+    without caches, what cargo has built and virtual environments."""
     if use_git:
         listed = subprocess.run(
             ["git", "-C", project, "ls-files", "-z"], capture_output=True, check=True, env=git_env()
@@ -712,6 +712,7 @@ def copy_project(project, dest, use_git):
 
         def ignore(folder, names):
             skip = {n for n in names if n in NOT_COPIED_DIRS or n.endswith((".pyc", ".pyo"))}
+            skip |= {n for n in names if os.path.exists(os.path.join(folder, n, "CACHEDIR.TAG"))}
             skip |= {
                 n for n in names
                 if os.path.isdir(os.path.join(folder, n))

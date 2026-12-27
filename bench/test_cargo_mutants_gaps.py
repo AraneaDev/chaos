@@ -160,6 +160,8 @@ class Gaps(unittest.TestCase):
             ("P::from_iter([a(1)])", "::std::iter::once(a(1)).collect()"),
             ("Some(P::from_iter([Q::from_iter([1])]))", "Some(::std::iter::once(::std::iter::once(1).collect()).collect())"),
             ("([a(1); 2], [vec![1]; N])", "(::std::array::from_fn(|_| a(1)), ::std::array::from_fn(|_| vec![1]))"),
+            ("1.try_into().unwrap()", "::std::num::NonZeroU8::new(1).unwrap()"),
+            ("Some((-1).try_into().unwrap())", "Some(NonZero::<i8>::new(-1).unwrap())"),
             ("HashSet::from_iter([1])", "std::collections::HashSet::from([1])"),
         ]:
             source = "fn f() -> T { a }"
@@ -177,6 +179,7 @@ class Gaps(unittest.TestCase):
             ("Box<str>", 'Box::new("")'),
             ("Box<[u8]>", "Box::new(Vec::leak(vec![0]))"),
             ("Option<Box<dyn Error>>", "Some(Box::new(Default::default()))"),
+            ("Option<&'static (dyn Error)>", "Some(Box::leak(Box::new(Default::default())))"),
             ("Cow<'_, T>", "Cow::Borrowed(Default::default())"),
         ]:
             self.assertEqual(reason(returned, value), ["exception: " + gaps.NO_SUCH_VALUE], returned)
