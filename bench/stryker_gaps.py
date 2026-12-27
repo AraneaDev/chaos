@@ -163,15 +163,15 @@ def argument_parser(about):
     return parser
 
 
-def compare_files(options, helper, *list_options):
+def compare_files(options, helper, *list_options, list_of=chaos_list):
     """Prints what is missing in each file, and at the end what all of them had. Gives the exit
-    code."""
+    code. `list_of` asks Chaos for its list."""
     chaos = os.path.abspath(options.chaos) if "/" in options.chaos else options.chaos
     total = Total()
     for file in options.files:
         with open(file, "rb") as opened:
             source = opened.read().decode()
-        listing, refused = chaos_list(chaos, file, *list_options)
+        listing, refused = list_of(chaos, file, *list_options)
         answer = helper.compare(file, source, listing)
         if "error" in answer:
             total.not_compared.append(file)
