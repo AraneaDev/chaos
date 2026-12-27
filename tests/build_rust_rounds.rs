@@ -6,7 +6,7 @@ mod common;
 
 use chaos::config::Settings;
 use chaos::rust::build::{Built, DOES_NOT_COMPILE, NO_SWITCH_HERE, NOT_TRIED, NOT_WITH_OTHERS};
-use common::{Opened, Repo, run};
+use common::{Opened, Repo, manifest, run};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn left_out(built: &Built) -> Vec<(u32, &'static str)> {
@@ -33,7 +33,11 @@ impl Out {
 /// that each reason is true of the change alone: one that does not compile fails there too, and one
 /// that only fails with others builds.
 async fn built_with(source: &str, changes: &[(&str, &str)]) -> Out {
-    let repo = Repo::package(&[("src/lib.rs", source)]);
+    built_in(&Repo::package(&[("src/lib.rs", source)]), changes).await
+}
+
+/// As `built_with`, for the library of a project.
+async fn built_in(repo: &Repo, changes: &[(&str, &str)]) -> Out {
     let mut opened = repo.open("src/lib.rs", &Settings::default());
     if !changes.is_empty() {
         opened = opened.only(changes);
@@ -309,6 +313,77 @@ fn t() {
     assert!(reasons.all(|reason| *reason == DOES_NOT_COMPILE));
     assert!(out.reasons.len() > 5, "{}", out.reasons.len());
     assert!(out.rounds <= 6, "{}", out.rounds);
+}
+
+/// Puts the body of a function, or of each function of an `impl`, in a closure. Its type follows
+/// from all values that are returned there, so a change can fail for the value of another one.
+const IN_A_CLOSURE: &str = r#"use proc_macro::*;
+fn rewrite(body: TokenTree) -> TokenTree {
+    let mut closure: TokenStream = "move ||".parse().unwrap();
+    closure.extend([body]);
+    let mut new = TokenStream::from(TokenTree::from(Group::new(Delimiter::Parenthesis, closure)));
+    new.extend("().map_err(|e| ::std::format!(\"in f: {e}\"))".parse::<TokenStream>().unwrap());
+    Group::new(Delimiter::Brace, new).into()
+}
+fn is_body(token: &TokenTree) -> bool {
+    matches!(token, TokenTree::Group(group) if group.delimiter() == Delimiter::Brace)
+}
+#[proc_macro_attribute]
+pub fn context(_: TokenStream, item: TokenStream) -> TokenStream {
+    let is_impl = matches!(item.clone().into_iter().next(), Some(TokenTree::Ident(word)) if word.to_string() == "impl");
+    let each = |token: TokenTree| if is_body(&token) { rewrite(token) } else { token };
+    item.into_iter()
+        .map(|token| match token {
+            TokenTree::Group(group) if is_impl && group.delimiter() == Delimiter::Brace => {
+                let inside = group.stream().into_iter().map(each).collect();
+                Group::new(Delimiter::Brace, inside).into()
+            }
+            token => each(token),
+        })
+        .collect()
+}
+"#;
+
+const RETURNS_TWICE: &str = "pub fn f(x: u32) -> Result<W<u32>, String> {
+    if x == 1 { return Err(\"one\"); }
+    Ok(W(x))
+}";
+
+/// Builds `item`, in which `call` is the function above. The error of another change is then in the
+/// new code of one that compiles alone.
+async fn is_not_blamed(item: &str, call: &str) {
+    let source = format!(
+        "#[derive(Default)]
+pub struct W<T>(pub T);
+pub struct Builder;
+impl<T> W<T> {{ pub fn new() -> Builder {{ Builder }} }}
+{item}
+#[test]
+fn t() {{ assert_eq!({call}(3).ok().unwrap().0, 3); assert!({call}(1).is_err()); }}
+"
+    );
+    let more = "[dependencies]\nm = { path = \"m\" }\n[workspace]\nmembers = [\"m\"]\n";
+    let repo = Repo::new(&[
+        ("Cargo.toml", &manifest("a", more)),
+        ("src/lib.rs", &source),
+        ("m/Cargo.toml", &manifest("m", "[lib]\nproc-macro = true\n")),
+        ("m/src/lib.rs", IN_A_CLOSURE),
+    ]);
+    let out = built_in(&repo, &[]).await;
+    let body = "{ if x == 1 { return Err(\"one\"); } ... }";
+    let default = out.reason(body, "{ OkDefault::default");
+    assert_ne!(default, Some(DOES_NOT_COMPILE));
+}
+
+#[tokio::test]
+async fn an_attribute_can_change_what_a_function_returns() {
+    is_not_blamed(&format!("#[m::context]\n{RETURNS_TWICE}"), "f").await;
+}
+
+#[tokio::test]
+async fn an_attribute_of_an_impl_can_change_what_its_functions_return() {
+    let item = format!("#[m::context]\nimpl Builder {{ {RETURNS_TWICE} }}");
+    is_not_blamed(&item, "Builder::f").await;
 }
 
 /// Only the function that the constant uses has to stay `const`.

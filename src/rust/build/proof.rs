@@ -11,6 +11,9 @@
 //!   here, so a change of it never counts.
 //! - With `impl Trait` the real type follows from all values that are returned, and an `async fn` is
 //!   checked by way of such a type. Those never count.
+//! - An attribute macro can write the function anew, such as with its body in a closure, and so can
+//!   one of an `impl`, a `trait` or a `mod` around it. So all their attributes have to be of the
+//!   language. A function in the call of a macro never counts.
 //! - Whether a type can go to another thread can follow from the body of another function, so only
 //!   the bounds that this kind of code asks for count.
 
@@ -23,7 +26,31 @@ use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::{self, Visit};
-use syn::{Block, FnArg, ImplItemFn, ItemFn, Pat, Signature, TraitItemFn};
+use syn::{
+    Attribute, Block, FnArg, ImplItem, ImplItemFn, Item, ItemFn, Pat, Signature, TraitItem,
+    TraitItemFn,
+};
+
+/// Attributes that leave the code as it is. The compiler refuses another one with such a name.
+/// `cfg_attr` can give any attribute, so it is not here.
+const OF_LANGUAGE: [&str; 16] = [
+    "allow",
+    "cfg",
+    "cold",
+    "deny",
+    "deprecated",
+    "doc",
+    "expect",
+    "export_name",
+    "forbid",
+    "inline",
+    "link_section",
+    "must_use",
+    "no_mangle",
+    "target_feature",
+    "track_caller",
+    "warn",
+];
 
 /// A wrong type, a wrong number of arguments, and names that are not there.
 const OF_TYPES: [&str; 7] = [
@@ -82,12 +109,23 @@ fn needs_nothing(code: TokenStream, names: &BTreeSet<String>) -> bool {
 #[derive(Default)]
 struct Reader {
     bodies: BTreeMap<(usize, usize), BTreeSet<String>>,
+    /// In something that an attribute can write anew.
+    is_unknown: bool,
 }
 
 impl Reader {
+    /// Reads what has these attributes, `None` when they are not looked at.
+    fn inside(&mut self, attributes: Option<&[Attribute]>, read: impl FnOnce(&mut Self)) {
+        let is_plain = attributes.is_some_and(|all| all.iter().all(is_of_language));
+        let around = self.is_unknown;
+        self.is_unknown |= !is_plain;
+        read(self);
+        self.is_unknown = around;
+    }
+
     fn note(&mut self, signature: &Signature, body: &Block) {
         let output = signature.output.to_token_stream();
-        if signature.asyncness.is_some() || !is_plain_type(output) {
+        if self.is_unknown || signature.asyncness.is_some() || !is_plain_type(output) {
             return;
         }
         let mut names = Names::default();
@@ -101,6 +139,11 @@ impl Reader {
     }
 }
 
+fn is_of_language(attribute: &Attribute) -> bool {
+    let name = attribute.path().get_ident();
+    name.is_some_and(|name| OF_LANGUAGE.iter().any(|known| name == known))
+}
+
 /// Without `impl`, and without a macro that could have one.
 fn is_plain_type(ty: TokenStream) -> bool {
     ty.into_iter().all(|token| match token {
@@ -112,6 +155,43 @@ fn is_plain_type(ty: TokenStream) -> bool {
 }
 
 impl<'ast> Visit<'ast> for Reader {
+    fn visit_item(&mut self, it: &'ast Item) {
+        let attributes = match it {
+            Item::Const(it) => Some(&it.attrs),
+            Item::Fn(it) => Some(&it.attrs),
+            Item::Impl(it) => Some(&it.attrs),
+            Item::Mod(it) => Some(&it.attrs),
+            Item::Static(it) => Some(&it.attrs),
+            Item::Trait(it) => Some(&it.attrs),
+            _ => None,
+        };
+        self.inside(attributes.map(Vec::as_slice), |this| {
+            visit::visit_item(this, it)
+        });
+    }
+
+    fn visit_impl_item(&mut self, it: &'ast ImplItem) {
+        let attributes = match it {
+            ImplItem::Const(it) => Some(&it.attrs),
+            ImplItem::Fn(it) => Some(&it.attrs),
+            _ => None,
+        };
+        self.inside(attributes.map(Vec::as_slice), |this| {
+            visit::visit_impl_item(this, it)
+        });
+    }
+
+    fn visit_trait_item(&mut self, it: &'ast TraitItem) {
+        let attributes = match it {
+            TraitItem::Const(it) => Some(&it.attrs),
+            TraitItem::Fn(it) => Some(&it.attrs),
+            _ => None,
+        };
+        self.inside(attributes.map(Vec::as_slice), |this| {
+            visit::visit_trait_item(this, it)
+        });
+    }
+
     fn visit_item_fn(&mut self, it: &'ast ItemFn) {
         self.note(&it.sig, &it.block);
         visit::visit_item_fn(self, it);
@@ -176,6 +256,43 @@ mod tests {
             // An empty body has nothing that can be wrong.
             assert!(all.iter().all(|code| code == "{}"), "{source}: {all:?}");
         }
+    }
+
+    #[test]
+    fn an_attribute_that_is_not_of_the_language_can_write_the_function_anew() {
+        let function = "fn f(a: u8) -> N { N::of(1) }";
+        let around = [
+            ("", ""),
+            ("impl S {", "}"),
+            ("trait T {", "}"),
+            ("mod m {", "}"),
+            ("mod m { impl S {", "} }"),
+            ("fn g() {", "}"),
+            ("const _: () = {", "};"),
+        ];
+        for (open, close) in around {
+            for known in ["#[inline]", "/// Text.\n#[must_use = \"it\"] #[cfg(unix)]"] {
+                let source = format!("{known} {open} {known} {function} {close}");
+                assert!(!counts(&source).is_empty(), "{source}");
+            }
+            for unknown in [
+                "#[context]",
+                "#[m::inline]",
+                "#[inline] #[cfg_attr(unix, inline)]",
+            ] {
+                for source in [
+                    format!("{unknown} {open} {function} {close}"),
+                    format!("{open} {unknown} {function} {close}"),
+                ] {
+                    let all = counts(&source);
+                    assert!(all.iter().all(|code| code == "{}"), "{source}: {all:?}");
+                }
+            }
+        }
+        // It holds for what is behind it no more.
+        let source = format!("#[context] mod m {{}} {function}");
+        assert!(!counts(&source).is_empty());
+        assert!(counts(&format!("wrap! {{ {function} }}")).is_empty());
     }
 
     #[test]
