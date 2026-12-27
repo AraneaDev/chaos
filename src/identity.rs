@@ -3,7 +3,7 @@
 
 use crate::audit::AuditError;
 use crate::mutant::{Mutant, Mutator, Place, Span};
-use crate::project::{Language, SetupError};
+use crate::project::Language;
 use crate::stack::on_stack;
 use crate::{php, python, rust, typescript};
 use serde::{Deserialize, Serialize};
@@ -41,7 +41,6 @@ pub fn keys(
     mutants: &[Mutant],
 ) -> Result<Vec<MutantKey>, AuditError> {
     let keys = match language {
-        Language::Rust => return Err(SetupError::RustNotYet(path.to_path_buf()).into()),
         Language::Python => on_stack(python::parse::STACK_BYTES, || {
             let mut code = python::statements::read(source)?;
             Some(keys_in(
@@ -65,19 +64,12 @@ pub fn keys(
                 &php::statements::pieces_of,
             ))
         }),
+        Language::Rust => on_stack(rust::parse::STACK_BYTES, || {
+            let mut code = rust::statements::read(source)?;
+            let pieces_of = &rust::statements::pieces_of;
+            Some(keys_in(source, &mut code, mutants, pieces_of))
+        }),
     };
-    keys?.ok_or_else(|| AuditError::Internal("the file cannot be read again".to_string()))
-}
-
-/// As `keys`, for a Rust file. It is a function of its own until `Language` has Rust, and is the
-/// arm of `keys` for that.
-#[cfg_attr(not(test), expect(dead_code, reason = "no audit of Rust calls it yet"))]
-pub(crate) fn rust_keys(source: &str, mutants: &[Mutant]) -> Result<Vec<MutantKey>, AuditError> {
-    let keys = on_stack(rust::parse::STACK_BYTES, || {
-        let mut code = rust::statements::read(source)?;
-        let pieces_of = &rust::statements::pieces_of;
-        Some(keys_in(source, &mut code, mutants, pieces_of))
-    });
     keys?.ok_or_else(|| AuditError::Internal("the file cannot be read again".to_string()))
 }
 

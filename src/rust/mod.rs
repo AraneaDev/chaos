@@ -1,8 +1,8 @@
-//! Rust: what cargo and rustup say about a project, and the changes of a file.
+//! Rust: what cargo and rustup say about a project, the changes of a file, and the switches for them.
 
 pub mod cargo;
 pub mod find;
+pub mod helper;
+pub mod instrument;
 pub mod parse;
-// Until an audit of Rust exists only the tests come here.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod statements;

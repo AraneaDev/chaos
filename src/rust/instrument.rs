@@ -1,0 +1,529 @@
+//! Writes every mutant into one copy of the source, each behind a runtime switch.
+//!
+//! As for the other languages, the tree only says where text goes: the output is the source
+//! itself with text put in, so what was there stays, on the line where it was. Only the word
+//! `const` of a function and the words of an `if let` make way for something else.
+//!
+//! Whether all of it compiles only the compiler knows, since nothing here knows a type. So the
+//! output also says which of its bytes belong to which mutant.
+//!
+//! One thing is different with every switch off: what an expression with a switch makes on the way
+//! and does not give back, such as the guard of a lock, goes away at the end of that expression and
+//! not at the end of the statement.
+
+mod places;
+
+use super::cargo::Edition;
+use super::find::splice;
+use super::parse::{Parsed, STACK_BYTES, read};
+use crate::find::Found;
+use crate::mutant::{Mutant, Mutator, Place, Span};
+use crate::stack::on_stack;
+use crate::switches::LeftOut;
+use places::{IfLet, Places};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+/// What a round of the build has taken out.
+#[derive(Debug, Default, Clone)]
+pub struct Without {
+    pub mutants: BTreeSet<u32>,
+    /// Functions, by the offset of their `const` in the original source, that have to keep it.
+    pub keep_const: BTreeSet<usize>,
+}
+
+/// Bytes of the written source that belong to a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    pub at: Range<usize>,
+    pub id: u32,
+    /// Otherwise it is what was there, with a switch of this change around it.
+    pub is_new_code: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    /// In the written source, from the first word of the function to the end of its body.
+    pub at: Range<usize>,
+    /// Where its `const` is in the original source, also when it is taken out of the written one.
+    pub const_at: Option<usize>,
+    /// Those with a switch in it, without the ones of a function in it.
+    pub mutants: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instrumented {
+    /// Every line of the original is on the line it was on.
+    pub source: String,
+    /// The mutants that have a switch in `source`, in id order.
+    pub switched: Vec<u32>,
+    /// The ones that have none, in id order.
+    pub left_out: Vec<LeftOut>,
+    /// In the order of the written source.
+    pub pieces: Vec<Piece>,
+    /// All functions with a body, in the order of the source.
+    pub functions: Vec<Function>,
+    /// As in `find::has_statics`.
+    pub has_statics: bool,
+}
+
+const NO_THREAD: &str = "cannot start a thread with enough stack to read the file";
+/// A fault of Chaos, since the mutants come from the same source.
+const BREAKS_FILE: &str = "the file cannot be read with it";
+const NOT_FOUND: &str = "not in the source";
+const NO_COMPILE: &str = "the code does not compile with it";
+const KEEPS_CONST: &str = "a constant uses this function";
+const IN_ASSERT: &str = "a failed assert shows its code";
+const TOO_LARGE: &str = "in an assert with too much code in it";
+const WORKS_ON_COPY: &str = "a switch would change a copy here";
+
+/// The most code of an `assert!` that is written once more for each change in it.
+const MAX_ASSERT: usize = 10_000;
+
+/// Puts the mutants of `found` into `source`. Both must come from the same `find_mutants` call.
+/// Which ones get no switch does not depend on `edition`, nor on `token`, the number of this
+/// build that each switch tells the helper.
+pub fn instrument(
+    source: &str,
+    found: &Found,
+    without: &Without,
+    token: u32,
+    edition: Edition,
+) -> Instrumented {
+    let mutants = &found.mutants;
+    on_stack(STACK_BYTES, || {
+        let parsed = read(source).map_err(|_| BREAKS_FILE)?;
+        let writer = Writer {
+            source,
+            places: Places::of(&parsed.file),
+            parsed: &parsed,
+            token,
+            edition,
+        };
+        Ok(writer.instrument(mutants, without))
+    })
+    .unwrap_or(Err(NO_THREAD))
+    .unwrap_or_else(|reason| Instrumented {
+        source: source.to_string(),
+        switched: Vec::new(),
+        left_out: (mutants.iter())
+            .map(|m| LeftOut { id: m.id, reason })
+            .collect(),
+        pieces: Vec::new(),
+        functions: Vec::new(),
+        has_statics: false,
+    })
+}
+
+/// Text that is put in, and the mutant that it belongs to.
+#[derive(Debug, Clone)]
+struct New {
+    text: String,
+    id: Option<u32>,
+}
+
+impl New {
+    fn of(id: u32, text: String) -> New {
+        New { text, id: Some(id) }
+    }
+
+    fn plain(text: &str) -> New {
+        New {
+            text: text.to_string(),
+            id: None,
+        }
+    }
+}
+
+/// Text to put around a span.
+#[derive(Debug)]
+struct Edit {
+    span: Span,
+    open: Vec<New>,
+    close: Vec<New>,
+    /// The new text takes the place of what is there.
+    replaces: bool,
+    /// The mutants whose switch is around what is there.
+    ids: Vec<u32>,
+    /// The function that this is.
+    function: Option<usize>,
+}
+
+impl Edit {
+    fn new(span: Span) -> Edit {
+        Edit {
+            span,
+            open: Vec::new(),
+            close: Vec::new(),
+            replaces: false,
+            ids: Vec::new(),
+            function: None,
+        }
+    }
+
+    fn at(at: usize, open: New) -> Edit {
+        Edit {
+            open: vec![open],
+            ..Edit::new(Span { start: at, end: at })
+        }
+    }
+
+    fn instead_of(span: Span, open: New) -> Edit {
+        Edit {
+            open: vec![open],
+            replaces: true,
+            ..Edit::new(span)
+        }
+    }
+
+    fn around(span: Span, id: u32, open: String, close: String) -> Edit {
+        Edit {
+            open: vec![New::of(id, open)],
+            close: vec![New::of(id, close)],
+            ids: vec![id],
+            ..Edit::new(span)
+        }
+    }
+}
+
+/// How a mutant is written.
+enum Plan {
+    /// Instead of the expression `around`: the one that is changed, or one around it.
+    Expression { around: Span, code: String },
+    /// Text that is the same whatever other mutants there are.
+    Edits(Vec<Edit>),
+}
+
+struct Writer<'s> {
+    source: &'s str,
+    parsed: &'s Parsed,
+    places: Places,
+    token: u32,
+    edition: Edition,
+}
+
+impl Writer<'_> {
+    fn instrument(&self, mutants: &[Mutant], without: &Without) -> Instrumented {
+        let mut functions = vec![Vec::new(); self.places.functions.len()];
+        let (mut left_out, mut switched) = (Vec::new(), Vec::new());
+        let mut edits = Vec::new();
+        let mut switches: BTreeMap<(usize, usize), Vec<(u32, String)>> = BTreeMap::new();
+        for m in mutants {
+            let function = self.places.function_of(m.span);
+            match self.plan_unless(m, function, without) {
+                Err(reason) => {
+                    left_out.push(LeftOut { id: m.id, reason });
+                    continue;
+                }
+                Ok(Plan::Edits(own)) => edits.extend(own),
+                Ok(Plan::Expression { around, code }) => {
+                    let key = (around.start, around.end);
+                    switches.entry(key).or_default().push((m.id, code));
+                }
+            }
+            switched.push(m.id);
+            if let Some(function) = function {
+                functions[function].push(m.id);
+            }
+        }
+        edits.extend(
+            (switches.into_iter())
+                .map(|((start, end), codes)| self.switch(Span { start, end }, codes)),
+        );
+        for (index, (place, mutants)) in self.places.functions.iter().zip(&functions).enumerate() {
+            edits.push(Edit {
+                function: Some(index),
+                ..Edit::new(place.span)
+            });
+            // A switch reads what the process was told, which a constant cannot do.
+            if let (Some(word), false) = (place.constant, mutants.is_empty()) {
+                edits.push(Edit::instead_of(word, New::plain("")));
+            }
+        }
+        let written = write(self.source, edits, functions.len());
+        Instrumented {
+            source: written.source,
+            switched,
+            left_out,
+            pieces: written.pieces,
+            functions: (self.places.functions.iter())
+                .zip(functions)
+                .zip(written.functions)
+                .map(|((place, mutants), at)| Function {
+                    at,
+                    const_at: place.constant.map(|word| word.start),
+                    mutants,
+                })
+                .collect(),
+            has_statics: self.places.has_statics,
+        }
+    }
+
+    fn plan_unless(
+        &self,
+        m: &Mutant,
+        function: Option<usize>,
+        without: &Without,
+    ) -> Result<Plan, &'static str> {
+        let constant = function.and_then(|function| self.places.functions[function].constant);
+        if constant.is_some_and(|word| without.keep_const.contains(&word.start)) {
+            return Err(KEEPS_CONST);
+        }
+        if without.mutants.contains(&m.id) {
+            return Err(NO_COMPILE);
+        }
+        self.plan(m)
+    }
+
+    fn on(&self, id: u32) -> String {
+        let number = u64::from(self.token) << 32 | u64::from(id);
+        format!("::chaos_rt::on({number:#x})")
+    }
+
+    fn with(&self, around: Span, change: Span, code: &str) -> String {
+        splice(
+            self.source,
+            &self.parsed.tokens,
+            around,
+            &[(change, code.to_string())],
+        )
+    }
+
+    fn plan(&self, m: &Mutant) -> Result<Plan, &'static str> {
+        if let Some(assert) = self.places.assert_around(m.span) {
+            return self.in_an_assert(m, assert);
+        }
+        let on = self.on(m.id);
+        let edits = match m.place {
+            Place::Expression => {
+                let around = self.places.around(m.span).ok_or(WORKS_ON_COPY)?;
+                let code = if around == m.span {
+                    m.code().to_string()
+                } else {
+                    self.with(around, m.span, &format!("({})", m.code()))
+                };
+                return Ok(Plan::Expression { around, code });
+            }
+            Place::Statement { .. } if m.mutator == Mutator::Condition => self.if_let(m, &on)?,
+            // Of a loop too, so what it goes over is not worked out either.
+            Place::Statement { statement } => vec![skipped(statement, m.id, &on)],
+            Place::FunctionBody { insert_at } => {
+                let text = format!("if {on}{{return {};}}", m.code());
+                vec![Edit::at(insert_at, New::of(m.id, text))]
+            }
+            Place::MatchCase { guard: None, .. } => {
+                let text = New::of(m.id, format!(" if !{on}"));
+                vec![Edit::at(m.span.end, text)]
+            }
+            Place::MatchCase {
+                guard: Some(guard), ..
+            } => {
+                // Brackets cannot stand around a `let`, and next to one is no `||`.
+                let has_let = self.places.guards_with_let.contains(&guard.start);
+                let (open, close) = if has_let { ("", "") } else { ("(", ")") };
+                let open = format!("!{on} && {open}");
+                vec![Edit::around(guard, m.id, open, close.to_string())]
+            }
+            _ => return Err(NOT_FOUND),
+        };
+        Ok(Plan::Edits(edits))
+    }
+
+    /// The whole `assert!` once more, since it shows its code when it fails.
+    fn in_an_assert(&self, m: &Mutant, around: Span) -> Result<Plan, &'static str> {
+        let code = match m.place {
+            _ if around.end - around.start > MAX_ASSERT => return Err(TOO_LARGE),
+            Place::Expression => format!("({})", m.code()),
+            Place::Statement { statement } if m.span == statement => m.code().to_string(),
+            _ => return Err(IN_ASSERT),
+        };
+        let code = self.with(around, m.span, &code);
+        Ok(Plan::Expression { around, code })
+    }
+
+    fn if_let(&self, m: &Mutant, on: &str) -> Result<Vec<Edit>, &'static str> {
+        let alone = self.places.if_lets.get(&m.span.start);
+        match alone {
+            Some(parts) if self.edition != Edition::E2024 => {
+                let Place::Statement { statement } = m.place else {
+                    return Err(NOT_FOUND);
+                };
+                Ok(self.as_match(m.id, on, statement, parts))
+            }
+            // Only this edition has a `let` next to other tests.
+            _ => {
+                let text = format!("!{on} && ");
+                Ok(vec![Edit::at(m.span.start, New::of(m.id, text))])
+            }
+        }
+    }
+
+    /// `if let P = e {} else {}` as `match e { P if !on => {} _ => {} }`. Everything that `e` makes
+    /// goes away as late as before.
+    fn as_match(&self, id: u32, on: &str, whole: Span, parts: &IfLet) -> Vec<Edit> {
+        let lines = |span: Span| self.source[span.start..span.end].matches('\n').count();
+        let head = format!("match{}", "\n".repeat(lines(parts.head)));
+        let pattern = splice(self.source, &self.parsed.tokens, parts.pattern, &[]);
+        let (open, close) = if parts.is_else { ("{", "}") } else { ("", "") };
+        let rest = match parts.else_word {
+            Some(_) => format!("}}{close}"),
+            None => format!(" _ => {{}}}}{close}"),
+        };
+        let mut edits = vec![
+            Edit::around(whole, id, open.to_string(), rest),
+            Edit::instead_of(parts.head, New::of(id, head)),
+            Edit::at(
+                parts.block.start,
+                New::of(id, format!("{{{pattern} if !{on} => ")),
+            ),
+        ];
+        if let Some(word) = parts.else_word {
+            edits.push(Edit::instead_of(word, New::of(id, "_ =>".to_string())));
+        }
+        edits
+    }
+
+    /// The switches of one expression, with the original last.
+    fn switch(&self, span: Span, codes: Vec<(u32, String)>) -> Edit {
+        let ids = codes.iter().map(|(id, _)| *id).collect();
+        let mut open = vec![New::plain("(")];
+        for (id, code) in codes {
+            let (before, behind) = in_a_block(&code);
+            let text = format!("if {}{{{before}{code}{behind}}}", self.on(id));
+            open.push(New::of(id, text));
+            open.push(New::plain("else "));
+        }
+        let (before, behind) = in_a_block(&self.source[span.start..span.end]);
+        open.push(New::plain(&format!("{{{before}")));
+        let close = format!("{behind}}}){}", self.places.sign_behind(span));
+        Edit {
+            open,
+            close: vec![New::plain(&close)],
+            ids,
+            ..Edit::new(span)
+        }
+    }
+}
+
+fn skipped(statement: Span, id: u32, on: &str) -> Edit {
+    Edit::around(statement, id, format!("if !{on}{{"), "}".to_string())
+}
+
+/// What goes around an expression that is all there is in a block. One that begins with a block
+/// would end there, as in `{ unsafe { a } + b }`. And an attribute can only stand on a statement:
+/// all that has one here gives nothing.
+fn in_a_block(code: &str) -> (&'static str, &'static str) {
+    const BEGINS: [&str; 10] = [
+        "{", "'", "async", "const", "for", "if", "loop", "match", "unsafe", "while",
+    ];
+    if code.starts_with('#') || code.starts_with("//") || code.starts_with("/*") {
+        ("", ";")
+    } else if BEGINS.iter().any(|word| code.starts_with(word)) {
+        ("(", ")")
+    } else {
+        ("", "")
+    }
+}
+
+struct Written {
+    source: String,
+    pieces: Vec<Piece>,
+    functions: Vec<Range<usize>>,
+}
+
+/// An edit that has begun, and where what it is around starts in the output.
+struct Open {
+    edit: Edit,
+    start: usize,
+}
+
+struct Output<'s> {
+    source: &'s str,
+    /// How much of the source has been written.
+    at: usize,
+    written: Written,
+}
+
+impl Output<'_> {
+    fn copy_up_to(&mut self, end: usize) {
+        self.written.source.push_str(&self.source[self.at..end]);
+        self.at = end;
+    }
+
+    fn put(&mut self, parts: &[New]) {
+        for New { text, id } in parts {
+            let start = self.written.source.len();
+            self.written.source.push_str(text);
+            if let Some(id) = *id
+                && !text.is_empty()
+            {
+                self.written.pieces.push(Piece {
+                    at: start..self.written.source.len(),
+                    id,
+                    is_new_code: true,
+                });
+            }
+        }
+    }
+
+    fn close(&mut self, open: Open) {
+        self.copy_up_to(open.edit.span.end);
+        let at = open.start..self.written.source.len();
+        if let Some(function) = open.edit.function {
+            self.written.functions[function] = at.clone();
+        }
+        self.written
+            .pieces
+            .extend(open.edit.ids.iter().map(|id| Piece {
+                at: at.clone(),
+                id: *id,
+                is_new_code: false,
+            }));
+        self.put(&open.edit.close);
+    }
+}
+
+/// The source with the edits in it.
+fn write(source: &str, mut edits: Vec<Edit>, functions: usize) -> Written {
+    // What goes in at one place stands in front of all that begins there.
+    edits.sort_by_key(|edit| {
+        let Span { start, end } = edit.span;
+        (start, end > start, Reverse(end), edit.function.is_none())
+    });
+    let mut out = Output {
+        source,
+        at: 0,
+        written: Written {
+            source: String::with_capacity(source.len() * 4),
+            pieces: Vec::new(),
+            functions: vec![0..0; functions],
+        },
+    };
+    let mut open: Vec<Open> = Vec::new();
+    for edit in edits {
+        let span = edit.span;
+        while let Some(inner) = open.pop_if(|it| it.edit.span.end <= span.start) {
+            out.close(inner);
+        }
+        out.copy_up_to(span.start);
+        out.put(&edit.open);
+        if edit.replaces {
+            out.at = span.end;
+            continue;
+        }
+        let start = out.written.source.len();
+        open.push(Open { edit, start });
+    }
+    while let Some(inner) = open.pop() {
+        out.close(inner);
+    }
+    out.copy_up_to(source.len());
+    out.written
+        .pieces
+        .sort_by_key(|piece| (piece.at.start, Reverse(piece.at.end)));
+    out.written
+}
+
+#[cfg(test)]
+mod tests;

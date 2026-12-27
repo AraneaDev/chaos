@@ -172,38 +172,8 @@ impl<'t> Finder<'t> {
         &self.source[range.start..range.end]
     }
 
-    /// The code in `range` on one line and without comments, with `edits` in the place of what
-    /// they cover. There is a space where the source has any, except where a line that was broken
-    /// up comes together again.
     fn splice(&self, range: Span, edits: &[(Span, String)]) -> String {
-        let mut out = String::new();
-        let mut end = range.start;
-        let first = (self.tokens).partition_point(|token| token.span.start < range.start);
-        let inside = (self.tokens[first..].iter()).take_while(|token| token.span.end <= range.end);
-        for Token { span, kind } in inside {
-            let edit =
-                (edits.iter()).find(|(edit, _)| edit.start <= span.start && span.end <= edit.end);
-            let text = match edit {
-                Some((edit, _)) if edit.start != span.start => {
-                    end = span.end;
-                    continue;
-                }
-                Some((_, text)) => Cow::Borrowed(text.as_str()),
-                None if *kind == TokenKind::Literal => literals::on_one_line(self.text(*span)),
-                None => Cow::Borrowed(self.text(*span)),
-            };
-            let between = &self.source[end..span.start];
-            let joins = between.contains('\n')
-                && (out.ends_with(['(', '['])
-                    || text.starts_with([')', ']', ',', ';', '?'])
-                    || text.starts_with('.') && !out.ends_with(','));
-            if !out.is_empty() && !between.is_empty() && !joins {
-                out.push(' ');
-            }
-            out.push_str(&text);
-            end = span.end;
-        }
-        out
+        splice(self.source, self.tokens, range, edits)
     }
 
     /// The text of an expression without the brackets around it.
@@ -338,6 +308,47 @@ impl<'t> Finder<'t> {
         walk(self);
         self.scope.pop();
     }
+}
+
+/// The code in `range` on one line and without comments, with `edits` in the place of what
+/// they cover. There is a space where the source has any, except where a line that was broken
+/// up comes together again.
+pub(super) fn splice(
+    source: &str,
+    tokens: &[Token],
+    range: Span,
+    edits: &[(Span, String)],
+) -> String {
+    let mut out = String::new();
+    let mut end = range.start;
+    let first = (tokens).partition_point(|token| token.span.start < range.start);
+    let inside = (tokens[first..].iter()).take_while(|token| token.span.end <= range.end);
+    for Token { span, kind } in inside {
+        let edit =
+            (edits.iter()).find(|(edit, _)| edit.start <= span.start && span.end <= edit.end);
+        let text = match edit {
+            Some((edit, _)) if edit.start != span.start => {
+                end = span.end;
+                continue;
+            }
+            Some((_, text)) => Cow::Borrowed(text.as_str()),
+            None if *kind == TokenKind::Literal => {
+                literals::on_one_line(&source[span.start..span.end])
+            }
+            None => Cow::Borrowed(&source[span.start..span.end]),
+        };
+        let between = &source[end..span.start];
+        let joins = between.contains('\n')
+            && (out.ends_with(['(', '['])
+                || text.starts_with([')', ']', ',', ';', '?'])
+                || text.starts_with('.') && !out.ends_with(','));
+        if !out.is_empty() && !between.is_empty() && !joins {
+            out.push(' ');
+        }
+        out.push_str(&text);
+        end = span.end;
+    }
+    out
 }
 
 /// The last name of a path, without the types behind it.

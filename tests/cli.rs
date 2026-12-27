@@ -3484,6 +3484,76 @@ fn check_counts_a_python_newer_than_supported_as_off() {
     );
 }
 
+#[test]
+fn list_shows_the_mutants_of_a_rust_file() {
+    let project = Project::priced();
+    project.write("crate/Cargo.toml", "[package]\nname = \"a\"\n");
+    project.write(
+        "crate/src/lib.rs",
+        "pub fn total(a: i32, b: i32) -> i32 {\n    let c = a;\n    c & b\n}\n",
+    );
+    let (code, out, err) = run(&project, &["audit", "crate/src/lib.rs", "--list"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("src/lib.rs   6 mutants, no test run\n"),
+        "{out}"
+    );
+    let note = "Only a build shows which of these do not compile. An audit counts those but does not test them.";
+    let expected = [
+        "line 1 block { let c = a; ... } -> { 0 }",
+        "line 1 block { let c = a; ... } -> { 1 }",
+        "line 1 block { let c = a; ... } -> { -1 }",
+        "line 3 return c & b -> 0",
+        "line 3 arithmetic c & b -> (c) | (b)",
+        "line 3 arithmetic c & b -> (c) ^ (b)",
+    ];
+    let mut rows = listed(&out);
+    rows.retain(|row| row.starts_with("line "));
+    assert_eq!(rows, expected);
+    assert_eq!(out.matches(note).count(), 1, "{out}");
+    assert!(out.contains("Skipped 1, which"), "{out}");
+    assert_eq!(project.sandboxes(), 0);
+    // Without a change there is nothing to say about them.
+    project.write("crate/src/lib.rs", "fn f() {}\n");
+    let (_, out, _) = run(&project, &["audit", "crate/src/lib.rs", "--list"]);
+    assert_eq!(out, "src/lib.rs   0 mutants, no test run\n");
+    project.write("crate/src/lib.rs", "fn f() {\n");
+    let (code, _, err) = run(&project, &["audit", "crate/src/lib.rs", "--list"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("src/lib.rs: syntax error on line 1"), "{err}");
+}
+
+#[test]
+fn list_of_a_rust_file_as_json_has_the_place_of_each_mutant_and_why_others_are_not_made() {
+    let project = Project::priced();
+    project.write("crate/Cargo.toml", "[package]\nname = \"a\"\n");
+    let source =
+        "\u{feff}const A: u8 = 1;\r\nfn f() { g(\"é😀\"); assert!({ for a in b {} c }); }\r\n";
+    project.write("crate/src/lib.rs", source);
+    project.write("crate/chaos.toml", "strings = true\n");
+    let args = ["audit", "crate/src/lib.rs", "--list", "--json"];
+    let (code, out, err) = run(&project, &args);
+    assert_eq!(code, 0, "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["file"], "src/lib.rs");
+    let mutants = json["mutants"].as_array().unwrap();
+    let text = mutants.iter().find(|m| m["mutator"] == "string").unwrap();
+    let at = |key: &str| text[key].as_u64().unwrap() as usize;
+    assert_eq!(&source[at("start")..at("end")], "\"é😀\"");
+    assert_eq!((&text["line"], &text["column"]), (&2.into(), &12.into()));
+    let left_out = json["left_out"].as_array().unwrap();
+    assert_eq!(left_out.len(), 1, "{out}");
+    assert_eq!(left_out[0]["mutator"], "loop");
+    assert_eq!(left_out[0]["reason"], "a failed assert shows its code");
+    let skipped = json["skipped"].as_array().unwrap();
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["reason"] == "a constant cannot hold a switch"),
+        "{out}"
+    );
+}
+
 /// The checks of the project come first, so that their messages are there before the rest is.
 #[test]
 fn a_rust_file_is_refused_with_the_reason_that_comes_first() {
@@ -3501,13 +3571,8 @@ fn a_rust_file_is_refused_with_the_reason_that_comes_first() {
         "crate/Cargo.toml",
         "[package]\nname = \"a\"\nedition = \"2021\"\n",
     );
-    for args in [
-        &["audit", "crate/src/lib.rs"][..],
-        &["audit", "--list", "crate/src/lib.rs"],
-    ] {
-        let err = audit(args);
-        assert!(err.contains("Chaos cannot audit Rust yet"), "{err}");
-    }
+    let err = audit(&["audit", "crate/src/lib.rs"]);
+    assert!(err.contains("Chaos cannot audit Rust yet"), "{err}");
     let (code, out, err) = run(&project, &["check", "crate"]);
     assert_eq!(code, 0, "{err}");
     let line = out.lines().rfind(|line| line.starts_with("Rust:")).unwrap();

@@ -21,7 +21,7 @@ use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, Progress, Results, test_mutants};
 use crate::switches::LeftOut;
 use crate::typescript::runner::{Runner, find_runner};
-use crate::{php, python, typescript};
+use crate::{php, python, rust, typescript};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -239,7 +239,12 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
         Language::Php => {
             php::instrument::instrument(&source, &found, "list", Path::new("/")).left_out
         }
-        Language::Rust => return Err(SetupError::RustNotYet(location.file).into()),
+        // Which ones it leaves out is the same for every edition.
+        Language::Rust => {
+            let without = rust::instrument::Without::default();
+            let edition = rust::cargo::Edition::E2024;
+            rust::instrument::instrument(&source, &found, &without, 1, edition).left_out
+        }
     };
     let reasons: HashMap<u32, &'static str> = left_out.iter().map(|l| (l.id, l.reason)).collect();
     let (mut mutants, mut left_out) = (Vec::new(), Vec::new());
@@ -366,7 +371,7 @@ pub(crate) fn find_in(
         Language::Python => python::find::find_mutants_until(source, &options, time_is_up),
         Language::TypeScript => typescript::find::find_mutants(source, file, &options),
         Language::Php => php::find::find_mutants(source, file, &options),
-        Language::Rust => return Err(SetupError::RustNotYet(file.to_path_buf()).into()),
+        Language::Rust => rust::find::find_mutants(source, &options),
     }
     .map_err(|error| {
         let file = file.to_path_buf();

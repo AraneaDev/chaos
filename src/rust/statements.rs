@@ -207,10 +207,12 @@ impl<'ast> Visit<'ast> for Walk {
 #[cfg(test)]
 mod tests {
     use crate::find::FindOptions;
-    use crate::identity::{MutantKey, rust_keys};
+    use crate::identity::{self, MutantKey};
     use crate::mutant::Mutator::{self, Arithmetic, Block, Condition, Loop};
+    use crate::project::Language;
     use crate::rust::find::find_mutants;
     use std::collections::HashSet;
+    use std::path::Path;
 
     fn keys(source: &str) -> Vec<MutantKey> {
         let options = FindOptions {
@@ -219,7 +221,8 @@ mod tests {
         };
         let found = find_mutants(source, &options).unwrap_or_else(|e| panic!("{e} in {source}"));
         assert!(!found.mutants.is_empty(), "nothing to change in {source}");
-        let keys = rust_keys(source, &found.mutants).unwrap();
+        let path = Path::new("a.rs");
+        let keys = identity::keys(source, path, Language::Rust, &found.mutants).unwrap();
         assert_eq!(keys.len(), found.mutants.len());
         assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len());
         keys

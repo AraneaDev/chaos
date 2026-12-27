@@ -1019,6 +1019,12 @@ pub fn list_text(listing: &Listing) -> String {
             m.replacement
         );
     }
+    if !mutants.is_empty() && Language::of(Path::new(file)) == Some(Language::Rust) {
+        let _ = writeln!(
+            out,
+            "Only a build shows which of these do not compile. An audit counts those but does not test them."
+        );
+    }
     if !ignored.is_empty() {
         let _ = writeln!(out, "Ignored {}, which {FILE} sets aside:", ignored.len());
         for (m, reason) in ignored {

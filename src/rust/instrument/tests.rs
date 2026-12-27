@@ -1,0 +1,512 @@
+use super::*;
+use crate::find::FindOptions;
+use crate::rust::find::find_mutants;
+use Edition::{E2018, E2021, E2024};
+
+fn found(source: &str) -> Found {
+    let options = FindOptions {
+        strings: true,
+        ..FindOptions::default()
+    };
+    find_mutants(source, &options).unwrap_or_else(|e| panic!("{e} in {source}"))
+}
+
+fn all(source: &str, edition: Edition) -> Instrumented {
+    let made = instrument(source, &found(source), &Without::default(), 1, edition);
+    check(source, &made);
+    made
+}
+
+/// What holds for each file that is written.
+fn check(source: &str, made: &Instrumented) {
+    let error = on_stack(STACK_BYTES, || read(&made.source).err()).unwrap();
+    if let Some(error) = error {
+        panic!("{error} in {}", made.source);
+    }
+    assert_eq!(source.lines().count(), made.source.lines().count());
+    for piece in &made.pieces {
+        assert!(!made.source[piece.at.clone()].is_empty());
+    }
+    for id in &made.switched {
+        assert!(
+            made.pieces
+                .iter()
+                .any(|piece| piece.id == *id && piece.is_new_code)
+        );
+    }
+}
+
+/// Only the first change that makes `to` out of `from`, with `on` for its switch.
+fn one_in(source: &str, from: &str, to: &str, edition: Edition) -> String {
+    let found = found(source);
+    let is_it = |m: &&Mutant| m.original == from && m.replacement == to;
+    let Some(it) = found.mutants.iter().find(is_it) else {
+        let all: Vec<_> = (found.mutants.iter())
+            .map(|m| (&m.original, &m.replacement))
+            .collect();
+        panic!("no such change: {all:?}");
+    };
+    let others = found.mutants.iter().map(|m| m.id).filter(|id| *id != it.id);
+    let without = Without {
+        mutants: others.collect(),
+        ..Without::default()
+    };
+    let made = instrument(source, &found, &without, 1, edition);
+    check(source, &made);
+    assert_eq!(made.switched, [it.id], "{:?}", made.left_out);
+    made.source.replace(
+        &format!("::chaos_rt::on({:#x})", 1u64 << 32 | u64::from(it.id)),
+        "on",
+    )
+}
+
+fn one(body: &str, from: &str, to: &str) -> String {
+    let source = format!("fn f() {{ {body} }}");
+    let made = one_in(&source, from, to, E2021);
+    let made = made
+        .strip_prefix("fn f() { ")
+        .and_then(|made| made.strip_suffix(" }"));
+    made.unwrap().to_string()
+}
+
+/// The reason why this change gets no switch.
+fn reason(body: &str, from: &str, to: &str) -> &'static str {
+    let source = format!("fn f() {{ {body} }}");
+    let found = found(&source);
+    let it = (found.mutants.iter()).find(|m| m.original == from && m.replacement == to);
+    let id = it.unwrap_or_else(|| panic!("{:?}", found.mutants)).id;
+    let mut reasons = Vec::new();
+    for edition in [E2018, E2021, E2024] {
+        let made = all(&source, edition);
+        reasons.push(made.left_out.iter().find(|it| it.id == id).unwrap().reason);
+    }
+    assert!(reasons.iter().all(|it| *it == reasons[0]));
+    reasons[0]
+}
+
+#[test]
+fn an_expression_gets_its_switches_in_one_row() {
+    let made = all("fn f(a: bool) -> bool { let b = !a; b }", E2021);
+    assert!(
+        made.source
+            .contains("let b = (if ::chaos_rt::on(0x100000003){a}else {!a}); "),
+        "{}",
+        made.source
+    );
+    assert_eq!(
+        one("x = a + b;", "a + b", "(a) - (b)"),
+        "x = (if on{(a) - (b)}else {a + b});"
+    );
+    let made = all("fn f() { x = 5; }", E2021);
+    assert!(
+        made.source.contains(
+            "x = (if ::chaos_rt::on(0x100000003){6}else if ::chaos_rt::on(0x100000004){4}else {5});"
+        ),
+        "{}",
+        made.source
+    );
+}
+
+#[test]
+fn a_block_in_front_does_not_end_it() {
+    for (code, inside) in [
+        ("unsafe { a } + b", "(unsafe { a } + b)"),
+        ("match a { _ => b } + c", "(match a { _ => b } + c)"),
+        ("a + b", "a + b"),
+    ] {
+        let first = code.rsplit_once(" + ").unwrap();
+        let to = format!("({}) - ({})", first.0, first.1);
+        let made = one(&format!("x = {code};"), code, &to);
+        assert_eq!(made, format!("x = (if on{{{to}}}else {{{inside}}});"));
+    }
+    // An attribute can only stand on a statement.
+    assert_eq!(
+        one("#[b] a()", "#[b] a()", "()"),
+        "(if on{()}else {#[b] a();})"
+    );
+}
+
+#[test]
+fn a_statement_is_left_out() {
+    for statement in ["a();", "a.b()?;", "let _ = a();", "a = b;"] {
+        assert_eq!(
+            one(statement, statement, ";"),
+            format!("if !on{{{statement}}}")
+        );
+    }
+    assert_eq!(one("a()", "a()", "()"), "(if on{()}else {a()})");
+}
+
+#[test]
+fn a_loop_never_starts() {
+    assert_eq!(
+        one("for a in b() { c }", "b()", "[]"),
+        "if !on{for a in b() { c }}"
+    );
+    assert_eq!(
+        one(
+            "'a: while let Some(b) = c { d }",
+            "let Some(b) = c",
+            "false"
+        ),
+        "if !on{'a: while let Some(b) = c { d }}"
+    );
+    assert_eq!(
+        one("while a { b }", "a", "false"),
+        "while (if on{false}else {a}) { b }"
+    );
+}
+
+#[test]
+fn an_if_let_never_matches() {
+    let test = "let Some(a) = b";
+    let source = "fn f() { if let Some(a) = b { c } }";
+    for edition in [E2018, E2021] {
+        assert_eq!(
+            one_in(source, test, "false", edition),
+            "fn f() { match b {Some(a) if !on => { c } _ => {}} }"
+        );
+    }
+    assert_eq!(
+        one_in(source, test, "false", E2024),
+        "fn f() { if !on && let Some(a) = b { c } }"
+    );
+    assert_eq!(
+        one("if let Some(a) = b { c } else { d }", test, "false"),
+        "match b {Some(a) if !on => { c } _ => { d }}"
+    );
+    assert_eq!(
+        one(
+            "if a { c } else if let Some(a) = b { c } else if d { e }",
+            test,
+            "false"
+        ),
+        "if a { c } else {match b {Some(a) if !on => { c } _ => if d { e }}}"
+    );
+    assert_eq!(
+        one(
+            "if let\nSome(\na\n) =\nb\n{ c }",
+            "let Some( a ) = b",
+            "false"
+        ),
+        "match\n\n\n\nb\n{Some(a) if !on => { c } _ => {}}"
+    );
+    // All of them at once.
+    let made = all(
+        "fn f() { if let A = b { c() } else if let D = e() { g() } else { h() } }",
+        E2021,
+    );
+    assert_eq!(made.left_out, []);
+}
+
+#[test]
+fn a_let_in_a_row_stays_outside_of_the_brackets() {
+    let source = "fn f() { if a && let Some(b) = c && b < 1 { d } }";
+    let test = "a && let Some(b) = c && b < 1";
+    assert!(one_in(source, test, "false", E2024).contains("if !on && a && let Some(b) = c"));
+    let one = one_in(source, "b < 1", "true", E2024);
+    assert!(
+        one.contains("a && let Some(b) = c && (if on{true}else {b < 1}) {"),
+        "{one}"
+    );
+    assert_eq!(all(source, E2024).left_out, []);
+}
+
+#[test]
+fn an_arm_is_left_out() {
+    let never = "never matches";
+    assert_eq!(
+        one("match a { 1 | 2 => b, _ => c }", "1 | 2", never),
+        "match a { 1 | 2 if !on => b, _ => c }"
+    );
+    assert_eq!(
+        one(
+            "match a { b if let Some(c) = d(|| e) => c, _ => f }",
+            "b",
+            never
+        ),
+        "match a { b if !on && let Some(c) = d(|| e) => c, _ => f }"
+    );
+    let source = "fn f() { match a { b if c || d => c, _ => f } }";
+    let options = FindOptions {
+        off: vec![Mutator::Condition, Mutator::Logic],
+        ..FindOptions::default()
+    };
+    let found = find_mutants(source, &options).unwrap();
+    let made = instrument(source, &found, &Without::default(), 1, E2021).source;
+    assert!(
+        made.contains("b if !::chaos_rt::on(0x100000002) && (c || d) => c"),
+        "{made}"
+    );
+}
+
+#[test]
+fn an_arm_without_a_comma_gets_one() {
+    let source = "fn f() -> u8 { match a { b => loop { c() } _ => unsafe { d } } }";
+    let made = all(source, E2021);
+    assert!(made.source.contains("}),"), "{}", made.source);
+}
+
+#[test]
+fn a_body_gives_a_value_at_once() {
+    let source = "fn f() -> u8 { a(); b }";
+    let made = one_in(source, "{ a(); ... }", "{ 0 }", E2021);
+    assert_eq!(made, "fn f() -> u8 {if on{return { 0 };} a(); b }");
+    let source = "fn f() -> u8 {\n    //! a\n    b\n}";
+    let made = one_in(source, "{ b }", "{ 0 }", E2021);
+    assert_eq!(
+        made,
+        "fn f() -> u8 {\n    //! a\nif on{return { 0 };}    b\n}"
+    );
+}
+
+#[test]
+fn a_number_takes_the_as_behind_it_along() {
+    assert_eq!(
+        one("x = 5 as u64 + 1;", "5", "6"),
+        "x = (if on{(6) as u64}else {5 as u64}) + 1;"
+    );
+    assert_eq!(
+        one("x = -5 as u8;", "-5", "-4"),
+        "x = (if on{(-4) as u8}else {-5 as u8});"
+    );
+    assert_eq!(
+        one("x = { 5 } as u64;", "5", "4"),
+        "x = (if on{({ (4) } as u64)}else {({ 5 } as u64)});"
+    );
+    assert_eq!(
+        one("x = (a + 5) as u64;", "5", "4"),
+        "x = (a + (if on{4}else {5})) as u64;"
+    );
+}
+
+#[test]
+fn a_reference_that_stays_changes_as_a_whole() {
+    assert_eq!(one("x = &1;", "1", "2"), "x = (if on{&(2)}else {&1});");
+    assert_eq!(
+        one("x = &[A, B(1)];", "1", "2"),
+        "x = (if on{&[A, B((2))]}else {&[A, B(1)]});"
+    );
+    assert_eq!(
+        one("x = &[a, 1];", "1", "2"),
+        "x = &[a, (if on{2}else {1})];"
+    );
+    assert_eq!(
+        one("x = &mut [1];", "1", "2"),
+        "x = &mut [(if on{2}else {1})];"
+    );
+    let table = format!("x = &[{}7];", "5, ".repeat(6000));
+    assert!(one(&table, "7", "8").ends_with("5, (if on{8}else {7})];"));
+}
+
+#[test]
+fn a_part_of_what_goes_away_changes_with_all_around_it() {
+    let chain = "g(a().trim()).b()";
+    assert_eq!(
+        one(&format!("x = {chain};"), "a().trim()", "&(a())[..]"),
+        format!("x = (if on{{g((&(a())[..])).b()}}else {{{chain}}});")
+    );
+    // The chain itself ends with something of its own.
+    let chain = "S::from(x).trim().to_string()";
+    assert_eq!(
+        one(
+            &format!("g({chain});"),
+            chain,
+            "(&(S::from(x))[..]).to_string()"
+        ),
+        format!("g((if on{{(&(S::from(x))[..]).to_string()}}else {{{chain}}}));")
+    );
+    assert_eq!(
+        one("println!(\"{}\", a().trim());", "a().trim()", "&(a())[..]"),
+        "(if on{println!(\"{}\", (&(a())[..]))}else {println!(\"{}\", a().trim())});"
+    );
+    assert_eq!(
+        one("s += a().trim();", "a().trim()", "&(a())[..]"),
+        "(if on{s += (&(a())[..])}else {s += a().trim()});"
+    );
+    assert_eq!(
+        one("g(a.trim());", "a.trim()", "&(a)[..]"),
+        "g((if on{&(a)[..]}else {a.trim()}));"
+    );
+}
+
+#[test]
+fn a_place_is_not_copied() {
+    let chain = "a.iter_mut().max().unwrap().b";
+    let other = "(a.iter_mut().min()).unwrap().b";
+    assert_eq!(
+        one(&format!("g(&mut {chain});"), chain, other),
+        format!("(if on{{g(&mut ({other}))}}else {{g(&mut {chain})}});")
+    );
+    assert_eq!(
+        one(&format!("{chain} = 1;"), chain, other),
+        format!("(if on{{({other}) = 1}}else {{{chain} = 1}});")
+    );
+    assert_eq!(
+        reason(&format!("match {chain} {{ ref mut c => d }}"), chain, other),
+        WORKS_ON_COPY
+    );
+}
+
+#[test]
+fn an_assert_shows_the_code_that_was_there() {
+    assert_eq!(
+        one("assert!(a < b);", "a < b", "(a) <= (b)"),
+        "(if on{assert!(((a) <= (b)))}else {assert!(a < b)});"
+    );
+    assert_eq!(
+        one("assert!(a < b, \"c\");", "a < b", "(a) <= (b)"),
+        "assert!((if on{(a) <= (b)}else {a < b}), \"c\");"
+    );
+    assert_eq!(
+        one("assert!({ a(); b });", "a();", ";"),
+        "(if on{assert!({ ; b })}else {assert!({ a(); b })});"
+    );
+    assert_eq!(
+        one("assert! { a < b } c()", "a < b", "true"),
+        "(if on{assert! { (true) }}else {assert! { a < b }}); c()"
+    );
+    assert_eq!(
+        reason("assert!({ for a in b {} c });", "b", "[]"),
+        IN_ASSERT
+    );
+    let long = format!("assert!(a{});", " | b".repeat(3000));
+    assert!(
+        all(&format!("fn f() {{ {long} }}"), E2021)
+            .left_out
+            .iter()
+            .all(|it| it.reason == TOO_LARGE)
+    );
+}
+
+const CONSTANT: &str = "pub const fn a(b: u8) -> u8 { fn c() -> u8 { 1 } b + 1 }\nconst fn d() {}";
+
+#[test]
+fn a_const_fn_with_changes_is_none_any_more() {
+    let made = all(CONSTANT, E2021);
+    assert!(made.source.starts_with("pub  fn a("), "{}", made.source);
+    assert!(made.source.ends_with("\nconst fn d() {}"));
+    let names: Vec<&str> = (made.functions.iter())
+        .map(|it| {
+            made.source[it.at.clone()]
+                .trim_start()
+                .split('(')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(names, ["fn a", "fn c", "const fn d"]);
+    let places: Vec<_> = made.functions.iter().map(|it| it.const_at).collect();
+    assert_eq!(places, [Some(4), None, CONSTANT.find("const fn d")]);
+    let count: Vec<_> = made.functions.iter().map(|it| it.mutants.len()).collect();
+    assert_eq!(count.iter().sum::<usize>(), made.switched.len());
+    assert!(count[0] > 0 && count[1] > 0 && count[2] == 0);
+}
+
+#[test]
+fn a_function_that_has_to_stay_const_has_no_switch() {
+    let found = found(CONSTANT);
+    let without = Without {
+        keep_const: [4].into(),
+        ..Without::default()
+    };
+    let made = instrument(CONSTANT, &found, &without, 1, E2021);
+    check(CONSTANT, &made);
+    assert!(
+        made.source
+            .starts_with("pub const fn a(b: u8) -> u8 { fn c() -> u8 {if")
+    );
+    assert!(made.source.contains(" b + 1 }"));
+    assert!(!made.left_out.is_empty() && !made.switched.is_empty());
+    assert!(
+        made.left_out
+            .iter()
+            .all(|it| it.reason == "a constant uses this function")
+    );
+}
+
+#[test]
+fn what_a_build_took_out_is_left_out() {
+    let source = "fn f() { a(); b(); }";
+    let found = found(source);
+    let without = Without {
+        mutants: [2].into(),
+        ..Without::default()
+    };
+    let made = instrument(source, &found, &without, 1, E2021);
+    assert_eq!(
+        made.left_out,
+        [LeftOut {
+            id: 2,
+            reason: NO_COMPILE
+        }]
+    );
+    assert_eq!(made.switched.len(), found.mutants.len() - 1);
+}
+
+#[test]
+fn a_piece_says_what_is_new_and_what_was_there() {
+    let source = "fn f() { x = a + b; }";
+    let found = found(source);
+    let made = all(source, E2021);
+    let id = (found.mutants.iter())
+        .find(|m| m.replacement == "(a) % (b)")
+        .unwrap()
+        .id;
+    let pieces: Vec<_> = (made.pieces.iter().filter(|it| it.id == id))
+        .map(|it| (&made.source[it.at.clone()], it.is_new_code))
+        .collect();
+    let new = format!(
+        "if ::chaos_rt::on({:#x}){{(a) % (b)}}",
+        1u64 << 32 | u64::from(id)
+    );
+    assert_eq!(pieces, [(new.as_str(), true), ("a + b", false)]);
+}
+
+#[test]
+fn the_number_of_the_build_is_in_each_switch() {
+    let source = "fn f() { a(); }";
+    let made = instrument(source, &found(source), &Without::default(), u32::MAX, E2021);
+    assert!(
+        made.source.contains("on(0xffffffff00000002)"),
+        "{}",
+        made.source
+    );
+}
+
+#[test]
+fn what_is_no_code_stays_as_it_is() {
+    let source = "\u{feff}#!/bin/a\r\n//! é\r\nstatic A: u8 = 1; // a + b\r\n/* c\r\n */ fn f() -> u8 {\r\n\t// a\r\n\td /* e */ + 1 // f\r\n}\r\n";
+    let made = all(source, E2021);
+    assert!(made.has_statics);
+    assert!(made.source.starts_with(
+        "\u{feff}#!/bin/a\r\n//! é\r\nstatic A: u8 = 1; // a + b\r\n/* c\r\n */ fn f() -> u8 {if"
+    ));
+    assert!(made.source.ends_with("d /* e */ + (if ::chaos_rt::on(0x100000007){2}else if ::chaos_rt::on(0x100000008){0}else {1})}) // f\r\n}\r\n"), "{}", made.source);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_stays_as_it_is() {
+    let found = found("fn f() { a(); }");
+    let made = instrument("fn f( {", &found, &Without::default(), 1, E2021);
+    assert_eq!(made.source, "fn f( {");
+    assert!(made.left_out.iter().all(|it| it.reason == BREAKS_FILE));
+    assert_eq!(made.left_out.len(), found.mutants.len());
+}
+
+#[test]
+fn deep_code_is_written() {
+    for (code, times) in [
+        ("a + (", 190),
+        ("if a { ", 1500),
+        ("g(b.c().first(), ", 300),
+    ] {
+        let ends = if code.ends_with("{ ") { "}" } else { ")" };
+        let source = format!(
+            "fn f() {{ x = {}a{}; }}",
+            code.repeat(times),
+            ends.repeat(times)
+        );
+        all(&source, E2021);
+    }
+}
