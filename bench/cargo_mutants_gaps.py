@@ -23,7 +23,8 @@ unless it changes nothing, as `vec![]` in a function that is only `Vec::new()`, 
   `"xyzzy".to_string()`, `T::from_iter([a])` and `once(a).collect()`, `[a; 2]` and `from_fn(|_| a)`,
   `1.try_into().unwrap()` and `NonZeroU8::new(1).unwrap()`.
   "a value that does not compile for this type": `Box::new("")`
-  is no `Box<str>`, and Chaos makes `"".into()`. The same for a `Box` of a slice, and for a `Cow`.
+  is no `Box<str>`, and Chaos makes `"".into()`. The same for a `Box` of a slice, and for
+  `Cow::Owned(Default::default().to_owned())`, of which the type is not known.
   A `Box<dyn ..>` or a `&dyn ..` has no value that can be made up.
   "test code behind a `cfg` that cargo-mutants does not know": such as `#[cfg(all(test, unix))]`.
   It only knows `#[cfg(test)]`, and no test tests such code.
@@ -48,6 +49,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import stryker_gaps  # noqa: E402
+from rust_reader import CLOSING, OPENING, closes, end_of, needs_test, tokens, tree  # noqa: E402
 
 CARGO_MUTANTS = "27.1.0"
 OTHER_SIDES = "the new sign takes other sides, where Chaos keeps those of the old one"
@@ -55,254 +57,17 @@ OTHER_WORDS = "the same value, written in another way"
 NOTHING = "changes nothing"
 NO_SUCH_VALUE = "a value that does not compile for this type"
 TEST_CODE = "test code behind a `cfg` that cargo-mutants does not know"
-# What a function gives back, and what cargo-mutants makes of it.
+# A type and what is in it, and what cargo-mutants makes of it.
 NO_SUCH_VALUES = [
-    (r"\bBox<str>", r"\bBox::new\(\""),
-    (r"\bBox<\[", r"\bBox::new\((Box|Vec)::leak\("),
-    (r"\bBox<dyn\b", r"\bBox::new\(Default::default\(\)\)"),
-    (r"&(?:'\w+ )?(?:mut )?\(?dyn\b", r"\bBox::leak\(Box::new\(Default::default\(\)\)\)"),
-    (r"\bCow<", r"\bCow::(Borrowed\(Default::default\(\)\)|Owned\(Default::default\(\)\.to_owned)"),
+    (r"\bBox<", r"str>", r"\bBox::new\(\""),
+    (r"\bBox<", r"\[", r"\bBox::new\((Box|Vec)::leak\("),
+    (r"\bBox<", r"dyn\b", r"(?<!leak\()\bBox::new\(Default::default\(\)\)"),
+    (r"&", r"(?:'\w+ )?(?:mut )?\(?dyn\b", r"\bBox::leak\(Box::new\(Default::default\(\)\)\)"),
+    (r"\bCow<", r"", r"\bCow::Owned\(Default::default\(\)\.to_owned"),
 ]
 COLLECTIONS = "HashSet|BTreeSet|HashMap|BTreeMap|VecDeque|BinaryHeap|LinkedList"
 # As in src/rust/find.rs. It is about one value, and the other reasons for `block` about all of them.
 CALLS_ITSELF = "`Default::default()` would call itself here"
-
-
-# --- Reading Rust. Source is one character per byte (latin-1), since both tools' places become
-# bytes. ----------------------------------------------------------------------------------------
-
-Token = collections.namedtuple("Token", "text start end")
-
-TOKEN = re.compile(
-    r"""
-    (?P<space>\s+|//[^\n]*)
-  | (?P<comment>/\*)
-  | (?P<raw>(?:b|c)?r(?P<hashes>\#*)".*?"(?P=hashes))
-  | (?:b|c)?"(?:\\.|[^"\\])*"
-  | b?'(?:\\.[^'\n]*|[\x00-\x26\x28-\x5b\x5d-\x7f]|[\x80-\xff]{2,4})'
-  | '[A-Za-z_\x80-\xff][\w\x80-\xff]*
-  | (?:r\#)?[A-Za-z_\x80-\xff][\w\x80-\xff]*
-  | 0x\w+
-  | \d\w*(?:\.\d\w*)?(?:(?<=[eE])[+-]\d\w*)?
-  | <<=|>>=|\.\.\.|\.\.=|::|->|=>|==|!=|<=|>=|&&|\|\||[-+*/%^&|]=|<<|>>|\.\.
-  | .
-    """,
-    re.X | re.S,
-)
-
-
-def after_comment(code, at):
-    """The end of the comment that starts here. Comments of Rust can hold others."""
-    depth = 0
-    for mark in re.compile(r"/\*|\*/").finditer(code, at):
-        depth += 1 if mark.group() == "/*" else -1
-        if depth == 0:
-            return mark.end()
-    return len(code)
-
-
-def tokens(code):
-    """The tokens of the code, without layout and comments."""
-    found, at = [], 0
-    while at < len(code):
-        match = TOKEN.match(code, at)
-        at = after_comment(code, at) if match["comment"] else match.end()
-        if not match["comment"] and not match["space"]:
-            found.append(Token(match.group(), match.start(), match.end()))
-    return found
-
-
-OPENING, CLOSING = "([{", ")]}"
-ASSIGNMENTS = ("=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>=")
-# From loose to tight. The first one goes from right to left.
-LEVELS = [
-    ASSIGNMENTS, ("||",), ("&&",), ("==", "!=", "<", "<=", ">", ">="), ("|",), ("^",), ("&",),
-    ("<<", ">>"), ("+", "-"), ("*", "/", "%"), ("as",),
-]  # fmt: skip
-LEVEL_OF = {sign: level for level, signs in enumerate(LEVELS) for sign in signs}
-# What ends an operand and is none itself.
-APART = {
-    ",", ";", ":", "=>", "->", "..", "..=", "...", "#", "@", "$", "let", "else", "for", "in", "return",
-    "break", "continue", "move", "async", "mut", "ref",
-}  # fmt: skip
-
-
-class Tree:
-    """Reads a piece of code as a tree of operators, calls and brackets. It does not know types or
-    items: those come out odd, but in the same way for the same tokens.
-
-    `held` is the index of an operator that takes the sides that `sign` would take."""
-
-    def __init__(self, texts, held=None, sign=None):
-        self.texts = texts
-        self.at = 0
-        self.held = held
-        self.sign = sign
-
-    def peek(self):
-        return self.texts[self.at] if self.at < len(self.texts) else ""
-
-    def next(self):
-        self.at += 1
-        return self.texts[self.at - 1]
-
-    def row(self, tested=False, statements=False):
-        """Everything up to the bracket that closes, or up to the block behind what is `tested`,
-        where a `{` does not start the fields of a struct."""
-        found = []
-        while self.peek() and self.peek() not in CLOSING:
-            before = self.at
-            if self.peek() == "{":
-                if tested:
-                    break
-                found.append(self.group())
-            elif self.is_branch() and statements and (not found or found[-1][0] in ("apart;", "branch", "{")):
-                # A statement. No operator behind it belongs to it.
-                branch = self.branch()
-                found.append(self.chain(branch, tested) if self.peek() in (".", "?") else branch)
-            elif self.is_head():
-                found.append(self.head())
-            elif self.peek() == "in":
-                self.next()
-                found.append(("in", self.row(tested=True)))
-            elif self.peek() in APART:
-                found.append(("apart;" if self.peek() == ";" else "apart", self.next()))
-            else:
-                found.append(self.expression(0, tested))
-                if self.at == before:
-                    found[-1] = ("apart", self.next())
-        return tuple(found)
-
-    def is_head(self):
-        behind = self.texts[self.at + 1] if self.at + 1 < len(self.texts) else ""
-        if self.peek() == "#":
-            return behind in ("[", "!")
-        return self.peek() in ("impl", "struct", "enum", "trait", "mod") or (self.peek() == "fn" and behind != "(")
-
-    def head(self):
-        """An attribute, or an item up to its `{` or `;`: no operator or call starts there."""
-        found, depth, attribute = [], 0, self.peek() == "#"
-        while self.peek() and (depth or self.peek() not in ("{", ";", *CLOSING)):
-            depth += (self.peek() in OPENING) - (self.peek() in CLOSING)
-            found.append(self.next())
-            if attribute and depth == 0 and found[-1] == "]":
-                break
-        return ("apart;", tuple(found))
-
-    def is_branch(self):
-        behind = self.texts[self.at + 1] if self.at + 1 < len(self.texts) else ""
-        return self.peek() in ("if", "while", "match") or (self.peek() in ("loop", "unsafe") and behind == "{")
-
-    def branch(self):
-        """An `if`, a `match` or a loop, with its blocks."""
-        name = self.next()
-        found = ["branch", name, self.row(tested=True)]
-        if self.peek() == "{":
-            found.append(self.group())
-        if name == "if" and self.peek() == "else":
-            self.next()
-            found.append(self.branch() if self.peek() == "if" else self.group() if self.peek() else None)
-        return tuple(found)
-
-    def group(self):
-        """What is in brackets, with them. `{ () }` is the same as `{}`."""
-        opening = self.next()
-        inside = self.row(statements=opening == "{")
-        if self.peek():
-            self.next()
-        if opening == "{" and inside == (("(", ()),):
-            inside = ()
-        return (opening, inside)
-
-    def expression(self, loosest, tested):
-        left = self.operand(tested)
-        while True:
-            sign = self.peek()
-            level = LEVEL_OF.get(self.sign if self.at == self.held else sign)
-            if level is None or level < loosest:
-                return left
-            self.next()
-            left = (sign, left, self.expression(level + (level > 0), tested))
-
-    def operand(self, tested):
-        sign = self.peek()
-        if sign in ("-", "!", "*", "&", "&&"):
-            self.next()
-            if sign[0] == "&" and self.peek() == "mut":
-                sign += self.next()
-            inner = ("before", sign.replace("&&", "&"), self.operand(tested))
-            return ("before", "&", inner) if sign.startswith("&&") else inner
-        if sign in ("|", "||"):
-            return self.closure(tested)
-        if self.is_branch():
-            return self.chain(self.branch(), tested)
-        if sign == "(":
-            group = self.group()
-            inside = group[1]
-            # Brackets around one thing only hold it together.
-            alone = len(inside) == 1 and inside[0] is not None and inside[0][0] not in ("apart", "apart;", "{")
-            return self.chain(inside[0] if alone else group, tested)
-        if sign == "[":
-            return self.chain(self.group(), tested)
-        if sign == "<":
-            return self.chain(("type", self.angle()), tested)
-        if not re.match(r"""[\w'"\x80-\xff]""", sign) or sign in APART or sign == "as":
-            return None
-        return self.chain(("name", self.next()), tested)
-
-    def closure(self, tested):
-        inputs = []
-        if self.next() == "|":
-            depth = 0
-            while self.peek() and (depth or self.peek() != "|"):
-                depth += (self.peek() in OPENING) - (self.peek() in CLOSING)
-                inputs.append(self.next())
-            if self.peek():
-                self.next()
-        return ("closure", tuple(inputs), self.expression(0, tested))
-
-    def angle(self):
-        """The types in `<..>`."""
-        found, depth = [], 0
-        while self.peek():
-            found.append(self.next())
-            depth += found[-1].count("<") - (found[-1].count(">") if found[-1] not in ("->", "=>") else 0)
-            if depth <= 0:
-                break
-        return tuple(found)
-
-    def chain(self, base, tested):
-        """Everything that is behind an operand: fields, calls, indexes, `?`."""
-        steps = []
-        if base[0] == "chain" and self.peek() != "(":
-            base, steps = base[1], list(base[2])
-        while True:
-            sign = self.peek()
-            if sign in (".", "::"):
-                self.next()
-                steps.append((sign, self.angle() if self.peek() == "<" else self.next() if self.peek() else ""))
-            elif sign == "?":
-                steps.append(self.next())
-            elif sign in ("(", "["):
-                steps.append(self.group())
-            elif sign == "!" and self.at + 1 < len(self.texts) and self.texts[self.at + 1] in OPENING:
-                steps.append((self.next(), self.group()))
-            elif sign == "{" and not tested and self.names_a_type():
-                steps.append(self.group())
-            else:
-                return ("chain", base, tuple(steps)) if steps else base
-
-    def names_a_type(self):
-        return self.at > 0 and re.match(r"[A-Z]", self.texts[self.at - 1]) is not None
-
-
-def tree(texts, held=None, sign=None, statements=True):
-    reader = Tree(texts, held, sign)
-    found = [reader.row(statements=statements)]
-    while reader.peek():
-        # A bracket that closes nothing.
-        found += [reader.next(), reader.row()]
-    return found
 
 
 # --- The two lists ------------------------------------------------------------------------------
@@ -368,20 +133,13 @@ def closing(text, opening):
     return len(text)
 
 
-def needs_test(condition):
-    """Whether a `cfg` with these tokens in it only holds in a test, as `needs_test` in
-    src/rust/find.rs tells it."""
-    if condition[:1] not in (["all"], ["any"]):
-        return condition == ["test"]
-    parts, depth = [[]], 0
-    for text in condition[2:-1]:
-        depth += (text == "(") - (text == ")")
-        if text == "," and depth == 0:
-            parts.append([])
-        else:
-            parts[-1].append(text)
-    held = [needs_test(part) for part in parts if part]
-    return any(held) if condition[0] == "all" else bool(held) and all(held)
+def has_no_such_value(returned, value):
+    """Whether this value cannot compile for the type. Only when each such part of the type is one
+    without that value: which part a value is for is not looked up."""
+    return any(
+        re.search(made, value) and re.search(outer, returned) and not re.search(rf"{outer}(?!{inner})", returned)
+        for outer, inner, made in NO_SUCH_VALUES
+    )
 
 
 class File:
@@ -418,18 +176,19 @@ class File:
         return min(start, self.starts[first] if first < len(self.starts) else start), max(end, ends)
 
     def closes(self, opening):
-        """The index of the token that closes this bracket."""
-        depth = 0
-        for at in range(opening, len(self.tokens)):
-            depth += (self.tokens[at].text in OPENING) - (self.tokens[at].text in CLOSING)
-            if depth == 0:
-                return at
-        return None
+        return closes(self.tokens, opening)
 
-    def line_before(self, offset):
-        """The line of the last token before this place."""
-        before = self.tokens[max(0, bisect.bisect_left(self.starts, offset) - 1)]
-        return self.source.count("\n", 0, before.start) + 1
+    def body_of(self, edit):
+        """Where the `{` of the function is whose value this replaces: right before it, or before
+        the attributes that the body starts with."""
+        at = bisect.bisect_left(self.starts, edit[0]) - 1
+        while at > 0 and self.tokens[at].text == "]":
+            opening = next(i for i in range(at, -1, -1) if self.tokens[i].text == "[" and self.closes(i) == at)
+            at = opening - 3
+        return self.tokens[max(at, 0)].start
+
+    def line_of(self, offset):
+        return self.source.count("\n", 0, offset) + 1
 
     def with_edit(self, piece, edit):
         start, end, new = edit
@@ -469,11 +228,10 @@ class File:
                 continue
             end = self.closes(at + 1)
             if end and needs_test([each.text for each in self.tokens[at + 4 : end - 1]]):
-                while self.tokens[end + 1].text == "#":
-                    end = self.closes(end + 2)
-                while self.tokens[end + 1].text not in ("{", ";"):
-                    end = self.closes(end + 1) if self.tokens[end + 1].text in OPENING else end + 1
-                last = self.closes(end + 1) if self.tokens[end + 1].text == "{" else end + 1
+                first = end + 1
+                while self.tokens[first].text == "#":
+                    first = self.closes(first + 1) + 1
+                last = end_of(self.tokens, first) - 1
                 if self.tokens[end].end <= edit[0] < self.tokens[last].end:
                     return True
         return False
@@ -489,7 +247,8 @@ class File:
                     return None, each
             return None
         if genre == "FnValue":
-            there = [each for each in there if each["mutator"] == "block"]
+            # A function can have others in it.
+            there = [each for each in there if each["mutator"] == "block" and each["start"] == self.body_of(edit)]
         for each in there:
             if self.is_same(edit, self.own_edit(each)):
                 return None, each
@@ -526,6 +285,8 @@ class File:
             if each["mutator"] != kind or (each["reason"] == CALLS_ITSELF and "Default::default()" not in new):
                 continue
             holds = each["start"] <= start and end <= each["end"]
+            if theirs["genre"] == "FnValue":
+                holds = each["start"] == self.body_of(edit)
             if holds or (head and head[0] <= each["start"] and each["end"] <= head[1]):
                 return each["reason"]
         return None
@@ -543,7 +304,7 @@ class File:
         if why := self.skipped(theirs, edit):
             return f"skipped: {why}"
         returned = (theirs["function"] or {}).get("return_type", "") if theirs["genre"] == "FnValue" else ""
-        if any(re.search(of, returned) and re.search(value, theirs["replacement"]) for of, value in NO_SUCH_VALUES):
+        if has_no_such_value(returned, theirs["replacement"]):
             return f"exception: {NO_SUCH_VALUE}"
         return f"exception: {TEST_CODE}" if self.in_test_code(edit) else None
 

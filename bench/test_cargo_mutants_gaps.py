@@ -180,11 +180,33 @@ class Gaps(unittest.TestCase):
             ("Box<[u8]>", "Box::new(Vec::leak(vec![0]))"),
             ("Option<Box<dyn Error>>", "Some(Box::new(Default::default()))"),
             ("Option<&'static (dyn Error)>", "Some(Box::leak(Box::new(Default::default())))"),
-            ("Cow<'_, T>", "Cow::Borrowed(Default::default())"),
+            ("Cow<'_, T>", "Cow::Owned(Default::default().to_owned())"),
+            ("(Box<str>, Box<str>)", '(Box::new(""), Box::new("xyzzy"))'),
         ]:
             self.assertEqual(reason(returned, value), ["exception: " + gaps.NO_SUCH_VALUE], returned)
         self.assertEqual(reason("Box<T>", "Box::new(Default::default())"), [])
         self.assertEqual(reason("Box<str>", "Default::default()"), [])
+        # `&OsStr` has a default.
+        self.assertEqual(reason("Cow<'static, OsStr>", "Cow::Borrowed(Default::default())"), [])
+        # The value may be for the part of the type where it is right.
+        self.assertEqual(reason("(Box<&str>, Box<str>)", '(Box::new(""), "".into())'), [])
+        self.assertEqual(reason("Result<&T, Box<dyn Error>>", "Ok(Box::leak(Box::new(Default::default())))"), [])
+
+    def test_a_function_in_a_function_has_a_body_of_its_own(self):
+        source = "fn o() -> V { fn i() -> V { b } i() }"
+        inner, outer = "{ b }", "{ fn i() -> V { b } i() }"
+        change = (VALUE, "b", "0", "fn i() -> V { b }")
+        self.assert_missing(source, change, ("block", outer, "{ 0 }"))
+        self.assert_same(source, change, ("block", inner, "{ 0 }"))
+        self.assert_missing(source, change, ("block", outer, "{ 0 }"), skipped=[("block", outer, "why")])
+        self.assert_excused("skipped: why", source, change, skipped=[("block", inner, "why")])
+        change = (VALUE, outer[2:-2], "vec![]", source)
+        self.assert_missing(source, change, ("block", inner, "{ Vec::new() }"))
+        self.assert_excused("exception: " + gaps.OTHER_WORDS, source, change, ("block", outer, "{ Vec::new() }"))
+
+    def test_a_body_with_an_attribute_in_it(self):
+        source = "fn f() -> V { #![allow(x)] b }"
+        self.assert_excused("exception: " + gaps.OTHER_WORDS, source, (VALUE, "b", "0"), ("block", "{ #![allow(x)] b }", "{ 0 }"))
 
     def test_a_value_that_is_there_already_changes_nothing(self):
         self.assert_excused(gaps.NOTHING, "fn f() -> T { Vec::new() }", (VALUE, "Vec::new()", "vec![]"))
@@ -193,6 +215,24 @@ class Gaps(unittest.TestCase):
         change = (BINARY, "+", "-")
         for cfg in ["all(test, unix)", "any(test)", "all(any(test, all(unix, test)))"]:
             source = f"#[cfg({cfg})] #[x] mod a {{ fn f(b: [u8; 3]) {{ b + c }} }}"
+            self.assert_excused("exception: " + gaps.TEST_CODE, source, change)
+        # What is behind the end of it is no test code.
+        for source in [
+            "struct A { #[cfg(all(test, unix))] a: u8, b: [u8; 1] } fn f() { b + c }",
+            "struct A { #[cfg(all(test, unix))] pub a: u8 } fn f() { b + c }",
+            "enum A { B, #[cfg(all(test, unix))] C(u8) } fn f() { b + c }",
+            "enum A { #[cfg(all(test, unix))] B { a: u8 }, C } fn f() { b + c }",
+            "fn f() { match a { #[cfg(all(test, unix))] B => 1, _ => b + c } }",
+            "fn f() { match a { #[cfg(all(test, unix))] B { a } => { 1 } _ => { b + c } } }",
+        ]:
+            self.assert_missing(source, change)
+        for source in [
+            "fn f() { match a { #[cfg(all(test, unix))] B { a } => { b + c } _ => 1 } }",
+            "fn f() { match a { #[cfg(all(test, unix))] B if a => b + c, _ => 1 } }",
+            "#[cfg(all(test, unix))] pub(crate) fn f<A, B>(a: A) { b + c }",
+            "#[cfg(all(test, unix))] impl<A, B> C<A, B> { fn f() { b + c } }",
+            "fn f() { #[cfg(all(test, unix))] if a { 1 } else { b + c } }",
+        ]:
             self.assert_excused("exception: " + gaps.TEST_CODE, source, change)
         for before in ["#[cfg(any(test, unix))]", "#[cfg(not(test))]", "#[cfg(all(test, unix))] mod b;", "#[cfg(all(test, unix))] fn g() {}"]:
             self.assert_missing(f"{before} fn f() {{ b + c }}", change)
@@ -225,18 +265,6 @@ class Gaps(unittest.TestCase):
         self.assert_missing(source, change, skipped=own)
         change = (VALUE, "a", "Default::default()", "fn f() -> T { a }")
         self.assert_excused("skipped: " + gaps.CALLS_ITSELF, source, change, skipped=own)
-
-
-class Tokens(unittest.TestCase):
-    def test_tokens(self):
-        for code, wanted in [
-            ("a/*/* b */*/+c // d\n- e", ["a", "+", "c", "-", "e"]),
-            (r"""r#"a"b"# b"\"" 'a' '\'' 'a b'c'""", ['r#"a"b"#', r'b"\""', "'a'", r"'\''", "'a", "b'c'"]),
-            ("0..=1.5e-3 a.0.1 1.max(2)", ["0", "..=", "1.5e-3", "a", ".", "0.1", "1", ".", "max", "(", "2", ")"]),
-            ("a<<=b>>c::<d>", ["a", "<<=", "b", ">>", "c", "::", "<", "d", ">"]),
-            ("r#type br\"a\\\"", ["r#type", 'br"a\\"']),
-        ]:
-            self.assertEqual([each.text for each in gaps.tokens(code)], wanted)
 
 
 def installed():

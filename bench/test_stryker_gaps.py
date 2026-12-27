@@ -2,9 +2,14 @@
 is not run: each test writes down what it would list. Run with
 `python3 -m unittest discover -s bench`. Needs Node and npm, for Stryker's instrumenter."""
 
+import argparse
+import contextlib
+import io
 import os
 import re
+import tempfile
 import unittest
+from unittest import mock
 
 import random_typescript
 import stryker_gaps
@@ -237,6 +242,17 @@ class Gaps(unittest.TestCase):
 
 
 class Totals(unittest.TestCase):
+    def test_a_file_that_is_not_utf_8_is_not_compared(self):
+        with tempfile.NamedTemporaryFile(suffix=".rs") as file:
+            file.write(b"\xff")
+            file.flush()
+            options = argparse.Namespace(chaos="chaos", quiet=False, files=[file.name])
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                code = stryker_gaps.compare_files(options, mock.Mock())
+        self.assertEqual(code, 1)
+        self.assertIn("not compared: it is not UTF-8", said.getvalue())
+
     def test_kinds_are_counted_with_their_shortest_example(self):
         total = stryker_gaps.Total()
         gap = {"line": 1, "kind": "K", "original": "a + b", "replacement": "a - b", "chaos": ["a -> b"]}

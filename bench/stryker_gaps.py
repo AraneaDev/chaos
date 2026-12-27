@@ -169,8 +169,13 @@ def compare_files(options, helper, *list_options, list_of=chaos_list):
     chaos = os.path.abspath(options.chaos) if "/" in options.chaos else options.chaos
     total = Total()
     for file in options.files:
-        with open(file, "rb") as opened:
-            source = opened.read().decode()
+        try:
+            with open(file, "rb") as opened:
+                source = opened.read().decode()
+        except UnicodeDecodeError:
+            total.not_compared.append(file)
+            print(f"{file}: not compared: it is not UTF-8", file=sys.stderr)
+            continue
         listing, refused = list_of(chaos, file, *list_options)
         answer = helper.compare(file, source, listing)
         if "error" in answer:

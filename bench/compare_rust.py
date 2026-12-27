@@ -9,9 +9,9 @@ FILE is relative to PROJECT, the folder of the package or of its workspace. Both
 of the package of the file, and get the same number of workers.
 
 Everything that builds or runs code of the project does so in `bwrap`, and without a `bwrap` that
-works this script refuses to start. In there the disk can only be read, the home folder, /tmp and
-/run are empty, there is no network, and other processes are not there. Only a short temporary
-folder can be written to: it has the copy of each tool, the HOME, the folder for temporary files and
+works this script refuses to start. In there are only the programs of the system, what rustup and
+cargo have, and a few variables. There is no network, no other process, and no socket of the user.
+Only a short temporary folder can be written to: it has the copy of each tool, the HOME, the folder for temporary files and
 what cargo builds, and it is removed afterwards, also on Ctrl-C and on errors. So the project is
 never written to. When a file of it has changed all the same, the result does not count and says
 which one. Nothing is fetched: run `cargo fetch` in the project first.
@@ -49,6 +49,7 @@ import cargo_mutants_gaps as gaps  # noqa: E402
 import compare_php  # noqa: E402
 import compare_python as shared  # noqa: E402
 import compare_typescript as other  # noqa: E402
+import rust_reader  # noqa: E402
 
 SetupError = shared.SetupError
 NAME = "cargo-mutants"
@@ -60,8 +61,16 @@ VERDICTS = {
 }
 # Every mutant was tested, and all were caught, some were missed, or some took too long.
 FINISHED = (0, 2, 3)
-# These would lead cargo to another folder or another runner, or give a tool other settings.
-NOT_GIVEN = re.compile(r"CARGO_(TARGET|BUILD_TARGET|MUTANTS|MANIFEST|PKG|BIN|CRATE)|CARGO$|CHAOS_|RUSTUP_TOOLCHAIN$")
+# All that can be seen of the disk in the sandbox, next to what rustup and cargo have. The last one
+# is for how much memory there is.
+VISIBLE = ("/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/sys/fs/cgroup")
+# The variables of the user that both tools get, and those that the sandbox sets.
+GIVEN = (
+    "PATH", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "CARGO_PROFILE_DEV_DEBUG",
+)  # fmt: skip
+OWN = ("HOME", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "CARGO_NET_OFFLINE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
+# What the report of Chaos can call its number of tests. It does not have one yet.
+TEST_COUNTS = ("tests_used", "tests_run", "tests")
 
 
 # --- Reading results. Tested in bench/test_compare_rust.py. ---------------------------------
@@ -80,7 +89,7 @@ def cargo_mutants_mutants(report, source, listing):
         same, change = file.match(theirs, edit, listing["mutants"]) or (None, None)
         gap, first = file.gap(theirs, edit), theirs["span"]["start"]
         # The body of a function starts at its `{`.
-        line = change["line"] if change else file.line_before(start) if theirs["genre"] == "FnValue" else first["line"]
+        line = change["line"] if change else file.line_of(file.body_of(edit)) if theirs["genre"] == "FnValue" else first["line"]
         found.append(
             {
                 "line": line,
@@ -99,14 +108,17 @@ def cargo_mutants_mutants(report, source, listing):
     return sorted(found, key=lambda m: (m["line"], m["column"], m["mutator"], m["replacement"]))
 
 
-def cargo_mutants_problems(report, mutants):
-    """Everything that makes a run of cargo-mutants not count."""
+def cargo_mutants_problems(report, mutants, listed):
+    """Everything that makes a run of cargo-mutants not count. `listed` is every mutant it was going
+    to test, from `mutants.json`. The total in the report only counts what it has tested so far."""
     found = []
+    if not report.get("end_time"):
+        found.append("cargo-mutants did not come to its end")
     first = [each["summary"] for each in report["outcomes"] if each["scenario"] == "Baseline"]
     if first != ["Success"]:
         found.append("cargo-mutants has no good run of the tests without any change")
-    if len(mutants) != report["total_mutants"]:
-        found.append(f"cargo-mutants counts {report['total_mutants']} mutants and reports {len(mutants)}")
+    if len(mutants) != len(listed):
+        found.append(f"cargo-mutants has {len(mutants)} of the {len(listed)} mutants in its list")
     if not mutants:
         found.append("cargo-mutants made no mutants")
     elif not any(m["verdict"] in other.CAUGHT for m in mutants):
@@ -137,27 +149,46 @@ def tests_in(log):
 
 
 def judged(mutants, chaos):
-    """What both tools say about the same change. The report of Chaos names a survivor by its line
+    """What both tools say about the same change, `same` by what makes it the same. The report of Chaos names a survivor by its line
     and its code. When that fits several and not all of them survived, it is not known which did."""
     verdicts = collections.defaultdict(set)
     for m in chaos:
         verdicts[other.change_id(m)].add(m["verdict"])
-    found = {"same": 0, "only_chaos_missed": [], "only_chaos_caught": [], "not_there": [], "unclear": []}
+    same = collections.Counter()
+    found = {name: [] for name in ("only_chaos_missed", "only_chaos_caught", "not_there", "unclear", "not_compiled")}
     for m in mutants:
+        own = None if m["same_as"] is None else chaos[m["same_as"]]
+        unclear = own and (own["verdict"] == "caught or not measured" or len(verdicts[other.change_id(own)]) > 1)
         if m["verdict"] not in other.DECIDED:
+            found["not_compiled"].append({**m, "chaos": "unclear" if unclear else own["verdict"] if own else m["how"]})
             continue
-        if m["same_as"] is None:
+        if own is None:
             found["not_there"].append(m)
             continue
-        own = chaos[m["same_as"]]
         caught_there, caught_here = m["verdict"] in other.CAUGHT, own["verdict"] == "caught"
-        if own["verdict"] == "caught or not measured" or len(verdicts[other.change_id(own)]) > 1:
+        if unclear:
             found["unclear"].append(m)
         elif caught_there == caught_here:
-            found["same"] += 1
+            same[m["how"]] += 1
         else:
             found["only_chaos_caught" if caught_here else "only_chaos_missed"].append(m)
-    return found
+    return {"same": dict(same), **found}
+
+
+def tests_compared(ran, report):
+    """`(problem or None, note)` about whether both tools ran as many tests."""
+    count = next((report[name] for name in TEST_COUNTS if isinstance(report.get(name), int)), None)
+    note = f"Tests in the first run of cargo-mutants: {ran['passed']} passed, {ran['ignored']} ignored"
+    if count is None:
+        return None, f"{note}. NOT COMPARED with Chaos: its report has no number of tests"
+    if count != ran["passed"]:
+        return f"cargo-mutants ran {ran['passed']} tests and Chaos {count}", note
+    return None, f"{note}. Chaos ran as many"
+
+
+def told(m):
+    how = "" if m["how"] == "the same" else f" [{m['how']}]"
+    return f"{m['place']} {other.mutant_line(m)}{how}"
 
 
 def add_judged(result):
@@ -169,26 +200,34 @@ def add_judged(result):
     found = result["judged"] = judged(mutants, chaos["mutants"])
     result["by_genre"] = compare_php.by_mutator(mutants, chaos["mutants"])
     result["times"] = {NAME: middle["times"], "chaos": {"total": chaos["seconds"]}}
-    notes = ["", "Changes that both tools make", f"  the same verdict for {found['same']} changes"]
+    notes = ["", "Changes that both tools make", f"  the same verdict: {sum(found['same'].values())}"]
+    notes += [f"    {count} {how}" for how, count in sorted(found["same"].items())]
     for name, title in (
         ("only_chaos_missed", "cargo-mutants caught them or stopped them for time, Chaos did not"),
         ("only_chaos_caught", "Chaos caught them, cargo-mutants did not"),
         ("unclear", "the report of Chaos does not tell which of several it is"),
     ):
         notes.append(f"  {title}: {len(found[name])}")
-        for m in found[name]:
-            how = "" if m["how"] == "the same" else f" [{m['how']}]"
-            notes.append(f"    {m['place']} {other.mutant_line(m)}{how}")
+        notes += [f"    {told(m)}" for m in found[name]]
+    notes += ["", f"Changes that do not compile for cargo-mutants: {len(found['not_compiled'])}"]
+    for verdict in sorted({m["chaos"] for m in found["not_compiled"]}):
+        some = [m for m in found["not_compiled"] if m["chaos"] == verdict]
+        notes += [f"  Chaos says {verdict}: {len(some)}", *(f"    {told(m)}" for m in some)]
     notes += ["", f"Changes that Chaos does not test or make: {len(found['not_there'])}"]
     for (how, verdict), count in sorted(collections.Counter((m["how"], m["verdict"]) for m in found["not_there"]).items()):
         notes.append(f"  {count} {verdict}: {how}")
+        if verdict == "Survived":
+            notes += [f"    {told(m)}" for m in found["not_there"] if (m["how"], m["verdict"]) == (how, verdict)]
     notes += ["", "Survivors of cargo-mutants by genre, and how many are on a line where Chaos has one too"]
     for name, counts in result["by_genre"].items():
         lines = f", not on {', '.join(map(str, counts['lines']))}" if counts["lines"] else ""
         notes.append(f"  {name}: {counts['survived']}, {counts['also']} too{lines}")
     spent = ", ".join(f"{name} {shared.fmt_seconds(value)}" for name, value in middle["times"].items())
     notes += ["", f"Time of cargo-mutants: {spent}"]
-    notes.append(f"Tests in its first run: {middle['tests']['passed']} passed, {middle['tests']['ignored']} ignored")
+    problem, note = tests_compared(middle["tests"], chaos["report"])
+    notes.append(note)
+    if problem:
+        result.update(counts=False, setup_problems=[*result.get("setup_problems", []), problem])
     notes.append(f"Chaos skipped {chaos['counts']['skipped_share']:.1%} of its mutants")
     result["notes"] = notes
 
@@ -200,22 +239,25 @@ def thin_source(source, keep_every):
     """`(source, names of the tests that stay, names of those that go)`. A test that goes is ignored
     from then on, so no line moves and what only it uses still compiles."""
     code = source.encode().decode("latin-1")
-    found = gaps.tokens(code)
-    file = gaps.File(source.encode(), {})
+    found = rust_reader.tokens(code)
     tests, at = [], 0
-    while at < len(found) - 1:
+    while at < len(found) - 3:
+        if (found[at].text, found[at + 1].text) == ("macro_rules", "!"):
+            at = (rust_reader.closes(found, at + 3) or at) + 1
+            continue
         if (found[at].text, found[at + 1].text) != ("#", "["):
             at += 1
             continue
         # All attributes of one thing.
         first, names = at, set()
         while at < len(found) - 1 and (found[at].text, found[at + 1].text) == ("#", "["):
-            end = file.closes(at + 1)
+            end = rust_reader.closes(found, at + 1)
             if end is None:
                 break
             path = [each.text for each in found[at + 2 : end]]
             # As in src/rust/find.rs: `#[test]` and what is named like it, such as `#[tokio::test]`.
-            names.add((path[: path.index("(")] if "(" in path else path or [""])[-1])
+            until = next((i for i, text in enumerate(path) if text in ("(", "=")), len(path))
+            names.add(path[until - 1] if until else "")
             at = end + 1
         else:
             if "ignore" not in names and any(name.endswith("test") for name in names):
@@ -240,8 +282,11 @@ def thin(folder, keep_every, package):
     for where, names, files in os.walk(os.path.join(folder, package)):
         names[:] = sorted(name for name in names if name not in ("target", ".git"))
         for path in (os.path.join(where, name) for name in sorted(files) if name.endswith(".rs")):
-            with open(path, "rb") as opened:
-                source = opened.read().decode()
+            try:
+                with open(path, "rb") as opened:
+                    source = opened.read().decode()
+            except UnicodeDecodeError:
+                raise SetupError(f"{os.path.relpath(path, folder)} is not UTF-8, so its tests cannot be left out")
             text, kept, left = thin_source(source, keep_every)
             if kept:
                 selection[os.path.relpath(path, folder)] = {"total": len(kept) + len(left), "kept": kept, "left_out": left}
@@ -256,7 +301,9 @@ def thin(folder, keep_every, package):
 
 
 def sandbox(args, work):
-    """The start of a command that runs the rest of it in `bwrap`, where only `work` can be written."""
+    """The start of a command that runs the rest of it in `bwrap`, where only `work` can be written.
+    What is there is what is named here: the rest of the disk has sockets of the user in it, such as
+    those of systemd, which a program can use without a network."""
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise SetupError("this needs `bwrap` (bubblewrap): changed code of a project only runs in a sandbox")
@@ -266,26 +313,36 @@ def sandbox(args, work):
     own = os.path.join(work, "h")
     for folder in (os.path.join(own, ".cargo"), os.path.join(work, "t")):
         os.makedirs(folder, exist_ok=True)
-    command = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-    for folder in ("/tmp", "/run", home):
-        command += ["--tmpfs", os.path.realpath(folder)]
+    # Without the variables of the user also for `bwrap` itself, whose own can be read in `/proc`.
+    command = ["env", "-i", bwrap, "--clearenv", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    for path in VISIBLE:
+        if os.path.islink(path):
+            command += ["--symlink", os.readlink(path), path]
+        elif os.path.isdir(path):
+            command += ["--ro-bind", path, path]
     command += ["--bind", work, work]
-    # The parts of the home that are needed. What cargo has fetched goes into a home of its own, in
-    # which it can write its locks.
+    # What cargo has fetched goes into a home of its own, in which it can write its locks.
     needed = [(path, path) for path in (rustup, os.path.join(cargo, "bin"), args.chaos, args.cargo_mutants)]
     needed += [(os.path.join(cargo, name), os.path.join(own, ".cargo", name)) for name in ("registry", "git", "config.toml")]
     for path, there in needed:
         if os.path.exists(path):
             command += ["--ro-bind", os.path.realpath(path), there]
-    for name in os.environ:
-        if NOT_GIVEN.match(name):
-            command += ["--unsetenv", name]
-    for name, value in (
-        ("HOME", own), ("TMPDIR", os.path.join(work, "t")), ("CARGO_HOME", os.path.join(own, ".cargo")),
-        ("RUSTUP_HOME", rustup), ("CARGO_NET_OFFLINE", "true"),
-    ):  # fmt: skip
+    # Not `/dev/null`: a device cannot be opened there.
+    empty = os.path.join(work, "empty")
+    open(empty, "w").close()
+    for name in ("credentials.toml", "credentials"):
+        # The folder can be one of those that are visible.
+        if os.path.exists(os.path.join(cargo, name)):
+            command += ["--ro-bind", empty, os.path.join(cargo, name)]
+    given = {name: value for name, value in shared.tool_env(args.names, work)[0].items() if name in GIVEN}
+    given |= {
+        "HOME": own, "TMPDIR": os.path.join(work, "t"), "CARGO_HOME": os.path.join(own, ".cargo"),
+        "RUSTUP_HOME": rustup, "CARGO_NET_OFFLINE": "true",
+        "XDG_CONFIG_HOME": os.path.join(work, "cfg"), "XDG_CACHE_HOME": os.path.join(work, "c"),
+    }  # fmt: skip
+    for name, value in given.items():
         command += ["--setenv", name, value]
-    command += ["--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent"]
+    command += ["--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--remount-ro", "/"]
     tried = subprocess.run([*command, "true"], capture_output=True, text=True, cwd=work)
     if tried.returncode != 0:
         raise SetupError(f"`bwrap` does not work here, and nothing runs without it: {tried.stderr.strip()[-300:]}")
@@ -328,8 +385,7 @@ def host(args, folder):
 
 
 def in_sandbox(args, folder, *command):
-    env, _ = shared.tool_env(args.names, folder)
-    code, out, err, _ = shared.run_process([*args.sandbox, *command], folder, env)
+    code, out, err, _ = shared.run_process([*args.sandbox, *command], folder, {})
     if code != 0:
         raise SetupError(f"`{' '.join(command)}` does not work in the sandbox: {err.strip()[-500:]}")
     return out
@@ -377,11 +433,10 @@ def run_cargo_mutants(args, copies):
         *args.sandbox, args.cargo_mutants, "mutants", "--dir", copies.mutants, "--workspace", "--file", args.file,
         "--jobs", str(args.workers), "--no-config", "--no-shuffle", "--colors", "never", "--output", out,
     ]  # fmt: skip
-    env, _ = shared.tool_env(args.names, copies.mutants)
-    # `--unsetenv` in the sandbox takes the one of the user away, so this goes behind it.
+    # The sandbox takes all variables away, so this goes behind it.
     runner = f"CARGO_TARGET_{re.sub('[-.]', '_', copies.host).upper()}_RUNNER"
     command[len(args.sandbox) : len(args.sandbox)] = ["env", f"{runner}={copies.limit}"]
-    code, said, err, seconds = shared.run_process(command, copies.mutants, env)
+    code, said, err, seconds = shared.run_process(command, copies.mutants, {})
     run = {"seconds": seconds, "problems": []}
     report = os.path.join(out, "mutants.out", "outcomes.json")
     if code not in FINISHED or not os.path.exists(report):
@@ -390,12 +445,14 @@ def run_cargo_mutants(args, copies):
         return run
     with open(report) as opened:
         report = json.load(opened)
+    with open(os.path.join(out, "mutants.out", "mutants.json")) as opened:
+        listed = json.load(opened)
     with open(os.path.join(out, "mutants.out", "log", "baseline.log"), errors="replace") as opened:
         run["tests"] = tests_in(opened.read())
     run["times"] = times(report, seconds)
     run["mutants"] = cargo_mutants_mutants(report, copies.source, copies.listing)
     run["counts"] = other.stryker_counts(run["mutants"])
-    run["problems"] += cargo_mutants_problems(report, run["mutants"])
+    run["problems"] += cargo_mutants_problems(report, run["mutants"], listed)
     return run
 
 
@@ -423,7 +480,6 @@ def run_all(args, work):
         raise SetupError(f"this needs cargo-mutants {gaps.CARGO_MUTANTS}, and there is: {version or 'nothing'}")
     args.sandbox = sandbox(args, work)
     copies = Copies(args, work)
-    not_given = {*shared.tool_env(args.names, work)[1], *filter(NOT_GIVEN.match, os.environ)}
     header = {
         "file": args.file,
         "tests": "all of the package",
@@ -432,8 +488,8 @@ def run_all(args, work):
         "chaos": shared.tool_version(args, shlex.quote(args.chaos)),
         NAME: f"{version}, at most {args.memory} MB for a test program",
         "rust": f"{copies.rustc} for {copies.host}",
-        "sandbox": "bwrap: disk read-only, no network, own processes, home and temporary files in the trial folder",
-        "variables the tools do not get": " ".join(sorted(not_given)) or "(none)",
+        "sandbox": "bwrap: only system and Rust, read-only, no network, own processes, home and temporary files in the trial folder",
+        "variables of the user that the tools get": " ".join(name for name in GIVEN if name in os.environ) or "(none)",
         "copy": "git ls-files and Cargo.lock" if args.use_git else "whole folder without caches",
         "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         **shared.selection_header(args.keep_every, copies.selection),
