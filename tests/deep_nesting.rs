@@ -230,3 +230,71 @@ fn the_shapes_that_python_compiles_are_accepted_also_on_a_small_stack() {
         .join()
         .unwrap();
 }
+
+fn rust_mutants(source: &str) -> Result<usize, String> {
+    chaos::rust::find::find_mutants(source, &FindOptions::default())
+        .map(|found| found.mutants.len())
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn a_million_brackets_in_rust_are_refused() {
+    let count = 1_000_000;
+    for (open, close) in [("(", ")"), ("[", "]"), ("{", "}")] {
+        for close in [close, ""] {
+            let source = format!("fn f() {{\n{}{}}}", open.repeat(count), close.repeat(count));
+            let error = rust_mutants(&source).unwrap_err();
+            assert!(
+                error.ends_with("the code is nested too deep"),
+                "{open}{close}: {error}"
+            );
+        }
+    }
+}
+
+/// Nearly the most of each shape that is let through.
+#[test]
+fn the_deepest_rust_that_is_let_through_does_not_overflow() {
+    for (before, link, middle, after) in [
+        ("a = 1", " + 1", "", ""),
+        ("a = b", " && b", "", ""),
+        ("a = b", ".c()", "", ""),
+        ("a = b", "()", "", ""),
+        ("a = b", "?", "", ""),
+        ("a = b", " as c", "", ""),
+        ("a = ", "!", "b", ""),
+        ("a = ", "-", "b", ""),
+        ("", "a = ", "b", ""),
+        ("a = ", "&", "b", ""),
+        ("a = ", "|| ", "b", ""),
+        ("", "return ", "b", ""),
+        ("if a { b() }", " else if a { b() }", "", ""),
+        ("a = ", "(", "b", ")"),
+        ("a = ", "[", "1", "]"),
+        ("a = ", "b(", "1", ")"),
+        ("", "{", "b()", "}"),
+        ("", "if a {", "b()", "}"),
+        ("", "a(|| {", "b()", "})"),
+        ("", "match a { _ => ", "b()", "}"),
+        ("a = ", "vec![", "b", "]"),
+        ("let a: ", "A<", "B", ">"),
+        ("let a: ", "&", "B", ""),
+        ("let ", "&", "b", " = c"),
+        ("let ", "A(", "b", ")"),
+    ] {
+        let source = |count: usize| {
+            format!(
+                "fn f() {{ {before}{}{middle}{}; }}",
+                link.repeat(count),
+                after.repeat(count)
+            )
+        };
+        let mut count = 40_000;
+        // What is refused takes no time.
+        while let Err(error) = rust_mutants(&source(count)) {
+            assert!(error.ends_with("nested too deep"), "{link}: {error}");
+            count = count * 95 / 100;
+        }
+        assert!((700..40_000).contains(&count), "{count} of {link}");
+    }
+}

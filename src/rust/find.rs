@@ -1,0 +1,608 @@
+//! Finds the places in Rust source where a mutant can be made.
+//!
+//! The walk is a pre-order walk, so a node emits its own mutants before those of its children, as
+//! in `python::find`. Each family of mutators has its own file. A replacement of an expression is
+//! shown without brackets around the whole, so whoever writes it into a file puts them there. It
+//! is made of the tokens of the source, without comments and always on one line.
+//!
+//! What `Mutant::place` says here, besides an expression that is replaced where it stands:
+//! - `Statement` with a `;` as the replacement: a statement that is left out.
+//! - `Statement` with `false`: the span is the whole test of the `if` or `while` in `statement`, and
+//!   has a `let` in it.
+//! - `Statement` with `[]`: the span is what the `for` in `statement` goes over.
+//! - `FunctionBody`: the replacement is a block with one value or none.
+//! - `MatchCase`: the span is the pattern of an arm, without its guard.
+
+mod calls;
+mod conditions;
+mod functions;
+mod literals;
+mod loops;
+mod macros;
+mod matches;
+mod operators;
+#[cfg(test)]
+mod testing;
+mod values;
+
+use super::parse::{STACK_BYTES, Token, TokenKind, place_of, read, span_of};
+use crate::find::{FindError, FindOptions, Found, LineStarts, line_starts, normalise, numbered};
+use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
+use crate::stack::on_stack;
+use conditions::Role;
+use loops::Around;
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::result::Result;
+use syn::visit::{self, Visit};
+use syn::*;
+
+pub fn find_mutants(source: &str, options: &FindOptions) -> Result<Found, FindError> {
+    on_stack(STACK_BYTES, || find_in(source, options)).map_err(|_| FindError::NoThread)?
+}
+
+fn find_in(source: &str, options: &FindOptions) -> Result<Found, FindError> {
+    let parsed = read(source)?;
+    let mut finder = Finder::new(source, &parsed.tokens, options);
+    if !is_test(&parsed.file.attrs) {
+        finder.visit_file(&parsed.file);
+    }
+    Ok(Found {
+        mutants: numbered(finder.mutants),
+        skipped: finder.skipped,
+    })
+}
+
+/// Whether there is a `static` or a `thread_local!` outside of test code, so that one test can
+/// leave something behind for the next. `lazy_static!` makes statics too.
+pub fn has_statics(file: &File) -> bool {
+    struct Statics(bool);
+    impl<'ast> Visit<'ast> for Statics {
+        fn visit_item(&mut self, it: &'ast Item) {
+            if !is_test(attributes_of_item(it)) {
+                visit::visit_item(self, it);
+            }
+        }
+        fn visit_item_static(&mut self, _: &'ast ItemStatic) {
+            self.0 = true;
+        }
+        fn visit_macro(&mut self, it: &'ast Macro) {
+            self.0 |= ["thread_local", "lazy_static"].contains(&name_of(&it.path).as_str());
+        }
+    }
+    let mut statics = Statics(false);
+    if !is_test(&file.attrs) {
+        statics.visit_file(file);
+    }
+    statics.0
+}
+
+const LONG_CHAIN: &str = "one of more than 200 operators or calls in a row";
+const CONSTANT: &str = "a constant cannot hold a switch";
+const PATTERN: &str = "a pattern cannot hold a switch";
+const UNSAFE: &str = "code that is marked unsafe as a whole";
+const DECLARATION: &str = "a declaration cannot hold a switch";
+const LET: &str = "a `let` cannot be a side of `||`";
+const LET_GUARD: &str = "a `let` in the guard of an arm";
+const NO_VALUE: &str = "no value can be made up for this type";
+const CALLS_ITSELF: &str = "`Default::default()` would call itself here";
+const BYTES: &str = "an empty text of bytes has another type";
+
+/// How many operators and calls around another one still let it have mutants. Each mutant
+/// holds the whole text of its operator, which adds up in a long chain.
+const MAX_OPERATORS: usize = 200;
+
+/// A byte order mark is no part of the first line.
+const BOM: &str = "\u{feff}";
+
+struct Finder<'t> {
+    source: &'t str,
+    tokens: &'t [Token],
+    options: &'t FindOptions,
+    lines: LineStarts,
+    /// The line and the offset of the last mutant, and the characters before it on that line. A
+    /// line can hold a whole file, so they are not counted anew for each mutant.
+    column: (u32, usize, usize),
+    scope: Vec<String>,
+    /// How many operators and calls the walk is inside of, brackets or not.
+    operators: usize,
+    /// Set just before the walk goes to an expression.
+    role: Role,
+    /// Set just before the walk goes to what a method, a field or a `?` is on: the whole chain.
+    chain: Option<Span>,
+    /// The loops and named blocks around, the nearest last.
+    around: Vec<Around>,
+    /// What can take the place of a value that is given back here. Nothing when the type is not
+    /// known, as in most closures.
+    instead: Vec<String>,
+    /// Whether the walk is in an `impl Default`.
+    in_default: bool,
+    /// Why nothing can change where the walk is. What would have changed is noted.
+    blocked: Option<&'static str>,
+    noted: HashSet<(Span, Mutator)>,
+    /// Where the blocks start whose last value was left out already.
+    unit_blocks: HashSet<usize>,
+    /// As in `Mutant`, for the comparison at hand.
+    compared: Option<(&'static str, &'static str)>,
+    mutants: Vec<Mutant>,
+    skipped: Vec<Skipped>,
+}
+
+impl<'t> Finder<'t> {
+    fn new(source: &'t str, tokens: &'t [Token], options: &'t FindOptions) -> Self {
+        Finder {
+            source,
+            tokens,
+            options,
+            lines: line_starts(source),
+            column: (0, 0, 0),
+            scope: Vec::new(),
+            operators: 0,
+            role: Role::Value,
+            chain: None,
+            around: Vec::new(),
+            instead: Vec::new(),
+            in_default: false,
+            blocked: None,
+            noted: HashSet::new(),
+            unit_blocks: HashSet::new(),
+            compared: None,
+            mutants: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    // Source helpers.
+
+    fn text(&self, range: Span) -> &'t str {
+        &self.source[range.start..range.end]
+    }
+
+    /// The code in `range` on one line and without comments, with `edits` in the place of what
+    /// they cover. There is a space where the source has any, except where a line that was broken
+    /// up comes together again.
+    fn splice(&self, range: Span, edits: &[(Span, String)]) -> String {
+        let mut out = String::new();
+        let mut end = range.start;
+        let first = (self.tokens).partition_point(|token| token.span.start < range.start);
+        let inside = (self.tokens[first..].iter()).take_while(|token| token.span.end <= range.end);
+        for Token { span, kind } in inside {
+            let edit =
+                (edits.iter()).find(|(edit, _)| edit.start <= span.start && span.end <= edit.end);
+            let text = match edit {
+                Some((edit, _)) if edit.start != span.start => {
+                    end = span.end;
+                    continue;
+                }
+                Some((_, text)) => Cow::Borrowed(text.as_str()),
+                None if *kind == TokenKind::Literal => literals::on_one_line(self.text(*span)),
+                None => Cow::Borrowed(self.text(*span)),
+            };
+            let between = &self.source[end..span.start];
+            let joins = between.contains('\n')
+                && (out.ends_with(['(', '['])
+                    || text.starts_with([')', ']', ',', ';', '?'])
+                    || text.starts_with('.') && !out.ends_with(','));
+            if !out.is_empty() && !between.is_empty() && !joins {
+                out.push(' ');
+            }
+            out.push_str(&text);
+            end = span.end;
+        }
+        out
+    }
+
+    /// The text of an expression without the brackets around it.
+    fn bare(&self, it: &Expr) -> String {
+        self.splice(span_of(without_brackets(it)), &[])
+    }
+
+    // Recording.
+
+    fn is_long(&self) -> bool {
+        self.operators > MAX_OPERATORS
+    }
+
+    /// Whether a chain is too long for mutants at this place, which is then noted. `sign` is only
+    /// a part of what would change: to ask for all of it at each link takes too long.
+    fn too_long(&mut self, mutator: Mutator, sign: Span) -> bool {
+        let long = self.is_long();
+        if long && self.wanted(mutator) {
+            self.skip(mutator, sign, LONG_CHAIN);
+        }
+        long
+    }
+
+    fn wanted(&self, mutator: Mutator) -> bool {
+        !self.options.off.contains(&mutator) && (mutator != Mutator::String || self.options.strings)
+    }
+
+    /// Once for each place and kind.
+    fn skip(&mut self, mutator: Mutator, span: Span, reason: &'static str) {
+        if self.wanted(mutator) && self.noted.insert((span, mutator)) {
+            self.skipped.push(Skipped {
+                line: self.lines.line_of(span.start),
+                span,
+                mutator,
+                reason,
+            });
+        }
+    }
+
+    /// The column of an offset on this line, from 1.
+    fn column_of(&mut self, at: usize, line: u32) -> u32 {
+        let mut line_start = self.lines.start_of(line);
+        if line_start == 0 && self.source.starts_with(BOM) {
+            line_start = BOM.len().min(at);
+        }
+        let count = |from: usize, to: usize| self.source[from..to].chars().count();
+        let (last_line, last, before) = self.column;
+        let before = if last_line != line || (at < last && at - line_start < last - at) {
+            count(line_start, at)
+        } else if at < last {
+            before - count(at, last)
+        } else {
+            before + count(last, at)
+        };
+        self.column = (line, at, before);
+        before as u32 + 1
+    }
+
+    fn emit(&mut self, mutator: Mutator, range: Span, replacement: String) {
+        self.emit_at(mutator, range, replacement, Place::Expression);
+    }
+
+    fn emit_at(&mut self, mutator: Mutator, range: Span, replacement: String, place: Place) {
+        if replacement != self.text(range) {
+            let original = normalise(self.text(range));
+            self.emit_full(mutator, range, original, replacement, place);
+        }
+    }
+
+    fn emit_full(
+        &mut self,
+        mutator: Mutator,
+        range: Span,
+        original: String,
+        replacement: String,
+        place: Place,
+    ) {
+        if !self.wanted(mutator) {
+            return;
+        }
+        if let Some(reason) = self.blocked {
+            return self.skip(mutator, range, reason);
+        }
+        let line = self.lines.line_of(range.start);
+        let column = self.column_of(range.start, line);
+        self.mutants.push(Mutant {
+            id: 0,
+            mutator,
+            line,
+            column,
+            function: if self.scope.is_empty() {
+                "<module>".to_string()
+            } else {
+                self.scope.join("::")
+            },
+            original,
+            replacement,
+            span: range,
+            place,
+            default_value: false,
+            compared: self.compared,
+            written: None,
+        });
+    }
+
+    /// Goes somewhere nothing can change, for this reason.
+    fn apart(&mut self, reason: &'static str, walk: impl FnOnce(&mut Self)) {
+        let before = self.blocked.replace(reason);
+        walk(self);
+        self.blocked = before;
+    }
+
+    /// Goes to what a chain is on.
+    fn link(&mut self, whole: Option<Span>, on: &Expr) {
+        self.chain = whole;
+        self.visit_expr(on);
+        self.chain = None;
+    }
+
+    fn named(&mut self, name: String, walk: impl FnOnce(&mut Self)) {
+        self.scope.push(name);
+        walk(self);
+        self.scope.pop();
+    }
+}
+
+/// The last name of a path, without the types behind it.
+fn name_of(path: &Path) -> String {
+    (path.segments.last()).map_or_else(String::new, |last| last.ident.to_string())
+}
+
+fn without_brackets(mut it: &Expr) -> &Expr {
+    loop {
+        it = match it {
+            Expr::Paren(node) => &node.expr,
+            Expr::Group(node) => &node.expr,
+            _ => return it,
+        };
+    }
+}
+
+/// Whether a `cfg` only holds in a build of the tests.
+fn needs_test(meta: &Meta) -> bool {
+    let Meta::List(list) = meta else {
+        return meta.path().is_ident("test");
+    };
+    let parts = list.parse_args_with(punctuated::Punctuated::<Meta, Token![,]>::parse_terminated);
+    let Ok(parts) = parts else {
+        return false;
+    };
+    if list.path.is_ident("all") {
+        parts.iter().any(needs_test)
+    } else {
+        list.path.is_ident("any") && !parts.is_empty() && parts.iter().all(needs_test)
+    }
+}
+
+/// `#[cfg(test)]`, `#[test]` and what is named like it, such as `#[tokio::test]`.
+fn is_test(attributes: &[Attribute]) -> bool {
+    attributes.iter().any(|attribute| {
+        if attribute.path().is_ident("cfg") {
+            return attribute.parse_args().is_ok_and(|meta| needs_test(&meta));
+        }
+        name_of(attribute.path()).ends_with("test")
+    })
+}
+
+fn attributes_of_item(it: &Item) -> &[Attribute] {
+    match it {
+        Item::Const(node) => &node.attrs,
+        Item::Enum(node) => &node.attrs,
+        Item::Fn(node) => &node.attrs,
+        Item::Impl(node) => &node.attrs,
+        Item::Macro(node) => &node.attrs,
+        Item::Mod(node) => &node.attrs,
+        Item::Static(node) => &node.attrs,
+        Item::Struct(node) => &node.attrs,
+        Item::Trait(node) => &node.attrs,
+        Item::Type(node) => &node.attrs,
+        Item::Union(node) => &node.attrs,
+        _ => &[],
+    }
+}
+
+/// Those of the expressions that stand on their own as a statement.
+fn attributes_of(it: &Expr) -> &[Attribute] {
+    match it {
+        Expr::Assign(node) => &node.attrs,
+        Expr::Block(node) => &node.attrs,
+        Expr::Call(node) => &node.attrs,
+        Expr::ForLoop(node) => &node.attrs,
+        Expr::If(node) => &node.attrs,
+        Expr::Loop(node) => &node.attrs,
+        Expr::Macro(node) => &node.attrs,
+        Expr::Match(node) => &node.attrs,
+        Expr::MethodCall(node) => &node.attrs,
+        Expr::Return(node) => &node.attrs,
+        Expr::Unsafe(node) => &node.attrs,
+        Expr::While(node) => &node.attrs,
+        _ => &[],
+    }
+}
+
+impl<'ast> Visit<'ast> for Finder<'_> {
+    // What never runs as it is written here.
+
+    fn visit_attribute(&mut self, _: &'ast Attribute) {}
+
+    /// The ones that are read are in `macros`.
+    fn visit_macro(&mut self, _: &'ast Macro) {}
+
+    fn visit_item_use(&mut self, _: &'ast ItemUse) {}
+
+    fn visit_type(&mut self, it: &'ast Type) {
+        self.apart(CONSTANT, |this| visit::visit_type(this, it));
+    }
+
+    fn visit_angle_bracketed_generic_arguments(
+        &mut self,
+        it: &'ast AngleBracketedGenericArguments,
+    ) {
+        self.apart(CONSTANT, |this| {
+            visit::visit_angle_bracketed_generic_arguments(this, it);
+        });
+    }
+
+    fn visit_const_param(&mut self, it: &'ast ConstParam) {
+        self.apart(CONSTANT, |this| visit::visit_const_param(this, it));
+    }
+
+    fn visit_item_const(&mut self, it: &'ast ItemConst) {
+        self.apart(CONSTANT, |this| visit::visit_item_const(this, it));
+    }
+
+    fn visit_item_static(&mut self, it: &'ast ItemStatic) {
+        self.apart(CONSTANT, |this| visit::visit_item_static(this, it));
+    }
+
+    fn visit_impl_item_const(&mut self, it: &'ast ImplItemConst) {
+        self.apart(CONSTANT, |this| visit::visit_impl_item_const(this, it));
+    }
+
+    fn visit_trait_item_const(&mut self, it: &'ast TraitItemConst) {
+        self.apart(CONSTANT, |this| visit::visit_trait_item_const(this, it));
+    }
+
+    fn visit_expr_const(&mut self, it: &'ast ExprConst) {
+        self.apart(CONSTANT, |this| visit::visit_expr_const(this, it));
+    }
+
+    fn visit_variant(&mut self, it: &'ast Variant) {
+        self.apart(CONSTANT, |this| visit::visit_variant(this, it));
+    }
+
+    fn visit_pat(&mut self, it: &'ast Pat) {
+        self.apart(PATTERN, |this| visit::visit_pat(this, it));
+    }
+
+    // Test code.
+
+    fn visit_item(&mut self, it: &'ast Item) {
+        if !is_test(attributes_of_item(it)) {
+            visit::visit_item(self, it);
+        }
+    }
+
+    fn visit_local(&mut self, it: &'ast Local) {
+        if !is_test(&it.attrs) {
+            visit::visit_local(self, it);
+        }
+    }
+
+    fn visit_field_value(&mut self, it: &'ast FieldValue) {
+        if !is_test(&it.attrs) {
+            self.visit_expr(&it.expr);
+        }
+    }
+
+    // Names.
+
+    fn visit_item_mod(&mut self, it: &'ast ItemMod) {
+        self.named(it.ident.to_string(), |this| visit::visit_item_mod(this, it));
+    }
+
+    fn visit_item_trait(&mut self, it: &'ast ItemTrait) {
+        self.named(it.ident.to_string(), |this| {
+            visit::visit_item_trait(this, it);
+        });
+    }
+
+    fn visit_item_impl(&mut self, it: &'ast ItemImpl) {
+        let name = match &*it.self_ty {
+            Type::Path(path) => name_of(&path.path),
+            other => self.splice(span_of(other), &[]),
+        };
+        let is_default = (it.trait_.as_ref()).is_some_and(|(path, _)| name_of(path) == "Default");
+        let before = std::mem::replace(&mut self.in_default, is_default);
+        self.named(name, |this| visit::visit_item_impl(this, it));
+        self.in_default = before;
+    }
+
+    fn visit_item_fn(&mut self, it: &'ast ItemFn) {
+        self.function(&it.attrs, Some(&it.vis), &it.sig, &it.block);
+    }
+
+    fn visit_impl_item_fn(&mut self, it: &'ast ImplItemFn) {
+        self.function(&it.attrs, Some(&it.vis), &it.sig, &it.block);
+    }
+
+    fn visit_trait_item_fn(&mut self, it: &'ast TraitItemFn) {
+        match &it.default {
+            Some(body) => self.function(&it.attrs, None, &it.sig, body),
+            None if is_test(&it.attrs) => {}
+            None => self.visit_signature(&it.sig),
+        }
+    }
+
+    // What runs.
+
+    fn visit_stmt(&mut self, it: &'ast Stmt) {
+        if let Stmt::Expr(value, _) = it
+            && is_test(attributes_of(value))
+        {
+            return;
+        }
+        self.statement(it);
+        match it {
+            Stmt::Macro(node) if !is_test(&node.attrs) => self.read_macro(&node.mac),
+            _ => visit::visit_stmt(self, it),
+        }
+    }
+
+    fn visit_block(&mut self, it: &'ast Block) {
+        // All but the last can only give `()` when there is no `;` behind them.
+        if let Some((_, before)) = it.stmts.split_last() {
+            for statement in before {
+                if let Stmt::Expr(value, None) = statement
+                    && !is_test(attributes_of(value))
+                {
+                    self.unit_value(value);
+                }
+            }
+        }
+        visit::visit_block(self, it);
+    }
+
+    fn visit_expr_lit(&mut self, it: &'ast ExprLit) {
+        self.literal(&it.lit);
+    }
+
+    fn visit_expr_repeat(&mut self, it: &'ast ExprRepeat) {
+        self.visit_expr(&it.expr);
+        self.apart(CONSTANT, |this| this.visit_expr(&it.len));
+    }
+
+    fn visit_expr_async(&mut self, it: &'ast ExprAsync) {
+        self.body_of_its_own(Vec::new(), |this| this.visit_block(&it.block));
+    }
+
+    fn visit_expr_struct(&mut self, it: &'ast ExprStruct) {
+        self.fields_left_out(it);
+        visit::visit_expr_struct(self, it);
+    }
+
+    fn visit_expr_return(&mut self, it: &'ast ExprReturn) {
+        if let Some(value) = &it.expr {
+            self.given_back(value);
+            self.visit_expr(value);
+        }
+    }
+
+    fn visit_expr(&mut self, it: &'ast Expr) {
+        let role = std::mem::take(&mut self.role);
+        let chain = self.chain.take();
+        // The whole chain, for what this one is on.
+        let whole = |this: &Self| chain.or_else(|| (!this.is_long()).then(|| span_of(it)));
+        match it {
+            Expr::Paren(node) => {
+                (self.role, self.chain) = (role, chain);
+                self.visit_expr(&node.expr);
+            }
+            Expr::Group(node) => {
+                (self.role, self.chain) = (role, chain);
+                self.visit_expr(&node.expr);
+            }
+            Expr::Field(node) => self.link(whole(self), &node.base),
+            Expr::Await(node) => self.link(whole(self), &node.base),
+            Expr::Try(node) => self.link(whole(self), &node.expr),
+            Expr::Index(node) => {
+                self.link(whole(self), &node.expr);
+                self.visit_expr(&node.index);
+            }
+            Expr::Binary(node) => self.binary(it, node, role),
+            Expr::Unary(node) => self.unary(it, node, role),
+            Expr::MethodCall(node) => self.method_call(it, node, role, chain),
+            Expr::Call(node) => self.call(it, node),
+            Expr::Closure(node) => self.closure(node),
+            Expr::Macro(node) => {
+                self.filled_vec(node);
+                self.read_macro(&node.mac);
+            }
+            Expr::If(node) => self.r#if(node),
+            Expr::Match(node) => self.r#match(node),
+            Expr::While(node) => self.r#while(it, node),
+            Expr::ForLoop(node) => self.r#for(it, node),
+            Expr::Loop(node) => self.r#loop(node),
+            Expr::Block(node) => self.block(node),
+            Expr::Break(node) => self.r#break(it, node),
+            Expr::Continue(node) => self.r#continue(it, node),
+            _ => visit::visit_expr(self, it),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
