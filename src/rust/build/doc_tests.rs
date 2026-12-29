@@ -11,8 +11,8 @@
 //!   of rustdoc only adds where the helper is.
 //! - From edition 2024 on most doc tests are one program, which starts itself for each of them, with
 //!   the number of the doc test in its environment. Chaos lets it start a script once, to learn which
-//!   number has which name, and then starts it with a number itself. When rustdoc changes that, no
-//!   name is found, and nothing is said about the changes.
+//!   number has which name, and then starts it with a number itself. When rustdoc changes that, or
+//!   the program does not list them all, they count as not built, and no change survives them.
 //! - A doc test with `should_panic` passes for rustdoc when the script fails, so nothing names it.
 //!   When there are more of them, they are built once more, one after the other.
 //! - Those with `no_run` and `compile_fail` never come to a switch. But a function that is used in a
@@ -165,10 +165,7 @@ pub async fn has_doc_tests(
         for bundle in &said.outside {
             // It also has those with `no_run`, and only tells when it is asked.
             let mut inside = DocTests::default();
-            if !keep.unpack(Path::new(bundle), &[], &mut inside).await? {
-                let text = "The doc tests that are one program cannot be listed".to_string();
-                return Err(BuildError::NoDocTests { text });
-            }
+            keep.unpack(Path::new(bundle), &[], &mut inside).await?;
             does_run |= !inside.ready.is_empty() || !inside.not_ready.is_empty();
         }
         if does_run {
@@ -447,13 +444,14 @@ impl<'c, 'a> Keep<'c, 'a> {
     }
 
     /// The doc tests of a program that has more of them. It runs one after the other, so the numbers
-    /// that the script is given are in the order of the names. Tells whether it named them all.
+    /// that the script is given are in the order of the names. An error when it does not list them
+    /// all: nobody knows what the others are.
     async fn unpack(
         &mut self,
         bundle: &Path,
         names: &[String],
         into: &mut DocTests,
-    ) -> Result<bool, BuildError> {
+    ) -> Result<(), BuildError> {
         let (program, runner) = self.start_of(bundle)?;
         let numbers = bundle.join("numbers");
         let script = self.cargo.script("number.sh");
@@ -476,8 +474,11 @@ impl<'c, 'a> Keep<'c, 'a> {
         let said = read(&round.printed);
         let written = fs::read_to_string(&numbers).unwrap_or_default();
         let mut written = written.lines();
-        let is_whole = said.is_whole && !said.lines.is_empty();
-        let mut is_sure = said.is_whole;
+        if !said.is_whole || said.lines.is_empty() {
+            let text = "The program with the doc tests in it does not list them all".to_string();
+            return Err(BuildError::NoDocTests { text });
+        }
+        let mut is_sure = true;
         let mut found = Vec::new();
         for line in said.lines {
             if !line.how.does_run() {
@@ -507,7 +508,7 @@ impl<'c, 'a> Keep<'c, 'a> {
                 into.not_ready.insert((self.package.clone(), line.name));
             }
         }
-        Ok(is_whole)
+        Ok(())
     }
 
     fn start_of(&self, folder: &Path) -> Result<(Kept, Vec<OsString>), BuildError> {

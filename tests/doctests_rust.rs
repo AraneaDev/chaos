@@ -468,6 +468,38 @@ pub fn more() {}
     assert!(world.notes.is_empty(), "{:?}", world.notes);
 }
 
+/// Edition 2024 has them in one program. Here it only works on the file of the project.
+#[tokio::test]
+async fn a_program_that_does_not_list_its_doc_tests() {
+    let example = |call: &str| format!("```\nassert_eq!(a::{call});\n```");
+    let code = shown(&example("add(5, 2), 7"), ADD) + &shown(&example("times(4, 2), 8"), TIMES);
+    for with_changes in ["exit 3", "\"$@\" | sed '/^test .*times/d'; exit"] {
+        let mut world = World::with(&code, QUIET).await;
+        let runner = world.outside("run.sh");
+        let config = format!(
+            "[target.'cfg(all())']\nrunner = [\"sh\", \"{}\"]\n",
+            runner.to_str().unwrap()
+        );
+        // Only the program with all of them gets that variable.
+        let script = format!(
+            "if [ -n \"$RUSTDOC_DOCTEST_BIN_PATH\" ] && grep -q chaos_rt src/lib.rs; then\n\
+             {with_changes}\nfi\nexec \"$@\"\n"
+        );
+        world.repo.write("run.sh", &script);
+        world.repo.write("repo/.cargo/config.toml", &config);
+        world.repo.write("repo/Cargo.toml", &of_2024());
+        let audit = world.audit(&[MINUS, DIVIDED]).await;
+        for change in [MINUS, DIVIDED] {
+            audit.is_not_measured(change, "the doc tests could not be built");
+        }
+        assert!(audit.results.partial);
+        assert_eq!(world.notes.len(), 1, "{:?}", world.notes);
+        let why = "because Chaos could not build them:\nThe program with the doc tests in it does \
+                   not list them all";
+        assert!(world.notes[0].contains(why), "{:?}", world.notes);
+    }
+}
+
 #[tokio::test]
 async fn a_cancel_while_rustdoc_runs_leaves_nothing() {
     let mut world = World::with(&shown("```\na::add(5, 2);\n```", ADD), QUIET).await;
