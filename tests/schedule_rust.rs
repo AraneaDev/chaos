@@ -1116,3 +1116,31 @@ async fn a_test_that_needs_git_is_told_with_its_output() {
         assert_eq!(said.contains("has no `.git`"), in_git, "{said}");
     }
 }
+
+#[tokio::test]
+async fn one_name_in_two_packages_with_a_feature_off_in_one() {
+    let top = "[workspace]\nmembers = [\"b\"]\n";
+    let needs = "[features]\ncli = []\n[[test]]\nname = \"tool\"\nrequired-features = [\"cli\"]\n";
+    let mut world = World::new(&[
+        ("Cargo.toml", &rust::manifest("a", top)),
+        ("src/lib.rs", ADD),
+        (
+            "tests/tool.rs",
+            "#[test] fn sum() { assert_eq!(a::add(1, 2), 3); }",
+        ),
+        ("b/Cargo.toml", &rust::manifest("b", needs)),
+        ("b/src/lib.rs", ""),
+        ("b/tests/tool.rs", "#[test] fn never() { panic!(); }"),
+    ])
+    .await;
+    let tests = ["tests/tool.rs", "b/tests/tool.rs"];
+    world.settings.tests = Some(tests.map(String::from).to_vec());
+    let audit = world.audit(&[MINUS]).await;
+    audit.is_killed_by(MINUS, "sum");
+    assert_eq!(programs(&audit), ["tool"]);
+    let notes = world.notes.join("\n");
+    assert!(
+        notes.contains("The tests of tool (b) did not run"),
+        "{notes}"
+    );
+}

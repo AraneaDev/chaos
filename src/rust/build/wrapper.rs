@@ -321,6 +321,8 @@ impl<'a> Cargo<'a> {
         let starts = read_starts(&recorded).map_err(cannot_prepare)?;
 
         let (mut programs, mut not_built) = (vec![], vec![]);
+        let own = &self.ctx.workspace.package;
+        let has_others = self.ctx.workspace.chosen.iter().any(|t| t.package != *own);
         let missing = |what: String| cannot_prepare(io::Error::other(what));
         for target in self.ctx.workspace.chosen.iter().filter(|t| t.test) {
             let source = real(&self.ctx.sandbox.path_of(&target.source));
@@ -332,7 +334,10 @@ impl<'a> Cargo<'a> {
             });
             let Some(file) = built.and_then(|artifact| artifact.executable.as_ref()) else {
                 if target.needs_features {
-                    not_built.push(target.name.clone());
+                    not_built.push(match has_others {
+                        true => format!("{} ({})", target.name, target.package),
+                        false => target.name.clone(),
+                    });
                     continue;
                 }
                 return Err(missing(format!("cargo does not build {}", target.name)));
