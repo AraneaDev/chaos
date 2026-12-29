@@ -732,7 +732,14 @@ pub fn target_of_build(workspace: &crate::rust::cargo::Workspace) -> Option<Stri
     let cargo_home = Homes::of_this_process().of_cargo();
     let configs = Configs::around(&workspace.folder, cargo_home.as_deref());
     let target = set.or_else(|| Some(configs.build("target")?.1.to_string()));
-    target.filter(|target| !target.is_empty())
+    let target = target.filter(|target| !target.is_empty())?;
+    // Only cargo knows this one.
+    let is_host = target == "host-tuple";
+    Some(if is_host {
+        workspace.toolchain.host.clone()
+    } else {
+        target
+    })
 }
 
 /// Puts the config files from above the project above the copy, where cargo finds them by itself, and

@@ -1007,3 +1007,13 @@ pub fn kept() -> Option<i32> { None }";
         }
     }
 }
+
+/// Cargo knows this name, and the compiler does not.
+#[tokio::test]
+async fn a_build_for_the_host_by_its_other_name() {
+    let mut world = World::with(ADD, "    #[test] fn sum() { assert_eq!(add(1, 2), 3); }").await;
+    let config = "[build]\ntarget = \"host-tuple\"\n";
+    world.repo.write("repo/.cargo/config.toml", config);
+    let audit = world.audit(&[MINUS]).await;
+    audit.is_killed_by(MINUS, "tests::sum");
+}
