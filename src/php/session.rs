@@ -272,7 +272,6 @@ pub struct Session {
     original: PathBuf,
     runtime: Runtime,
     runtime_path: PathBuf,
-    worker: usize,
     /// The name of the folder of the last run.
     folder: Option<String>,
     fails_on: Vec<String>,
@@ -282,8 +281,7 @@ pub struct Session {
 }
 
 impl Session {
-    /// `worker` is different for sessions that run at the same time.
-    pub fn new(runner: &Runner, sandbox: &Sandbox, worker: usize) -> Session {
+    pub fn new(runner: &Runner, sandbox: &Sandbox) -> Session {
         // The highest folder that is in the copy.
         let is_copied = |folder: &&Path| sandbox.path_of(folder) != **folder;
         let original = runner.root.ancestors().take_while(is_copied).last();
@@ -300,7 +298,6 @@ impl Session {
             original: original.to_path_buf(),
             runtime: sandbox.runtime().clone(),
             runtime_path: real(sandbox.runtime_dir().to_path_buf()),
-            worker,
             folder: None,
             fails_on: Vec::new(),
             given: BTreeSet::new(),
@@ -424,7 +421,7 @@ impl Session {
         let prepare = |error: io::Error| format!("Cannot prepare the run of the tests: {error}");
         // The helper looks for `w-` when it does not know the run.
         let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
-        let name = format!("w-{}-{run}", self.worker);
+        let name = format!("w-{run}");
         let folder = self.runtime_path.join(&name);
         let arguments = self.arguments(job, &folder.join(CACHE))?;
         self.runtime.check().map_err(prepare)?;
@@ -444,7 +441,8 @@ impl Session {
             .env("PWD", &self.root)
             .env("TMPDIR", made.temporary())
             .env("CHAOS_MUTANT", job.mutant.unwrap_or(0).to_string())
-            .env("CHAOS_WORKER", self.worker.to_string())
+            // Tests can read it.
+            .env("CHAOS_WORKER", "0")
             .env("CHAOS_EVENTS", folder.join(EVENTS));
         // The helper also finds a run by this file.
         std::fs::write(folder.join(EVENTS), "").map_err(prepare)?;

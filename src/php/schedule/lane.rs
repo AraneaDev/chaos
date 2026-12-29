@@ -50,7 +50,7 @@ impl<'a> Lane<'a> {
         Ok(Lane {
             work,
             sandbox,
-            session: Session::new(ctx.runner, sandbox, 0),
+            session: Session::new(ctx.runner, sandbox),
             changed: instrument(ctx.source, ctx.found, ctx.token, &runtime).source,
         })
     }

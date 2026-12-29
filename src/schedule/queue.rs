@@ -53,29 +53,26 @@ where
     };
     let lanes = lanes.iter_mut().enumerate();
     let all = lanes.map(|(number, lane)| Box::pin(work(number, lane)));
-    try_join_all(all.collect()).await?;
-    Ok(())
+    try_join_all(all.collect()).await
 }
 
 /// Runs futures side by side, in the order of the list, up to the first error. The others are then
 /// dropped halfway, which stops their jobs.
-async fn try_join_all<T, E, F: Future<Output = Result<T, E>>>(
+async fn try_join_all<E, F: Future<Output = Result<(), E>>>(
     mut running: Vec<Pin<Box<F>>>,
-) -> Result<Vec<T>, E> {
-    let mut done: Vec<Option<T>> = running.iter().map(|_| None).collect();
+) -> Result<(), E> {
+    let mut done = vec![false; running.len()];
     std::future::poll_fn(move |context| {
-        for (future, slot) in running.iter_mut().zip(&mut done) {
-            if slot.is_none()
-                && let Poll::Ready(result) = future.as_mut().poll(context)
-            {
+        for (future, is_done) in running.iter_mut().zip(&mut done) {
+            if !*is_done && let Poll::Ready(result) = future.as_mut().poll(context) {
                 match result {
-                    Ok(value) => *slot = Some(value),
+                    Ok(()) => *is_done = true,
                     Err(error) => return Poll::Ready(Err(error)),
                 }
             }
         }
-        if done.iter().all(Option::is_some) {
-            Poll::Ready(Ok(done.iter_mut().filter_map(Option::take).collect()))
+        if done.iter().all(|&is_done| is_done) {
+            Poll::Ready(Ok(()))
         } else {
             Poll::Pending
         }

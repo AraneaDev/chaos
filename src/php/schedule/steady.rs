@@ -186,7 +186,8 @@ mod tests {
     /// The mutants that nothing has noticed.
     const OPEN: [u32; 3] = [1, 2, 9];
 
-    /// The first run has `tests`, and each of `runs` is one more. Gives what is unsteady and which groups are in doubt.
+    /// The first run has `tests`, and each of `runs` is one more. Gives what is unsteady and
+    /// which groups are in doubt.
     fn look(
         tests: &[TestResult],
         runs: &[(&Tests, &[TestResult])],

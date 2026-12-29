@@ -165,7 +165,7 @@ impl World {
     }
 
     fn session(&self) -> Session {
-        Session::new(&self.runner, &self.sandbox, 0)
+        Session::new(&self.runner, &self.sandbox)
     }
 
     async fn run(&self, job: &Job) -> JobEnd {
