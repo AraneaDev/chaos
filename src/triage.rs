@@ -1064,7 +1064,8 @@ fn kind_of(file: &Path, folder: &Path) -> Kind {
     }
 }
 
-/// Whether the project leaves the file out: the copy does not have it, or `tests` names it.
+/// Whether the project leaves the file out: the copy does not have it, or `tests` names it. For Rust
+/// `tests` names packages, with their code, and test programs, which `is_never_audited` knows.
 fn is_left_out(file: &Path, root: &Path, copy_root: &Path, settings: &Settings) -> bool {
     let Ok(rel) = file.strip_prefix(copy_root) else {
         return true;
@@ -1083,6 +1084,9 @@ fn is_left_out(file: &Path, root: &Path, copy_root: &Path, settings: &Settings) 
     };
     if is_of_package {
         return true;
+    }
+    if Language::of(file) == Some(Language::Rust) {
+        return false;
     }
     let tests = settings.tests.iter().flatten();
     tests

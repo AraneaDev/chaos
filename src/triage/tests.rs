@@ -184,6 +184,21 @@ fn rust_files_are_audited_beside_the_others() {
     assert_eq!(folder.sources(), ["a.py", "src/lib.rs"]);
 }
 
+/// There `tests` names packages, whose folders hold the sources too.
+#[test]
+fn what_tests_names_is_audited_in_a_rust_project() {
+    let folder = Folder::new();
+    folder.write("Cargo.toml", "[package]\nname = \"a\"\n");
+    folder.write("src/lib.rs", "pub fn f() {}\n");
+    folder.write("crates/shop/Cargo.toml", "[package]\nname = \"shop\"\n");
+    folder.write("crates/shop/src/lib.rs", "pub fn g() {}\n");
+    for tests in ["[\".\", \"crates/shop\"]", "[\".\"]", "[\"crates/shop\"]"] {
+        folder.write("chaos.toml", &format!("tests = {tests}\n"));
+        folder.write("crates/shop/chaos.toml", "tests = [\".\"]\n");
+        let expected = ["crates/shop/src/lib.rs", "src/lib.rs"];
+        assert_eq!(folder.sources(), expected, "{tests}");
+    }
+}
 /// A folder that Composer installs in is only one for PHP, outside git and in it.
 #[test]
 fn a_folder_of_composer_holds_no_packages_of_other_languages() {

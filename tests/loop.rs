@@ -930,6 +930,11 @@ fn the_next_file_gets_its_own_program() {
         project.write("src/lib.rs", "pub mod a;\npub mod b;\n");
         project.write("src/a.rs", &a);
         project.write("src/b.rs", &b);
+        // In Rust these name packages, and the one of the file is in any case.
+        project.write(
+            "chaos.toml",
+            "workers = 1\ntime_limit = 300\ntests = [\".\"]\n",
+        );
         let triage = chaos_json(&project, &["triage", "src", "--fresh"]);
         let rows = triage["files"].as_array().unwrap();
         assert_eq!(rows.len(), 2, "{triage}");
