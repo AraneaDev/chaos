@@ -103,6 +103,14 @@ impl Seen {
         }
     }
 
+    /// How many tests the program with the most of them has, without the ignored ones.
+    pub fn most_in_a_program(&self) -> usize {
+        let run = self.known.keys().chain(self.left_out.keys());
+        let run = run.chain(&self.not_run).copied().collect();
+        let all = by_program(&self.tests, run);
+        all.iter().map(Vec::len).max().unwrap_or(0)
+    }
+
     pub fn names(&self, tests: impl Iterator<Item = usize>) -> Vec<String> {
         tests.map(|test| self.tests[test].shown.clone()).collect()
     }

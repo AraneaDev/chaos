@@ -29,6 +29,7 @@ pub const NO_GAIN: &str = "more were not expected to save time";
 pub const NO_ROOM: &str =
     "there is not enough memory free or allowed for more, or there are not enough cores";
 pub const FEW_CHANGES: &str = "there are not more changes to test";
+pub const FEW_TESTS: &str = "no test program has more tests";
 pub const NO_START: &str = "more copies of the project could not be made or started";
 
 /// Why no more than these can be of use, when `fitting` workers fit.

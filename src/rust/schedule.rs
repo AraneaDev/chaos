@@ -52,7 +52,7 @@ use crate::mutant::{Mutant, Outcome};
 use crate::process::Signal;
 use crate::project::Project;
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
-use crate::schedule::beside::NO_ROOM;
+use crate::schedule::beside::{FEW_TESTS, NO_ROOM};
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::{Failure, OfRust, Progress, Results, Tally, reason, stopped_later_note};
 use doc_tests::{look_for_doc_tests, try_doc_tests};
@@ -377,8 +377,10 @@ async fn audit<'a, P: Fn(Progress)>(
         let peak = work.bounds.watch.peak().max(USUAL_PEAK);
         lanes.truncate(worker_count(&before, peak, ctx.settings));
     }
+    let mut fitting = lanes.len();
+    // Only the tests of one program run side by side, so more lanes than that have nothing to do.
+    lanes.truncate(seen.most_in_a_program().max(1));
     let mut one_lane = seen.one_lane;
-    let mut workers = lanes.len();
     let reached = seen.reached();
     for &id in open.difference(&reached) {
         set(
@@ -395,17 +397,22 @@ async fn audit<'a, P: Fn(Progress)>(
     let (round, left, why) = judge(work, &seen, tally, &mut lanes, ids, has_statics).await?;
     if let Some(why) = why {
         one_lane = Some(why);
-        workers = 1;
+        fitting = 1;
     }
     say_less(work, &seen, &round);
-    let doc_tests = try_doc_tests(work, &built.instrumented, tally, workers, there).await?;
+    let doc_tests = try_doc_tests(work, &built.instrumented, tally, fitting, there).await?;
     tally.lock().unwrap().settle_all();
     rust.changes = began.elapsed();
     rust.doc_tests = doc_tests.run;
     rust.do_doc_tests_fail = doc_tests.do_some_fail;
 
+    // All doc tests count as one program.
+    let most_tests = seen.most_in_a_program().max(doc_tests.run).max(1);
+    let workers = fitting.min(most_tests);
     let left_notes = left.notes();
     let is_whole = left_notes.is_empty() && !doc_tests.is_partial;
+    let is_cut_short = !seen.not_run.is_empty();
+    let is_late = left.is_late || doc_tests.is_late || is_cut_short;
     notes.extend(left_notes);
     notes.extend(doc_tests.notes);
     notes.extend(round.doubt_note());
@@ -418,7 +425,6 @@ async fn audit<'a, P: Fn(Progress)>(
     // The others have a note of their own.
     let of_first = left_out.filter(|(_, (why, _))| *why != LeftOut::SeesSwitches);
     unreliable.extend(of_first.map(|(&test, _)| test));
-    let is_cut_short = !seen.not_run.is_empty();
     let mut unreliable = seen.names(unreliable.into_iter());
     unreliable.extend(doc_tests.unreliable);
     let results = Results {
@@ -432,12 +438,16 @@ async fn audit<'a, P: Fn(Progress)>(
         still_running: seen
             .still_running
             .map(|test| seen.tests[test].shown.clone()),
-        partial: left.is_late || is_cut_short || !is_whole,
-        has_other_reason: !is_whole,
+        partial: is_late || !is_whole,
+        has_other_reason: !is_late && !is_whole,
         workers,
         one_worker_reason: one_lane.filter(|_| ctx.settings.workers != Some(1)),
-        // Nothing is weighed here: the lanes work on one change together, so what fits is used.
-        fewer_workers_reason: Some(NO_ROOM),
+        // No time is weighed here: the lanes work on one change together, so what fits is used.
+        fewer_workers_reason: Some(if workers < fitting {
+            FEW_TESTS
+        } else {
+            NO_ROOM
+        }),
         ..Results::default()
     };
     Ok(finish(results, rust))

@@ -48,6 +48,8 @@ pub struct DocTestsRun {
     /// Failed or changed their minds without a change, and have no note.
     pub unreliable: Vec<String>,
     pub is_partial: bool,
+    /// It is partial because the time was up.
+    pub is_late: bool,
     /// Also on the file of the project, or none can be built there.
     pub do_some_fail: bool,
 }
@@ -333,7 +335,7 @@ impl DocTestsRun {
             1 => "1 change was".to_string(),
             count => format!("{count} changes were"),
         };
-        self.is_partial = true;
+        (self.is_partial, self.is_late) = (true, true);
         self.notes.push(format!(
             "{those} not tried with doc tests: there was no time to find out whether there are any."
         ));
@@ -341,7 +343,7 @@ impl DocTestsRun {
 
     /// `count` changes would have survived or were not reached.
     fn no_time(&mut self, count: usize) {
-        self.is_partial = true;
+        (self.is_partial, self.is_late) = (true, true);
         let those = match count {
             0 => return,
             1 => "1 change was".to_string(),

@@ -99,6 +99,9 @@ fn the_report_says_how_many_workers_there_were_and_why() {
     let project = Project::priced_rust();
     unsafe { std::env::set_var("XDG_CACHE_HOME", project.base().join(".cache")) };
     project.write("chaos.toml", "workers = 4\ntime_limit = 300\n");
+    let two_tests = std::fs::read_to_string(project.repo.join("src/lib.rs")).unwrap();
+    let more = "#[test]\nfn more_1() {}\n#[test]\nfn more_2() {}\n";
+    project.write("src/lib.rs", &format!("{two_tests}{more}"));
     let report = audited(&project, "src/lib.rs", 3);
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["workers"], 2, "{json}");
@@ -111,4 +114,10 @@ fn the_report_says_how_many_workers_there_were_and_why() {
     let report = audited(&project, "src/lib.rs", 8);
     assert_eq!(report.workers, 4);
     assert_eq!(report.fewer_workers_reason, None);
+    // The tests of one program share the workers, and no others are there.
+    project.write("src/lib.rs", &two_tests);
+    let report = audited(&project, "src/lib.rs", 8);
+    assert_eq!(report.workers, 2);
+    let why = "no test program has more tests";
+    assert_eq!(report.fewer_workers_reason.as_deref(), Some(why));
 }

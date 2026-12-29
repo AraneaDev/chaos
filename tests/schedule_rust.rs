@@ -575,6 +575,9 @@ const SUMS: &str = "pub fn sums(a: i32, b: i32) -> [i32; 8] {
     [a + b, a + b + 1, a + b + 2, a + b + 3, a + b + 4, a + b + 5, a + b + 6, a + b + 7]
 }";
 
+/// So that a program has a test for each of four workers.
+const THREE_MORE: &str = "#[test] fn x() {}\n#[test] fn y() {}\n#[test] fn z() {}\n";
+
 /// A test that has a file for itself, as long as it does not run beside itself.
 fn uses_a_file(name: &str, file: &str, code: &str, millis: usize) -> String {
     format!(
@@ -605,7 +608,7 @@ impl Audited {
 
 #[tokio::test]
 async fn a_test_never_runs_beside_itself() {
-    let test = uses_a_file("a", "\"OUTSIDE/out.txt\"", "sums(1, 2);", 25);
+    let test = uses_a_file("a", "\"OUTSIDE/out.txt\"", "sums(1, 2);", 25) + THREE_MORE;
     for _ in 0..3 {
         let mut world = World::with(SUMS, &test).await.workers(4);
         let audit = world.audit(&[]).await;
@@ -619,8 +622,8 @@ async fn a_test_never_runs_beside_itself() {
 #[tokio::test]
 async fn programs_do_not_run_beside_each_other() {
     let file = "\"OUTSIDE/out.txt\"";
-    let one = uses_a_file("one", file, "a::sums(1, 2);", 400);
-    let two = uses_a_file("two", file, "a::sums(1, 2);", 400);
+    let one = uses_a_file("one", file, "a::sums(1, 2);", 400) + THREE_MORE;
+    let two = uses_a_file("two", file, "a::sums(1, 2);", 400) + THREE_MORE;
     let files = [
         ("src/lib.rs", SUMS),
         ("tests/one.rs", &one),
@@ -700,12 +703,12 @@ async fn a_server_of_another_change(has_two_programs: bool) {
     let files = match has_two_programs {
         true => vec![
             ("src/lib.rs", code.clone()),
-            ("tests/answers.rs", answers),
-            ("tests/starts.rs", starts),
+            ("tests/answers.rs", answers + THREE_MORE),
+            ("tests/starts.rs", starts + THREE_MORE),
         ],
         false => vec![
             ("src/lib.rs", code.clone()),
-            ("tests/both.rs", answers + &starts),
+            ("tests/both.rs", answers + &starts + THREE_MORE),
         ],
     };
     let files: Vec<(&str, &str)> = files.iter().map(|(at, text)| (*at, &**text)).collect();
@@ -949,7 +952,8 @@ pub fn is_filled() -> bool { KEPT.get().is_some() }";
     world.settings.time_limit = Duration::from_secs(30);
     let audit = world.audit(&[MINUS]).await;
     audit.has_survived(MINUS);
-    assert!(audit.results.partial);
+    // The time is the cause, and more of it helps.
+    assert!(audit.results.partial && !audit.results.has_other_reason);
     let notes = world.notes.join("\n");
     assert!(
         notes.starts_with("1 change that survived was not tried with all tests in one process"),
