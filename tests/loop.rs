@@ -1110,6 +1110,19 @@ fn a_triage_tells_once_what_is_about_the_project() {
     );
 }
 
+#[test]
+fn a_triage_tells_once_why_there_is_one_worker() {
+    for (settings, count) in [("workers = 4\n", 1), ("workers = 1\n", 0), ("", 0)] {
+        let project = python().project;
+        project.write("chaos.toml", settings);
+        let triage = chaos_json(&project, &["triage", "."]);
+        assert_eq!(triage["files"].as_array().unwrap().len(), 2, "{triage}");
+        let notes = triage["notes"].as_array().unwrap().iter();
+        let about = notes.filter(|note| note.as_str().unwrap().contains("workers"));
+        assert_eq!(about.count(), count, "{settings:?}: {triage}");
+    }
+}
+
 /// The output of the test has a time and the number of a thread in it.
 #[test]
 fn a_triage_tells_once_that_a_test_fails_in_a_rust_project() {

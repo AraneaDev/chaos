@@ -1,5 +1,6 @@
 use super::*;
 use crate::project::git::test_git;
+use crate::schedule::ONE_AT_A_TIME;
 use std::fs;
 
 struct Folder {
@@ -279,6 +280,28 @@ fn a_note_about_a_file_names_it() {
         "b.py: a test failed",
     ];
     assert_eq!(notes, expected);
+}
+
+#[test]
+fn why_there_is_one_worker_is_told_once_for_all_languages() {
+    let mut report = crate::report::tests::all_survived("x = 5 + 5\n", 20);
+    let (mut notes, mut repeated) = (vec![], Repeated::new());
+    report.fewer_workers_reason = Some(ONE_AT_A_TIME.to_string());
+    for (file, allowed) in [("a.py", 4), ("b.ts", 4), ("c/d.php", 2)] {
+        report.workers_allowed = Some(allowed);
+        take_notes(&mut notes, &mut repeated, &report, file);
+    }
+    let expected = "`workers` is only used for Rust files. In the others, changes are tested one \
+                    at a time, and more workers do not help with that.";
+    assert_eq!(notes, [expected]);
+
+    // The reason of a Rust file is about that file alone.
+    notes.clear();
+    report.fewer_workers_reason = Some("no test program has more tests".to_string());
+    take_notes(&mut notes, &mut repeated, &report, "e.rs");
+    report.fewer_workers_reason = None;
+    take_notes(&mut notes, &mut repeated, &report, "f.py");
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 /// A folder that Composer installs in is only one for PHP, outside git and in it.

@@ -12,7 +12,7 @@ use crate::report::{ProgressText, Report, Shown, Survivor, copy_is_left, name};
 use crate::rust::build::BuildFolders;
 use crate::rust::is_never_audited;
 use crate::sandbox::Rules;
-use crate::schedule::{Failure, Progress};
+use crate::schedule::{Failure, ONE_AT_A_TIME, Progress};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -588,6 +588,12 @@ fn take_notes(notes: &mut Vec<String>, repeated: &mut Repeated, report: &Report,
             true => format!("{name}: {note}"),
             false => note.clone(),
         });
+    }
+    // No row shows it, and it is the same for every file but those of Rust.
+    if report.fewer_workers_reason.as_deref() == Some(ONE_AT_A_TIME) {
+        add(format!(
+            "`workers` is only used for Rust files. In the others, {ONE_AT_A_TIME}."
+        ));
     }
     if let Some(path) = &report.sandbox_left_behind {
         add(copy_is_left(path));
