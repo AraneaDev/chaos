@@ -84,14 +84,27 @@ const TOO_LARGE: &str = "in an assert with too much code in it";
 const TOO_LONG_BEHIND: &str = "in the head of something with too much code in it";
 const WORKS_ON_COPY: &str = "a switch would change a copy here";
 
+const TOO_OFTEN: &str = "in code that would be there too many times, once for each change in it";
+
 /// Whether a change has no switch for a reason that is in the source alone.
 pub(super) fn is_of_source(reason: &str) -> bool {
-    let known = [IN_ASSERT, TOO_LARGE, TOO_LONG_BEHIND, WORKS_ON_COPY];
+    let known = [
+        IN_ASSERT,
+        TOO_LARGE,
+        TOO_LONG_BEHIND,
+        TOO_OFTEN,
+        WORKS_ON_COPY,
+    ];
     known.contains(&reason)
 }
 
 /// The most code of an `assert!` that is written once more for each change in it.
 const MAX_ASSERT: usize = 10_000;
+/// The most that all changes together write of the same code around them, and of all such code in a
+/// file. A copy is one line, and the compiler shows the whole line for each switch in it. So the time
+/// for a table goes up with the square of this.
+const MAX_COPIES: usize = 250_000;
+const MAX_ALL_COPIES: usize = 1_000_000;
 
 /// Puts the mutants of `found` into `source`. Both must come from the same `find_mutants` call.
 /// Which ones get no switch does not depend on `edition`, nor on `token`, the number of this
@@ -224,9 +237,10 @@ impl Writer<'_> {
         let (mut left_out, mut switched) = (Vec::new(), Vec::new());
         let mut edits = Vec::new();
         let mut switches: BTreeMap<(usize, usize), Vec<(u32, String)>> = BTreeMap::new();
+        let too_often = self.too_often(mutants);
         for m in mutants {
             let function = self.places.function_of(m.span);
-            match self.plan_unless(m, function, without) {
+            match self.plan_unless(m, function, without, &too_often) {
                 Err(reason) => {
                     left_out.push(LeftOut { id: m.id, reason });
                     continue;
@@ -280,10 +294,14 @@ impl Writer<'_> {
         m: &Mutant,
         function: Option<usize>,
         without: &Without,
+        too_often: &BTreeSet<u32>,
     ) -> Result<Plan, &'static str> {
         let constant = function.and_then(|function| self.places.functions[function].constant);
         if constant.is_some_and(|word| without.keep_const.contains(&word.start)) {
             return Err(KEEPS_CONST);
+        }
+        if too_often.contains(&m.id) {
+            return Err(TOO_OFTEN);
         }
         if without.mutants.contains(&m.id) {
             let is_part = self.places.can_lose_what_it_gives(m.span);
@@ -294,6 +312,32 @@ impl Writer<'_> {
             });
         }
         self.plan(m)
+    }
+
+    /// The changes for which there is no room left in `MAX_COPIES`. What a round takes out counts as
+    /// well, so that the same ones are left out in each round.
+    fn too_often(&self, mutants: &[Mutant]) -> BTreeSet<u32> {
+        let (mut of_each, mut of_all) = (BTreeMap::new(), 0);
+        let mut left_out = BTreeSet::new();
+        for m in mutants {
+            let around = match (self.places.assert_around(m.span), m.place) {
+                (Some(assert), _) if assert.end - assert.start <= MAX_ASSERT => assert,
+                (None, Place::Expression) => match self.places.around(m.span) {
+                    Around::At(around) if around != m.span => around,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let size = around.end - around.start;
+            let of_this = of_each.entry((around.start, around.end)).or_insert(0);
+            if *of_this + size > MAX_COPIES || of_all + size > MAX_ALL_COPIES {
+                left_out.insert(m.id);
+            } else {
+                *of_this += size;
+                of_all += size;
+            }
+        }
+        left_out
     }
 
     /// Whether it leaves a statement out, which is written as `if !on { .. }`.

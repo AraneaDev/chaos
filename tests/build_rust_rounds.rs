@@ -712,3 +712,23 @@ pub fn three(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
 fn m() { assert_eq!(m::three!(), 3); }";
     is_not_edited(&files, more).await;
 }
+
+/// Each number of such a table has a switch around all of the table.
+#[tokio::test]
+async fn a_large_table_builds() {
+    let numbers: Vec<String> = (0..800)
+        .map(|n| (n * 7919 % 100_003 + 100_000).to_string())
+        .collect();
+    let table = numbers.join(", ");
+    let source = format!(
+        "pub fn at(i: usize) -> u64 {{ let t: &'static [u64] = &[{table}]; t[i] + 1 }}
+#[test]
+fn t() {{ assert_eq!(at(0), 100_001); }}
+"
+    );
+    let repo = Repo::package(&[("src/lib.rs", &source)]);
+    let opened = repo.open("src/lib.rs", &Settings::default());
+    let built = opened.build_in(&repo.folder()).await.unwrap();
+    assert!(built.instrumented.switched.len() > 20);
+    assert!(built.took.as_secs() < 60, "{:?}", built.took);
+}

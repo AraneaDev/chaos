@@ -407,6 +407,36 @@ fn a_head_changes_with_all_behind_it() {
     );
 }
 
+/// Each change of a table that is one constant has all of the table in it.
+#[test]
+fn a_table_is_not_copied_without_end() {
+    let table = |numbers: usize| {
+        let source = format!(
+            "fn f() {{ x = &[{}]; y = &[1]; }}",
+            "0xabcdef, ".repeat(numbers)
+        );
+        let made = all(&source, E2021);
+        let few: Vec<&str> = made.left_out.iter().map(|it| it.reason).collect();
+        (made.source.len(), made.switched.len(), few)
+    };
+    let (_, switched, left_out) = table(100);
+    assert_eq!((switched, left_out.len()), (205, 0));
+    let (size, switched, left_out) = table(800);
+    assert!(size < 400_000, "{size}");
+    // Also those of the other table, which is small.
+    assert!(
+        switched > 20 && switched + left_out.len() == 1605,
+        "{switched}"
+    );
+    let reason = "in code that would be there too many times, once for each change in it";
+    assert!(left_out.iter().all(|it| *it == reason));
+    // Of an `assert!` too.
+    let source = format!("fn f() {{ assert!(g(&[{}])); }}", "a + b, ".repeat(1400));
+    let made = all(&source, E2021);
+    assert!(made.source.len() < 400_000, "{}", made.source.len());
+    assert!(made.switched.len() > 20 && made.left_out.iter().all(|it| it.reason == reason));
+}
+
 #[test]
 fn a_head_with_too_much_behind_it_is_left_out() {
     let rest = "d();".repeat(places::MAX_COPY / 4);
