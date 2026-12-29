@@ -54,6 +54,25 @@ pub(super) fn replaceable(mutants: &[Mutant]) -> BTreeSet<u32> {
     replaced.map(|m| m.id).collect()
 }
 
+/// Whether the new code is a literal that needs no brackets here. Somebody who makes the edit writes
+/// none, and a macro that wants a literal does not take them.
+fn is_plain(source: &str, m: &Mutant) -> bool {
+    let code = m.code();
+    if syn::parse_str::<syn::Lit>(code).is_err() {
+        return false;
+    }
+    let (before, after) = (&source[..m.span.start], &source[m.span.end..]);
+    if code.starts_with('-') {
+        // Another sign, or a method on it, would take it in another way.
+        before.trim_end().ends_with(['(', '[', '{', ','])
+            && after.trim_start().starts_with([')', ']', '}', ',', ';'])
+    } else {
+        // `return-1` is no `return0`.
+        let is_of_word = |c: char| c.is_alphanumeric() || c == '_';
+        !before.ends_with(is_of_word) && !after.starts_with(is_of_word) && !code.ends_with('.')
+    }
+}
+
 /// The source with the edits of these changes, one in each function or `all` that are not in each
 /// other's place. `switched` says which are in.
 pub(super) fn make(
@@ -92,6 +111,7 @@ pub(super) fn make(
     // From the back, so that the places in front stay as they are.
     for m in chosen.iter().rev() {
         let code = match m.place {
+            Place::Expression if is_plain(source, m) => m.code().to_string(),
             Place::Expression => format!("({})", m.code()),
             _ => format!("{{ {} }}", m.code()),
         };
@@ -286,8 +306,9 @@ const fn last(c: u8) -> u8 { c * 7 }";
                 .collect()
         };
         // In the new code it is sure, and elsewhere in the function that one is tried alone.
-        let changed = found.mutants.iter().find(|m| m.id == outer[0]).unwrap();
-        let new_code = format!("({})", changed.code());
+        let mut pieces = made.pieces.iter();
+        let piece = pieces.find(|it| it.id == outer[0] && it.is_new_code);
+        let new_code = made.source[piece.unwrap().at.clone()].to_string();
         assert_eq!(
             after(&made, "E0308", &new_code),
             ([outer[0]].into(), rest(outer[0]))
@@ -326,5 +347,36 @@ const fn last(c: u8) -> u8 { c * 7 }";
             .collect();
         spans.sort_unstable();
         assert!(spans.is_sorted_by(|a, b| a.1 <= b.0), "{spans:?}");
+    }
+
+    /// A macro can want a literal, and `(8)` is none.
+    #[test]
+    fn a_literal_gets_no_brackets_unless_they_matter() {
+        let edited = |around: &str, original: &str, new: &str| {
+            let source = format!("fn f() {{ {around}; }}");
+            let found = find_mutants(&source, &FindOptions::default()).unwrap();
+            let mut all = found.mutants.iter();
+            let m = all.find(|m| m.original == original && m.code() == new);
+            let id = m.unwrap_or_else(|| panic!("{around}: {new}")).id;
+            let made = make(&source, &found, &[id].into(), false, 1, Edition::E2021);
+            let end = made.source.rfind(';').unwrap();
+            made.source[9..end].to_string()
+        };
+        for (source, original, new, expected) in [
+            ("bail!(7)", "7", "8", "bail!(8)"),
+            ("bail!(-7)", "-7", "-8", "bail!(-8)"),
+            ("a(b, -7 )", "-7", "-8", "a(b, -8 )"),
+            ("a(-1)", "-1", "0", "a(0)"),
+            ("a(b == c)", "b == c", "true", "a(true)"),
+            ("a(1.max(b))", "1", "2", "a(2.max(b))"),
+            ("a(b - 1)", "1", "2", "a(b - 2)"),
+            ("a(b - -1)", "-1", "-2", "a(b - (-2))"),
+            ("a(- -1)", "-1", "-2", "a(- (-2))"),
+            ("a((-1).abs())", "-1", "-2", "a((-2).abs())"),
+            ("return-1", "-1", "0", "return(0)"),
+            ("a(b * c)", "b * c", "(b) + (c)", "a(((b) + (c)))"),
+        ] {
+            assert_eq!(edited(source, original, new), expected, "{source}");
+        }
     }
 }

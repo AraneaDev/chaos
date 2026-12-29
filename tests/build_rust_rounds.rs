@@ -52,6 +52,8 @@ fn compiles_by_hand(opened: &Opened, id: u32) -> bool {
     let m = all.find(|m| m.id == id).unwrap();
     let source = &opened.source;
     let (end, code) = match m.place {
+        // A macro can want a number, and `(8)` is none. No test here has one next to another sign.
+        Place::Expression if m.code().parse::<i64>().is_ok() => (m.span.end, m.code().to_string()),
         Place::Expression => (m.span.end, format!("({})", m.code())),
         Place::FunctionBody { .. } => (m.span.end, format!("{{ {} }}", m.code())),
         // The arms here end with their line.
@@ -817,6 +819,26 @@ fn t() { assert!(f([0, 255]) && table()[0] == 10); }
         .map(|m| out.reasons.get(&m.id).copied())
         .collect();
     assert_eq!(refused, [Some(DOES_NOT_COMPILE); 2]);
+}
+
+/// Such a macro does not take a switch, and by hand nobody writes `bail!((8))`.
+#[tokio::test]
+async fn a_macro_that_wants_a_number_takes_the_edit() {
+    let source = "macro_rules! bail { ($n:literal) => { return $n }; }
+pub fn f(a: bool) -> i32 { if a { bail!(7); } 1 }
+pub fn g(a: bool) -> i32 { if a { bail!(-3); } 1 }
+#[test]
+fn t() { assert_eq!((f(true), g(true), f(false), g(false)), (7, -3, 1, 1)); }
+";
+    let changes = [("7", "8"), ("7", "6"), ("-3", "-2"), ("-3", "-4")];
+    let out = built_with(source, &changes).await;
+    for (original, new) in changes {
+        assert_eq!(
+            out.reason(original, new),
+            Some(NO_SWITCH_HERE),
+            "{original} to {new}"
+        );
+    }
 }
 
 /// Each number of such a table has a switch around all of the table.
