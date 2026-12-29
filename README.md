@@ -579,8 +579,8 @@ The kinds of change have the same names as for the other languages:
 | `arithmetic` | Each of `+`, `-`, `*`, `/` and `%` into the others, each of `&`, `\|` and `^` into the others, and `<<` into `>>` and back. The operands stay the same, with brackets around them. A `+` next to a text is left alone. |
 | `assignment` | The same for `+=` and the like. A statement that is only an assignment goes away. |
 | `boundary`, `equality` | Each of `<`, `<=`, `>` and `>=` into the other three and into `==`. `==` into `!=` and back. |
-| `logic` | `&&` and `\|\|` into each other, one operator of a chain at a time and all of them at once, and `!a` into `a`. Methods into their counterpart: `any` and `all`, `min` and `max`, `min_by_key` and `max_by_key`, `is_some` and `is_none`, `is_ok` and `is_err`. `is_empty` gets a `!`. |
-| `condition` | Every test, guard, comparison and `&&` or `\|\|` into `true` and `false`. The test of a loop never becomes `true`. A test with a `let` in it becomes `false` only, a guard with a `let` is skipped, and so is an `&&` with a `let` in its row. A `!` goes in front of a test, of each side of a row of `&&` or `\|\|` and of all sides at once, but not where another change does the same. |
+| `logic` | `&&` and `\|\|` into each other, one operator of a chain at a time and all of them at once, and `!a` into `a`. An `&&` with a `let` on one of its sides stays. Methods into their counterpart: `any` and `all`, `min` and `max`, `min_by_key` and `max_by_key`, `is_some` and `is_none`, `is_ok` and `is_err`. `is_empty` gets a `!`. |
+| `condition` | Every test, guard, comparison and `&&` or `\|\|` into `true` and `false`. The test of a loop never becomes `true`. A test with a `let` in it becomes `false` only, a guard with a `let` is skipped. A `!` goes in front of a test, of each side of a row of `&&` or `\|\|` and of all sides at once, but not where another change does the same. |
 | `boolean`, `number` | `true` into `false` and back. A number one up and one down, but a `0` without a minus only into `1`. It keeps its base and its type, so `0xff` becomes `0x100`, and `255u8` gets no `256`. |
 | `sign` | `-a` into `a`. |
 | `return` | A value that a function gives back into another one of its type, at each place where it gives one back. |
@@ -623,13 +623,13 @@ features = ["serde"]
 
 `workers` means something else here than for the other languages. Changes are judged one at a time, and the workers run different tests of that one change side by side: the tests of one test program at once, one program after the other, as `cargo test` does. So a test never runs beside itself or beside another change. More workers help where many tests reach a change, and hardly where the first one catches it. `workers` is a maximum, and Chaos may use fewer: when memory or cores are short, when tests fail beside each other, or when they change files in the project.
 
-Doc tests come last, and only for the changes that no other test has noticed. They are compiled once and then run like other tests, so a doc test that fails with a change catches it. Those with `no_run`, `compile_fail` or `ignore` say nothing about a change and are left out. A doc test that also fails without a change is named in a note and decides nothing.
+Doc tests come last, and only for the changes that no other test has noticed. They are compiled once and then run like other tests, so a doc test that fails with a change catches it. Those with `ignore` are left out. Those with `no_run` or `compile_fail` never run a change, but they can use a `const fn` in a constant while they compile. When that is possible, a change in such a function that nothing else catches is not measured. A doc test that also fails without a change is named in a note and decides nothing.
 
 A file that no test has to notice is refused: `build.rs`, a benchmark, an example, a test file, and a module behind `#[cfg(test)]`.
 
 #### When a change to Rust is not measured
 
-These changes do not count for the score. The report counts them by their reason, and the JSON names those that the build left out in `not_compiled`. In the JSON a change that does not compile counts under `could_not_be_switched`. The others count under `not_measured`, or under `not_run` when no test was started for them:
+These changes do not count for the score. The report counts them by their reason, and the JSON names those that the build left out in `not_compiled`. In the JSON a change that does not compile counts under `could_not_be_switched`. The others count under `not_measured`, or under `not_run` when time or memory ran out before there was an answer:
 
 - **It does not compile.** Chaos only says so when the same edit by hand does not compile either, for example when a type has no `Default`. The report says how many there are and gives one of them.
 - **A switch does not compile there.** The edit by hand is fine, or Chaos had no time left to find out. This is mostly the borrow checker, which looks at the old code and the new code together.
@@ -637,6 +637,7 @@ These changes do not count for the score. The report counts them by their reason
 - **A test needs others.** A test that only passes after another one in the same program fails when it runs alone. It then decides nothing, the report names it as unreliable, and what only that test reaches is not measured.
 - **A test does something else from run to run**, or passes on your file and not on the one with the changes in it, for example because it reads the source. The report names such a test.
 - **A test starts a program with an environment of its own.** That program does not know which change is switched on. Give it the variables of the test as well, so no `env_clear()`.
+- **A doc test could have noticed it, and Chaos could not use that doc test.** It does not build or work with the changes in the file, it cannot be listed, or it shares its name with another one and only one of them works. A note says which it was.
 - **There was no time for all tests or doc tests.** One of the others could have noticed the change, so it is not called survived. Raise `time_limit`.
 
 #### What reuse looks at
