@@ -169,19 +169,54 @@ async fn no_time_for_doc_tests() {
 
 /// The time is up while a test hangs, after another change has survived.
 async fn time_up(code: &str) -> (World, Audited) {
-    let tests = "
-    #[test] fn quiet() { add(1, 2); }
-    #[test] fn slow() {
+    time_up_in(&manifest("a", ""), code, "add(1, 2);", &[MINUS]).await
+}
+
+/// `quiet` comes to these changes, and notices none.
+async fn time_up_in(
+    toml: &str,
+    code: &str,
+    quiet: &str,
+    changes: &[(&str, &str)],
+) -> (World, Audited) {
+    let tests = format!(
+        "    #[test] fn quiet() {{ {quiet} }}
+    #[test] fn slow() {{
         let wait = |seconds| std::thread::sleep(std::time::Duration::from_secs(seconds));
-        wait(if times(4, 2) == 8 { 8 } else { 300 });
-    }";
-    let mut world = World::with(&format!("{code}\n{TIMES}"), tests).await;
+        wait(if times(4, 2) == 8 {{ 8 }} else {{ 300 }});
+    }}"
+    );
+    let mut world = World::with(&format!("{code}\n{TIMES}"), &tests).await;
+    world.repo.write("repo/Cargo.toml", toml);
     world.settings.time_limit = Duration::from_secs(30);
-    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    let audit = world.audit(&[changes, &[DIVIDED]].concat()).await;
     let late = audit.of(DIVIDED);
     assert!(matches!(late, Outcome::NotRun { .. }), "{late:?}");
     assert!(audit.results.partial);
     (world, audit)
+}
+
+/// Those can only notice a change in a `const` function. Edition 2024 puts the one with `no_run` in
+/// a program, as if it runs.
+#[tokio::test]
+async fn no_time_for_doc_tests_that_only_compile() {
+    let example = "```no_run
+        a::less(5, 3);
+        ```
+        ```compile_fail
+        const _: () = assert!(a::add(5, 2) == 0);
+        ```";
+    let less = "pub fn less(e: i32, f: i32) -> i32 { e - f }";
+    let code = shown(example, &ADD.replace("fn", "const fn")) + less;
+    let more = ("e - f", "e + f");
+    for toml in [manifest("a", ""), of_2024()] {
+        let quiet = "add(1, 2); less(5, 3);";
+        let (world, audit) = time_up_in(&toml, &code, quiet, &[MINUS, more]).await;
+        audit.is_not_measured(MINUS, "there was no time to run every test");
+        audit.has_survived(more);
+        let note = "1 change was not tried with all doc tests: there was not enough time.";
+        assert_eq!(world.notes, [note]);
+    }
 }
 
 #[tokio::test]
@@ -437,14 +472,21 @@ pub fn more() {}
 async fn a_cancel_while_rustdoc_runs_leaves_nothing() {
     let mut world = World::with(&shown("```\na::add(5, 2);\n```", ADD), QUIET).await;
     let (stop, base) = (CancellationToken::new(), world.repo.base.clone());
-    let cancel = async {
+    let rustdoc = async {
         let is_rustdoc = |command: &String| command.contains("--test-runtool");
         while !processes_in(&base).iter().any(is_rustdoc) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        stop.cancel();
     };
     let audit = world.try_audit(&[MINUS], stop.clone());
-    let ((_, results), ()) = tokio::join!(audit, cancel);
+    tokio::pin!(audit);
+    tokio::select! {
+        (_, results) = &mut audit => panic!("done before rustdoc was seen: {results:?}"),
+        seen = tokio::time::timeout(Duration::from_secs(120), rustdoc) => {
+            seen.expect("rustdoc was not seen");
+        }
+    }
+    stop.cancel();
+    let (_, results) = audit.await;
     assert_eq!(results.unwrap_err(), Failure::Cancelled);
 }

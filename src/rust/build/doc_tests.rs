@@ -161,7 +161,17 @@ pub async fn has_doc_tests(
     for package in packages(ctx) {
         let mut keep = Keep::new(ctx, &mut cargo, &folder, package)?;
         let (said, _) = keep.compile(&[]).await?;
-        if !said.outside.is_empty() || said.lines.iter().any(|line| line.how.does_run()) {
+        let mut does_run = said.lines.iter().any(|line| line.how.does_run());
+        for bundle in &said.outside {
+            // It also has those with `no_run`, and only tells when it is asked.
+            let mut inside = DocTests::default();
+            if !keep.unpack(Path::new(bundle), &[], &mut inside).await? {
+                let text = "The doc tests that are one program cannot be listed".to_string();
+                return Err(BuildError::NoDocTests { text });
+            }
+            does_run |= !inside.ready.is_empty() || !inside.not_ready.is_empty();
+        }
+        if does_run {
             return Ok(Examples::Run);
         }
         let mut compiled = said.lines.iter();
@@ -437,13 +447,13 @@ impl<'c, 'a> Keep<'c, 'a> {
     }
 
     /// The doc tests of a program that has more of them. It runs one after the other, so the numbers
-    /// that the script is given are in the order of the names.
+    /// that the script is given are in the order of the names. Tells whether it named them all.
     async fn unpack(
         &mut self,
         bundle: &Path,
         names: &[String],
         into: &mut DocTests,
-    ) -> Result<(), BuildError> {
+    ) -> Result<bool, BuildError> {
         let (program, runner) = self.start_of(bundle)?;
         let numbers = bundle.join("numbers");
         let script = self.cargo.script("number.sh");
@@ -466,6 +476,7 @@ impl<'c, 'a> Keep<'c, 'a> {
         let said = read(&round.printed);
         let written = fs::read_to_string(&numbers).unwrap_or_default();
         let mut written = written.lines();
+        let is_whole = said.is_whole && !said.lines.is_empty();
         let mut is_sure = said.is_whole;
         let mut found = Vec::new();
         for line in said.lines {
@@ -496,7 +507,7 @@ impl<'c, 'a> Keep<'c, 'a> {
                 into.not_ready.insert((self.package.clone(), line.name));
             }
         }
-        Ok(())
+        Ok(is_whole)
     }
 
     fn start_of(&self, folder: &Path) -> Result<(Kept, Vec<OsString>), BuildError> {

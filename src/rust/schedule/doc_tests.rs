@@ -434,7 +434,8 @@ async fn first_pass<'a>(
     run_all(work, lanes, tests, all, until).await
 }
 
-/// Those that do not pass on the file of the project, and the names of which only some do. None when that could not be found out.
+/// Those that do not pass on the file of the project, and the names of which only some do. None
+/// when that could not be found out.
 async fn broken(work: &Work<'_>, tests: &Names) -> Result<(Names, Names), Failure> {
     if tests.is_empty() {
         return Ok(Default::default());
