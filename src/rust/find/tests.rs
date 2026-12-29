@@ -117,6 +117,46 @@ fn constants_are_noted() {
     assert_eq!(made_in("const fn f() -> u8 { a + 1 }", Number).len(), 2);
 }
 
+/// The compiler works out the constant, and the closure in it runs later.
+#[test]
+fn a_closure_in_a_constant_changes() {
+    for file in [
+        "static A: LazyLock<u8> = LazyLock::new(|| b * c);",
+        "static A: fn(u8) -> u8 = |b| b * c;",
+        "const A: fn(u8) -> u8 = |b| b * c;",
+        "impl A { const A: fn(u8) -> u8 = |b| b * c; }",
+        "trait A { const A: fn(u8) -> u8 = |b| b * c; }",
+        "fn f() { static A: L<u8> = L::<u8>::new(move || { b * c }); }",
+        "unsafe fn f() { static A: L<u8> = L::new(|| b * c); }",
+        "thread_local! { static A: u8 = b * c; #[x] pub static B: L = L::new(|| d); }",
+        "thread_local!(static A: u8 = { b * c });",
+    ] {
+        assert_eq!(made_in(file, Mutator::Arithmetic).len(), 4, "{file}");
+        assert!(
+            skipped_in(file)
+                .iter()
+                .all(|it| it.2 != Mutator::Arithmetic)
+        );
+    }
+    for file in [
+        "const A: u8 = B * f(|| 1);",
+        "static A: [u8; { || b * c; 1 }] = [1];",
+        "static A: L<{ || b * c; 1 }> = L::new(|| [0; { || b; 1 }]);",
+        "const A: u8 = const { || b * c };",
+        "enum A { B = { || b * c; 1 } }",
+        "fn f(a: [u8; { || b * c; 1 }]) {}",
+        "thread_local! { static A: u8 = const { b * c }; }",
+        "const A: u8 = { fn f(a: [u8; { || b * c; 1 }]) {} 1 };",
+    ] {
+        assert!(made_in(file, Mutator::Arithmetic).is_empty(), "{file}");
+        let noted = skipped_in(file);
+        assert!(noted.iter().any(|it| it.3 == CONSTANT), "{file}: {noted:?}");
+    }
+    // A pattern in one is still a pattern.
+    let file = "static A: fn(u8) -> u8 = |b| match b { 1 => 2, _ => 3 };";
+    assert!(skipped_in(file).iter().any(|it| it.3 == PATTERN));
+}
+
 #[test]
 fn nothing_in_test_code_changes() {
     for file in [

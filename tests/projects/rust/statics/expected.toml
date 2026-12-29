@@ -147,9 +147,9 @@ outcome = "survived"
 
 [[skipped]]
 file = "src/lib.rs"
-line = 8
-mutator = "call"
-reason = "the arguments of a macro that Chaos does not read"
+line = 9
+mutator = "number"
+reason = "a constant cannot hold a switch"
 
 [[skipped]]
 file = "src/lib.rs"

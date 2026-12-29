@@ -3,7 +3,7 @@
 use crate::mutant::Span;
 use crate::rust::find::{
     MAX_OPERATORS, Matches, gives_a_part_of_a_temporary, has_let, holds_a_closure, name_of,
-    repeated, shows_its_code, without_brackets,
+    repeated, shows_its_code, thread_locals, without_brackets,
 };
 use crate::rust::kept::keeps_something;
 use crate::rust::parse::{place_of, span_of};
@@ -443,6 +443,8 @@ impl Reader {
             parts.iter().for_each(|value| self.visit_expr(value));
         } else if let Ok(Matches { guard, .. }) = mac.parse_body() {
             guard.iter().for_each(|value| self.value(value));
+        } else if let Some(all) = thread_locals(mac) {
+            all.iter().for_each(|one| self.value(&one.value));
         }
     }
 }

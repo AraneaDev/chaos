@@ -151,10 +151,17 @@ impl Finder<'_> {
             }
             values.texts
         };
+        let blocked = self.blocked;
+        let in_initializer = std::mem::take(&mut self.in_initializer);
+        if in_initializer && blocked == Some(CONSTANT) {
+            self.blocked = None;
+        }
         self.body_of_its_own(instead, |this| {
             this.given_back(&node.body);
             this.visit_expr(&node.body);
         });
+        self.in_initializer = in_initializer;
+        self.blocked = blocked;
     }
 
     /// What a body gives back without a `return`. When that is all there is in it, it is the same

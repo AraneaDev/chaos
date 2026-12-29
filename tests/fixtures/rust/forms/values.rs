@@ -139,3 +139,16 @@ static N: OnceLock<Vec<i32>> = OnceLock::new();
 fn all() -> &'static [i32] { N.get_or_init(|| { let mut v = vec![3, 1, 2 + 2]; v.sort(); v }) }
 fn end(a: i32) -> ! { println!("end {}", a + 1); std::process::exit(a - 1) }
 fn main() { let mut v = all().to_vec(); println!("{:?}", v); v.sort_by(|a, b| b.cmp(a)); println!("{:?} {:?}", v, v.iter().min()); if v.len() > 2 { end(4) } println!("not reached"); }
+//= closures in constants
+use std::cell::Cell;
+use std::sync::LazyLock;
+static PRIMES: LazyLock<Vec<u32>> = LazyLock::new(|| { let mut found: Vec<u32> = Vec::new(); for n in 2..30u32 { if found.iter().all(|p| n % p != 0) { found.push(n); } } found });
+static HOOK: fn(u32) -> u32 = |x| x * 2 + 1;
+const F: fn(u32) -> bool = |x| x > 3 && x < 7;
+struct S;
+impl S { const G: fn(i32) -> i32 = |x| if x == 1 { 5 } else { -x }; }
+trait T { const H: fn(&str) -> &str = |s| s.trim(); }
+impl T for S {}
+thread_local! { static A: Cell<u32> = Cell::new(HOOK(2) + 1); static B: Cell<u32> = const { Cell::new(3) }; }
+thread_local!(static C: LazyLock<u32> = LazyLock::new(|| { 2 * 3 }));
+fn main() { println!("{:?} {} {}", *PRIMES, HOOK(4), F(4) || F(7)); println!("{} {} [{}]", S::G(1), S::G(3), S::H(" a ")); A.set(A.get() + B.get()); println!("{} {}", A.get(), C.with(|c| **c)); }

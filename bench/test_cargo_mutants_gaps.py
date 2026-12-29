@@ -273,6 +273,27 @@ class Gaps(unittest.TestCase):
         self.assert_missing(source, change, skipped=[("number", "b + c", "constant")])
         self.assert_missing(source, change, skipped=[("arithmetic", "c", "constant")])
 
+    def test_a_closure_in_a_constant_is_no_constant(self):
+        reason = "a constant cannot hold a switch"
+        change = ("BinaryOperator", "*", "+")
+        for source in [
+            "static A: L<u8> = L::new(|| b * c);",
+            "const A: fn(u8, u8) -> u8 = |a, b| { d(a, 1); a * b };",
+            "impl A { const A: B = B::new(1, move || { if a { b * c } else { 1 } }); }",
+        ]:
+            self.assert_missing(source, change, skipped=[("arithmetic", "*", reason)])
+        for source in [
+            "static A: u8 = b * c;",
+            "static A: B = b(|a| a, b * c);",
+            "static A: B = B::new(|| [0; b * c]);",
+            "static A: B = B::new(|| const { b * c });",
+            "static A: [u8; { || 1; b * c }] = [1];",
+            "const A: u8 = a | b * c;",
+            "fn f() { |a| [0; b * c] }",
+            "enum A { B = b * c }",
+        ]:
+            self.assert_excused(f"skipped: {reason}", source, change, skipped=[("arithmetic", "*", reason)])
+
     def test_each_sign_has_its_kind(self):
         for sign, kind in [("+", "arithmetic"), ("<<=", "assignment"), ("<", "boundary"), ("==", "equality"), ("&&", "logic"), ("&", "arithmetic")]:
             source = f"x = a {sign} b;"

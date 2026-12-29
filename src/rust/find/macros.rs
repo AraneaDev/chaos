@@ -90,6 +90,43 @@ pub(in crate::rust) fn repeated(mac: &Macro) -> Option<[Expr; 2]> {
     parts.ok()
 }
 
+/// One `static` of a `thread_local!`.
+pub(in crate::rust) struct ThreadLocal {
+    attributes: Vec<Attribute>,
+    ty: Type,
+    /// It is worked out when a thread first asks for it, unless it is a `const {}`.
+    pub value: Expr,
+}
+
+/// `None` when this is another macro.
+pub(in crate::rust) fn thread_locals(mac: &Macro) -> Option<Vec<ThreadLocal>> {
+    if name_of(&mac.path) != "thread_local" {
+        return None;
+    }
+    let all = mac.parse_body_with(|input: ParseStream<'_>| {
+        let mut all = Vec::new();
+        while !input.is_empty() {
+            let attributes = input.call(Attribute::parse_outer)?;
+            input.parse::<Visibility>()?;
+            input.parse::<Token![static]>()?;
+            input.parse::<Ident>()?;
+            input.parse::<Token![:]>()?;
+            let ty = input.parse()?;
+            input.parse::<Token![=]>()?;
+            all.push(ThreadLocal {
+                attributes,
+                ty,
+                value: input.parse()?,
+            });
+            if !input.is_empty() {
+                input.parse::<Token![;]>()?;
+            }
+        }
+        Ok(all)
+    });
+    all.ok()
+}
+
 impl Finder<'_> {
     pub(super) fn read_macro(&mut self, mac: &Macro) {
         let name = name_of(&mac.path);
@@ -100,6 +137,7 @@ impl Finder<'_> {
         let was_read = match (name, values_before_format(name)) {
             ("vec", _) => self.items(mac),
             ("matches", _) => self.matches(mac),
+            ("thread_local", _) => self.thread_locals(mac),
             (_, Some(format)) => self.values(mac, Some(format)),
             _ => {
                 let is_log = calls::is_of_a_logger(&mac.path) || LOGS.contains(&name);
@@ -134,6 +172,17 @@ impl Finder<'_> {
         self.visit_pat(&parts.pattern);
         if let Some(guard) = &parts.guard {
             self.guard(guard);
+        }
+        true
+    }
+
+    fn thread_locals(&mut self, mac: &Macro) -> bool {
+        let Some(all) = thread_locals(mac) else {
+            return false;
+        };
+        for one in all.iter().filter(|one| !is_test(&one.attributes)) {
+            self.visit_type(&one.ty);
+            self.visit_expr(&one.value);
         }
         true
     }
@@ -244,7 +293,7 @@ mod tests {
         ] {
             assert_eq!(skipped(&format!("x = {src};")), [noted(src, UNREAD_MACRO)]);
         }
-        assert_eq!(skipped_in("thread_local! { static A: u8 = 1; }").len(), 1);
+        assert_eq!(skipped_in("thread_local! { a }").len(), 1);
         assert_eq!(skipped_in("impl A { a! { 1 } }").len(), 1);
         assert_eq!(skipped("println!(\"{}\", dbg!(a));").len(), 1);
     }

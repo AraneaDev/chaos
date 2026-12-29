@@ -29,7 +29,8 @@ unless it changes nothing, as `vec![]` in a function that is only `Vec::new()`, 
   "test code behind a `cfg` that cargo-mutants does not know": such as `#[cfg(all(test, unix))]`.
   It only knows `#[cfg(test)]`, and no test tests such code.
 - What Chaos lists itself as left out or skipped, with its reason, for that place and that kind of
-  change.
+  change. Only not that a constant cannot hold a switch when the place is in a closure in a `const` or
+  a `static`: that runs later, like any other code.
 
 Both are counted by their reason. At the end the kinds of gaps are counted, each with its shortest
 example. The exit code is 1 when anything is missing or a file could not be compared.
@@ -72,6 +73,7 @@ NO_SUCH_VALUES = [
 COLLECTIONS = "HashSet|BTreeSet|HashMap|BTreeMap|VecDeque|BinaryHeap|LinkedList"
 # As in src/rust/find.rs. It is about one value, and the other reasons for `block` about all of them.
 CALLS_ITSELF = "`Default::default()` would call itself here"
+CONSTANT = "a constant cannot hold a switch"
 
 
 # --- The two lists ------------------------------------------------------------------------------
@@ -278,6 +280,36 @@ class File:
             "StructField": lambda: "collection",
         }.get(theirs["genre"], lambda: None)()
 
+    def in_closure(self, at):
+        """Whether the code at this offset is in a closure in a `const` or a `static`, and in nothing
+        there that the compiler works out, such as the length of an array."""
+        texts = [each.text for each in self.tokens]
+        at, depth, found = bisect.bisect_left(self.starts, at) - 1, 0, False
+        # Whether something ends between here and the place, and whether that was a `;`.
+        passed = semicolon = False
+        while at >= 0:
+            text, before = texts[at], texts[at - 1] if at else ""
+            if text in CLOSING:
+                depth += 1
+            elif text in OPENING and depth:
+                depth -= 1
+            elif text in OPENING:
+                if (text == "[" and semicolon) or (text == "{" and before in ("const", "<")):
+                    return False
+                passed = semicolon = False
+            elif depth == 0 and text in ("const", "static") and texts[at + 1] not in ("{", "|", "||"):
+                return found
+            elif depth == 0 and text in (";", ","):
+                passed, semicolon = True, semicolon or text == ";"
+            elif depth == 0 and text in ("|", "||") and not passed:
+                if text == "|":
+                    at = next((i for i in range(at - 1, -1, -1) if texts[i] == "|"), 0)
+                    before = texts[at - 1] if at else ""
+                is_word = re.fullmatch(r"[\w\"'#.]+", before) and before not in ("move", "return", "async", "else", "static")
+                found = found or not (is_word or before in CLOSING)
+            at -= 1
+        return False
+
     def skipped(self, theirs, edit):
         """Why Chaos skips the place of this change, or None."""
         kind, (start, end, new) = self.kind(theirs, edit), edit
@@ -289,6 +321,8 @@ class File:
             head = edit_of(self.bytes, {**theirs, "span": theirs["function"]["span"]})[0], start
         for each in self.listing["skipped"]:
             if each["mutator"] != kind or (each["reason"] == CALLS_ITSELF and "Default::default()" not in new):
+                continue
+            if each["reason"] == CONSTANT and self.in_closure(start):
                 continue
             holds = each["start"] <= start and end <= each["end"]
             if theirs["genre"] == "FnValue":

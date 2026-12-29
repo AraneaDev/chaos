@@ -596,7 +596,7 @@ An `if let` that never matches still works out the value it looks at in the edit
 
 What is left alone. A place where something would have changed is listed as skipped, with its reason:
 
-- Constants: the value of a `const` or a `static`, the length of an array, the numbers of an enum and what stands in a type. The compiler works them out, so they cannot hold a switch.
+- Constants: the value of a `const` or a `static`, the length of an array, the numbers of an enum and what stands in a type. The compiler works them out, so they cannot hold a switch. A closure in the value of a `const` or a `static`, as in `LazyLock::new(|| ..)`, runs later and does change, and so does a value in a `thread_local!` that is not in a `const {}`.
 - Patterns, as in an arm of a `match`. A guard does change.
 - The visibility of functions and methods, because a declaration cannot hold a switch. Each `pub` is skipped and counted, also `pub(crate)`.
 - The inside of an `unsafe fn`, since all of it is marked unsafe. cargo-mutants skips those too. An `unsafe` block in another function does change.

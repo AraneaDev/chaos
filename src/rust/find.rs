@@ -40,7 +40,7 @@ pub(super) use calls::{gives_a_part_of_a_temporary, holds_a_closure};
 use conditions::Role;
 pub(super) use conditions::has_let;
 use loops::Around;
-pub(super) use macros::{Matches, repeated, shows_its_code};
+pub(super) use macros::{Matches, repeated, shows_its_code, thread_locals};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::result::Result;
@@ -114,6 +114,9 @@ struct Finder<'t> {
     in_default: bool,
     /// Why nothing can change where the walk is. What would have changed is noted.
     blocked: Option<&'static str>,
+    /// Whether that is only because it is worked out for a `const` or a `static`. A closure in there
+    /// runs later, like any other code.
+    in_initializer: bool,
     noted: HashSet<(Span, Mutator)>,
     /// Where the blocks start whose last value was left out already.
     unit_blocks: HashSet<usize>,
@@ -140,6 +143,7 @@ impl<'t> Finder<'t> {
             instead: Vec::new(),
             in_default: false,
             blocked: None,
+            in_initializer: false,
             noted: HashSet::new(),
             unit_blocks: HashSet::new(),
             compared: None,
@@ -264,8 +268,18 @@ impl<'t> Finder<'t> {
     /// Goes somewhere nothing can change, for this reason.
     fn apart(&mut self, reason: &'static str, walk: impl FnOnce(&mut Self)) {
         let before = self.blocked.replace(reason);
+        let in_initializer = std::mem::take(&mut self.in_initializer);
         walk(self);
+        self.in_initializer = in_initializer;
         self.blocked = before;
+    }
+
+    /// Goes to a `const` or a `static`.
+    fn constant(&mut self, walk: impl FnOnce(&mut Self)) {
+        self.apart(CONSTANT, |this| {
+            this.in_initializer = true;
+            walk(this);
+        });
     }
 
     /// Goes to what a chain is on.
@@ -506,22 +520,22 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_item_const(&mut self, it: &'ast ItemConst) {
-        self.apart(CONSTANT, |this| visit::visit_item_const(this, it));
+        self.constant(|this| visit::visit_item_const(this, it));
     }
 
     fn visit_item_static(&mut self, it: &'ast ItemStatic) {
-        self.apart(CONSTANT, |this| visit::visit_item_static(this, it));
+        self.constant(|this| visit::visit_item_static(this, it));
     }
 
     fn visit_impl_item_const(&mut self, it: &'ast ImplItemConst) {
         if !is_test(&it.attrs) {
-            self.apart(CONSTANT, |this| visit::visit_impl_item_const(this, it));
+            self.constant(|this| visit::visit_impl_item_const(this, it));
         }
     }
 
     fn visit_trait_item_const(&mut self, it: &'ast TraitItemConst) {
         if !is_test(&it.attrs) {
-            self.apart(CONSTANT, |this| visit::visit_trait_item_const(this, it));
+            self.constant(|this| visit::visit_trait_item_const(this, it));
         }
     }
 
