@@ -14,7 +14,7 @@ ruff_text_size = "=0.0.24"
 oxc_allocator = "=0.163.0"
 oxc_ast = "=0.163.0"
 oxc_ast_visit = "=0.163.0"
-oxc_parser = { version = "=0.163.0", default-features = false }
+oxc_parser = { version = "=0.164.0", default-features = false }
 oxc_regular_expression = "=0.163.0"
 oxc_semantic = "=0.163.0"
 oxc_span = "=0.163.0"
