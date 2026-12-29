@@ -1008,6 +1008,84 @@ pub fn kept() -> Option<i32> { None }";
     }
 }
 
+fn programs(audit: &Audited) -> Vec<&str> {
+    let rust = audit.results.of_rust.as_ref().unwrap();
+    rust.programs.iter().map(String::as_str).collect()
+}
+
+/// A library with an optional program and an optional test.
+#[tokio::test]
+async fn what_needs_a_feature_that_is_off_is_passed_over() {
+    let needs = "[features]\ncli = []\n[[bin]]\nname = \"rb\"\npath = \"src/main.rs\"\nrequired-features = [\"cli\"]\n\
+                 [[test]]\nname = \"needs\"\nrequired-features = [\"cli\"]\n";
+    let own = lib(ADD, "    #[test] fn sum() { assert_eq!(add(1, 2), 3); }");
+    let needing = "#[test] fn never() { panic!(); }\nfn main() {}\n";
+    for tests in [
+        None,
+        Some(vec!["."]),
+        Some(vec!["src/lib.rs", "tests/it.rs", "tests/needs.rs"]),
+        Some(vec!["tests/it.rs", "tests/needs.rs"]),
+    ] {
+        let mut world = World::new(&[
+            ("Cargo.toml", &rust::manifest("a", needs)),
+            ("src/lib.rs", &own),
+            ("src/main.rs", needing),
+            ("tests/needs.rs", needing),
+            (
+                "tests/it.rs",
+                "#[test] fn it() { assert_eq!(a::add(1, 2), 3); }",
+            ),
+        ])
+        .await;
+        world.settings.tests = tests.map(|all| all.into_iter().map(String::from).collect());
+        let audit = world.audit(&[MINUS]).await;
+        assert!(matches!(audit.of(MINUS), Outcome::Killed { .. }));
+        assert_eq!(programs(&audit).last(), Some(&"it"));
+        let notes = world.notes.join("\n");
+        assert!(
+            notes.contains("needs did not run, because a feature"),
+            "{notes}"
+        );
+    }
+}
+
+/// Each with a change that no other program notices, in the order of `cargo test`.
+#[tokio::test]
+async fn examples_and_benches_with_tests_run_too() {
+    let four = "pub fn less(e: i32, f: i32) -> i32 { e - f }\npub fn rest(g: i32, h: i32) -> i32 { g % h }";
+    let code = format!("{ADD}\n{TIMES}\n{four}");
+    let mut world = World::new(&[
+        (
+            "Cargo.toml",
+            &rust::manifest(
+                "a",
+                "[[example]]\nname = \"tested\"\ntest = true\n[[example]]\nname = \"shown\"\n\
+                 [[example]]\nname = \"own\"\ntest = true\nharness = false\n\
+                 [[bench]]\nname = \"quick\"\ntest = true\nharness = false\n[[bench]]\nname = \"tests\"\ntest = true\n",
+            ),
+        ),
+        ("src/lib.rs", &code),
+        ("tests/it.rs", "#[test] fn it() { a::add(1, 2); a::times(4, 2); a::less(2, 1); a::rest(5, 3); }"),
+        ("examples/tested.rs", "fn main() {}\n#[test] fn sum() { assert_eq!(a::add(1, 2), 3); }"),
+        ("examples/own.rs", "fn main() { assert_eq!(a::times(4, 2), 8); }"),
+        ("examples/shown.rs", "fn main() { panic!(\"no test\"); }"),
+        ("benches/quick.rs", "fn main() { assert_eq!(a::less(2, 1), 1); }"),
+        ("benches/tests.rs", "#[test] fn left() { assert_eq!(a::rest(5, 3), 2); }"),
+    ])
+    .await;
+    let changes = [MINUS, DIVIDED, ("e - f", "e + f"), ("g % h", "g / h")];
+    let audit = world.audit(&changes).await;
+    assert_eq!(
+        programs(&audit),
+        ["a", "it", "quick", "tests", "own", "tested"]
+    );
+    audit.is_killed_by(MINUS, "sum");
+    audit.is_killed_by(DIVIDED, "own");
+    audit.is_killed_by(changes[2], "quick");
+    audit.is_killed_by(changes[3], "left");
+    assert!(world.notes.is_empty(), "{:?}", world.notes);
+}
+
 /// Cargo knows this name, and the compiler does not.
 #[tokio::test]
 async fn a_build_for_the_host_by_its_other_name() {

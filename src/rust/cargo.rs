@@ -62,6 +62,8 @@ pub enum TargetKind {
     ProcMacro,
     Bin,
     Test,
+    Bench,
+    Example,
 }
 
 /// Something that cargo builds from a package, and that can hold tests.
@@ -74,8 +76,13 @@ pub struct Target {
     /// Its main file.
     pub source: PathBuf,
     pub harness: bool,
-    /// Whether `cargo test` runs it.
+    /// Whether its tests run: `cargo test` does it, or chaos.toml names its file.
     pub test: bool,
+    /// `cargo test` does not run its tests by itself.
+    pub passed_over: bool,
+    /// It has `required-features`. Cargo passes it over when one of them is off, but it stops when
+    /// such a target is asked for by its name.
+    pub needs_features: bool,
     pub doctest: bool,
 }
 
@@ -348,6 +355,8 @@ struct CargoTarget {
     test: bool,
     #[serde(default)]
     doctest: bool,
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
 }
 
 fn metadata(
@@ -560,6 +569,8 @@ impl Package {
                 "proc-macro" => TargetKind::ProcMacro,
                 "bin" => TargetKind::Bin,
                 "test" => TargetKind::Test,
+                "bench" => TargetKind::Bench,
+                "example" => TargetKind::Example,
                 _ => return None,
             };
             Some(Target {
@@ -569,6 +580,8 @@ impl Package {
                 source: target.src_path.clone(),
                 harness: has_harness(&manifest, kind, &target.name),
                 test: target.test,
+                passed_over: !target.test,
+                needs_features: !target.required_features.is_empty(),
                 doctest: target.doctest,
             })
         });
@@ -585,6 +598,8 @@ fn has_harness(manifest: &Table, kind: TargetKind, name: &str) -> bool {
         TargetKind::Lib | TargetKind::ProcMacro => manifest.get("lib"),
         TargetKind::Bin => list("bin"),
         TargetKind::Test => list("test"),
+        TargetKind::Bench => list("bench"),
+        TargetKind::Example => list("example"),
     };
     let harness = entry.and_then(|entry| entry.get("harness")?.as_bool());
     harness.unwrap_or(true)

@@ -514,7 +514,8 @@ async fn tests_of_the_settings_run_also_without_harness() {
         .programs
         .iter()
         .map(|p| (p.target.as_str(), p.harness));
-    assert_eq!(programs.collect::<Vec<_>>(), [("own", false), ("a", true)]);
+    // In the order of `cargo test`, and last what only runs when it is named.
+    assert_eq!(programs.collect::<Vec<_>>(), [("a", true), ("own", false)]);
     for program in &built.programs {
         assert!(
             !run(&opened, program, opened.id("1 + 1", "1 - 1"))
@@ -817,6 +818,59 @@ async fn a_real_crate_builds() {
     }
 }
 
+/// A package that its own dev-dependency has once more, such as the published version of itself.
+#[tokio::test]
+async fn a_package_whose_name_a_dependency_has_too() {
+    let needs = "[dev-dependencies]\nother = { path = \"other\" }\n[workspace]\nexclude = [\"other\", \"old\"]\n";
+    let old = manifest("a", "[workspace]\n").replace("0.1.0", "0.2.0");
+    let other = "[dependencies]\na = { path = \"../old\" }\n[workspace]\n";
+    let repo = Repo::new(&[
+        ("Cargo.toml", &manifest("a", needs)),
+        (
+            "src/lib.rs",
+            &format!("{TWO}#[test]\nfn old() {{ assert_eq!(other::two(), 3); }}\n"),
+        ),
+        ("other/Cargo.toml", &manifest("other", other)),
+        ("other/src/lib.rs", "pub fn two() -> i32 { a::two() }\n"),
+        ("old/Cargo.toml", &old),
+        ("old/src/lib.rs", "pub fn two() -> i32 { 3 }\n"),
+    ]);
+    let opened = repo.open("src/lib.rs", &Settings::default());
+    let folder = repo.folder();
+    let built = opened.build_in(&folder).await.unwrap();
+    let minus = opened.id("1 + 1", "1 - 1");
+    assert!(run(&opened, &built.programs[0], 0).await.passed);
+    assert!(!run(&opened, &built.programs[0], minus).await.passed);
+}
+
+/// Cargo makes a full path of it, and shows that without quotes.
+#[tokio::test]
+async fn a_runner_with_a_space_in_its_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let config = "[target.'cfg(unix)']\nrunner = [\"it's a/run.sh\", \"-x y\"]\n";
+    let repo = Repo::package(&[
+        ("src/lib.rs", TWO),
+        (".cargo/config.toml", config),
+        (
+            "it's a/run.sh",
+            "#!/bin/sh\n[ \"$1\" = '-x y' ] || exit 7\nshift\nexec \"$@\"\n",
+        ),
+    ]);
+    let script = repo.base.join("repo/it's a/run.sh");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let opened = repo.open("src/lib.rs", &Settings::default());
+    let folder = repo.folder();
+    let built = opened.build_in(&folder).await.unwrap();
+    let runner = &built.programs[0].runner;
+    assert!(
+        runner[0].to_str().unwrap().ends_with("/it's a/run.sh"),
+        "{runner:?}"
+    );
+    assert_eq!(runner[1..], ["-x y"]);
+    let ran = run(&opened, &built.programs[0], 0).await;
+    assert!(ran.passed, "{}", ran.output);
+}
+
 /// `cargo test` passes for the first one, and for the second one in the project.
 #[tokio::test]
 async fn a_build_that_only_fails_here_says_why_it_can() {
@@ -854,29 +908,4 @@ async fn a_build_that_only_fails_here_says_why_it_can() {
         said.contains("The copy that Chaos builds has no `.git`"),
         "{said}"
     );
-}
-
-/// A package that its own dev-dependency has once more, such as the published version of itself.
-#[tokio::test]
-async fn a_package_whose_name_a_dependency_has_too() {
-    let needs = "[dev-dependencies]\nother = { path = \"other\" }\n[workspace]\nexclude = [\"other\", \"old\"]\n";
-    let old = manifest("a", "[workspace]\n").replace("0.1.0", "0.2.0");
-    let other = "[dependencies]\na = { path = \"../old\" }\n[workspace]\n";
-    let repo = Repo::new(&[
-        ("Cargo.toml", &manifest("a", needs)),
-        (
-            "src/lib.rs",
-            &format!("{TWO}#[test]\nfn old() {{ assert_eq!(other::two(), 3); }}\n"),
-        ),
-        ("other/Cargo.toml", &manifest("other", other)),
-        ("other/src/lib.rs", "pub fn two() -> i32 { a::two() }\n"),
-        ("old/Cargo.toml", &old),
-        ("old/src/lib.rs", "pub fn two() -> i32 { 3 }\n"),
-    ]);
-    let opened = repo.open("src/lib.rs", &Settings::default());
-    let folder = repo.folder();
-    let built = opened.build_in(&folder).await.unwrap();
-    let minus = opened.id("1 + 1", "1 - 1");
-    assert!(run(&opened, &built.programs[0], 0).await.passed);
-    assert!(!run(&opened, &built.programs[0], minus).await.passed);
 }

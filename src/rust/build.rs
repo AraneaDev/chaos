@@ -106,8 +106,11 @@ const MOST_TEXT: usize = 4000;
 pub struct Built {
     /// What is in the copy now.
     pub instrumented: Instrumented,
-    /// Those of `Workspace::chosen` that have tests, in that order.
+    /// Those of `Workspace::chosen` that have tests, in the order of `cargo test`. What it only runs
+    /// by name comes last.
     pub programs: Vec<Program>,
+    /// The names of those that need a feature that is off, which `cargo test` passes over too.
+    pub not_built: Vec<String>,
     /// Those of the build, with their reason, in id order. The ones of `instrument` are in
     /// `instrumented`. One that is not compiled here still has a switch in the source.
     pub left_out: Vec<LeftOut>,
@@ -241,12 +244,13 @@ pub async fn build(ctx: &BuildContext<'_>) -> Result<Built, BuildError> {
     } else {
         NOT_COMPILED_HERE
     };
-    let programs = cargo.programs(&round.artifacts).await?;
+    let (programs, not_built) = cargo.programs(&round.artifacts).await?;
     let (instrumented, left_out) =
         sort_out(written, &without_switch, &search, &compiled, elsewhere);
     Ok(Built {
         instrumented,
         programs,
+        not_built,
         left_out,
         rounds: search.rounds(),
         unread: round.unread,
@@ -305,7 +309,7 @@ pub async fn build_original(ctx: &BuildContext<'_>) -> Result<Vec<Program>, Buil
         if !round.is_built {
             return Err(does_not_build(ctx, cargo, &round));
         }
-        cargo.programs(&round.artifacts).await
+        Ok(cargo.programs(&round.artifacts).await?.0)
     })
     .await
 }

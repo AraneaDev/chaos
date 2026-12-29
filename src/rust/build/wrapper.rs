@@ -228,19 +228,14 @@ impl<'a> Cargo<'a> {
             args.push("--lib".into());
         }
         args.push("--bins".into());
-        let run: Vec<&Target> = workspace.chosen.iter().filter(|t| t.test).collect();
-        let is_chosen = self.ctx.settings.tests.is_some();
-        if run.iter().any(|t| t.kind != TargetKind::Test) || (!is_chosen && !run.is_empty()) {
-            args.push("--tests".into());
-        } else {
-            args.extend(picking(&run));
-        }
+        let [usual, by_name] = self.picked();
+        args.extend(usual);
         let mut round = self.run(&args).await?;
-        // `cargo build` passes over what has `test = false`, also when chaos.toml names it.
-        if round.is_built && is_chosen && !run.is_empty() {
+        // `cargo build` passes over what has `test = false`.
+        if round.is_built && !by_name.is_empty() {
             let mut args = self.common("test");
             args.extend(["--no-run", "--message-format", "json"].map(OsString::from));
-            args.extend(picking(&run));
+            args.extend(by_name);
             let more = self.run(&args).await?;
             round.is_built = more.is_built;
             round.said.extend(more.said);
@@ -257,20 +252,31 @@ impl<'a> Cargo<'a> {
         Ok(round)
     }
 
-    /// The chosen test programs, and how cargo starts them, which it tells by starting a script in
-    /// their place. For after a build.
-    pub async fn programs(&mut self, artifacts: &[Artifact]) -> Result<Vec<Program>, BuildError> {
-        let run: Vec<&Target> = self.ctx.workspace.chosen.iter().collect();
-        let run: Vec<&Target> = run.into_iter().filter(|target| target.test).collect();
-        if run.is_empty() {
-            return Ok(vec![]);
-        }
-        let targets = picking(&run);
-        let mut args = self.common("test");
-        args.extend(["--no-run", "-v", "--message-format", "short"].map(OsString::from));
-        args.extend(targets.iter().cloned());
-        let shown = self.run_well(&args).await?;
+    /// The arguments that pick the chosen test programs, and those that pick the ones that
+    /// `cargo test` only runs when it is asked for them by name.
+    ///
+    /// The first ones can pick more than was chosen: a name is an error when it needs a feature that
+    /// is off, in any of the packages, and `--tests` passes over such a target, as `cargo test` does.
+    fn picked(&self) -> [Vec<OsString>; 2] {
+        let run = self.ctx.workspace.chosen.iter().filter(|t| t.test);
+        let (by_name, usual): (Vec<&Target>, Vec<&Target>) = run.partition(|t| t.passed_over);
+        let needs_all = |t: &&Target| t.kind != TargetKind::Test || t.needs_features;
+        let is_chosen = self.ctx.settings.tests.is_some();
+        let usual = if usual.iter().any(needs_all) || (!is_chosen && !usual.is_empty()) {
+            vec!["--tests".into()]
+        } else {
+            picking(&usual)
+        };
+        [usual, picking(&by_name)]
+    }
 
+    /// The chosen test programs in the order of cargo, and how it starts them, which it tells by
+    /// starting a script in their place. For after a build. Also the names of those that are not in
+    /// the build, because they need a feature that is off.
+    pub async fn programs(
+        &mut self,
+        artifacts: &[Artifact],
+    ) -> Result<(Vec<Program>, Vec<String>), BuildError> {
         let recorded = self.recorded();
         let made = fs::remove_dir_all(&recorded).or_else(|error| match error.kind() {
             io::ErrorKind::NotFound => Ok(()),
@@ -287,17 +293,27 @@ impl<'a> Cargo<'a> {
             format!("[{}]", toml_text(&script))
         };
         // Last, so that it goes before a runner in a config file.
-        let mut args = vec![
+        let runner = [
             OsString::from("--config"),
             format!("target.{triple}.runner={script}").into(),
         ];
-        args.extend(self.common("test"));
-        args.extend(targets);
-        self.run_well(&args).await?;
+        let mut shown = String::new();
+        for picked in self.picked().into_iter().filter(|it| !it.is_empty()) {
+            let mut args = self.common("test");
+            args.extend(["--no-run", "-v", "--message-format", "short"].map(OsString::from));
+            args.extend(picked.iter().cloned());
+            shown.push_str(&self.run_well(&args).await?.text);
+            shown.push('\n');
+            let mut args = runner.to_vec();
+            args.extend(self.common("test"));
+            args.extend(picked);
+            self.run_well(&args).await?;
+        }
         let starts = read_starts(&recorded).map_err(cannot_prepare)?;
 
-        let mut programs = vec![];
-        for target in run {
+        let (mut programs, mut not_built) = (vec![], vec![]);
+        let missing = |what: String| cannot_prepare(io::Error::other(what));
+        for target in self.ctx.workspace.chosen.iter().filter(|t| t.test) {
             let source = real(&self.ctx.sandbox.path_of(&target.source));
             let built = artifacts.iter().find(|artifact| {
                 artifact.profile.test
@@ -305,29 +321,33 @@ impl<'a> Cargo<'a> {
                     && real(&artifact.target.src_path) == source
                     && is_kind(target.kind, &artifact.target.kind)
             });
-            // One with `required-features` that are off is not built.
             let Some(file) = built.and_then(|artifact| artifact.executable.as_ref()) else {
-                continue;
+                if target.needs_features {
+                    not_built.push(target.name.clone());
+                    continue;
+                }
+                return Err(missing(format!("cargo does not build {}", target.name)));
             };
-            let start = starts.iter().find(|start| start.file == *file);
-            let Some(Start { folder, env, .. }) = start.cloned() else {
-                return Err(cannot_prepare(io::Error::other(format!(
-                    "cargo does not start {}",
-                    file.display()
-                ))));
+            let start = starts.iter().find(|start| start.file == *file).cloned();
+            let (Some(Start { folder, env, .. }), Some((place, runner))) =
+                (start, runner_of(&shown, file))
+            else {
+                return Err(missing(format!("cargo does not start {}", file.display())));
             };
-            programs.push(Program {
+            let program = Program {
                 target: target.name.clone(),
                 kind: target.kind,
-                runner: runner_of(&shown.text, file),
+                runner,
                 file: file.clone(),
                 folder,
                 env,
                 harness: target.harness,
                 must_panic: false,
-            });
+            };
+            programs.push((place, program));
         }
-        Ok(programs)
+        programs.sort_by_key(|(place, _)| *place);
+        Ok((programs.into_iter().map(|(_, it)| it).collect(), not_built))
     }
 
     /// For what has to work after a build that did.
@@ -668,6 +688,8 @@ fn picking(targets: &[&Target]) -> Vec<OsString> {
         TargetKind::Lib | TargetKind::ProcMacro => ("--lib", None),
         TargetKind::Bin => ("--bin", Some(&target.name)),
         TargetKind::Test => ("--test", Some(&target.name)),
+        TargetKind::Bench => ("--bench", Some(&target.name)),
+        TargetKind::Example => ("--example", Some(&target.name)),
     });
     let each: BTreeSet<(&str, Option<&String>)> = each.collect();
     let args = each.into_iter().flat_map(|(option, name)| {
@@ -720,7 +742,11 @@ fn is_kind(kind: TargetKind, said: &[String]) -> bool {
     match kind {
         TargetKind::Bin => first == "bin",
         TargetKind::Test => first == "test",
-        TargetKind::Lib | TargetKind::ProcMacro => first != "bin" && first != "test",
+        TargetKind::Bench => first == "bench",
+        TargetKind::Example => first == "example",
+        TargetKind::Lib | TargetKind::ProcMacro => {
+            !["bin", "test", "bench", "example"].contains(&first)
+        }
     }
 }
 
@@ -894,21 +920,40 @@ fn changed_variables(
     env
 }
 
-/// What the project has in front of its test programs, from the command that cargo shows with
-/// `--no-run -v`.
-fn runner_of(shown: &str, file: &Path) -> Vec<OsString> {
-    let file = file.as_os_str();
+/// What the project has in front of a test program, from the commands that cargo shows with
+/// `--no-run -v`, and which one of them it is.
+fn runner_of(shown: &str, file: &Path) -> Option<(usize, Vec<OsString>)> {
     let commands = shown.lines().filter_map(|line| {
         let command = line.trim().strip_prefix("Executable `")?;
-        Some(shell_words(command.strip_suffix('`')?))
+        command.strip_suffix('`')
     });
-    for mut words in commands {
-        if let Some(at) = words.iter().position(|word| word == file) {
-            words.truncate(at);
-            return words;
-        }
+    let mut runners = commands.map(|command| runner_in(command, file)).enumerate();
+    runners.find_map(|(place, runner)| Some((place, runner?)))
+}
+
+/// `None` when the command starts something else than this file.
+///
+/// Cargo quotes the arguments and not the first word, so nothing says where a path with a space in
+/// it ends. It ends where there is such a file.
+fn runner_in(command: &str, file: &Path) -> Option<Vec<OsString>> {
+    if command == file.to_string_lossy() {
+        return Some(vec![]);
     }
-    vec![]
+    let mut first = None;
+    for (end, _) in command.match_indices(' ') {
+        let (runner, rest) = command.split_at(end);
+        let mut words = shell_words(rest);
+        let Some(at) = words.iter().position(|word| word == file.as_os_str()) else {
+            continue;
+        };
+        words.truncate(at);
+        words.insert(0, runner.into());
+        if !runner.contains('/') || Path::new(runner).is_file() {
+            return Some(words);
+        }
+        first.get_or_insert(words);
+    }
+    first
 }
 
 /// The words of a command as cargo shows it: quoted with `'`, and a `\` before what is left.
@@ -1015,12 +1060,23 @@ mod tests {
 
     #[test]
     fn the_runner_is_what_stands_before_the_program() {
-        let shown = "   Compiling a\n  Executable `env 'A=b c' /t/deps/a-1`\n  Executable `/t/deps/b-2`\n  Executable `'/r '\\''x'\\''' '/t/d e/c-3'`\n";
-        let runner = |file: &str| runner_of(shown, Path::new(file));
-        assert_eq!(runner("/t/deps/a-1"), ["env", "A=b c"]);
-        assert_eq!(runner("/t/deps/b-2"), [""; 0]);
-        assert_eq!(runner("/t/d e/c-3"), ["/r 'x'"]);
-        assert_eq!(runner("/t/other"), [""; 0]);
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("it's a").join("run it.sh");
+        fs::create_dir(script.parent().unwrap()).unwrap();
+        fs::write(&script, "").unwrap();
+        let script = script.display();
+        let shown = format!(
+            "   Compiling a\n  Executable `env 'A=b c' /t/deps/a-1`\n  Executable `/t/d e/b-2`\n  \
+             Executable `{script} -x '/t/it'\\''s/c-3'`\n  Executable `/no/file -y /t/d-4`\n"
+        );
+        let runner = |file: &str| runner_of(&shown, Path::new(file));
+        let words = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(runner("/t/deps/a-1"), Some((0, words(&["env", "A=b c"]))));
+        assert_eq!(runner("/t/d e/b-2"), Some((1, vec![])));
+        let script = script.to_string();
+        assert_eq!(runner("/t/it's/c-3"), Some((2, words(&[&script, "-x"]))));
+        assert_eq!(runner("/t/d-4"), Some((3, words(&["/no/file", "-y"]))));
+        assert_eq!(runner("/t/other"), None);
     }
 
     #[test]

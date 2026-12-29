@@ -314,6 +314,13 @@ async fn audit<'a, P: Fn(Progress)>(
     let _ = work.programs.set(std::mem::take(&mut built.programs));
     let _ = work.changed.set(built.instrumented.source.clone());
     work.note_loaded().await?;
+    if !built.not_built.is_empty() {
+        notes.push(format!(
+            "The tests of {} did not run, because a feature that they need is off. `cargo test` \
+             passes them over too. Turn it on with `features` in chaos.toml.",
+            built.not_built.join(", ")
+        ));
+    }
     let mut rust = OfRust {
         programs: work.programs().iter().map(|p| p.target.clone()).collect(),
         building: began.elapsed(),

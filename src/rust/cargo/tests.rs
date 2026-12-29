@@ -461,6 +461,7 @@ fn harness_and_doctest_come_from_the_manifest() {
     let expected = [
         ("repo", TargetKind::Lib, true, true, false),
         ("tool", TargetKind::Bin, true, false, false),
+        ("e", TargetKind::Example, true, false, false),
         ("own", TargetKind::Test, false, true, false),
         ("usual", TargetKind::Test, true, true, false),
     ];
