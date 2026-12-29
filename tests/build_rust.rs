@@ -909,3 +909,28 @@ async fn a_build_that_only_fails_here_says_why_it_can() {
         "{said}"
     );
 }
+
+/// The feature that it needs is on, so cargo takes it by its name and leaves the other one alone.
+#[tokio::test]
+async fn a_test_that_is_not_chosen_does_not_have_to_compile() {
+    let more = "[features]\ndefault = [\"cli\"]\ncli = []\n[[test]]\nname = \"good\"\nrequired-features = [\"cli\"]\n";
+    let repo = Repo::new(&[
+        ("Cargo.toml", &manifest("a", more)),
+        ("src/lib.rs", TWO),
+        (
+            "tests/good.rs",
+            "#[test]\nfn good() { assert_eq!(a::two(), 2); }\n",
+        ),
+        ("tests/bad.rs", "#[test]\nfn bad() { a::three(); }\n"),
+    ]);
+    let settings = Settings {
+        tests: Some(vec!["tests/good.rs".to_string()]),
+        ..Settings::default()
+    };
+    let opened = repo.open("src/lib.rs", &settings);
+    let folder = repo.folder();
+    let built = opened.build_in(&folder).await.unwrap();
+    let programs = built.programs.iter().map(|p| p.target.as_str());
+    assert_eq!(programs.collect::<Vec<_>>(), ["good"]);
+    assert_eq!(built.not_built, [""; 0]);
+}

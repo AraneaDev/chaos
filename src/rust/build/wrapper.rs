@@ -131,6 +131,8 @@ pub(super) struct Cargo<'a> {
     /// The number of jobs comes from the user.
     has_jobs: bool,
     one_job: bool,
+    /// Cargo has refused a chosen test program, because it needs a feature that is off.
+    is_refused: bool,
     end: Instant,
     /// For cargo itself, on top of what it always gets.
     env: Vec<(OsString, OsString)>,
@@ -163,6 +165,7 @@ impl<'a> Cargo<'a> {
             configs: configs_for_copy(ctx)?,
             has_jobs,
             one_job: false,
+            is_refused: false,
             end,
             env: vec![],
             after: vec![],
@@ -229,8 +232,13 @@ impl<'a> Cargo<'a> {
         }
         args.push("--bins".into());
         let [usual, by_name] = self.picked();
-        args.extend(usual);
-        let mut round = self.run(&args).await?;
+        let mut round = self.run(&[&args[..], &usual].concat()).await?;
+        // It says so before it builds anything.
+        if !round.is_built && !self.is_refused && round.text.contains("requires the features") {
+            self.is_refused = true;
+            let [usual, _] = self.picked();
+            round = self.run(&[&args[..], &usual].concat()).await?;
+        }
         // `cargo build` passes over what has `test = false`.
         if round.is_built && !by_name.is_empty() {
             let mut args = self.common("test");
@@ -255,12 +263,13 @@ impl<'a> Cargo<'a> {
     /// The arguments that pick the chosen test programs, and those that pick the ones that
     /// `cargo test` only runs when it is asked for them by name.
     ///
-    /// The first ones can pick more than was chosen: a name is an error when it needs a feature that
-    /// is off, in any of the packages, and `--tests` passes over such a target, as `cargo test` does.
+    /// The first ones can pick more than was chosen. A name is an error when it needs a feature that
+    /// is off, in any of the packages. `--tests` passes over such a target, as `cargo test` does, but
+    /// it also builds the test files that were not chosen, so it is only for when cargo has refused.
     fn picked(&self) -> [Vec<OsString>; 2] {
         let run = self.ctx.workspace.chosen.iter().filter(|t| t.test);
         let (by_name, usual): (Vec<&Target>, Vec<&Target>) = run.partition(|t| t.passed_over);
-        let needs_all = |t: &&Target| t.kind != TargetKind::Test || t.needs_features;
+        let needs_all = |t: &&Target| t.kind != TargetKind::Test || self.is_refused;
         let is_chosen = self.ctx.settings.tests.is_some();
         let usual = if usual.iter().any(needs_all) || (!is_chosen && !usual.is_empty()) {
             vec!["--tests".into()]
