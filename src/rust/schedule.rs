@@ -52,6 +52,7 @@ use crate::mutant::{Mutant, Outcome};
 use crate::process::Signal;
 use crate::project::Project;
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
+use crate::schedule::beside::NO_ROOM;
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::{Failure, OfRust, Progress, Results, Tally, reason, stopped_later_note};
 use doc_tests::{look_for_doc_tests, try_doc_tests};
@@ -428,6 +429,8 @@ async fn audit<'a, P: Fn(Progress)>(
         has_other_reason: !is_whole,
         workers,
         one_worker_reason: one_lane.filter(|_| ctx.settings.workers != Some(1)),
+        // Nothing is weighed here: the lanes work on one change together, so what fits is used.
+        fewer_workers_reason: Some(NO_ROOM),
         ..Results::default()
     };
     Ok(finish(results, rust))

@@ -11,9 +11,9 @@ use chaos::report::Report;
 use common::project::Project;
 use tokio_util::sync::CancellationToken;
 
-fn audited(project: &Project) -> Report {
+fn audited(project: &Project, file: &str, cores: usize) -> Report {
     let request = AuditRequest {
-        file: project.repo.join("price.py"),
+        file: project.repo.join(file),
         lines: None,
         diff_base: None,
         strings: None,
@@ -29,7 +29,7 @@ fn audited(project: &Project) -> Report {
     };
     // However many cores this machine has, and whatever else it does.
     let machine = || Machine {
-        cores: 8,
+        cores,
         available: 8 << 30,
         ..Machine::now()
     };
@@ -46,7 +46,7 @@ fn the_report_says_how_many_workers_there_were_and_why() {
     unsafe { std::env::set_var("XDG_CACHE_HOME", project.base().join(".cache")) };
     let settings = std::fs::read_to_string(project.repo.join("chaos.toml")).unwrap();
     project.write("chaos.toml", &format!("{settings}workers = 4\n"));
-    let report = audited(&project);
+    let report = audited(&project, "price.py", 8);
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["workers"], 1, "{json}");
     assert_eq!(json["workers_allowed"], 4);
@@ -79,7 +79,7 @@ fn the_report_says_how_many_workers_there_were_and_why() {
          time.sleep(0.1)\n        os.rmdir(PLACE)\n\n\n{slow}"
     );
     project.write("tests/test_price.py", &tests);
-    let report = audited(&project);
+    let report = audited(&project, "price.py", 8);
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["workers"], 4, "{json}");
     assert_eq!(json["fewer_workers_reason"], serde_json::Value::Null);
@@ -91,4 +91,21 @@ fn the_report_says_how_many_workers_there_were_and_why() {
     assert!(json["notes"].to_string().contains(note), "{json}");
     let after = "After that the audit went on with 1 worker.";
     assert!(text.contains(after), "{text}");
+
+    // Rust chooses its own workers. One core is left free.
+    let project = Project::priced_rust();
+    unsafe { std::env::set_var("XDG_CACHE_HOME", project.base().join(".cache")) };
+    project.write("chaos.toml", "workers = 4\ntime_limit = 300\n");
+    let report = audited(&project, "src/lib.rs", 3);
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["workers"], 2, "{json}");
+    assert_eq!(json["workers_allowed"], 4);
+    let why = "there is not enough free memory for more, or there are not enough cores";
+    assert_eq!(json["fewer_workers_reason"], why);
+    let text = report.text();
+    let line = format!("Ran on 2 workers of at most 4: {why}.\n");
+    assert!(text.contains(&line), "{text}");
+    let report = audited(&project, "src/lib.rs", 8);
+    assert_eq!(report.workers, 4);
+    assert_eq!(report.fewer_workers_reason, None);
 }
