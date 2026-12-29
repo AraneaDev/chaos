@@ -34,9 +34,6 @@ pub struct Settings {
     /// has imported the installed modules. No setting of its own: the others only to compare
     /// and to test.
     pub warm_start: WarmStart,
-    /// As many workers as fit, also when they save no time. No setting of its own: tests about
-    /// workers need several of them in projects that are too small for it.
-    pub workers_at_any_cost: bool,
 }
 
 /// When sessions are forked from a process that has imported the installed modules.
@@ -64,7 +61,6 @@ impl Default for Settings {
             runner_config: None,
             features: Features::Default,
             warm_start: WarmStart::WhenItPays,
-            workers_at_any_cost: false,
         }
     }
 }

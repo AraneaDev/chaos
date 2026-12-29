@@ -198,16 +198,13 @@ pub struct Shown {
     pub tests: BTreeMap<Key, Vec<Did>>,
     /// The mutants that were reached in it, wherever that was.
     reached: BTreeSet<u32>,
-    /// Other workers were busy at the same time.
-    pub others_ran: bool,
 }
 
 impl Shown {
-    pub fn of(end: &JobEnd, others_ran: bool) -> Shown {
+    pub fn of(end: &JobEnd) -> Shown {
         let mut shown = Shown {
             tests: BTreeMap::new(),
             reached: end.reached(),
-            others_ran,
         };
         for test in &end.tests {
             let key = (test.method.clone(), test.file.clone());
@@ -377,7 +374,7 @@ impl Known {
     /// Each first run, as `again` and with what the tests did in it.
     pub fn first_runs(&self) -> impl Iterator<Item = (Tests, Shown)> {
         let runs = self.runs.iter().enumerate();
-        runs.filter_map(|(number, run)| Some((self.again(number)?, Shown::of(&run.end, false))))
+        runs.filter_map(|(number, run)| Some((self.again(number)?, Shown::of(&run.end))))
     }
 
     /// The first runs that have a test which can notice one of these mutants, as `again`.
@@ -521,20 +518,6 @@ impl Known {
         );
         tests.extend(all);
         tests
-    }
-
-    /// Every test that was used.
-    pub fn all(&self) -> Vec<Tests> {
-        let runs = self.runs.iter().enumerate();
-        let mut all = Vec::new();
-        for (number, run) in runs {
-            if run.is_whole {
-                all.push(Tests::all_in(&run.files));
-                continue;
-            }
-            all.extend(self.named_of(number));
-        }
-        all
     }
 
     /// The tests of a run that have a name and can be used.
@@ -930,8 +913,8 @@ pub mod tests {
             end(tests, &[1])
         };
         let ask = |with: &[&JobEnd], without: &[&JobEnd], is_new: Option<&[bool]>| {
-            let with: Vec<Shown> = with.iter().map(|end| Shown::of(end, false)).collect();
-            let without = without.iter().map(|end| Arc::new(Shown::of(end, false)));
+            let with: Vec<Shown> = with.iter().map(|end| Shown::of(end)).collect();
+            let without = without.iter().map(|end| Arc::new(Shown::of(end)));
             known.answer(0, 1, &with, &without.collect::<Vec<_>>(), is_new)
         };
         let answer =
@@ -1000,7 +983,7 @@ pub mod tests {
         let mut end = end(vec![blocked], &[1]);
         end.not_run = vec!["A::one".to_string()];
         assert_eq!(known.said(all, &end), Said::Clean);
-        let shown = Shown::of(&end, false);
+        let shown = Shown::of(&end);
         assert_eq!(known.answer(0, 1, &[shown], &[], None), Answer::Missing);
         end.tests.clear();
         assert_eq!(known.said(all, &end), Said::Open(reason::NO_RESULT));

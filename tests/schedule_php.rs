@@ -13,7 +13,7 @@ use chaos::php::schedule::{Context, test_mutants};
 use chaos::php::select::select_tests;
 use chaos::php::session::runtime_path;
 use chaos::sandbox::Sandbox;
-use chaos::schedule::{Failure, Progress, Results};
+use chaos::schedule::{Failure, ONE_AT_A_TIME, Progress, Results};
 use common::php;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,6 +55,8 @@ struct World {
     mutants: Vec<Mutant>,
     /// Only the mutants on these lines are tested, all when it is empty.
     lines: Vec<u32>,
+    /// The same for what is written instead.
+    replacements: Vec<&'static str>,
     /// The audited file.
     file: &'static str,
     _permit: SemaphorePermit<'static>,
@@ -104,14 +106,13 @@ impl World {
             repo,
             settings: Settings {
                 workers: Some(1),
-                // The projects here are far too small for more than one.
-                workers_at_any_cost: true,
                 ..Settings::default()
             },
             notes: Vec::new(),
             progress: RefCell::default(),
             mutants: Vec::new(),
             lines: Vec::new(),
+            replacements: Vec::new(),
             file: "src/Price.php",
             _permit: permit,
         }
@@ -150,6 +151,8 @@ impl World {
         self.mutants = found.mutants.clone();
         let mut mutants = found.mutants.clone();
         mutants.retain(|m| self.lines.is_empty() || self.lines.contains(&m.line));
+        let written = &self.replacements;
+        mutants.retain(|m| written.is_empty() || written.contains(&&*m.replacement));
         let runtime = runtime_path(&sandbox).unwrap();
         let instrumented = instrument(&source, &found, TOKEN, &runtime);
         let context = Context {
@@ -164,7 +167,7 @@ impl World {
             selection: &selection,
             settings: &self.settings,
             deadline: Instant::now() + self.settings.time_limit,
-            // One lane less than cores is used, and a container can have a single one.
+            // Enough for more than one worker, also in a container with a single core.
             machine: &|| Machine {
                 cores: 4,
                 ..Machine::now()
@@ -999,25 +1002,8 @@ async fn a_value_that_is_kept_for_the_next_tests_does_not_cost_the_result() {
     }
 }
 
-/// The first run with a mutant hangs while the other lane works. Nothing is wrong with the test.
-#[tokio::test]
-async fn a_hang_beside_other_workers_that_does_not_come_back_is_tried_again() {
-    let body = "
-    public function testNet(): void {
-        if (Price::net(3) !== 2 && !file_exists('OUTSIDE/once')) { touch('OUTSIDE/once'); sleep(60); }
-        self::assertTrue(true);
-    }
-    public function testTotal(): void { usleep(300000); self::assertIsInt(Price::total(1, 2)); }";
-    let mut world = World::with(body, &[]).await.on(&[TOTAL, NET]);
-    world.settings.workers = Some(2);
-    let results = world.audit().await;
-    assert_eq!(results.workers, 2);
-    assert!(world.base().join("once").exists());
-    assert_eq!(world.letters(&results, NET), "S", "{results:#?}");
-}
-
 /// Only the first run in which a test could notice something is not like the others, as when a
-/// server was busy for a moment. Nothing else runs.
+/// server was busy for a moment.
 #[tokio::test]
 async fn what_a_test_does_less_only_once_is_not_the_work_of_the_mutant() {
     let is_busy = "private static function isBusy(int $net): bool {
@@ -1061,34 +1047,6 @@ async fn what_a_test_does_less_only_once_is_not_the_work_of_the_mutant() {
         letters.push(world.letters(&results, NET));
     }
     assert_eq!(letters, ["K"; 4]);
-}
-
-/// Two lanes start with a mutant at the same time. The first test to have the lock keeps it until
-/// the other one has skipped itself. A test that sees nothing wrong waits for the lock, so the skip
-/// comes only in a run with a mutant.
-#[tokio::test]
-async fn a_skip_because_another_worker_has_the_lock_is_not_the_work_of_the_mutant() {
-    let body = "public function testBoth(): void {
-        $seen = [Price::total(1, 2), Price::net(3)];
-        $isWrong = $seen !== [3, 2];
-        $lock = fopen('OUTSIDE/lock', 'c');
-        if (!flock($lock, $isWrong ? LOCK_EX | LOCK_NB : LOCK_EX)) {
-            touch('OUTSIDE/skipped');
-            self::markTestSkipped('in use');
-        }
-        for ($i = 0; $isWrong && $i < 1000 && !file_exists('OUTSIDE/skipped'); $i++) {
-            usleep(10000);
-            clearstatcache();
-        }
-        self::assertSame([3, 2], $seen);
-    }";
-    let mut world = World::with(body, &[]).await.on(&[TOTAL, NET]);
-    world.settings.workers = Some(2);
-    let results = world.audit().await;
-    assert_eq!(results.workers, 2);
-    assert!(world.base().join("skipped").exists());
-    assert_eq!(world.letters(&results, TOTAL), "K", "{results:#?}");
-    assert_eq!(world.letters(&results, NET), "K", "{results:#?}");
 }
 
 // The first run is one run like the others.
@@ -1323,7 +1281,7 @@ async fn a_skip_that_could_not_be_looked_at_again_is_no_answer() {
 
 /// Another program had the lock in the first run, and has it again whenever a mutant is on.
 #[tokio::test]
-async fn a_test_that_did_less_in_the_first_run_is_found_with_several_workers() {
+async fn a_test_that_did_less_in_the_first_run_is_found_after_two_mutants() {
     let body = "
     public function testBoth(): void {
         $seen = [Price::total(1, 2), Price::net(3)];
@@ -1332,9 +1290,7 @@ async fn a_test_that_did_less_in_the_first_run_is_found_with_several_workers() {
         self::assertSame([3, 2], $seen);
     }";
     let mut world = World::with(body, &[]).await.on(&[TOTAL, NET]);
-    world.settings.workers = Some(2);
     let results = world.audit().await;
-    assert_eq!(results.workers, 2);
     for line in [TOTAL, NET] {
         assert_eq!(world.letters(&results, line), "?", "{results:#?}");
     }
@@ -2071,189 +2027,86 @@ final class BTest extends \\PHPUnit\\Framework\\TestCase {
     killed_by(total, "Tests\\ATest::testTotal");
 }
 
+/// The user can allow more workers, and there is still one, with the same outcomes.
 #[tokio::test]
-async fn two_workers_give_the_same_outcomes() {
+async fn changes_are_tested_one_at_a_time_however_many_workers_are_allowed() {
     let mut world = World::with(USUAL, &[]).await;
     let one = world.audit().await;
-    world.settings.workers = Some(2);
-    let two = world.audit().await;
-    assert_eq!((one.workers, two.workers), (1, 2));
-    assert_eq!(one.outcomes, two.outcomes);
-    assert_eq!(two.one_worker_reason, None);
+    world.settings.workers = Some(4);
+    let four = world.audit().await;
+    assert_eq!(one.fewer_workers_reason, None);
+    assert_eq!((four.workers, four.one_worker_reason), (1, None));
+    assert_eq!(four.fewer_workers_reason, Some(ONE_AT_A_TIME));
+    assert_eq!(one.outcomes, four.outcomes);
+    assert!(four.outcomes.values().any(|outcome| letter(outcome) == 'K'));
 }
 
-/// Some functions and a test that calls them all. When one of them is wrong it needs a folder that
-/// only one test can have, and keeps it until another one wanted it too, or for half a second. So
-/// beside another worker it always fails, and alone it passes. It asserts nothing about them, but
-/// for what is in `asserts`.
-async fn disturbs_itself(asserts: &str) -> World {
-    let functions = (0..8).map(|n| {
-        format!("    public static function f{n}(int $a, int $b): int {{ return $a + $b; }}\n")
-    });
-    let functions: String = functions.collect();
-    let price = format!("<?php\nnamespace App;\nfinal class Price\n{{\n{functions}}}\n");
-    let body = format!(
-        "public function testShares(): void {{
-        $seen = array_map(fn ($n) => Price::{{\"f$n\"}}(3, 2), range(0, 7));
-        if ($seen !== array_fill(0, 8, 5)) {{
-            if (!@mkdir('OUTSIDE/taken')) {{
-                touch('OUTSIDE/wanted');
-                self::fail('taken');
-            }}
-            for ($i = 0; $i < 50 && !file_exists('OUTSIDE/wanted'); $i++) {{
-                usleep(10000);
-                clearstatcache();
-            }}
-            usleep(300000);
-            rmdir('OUTSIDE/taken');
-        }}
-        {asserts}
-        self::assertTrue(true);
-    }}"
-    );
-    let mut world = World::with(&body, &[("src/Price.php", &price)]).await;
-    world.settings.workers = Some(3);
-    world
-}
-
-#[tokio::test]
-async fn a_test_that_disturbs_itself_kills_nothing() {
-    let mut world = disturbs_itself("").await;
-    let results = world.audit().await;
-    assert_eq!((results.workers, results.one_worker_reason), (3, None));
-    let letters: BTreeSet<char> = results.outcomes.values().map(letter).collect();
-    assert_eq!(letters, BTreeSet::from(['S']), "{results:#?}");
-    assert!(
-        results.unreliable_tests.is_empty() && !results.partial,
-        "{results:#?}"
-    );
-    // Each says so once, and then one worker does the rest.
-    let disturbed = &results.disturbed;
-    assert_eq!(
-        disturbed.tests,
-        BTreeSet::from(["Tests\\ATest::testShares".to_string()])
-    );
-    assert!(
-        disturbed.changes >= 3 && disturbed.one_worker_after,
-        "{disturbed:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_true_kill_by_a_test_that_disturbs_itself_stays() {
-    let asserts = "self::assertSame([5, 5, 5, 5], array_slice($seen, 4));";
-    let mut world = disturbs_itself(asserts).await;
-    let results = world.audit().await;
-    assert_eq!(results.workers, 3);
-    for line in 5..=12 {
-        let expected = if line < 9 { "S" } else { "K" };
-        assert_eq!(
-            world.letters(&results, line),
-            expected,
-            "{line} {results:#?}"
-        );
+/// Asks a server on a fixed port for what a function of `Price` gives. As test helpers often do, it
+/// starts the server when nobody has, and else uses the one that is there.
+const ASK: &str = "<?php
+namespace Tests;
+trait Ask {
+    private static function ask(string $name): string {
+        $is_up = fn () => (bool) @fsockopen('127.0.0.1', PORT);
+        $server = null;
+        if (!$is_up()) {
+            $command = [PHP_BINARY, '-S', '127.0.0.1:PORT', dirname(__DIR__) . '/server.php'];
+            $quiet = ['file', '/dev/null', 'w'];
+            $server = proc_open($command, [1 => $quiet, 2 => $quiet], $pipes);
+            while (!$is_up()) { usleep(10000); }
+        }
+        $answer = file_get_contents('http://127.0.0.1:PORT/?name=' . $name);
+        usleep(500000);
+        if ($server) {
+            proc_terminate($server);
+            proc_close($server);
+        }
+        return $answer;
     }
 }
+";
 
-/// What is caught beside others has no outcome yet, and a test that never ends alone takes the time
-/// that the others need.
+const SERVER: &str = "<?php
+require __DIR__ . '/bootstrap.php';
+echo App\\Price::{$_GET['name']}(5, 3);
+";
+
+/// With another change beside it, a test could get its answer from the server of that one, and then
+/// its own change survived.
 #[tokio::test]
-async fn what_there_is_no_time_for_alone_is_not_caught() {
-    let functions = (0..15).map(|n| {
-        format!("    public static function f{n}(int $a, int $b): int {{ return $a + $b; }}\n")
-    });
-    let functions: String = functions.collect();
-    let price = format!("<?php\nnamespace App;\nfinal class Price\n{{\n{functions}}}\n");
-    // Fails the first time that it sees a change, and never ends the second time.
-    let body = "public function testAll(): void {
-        $seen = array_map(fn ($n) => Price::{\"f$n\"}(3, 2), range(0, 14));
-        if ($seen !== array_fill(0, 15, 5)) {
-            if (!@mkdir('OUTSIDE/' . md5(serialize($seen)))) { sleep(60); }
-            self::fail('no sum');
-        }
-        self::assertTrue(true);
-    }";
-    let mut world = World::with(body, &[("src/Price.php", &price)]).await;
-    world.settings.workers = Some(3);
-    world.settings.time_limit = Duration::from_secs(20);
-    let results = world.audit().await;
-    assert_eq!(results.workers, 3, "{:?}", results.one_worker_reason);
-    assert!(results.partial);
-    let letters: BTreeSet<char> = results.outcomes.values().map(letter).collect();
+async fn a_server_of_another_change_never_hides_a_survivor() {
+    let ask = ASK.replace("PORT", &common::free_port().to_string());
+    let asks = |class_name: &str, name: &str, sum: &str| {
+        let body = format!(
+            "    use Ask;
+    public function testAsks(): void {{
+        Price::{name}(1, 1);
+        self::assertSame('{sum}', self::ask('{name}'));
+    }}"
+        );
+        let start = "require_once __DIR__ . '/Ask.php';\nfinal class";
+        class(class_name, &body).replace("final class", start)
+    };
+    let files = [
+        ("server.php", SERVER),
+        ("tests/Ask.php", &*ask),
+        ("tests/ATest.php", &*asks("ATest", "total", "8")),
+        ("tests/BTest.php", &*asks("BTest", "net", "4")),
+    ];
+    let mut world = World::new(&files).await.on(&[TOTAL, NET]);
+    // One in each function.
+    world.replacements = vec!["$a - $b", PLUS];
+    world.settings.workers = Some(4);
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let results = world.audit().await;
+        assert_eq!(results.outcomes.len(), 2);
+        seen.push([TOTAL, NET].map(|line| world.letters(&results, line)));
+    }
     assert!(
-        !letters.contains(&'K') && letters.contains(&'-'),
-        "{letters:?} {results:#?}"
+        seen.iter().flatten().all(|letters| letters == "K"),
+        "{seen:?}"
     );
-}
-
-#[tokio::test]
-async fn as_many_workers_as_asked_are_used_only_when_they_save_time() {
-    let quick = "public function testNet(): void { self::assertSame(2, Price::net(3)); }";
-    let mut world = World::with(quick, &[]).await;
-    world.settings.workers = Some(3);
-    world.settings.workers_at_any_cost = false;
-    let results = world.audit().await;
-    assert_eq!((results.workers, results.one_worker_reason), (1, None));
-    assert_eq!(
-        results.fewer_workers_reason,
-        Some("more were not expected to save time")
-    );
-    // Only one of these is there at a time.
-    drop(world);
-
-    let slow: String = (0..8)
-        .map(|n| {
-            format!(
-                "public function testNet{n}(): void {{
-                    usleep(500000); self::assertIsInt(Price::net(3)); Price::total(1, 2);
-                }}\n"
-            )
-        })
-        .collect();
-    let mut world = World::with(&slow, &[]).await;
-    world.settings.workers = Some(3);
-    world.settings.workers_at_any_cost = false;
-    let results = world.audit().await;
-    assert_eq!(results.workers, 3, "{:?}", results.fewer_workers_reason);
-}
-
-/// That they survive shows only after the first ones.
-#[tokio::test]
-async fn more_workers_are_used_after_all_when_changes_survive() {
-    let functions = (0..30).map(|n| {
-        format!("    public static function f{n}(int $a, int $b): int {{ return $a + $b; }}\n")
-    });
-    let functions: String = functions.collect();
-    let price = format!("<?php\nnamespace App;\nfinal class Price\n{{\n{functions}}}\n");
-    let body = "public function testAll(): void {
-        $seen = array_map(fn ($n) => Price::{\"f$n\"}(3, 2), range(0, 29));
-        usleep(500000);
-        self::assertCount(30, $seen);
-    }";
-    let mut world = World::with(body, &[("src/Price.php", &price)]).await;
-    world.settings.workers = Some(3);
-    world.settings.workers_at_any_cost = false;
-    let results = world.audit().await;
-    assert_eq!(results.workers, 3, "{:?}", results.fewer_workers_reason);
-    let letters: BTreeSet<char> = results.outcomes.values().map(letter).collect();
-    assert_eq!(letters, BTreeSet::from(['S']), "{results:#?}");
-}
-
-#[tokio::test]
-async fn tests_that_share_something_get_one_worker() {
-    let body = "
-    public function testNet(): void {
-        self::assertTrue(@mkdir('OUTSIDE/lock'));
-        usleep(700_000);
-        rmdir('OUTSIDE/lock');
-        self::assertSame(2, Price::net(3));
-    }";
-    let mut world = World::with(body, &[]).await.on(&[NET]);
-    world.settings.workers = Some(2);
-    let results = world.audit().await;
-    assert_eq!(results.workers, 1);
-    assert!(results.one_worker_reason.is_some());
-    assert_eq!(letter(world.outcome(&results, NET, PLUS)), 'K');
 }
 
 #[tokio::test]

@@ -238,8 +238,7 @@ impl Copier<'_> {
             } else if kind.is_dir() {
                 Some(self.copy_package(packages, &path, &target, &rel)?)
             } else if kind.is_file() {
-                let node =
-                    copy_file(&path, &target, &self.written).map_err(|e| self.failed(&path, e))?;
+                let node = copy_file(&path, &target).map_err(|e| self.failed(&path, e))?;
                 if node.is_some() {
                     self.count(&rel, &entry);
                 }

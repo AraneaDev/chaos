@@ -37,9 +37,7 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
 pub(crate) use vendor::{Packages, PhpLink, package_has};
 
 /// Never copied, wherever they are in the project. A virtual environment (a folder with
@@ -76,7 +74,6 @@ pub struct Sandbox {
     opened_runtime: Option<Runtime>,
     states: CopyStates,
     cache: PathBuf,
-    made: Made,
     /// What the copy holds, with the size of each folder at its top, biggest first.
     contents: CopySize,
     /// Folders of a Node project that a runner could find test files in and the copy does not
@@ -86,14 +83,6 @@ pub struct Sandbox {
     _lock: fs::File,
     /// Set once `delete` has tried, so that `drop` does not report the same failure again.
     deleted: bool,
-}
-
-/// What it took to make a copy.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Made {
-    /// The disk space it uses. Files that the file system can share take none.
-    pub bytes: u64,
-    pub took: Duration,
 }
 
 /// Puts the copy back in an earlier state. Separate from `Sandbox`, so that it can be done
@@ -158,7 +147,6 @@ impl Sandbox {
         exclude: &[String],
         cache: &Path,
     ) -> Result<Sandbox, SetupError> {
-        let began = Instant::now();
         let problem = |text: String| SetupError::SandboxProblem(text);
         let copy_root =
             project
@@ -198,7 +186,6 @@ impl Sandbox {
         let (folder, lock) = make_unique_folder(&sandboxes)?;
         let mut sandbox = Sandbox {
             cache: cache.to_path_buf(),
-            made: Made::default(),
             contents: CopySize::default(),
             left_out: Vec::new(),
             states: CopyStates(Arc::default()),
@@ -259,12 +246,10 @@ impl Sandbox {
             } else {
                 OwnCode::WithoutPackageJson
             },
-            written: AtomicU64::new(0),
             folders: Mutex::new(BTreeMap::new()),
             left_out: Mutex::default(),
         };
         let copied = copier.copy_tree()?;
-        let bytes = copier.written.into_inner();
         sandbox.left_out = copier.left_out.into_inner().unwrap_or_default();
         sandbox.contents = CopySize::from_folders(copier.folders.into_inner().unwrap_or_default());
         match fs::symlink_metadata(sandbox.copy.join(&file_rel)) {
@@ -290,20 +275,12 @@ impl Sandbox {
             ))
         })?;
         *sandbox.states.lock() = Some(states);
-        sandbox.made = Made {
-            bytes,
-            took: began.elapsed(),
-        };
         Ok(sandbox)
     }
 
     /// The cache folder that this sandbox is in.
     pub fn cache(&self) -> &Path {
         &self.cache
-    }
-
-    pub fn made(&self) -> Made {
-        self.made
     }
 
     /// A line for the person when the copy is large, naming its biggest folders, so that
@@ -320,19 +297,6 @@ impl Sandbox {
     /// As `large_copy_note`, for a copy above `limit` bytes. Tests lower the limit.
     pub fn copy_note_over(&self, limit: u64) -> Option<String> {
         self.contents.note(limit)
-    }
-
-    /// How many bytes can still be written where the sandboxes are.
-    pub fn free_space(&self) -> io::Result<u64> {
-        free_space(&self.folder)
-    }
-
-    /// A file of the project that was changed between the making of this copy and `other`,
-    /// so that tests can do something else in each.
-    pub fn changed_between(&self, other: &Sandbox) -> Option<PathBuf> {
-        let (one, two) = (self.states.lock(), other.states.lock());
-        let changed = one.as_ref()?.changed_between(two.as_ref()?)?;
-        Some(self.original_copy_root.join(changed))
     }
 
     pub fn states(&self) -> CopyStates {
@@ -625,8 +589,6 @@ struct Copier<'a> {
     /// The real folders made for what `node_modules` leads to, by the place they stand for.
     made: Mutex<BTreeMap<PathBuf, PathBuf>>,
     own_code: OwnCode,
-    /// Bytes that were copied and not shared with the original.
-    written: AtomicU64,
     /// The size of the files in each folder at the top of the copy, `.` for those in the
     /// top itself.
     folders: Mutex<BTreeMap<OsString, u64>>,
@@ -828,8 +790,7 @@ impl Copier<'_> {
                 let meta = entry.metadata().map_err(|e| self.failed(&path, e))?;
                 Some(self.copy_dir(&path, &target, &rel, &meta)?)
             } else if kind.is_file() {
-                let node =
-                    copy_file(&path, &target, &self.written).map_err(|e| self.failed(&path, e))?;
+                let node = copy_file(&path, &target).map_err(|e| self.failed(&path, e))?;
                 if node.is_some() {
                     self.count(&rel, &entry);
                 }
@@ -982,7 +943,7 @@ fn relative_path(from: &Path, to: &Path) -> PathBuf {
 /// Copies one regular file with its mode, as a copy-on-write clone where the file system
 /// has them, else by reading and writing. Opened without following links.
 /// `None` when it is not a regular file after all.
-fn copy_file(src: &Path, dst: &Path, written: &AtomicU64) -> io::Result<Option<Node>> {
+fn copy_file(src: &Path, dst: &Path) -> io::Result<Option<Node>> {
     // Non-blocking, so a FIFO that took the place of the file since the listing is no trap.
     let mut input = fs::OpenOptions::new()
         .read(true)
@@ -1019,9 +980,7 @@ fn copy_file(src: &Path, dst: &Path, written: &AtomicU64) -> io::Result<Option<N
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(dst)?;
     if !clone_range(&input, &output) {
-        let bytes = io::copy(&mut input, &mut output)?;
-        // Also the smallest file takes a block.
-        written.fetch_add(bytes.next_multiple_of(4096), Ordering::Relaxed);
+        io::copy(&mut input, &mut output)?;
     }
     output.set_permissions(fs::Permissions::from_mode(mode))?;
     Stamp::of_file(&output).map(copied)

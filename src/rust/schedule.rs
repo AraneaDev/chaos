@@ -52,7 +52,6 @@ use crate::mutant::{Mutant, Outcome};
 use crate::process::Signal;
 use crate::project::Project;
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
-use crate::schedule::beside::{FEW_TESTS, NO_ROOM};
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::{Failure, OfRust, Progress, Results, Tally, reason, stopped_later_note};
 use doc_tests::{look_for_doc_tests, try_doc_tests};
@@ -66,6 +65,12 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use whole::{Left, these};
+
+/// Why there were not as many workers as the user allows. The report says "Ran on 2 workers of at
+/// most 4: " before it.
+const NO_ROOM: &str =
+    "there is not enough memory free or allowed for more, or there are not enough cores";
+const FEW_TESTS: &str = "no test program has more tests";
 
 /// What a test is taken to need before the first one has run.
 const USUAL_PEAK: u64 = 64 * 1024 * 1024;

@@ -52,10 +52,6 @@ pub struct Sum {
     pub why_not: Option<&'static str>,
     /// A test that reached it does not say whether it notices it.
     pub no_answer: Option<NoAnswer>,
-    /// Other lanes were busy at the same time.
-    pub others_ran: bool,
-    /// A test failed without the mutant while other lanes were busy.
-    pub fails_beside: bool,
 }
 
 impl<'a, P: Fn(Progress)> Round<'a, P> {
@@ -68,7 +64,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         lane: &mut Lane<'a>,
         task: &Task,
         all: &Tests,
-        alone: bool,
+        fresh: bool,
         sum: &mut Sum,
     ) -> Result<Option<Tested>, Halt> {
         let mut tried = vec![all.clone()];
@@ -90,10 +86,10 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             if tried.contains(&tests) {
                 continue;
             }
-            match self.with_and_without(lane, task, &tests, alone).await? {
+            match self.with_and_without(lane, task, &tests, fresh).await? {
                 Together::Tested(tested) => return Ok(Some(tested)),
                 Together::Clean(run) => {
-                    let taken = self.take_answers(lane, task, &tests, &run, alone, sum);
+                    let taken = self.take_answers(lane, task, &tests, &run, sum);
                     match taken.await? {
                         Taken::All => {}
                         Taken::Unsure(reason) => return Ok(Some(Tested::Unsure(reason))),
@@ -121,11 +117,9 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         task: &Task,
         tests: &Tests,
         run: &Run,
-        alone: bool,
         sum: &mut Sum,
     ) -> Result<Taken, Halt> {
         let id = task.id;
-        sum.others_ran |= lane.others_ran;
         if run.ran.end.lost.contains(&id) {
             sum.why_not.get_or_insert(reason::LOST_PROCESS);
         }
@@ -134,10 +128,8 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         }
         sum.reached = true;
         sum.ran.push(tests.clone());
-        let mut with = vec![Shown::of(&run.ran.end, lane.others_ran)];
+        let mut with = vec![Shown::of(&run.ran.end)];
         let mut without: Vec<Arc<Shown>> = Vec::new();
-        // What is kept can be from when others ran, and an answer cannot rest on that.
-        let fresh = alone || !lane.others_ran;
         let mut left = self.known.numbers(tests);
         left.retain(|number| sum.open.contains(number));
         let before = left.clone();
@@ -150,40 +142,26 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             left.retain(|number| answer(number) != Answer::Given);
             let is_any = |wanted| left.iter().any(|number| answer(number) == wanted);
             let more = match without.len() {
-                0 if !left.is_empty() => self.without(lane, tests, fresh).await?,
+                0 if !left.is_empty() => self.run_without(lane, tests).await?,
                 _ if is_any(Answer::Unclear) => {
-                    if with[0].others_ran || without.iter().any(|shown| shown.others_ran) {
-                        return Ok(Taken::Unsure(reason::DOES_LESS));
-                    }
                     let unclear = left
                         .iter()
                         .filter(|number| answer(number) == Answer::Unclear);
                     let unclear: BTreeSet<usize> = unclear.copied().collect();
-                    if !self.look_at_numbers(lane, &unclear).await? {
-                        return Ok(Taken::Unsure(reason::DOES_LESS));
-                    }
+                    self.look_at_numbers(lane, &unclear).await?;
                     continue;
                 }
                 _ if with.len() == 1 && is_any(Answer::Once) => {
-                    if with[0].others_ran || without.iter().any(|shown| shown.others_ran) {
-                        return Ok(Taken::Unsure(reason::DOES_LESS));
-                    }
                     let run = match self.run(lane, task, tests).await? {
                         Ok(run) => run,
                         Err(reason) => return Ok(Taken::Unsure(reason)),
                     };
                     match run.said {
-                        Said::Defect(defect) if defect.is_hang && lane.others_ran => {
-                            return Ok(Taken::Unsure(reason::BUSY));
-                        }
                         Said::Defect(_) => return Ok(Taken::Defect(Box::new(run))),
                         Said::Nothing => return Ok(Taken::Unsure(reason::NO_JOB)),
                         Said::Open(reason) => {
                             sum.why_not.get_or_insert(reason);
                             break;
-                        }
-                        Said::Clean if lane.others_ran => {
-                            return Ok(Taken::Unsure(reason::DOES_LESS));
                         }
                         Said::Clean => {}
                     }
@@ -193,16 +171,13 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                     if !run.reached {
                         break;
                     }
-                    with.push(Shown::of(&run.ran.end, false));
+                    with.push(Shown::of(&run.ran.end));
                     continue;
                 }
                 _ => break,
             };
             match more {
-                Without::Pass(shown) => {
-                    sum.others_ran |= shown.others_ran;
-                    without.push(shown);
-                }
+                Without::Pass(shown) => without.push(shown),
                 Without::Fail => break,
                 Without::Stopped(signal) => return Ok(Taken::Unsure(reason::stopped(signal))),
             }
@@ -215,12 +190,12 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
     }
 
     /// Finds out which tests in these groups make another number of assertions in each run, once
-    /// for the whole audit. False when other workers were busy, and then nobody knows.
+    /// for the whole audit.
     pub async fn look_at_numbers(
         &self,
         lane: &mut Lane<'a>,
         groups: &BTreeSet<usize>,
-    ) -> Result<bool, Halt> {
+    ) -> Result<(), Halt> {
         for groups in self.known.by_file(groups) {
             let tests = self.known.whole_files(&groups);
             let tests = tests.or_else(|| self.known.only(&groups));
@@ -246,9 +221,6 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 let Without::Pass(shown) = self.run_without(lane, tests).await? else {
                     break;
                 };
-                if shown.others_ran {
-                    return Ok(false);
-                }
                 for (&group, all) in &mut seen {
                     let now = self.known.in_run(group, &shown).unwrap_or_default();
                     for (counts, did) in all.iter_mut().zip(now) {
@@ -261,6 +233,6 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 steady.set_is_new(group, all.iter().map(is_new).collect());
             }
         }
-        Ok(true)
+        Ok(())
     }
 }

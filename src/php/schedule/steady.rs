@@ -3,8 +3,7 @@
 //! Every such run comes here, and is compared with the first one that is comparable: the same tests
 //! in the same order, so that each has the same ones before it. A test in another selection can
 //! rightly do less, because it needs what another test leaves behind, and also more, because no
-//! other test has worked out a value for it. And a run in which a test did less says nothing when
-//! other workers were busy, since they can have had what it needs.
+//! other test has worked out a value for it.
 
 use super::known::{Did, Key, Known, Shown, Tests};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +14,7 @@ use std::sync::Arc;
 pub struct Steady {
     /// The first of each that are comparable.
     first: BTreeMap<Tests, Arc<Shown>>,
-    /// Those of which there was one more, while nothing else ran.
+    /// Those of which there was one more.
     repeated: BTreeSet<Tests>,
     /// Tests that did something else in one run than in another, with what they reached themselves
     /// in these.
@@ -50,12 +49,7 @@ impl Steady {
         for key in keys {
             self.compare(known, &tests, key, [&first, shown]);
         }
-        if !shown.others_ran {
-            self.repeated.insert(tests.clone());
-            if first.others_ran {
-                self.first.insert(tests, Arc::clone(shown));
-            }
-        }
+        self.repeated.insert(tests);
     }
 
     fn compare(&mut self, known: &Known, tests: &Tests, key: &Key, runs: [&Arc<Shown>; 2]) {
@@ -78,7 +72,6 @@ impl Steady {
         {
             return;
         }
-        let alone = runs.map(|shown| !shown.others_ran);
         let is_other = match &found {
             // Another first run had more or fewer of them, and that is the one that counts.
             [None, None] if number.is_some() => false,
@@ -86,9 +79,7 @@ impl Steady {
                 let pairs = || one.iter().zip(other);
                 if let Some(number) = number {
                     let differs = |(one, other): (&Did, &Did)| {
-                        one.skipped == other.skipped
-                            && ((alone[0] && one.assertions < other.assertions)
-                                || (alone[1] && other.assertions < one.assertions))
+                        one.skipped == other.skipped && one.assertions != other.assertions
                     };
                     let all = self.other_number.entry(number).or_default();
                     all.resize(one.len(), false);
@@ -96,12 +87,10 @@ impl Steady {
                         *is_other |= differs(pair);
                     }
                 }
-                pairs().any(|(one, other)| {
-                    (alone[0] && does_less(one, other)) || (alone[1] && does_less(other, one))
-                })
+                pairs().any(|(one, other)| does_less(one, other) || does_less(other, one))
             }
             // There were more of them in one run.
-            _ => alone == [true, true],
+            _ => true,
         };
         if is_other {
             let own = runs.iter().filter_map(|shown| shown.tests.get(key));
@@ -110,7 +99,7 @@ impl Steady {
         }
     }
 
-    /// Whether these ran a second time while nothing else did.
+    /// Whether these ran a second time.
     pub fn is_repeated(&self, known: &Known, tests: &Tests) -> bool {
         self.repeated.contains(&known.same(tests))
     }
@@ -197,11 +186,10 @@ mod tests {
     /// The mutants that nothing has noticed.
     const OPEN: [u32; 3] = [1, 2, 9];
 
-    /// The first run has `tests`, and each of `runs` is one more, with whether others ran. Gives
-    /// what is unsteady and which groups are in doubt.
+    /// The first run has `tests`, and each of `runs` is one more. Gives what is unsteady and which groups are in doubt.
     fn look(
         tests: &[TestResult],
-        runs: &[(&Tests, &[TestResult], bool)],
+        runs: &[(&Tests, &[TestResult])],
     ) -> (Vec<String>, usize, Steady, Known) {
         let run = Usable {
             files: FILES.map(Into::into).to_vec(),
@@ -210,8 +198,8 @@ mod tests {
         };
         let known = Known::new(&[run], &BTreeSet::new());
         let mut steady = Steady::new(&known);
-        for (tests, results, others_ran) in runs {
-            let shown = Arc::new(Shown::of(&end(results.to_vec(), &[9]), *others_ran));
+        for (tests, results) in runs {
+            let shown = Arc::new(Shown::of(&end(results.to_vec(), &[9])));
             steady.add(&known, tests, &shown);
         }
         let doubt = steady.in_doubt(&known, &OPEN.into()).len();
@@ -235,7 +223,7 @@ mod tests {
         };
         let named = only(&FILES, &["B::two", "A::one"]);
         for same in [&all, &named] {
-            let (names, _, steady, known) = look(&tests, &[(same, &skips, false)]);
+            let (names, _, steady, known) = look(&tests, &[(same, &skips)]);
             assert_eq!(names, ["B::two"]);
             let mutants = steady.unsteady(&known, &OPEN.into()).1;
             assert_eq!(
@@ -248,17 +236,17 @@ mod tests {
         let turned = only(&["/B.php", "/A.php"], &["A::one", "B::two"]);
         let alone = only(&["/B.php"], &["B::two"]);
         for other in [&turned, &alone] {
-            let (names, _, steady, known) = look(&tests, &[(other, &skips, false)]);
+            let (names, _, steady, known) = look(&tests, &[(other, &skips)]);
             assert_eq!(names, [] as [&str; 0]);
             assert!(!steady.is_repeated(&known, &all));
             // Two of these can be compared with each other.
-            let two = look(&tests, &[(other, &skips, false), (other, &tests, false)]);
+            let two = look(&tests, &[(other, &skips), (other, &tests)]);
             assert_eq!(two.0, ["B::two"]);
         }
     }
 
     #[test]
-    fn doing_less_beside_other_workers_says_nothing_and_doing_more_does() {
+    fn doing_less_in_one_run_is_found_whichever_run_that_is() {
         let full = [test("A::one", &[1], 1), test("B::two", &[2], 1)];
         let all = Tests::all_in(&FILES.map(Into::into));
         let changes: [&dyn Fn(&mut TestResult); 3] = [
@@ -271,16 +259,11 @@ mod tests {
             change(&mut less[1]);
             // The number waits for a look at whether it is new each time.
             let doubt = usize::from(at == 2);
-            for (first, then, others_ran, is_found) in [
-                (&full, &less, true, false),
-                (&less, &full, true, true),
-                (&full, &less, false, true),
-                (&less, &full, false, true),
-            ] {
-                let (names, in_doubt, mut steady, known) = look(first, &[(&all, then, others_ran)]);
-                assert_eq!(names.len(), usize::from(is_found), "{at} {others_ran}");
-                assert_eq!(in_doubt, if is_found { doubt } else { 0 }, "{at}");
-                assert_eq!(steady.is_repeated(&known, &all), !others_ran);
+            for (first, then) in [(&full, &less), (&less, &full)] {
+                let (names, in_doubt, mut steady, known) = look(first, &[(&all, then)]);
+                assert_eq!(names.len(), 1, "{at}");
+                assert_eq!(in_doubt, doubt, "{at}");
+                assert!(steady.is_repeated(&known, &all));
                 if in_doubt == 1 {
                     steady.set_is_new(1, vec![true]);
                     assert!(steady.unsteady(&known, &OPEN.into()).0.is_empty());
@@ -298,7 +281,7 @@ mod tests {
         waits[1].own.clear();
         waits[1].reached.clear();
         let all = Tests::all_in(&FILES.map(Into::into));
-        let (names, _, steady, known) = look(&waits, &[(&all, &tests, false)]);
+        let (names, _, steady, known) = look(&waits, &[(&all, &tests)]);
         assert_eq!(names, ["B::two"]);
         assert_eq!(steady.unsteady(&known, &OPEN.into()).1, BTreeSet::from([2]));
 
@@ -309,7 +292,7 @@ mod tests {
         };
         let known = Known::new(&[run], &BTreeSet::from(["B::two".to_string()]));
         let mut steady = Steady::new(&known);
-        let shown = Arc::new(Shown::of(&end(tests.to_vec(), &[]), false));
+        let shown = Arc::new(Shown::of(&end(tests.to_vec(), &[])));
         steady.add(&known, &all, &shown);
         assert!(steady.unsteady(&known, &OPEN.into()).0.is_empty());
     }

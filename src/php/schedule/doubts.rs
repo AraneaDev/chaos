@@ -8,8 +8,6 @@ use crate::php::session::End;
 use crate::schedule::bounds::Halt;
 use crate::schedule::{Failure, Progress, reason, trial};
 use std::collections::BTreeSet;
-use std::sync::Arc;
-use tokio::sync::OnceCell;
 
 /// What the last look at the tests that noticed nothing has shown.
 #[derive(Default)]
@@ -52,9 +50,9 @@ impl Doubts {
 }
 
 impl<'a, P: Fn(Progress)> Round<'a, P> {
-    /// Does the first runs once more that have tests of the mutants which nothing noticed, now that
-    /// nothing else runs. Adds to `doubts` what the runs without a mutant do not agree about. False
-    /// when not all of it could be done.
+    /// Does the first runs once more that have tests of the mutants which nothing noticed. Adds to
+    /// `doubts` what the runs without a mutant do not agree about. False when not all of it could
+    /// be done.
     pub async fn look_again(
         &self,
         lane: &mut Lane<'a>,
@@ -82,9 +80,9 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
                 Ok((mut ran, _)) if matches!(ran.end.end, End::Finished { .. }) => {
                     let is_clean = ran.end.is_clean();
                     ran.end.accept_own();
-                    let shown = self.learn(&tests, &ran, false);
+                    let shown = self.learn(&tests, &ran);
                     if is_clean {
-                        let passes = Arc::new(OnceCell::from(Without::Pass(shown)));
+                        let passes = Without::Pass(shown);
                         self.checks.lock().unwrap().insert(tests, passes);
                     }
                 }

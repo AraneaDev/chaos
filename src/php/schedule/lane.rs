@@ -12,7 +12,7 @@ use crate::schedule::bounds::Halt;
 use crate::schedule::signals::{Judge, Verdict};
 use crate::schedule::trial::limit;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A session has a limit of its own, so this only keeps the sums finite.
 const NO_LIMIT: Duration = Duration::from_secs(2 * 86_400);
@@ -23,12 +23,6 @@ pub struct Lane<'a> {
     session: Session,
     /// The audited file with the switches, for this copy.
     changed: String,
-    /// Others were busy at the same time as the last run.
-    pub others_ran: bool,
-    /// The same for any run since this was last set to false.
-    pub has_been_beside: bool,
-    /// How long the last run took, with the start of PHP.
-    pub took: Duration,
 }
 
 pub struct Ran {
@@ -48,12 +42,7 @@ pub enum Source {
 }
 
 impl<'a> Lane<'a> {
-    /// `number` is 0 for the one that the audit begins with.
-    pub fn new(
-        work: &'a Work<'a>,
-        number: usize,
-        sandbox: &'a Sandbox,
-    ) -> Result<Lane<'a>, Failure> {
+    pub fn new(work: &'a Work<'a>, sandbox: &'a Sandbox) -> Result<Lane<'a>, Failure> {
         let ctx = work.ctx;
         let runtime = runtime_path(sandbox).map_err(|error| Failure::Runner {
             text: format!("Cannot prepare the copy of the project: {error}"),
@@ -61,11 +50,8 @@ impl<'a> Lane<'a> {
         Ok(Lane {
             work,
             sandbox,
-            session: Session::new(ctx.runner, sandbox, number),
+            session: Session::new(ctx.runner, sandbox, 0),
             changed: instrument(ctx.source, ctx.found, ctx.token, &runtime).source,
-            others_ran: false,
-            has_been_beside: false,
-            took: Duration::ZERO,
         })
     }
 
@@ -102,7 +88,6 @@ impl<'a> Lane<'a> {
             None => Judge::of_one_step(),
         };
         let mut before = None;
-        self.others_ran = false;
         loop {
             let end = self.run_once(&job, Source::Changed(id), limit).await?;
             let signal = end.signal();
@@ -163,16 +148,12 @@ impl<'a> Lane<'a> {
     ) -> Result<JobEnd, Halt> {
         self.prepare(source).await?;
         let session = &mut self.session;
-        let began = Instant::now();
         let run = (self.work.bounds)
             .limited(NO_LIMIT, None, async |token, slot| {
                 let started = |id| slot.set_pytest(id);
                 session.run_and_tell(job, limit, token, started).await
             })
             .await?;
-        self.took = began.elapsed();
-        self.others_ran |= run.others_ran;
-        self.has_been_beside |= run.others_ran;
         if let End::StillRunning { processes } = run.result.end {
             return Err(Halt::Failed(Failure::StillRunning { processes }));
         }

@@ -905,7 +905,6 @@ impl Job<'_> {
                 left_out.retain(|l| ids.contains(&l.id));
                 left_out.extend(carried.left_out);
                 let mut notes_of_file = std::mem::take(&mut results.notes_of_file);
-                notes_of_file.extend(results.disturbed.notes());
                 notes.extend(notes_of_file.iter().cloned());
                 results.outcomes.extend(carried.outcomes);
                 let before = notes.len();

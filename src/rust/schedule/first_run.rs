@@ -8,13 +8,13 @@ use crate::rust::cargo::Program;
 use crate::rust::session::{End, JobEnd, Tests, memory_for};
 use crate::schedule::bounds::Halt;
 use crate::schedule::queue::drain;
-use crate::schedule::together::TESTS_CLASH;
 use crate::schedule::{Failure, reason};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Instant;
 
+const TESTS_CLASH: &str = "the tests fail or take too long when they run side by side";
 pub const TESTS_WRITE: &str =
     "the tests change files in the project, so the copy is put back before each of them";
 pub const TESTS_WRITE_BESIDE: &str = "the tests change files in `CARGO_TARGET_TMPDIR`, so that folder is put back before each of them";

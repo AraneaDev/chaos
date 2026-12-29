@@ -1,6 +1,5 @@
 //! Decides which tests run for which mutant, and what the results mean.
 
-pub(crate) mod beside;
 pub(crate) mod bounds;
 mod confirm;
 mod first_run;
@@ -10,7 +9,6 @@ pub(crate) mod queue;
 mod rest;
 pub(crate) mod signals;
 mod tasks;
-pub(crate) mod together;
 pub(crate) mod trial;
 mod warm;
 
@@ -24,7 +22,6 @@ use crate::python::session::still_running;
 use crate::sandbox::{PutBackError, Sandbox};
 use crate::select::Selection;
 use crate::switches::LeftOut;
-pub use beside::Disturbed;
 use confirm::{ToConfirm, confirm};
 use first_run::first_run;
 use lane::{Env, Lane};
@@ -96,8 +93,6 @@ pub struct Results {
     pub one_worker_reason: Option<&'static str>,
     /// Why there were not more, for when the user allows more.
     pub fewer_workers_reason: Option<&'static str>,
-    /// Tests that only seemed to catch changes, because of what other workers did.
-    pub disturbed: Disturbed,
     /// What came by with the changes, and so is about their file. What is about the tests or the
     /// project goes to the `notes` of the audit.
     pub notes_of_file: Vec<String>,
@@ -365,7 +360,6 @@ async fn audit<P: Fn(Progress)>(
             workers: 1,
             one_worker_reason: None,
             fewer_workers_reason: None,
-            disturbed: Disturbed::default(),
             notes_of_file: Vec::new(),
             confirm_jobs: 0,
             warm_sessions: 0,
@@ -450,7 +444,6 @@ async fn audit<P: Fn(Progress)>(
         workers: 1,
         one_worker_reason: None,
         fewer_workers_reason: why_one_worker(env.ctx.settings),
-        disturbed: Disturbed::default(),
         notes_of_file: Vec::new(),
         confirm_jobs: board.confirm_jobs(),
         warm_sessions: env.warm.sessions(),

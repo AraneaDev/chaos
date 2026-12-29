@@ -9,7 +9,6 @@ use crate::schedule::bounds::Halt;
 use crate::schedule::{Failure, Progress, reason};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 /// How often whole files have to notice a mutant that the tests which reached it do not. A test
 /// beside these can fail now and then by itself.
@@ -81,9 +80,9 @@ impl Left {
 }
 
 impl<'a, P: Fn(Progress)> Round<'a, P> {
-    /// Runs whole files with each mutant that has survived, now that nothing else runs. What cannot
-    /// be done leaves a mutant as it was, and is in the answer. `unsteady` has the tests that do not
-    /// do the same in every run, so that these notice nothing.
+    /// Runs whole files with each mutant that has survived. What cannot be done leaves a mutant as
+    /// it was, and is in the answer. `unsteady` has the tests that do not do the same in every run,
+    /// so that these notice nothing.
     pub async fn try_whole_files(
         &self,
         lane: &mut Lane<'a>,
@@ -131,9 +130,8 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             }
             self.tally.lock().unwrap().settle(id);
         }
-        let again = Mutex::new(Vec::new());
-        left.is_late |= !self.check_again(lane, &again).await?;
-        let again = again.into_inner().unwrap();
+        let mut again = Vec::new();
+        left.is_late |= !self.check_again(lane, &mut again).await?;
         left.not_passing = again.iter().map(|task| task.id).collect();
         // There was no time to see whether these pass without it.
         let is_open = |id: &u32| {

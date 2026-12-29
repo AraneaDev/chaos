@@ -164,7 +164,7 @@ impl Copier<'_> {
             if own {
                 // Such as the notes of the package manager, and the scripts that pnpm makes
                 // in `.bin`, which look for their package from their real place.
-                return copy_file(src, dst, &self.written).map_err(|e| self.failed(src, e));
+                return copy_file(src, dst).map_err(|e| self.failed(src, e));
             }
             if hidden {
                 return Ok(None);

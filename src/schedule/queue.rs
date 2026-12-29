@@ -1,12 +1,12 @@
-//! The mutants that wait for a test, how they are handed out to the lanes that work side by side,
-//! and what two rounds of tests say together about one.
+//! The mutants that wait for a test, and how what waits is handed out to lanes that work side by
+//! side.
 
 use super::signals::MOST_RERUNS;
-use super::together::try_join_all;
-use crate::mutant::Outcome;
 use std::collections::VecDeque;
+use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
+use std::task::Poll;
 
 /// A mutant that has to be tested.
 pub struct Task {
@@ -57,19 +57,30 @@ where
     Ok(())
 }
 
-/// The outcome of a mutant that was tested with some tests, which did not notice it, and then with
-/// others.
-pub fn both(before: Outcome, now: Outcome) -> Outcome {
-    match (before, now) {
-        (Outcome::Survived { tests_run: some }, Outcome::Survived { tests_run: others }) => {
-            Outcome::Survived {
-                tests_run: some + others,
+/// Runs futures side by side, in the order of the list, up to the first error. The others are then
+/// dropped halfway, which stops their jobs.
+async fn try_join_all<T, E, F: Future<Output = Result<T, E>>>(
+    mut running: Vec<Pin<Box<F>>>,
+) -> Result<Vec<T>, E> {
+    let mut done: Vec<Option<T>> = running.iter().map(|_| None).collect();
+    std::future::poll_fn(move |context| {
+        for (future, slot) in running.iter_mut().zip(&mut done) {
+            if slot.is_none()
+                && let Poll::Ready(result) = future.as_mut().poll(context)
+            {
+                match result {
+                    Ok(value) => *slot = Some(value),
+                    Err(error) => return Poll::Ready(Err(error)),
+                }
             }
         }
-        // The first tests still say nothing.
-        (before, Outcome::Survived { .. }) => before,
-        (_, now) => now,
-    }
+        if done.iter().all(Option::is_some) {
+            Poll::Ready(Ok(done.iter_mut().filter_map(Option::take).collect()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 #[cfg(test)]

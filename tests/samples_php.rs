@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 const TOKEN: &str = "tok";
 
-/// The machine is shared with the person who works on it, and each audit has up to two workers.
+/// The machine is shared with the person who works on it.
 static AUDITS: Semaphore = Semaphore::const_new(1);
 
 fn sample(name: &str) -> PathBuf {
@@ -70,8 +70,7 @@ fn expected(name: &str, file: &str) -> Rows {
 async fn audit(copy: &Copy, file: &str) -> (Audited, Vec<String>) {
     let _turn = AUDITS.acquire().await.unwrap();
     let mut settings = load_settings(&copy.repo).unwrap();
-    settings.workers = Some(2);
-    settings.workers_at_any_cost = true;
+    settings.workers = Some(1);
     // Far more than any of them needs, also on a busy machine.
     settings.time_limit = Duration::from_secs(1800);
     let project = php::open(&copy.repo.join(file), &copy.repo, &settings);
@@ -99,11 +98,7 @@ async fn audit(copy: &Copy, file: &str) -> (Audited, Vec<String>) {
         selection: &selection,
         settings: &settings,
         deadline: Instant::now() + settings.time_limit,
-        // One lane less than cores is used, and a container can have a single one.
-        machine: &|| Machine {
-            cores: 4,
-            ..Machine::now()
-        },
+        machine: &Machine::now,
     };
     let mut notes = Vec::new();
     let results = test_mutants(&context, CancellationToken::new(), |_| {}, &mut notes)
