@@ -6,7 +6,8 @@ cargo-mutants finds, and how long does each take?
         [--keep-every N] [--runs 3] [--workers 2] [--memory 1500] [--cargo-mutants PROGRAM]
 
 FILE is relative to PROJECT, the folder of the package or of its workspace. Both tools run all tests
-of the package of the file, and get the same number of workers.
+of the package of the file, and may use the same number of
+workers. Chaos uses fewer when more do not help, and the result says how many.
 
 Everything that builds or runs code of the project does so in `bwrap`, and without a `bwrap` that
 works this script refuses to start. In there are only the programs of the system, what rustup and
@@ -484,7 +485,7 @@ def run_all(args, work):
         "file": args.file,
         "tests": "all of the package",
         "runs per tool": args.runs,
-        "workers of each tool": args.workers,
+        "workers each tool may use": args.workers,
         "chaos": shared.tool_version(args, shlex.quote(args.chaos)),
         NAME: f"{version}, at most {args.memory} MB for a test program",
         "rust": f"{copies.rustc} for {copies.host}",

@@ -14,7 +14,7 @@ through it. When a file of the project has changed all the same, the result does
 says which one.
 
 One audit at a time, the tools take turns, and the middle run by total time counts. Both get the
-same number of workers and the same test files: in both copies the PHPUnit config names those
+same highest number of workers and the same test files: in both copies the PHPUnit config names those
 instead of its own suites, and keeps all its other settings. Infection gets a config of this
 script with its default mutators, so what the project's own config leaves out counts, and it also
 makes the mutants that no test reaches, as Chaos does. With
@@ -435,7 +435,7 @@ def run_all(args, work):
         "file": args.file,
         "tests": " ".join(args.tests),
         "runs per tool": args.runs,
-        "workers of each tool": args.workers,
+        "workers each tool may use": args.workers,
         "chaos": shared.tool_version(args, shlex.quote(args.chaos)),
         "infection": f"{version} with {driver}, {args.timeout:g} seconds for a mutant",
         "phpunit": infection_gaps.vendor_version(vendor, "phpunit/phpunit") or "unknown",

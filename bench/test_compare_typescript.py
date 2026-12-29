@@ -101,7 +101,8 @@ class ReadingChaos(unittest.TestCase):
             "timed_out": 0, "not_scored": {"total": 0, "not_measured": 0}, "mutants": 2, "unreliable_tests": [], "notes": ["A note."],
         }  # fmt: skip
         self.assertEqual(compare.chaos_problems(report, 2, 2), [])
-        self.assertEqual(compare.chaos_problems(report, 2, 1), ["Chaos used 2 workers, not 1"])
+        self.assertEqual(compare.chaos_problems(report, 2, 1), ["Chaos used 2 workers, and at most 1 were given"])
+        self.assertEqual(compare.chaos_problems(report, 2, 4), [])
         self.assertIn("used 2 test files, 3 were given", compare.chaos_problems(report, 3, 2)[0])
         note = f"These {compare.FAILED}, so their results are not used: a."
         (problem,) = compare.chaos_problems({**report, "notes": [note]}, 2, 2)
@@ -127,6 +128,16 @@ class ReadingChaos(unittest.TestCase):
         some = {"total": 2, "not_measured": 2, "reasons": [{"kind": "not measured", "reason": "why", "count": 2}]}
         (problem,) = compare.chaos_problems({**report, "not_scored": some, "mutants": 4}, 2, 2)
         self.assertEqual(problem, "Chaos has no result for 2 mutants: why (2)")
+
+    def test_the_workers_of_each_tool_are_told(self):
+        def ran(workers, why=None):
+            return {"report": {"workers": workers, "fewer_workers_reason": why}}
+
+        self.assertEqual(compare.workers_used(2, [ran(2), ran(2)], "stryker"), "Chaos 2, 2 (each run), Stryker 2")
+        text = compare.workers_used(4, [ran(4), {}, ran(1, "more would not save time")], "infection")
+        self.assertIn("Chaos 4, 1 (each run), Infection 4. THE NUMBERS ARE NOT EQUAL", text)
+        self.assertTrue(text.endswith("Chaos says: more would not save time"), text)
+        self.assertEqual(compare.workers_used(2, [{"problems": ["x"]}], "stryker"), "not known")
 
     def test_a_process_that_the_system_stopped_for_memory_is_a_problem(self):
         with mock.patch.object(compare, "killed_for_memory", side_effect=[3, 5]):

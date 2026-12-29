@@ -185,8 +185,9 @@ def chaos_problems(report, expected_test_files, workers=1):
         found.append(
             f"Chaos used {report['test_files_used']} test files, {expected_test_files} were given"
         )
-    if report["workers"] != workers:
-        found.append(f"Chaos used {report['workers']} workers, not {workers}")
+    # It may use fewer than it is allowed.
+    if not 1 <= report["workers"] <= workers:
+        found.append(f"Chaos used {report['workers']} workers, and at most {workers} were given")
     if report["strings"]:
         found.append("Chaos mutated strings")
     if report["survivors_hidden"]:

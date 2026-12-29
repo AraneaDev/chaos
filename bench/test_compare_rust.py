@@ -132,7 +132,7 @@ class ReadingResults(unittest.TestCase):
         self.assertEqual(rust.chaos_problems(chaos_report(), 0, 2), [])
         measured = {"total": 0, "not_measured": 1, "reasons": [{"kind": "not measured", "reason": "x", "count": 1}]}
         self.assertEqual(rust.chaos_problems(chaos_report(not_scored=measured), 0, 2), [])
-        for more in [{"workers": 1}, {"test_files_used": 0}, {"unreliable_tests": ["a"]}, {"partial": True}]:
+        for more in [{"workers": 3}, {"test_files_used": 0}, {"unreliable_tests": ["a"]}, {"partial": True}]:
             self.assertEqual(len(rust.chaos_problems(chaos_report(**more), 0, 2)), 1, more)
 
     def test_times(self):
@@ -352,11 +352,19 @@ class WholeRun(unittest.TestCase):
             self.assertEqual(opened.read(), SOURCE)
 
     def test_a_run_that_did_not_go_well_does_not_count(self):
-        for more in [{"code": 4}, {"report": chaos_report(workers=1)}, {"outcomes": {**REPORT, "end_time": None}}, {"listed": [*LISTED, {}]}, {"report": chaos_report(tests_used=9)}]:
+        for more in [{"code": 4}, {"report": chaos_report(workers=3)}, {"outcomes": {**REPORT, "end_time": None}}, {"listed": [*LISTED, {}]}, {"report": chaos_report(tests_used=9)}]:
             shutil.rmtree(self.out, ignore_errors=True)
             code, text, result = self.run_it(**more)
             self.assertEqual((code, result["counts"]), (2, False), more)
             self.assertIn("DOES NOT COUNT", text)
+
+    def test_fewer_workers_than_allowed_count_and_are_told(self):
+        code, text, result = self.run_it(report=chaos_report(workers=1, fewer_workers_reason="too little memory"))
+        self.assertEqual((code, result["counts"]), (0, True), text)
+        self.assertIn("workers used: Chaos 1", text)
+        self.assertIn("THE NUMBERS ARE NOT EQUAL", result["header"]["workers used"])
+        self.assertIn("too little memory", text)
+        self.assertNotIn("NOT EQUAL", self.run_it()[1])
 
     def test_a_change_that_only_chaos_misses_is_told(self):
         _, text, result = self.run_it(report=chaos_report(*LISTING["mutants"][:2]))

@@ -16,7 +16,7 @@ that name the project. When a file of the project has changed all the same, for 
 setting of the project names its full path, the result does not count and says which one.
 
 One audit at a time, the tools take turns, and the middle run by total time counts. Both get the
-same number of workers and the same test files, and neither changes texts. With `--keep-every N`
+same highest number of workers and the same test files, and neither changes texts. With `--keep-every N`
 the 1st test function of each test file stays and every N after that, in both copies, so there
 are weak spots to find. Tests that do not run are not counted.
 
@@ -813,6 +813,21 @@ def write_results(base, header, result, chaos_runs, stryker_runs, other="stryker
     return text
 
 
+def workers_used(allowed, chaos_runs, other):
+    """How many workers each tool had. Chaos uses fewer when more do not help, and then the times are
+    not of equal numbers."""
+    reports = [run["report"] for run in chaos_runs if run.get("report")]
+    if not reports:
+        return "not known"
+    used = [report["workers"] for report in reports]
+    text = f"Chaos {', '.join(map(str, used))} (each run), {other.capitalize()} {allowed}"
+    if all(count == allowed for count in used):
+        return text
+    reasons = {report.get("fewer_workers_reason") for report in reports if report["workers"] < allowed}
+    why = "; ".join(sorted(filter(None, reasons))) or "no reason given"
+    return f"{text}. THE NUMBERS ARE NOT EQUAL, so the times do not compare the same thing. Chaos says: {why}"
+
+
 def argument_parser(about, with_tests=True):
     """What this script, compare_php.py and compare_rust.py all take."""
     parser = argparse.ArgumentParser(description=about.split("\n\n")[0])
@@ -822,7 +837,7 @@ def argument_parser(about, with_tests=True):
         parser.add_argument("--tests", nargs="+", required=True, help="test files, relative to the project folder")
     parser.add_argument("--keep-every", type=int, default=1, metavar="N", help="keep test functions 1, N+1, 2N+1 and so on in each test file, in the copies only (default 1, all)")
     parser.add_argument("--runs", type=int, default=3, help="runs per tool (default 3)")
-    parser.add_argument("--workers", type=int, default=2, help="workers of each tool (default 2)")
+    parser.add_argument("--workers", type=int, default=2, help="workers that each tool may use (default 2)")
     parser.add_argument("--chaos", required=True, help="the Chaos binary (a release build)")
     parser.add_argument("--out", required=True, help="folder for the results")
     parser.add_argument("--tmp-base", default="/tmp", help="where the short temporary folder goes (default /tmp)")
@@ -890,7 +905,7 @@ def run_all(args, work):
         "file": args.file,
         "tests": " ".join(args.tests),
         "runs per tool": args.runs,
-        "workers of each tool": args.workers,
+        "workers each tool may use": args.workers,
         "chaos": shared.tool_version(args, shlex.quote(args.chaos)),
         "stryker": STRYKER,
         copies.runner: copies.version,
@@ -913,6 +928,7 @@ def take_turns(args, copies, header, tools, add_to=lambda result: None):
 
     def results():
         result = compare(*runs.values(), other)
+        header["workers used"] = workers_used(args.workers, runs["chaos"], other)
         add_to(result)
         return result
 
