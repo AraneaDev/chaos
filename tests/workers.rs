@@ -50,9 +50,12 @@ fn the_report_says_how_many_workers_there_were_and_why() {
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["workers"], 1, "{json}");
     assert_eq!(json["workers_allowed"], 4);
-    assert_eq!(json["fewer_workers_reason"], "more would not save time");
+    assert_eq!(
+        json["fewer_workers_reason"],
+        "more were not expected to save time"
+    );
     let text = report.text();
-    let line = "Ran on 1 worker of at most 4: more would not save time.\n";
+    let line = "Ran on 1 worker of at most 4: more were not expected to save time.\n";
     assert!(text.contains(line), "{text}");
 
     // Many changes that no test catches, and one test that needs a folder for itself when it sees
@@ -100,7 +103,7 @@ fn the_report_says_how_many_workers_there_were_and_why() {
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["workers"], 2, "{json}");
     assert_eq!(json["workers_allowed"], 4);
-    let why = "there is not enough free memory for more, or there are not enough cores";
+    let why = "there is not enough memory free or allowed for more, or there are not enough cores";
     assert_eq!(json["fewer_workers_reason"], why);
     let text = report.text();
     let line = format!("Ran on 2 workers of at most 4: {why}.\n");

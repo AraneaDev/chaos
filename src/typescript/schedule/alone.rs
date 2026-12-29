@@ -4,6 +4,7 @@ use super::lane::{Job, Lane, Where};
 use super::plan::{By, Said, Selection, can_be_load};
 use super::{Caught, Round, Task, killed};
 use crate::mutant::Outcome;
+use crate::schedule::beside::is_disturbed;
 use crate::schedule::bounds::Halt;
 use crate::schedule::{Failure, Progress, reason};
 use crate::typescript::session::JobEnd;
@@ -51,11 +52,10 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             },
             Err(Halt::Failed(failure)) => return Err(failure),
         };
-        // Without time nobody knows.
         if outcome == killed(&by) {
             self.disturbed.lock().unwrap().add_in_order();
-        } else if !matches!(outcome, Outcome::TimedOut | Outcome::NotRun { .. }) {
-            self.disturbed.lock().unwrap().add(Some(by.name()));
+        } else if is_disturbed(&killed(&by), &outcome) {
+            self.disturbed.lock().unwrap().add(by.name());
         }
         self.set(task.id, outcome);
         Ok(())
@@ -71,7 +71,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
     ) -> Result<(), Failure> {
         let outcome = self.outcome_alone(lane, task).await?;
         if matches!(outcome, Outcome::Survived { .. } | Outcome::Killed { .. }) {
-            self.disturbed.lock().unwrap().add(Some(name));
+            self.disturbed.lock().unwrap().add(name);
         }
         self.set(task.id, outcome);
         Ok(())

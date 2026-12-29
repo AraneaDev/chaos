@@ -134,9 +134,9 @@ class ReadingChaos(unittest.TestCase):
             return {"report": {"workers": workers, "fewer_workers_reason": why}}
 
         self.assertEqual(compare.workers_used(2, [ran(2), ran(2)], "stryker"), "Chaos 2, 2 (each run), Stryker 2")
-        text = compare.workers_used(4, [ran(4), {}, ran(1, "more would not save time")], "infection")
+        text = compare.workers_used(4, [ran(4), {}, ran(1, "more were not expected to save time")], "infection")
         self.assertIn("Chaos 4, 1 (each run), Infection 4. THE NUMBERS ARE NOT EQUAL", text)
-        self.assertTrue(text.endswith("Chaos says: more would not save time"), text)
+        self.assertTrue(text.endswith("Chaos says: more were not expected to save time"), text)
         self.assertEqual(compare.workers_used(2, [{"problems": ["x"]}], "stryker"), "not known")
 
     def test_a_process_that_the_system_stopped_for_memory_is_a_problem(self):

@@ -956,7 +956,7 @@ async fn as_many_workers_as_asked_are_used_only_when_they_save_time() {
     assert_eq!((results.workers, results.one_worker_reason), (1, None));
     assert_eq!(
         results.fewer_workers_reason,
-        Some("more would not save time")
+        Some("more were not expected to save time")
     );
     let slow = (0..6).map(|n| {
         format!(
@@ -969,6 +969,68 @@ async fn as_many_workers_as_asked_are_used_only_when_they_save_time() {
     let slow: String = slow.collect();
     let results = audited(&format!("{start}{slow}")).await;
     assert_eq!(results.workers, 3, "{:?}", results.fewer_workers_reason);
+}
+
+/// That they survive shows only after the first ones.
+#[tokio::test]
+async fn more_workers_are_used_after_all_when_changes_survive() {
+    let source: String = (0..30)
+        .map(|n| format!("export function f{n}(a: number, b: number) {{ return a + b; }}\n"))
+        .collect();
+    let test = "import { expect, test } from \"vitest\";
+import * as price from \"../src/price\";
+test(\"all\", async () => {
+  const seen = Object.values(price).map((f) => f(3, 2));
+  await new Promise((done) => setTimeout(done, 500));
+  expect(seen).toHaveLength(30);
+});
+";
+    let files = [("src/price.ts", &*source), ("tests/price.test.ts", test)];
+    let mut world = World::new(5, &files).await;
+    world.settings.workers = Some(3);
+    world.settings.workers_at_any_cost = false;
+    world.memory = 8 << 30;
+    let results = world.audit().await.unwrap();
+    assert_eq!(results.workers, 3, "{:?}", results.fewer_workers_reason);
+    let survive = results.outcomes.values().all(|it| letter(it) == 'S');
+    assert!(survive, "{results:#?}");
+}
+
+/// What is caught beside others has no outcome yet, and a test that never ends alone takes the time
+/// that the others need.
+#[tokio::test]
+async fn what_there_is_no_time_for_alone_is_not_caught() {
+    let source: String = (0..15)
+        .map(|n| format!("export function f{n}(a: number, b: number) {{ return a + b; }}\n"))
+        .collect();
+    // Fails the first time that it sees a change, and never ends the second time.
+    let test = r#"import { expect, test } from "vitest";
+import { existsSync, writeFileSync } from "node:fs";
+import * as price from "../src/price";
+test("all", async () => {
+  const seen = Object.values(price).map((f) => f(3, 2));
+  if (seen.some((sum) => sum !== 5)) {
+    const place = "OUTSIDE/" + seen.join("_");
+    if (existsSync(place)) await new Promise((done) => setTimeout(done, 60000));
+    writeFileSync(place, "");
+    throw new Error("no sum");
+  }
+  expect(seen).toHaveLength(15);
+}, 100000);
+"#;
+    let files = [("src/price.ts", &*source), ("tests/price.test.ts", test)];
+    let mut world = World::new(5, &files).await;
+    world.settings.workers = Some(3);
+    world.settings.time_limit = Duration::from_secs(25);
+    world.memory = 8 << 30;
+    let results = world.audit().await.unwrap();
+    assert_eq!(results.workers, 3, "{:?}", results.one_worker_reason);
+    assert!(results.partial);
+    let letters: BTreeSet<char> = results.outcomes.values().map(letter).collect();
+    assert!(
+        !letters.contains(&'K') && letters.contains(&'-'),
+        "{letters:?} {results:#?}"
+    );
 }
 
 #[tokio::test]

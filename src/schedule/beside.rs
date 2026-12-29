@@ -3,6 +3,7 @@
 //! itself. So a change that was caught beside something else is tested again with nothing beside
 //! it, and only that result counts. This holds what every language needs for that.
 
+use crate::mutant::Outcome;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -16,13 +17,17 @@ const MOST: usize = 3;
 /// How many changes each worker gets, about, before the first time that all of them wait.
 const FIRST: usize = 2;
 
+/// How many changes one worker tests, when more seem to save no time, before that is weighed again.
+pub const SAMPLE: usize = 8;
+
 /// How many tests the note names.
 const NAMED: usize = 3;
 
 /// Why there were not as many workers as the user allows. The report says "Ran on 2 workers of at
 /// most 4: " before it.
-pub const NO_GAIN: &str = "more would not save time";
-pub const NO_ROOM: &str = "there is not enough free memory for more, or there are not enough cores";
+pub const NO_GAIN: &str = "more were not expected to save time";
+pub const NO_ROOM: &str =
+    "there is not enough memory free or allowed for more, or there are not enough cores";
 pub const FEW_CHANGES: &str = "there are not more changes to test";
 pub const NO_START: &str = "more copies of the project could not be made or started";
 
@@ -51,8 +56,8 @@ pub struct Disturbed {
 
 impl Disturbed {
     /// The outcome of a change was another one alone. `test` is the one that failed beside others.
-    pub fn add(&mut self, test: Option<String>) {
-        self.tests.extend(test);
+    pub fn add(&mut self, test: String) {
+        self.tests.insert(test);
         self.changes += 1;
     }
 
@@ -89,7 +94,6 @@ impl Disturbed {
     fn disturbed_note(&self) -> String {
         let names: Vec<&str> = self.tests.iter().take(NAMED).map(String::as_str).collect();
         let (tests, they, seem) = match self.tests.len() {
-            0 => ("A test".to_string(), "It", "seems"),
             1 => ("1 test".to_string(), "It", "seems"),
             n => (format!("{n} tests"), "They", "seem"),
         };
@@ -97,17 +101,22 @@ impl Disturbed {
             0 => String::new(),
             n => format!(" and {n} more"),
         };
-        let names = match names.is_empty() {
-            true => String::new(),
-            false => format!(": {}{more}", names.join(", ")),
-        };
         format!(
             "{tests} failed with {} while other changes were tested, and alone the outcome was \
-             another one, which is what counts{names}. {they} {seem} to disturb what runs at the \
-             same time, such as through a fixed file or port.",
-            changes(self.changes, "", "").trim_end()
+             another one, which is what counts: {}{more}. {they} {seem} to disturb what runs at \
+             the same time, such as through a fixed file or port.",
+            changes(self.changes, "", "").trim_end(),
+            names.join(", ")
         )
     }
+}
+
+/// Whether other workers are why a test failed with a change, by the outcomes beside them and alone.
+/// One that ran out of time beside others was only slow, and without time nobody knows.
+pub fn is_disturbed(beside: &Outcome, alone: &Outcome) -> bool {
+    !matches!(beside, Outcome::TimedOut)
+        && !matches!(alone, Outcome::TimedOut | Outcome::NotRun { .. })
+        && beside != alone
 }
 
 fn changes(count: usize, one: &str, more: &str) -> String {
@@ -142,12 +151,47 @@ impl Parts {
     }
 }
 
-/// Whether more workers save time. `alone` is what all changes take with one. Of a change that is
-/// caught one test runs once more with nothing beside it, and `once_more` is that time for all of
-/// them, since nobody knows yet which are caught. `making` is what the other workers take to start.
-pub fn is_worth_it(workers: usize, alone: Duration, once_more: Duration, making: Duration) -> bool {
-    let workers = u32::try_from(workers).unwrap_or(u32::MAX).max(1);
-    making + alone / workers + once_more < alone
+/// Which part of the changes is caught.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Share(f64);
+
+impl Share {
+    /// As long as nobody knows.
+    pub const ALL: Share = Share(1.0);
+
+    /// As with the changes that have these outcomes.
+    pub fn of(outcomes: impl IntoIterator<Item = Option<Outcome>>) -> Share {
+        let (mut caught, mut all) = (0u32, 0u32);
+        for outcome in outcomes {
+            all += 1;
+            let is_caught = matches!(outcome, Some(Outcome::Killed { .. } | Outcome::TimedOut));
+            caught += u32::from(is_caught);
+        }
+        match all {
+            0 => Share::ALL,
+            all => Share(f64::from(caught) / f64::from(all)),
+        }
+    }
+}
+
+/// What changes take, to weigh whether more workers save time.
+#[derive(Debug, Clone, Copy)]
+pub struct Costs {
+    /// All of them with one worker.
+    pub alone: Duration,
+    /// Of a change that is caught beside others one test runs once more with nothing beside it. This
+    /// is that time for all of them.
+    pub once_more: Duration,
+    /// What the other workers take to start.
+    pub making: Duration,
+}
+
+impl Costs {
+    /// Whether so many workers save time, when `share` of the changes is caught.
+    pub fn are_less_with(&self, workers: usize, share: Share) -> bool {
+        let workers = u32::try_from(workers).unwrap_or(u32::MAX).max(1);
+        self.making + self.alone / workers + self.once_more.mul_f64(share.0) < self.alone
+    }
 }
 
 #[cfg(test)]
@@ -167,17 +211,69 @@ mod tests {
     #[test]
     fn more_workers_are_for_changes_that_many_tests_reach() {
         let secs = Duration::from_secs;
+        let costs = |alone, once_more| Costs {
+            alone: secs(alone),
+            once_more: secs(once_more),
+            making: secs(1),
+        };
         // Each change has ten tests, and then one.
-        assert!(is_worth_it(4, secs(100), secs(10), secs(1)));
-        assert!(!is_worth_it(4, secs(10), secs(10), secs(1)));
-        assert!(!is_worth_it(1, secs(100), secs(10), secs(1)));
+        assert!(costs(100, 10).are_less_with(4, Share::ALL));
+        assert!(!costs(10, 10).are_less_with(4, Share::ALL));
+        assert!(!costs(100, 10).are_less_with(1, Share::ALL));
+    }
+
+    #[test]
+    fn a_change_that_survives_runs_no_test_once_more() {
+        let killed = || {
+            let test = "a".to_string();
+            Some(Outcome::Killed { test })
+        };
+        let survived = || Some(Outcome::Survived { tests_run: 1 });
+        // One test for each of 40 changes, as slow as each other.
+        let costs = Costs {
+            alone: Duration::from_secs(12),
+            once_more: Duration::from_secs(12),
+            making: Duration::from_secs(2),
+        };
+        let is_worth_it =
+            |outcomes: [Option<Outcome>; 4]| costs.are_less_with(2, Share::of(outcomes));
+        assert!(is_worth_it([
+            survived(),
+            survived(),
+            survived(),
+            survived()
+        ]));
+        assert!(is_worth_it([survived(), killed(), survived(), survived()]));
+        assert!(!is_worth_it([killed(), killed(), survived(), survived()]));
+        assert!(!is_worth_it([
+            killed(),
+            Some(Outcome::TimedOut),
+            killed(),
+            killed()
+        ]));
+        assert_eq!(Share::of([]), Share::ALL);
+    }
+
+    #[test]
+    fn a_change_that_was_slow_beside_others_disturbs_nothing() {
+        let killed = |test: &str| Outcome::Killed {
+            test: test.to_string(),
+        };
+        let survived = Outcome::Survived { tests_run: 1 };
+        let no_time = Outcome::NotRun { reason: "no time" };
+        assert!(is_disturbed(&killed("a"), &survived));
+        assert!(is_disturbed(&killed("a"), &killed("b")));
+        assert!(!is_disturbed(&killed("a"), &killed("a")));
+        assert!(!is_disturbed(&killed("a"), &Outcome::TimedOut));
+        assert!(!is_disturbed(&killed("a"), &no_time));
+        assert!(!is_disturbed(&Outcome::TimedOut, &survived));
     }
 
     #[test]
     fn the_note_names_the_tests_and_says_when_one_worker_went_on() {
         let mut disturbed = Disturbed::default();
         assert!(disturbed.notes().is_empty());
-        disturbed.add(Some("a".to_string()));
+        disturbed.add("a".to_string());
         assert!(!disturbed.is_too_much());
         assert_eq!(
             disturbed.notes(),
@@ -188,7 +284,7 @@ mod tests {
             ]
         );
         for name in ["b", "c", "d", "d"] {
-            disturbed.add(Some(name.to_string()));
+            disturbed.add(name.to_string());
         }
         assert!(disturbed.is_too_much());
         disturbed.one_worker_after = true;
@@ -199,10 +295,6 @@ mod tests {
         );
         assert!(note.contains("a, b, c and 1 more. They seem to"), "{note}");
         assert!(note.ends_with("After that the audit went on with 1 worker."));
-        disturbed.tests.clear();
-        let note = disturbed.notes().concat();
-        assert!(note.starts_with("A test failed with 5 changes"), "{note}");
-        assert!(note.contains("which is what counts. It seems"), "{note}");
     }
 
     #[test]

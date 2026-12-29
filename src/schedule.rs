@@ -25,6 +25,7 @@ use crate::sandbox::{PutBackError, Sandbox};
 use crate::select::Selection;
 use crate::switches::LeftOut;
 pub use beside::Disturbed;
+use beside::{NO_GAIN, NO_START, SAMPLE, Share};
 use confirm::{Noticed, ToConfirm, confirm};
 use first_run::first_run;
 use lane::{Env, Lane};
@@ -387,12 +388,28 @@ async fn audit<'a, P: Fn(Progress)>(
             reruns_left: signals::MOST_RERUNS,
         })
         .collect();
-    let (lanes, one_worker_reason, fewer_workers_reason) =
-        more_lanes(env, lane, &seen, &tasks, first_run_took, copies).await?;
+    let of_all = (&tasks[..], Share::ALL);
+    let mut lanes = more_lanes(env, lane, &seen, of_all, first_run_took, copies).await?;
+    // Those with a session of their own come last, because each closes the shared one.
+    let (own, mut shared): (Vec<Task>, Vec<Task>) =
+        tasks.iter().partition(|task| task.while_loading);
+    if lanes.2 == Some(NO_GAIN) && shared.len() > SAMPLE {
+        let rest = shared.split_off(SAMPLE);
+        let ids: Vec<u32> = shared.iter().map(|task| task.id).collect();
+        test_all(env, lane, others, &seen, board, shared, None).await?;
+        let share = Share::of(ids.iter().map(|&id| board.outcome(id)));
+        let left: Vec<Task> = rest.iter().chain(&own).copied().collect();
+        let of_left = (&left[..], share);
+        match more_lanes(env, lane, &seen, of_left, first_run_took, copies).await {
+            // One worker can go on without another copy.
+            Err(Failure::ProjectChanged { .. }) => lanes.2 = Some(NO_START),
+            more => lanes = more?,
+        }
+        shared = rest;
+    }
+    let (lanes, one_worker_reason, fewer_workers_reason) = lanes;
     *others = lanes;
     let workers = others.len() + 1;
-    // Those with a session of their own come last, because each closes the shared one.
-    let (own, shared): (Vec<Task>, Vec<Task>) = tasks.iter().partition(|task| task.while_loading);
     // Each lane starts its waiting process in the background once its shared session is
     // ready, so that it has imported by the time the mutants that load come.
     let lanes_for_own = (others.len() + 1).min(own.len());

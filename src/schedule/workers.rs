@@ -1,7 +1,7 @@
 //! Tests mutants in several lanes at once. The outcomes are the same as with one lane: what load
 //! or another lane can change is done once more with nothing else running, see `beside.rs`.
 
-use super::beside::{self, Disturbed, Parts};
+use super::beside::{self, Costs, Disturbed, Parts, Share, is_disturbed};
 use super::confirm::Noticed;
 use super::first_run::{Measured, Seen, plain_job};
 use super::lane::{Env, Halt, Lane, Open, UnderLoad};
@@ -51,12 +51,12 @@ impl Task {
 
 /// Opens lanes next to `main`, as many as are worth it and fit. A lane that cannot be made
 /// is no error. The first reason is there when the tests do not allow more than one, the second
-/// tells why there are not more in any case.
+/// tells why there are not more in any case. `share` is what is known of the changes so far.
 pub async fn more_lanes<'a>(
     env: &'a Env<'a>,
     main: &mut Lane<'a>,
     seen: &Seen,
-    tasks: &[Task],
+    (tasks, share): (&[Task], Share),
     first_run: Duration,
     copies: &'a Copies,
 ) -> Result<(Vec<Lane<'a>>, Option<&'static str>, Option<&'static str>), Failure> {
@@ -74,7 +74,8 @@ pub async fn more_lanes<'a>(
         return Ok((Vec::new(), None, Some(beside::NO_START)));
     }
     let made = env.ctx.sandbox.made();
-    if !settings.workers_at_any_cost && !is_worth_it(count, main, seen, tasks, made) {
+    let is_worth_it = || costs(count, main, seen, tasks, made).are_less_with(count, share);
+    if !settings.workers_at_any_cost && !is_worth_it() {
         return Ok((Vec::new(), None, Some(beside::NO_GAIN)));
     }
     if first_run > settings.time_limit / 10 {
@@ -107,18 +108,22 @@ pub async fn more_lanes<'a>(
     Ok((lanes, why_not, Some(limit)))
 }
 
-/// Whether more lanes save more time than it takes to make them.
-fn is_worth_it(count: usize, main: &Lane<'_>, seen: &Seen, tasks: &[Task], made: Made) -> bool {
+/// What tells whether more lanes save more time than it takes to make them.
+fn costs(count: usize, main: &Lane<'_>, seen: &Seen, tasks: &[Task], made: Made) -> Costs {
     let all_tests = Duration::from_millis(seen.tests.iter().map(|m| m.test.millis).sum());
-    let (alone, once_more) = costs(tasks, &seen.tests, main.start_time());
+    let (alone, once_more) = times(tasks, &seen.tests, main.start_time());
     let others = u32::try_from(count - 1).unwrap_or(u32::MAX);
     // The copies are made one after the other, the rest is done side by side.
     let making = made.took * others + main.start_time() + all_tests;
-    beside::is_worth_it(count, alone, once_more, making)
+    Costs {
+        alone,
+        once_more,
+        making,
+    }
 }
 
 /// What all these take with one worker, and what one test of each takes once more.
-fn costs(tasks: &[Task], tests: &[Measured], start: Duration) -> (Duration, Duration) {
+fn times(tasks: &[Task], tests: &[Measured], start: Duration) -> (Duration, Duration) {
     let (mut alone, mut once_more) = (Duration::ZERO, Duration::ZERO);
     for task in tasks {
         let reach = |m: &&Measured| task.while_loading || m.reached.contains(&task.id);
@@ -370,13 +375,15 @@ async fn test_caught<P: Fn(Progress)>(
         if !is_alone_enough {
             board.change_disturbed(Disturbed::add_in_order);
         }
-    // Without time nobody knows.
-    } else if !matches!(now, Outcome::TimedOut | Outcome::NotRun { .. }) {
+    } else if is_disturbed(&beside.outcome, &now) {
         let test = match beside.outcome {
             Outcome::Killed { test } => Some(test),
             _ => beside.failed_early,
         };
-        board.change_disturbed(|disturbed| disturbed.add(test));
+        // One that only did not come to the mutant has not failed.
+        if let Some(test) = test {
+            board.change_disturbed(|disturbed| disturbed.add(test));
+        }
     }
     Ok(())
 }
@@ -539,10 +546,10 @@ mod tests {
         let millis = Duration::from_millis;
         let start = millis(1000);
         assert_eq!(
-            costs(&[task(false), task(false)], &tests, start),
+            times(&[task(false), task(false)], &tests, start),
             (2 * (millis(400) + PER_JOB), 2 * (millis(200) + PER_JOB))
         );
-        let (alone, once_more) = costs(&[task(true)], &tests, start);
+        let (alone, once_more) = times(&[task(true)], &tests, start);
         assert_eq!(alone, start + millis(9400) + PER_JOB);
         assert_eq!(once_more, start + millis(9400) / 3 + PER_JOB);
     }

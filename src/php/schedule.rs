@@ -56,7 +56,7 @@ use crate::php::runner::Runner;
 use crate::process::Signal;
 use crate::project::Project;
 use crate::sandbox::Sandbox;
-use crate::schedule::beside::{self, Disturbed, Parts, is_worth_it};
+use crate::schedule::beside::{self, Costs, Disturbed, Parts, SAMPLE, Share};
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::queue::{Task, both, drain};
 use crate::schedule::together::{
@@ -238,14 +238,29 @@ async fn audit<'a, P: Fn(Progress)>(
     let tests_used = known.count();
     let round = Round::new(work, known, tally);
     let reached = round.known.reached();
-    let tasks: Vec<Task> = written
+    let mut tasks: Vec<Task> = written
         .intersection(&reached)
         .map(|&id| Task::new(id))
         .collect();
-    let (one_worker_reason, fewer_workers_reason) =
-        more_lanes(&round, &mut lanes, &seen, &tasks, (&before, took), more).await?;
+    let (of_all, first) = ((&tasks[..], Share::ALL), (&before, took));
+    let mut why = more_lanes(&round, &mut lanes, &seen, of_all, first, more).await?;
+    let mut checked = true;
+    if why.1 == Some(beside::NO_GAIN) && tasks.len() > SAMPLE {
+        let rest = tasks.split_off(SAMPLE);
+        let ids: Vec<u32> = tasks.iter().map(|task| task.id).collect();
+        checked = round.test_all(&mut lanes, tasks).await?;
+        let share = Share::of(ids.iter().map(|&id| tally.lock().unwrap().get(id).cloned()));
+        let of_left = (&rest[..], share);
+        match more_lanes(&round, &mut lanes, &seen, of_left, first, more).await {
+            // One worker can go on without another copy.
+            Err(Failure::ProjectChanged { .. }) => why.1 = Some(beside::NO_START),
+            more => why = more?,
+        }
+        tasks = rest;
+    }
+    let (one_worker_reason, fewer_workers_reason) = why;
     let workers = lanes.len();
-    let mut checked = round.test_all(&mut lanes, tasks).await?;
+    checked &= round.test_all(&mut lanes, tasks).await?;
     lanes.truncate(1);
     let disturbed = std::mem::take(&mut *round.disturbed.lock().unwrap());
     seen.unreliable
@@ -358,12 +373,12 @@ impl<P: Fn(Progress)> Tally<P> {
 
 /// Adds lanes next to the first one, as many as are worth it and fit. One that cannot be made is
 /// no error. The first reason is there when the tests do not allow more than one, the second tells
-/// why there are not more in any case.
+/// why there are not more in any case. `share` is what is known of the mutants so far.
 async fn more_lanes<'a, P: Fn(Progress)>(
     round: &Round<'a, P>,
     lanes: &mut Vec<Lane<'a>>,
     seen: &Seen,
-    tasks: &[Task],
+    (tasks, share): (&[Task], Share),
     (before, first_run): (&Machine, Duration),
     more: &'a OnceLock<Vec<Sandbox>>,
 ) -> Result<(Option<&'static str>, Option<&'static str>), Failure> {
@@ -393,8 +408,12 @@ async fn more_lanes<'a, P: Fn(Progress)>(
         let once_more = Duration::from_millis(tasks.iter().map(once_more).sum());
         // The copies are made one after the other, the rest is done side by side.
         let others = u32::try_from(count - 1).unwrap_or(u32::MAX);
-        let making = ctx.sandbox.made().took * others + first_run;
-        if !is_worth_it(count, alone, once_more, making) {
+        let costs = Costs {
+            alone,
+            once_more,
+            making: ctx.sandbox.made().took * others + first_run,
+        };
+        if !costs.are_less_with(count, share) {
             return Ok((None, Some(beside::NO_GAIN)));
         }
     }

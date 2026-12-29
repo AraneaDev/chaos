@@ -2500,7 +2500,7 @@ async fn as_many_workers_as_asked_are_used_only_when_they_save_time() {
     assert_eq!((results.workers, results.one_worker_reason), (1, None));
     assert_eq!(
         results.fewer_workers_reason,
-        Some("more would not save time")
+        Some("more were not expected to save time")
     );
     assert!(audit.all_are("killed"), "{:#?}", audit.words());
 
@@ -2520,6 +2520,42 @@ async fn as_many_workers_as_asked_are_used_only_when_they_save_time() {
     let audit = slow.audit_as("price.py", weighed()).await;
     assert_eq!(audit.results().workers, 4, "{:?}", audit.results());
     assert!(audit.all_are("survived"), "{:#?}", audit.words());
+}
+
+/// With one slow test for each change nothing is won when they are caught, since that test runs once
+/// more alone. That they survive shows only after the first ones.
+#[tokio::test]
+async fn more_workers_are_used_after_all_when_changes_survive() {
+    let functions = (0..30).map(|n| format!("def f{n}(a, b):\n    return a + b\n"));
+    let functions: Vec<String> = functions.collect();
+    let audited = async |check: &str| {
+        let tests = format!(
+            "import time\nimport price\n\n\ndef test_all():\n    \
+             seen = [getattr(price, f'f{{n}}')(3, 2) for n in range(30)]\n    \
+             time.sleep(0.5)\n    {check}\n"
+        );
+        let run = Run {
+            workers: Some(4),
+            weighs: true,
+            ..Run::default()
+        };
+        Sample::with(&functions.join("\n\n"), &tests)
+            .audit_as("price.py", run)
+            .await
+    };
+    let audit = audited("assert seen").await;
+    let results = audit.results();
+    assert_eq!(results.workers, 4, "{results:?}");
+    assert!(audit.all_are("survived"), "{:#?}", audit.words());
+
+    let audit = audited("assert seen == [5] * 30").await;
+    let results = audit.results();
+    assert_eq!(results.workers, 1, "{results:?}");
+    assert_eq!(
+        results.fewer_workers_reason,
+        Some("more were not expected to save time")
+    );
+    assert!(audit.all_are("killed"), "{:#?}", audit.words());
 }
 
 /// What is caught beside others has no outcome yet, and tests that never end alone take the time

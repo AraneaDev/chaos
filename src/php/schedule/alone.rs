@@ -4,6 +4,7 @@ use super::known::{Said, Tests};
 use super::lane::Lane;
 use super::{Round, Run, Task, Tested, Without, noticed};
 use crate::mutant::Outcome;
+use crate::schedule::beside::is_disturbed;
 use crate::schedule::bounds::Halt;
 use crate::schedule::{Failure, Progress, reason};
 use std::sync::Mutex;
@@ -119,21 +120,17 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             }
             let outcome = self.outcome_alone(lane, &task).await?;
             // One that needs the tests before it notices the mutant again, and one that fails
-            // alone in any case is not disturbed either. Without time nobody knows.
+            // alone in any case is not disturbed either.
             let fails_anyway = |by| {
                 let alone = self.alone.lock().unwrap();
                 matches!(alone.get(by), Some(Without::Fail))
             };
-            let is_disturbed = match (&kill, &outcome) {
-                (_, Outcome::TimedOut | Outcome::NotRun { .. }) => false,
-                (Some((before, by, _)), now) => before != now && !fails_anyway(by),
-                (None, now) => {
-                    name.is_some()
-                        && matches!(now, Outcome::Survived { .. } | Outcome::Killed { .. })
-                }
+            let is_disturbed = match &kill {
+                Some((before, by, _)) => is_disturbed(before, &outcome) && !fails_anyway(by),
+                None => matches!(outcome, Outcome::Survived { .. } | Outcome::Killed { .. }),
             };
             let mut disturbed = self.disturbed.lock().unwrap();
-            if is_disturbed {
+            if let Some(name) = name.filter(|_| is_disturbed) {
                 disturbed.add(name);
             } else if kill.is_some_and(|(before, ..)| before == outcome) {
                 disturbed.add_in_order();

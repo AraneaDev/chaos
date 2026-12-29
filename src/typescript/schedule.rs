@@ -23,7 +23,7 @@ use crate::mutant::{Mutant, Outcome};
 use crate::process::Signal;
 use crate::project::Project;
 use crate::sandbox::Sandbox;
-use crate::schedule::beside::{self, Disturbed, Parts, is_worth_it};
+use crate::schedule::beside::{self, Costs, Disturbed, Parts, SAMPLE, Share};
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::signals::MOST_RERUNS;
 use crate::schedule::together::{
@@ -260,15 +260,7 @@ async fn audit<'a, P: Fn(Progress)>(
             }),
         );
     }
-    let fewer = fewer_lanes(work, lanes, &before, &known, &tasks).await;
-    if lanes.len() > 1
-        && let Some(why_not) = side_by_side(work, lanes, &tasks).await?
-    {
-        close_all(&mut lanes[1..]).await;
-        lanes.truncate(1);
-        one_worker_reason = Some(why_not);
-    }
-    let workers = lanes.len();
+    let mut fewer = fewer_lanes(work, lanes, &before, tasks.len()).await;
     let round = Round {
         work,
         known,
@@ -280,11 +272,36 @@ async fn audit<'a, P: Fn(Progress)>(
         kept_free: Mutex::default(),
     };
     // Those with a session of their own come last, because each closes the one that is open.
-    let (own, shared): (Vec<Task>, Vec<Task>) =
-        (tasks.into_iter()).partition(|t| t.plan.from_start);
-    let checked = round
-        .test_all(lanes, shared.into_iter().chain(own).collect())
-        .await?;
+    tasks.sort_by_key(|task| task.plan.from_start);
+    let mut checked = true;
+    let count = lanes.len();
+    let is_worth_it = |tasks: &[Task], share, making| {
+        let costs = costs(&round.known, tasks, making);
+        ctx.settings.workers_at_any_cost || costs.are_less_with(count, share)
+    };
+    // The sessions of the other lanes are open already.
+    if count > 1 && !is_worth_it(&tasks, Share::ALL, Duration::ZERO) {
+        // A setup of theirs could hold on to something that this lane needs.
+        close_all(&mut lanes[1..]).await;
+        let rest = tasks.split_off(SAMPLE.min(tasks.len()));
+        let ids: Vec<u32> = tasks.iter().map(|task| task.id).collect();
+        checked = round.test_all(&mut lanes[..1], tasks).await?;
+        let share = Share::of(ids.iter().map(|&id| tally.lock().unwrap().get(id).cloned()));
+        if !is_worth_it(&rest, share, work.first_took()) {
+            lanes.truncate(1);
+            fewer = Some(beside::NO_GAIN);
+        }
+        tasks = rest;
+    }
+    if lanes.len() > 1
+        && let Some(why_not) = side_by_side(work, lanes, &tasks).await?
+    {
+        close_all(&mut lanes[1..]).await;
+        lanes.truncate(1);
+        one_worker_reason = Some(why_not);
+    }
+    let workers = lanes.len();
+    checked &= round.test_all(lanes, tasks).await?;
     notes.extend(stopped_later_note(&work.stops.lock().unwrap()));
     let usable = seen.first.tests.iter().filter(|t| t.state == State::Passed);
     Ok(finish(Results {
@@ -349,38 +366,36 @@ async fn more_lanes<'a>(
     })
 }
 
-/// Leaves as many lanes as there is memory for, now that it is known what each needs.
-/// That is one when more do not save time. With the reason when there were more before.
+/// Leaves as many lanes as there is memory for, now that it is known what each needs. With the reason
+/// when there were more before.
 async fn fewer_lanes(
     work: &Work<'_>,
     lanes: &mut Vec<Lane<'_>>,
     before: &Machine,
-    known: &Known<'_>,
-    tasks: &[Task],
+    mutants: usize,
 ) -> Option<&'static str> {
     // With a global setup the next session starts while the one before it still runs.
     let sessions = if work.first().global_setup { 2 } else { 1 };
     let each = lanes[0].memory() * sessions + work.bounds.watch.peak();
-    let settings = work.ctx.settings;
-    let fitting = worker_count(before, each, settings);
-    let count = fitting.min(tasks.len().max(1));
-    let whole = tasks.iter().map(|task| known.cost(&task.plan.whole)).sum();
-    let once_more = tasks.iter().map(|task| known.usual_cost(&task.plan.whole));
-    let count = count.min(lanes.len());
-    let is_worth_it =
-        settings.workers_at_any_cost || is_worth_it(count, whole, once_more.sum(), Duration::ZERO);
-    let (count, reason) = match is_worth_it {
-        true => (count, beside::limit_of(fitting, tasks.len())),
-        // One that is the only one that fits has nothing to weigh.
-        false if count < 2 => (1, beside::limit_of(fitting, tasks.len())),
-        false => (1, beside::NO_GAIN),
-    };
+    let fitting = worker_count(before, each, work.ctx.settings);
+    let count = fitting.min(mutants.max(1));
     if count >= lanes.len() {
         return None;
     }
     close_all(&mut lanes[count..]).await;
     lanes.truncate(count);
-    Some(reason)
+    Some(beside::limit_of(fitting, mutants))
+}
+
+/// What tells whether more lanes save time.
+fn costs(known: &Known<'_>, tasks: &[Task], making: Duration) -> Costs {
+    let whole = tasks.iter().map(|task| known.cost(&task.plan.whole));
+    let once_more = tasks.iter().map(|task| known.usual_cost(&task.plan.whole));
+    Costs {
+        alone: whole.sum(),
+        once_more: once_more.sum(),
+        making,
+    }
 }
 
 /// How the tests do in one lane without a mutant, while others may run them too.

@@ -2193,7 +2193,7 @@ async fn as_many_workers_as_asked_are_used_only_when_they_save_time() {
     assert_eq!((results.workers, results.one_worker_reason), (1, None));
     assert_eq!(
         results.fewer_workers_reason,
-        Some("more would not save time")
+        Some("more were not expected to save time")
     );
     // Only one of these is there at a time.
     drop(world);
@@ -2212,6 +2212,28 @@ async fn as_many_workers_as_asked_are_used_only_when_they_save_time() {
     world.settings.workers_at_any_cost = false;
     let results = world.audit().await;
     assert_eq!(results.workers, 3, "{:?}", results.fewer_workers_reason);
+}
+
+/// That they survive shows only after the first ones.
+#[tokio::test]
+async fn more_workers_are_used_after_all_when_changes_survive() {
+    let functions = (0..30).map(|n| {
+        format!("    public static function f{n}(int $a, int $b): int {{ return $a + $b; }}\n")
+    });
+    let functions: String = functions.collect();
+    let price = format!("<?php\nnamespace App;\nfinal class Price\n{{\n{functions}}}\n");
+    let body = "public function testAll(): void {
+        $seen = array_map(fn ($n) => Price::{\"f$n\"}(3, 2), range(0, 29));
+        usleep(500000);
+        self::assertCount(30, $seen);
+    }";
+    let mut world = World::with(body, &[("src/Price.php", &price)]).await;
+    world.settings.workers = Some(3);
+    world.settings.workers_at_any_cost = false;
+    let results = world.audit().await;
+    assert_eq!(results.workers, 3, "{:?}", results.fewer_workers_reason);
+    let letters: BTreeSet<char> = results.outcomes.values().map(letter).collect();
+    assert_eq!(letters, BTreeSet::from(['S']), "{results:#?}");
 }
 
 #[tokio::test]

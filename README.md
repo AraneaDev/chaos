@@ -401,7 +401,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `strings` | Change string literals | `false` |
 | `mutations_off` | Kinds of change to skip, such as `"number"` or `"call"` | none |
 | `time_limit` | Seconds for the whole audit, 1 to 86400 | 900 |
-| `workers` | At most how many mutants are tested at once, and for Rust at most how many tests of one mutant. Chaos uses fewer when free memory or cores do not allow it, or when more would not save time, and the report says why | chosen from free memory, cores and what the tests cost |
+| `workers` | At most how many mutants are tested at once, and for Rust at most how many tests of one mutant. Chaos uses fewer when free memory or cores do not allow it, or when it expects that more would not save time. The report of the audit says why | chosen from free memory, cores and what the tests cost |
 | `memory_limit` | Megabytes that all workers together may use, which limits how many run at once | none |
 | `max_survivors` | How many places with survivors are shown | 20 |
 | `runner` | The test runner: `"pytest"`, `"phpunit"`, or `"vitest"` or `"jest"` for TypeScript and JavaScript. A name of another language is ignored | found in the project |
