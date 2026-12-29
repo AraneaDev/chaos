@@ -165,6 +165,54 @@ async fn no_time_for_doc_tests() {
     assert_eq!(world.notes, [note]);
 }
 
+/// The time is up while a test hangs, after another change has survived.
+async fn time_up(code: &str) -> (World, Audited) {
+    let tests = "
+    #[test] fn quiet() { add(1, 2); }
+    #[test] fn slow() {
+        let wait = |seconds| std::thread::sleep(std::time::Duration::from_secs(seconds));
+        wait(if times(4, 2) == 8 { 8 } else { 300 });
+    }";
+    let mut world = World::with(&format!("{code}\n{TIMES}"), tests).await;
+    world.settings.time_limit = Duration::from_secs(30);
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    let late = audit.of(DIVIDED);
+    assert!(matches!(late, Outcome::NotRun { .. }), "{late:?}");
+    assert!(audit.results.partial);
+    (world, audit)
+}
+
+#[tokio::test]
+async fn without_doc_tests_a_survivor_stays_one() {
+    let (world, audit) = time_up(&shown(
+        "Adds.\n```text\n5 + 2\n```\n```ignore\nadd(5, 2)\n```",
+        ADD,
+    ))
+    .await;
+    audit.has_survived(MINUS);
+    assert!(world.notes.is_empty(), "{:?}", world.notes);
+}
+
+#[tokio::test]
+async fn no_time_to_look_for_doc_tests() {
+    let (world, audit) = time_up(&shown("```\nassert_eq!(a::add(5, 2), 7);\n```", ADD)).await;
+    let why = "there was no time to find out whether a doc test can notice it";
+    audit.is_not_measured(MINUS, why);
+    let note = "1 change was not tried with doc tests: there was no time to find out whether \
+                there are any.";
+    assert_eq!(world.notes, [note]);
+}
+
+/// Such as one of a macro. The text of the source does not show it, so rustdoc is asked.
+#[tokio::test]
+async fn a_doc_test_that_only_rustdoc_sees() {
+    let example = "#[doc = \"```\\nassert_eq!(a::add(5, 2), 7);\\n```\"]";
+    let (world, audit) = time_up(&format!("{example}\n{ADD}")).await;
+    audit.is_not_measured(MINUS, "there was no time to run every test");
+    let note = "1 change was not tried with all doc tests: there was not enough time.";
+    assert_eq!(world.notes, [note]);
+}
+
 #[tokio::test]
 async fn deny_warnings_in_the_crate() {
     let example = shown("```\nassert_eq!(a::add(5, 2), 7);\n```", ADD);

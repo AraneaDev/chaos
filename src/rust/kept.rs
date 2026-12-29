@@ -98,6 +98,11 @@ fn is_fixed(of: &[TokenTree]) -> bool {
 
 /// The first source file in these folders that can leave something behind. Blocking.
 pub fn first_that_keeps(folders: &[PathBuf]) -> Option<PathBuf> {
+    first_with(folders, text_keeps)
+}
+
+/// The first source file in these folders with such a text. Blocking.
+pub fn first_with(folders: &[PathBuf], is_it: impl Fn(&str) -> bool) -> Option<PathBuf> {
     let mut done = BTreeSet::new();
     let mut left: Vec<PathBuf> = folders.iter().rev().cloned().collect();
     while let Some(path) = left.pop() {
@@ -118,7 +123,7 @@ pub fn first_that_keeps(folders: &[PathBuf]) -> Option<PathBuf> {
             left.append(&mut inside);
         } else if kind.is_file()
             && path.extension().is_some_and(|it| it == "rs")
-            && std::fs::read_to_string(&path).is_ok_and(|text| text_keeps(&text))
+            && std::fs::read_to_string(&path).is_ok_and(|text| is_it(&text))
         {
             return Some(path);
         }

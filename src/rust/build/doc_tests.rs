@@ -119,6 +119,42 @@ pub async fn doc_tests(
     Ok(found)
 }
 
+/// Whether there are doc tests that run. This builds them too, so it is only cheap when there are
+/// few.
+pub async fn has_doc_tests(ctx: &BuildContext<'_>, end: Instant) -> Result<bool, BuildError> {
+    let folder = ctx.folder.for_doc_tests().map_err(cannot_prepare)?;
+    let mut cargo = new_cargo(ctx, ctx.folder.path().to_path_buf(), end)?;
+    for package in packages(ctx) {
+        let mut keep = Keep::new(ctx, &mut cargo, &folder, package)?;
+        let (said, _) = keep.compile(&[]).await?;
+        let does_run = |line: &Line| line.how != How::OnlyCompiles;
+        if !said.outside.is_empty() || said.lines.iter().any(does_run) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a source seems to have an example that runs as a doc test. Not sure in either case: a
+/// macro can make one, and this can be in a string.
+pub fn shows_example(source: &str) -> bool {
+    let mut is_open = false;
+    for line in source.lines() {
+        let line = line.trim_start_matches(['/', '!', '*', ' ', '\t']);
+        let Some(tags) = line.strip_prefix("```") else {
+            continue;
+        };
+        is_open = !is_open;
+        let mut tags = tags.split([',', ' ']).map(str::trim);
+        let does_run =
+            |tag: &str| matches!(tag, "" | "rust" | "should_panic") || tag.starts_with("edition");
+        if is_open && tags.all(does_run) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Runs these doc tests as cargo does, on the unchanged file, and gives those that do not pass there
 /// either.
 pub async fn fail_without_changes(
@@ -628,6 +664,24 @@ mod tests {
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_source_with_an_example() {
+        for shown in [
+            "/// Adds.\n///\n/// ```\n/// add(1);\n/// ```\nfn add() {}",
+            "/**\n * ```rust,should_panic\n * add(1);\n * ```\n */",
+            "//! ```text\n//! 1\n//! ```\n//! ```edition2021\n//! a();\n//! ```",
+        ] {
+            assert!(shows_example(shown), "{shown}");
+        }
+        for not in [
+            "/// Adds.\nfn add() {}",
+            "/// ```text\n/// 1\n/// ```",
+            "/// ```ignore\n/// 1\n/// ```\n/// ```rust,no_run\n/// 1\n/// ```",
+        ] {
+            assert!(!shows_example(not), "{not}");
+        }
     }
 
     #[test]

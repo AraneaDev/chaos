@@ -54,7 +54,7 @@ use crate::project::Project;
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::{Failure, OfRust, Progress, Results, Tally, reason, stopped_later_note};
-use doc_tests::try_doc_tests;
+use doc_tests::{look_for_doc_tests, try_doc_tests};
 use first_run::{LeftOut, Seen, first_run, list};
 use judge::Judge;
 use lane::Lane;
@@ -371,13 +371,14 @@ async fn audit<'a, P: Fn(Progress)>(
     }
     let ids: Vec<u32> = open.intersection(&reached).copied().collect();
     let has_statics = built.instrumented.has_statics;
+    let there = look_for_doc_tests(work).await?;
     let (round, left, why) = judge(work, &seen, tally, &mut lanes, ids, has_statics).await?;
     if let Some(why) = why {
         one_lane = Some(why);
         workers = 1;
     }
     say_less(work, &seen, &round);
-    let doc_tests = try_doc_tests(work, &built.instrumented, tally, workers).await?;
+    let doc_tests = try_doc_tests(work, &built.instrumented, tally, workers, there).await?;
     tally.lock().unwrap().settle_all();
     rust.changes = began.elapsed();
     rust.doc_tests = doc_tests.run;

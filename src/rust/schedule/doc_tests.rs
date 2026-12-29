@@ -15,8 +15,10 @@ use super::first_run::{LeftOut, Pass, Seen, Test, known, run_all};
 use super::lane::{Lane, Said};
 use super::{NOT_ALL_RAN, Work, judge, say_less};
 use crate::mutant::Outcome;
-use crate::rust::build::{BuildError, doc_tests, fail_without_changes, run_without_changes};
+use crate::rust::build::{BuildError, doc_tests, fail_without_changes, has_doc_tests};
+use crate::rust::build::{run_without_changes, shows_example};
 use crate::rust::instrument::Instrumented;
+use crate::rust::kept::first_with;
 use crate::rust::session::End;
 use crate::sandbox::CopyStates;
 use crate::schedule::bounds::Halt;
@@ -29,6 +31,7 @@ use std::time::Instant;
 const SEES_SWITCHES: &str =
     "a doc test can notice it, and does not work with the changes of Chaos in the file";
 const IN_A_CONSTANT: &str = "a doc test can use its function in a constant";
+const NOT_KNOWN: &str = "there was no time to find out whether a doc test can notice it";
 const NOT_BUILT: &str = "the doc tests could not be built, and one of them can notice it";
 
 /// What the report needs of them.
@@ -44,6 +47,39 @@ pub struct DocTestsRun {
     pub is_partial: bool,
 }
 
+/// Whether the package has doc tests that run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Known {
+    Some,
+    None,
+    /// Or not looked at, because it seems to have them.
+    Unknown,
+}
+
+/// Looks for doc tests before the changes are judged, because there can be no time for that later.
+/// When the sources show examples, that would take as long as building them, and is left out.
+pub async fn look_for_doc_tests(work: &Work<'_>) -> Result<Known, Failure> {
+    let workspace = work.ctx.workspace;
+    if !workspace.chosen.iter().any(|target| target.doctest) {
+        return Ok(Known::None);
+    }
+    let folders = vec![workspace.folder.clone()];
+    let shown = tokio::task::spawn_blocking(move || first_with(&folders, shows_example)).await;
+    if !matches!(shown, Ok(None)) {
+        return Ok(Known::Unknown);
+    }
+    work.copy(CopyStates::put_back_loaded).await?;
+    let end = Instant::now() + work.bounds.left() / 10;
+    let found = has_doc_tests(&work.build_context(), end).await;
+    // As in `try_doc_tests`.
+    work.note_loaded().await?;
+    Ok(match unless_stopped(found)? {
+        Ok(true) => Known::Some,
+        Ok(false) => Known::None,
+        Err(_) => Known::Unknown,
+    })
+}
+
 /// By package and name, as the build knows them.
 type Names = BTreeSet<(String, String)>;
 
@@ -52,6 +88,7 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
     built: &Instrumented,
     tally: &Mutex<Tally<P>>,
     workers: usize,
+    there: Known,
 ) -> Result<DocTestsRun, Failure> {
     let mut done = DocTestsRun::default();
     let is_open = |id: &u32| {
@@ -65,12 +102,11 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
     let open: BTreeSet<u32> = all
         .filter(|id| built.switched.binary_search(id).is_ok())
         .collect();
-    let chosen = &work.ctx.workspace.chosen;
-    if open.is_empty() || !chosen.iter().any(|target| target.doctest) {
+    if open.is_empty() || there == Known::None {
         return Ok(done);
     }
     if work.bounds.left().is_zero() {
-        done.no_time(not_measured(tally, &open, NOT_ALL_RAN));
+        done.too_late(tally, &open, there);
         return Ok(done);
     }
 
@@ -82,7 +118,7 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
     let made = match unless_stopped(made)? {
         Ok(made) => made,
         Err(BuildError::TooSlow) => {
-            done.no_time(not_measured(tally, &open, NOT_ALL_RAN));
+            done.too_late(tally, &open, there);
             return Ok(done);
         }
         Err(BuildError::NoMemory) => {
@@ -250,6 +286,27 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
 }
 
 impl DocTestsRun {
+    /// None of them has run.
+    fn too_late<P: Fn(Progress)>(
+        &mut self,
+        tally: &Mutex<Tally<P>>,
+        open: &BTreeSet<u32>,
+        there: Known,
+    ) {
+        if there == Known::Some {
+            return self.no_time(not_measured(tally, open, NOT_ALL_RAN));
+        }
+        let those = match not_measured(tally, open, NOT_KNOWN) {
+            0 => return,
+            1 => "1 change was".to_string(),
+            count => format!("{count} changes were"),
+        };
+        self.is_partial = true;
+        self.notes.push(format!(
+            "{those} not tried with doc tests: there was no time to find out whether there are any."
+        ));
+    }
+
     /// `count` changes would have survived or were not reached.
     fn no_time(&mut self, count: usize) {
         self.is_partial = true;
