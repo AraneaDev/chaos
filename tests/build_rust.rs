@@ -256,6 +256,35 @@ fn a_runner_of_every_form_works() {
     }
 }
 
+/// Cargo 1.100 refuses a file that it comes across twice in one place.
+#[test]
+fn a_config_above_can_include_the_one_above_it() {
+    let repo = Repo::new(&[]);
+    repo.write("in/repo/Cargo.toml", &manifest("a", ""));
+    let source = "pub fn two() -> i32 { 1 + 1 }\n#[test]\nfn is_two() {\n    \
+                  assert_eq!(two(), 2);\n    assert_eq!(env!(\"BOTH\"), \"near\");\n    \
+                  assert_eq!(env!(\"FAR\"), \"far\");\n}\n";
+    repo.write("in/repo/src/lib.rs", source);
+    let far = "[env]\nBOTH = \"far\"\nFAR = \"far\"\n";
+    repo.write(".cargo/config.toml", far);
+    let near = "include = [\"../../.cargo/config.toml\"]\n[env]\nBOTH = \"near\"\n";
+    repo.write("in/.cargo/config.toml", near);
+    let settings = format!("allowed_folders = [\"{}\"]\n", repo.base.display());
+    repo.write("cfg/chaos/config.toml", &settings);
+    let cache = tempfile::tempdir_in("/tmp").unwrap();
+    let mut chaos = cargo_bin_cmd!("chaos");
+    chaos
+        .args(["audit", "src/lib.rs"])
+        .current_dir(repo.base.join("in/repo"))
+        .env("XDG_CONFIG_HOME", repo.base.join("cfg"))
+        .env("XDG_CACHE_HOME", cache.path());
+    let output = chaos.output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("score 100"), "{said}");
+}
+
 #[test]
 fn a_rustc_workspace_wrapper_of_the_project_is_refused() {
     let repo = Repo::package(&[("src/lib.rs", TWO)]);

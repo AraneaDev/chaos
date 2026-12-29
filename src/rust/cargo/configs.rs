@@ -244,6 +244,23 @@ pub(super) fn configs_above_cache(project: &Project, source: &Source) -> Vec<Pat
     above.filter(|file| !own.contains(&real(file))).collect()
 }
 
+/// Leaves out what cargo reads already with the file before it, the nearest first: cargo 1.100
+/// refuses a file that is read twice. One that a file further on includes stays, and so does one with
+/// another file in between, since the order would change without them. Cargo then says what is wrong.
+pub(crate) fn without_included(above: &[PathBuf]) -> Vec<PathBuf> {
+    let mut kept: Vec<PathBuf> = vec![];
+    for file in above {
+        let is_read = kept.last().is_some_and(|before| {
+            let read = Configs::of(vec![before.clone()]);
+            read.files().any(|other| real(other) == real(file))
+        });
+        if !is_read {
+            kept.push(file.clone());
+        }
+    }
+    kept
+}
+
 /// See `Workspace::configs_above`. Those that cargo also finds from the copy are left out.
 pub(super) fn configs_above(project: &Project, source: &Source) -> Vec<PathBuf> {
     let cargo_home = source.home.of_cargo();

@@ -992,6 +992,33 @@ fn cargo_tells_the_folder_of_the_build() {
 }
 
 #[test]
+fn of_two_configs_above_only_the_one_right_before_makes_another_one_needless() {
+    let folder = tempfile::tempdir().unwrap();
+    let write = |name: &str, includes: &[&str]| {
+        let file = folder.path().join(name);
+        fs::write(&file, format!("include = {includes:?}\n")).unwrap();
+        file
+    };
+    // The nearest first.
+    let (a, b) = (
+        write("a.toml", &["more.toml"]),
+        write("b.toml", &["./c.toml"]),
+    );
+    write("more.toml", &["b.toml"]);
+    let c = write("c.toml", &[]);
+    let all = |files: &[&PathBuf]| -> Vec<PathBuf> { files.iter().copied().cloned().collect() };
+    let left = |files: &[&PathBuf]| without_included(&all(files));
+    assert_eq!(left(&[&a, &b, &c]), all(&[&a]));
+    let d = write("d.toml", &["a.toml"]);
+    assert_eq!(left(&[&a, &d, &c]), all(&[&a, &d]));
+    // `d` would lose to `c` when only `a` brings that.
+    let d = write("d.toml", &[]);
+    assert_eq!(left(&[&a, &d, &c]), all(&[&a, &d, &c]));
+    // `c` would lose to `b` when only that one brings it.
+    assert_eq!(left(&[&c, &b]), all(&[&c, &b]));
+}
+
+#[test]
 fn an_included_config_is_named_without_dots() {
     let f = Fixture::new();
     let shared = "[build]\nrustc-workspace-wrapper = \"wrap\"\n";

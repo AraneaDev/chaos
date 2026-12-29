@@ -5,7 +5,8 @@ use super::errors::Diagnostic;
 use super::{BuildContext, BuildError};
 use crate::limits::{Slot, worker_count};
 use crate::process::{Started, private_folder};
-use crate::rust::cargo::{Configs, Features, Homes, Program, Target, TargetKind, config_in, real};
+use crate::rust::cargo::{Configs, Features, Homes, Program, Target, TargetKind};
+use crate::rust::cargo::{config_in, real, without_included};
 use crate::schedule::Failure;
 use crate::schedule::bounds::Halt;
 use crate::typescript::runner::without_dots;
@@ -739,7 +740,7 @@ pub fn target_of_build(workspace: &crate::rust::cargo::Workspace) -> Option<Stri
 /// those of the copy after them cargo 1.94 has the lists in there twice, such as a runner for
 /// `cfg(..)`. That is only for a file with the old name `config`, which cannot be included.
 fn configs_for_copy(ctx: &BuildContext<'_>) -> io::Result<Vec<PathBuf>> {
-    let above = &ctx.workspace.configs_above;
+    let above = without_included(&ctx.workspace.configs_above);
     if above.is_empty() {
         return Ok(vec![]);
     }

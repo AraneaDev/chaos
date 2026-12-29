@@ -31,7 +31,7 @@ use crate::config::Settings;
 use crate::project::{Project, SetupError, ask_in};
 use crate::sandbox::Rules;
 use crate::typescript::runner::without_dots;
-pub(crate) use configs::{Configs, config_in, programs_of_variables};
+pub(crate) use configs::{Configs, config_in, programs_of_variables, without_included};
 use configs::{configs_above, configs_above_cache, read_toml};
 use serde::Deserialize;
 use std::collections::BTreeSet;
