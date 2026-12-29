@@ -185,8 +185,11 @@ pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
             "no folder above it",
         ));
     };
-    let parent = open_plain_dir(libc::AT_FDCWD, parent)?;
-    remove_below(parent.as_raw_fd(), &c_string(name), Some(LOCK_FILE))
+    match open_plain_dir(libc::AT_FDCWD, parent) {
+        Ok(parent) => remove_below(parent.as_raw_fd(), &c_string(name), Some(LOCK_FILE)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Deletes one entry of an open folder, with everything in it when it is a folder.
@@ -611,4 +614,16 @@ pub(super) fn list(dir: &OwnedFd) -> io::Result<Vec<CString>> {
     // SAFETY: `stream` is open and not used again.
     unsafe { libc::closedir(stream) };
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_gone_already_counts_as_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        remove_tree(&tmp.path().join("gone")).unwrap();
+        remove_tree(&tmp.path().join("gone/too")).unwrap();
+    }
 }
