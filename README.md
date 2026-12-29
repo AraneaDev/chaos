@@ -601,7 +601,7 @@ What is left alone. A place where something would have changed is listed as skip
 - The visibility of functions and methods, because a declaration cannot hold a switch. Each `pub` is skipped and counted, also `pub(crate)`.
 - The inside of an `unsafe fn`, since all of it is marked unsafe. cargo-mutants skips those too. An `unsafe` block in another function does change.
 - Macros that Chaos does not know, since only the macro says what its arguments mean. It reads `vec!`, `format!`, `println!`, `write!`, `panic!`, `assert!`, `assert_eq!`, `matches!` and their relatives, and `anyhow!`, `bail!` and `ensure!`. In a `matches!` only the guard changes. `todo!`, `unimplemented!` and `unreachable!` with a text in them are not read. `macro_rules!` is left alone.
-- Calls on `log` and `tracing`, and macros such as `info!` and `debug_span!`, are left alone and not counted. A macro of your own with such a name is taken for one of theirs.
+- Calls on `log` and `tracing`, such as `log::logger().flush()`, and macros such as `info!` and `debug_span!`, are left alone and not counted. A macro of your own with such a name is taken for one of theirs. A module of your own with the name `log` or `tracing` does change, when the file has it as a `mod` or names it in a `use`. Without that, only names that the two crates do not have, such as `log::append`, are taken for yours.
 - Code behind `#[cfg(test)]` or `#[test]`, which is not counted either.
 
 A `const fn` does change. Chaos takes the `const` away in the copy, unless a constant uses that function. Then its changes are not measured.

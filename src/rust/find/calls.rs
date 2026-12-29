@@ -4,9 +4,6 @@
 use super::conditions::OPPOSITES;
 use super::*;
 
-/// Calls on a logger are never left out and nothing in them changes.
-const LOGGERS: [&str; 2] = ["log", "tracing"];
-
 /// Macros that do something, as a call does.
 const ACTS: [&str; 5] = ["bail", "ensure", "panic", "write", "writeln"];
 
@@ -234,44 +231,6 @@ fn is_temporary(mut it: &Expr) -> bool {
     }
 }
 
-/// `log::a()`, and everything behind it in `tracing::a().b(1)?.c`.
-pub(super) fn is_on_a_logger(mut it: &Expr) -> bool {
-    loop {
-        it = match without_brackets(it) {
-            Expr::MethodCall(node) => &node.receiver,
-            Expr::Field(node) => &node.base,
-            Expr::Await(node) => &node.base,
-            Expr::Try(node) => &node.expr,
-            Expr::Index(node) => &node.expr,
-            Expr::Call(node) => match without_brackets(&node.func) {
-                Expr::Path(path) => return is_of_a_logger(&path.path),
-                other => other,
-            },
-            _ => return false,
-        };
-    }
-}
-
-/// `log::a` and `tracing::b::c`.
-pub(super) fn is_of_a_logger(path: &Path) -> bool {
-    let names = &path.segments;
-    names.len() > 1 && LOGGERS.iter().any(|name| names[0].ident == name)
-}
-
-/// Whether all that this does is a call: also with `?` or `.await` behind it.
-fn is_only_a_call(mut it: &Expr) -> bool {
-    loop {
-        it = match it {
-            Expr::Paren(node) => &node.expr,
-            Expr::Try(node) => &node.expr,
-            Expr::Await(node) => &node.base,
-            Expr::Call(_) | Expr::MethodCall(_) => return !is_on_a_logger(it),
-            Expr::Macro(node) => return acts(&node.mac),
-            _ => return false,
-        };
-    }
-}
-
 fn acts(mac: &Macro) -> bool {
     ACTS.contains(&name_of(&mac.path).as_str())
 }
@@ -294,17 +253,32 @@ fn least_or_most(node: &ExprCall) -> Option<&'static str> {
 }
 
 impl Finder<'_> {
+    /// Whether all that this does is a call: also with `?` or `.await` behind it. One on a logger is
+    /// never left out.
+    fn is_only_a_call(&self, mut it: &Expr) -> bool {
+        loop {
+            it = match it {
+                Expr::Paren(node) => &node.expr,
+                Expr::Try(node) => &node.expr,
+                Expr::Await(node) => &node.base,
+                Expr::Call(_) | Expr::MethodCall(_) => return !self.loggers.has_made(it),
+                Expr::Macro(node) => return acts(&node.mac),
+                _ => return false,
+            };
+        }
+    }
+
     /// A statement that is a call or an assignment and nothing else goes away.
     pub(super) fn statement(&mut self, it: &Stmt) {
         let kind = match it {
-            Stmt::Expr(value, Some(_)) if is_only_a_call(value) => Mutator::Call,
+            Stmt::Expr(value, Some(_)) if self.is_only_a_call(value) => Mutator::Call,
             Stmt::Expr(Expr::Assign(_), Some(_)) => Mutator::Assignment,
             // `let _ = f();` is a call too.
             Stmt::Local(node)
                 if matches!(node.pat, Pat::Wild(_))
                     && !is_test(&node.attrs)
                     && (node.init.as_ref()).is_some_and(|init| {
-                        init.diverge.is_none() && is_only_a_call(&init.expr)
+                        init.diverge.is_none() && self.is_only_a_call(&init.expr)
                     }) =>
             {
                 Mutator::Call
@@ -363,7 +337,7 @@ impl Finder<'_> {
                 }
             }
             Expr::Assign(_) => self.nothing_instead(Mutator::Assignment, span_of(it)),
-            _ if is_only_a_call(it) => self.nothing_instead(Mutator::Call, span_of(it)),
+            _ if self.is_only_a_call(it) => self.nothing_instead(Mutator::Call, span_of(it)),
             _ => {}
         }
     }
@@ -565,10 +539,10 @@ mod tests {
             "warn!(a = b < 1, \"c\");",
             "tracing::info!(a = !b);",
             "log::logger().flush();",
-            "tracing::a(b + 1);",
-            "log::a().b(x + 1)?;",
-            "tracing::a(1).b(2 + 3).c;",
-            "log::a(1)?.b[2].c(3).await;",
+            "tracing::dispatcher::a(b + 1);",
+            "log::logger().b(x + 1)?;",
+            "tracing::Span::current().b(2 + 3).c;",
+            "log::set_logger(1)?.b[2].c(3).await;",
         ] {
             let file = format!("fn f() -> ! {{ {src} }}");
             assert_eq!(
@@ -576,6 +550,39 @@ mod tests {
                 [],
                 "{src}"
             );
+        }
+    }
+
+    /// Of the crates only what is in them, and nothing of a module with such a name.
+    #[test]
+    fn a_module_of_the_project_is_no_logger() {
+        let count = |file: &str| made_in(file, Call).len();
+        assert_eq!(count("fn f() { log::append(a); tracing::b::c(d); }"), 2);
+        assert_eq!(
+            count("fn f() { log::max_level(); tracing::field::debug(d); }"),
+            0
+        );
+        for names_it in [
+            "mod log;",
+            "mod log { fn a() {} }",
+            "use crate::log;",
+            "use super::{a, log};",
+            "use self::a::log::{self, b};",
+            "use a as log;",
+            "mod b { use crate::log; }",
+        ] {
+            let file = format!("{names_it} fn f() {{ log::set_logger(a); tracing::field::b(); }}");
+            assert_eq!(count(&file), 1, "{names_it}");
+        }
+        for other in [
+            "use log;",
+            "use ::log;",
+            "use log::{self, a};",
+            "use crate::log::a;",
+            "use log as a;",
+        ] {
+            let file = format!("{other} fn f() {{ log::set_logger(a); }}");
+            assert_eq!(count(&file), 0, "{other}");
         }
     }
 
@@ -927,9 +934,9 @@ mod tests {
     #[test]
     fn a_logger_in_a_comparison_is_left_alone() {
         for src in [
-            "x = log::a().trim() == b;",
-            "x = *log::a().trim();",
-            "x = &log::a(1).b;",
+            "x = log::logger().trim() == b;",
+            "x = *log::logger().trim();",
+            "x = &log::logger(1).b;",
         ] {
             let found = found_in(&format!("fn f() {{ {src} }}"), &FindOptions::default());
             assert!(

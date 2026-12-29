@@ -1,6 +1,7 @@
 //! Macros. For the parser what is in one is only tokens, so just the ones that are known here are
 //! read. The text that says how the rest is printed never changes.
 
+use super::loggers::is_log_macro;
 use super::*;
 use syn::parse::ParseStream;
 use syn::punctuated::Punctuated;
@@ -14,25 +15,6 @@ fn values_before_format(name: &str) -> Option<usize> {
         _ => return None,
     })
 }
-
-/// Macros that only write something down, and their short names.
-const LOGS: [&str; 15] = [
-    "debug",
-    "debug_span",
-    "enabled",
-    "error",
-    "error_span",
-    "event",
-    "info",
-    "info_span",
-    "log",
-    "log_enabled",
-    "span",
-    "trace",
-    "trace_span",
-    "warn",
-    "warn_span",
-];
 
 /// Macros of Rust itself with nothing in them that runs.
 const NOTHING_RUNS: [&str; 10] = [
@@ -140,10 +122,9 @@ impl Finder<'_> {
             ("thread_local", _) => self.thread_locals(mac),
             (_, Some(format)) => self.values(mac, Some(format)),
             _ => {
-                let is_log = calls::is_of_a_logger(&mac.path) || LOGS.contains(&name);
                 // In a constant nothing could change either, whatever is in it.
                 let is_constant = self.blocked == Some(CONSTANT);
-                if !is_log && !is_constant && !NOTHING_RUNS.contains(&name) {
+                if !is_log_macro(name) && !is_constant && !NOTHING_RUNS.contains(&name) {
                     self.skip(Mutator::Call, span_of(mac), UNKNOWN_MACRO);
                 }
                 return;
@@ -285,6 +266,9 @@ mod tests {
             assert_eq!(skipped(&format!("x = {src};")), [noted(src, UNKNOWN_MACRO)]);
             assert_eq!(skipped(&format!("{src};")), [noted(src, UNKNOWN_MACRO)]);
         }
+        for src in ["log::append!(b)", "tracing::a!(b)"] {
+            assert_eq!(skipped(&format!("{src};")), [noted(src, UNKNOWN_MACRO)]);
+        }
         for src in [
             "vec![a => b]",
             "assert!(a b)",
@@ -305,7 +289,7 @@ mod tests {
             "println!();",
             "info!(\"{}\", a + 1);",
             "log::warn!(a);",
-            "tracing::a!(b);",
+            "tracing::span_enabled!(b);",
             "let _a = debug_span!(\"a\", b = 1);",
             "x = concat!(\"a\", \"b\");",
             "x = include_str!(\"a\");",

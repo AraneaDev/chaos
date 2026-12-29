@@ -24,6 +24,7 @@ mod calls;
 mod conditions;
 mod functions;
 mod literals;
+mod loggers;
 mod loops;
 mod macros;
 mod matches;
@@ -39,6 +40,7 @@ use crate::stack::on_stack;
 pub(super) use calls::{gives_a_part_of_a_temporary, holds_a_closure};
 use conditions::Role;
 pub(super) use conditions::has_let;
+use loggers::Loggers;
 use loops::Around;
 pub(super) use macros::{Matches, repeated, shows_its_code, thread_locals};
 use std::borrow::Cow;
@@ -54,6 +56,7 @@ pub fn find_mutants(source: &str, options: &FindOptions) -> Result<Found, FindEr
 fn find_in(source: &str, options: &FindOptions) -> Result<Found, FindError> {
     let parsed = read(source)?;
     let mut finder = Finder::new(source, &parsed.tokens, options);
+    finder.loggers = Loggers::of(&parsed.file);
     if !is_test(&parsed.file.attrs) {
         finder.visit_file(&parsed.file);
     }
@@ -92,6 +95,7 @@ struct Finder<'t> {
     tokens: &'t [Token],
     options: &'t FindOptions,
     lines: LineStarts,
+    loggers: Loggers,
     /// The line and the offset of the last mutant, and the characters before it on that line. A
     /// line can hold a whole file, so they are not counted anew for each mutant.
     column: (u32, usize, usize),
@@ -133,6 +137,7 @@ impl<'t> Finder<'t> {
             tokens,
             options,
             lines: line_starts(source),
+            loggers: Loggers::default(),
             column: (0, 0, 0),
             scope: Vec::new(),
             operators: 0,
@@ -292,7 +297,7 @@ impl<'t> Finder<'t> {
     /// Goes to something that is used where it is. `whole` is what can be a value around it.
     fn in_place(&mut self, whole: Option<Span>, on: &Expr) {
         // The end of a chain looks for this, and here that is not `on`.
-        if whole.is_some() && calls::is_on_a_logger(on) {
+        if whole.is_some() && self.loggers.has_made(on) {
             return;
         }
         self.is_place = true;
@@ -682,7 +687,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
         let chain = self.chain.take();
         let is_place = std::mem::take(&mut self.is_place) && chain.is_none();
         // The end of a chain knows this for all of it.
-        if is_test(own_attributes(it)) || chain.is_none() && calls::is_on_a_logger(it) {
+        if is_test(own_attributes(it)) || chain.is_none() && self.loggers.has_made(it) {
             return;
         }
         // The whole chain, for what this one is on. In a place that is only what comes before.
