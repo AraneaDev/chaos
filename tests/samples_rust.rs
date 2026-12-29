@@ -116,6 +116,7 @@ async fn audit(copy: &Copy, file: &str) -> Audited {
     let results = test_mutants(&context, CancellationToken::new(), |_| {}, &mut notes)
         .await
         .unwrap_or_else(|failure| panic!("the audit of {file} failed: {failure}, {notes:?}"));
+    notes.extend(results.notes_of_file.iter().cloned());
     Audited {
         rows: rows_of(file, &found.mutants, &results.outcomes, &found.skipped),
         notes,

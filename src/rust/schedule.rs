@@ -412,17 +412,17 @@ async fn audit<'a, P: Fn(Progress)>(
     // All doc tests count as one program.
     let most_tests = seen.most_in_a_program().max(doc_tests.run).max(1);
     let workers = fitting.min(most_tests);
-    let left_notes = left.notes();
-    let is_whole = left_notes.is_empty() && !doc_tests.is_partial;
+    let mut notes_of_file = left.notes();
+    let is_whole = notes_of_file.is_empty() && !doc_tests.is_partial;
     let is_cut_short = !seen.not_run.is_empty();
     let is_late = left.is_late || doc_tests.is_late || is_cut_short;
-    notes.extend(left_notes);
     notes.extend(doc_tests.notes);
-    notes.extend(round.doubt_note());
+    notes_of_file.extend(doc_tests.notes_of_file);
+    notes_of_file.extend(round.doubt_note());
     if !has_statics {
-        notes.extend(kept_elsewhere(work, round.with_neighbours()).await?);
+        notes_of_file.extend(kept_elsewhere(work, round.with_neighbours()).await?);
     }
-    notes.extend(stopped_later_note(&work.stops.lock().unwrap()));
+    notes_of_file.extend(stopped_later_note(&work.stops.lock().unwrap()));
     let mut unreliable: BTreeSet<usize> = round.unreliable.lock().unwrap().clone();
     let left_out = seen.left_out.iter();
     // The others have a note of their own.
@@ -443,6 +443,7 @@ async fn audit<'a, P: Fn(Progress)>(
             .map(|test| seen.tests[test].shown.clone()),
         partial: is_late || !is_whole,
         has_other_reason: !is_late && !is_whole,
+        notes_of_file,
         workers,
         one_worker_reason: one_lane.filter(|_| ctx.settings.workers != Some(1)),
         // No time is weighed here: the lanes work on one change together, so what fits is used.

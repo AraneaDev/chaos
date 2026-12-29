@@ -126,6 +126,9 @@ impl World {
             folder: &folder,
         };
         let results = test_mutants(&context, stop, |_| (), &mut self.notes).await;
+        if let Ok(results) = &results {
+            self.notes.extend(results.notes_of_file.iter().cloned());
+        }
         let running = processes_in(base);
         assert!(running.is_empty(), "{running:?}");
         let after = files_in(&base.join("repo"));

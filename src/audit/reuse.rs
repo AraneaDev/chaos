@@ -72,6 +72,9 @@ pub(super) fn no_test_loads_in(runs: &[SavedRun], carriers: &[RunId]) -> bool {
     theirs.peek().is_some() && theirs.all(|run| run.no_test_loads_file)
 }
 
+/// How a note begins that another run has said. The id of the run and a colon follow.
+pub(crate) const FROM_RUN: &str = "From run ";
+
 /// What the runs that results were read from said about the tests, marked as theirs: a test file
 /// that is broken or left out is still named when no test ran this time. Notes that this audit
 /// has itself are left out, and so are those that are already marked.
@@ -83,7 +86,7 @@ pub(super) fn repeat_notes(runs: &[SavedRun], carriers: &[RunId], notes: &mut Ve
             if notes.contains(note) {
                 continue;
             }
-            if note.starts_with("From run ") {
+            if note.starts_with(FROM_RUN) {
                 theirs.push(note.clone());
             } else {
                 theirs.push(format!("From run {id}: {note}"));

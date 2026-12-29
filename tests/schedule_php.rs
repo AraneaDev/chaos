@@ -176,6 +176,9 @@ impl World {
             self.progress.borrow_mut().push((progress.done, length));
         };
         let results = test_mutants(&context, stop.clone(), progress, &mut self.notes).await;
+        if let Ok(results) = &results {
+            self.notes.extend(results.notes_of_file.iter().cloned());
+        }
         drop(sandbox);
         let left = fs::read_dir(base.join(".cache/chaos/sandboxes")).unwrap();
         let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();

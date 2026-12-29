@@ -173,6 +173,9 @@ impl World {
             machine: &machine,
         };
         let results = test_mutants(&context, stop.clone(), |_| {}, &mut self.notes).await;
+        if let Ok(results) = &results {
+            self.notes.extend(results.notes_of_file.iter().cloned());
+        }
         drop(sandbox);
         let left = fs::read_dir(self.base().join(".cache/chaos/sandboxes")).unwrap();
         let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();

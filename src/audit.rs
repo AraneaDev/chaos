@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 mod reuse;
 
+pub(crate) use reuse::FROM_RUN;
 use reuse::{Carried, earlier_results, fingerprint_of, no_test_loads_in, repeat_notes};
 
 /// Whether a number that is the default value of a parameter is marked as one, for its own
@@ -873,7 +874,6 @@ impl Job<'_> {
         if let TestRunner::Cargo(workspace) = &runner {
             notes.extend(workspace.not_run_note());
         }
-        let before = notes.len();
         // Whatever happens in the steps, the copy of the project is deleted below, before the
         // caller prints anything, and a copy that stays is named in the result.
         let outcome = async {
@@ -904,10 +904,13 @@ impl Job<'_> {
                 let ids: HashSet<u32> = to_test.iter().map(|m| m.id).collect();
                 left_out.retain(|l| ids.contains(&l.id));
                 left_out.extend(carried.left_out);
-                notes.extend(results.disturbed.notes());
+                let mut notes_of_file = std::mem::take(&mut results.notes_of_file);
+                notes_of_file.extend(results.disturbed.notes());
+                notes.extend(notes_of_file.iter().cloned());
                 results.outcomes.extend(carried.outcomes);
+                let before = notes.len();
                 repeat_notes(&earlier_runs, &carriers, notes);
-                let notes_of_file = notes[before..].to_vec();
+                notes_of_file.extend_from_slice(&notes[before..]);
                 // Saved with the results only when nothing changed while the tests ran.
                 let not_seen = (results.of_rust.as_mut()).and_then(|of| of.not_seen.take());
                 let print = match (print, not_seen) {

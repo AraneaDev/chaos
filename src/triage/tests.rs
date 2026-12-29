@@ -225,15 +225,35 @@ fn what_is_not_measured_stands_in_the_table() {
     assert!(!lines[1].contains("not measured"), "{text}");
 }
 
+#[test]
+fn what_earlier_runs_have_said_is_told_once() {
+    let mut report = crate::report::tests::all_survived("x = 5 + 5\n", 20);
+    let (mut notes, mut repeated) = (vec![], Repeated::new());
+    for (file, run) in [("a.py", "1a"), ("b.py", "2b")] {
+        report.notes = vec![format!("From run {run}: a test fails: x")];
+        report.notes_of_file = report.notes.clone();
+        take_notes(&mut notes, &mut repeated, &report, file);
+    }
+    report.notes = vec!["From run 3c: another".to_string()];
+    take_notes(&mut notes, &mut repeated, &report, "c.py");
+    assert!(notes.is_empty(), "{notes:?}");
+    let told: Vec<String> = told_by_runs(repeated).collect();
+    let expected = [
+        "a.py, b.py: From runs 1a, 2b: a test fails: x",
+        "c.py: From run 3c: another",
+    ];
+    assert_eq!(told, expected);
+}
+
 /// The same words about two files are two things to know, and about the project they are one.
 #[test]
 fn a_note_about_a_file_names_it() {
     let mut report = crate::report::tests::all_survived("x = 5 + 5\n", 20);
     report.notes = vec!["the copy is large".to_string(), "a test failed".to_string()];
     report.notes_of_file = vec!["a test failed".to_string()];
-    let mut notes = vec![];
-    take_notes(&mut notes, &report, "a.py");
-    take_notes(&mut notes, &report, "b.py");
+    let (mut notes, mut repeated) = (vec![], Repeated::new());
+    take_notes(&mut notes, &mut repeated, &report, "a.py");
+    take_notes(&mut notes, &mut repeated, &report, "b.py");
     let expected = [
         "the copy is large",
         "a.py: a test failed",

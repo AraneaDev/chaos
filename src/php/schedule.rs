@@ -339,9 +339,9 @@ async fn audit<'a, P: Fn(Progress)>(
     for file in runs.flat_map(|run| &run.files) {
         left.failing.remove(file);
     }
-    notes.extend(left.notes(&ctx.project.root));
     notes.extend(std::mem::take(&mut seen.stopped));
-    notes.extend(stopped_later_note(&work.stops.lock().unwrap()));
+    let mut notes_of_file = left.notes(&ctx.project.root);
+    notes_of_file.extend(stopped_later_note(&work.stops.lock().unwrap()));
     let cut_short = seen.is_cut_short() && unreached.difference(&reached).next().is_some();
     Ok(finish(Results {
         tests_used,
@@ -357,6 +357,7 @@ async fn audit<'a, P: Fn(Progress)>(
         one_worker_reason,
         fewer_workers_reason,
         disturbed,
+        notes_of_file,
         ..Results::default()
     }))
 }

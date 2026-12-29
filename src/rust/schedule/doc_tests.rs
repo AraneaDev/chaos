@@ -44,7 +44,10 @@ pub struct DocTestsRun {
     /// Those that decided about changes.
     pub used: usize,
     pub has_reached: bool,
+    /// About the doc tests themselves.
     pub notes: Vec<String>,
+    /// About the changes that were tried with them.
+    pub notes_of_file: Vec<String>,
     /// Failed or changed their minds without a change, and have no note.
     pub unreliable: Vec<String>,
     pub is_partial: bool,
@@ -281,8 +284,8 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
     }
     let more = left.notes();
     done.is_partial |= !more.is_empty();
-    done.notes.extend(more);
-    done.notes.extend(doubt_note);
+    done.notes_of_file.extend(more);
+    done.notes_of_file.extend(doubt_note);
     let of = |all: &Names| -> String {
         let names: Vec<&str> = all.iter().map(|(_, name)| name.as_str()).collect();
         names.join(", ")
@@ -336,7 +339,7 @@ impl DocTestsRun {
             count => format!("{count} changes were"),
         };
         (self.is_partial, self.is_late) = (true, true);
-        self.notes.push(format!(
+        self.notes_of_file.push(format!(
             "{those} not tried with doc tests: there was no time to find out whether there are any."
         ));
     }
@@ -349,7 +352,7 @@ impl DocTestsRun {
             1 => "1 change was".to_string(),
             count => format!("{count} changes were"),
         };
-        self.notes.push(format!(
+        self.notes_of_file.push(format!(
             "{those} not tried with all doc tests: there was not enough time."
         ));
     }

@@ -90,6 +90,9 @@ pub struct Results {
     pub fewer_workers_reason: Option<&'static str>,
     /// Tests that only seemed to catch changes, because of what other workers did.
     pub disturbed: Disturbed,
+    /// What came by with the changes, and so is about their file. What is about the tests or the
+    /// project goes to the `notes` of the audit.
+    pub notes_of_file: Vec<String>,
     /// Jobs that the final checks of the killing tests needed.
     pub confirm_jobs: usize,
     /// Sessions for mutants that work while loading that were forked from a process that
@@ -364,6 +367,7 @@ async fn audit<'a, P: Fn(Progress)>(
             one_worker_reason: None,
             fewer_workers_reason: None,
             disturbed: Disturbed::default(),
+            notes_of_file: Vec::new(),
             confirm_jobs: 0,
             warm_sessions: 0,
             warm_lanes: 0,
@@ -471,6 +475,7 @@ async fn audit<'a, P: Fn(Progress)>(
         one_worker_reason,
         fewer_workers_reason,
         disturbed: board.disturbed(),
+        notes_of_file: Vec::new(),
         confirm_jobs: board.confirm_jobs(),
         warm_sessions: env.warm.sessions(),
         warm_lanes: env.warm.lanes(),

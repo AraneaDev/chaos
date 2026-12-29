@@ -2,7 +2,7 @@
 //! weakest. Each file gets the same `audit` as on its own, one after another, and its own saved
 //! run. What is here: which files, in which order, how the time is shared, and the table.
 
-use crate::audit::{AuditError, AuditRequest, audit_with, blocking, list, remove_builds};
+use crate::audit::{AuditError, AuditRequest, FROM_RUN, audit_with, blocking, list, remove_builds};
 use crate::changed::{ChangedError, changed_files, checked_base};
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::ignored::{FILE, load_ignored};
@@ -420,6 +420,7 @@ async fn triage_with(
     let mut stopped = found_stopped || stop.is_cancelled();
     let mut not_run_reason = stopped.then(|| STOPPED.to_string());
     let mut error = None;
+    let mut repeated = Repeated::new();
     // The Rust packages that do not build, also without a change, with what cargo said.
     let mut not_built: HashMap<PathBuf, String> = HashMap::new();
     for (index, name) in chosen.iter().enumerate() {
@@ -454,7 +455,7 @@ async fn triage_with(
         match audit_with(ask, user, stop.clone(), on, builds, &Machine::now).await {
             Ok(report) if report.mutants == 0 => nothing_to_change += 1,
             Ok(report) => {
-                take_notes(&mut notes, &report, name);
+                take_notes(&mut notes, &mut repeated, &report, name);
                 rows.push(row_of(name, &report));
             }
             Err(error) if stop.is_cancelled() => {
@@ -515,6 +516,7 @@ async fn triage_with(
         }
     }
 
+    notes.extend(told_by_runs(repeated));
     let failed = told_once(failures);
     let all_failed = rows.is_empty() && not_run.is_empty() && nothing_to_change == 0;
     if all_failed && !failed.is_empty() && error.is_none() {
@@ -568,14 +570,21 @@ fn row_of(name: &str, report: &Report) -> TriageRow {
 }
 
 /// What the audit of a file had to say that the row does not. What is about this file alone begins
-/// with its name. The same note about the project from several files is told once.
-fn take_notes(notes: &mut Vec<String>, report: &Report, name: &str) {
+/// with its name. The same note about the project from several files is told once. What an earlier run
+/// has said goes to `repeated`.
+fn take_notes(notes: &mut Vec<String>, repeated: &mut Repeated, report: &Report, name: &str) {
     let mut add = |note: String| {
         if !notes.contains(&note) {
             notes.push(note);
         }
     };
     for note in &report.notes {
+        if let Some((run, said)) = said_by_a_run(note) {
+            let (files, runs) = repeated.entry(said.to_string()).or_default();
+            files.insert(name.to_string());
+            runs.insert(run.to_string());
+            continue;
+        }
         add(match report.notes_of_file.contains(note) {
             true => format!("{name}: {note}"),
             false => note.clone(),
@@ -595,6 +604,26 @@ fn take_notes(notes: &mut Vec<String>, report: &Report, name: &str) {
             "{outdated} {entries} in {FILE} for {name} {match_} nothing in it any more."
         ));
     }
+}
+
+/// What earlier runs have said, with the files that use their results and the runs.
+type Repeated = BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>;
+
+/// The run and its words, of a note that an audit repeats from an earlier run.
+fn said_by_a_run(note: &str) -> Option<(&str, &str)> {
+    note.strip_prefix(FROM_RUN)?.split_once(": ")
+}
+
+/// The same words from several runs once, with all of the files and the runs.
+fn told_by_runs(repeated: Repeated) -> impl Iterator<Item = String> {
+    let list = |all: BTreeSet<String>| Vec::from_iter(all).join(", ");
+    repeated.into_iter().map(move |(said, (files, runs))| {
+        let from = match runs.len() {
+            1 => FROM_RUN,
+            _ => "From runs ",
+        };
+        format!("{}: {from}{}: {said}", list(files), list(runs))
+    })
 }
 
 /// The copy that could not be deleted, when that is what went wrong as well.

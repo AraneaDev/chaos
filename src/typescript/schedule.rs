@@ -302,7 +302,6 @@ async fn audit<'a, P: Fn(Progress)>(
     }
     let workers = lanes.len();
     checked &= round.test_all(lanes, tasks).await?;
-    notes.extend(stopped_later_note(&work.stops.lock().unwrap()));
     let usable = seen.first.tests.iter().filter(|t| t.state == State::Passed);
     Ok(finish(Results {
         tests_used: usable.count(),
@@ -314,6 +313,7 @@ async fn audit<'a, P: Fn(Progress)>(
         one_worker_reason,
         fewer_workers_reason: Some(fewer.unwrap_or(limit)),
         disturbed: round.disturbed.into_inner().unwrap(),
+        notes_of_file: Vec::from_iter(stopped_later_note(&work.stops.lock().unwrap())),
         ..Results::default()
     }))
 }

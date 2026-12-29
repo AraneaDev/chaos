@@ -1068,6 +1068,48 @@ fn settings_at_the_top_of_a_workspace_are_told_to_be_unread() {
     assert!(!told());
 }
 
+/// Two files in one package, with a test program that needs a feature.
+fn two_files(test_of_b: &str) -> Project {
+    let project = Project::priced_rust();
+    let manifest = "[package]\nname = \"price\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                    [features]\nmore = []\n\
+                    [[test]]\nname = \"more\"\nrequired-features = [\"more\"]\n";
+    project.write("Cargo.toml", manifest);
+    project.write("tests/more.rs", "#[test]\nfn more() {}\n");
+    project.write("src/lib.rs", "pub mod a;\npub mod b;\n");
+    for (name, more) in [("a", ""), ("b", test_of_b)] {
+        let text = format!(
+            "pub fn f(a: i32) -> i32 {{\n    a * 3\n}}\n\
+             #[test]\nfn is_six() {{\n    assert_eq!(f(2), 6);\n}}\n{more}"
+        );
+        project.write(&format!("src/{name}.rs"), &text);
+    }
+    project
+}
+
+#[test]
+fn a_triage_tells_once_what_is_about_the_project() {
+    let project = two_files("");
+    let told = || {
+        let triage = chaos_json(&project, &["triage", "src"]);
+        assert_eq!(triage["files"].as_array().unwrap().len(), 2, "{triage}");
+        let notes = triage["notes"].as_array().unwrap().iter();
+        let notes = notes.map(|note| note.as_str().unwrap().to_string());
+        let of_more = notes.filter(|note| note.contains("The tests of more did not run"));
+        of_more.collect::<Vec<String>>()
+    };
+    let first = told();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0].starts_with("The tests of more"), "{first:?}");
+    // All results are those of the runs before, which said the same.
+    let second = told();
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert!(
+        second[0].starts_with("src/a.rs, src/b.rs: From runs "),
+        "{second:?}"
+    );
+}
+
 #[test]
 fn a_stopped_triage_of_rust_files_leaves_nothing() {
     let project = Project::priced_rust();
