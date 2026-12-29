@@ -245,6 +245,8 @@ struct Run<'a> {
     warm: WarmStart,
     /// Of the mutants that are in the file, only the ones on this line are tested.
     line: Option<u32>,
+    /// Whether fewer workers than asked for are used when more save no time.
+    weighs: bool,
 }
 
 impl Default for Run<'_> {
@@ -257,6 +259,8 @@ impl Default for Run<'_> {
             // Then the tests do not depend on how fast this machine imports.
             warm: WarmStart::Always,
             line: None,
+            // Most projects here are far too small for more than one.
+            weighs: false,
         }
     }
 }
@@ -428,6 +432,7 @@ impl Sample {
             time_limit: Duration::from_secs(run.seconds),
             workers: run.workers,
             warm_start: run.warm,
+            workers_at_any_cost: !run.weighs,
             ..Settings::default()
         };
         let source = decode_source(&fs::read(&project.file).unwrap()).unwrap();
@@ -2228,10 +2233,14 @@ async fn two_audits_give_the_same_results() {
 fn without_workers(audit: &Audit) -> Results {
     let mut results = Results {
         workers: 0,
+        fewer_workers_reason: None,
         warm_sessions: 0,
         warm_lanes: 0,
         ..audit.results().clone()
     };
+    // Only with several is a kill tested again, and then it can need the tests before it.
+    results.disturbed.in_order = 0;
+    results.disturbed.one_worker_after &= results.disturbed.changes > 0;
     for outcome in results.outcomes.values_mut() {
         if let Outcome::Killed { test } = outcome {
             test.clear();
@@ -2357,6 +2366,160 @@ async fn a_test_that_disturbs_itself_kills_nothing() {
         disturbed.changes >= 3 && disturbed.one_worker_after,
         "{disturbed:?}"
     );
+}
+
+/// From the first change on, the fixture of the test needs a folder that only one test can have. So
+/// beside others it fails before the test has come to the change.
+#[tokio::test]
+async fn a_test_that_disturbs_itself_before_the_change_is_measured_alone() {
+    let functions: Vec<String> = (0..9)
+        .map(|n| format!("def f{n}(a, b):\n    return a + b\n"))
+        .collect();
+    let sample = Sample::with(
+        &functions.join("\n\n"),
+        "import os, time\nimport price\nimport pytest\n\n\
+         PLACE = os.environ['PLACE']\n\n\n\
+         @pytest.fixture\ndef folder():\n    \
+         shared = os.path.exists(PLACE + '.on')\n    \
+         if shared:\n        \
+         try:\n            os.mkdir(PLACE)\n        \
+         except FileExistsError:\n            \
+         open(PLACE + '.wanted', 'w').close()\n            raise\n    \
+         yield\n    \
+         if shared:\n        \
+         for _ in range(50):\n            \
+         if os.path.exists(PLACE + '.wanted'):\n                break\n            \
+         time.sleep(0.01)\n        \
+         time.sleep(0.1)\n        os.rmdir(PLACE)\n\n\n\
+         def test_shares(folder):\n    \
+         seen = [getattr(price, f'f{n}')(3, 2) for n in range(9)]\n    \
+         if seen != [5] * 9:\n        open(PLACE + '.on', 'w').close()\n    \
+         assert seen[4:] == [5] * 5\n",
+    );
+    let place = sample.tmp.path().join("taken");
+    sample.write(
+        "conftest.py",
+        &format!("import os\nos.environ['PLACE'] = {place:?}\n"),
+    );
+    let audit = sample.audit_by("price.py", 4).await;
+    let results = audit.results();
+    assert_eq!(results.workers, 4, "{:?}", results.one_worker_reason);
+    for mutant in &audit.mutants {
+        let expected = if mutant.line <= 16 {
+            "survived"
+        } else {
+            "killed"
+        };
+        let outcome = &results.outcomes[&mutant.id];
+        assert_eq!(word(outcome), expected, "{mutant:?}: {:#?}", audit.words());
+    }
+    let disturbed = &results.disturbed;
+    assert_eq!(
+        disturbed.tests,
+        BTreeSet::from(["tests/test_price.py::test_shares".to_string()])
+    );
+    assert!(
+        disturbed.changes >= 3 && disturbed.one_worker_after,
+        "{disturbed:?}"
+    );
+}
+
+/// The second test fails only when the first one ran before it in the same process.
+#[tokio::test]
+async fn kills_that_need_the_tests_before_them_stay_and_leave_one_worker() {
+    let functions: Vec<String> = (0..9)
+        .map(|n| format!("def f{n}(a, b):\n    return a + b\n"))
+        .collect();
+    let sample = Sample::with(
+        &functions.join("\n\n"),
+        "import time\nimport price\n\nseen = []\n\n\
+         def sums():\n    \
+         return [getattr(price, f'f{n}')(3, 2) for n in range(9)]\n\n\
+         def test_first():\n    seen.append(sums())\n\n\
+         def test_second():\n    sums()\n    time.sleep(0.1)\n    \
+         assert seen in ([], [[5] * 9])\n",
+    );
+    let one = sample.audit_by("price.py", 1).await;
+    let four = sample.audit_by("price.py", 4).await;
+    assert!(one.all_are("killed"), "{:#?}", one.words());
+    assert!(four.all_are("killed"), "{:#?}", four.words());
+    assert_eq!(four.results().workers, 4);
+    let disturbed = &four.results().disturbed;
+    assert_eq!(disturbed.changes, 0);
+    assert!(
+        disturbed.in_order >= 3 && disturbed.one_worker_after,
+        "{disturbed:?}"
+    );
+}
+
+/// The three are found at the end of the mutants that share a session. Those that work while the
+/// file loads come after that.
+#[tokio::test]
+async fn one_worker_for_only_the_mutants_that_load_is_told_too() {
+    let sample = Sample::with(
+        "RATE = 2 + 3\n\n\ndef f0(a, b):\n    return a + b\n\n\n\
+         def f1(a, b):\n    return a + b\n\n\ndef f2(a, b):\n    return a + b\n",
+        "import os, time\nimport price\n\nPLACE = os.environ['PLACE']\n\n\
+         def test_shares():\n    \
+         if [price.f0(3, 2), price.f1(3, 2), price.f2(3, 2)] != [5] * 3:\n        \
+         try:\n            os.mkdir(PLACE)\n        \
+         except FileExistsError:\n            \
+         open(PLACE + '.wanted', 'w').close()\n            raise\n        \
+         for _ in range(50):\n            \
+         if os.path.exists(PLACE + '.wanted'):\n                break\n            \
+         time.sleep(0.01)\n        \
+         time.sleep(0.1)\n        os.rmdir(PLACE)\n",
+    );
+    let place = sample.tmp.path().join("taken");
+    sample.write(
+        "conftest.py",
+        &format!("import os\nos.environ['PLACE'] = {place:?}\n"),
+    );
+    let audit = sample.audit_by("price.py", 4).await;
+    let results = audit.results();
+    assert_eq!(results.workers, 4);
+    assert!(audit.all_are("survived"), "{:#?}", audit.words());
+    let disturbed = &results.disturbed;
+    assert!(
+        disturbed.changes >= 3 && disturbed.one_worker_after,
+        "{disturbed:?}"
+    );
+}
+
+#[tokio::test]
+async fn as_many_workers_as_asked_are_used_only_when_they_save_time() {
+    let weighed = || Run {
+        workers: Some(4),
+        weighs: true,
+        ..Run::default()
+    };
+    // One quick test per change, which would run twice.
+    let quick = three_functions("        assert False");
+    let audit = quick.audit_as("price.py", weighed()).await;
+    let results = audit.results();
+    assert_eq!((results.workers, results.one_worker_reason), (1, None));
+    assert_eq!(
+        results.fewer_workers_reason,
+        Some("more would not save time")
+    );
+    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+
+    // Every change survives eight tests that take their time.
+    let tests: String = (0..8)
+        .map(|n| {
+            format!(
+                "def test_{n}():\n    total(1, 2), half(4), twice(3)\n    time.sleep(0.4)\n\n\n"
+            )
+        })
+        .collect();
+    let slow = three_functions("        pass");
+    slow.write(
+        "tests/test_price.py",
+        &format!("import time\nfrom price import total, half, twice\n\n\n{tests}"),
+    );
+    let audit = slow.audit_as("price.py", weighed()).await;
+    assert_eq!(audit.results().workers, 4, "{:?}", audit.results());
+    assert!(audit.all_are("survived"), "{:#?}", audit.words());
 }
 
 /// What is caught beside others has no outcome yet, and tests that never end alone take the time

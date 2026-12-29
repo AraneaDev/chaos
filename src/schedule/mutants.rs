@@ -16,6 +16,8 @@ const LOADING: &str = "loading the test files";
 pub struct Tested {
     pub outcome: Outcome,
     pub noticed: Option<Noticed>,
+    /// The first test that failed before it came to the mutant.
+    pub failed_early: Option<String>,
 }
 
 impl Tested {
@@ -23,6 +25,7 @@ impl Tested {
         Tested {
             outcome,
             noticed: trial.decided_by().cloned().map(Noticed::By),
+            failed_early: trial.failed_early().map(str::to_string),
         }
     }
 
@@ -30,6 +33,7 @@ impl Tested {
         Tested {
             outcome: Outcome::NotMeasured { reason },
             noticed: None,
+            failed_early: None,
         }
     }
 }
@@ -85,6 +89,7 @@ pub async fn in_own_session(
         return Ok(Tested {
             outcome,
             noticed: Some(Noticed::WhileLoading),
+            failed_early: None,
         });
     }
 

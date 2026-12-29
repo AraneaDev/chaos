@@ -830,6 +830,12 @@ async fn a_typescript_file_is_audited() {
     assert_eq!(data["survived"], 0, "{result}");
     assert!(data["killed"].as_u64().unwrap() > 3, "{result}");
     assert!(!text_of(&result).contains("pytest"), "{result}");
+    // As many as the settings allow.
+    assert_eq!(
+        (&data["workers"], &data["workers_allowed"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(data["fewer_workers_reason"], json!(null), "{result}");
 }
 
 /// The test file that uses the audited one fails before it loads it, in the process that it shares

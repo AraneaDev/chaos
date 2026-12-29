@@ -7,6 +7,7 @@ use crate::audit::{
 use crate::config::{UserSettings, load_settings};
 use crate::identity::{MutantKey, Subset, keys};
 use crate::ignored::load_ignored;
+use crate::limits::Machine;
 use crate::mutant::{Mutant, Mutator, Place, Skipped};
 use crate::project::{Language, locate};
 use crate::report::{
@@ -153,6 +154,7 @@ pub async fn verify(
             began,
             reuse: Reuse::Never,
             builds: &builds,
+            machine: &Machine::now,
         };
         let language = location.language;
         let tested = job

@@ -111,6 +111,7 @@ impl World {
         };
         let settings = Settings {
             workers: Some(3),
+            workers_at_any_cost: true,
             ..Settings::default()
         };
         let location = locate(&self.repo.join("src/price.ts"), &user).unwrap();
@@ -254,6 +255,45 @@ async fn a_true_kill_by_a_test_that_disturbs_itself_stays() {
         };
         assert!(is_right, "{mutant:?} {results:#?}");
     }
+}
+
+/// The second test fails only when the first one ran before it in the same session. Every session
+/// leaves its number.
+#[tokio::test]
+async fn kills_that_need_the_tests_before_them_stay_without_a_session_for_each() {
+    let functions =
+        (0..8).map(|n| format!("export function f{n}(a: number, b: number) {{ return a + b; }}\n"));
+    let source: String = functions.collect();
+    let test = r#"import { appendFileSync } from "node:fs";
+import * as price from "../src/price";
+appendFileSync("OUTSIDE/sessions", process.pid + "\n");
+const seen: number[] = [];
+const sums = () =>
+  [price.f0, price.f1, price.f2, price.f3, price.f4, price.f5, price.f6, price.f7].map((f) => f(3, 2));
+test("first", () => { seen.push(...sums()); });
+test("second", () => { sums(); expect(seen.every((sum) => sum === 5)).toBe(true); });
+"#;
+    let world = World::new(&[("src/price.ts", &*source), ("tests/price.test.ts", test)]);
+    let (mutants, results) = world.audit_by_three().await;
+    assert_eq!(results.workers, 3);
+    assert!(mutants.len() >= 16, "{mutants:#?}");
+    let is_killed = |outcome: &Outcome| matches!(outcome, Outcome::Killed { .. });
+    assert!(results.outcomes.values().all(is_killed), "{results:#?}");
+    let sessions = fs::read_to_string(world.base.join("sessions")).unwrap();
+    let sessions: BTreeSet<&str> = sessions.lines().collect();
+    // With one worker each change has one. Alone and again in new ones each would have four.
+    assert!(
+        sessions.len() < 2 * mutants.len(),
+        "{} sessions, {} mutants",
+        sessions.len(),
+        mutants.len()
+    );
+    let disturbed = &results.disturbed;
+    assert_eq!(disturbed.changes, 0);
+    assert!(
+        disturbed.in_order >= 3 && disturbed.one_worker_after,
+        "{disturbed:?}"
+    );
 }
 
 #[test]

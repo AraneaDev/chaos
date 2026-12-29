@@ -71,6 +71,7 @@ async fn audit(copy: &Copy, file: &str) -> (Audited, Vec<String>) {
     let _turn = AUDITS.acquire().await.unwrap();
     let mut settings = load_settings(&copy.repo).unwrap();
     settings.workers = Some(2);
+    settings.workers_at_any_cost = true;
     // Far more than any of them needs, also on a busy machine.
     settings.time_limit = Duration::from_secs(1800);
     let project = php::open(&copy.repo.join(file), &copy.repo, &settings);

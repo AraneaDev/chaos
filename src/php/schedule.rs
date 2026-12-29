@@ -56,7 +56,7 @@ use crate::php::runner::Runner;
 use crate::process::Signal;
 use crate::project::Project;
 use crate::sandbox::Sandbox;
-use crate::schedule::beside::{Disturbed, Parts, is_worth_it};
+use crate::schedule::beside::{self, Disturbed, Parts, is_worth_it};
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::queue::{Task, both, drain};
 use crate::schedule::together::{
@@ -242,7 +242,7 @@ async fn audit<'a, P: Fn(Progress)>(
         .intersection(&reached)
         .map(|&id| Task::new(id))
         .collect();
-    let one_worker_reason =
+    let (one_worker_reason, fewer_workers_reason) =
         more_lanes(&round, &mut lanes, &seen, &tasks, (&before, took), more).await?;
     let workers = lanes.len();
     let mut checked = round.test_all(&mut lanes, tasks).await?;
@@ -340,6 +340,7 @@ async fn audit<'a, P: Fn(Progress)>(
         has_other_reason: checked && !cut_short && has_left,
         workers,
         one_worker_reason,
+        fewer_workers_reason,
         disturbed,
         ..Results::default()
     }))
@@ -356,7 +357,8 @@ impl<P: Fn(Progress)> Tally<P> {
 }
 
 /// Adds lanes next to the first one, as many as are worth it and fit. One that cannot be made is
-/// no error. With a reason when the tests do not allow more than one.
+/// no error. The first reason is there when the tests do not allow more than one, the second tells
+/// why there are not more in any case.
 async fn more_lanes<'a, P: Fn(Progress)>(
     round: &Round<'a, P>,
     lanes: &mut Vec<Lane<'a>>,
@@ -364,14 +366,16 @@ async fn more_lanes<'a, P: Fn(Progress)>(
     tasks: &[Task],
     (before, first_run): (&Machine, Duration),
     more: &'a OnceLock<Vec<Sandbox>>,
-) -> Result<Option<&'static str>, Failure> {
+) -> Result<(Option<&'static str>, Option<&'static str>), Failure> {
     let work = round.work;
     let (ctx, settings) = (work.ctx, work.ctx.settings);
-    let count = worker_count(before, work.bounds.watch.peak(), settings).min(tasks.len());
+    let fitting = worker_count(before, work.bounds.watch.peak(), settings);
+    let count = fitting.min(tasks.len());
+    let limit = beside::limit_of(fitting, tasks.len());
     if count < 2 {
-        return Ok(None);
+        return Ok((None, Some(limit)));
     }
-    if settings.workers.is_none() {
+    if !settings.workers_at_any_cost {
         let cost = |task: &Task| -> u64 {
             let tests = round.known.for_mutant(task.id);
             tests.iter().filter_map(|t| lanes[0].millis(t)).sum()
@@ -391,11 +395,11 @@ async fn more_lanes<'a, P: Fn(Progress)>(
         let others = u32::try_from(count - 1).unwrap_or(u32::MAX);
         let making = ctx.sandbox.made().took * others + first_run;
         if !is_worth_it(count, alone, once_more, making) {
-            return Ok(None);
+            return Ok((None, Some(beside::NO_GAIN)));
         }
     }
     if first_run > settings.time_limit / 10 {
-        return Ok(Some(FIRST_RUN_TOOK_LONG));
+        return Ok((Some(FIRST_RUN_TOOK_LONG), None));
     }
     let extra = fitting_copies(ctx.sandbox).min(count - 1);
     let made = copies(
@@ -413,14 +417,18 @@ async fn more_lanes<'a, P: Fn(Progress)>(
         }
         lanes.push(lane);
     }
+    let limit = match lanes.len() < count {
+        true => beside::NO_START,
+        false => limit,
+    };
     if lanes.len() < 2 {
-        return Ok(None);
+        return Ok((None, Some(limit)));
     }
     let why_not = side_by_side(round, lanes).await?;
     if why_not.is_some() {
         lanes.truncate(1);
     }
-    Ok(why_not)
+    Ok((why_not, Some(limit)))
 }
 
 /// Why the tests cannot run in all lanes at the same time, `None` when they can. Those that use the

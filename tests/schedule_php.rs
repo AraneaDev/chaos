@@ -104,6 +104,8 @@ impl World {
             repo,
             settings: Settings {
                 workers: Some(1),
+                // The projects here are far too small for more than one.
+                workers_at_any_cost: true,
                 ..Settings::default()
             },
             notes: Vec::new(),
@@ -2148,6 +2150,68 @@ async fn a_true_kill_by_a_test_that_disturbs_itself_stays() {
             "{line} {results:#?}"
         );
     }
+}
+
+/// What is caught beside others has no outcome yet, and a test that never ends alone takes the time
+/// that the others need.
+#[tokio::test]
+async fn what_there_is_no_time_for_alone_is_not_caught() {
+    let functions = (0..15).map(|n| {
+        format!("    public static function f{n}(int $a, int $b): int {{ return $a + $b; }}\n")
+    });
+    let functions: String = functions.collect();
+    let price = format!("<?php\nnamespace App;\nfinal class Price\n{{\n{functions}}}\n");
+    // Fails the first time that it sees a change, and never ends the second time.
+    let body = "public function testAll(): void {
+        $seen = array_map(fn ($n) => Price::{\"f$n\"}(3, 2), range(0, 14));
+        if ($seen !== array_fill(0, 15, 5)) {
+            if (!@mkdir('OUTSIDE/' . md5(serialize($seen)))) { sleep(60); }
+            self::fail('no sum');
+        }
+        self::assertTrue(true);
+    }";
+    let mut world = World::with(body, &[("src/Price.php", &price)]).await;
+    world.settings.workers = Some(3);
+    world.settings.time_limit = Duration::from_secs(20);
+    let results = world.audit().await;
+    assert_eq!(results.workers, 3, "{:?}", results.one_worker_reason);
+    assert!(results.partial);
+    let letters: BTreeSet<char> = results.outcomes.values().map(letter).collect();
+    assert!(
+        !letters.contains(&'K') && letters.contains(&'-'),
+        "{letters:?} {results:#?}"
+    );
+}
+
+#[tokio::test]
+async fn as_many_workers_as_asked_are_used_only_when_they_save_time() {
+    let quick = "public function testNet(): void { self::assertSame(2, Price::net(3)); }";
+    let mut world = World::with(quick, &[]).await;
+    world.settings.workers = Some(3);
+    world.settings.workers_at_any_cost = false;
+    let results = world.audit().await;
+    assert_eq!((results.workers, results.one_worker_reason), (1, None));
+    assert_eq!(
+        results.fewer_workers_reason,
+        Some("more would not save time")
+    );
+    // Only one of these is there at a time.
+    drop(world);
+
+    let slow: String = (0..8)
+        .map(|n| {
+            format!(
+                "public function testNet{n}(): void {{
+                    usleep(500000); self::assertIsInt(Price::net(3)); Price::total(1, 2);
+                }}\n"
+            )
+        })
+        .collect();
+    let mut world = World::with(&slow, &[]).await;
+    world.settings.workers = Some(3);
+    world.settings.workers_at_any_cost = false;
+    let results = world.audit().await;
+    assert_eq!(results.workers, 3, "{:?}", results.fewer_workers_reason);
 }
 
 #[tokio::test]

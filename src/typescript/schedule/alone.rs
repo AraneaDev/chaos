@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 impl<'a, P: Fn(Progress)> Round<'a, P> {
     /// Tests a mutant alone that was noticed beside other lanes: first with the test that did so,
-    /// and when that one says nothing, with all.
+    /// then with all that ran before it too, and when those say nothing, with all in a new session.
     pub(super) async fn test_caught(
         &self,
         lane: &mut Lane<'a>,
@@ -24,12 +24,22 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
         } = caught;
         let first = match &by {
             By::Test { id, .. } if tests.contains(id) => Arc::new(vec![id.clone()]),
-            _ => tests,
+            _ => Arc::clone(&tests),
         };
-        let outcome = match self.notices_alone(lane, &task, &first).await {
+        let needs_more = first != tests;
+        let mut noticed_by = first;
+        let mut now = self.notices_alone(lane, &task, &noticed_by).await;
+        if needs_more && matches!(now, Ok(None)) {
+            noticed_by = tests;
+            now = self.notices_alone(lane, &task, &noticed_by).await;
+            if matches!(now, Ok(Some(_))) {
+                self.disturbed.lock().unwrap().add_in_order();
+            }
+        }
+        let outcome = match now {
             Ok(Some(now)) => {
                 self.set(task.id, killed(&now));
-                killed_by.entry(first).or_default().push(task);
+                killed_by.entry(noticed_by).or_default().push(task);
                 return Ok(());
             }
             Ok(None) => self.outcome_alone(lane, &task).await?,
@@ -41,10 +51,27 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             },
             Err(Halt::Failed(failure)) => return Err(failure),
         };
-        // It can need the tests before it to notice the mutant. Without time nobody knows.
-        let before = killed(&by);
-        if outcome != before && !matches!(outcome, Outcome::TimedOut | Outcome::NotRun { .. }) {
-            self.disturbed.lock().unwrap().add(by.name());
+        // Without time nobody knows.
+        if outcome == killed(&by) {
+            self.disturbed.lock().unwrap().add_in_order();
+        } else if !matches!(outcome, Outcome::TimedOut | Outcome::NotRun { .. }) {
+            self.disturbed.lock().unwrap().add(Some(by.name()));
+        }
+        self.set(task.id, outcome);
+        Ok(())
+    }
+
+    /// Tests a mutant alone with which `name` failed beside other lanes in a way that says nothing
+    /// about it, such as before it came to the mutant.
+    pub(super) async fn test_failed(
+        &self,
+        lane: &mut Lane<'a>,
+        task: &Task,
+        name: String,
+    ) -> Result<(), Failure> {
+        let outcome = self.outcome_alone(lane, task).await?;
+        if matches!(outcome, Outcome::Survived { .. } | Outcome::Killed { .. }) {
+            self.disturbed.lock().unwrap().add(Some(name));
         }
         self.set(task.id, outcome);
         Ok(())

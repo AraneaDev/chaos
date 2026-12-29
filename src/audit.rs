@@ -10,6 +10,7 @@ use crate::fingerprint::{
 };
 use crate::identity::{MutantKey, Split, Subset, keys};
 use crate::ignored::{Entry, IgnoredChange, IgnoredError, load_ignored};
+use crate::limits::Machine;
 use crate::mutant::{Mutant, Mutator, Outcome, Skipped};
 use crate::project::{Language, Location, Project, SetupError, locate, open_project};
 use crate::python::compiler::Compiler;
@@ -389,8 +390,19 @@ pub async fn audit(
     stop: CancellationToken,
     progress: impl Fn(Progress),
 ) -> Result<Report, AuditError> {
+    audit_on(request, user, stop, progress, &Machine::now).await
+}
+
+/// `audit` on a machine that is told: how many workers there are depends on it.
+pub async fn audit_on(
+    request: AuditRequest,
+    user: &UserSettings,
+    stop: CancellationToken,
+    progress: impl Fn(Progress),
+    machine: &(dyn Fn() -> Machine + Sync),
+) -> Result<Report, AuditError> {
     let builds = Arc::new(BuildFolders::default());
-    let report = audit_with(request, user, stop, progress, &builds).await;
+    let report = audit_with(request, user, stop, progress, &builds, machine).await;
     remove_builds(builds).await?;
     report
 }
@@ -407,6 +419,7 @@ pub(crate) async fn audit_with(
     stop: CancellationToken,
     progress: impl Fn(Progress),
     builds: &Arc<BuildFolders>,
+    machine: &(dyn Fn() -> Machine + Sync),
 ) -> Result<Report, AuditError> {
     // The limit covers everything, so the clock starts here.
     let began = Instant::now();
@@ -417,6 +430,7 @@ pub(crate) async fn audit_with(
         location,
         began,
         builds,
+        machine,
     };
     audit_located(request, user, stop, progress, located, &mut notes)
         .await
@@ -427,6 +441,7 @@ struct Located<'a> {
     location: Location,
     began: Instant,
     builds: &'a Arc<BuildFolders>,
+    machine: &'a (dyn Fn() -> Machine + Sync),
 }
 
 /// The audit once the file is located. `notes` holds the notes about the copy so far, so
@@ -443,6 +458,7 @@ async fn audit_located(
         location,
         began,
         builds,
+        machine,
     } = located;
     let mut settings = load_settings(&location.root)?;
     if let Some(strings) = request.strings {
@@ -469,6 +485,7 @@ async fn audit_located(
             changed_lines: Some(Vec::new()),
             diff_base: request.diff_base.clone(),
             max_survivors: settings.max_survivors,
+            workers_allowed: settings.workers,
             mutants: &[],
             skipped: &[],
             left_out: &[],
@@ -498,6 +515,7 @@ async fn audit_located(
             Reuse::Yes
         },
         builds,
+        machine,
     };
     let language = location.language;
     let Tested {
@@ -531,6 +549,7 @@ async fn audit_located(
         changed_lines,
         diff_base: request.diff_base.clone(),
         max_survivors: settings.max_survivors,
+        workers_allowed: settings.workers,
         mutants: &read.chosen,
         skipped: &read.found.skipped,
         left_out: &left_out,
@@ -642,6 +661,8 @@ pub(crate) struct Job<'a> {
     pub reuse: Reuse,
     /// Where a Rust project is built. Whoever made it removes it.
     pub builds: &'a Arc<BuildFolders>,
+    /// Asked for often. `Machine::now`, except in tests.
+    pub machine: &'a (dyn Fn() -> Machine + Sync),
 }
 
 /// What a job does with the results of earlier audits.
@@ -689,6 +710,7 @@ impl Job<'_> {
             began,
             reuse,
             builds,
+            machine,
         } = self;
         let language = location.language;
         let deadline = began + settings.time_limit;
@@ -838,6 +860,7 @@ impl Job<'_> {
             let steps = Steps {
                 project: &project,
                 settings: &settings,
+                machine,
                 sandbox: &sandbox,
                 read: &read,
                 to_test: &to_test,
@@ -860,7 +883,7 @@ impl Job<'_> {
                 let ids: HashSet<u32> = to_test.iter().map(|m| m.id).collect();
                 left_out.retain(|l| ids.contains(&l.id));
                 left_out.extend(carried.left_out);
-                notes.extend(results.disturbed.note());
+                notes.extend(results.disturbed.notes());
                 results.outcomes.extend(carried.outcomes);
                 repeat_notes(&earlier_runs, &carriers, notes);
                 // Saved with the results only when nothing changed while the tests ran.
@@ -1024,6 +1047,7 @@ impl TestRunner {
 struct Steps<'a> {
     project: &'a Project,
     settings: &'a Settings,
+    machine: &'a (dyn Fn() -> Machine + Sync),
     sandbox: &'a Sandbox,
     read: &'a Read,
     /// Of the chosen mutants, those whose results are not known yet.
@@ -1069,7 +1093,7 @@ impl Steps<'_> {
             selection: &selection,
             settings: self.settings,
             deadline,
-            machine: &crate::limits::Machine::now,
+            machine: self.machine,
         };
         let results = test_mutants(&context, stop, progress).await?;
         Ok((results, instrumented.left_out))
@@ -1100,7 +1124,7 @@ impl Steps<'_> {
             mutants: self.to_test,
             settings: self.settings,
             deadline: self.deadline,
-            machine: &crate::limits::Machine::now,
+            machine: self.machine,
         };
         let results = typescript::schedule::test_mutants(&context, stop, progress, notes).await?;
         Ok((results, instrumented.left_out))
@@ -1140,7 +1164,7 @@ impl Steps<'_> {
             selection: &selection,
             settings: self.settings,
             deadline: self.deadline,
-            machine: &crate::limits::Machine::now,
+            machine: self.machine,
         };
         let results = php::schedule::test_mutants(&context, stop, progress, notes).await?;
         Ok((results, instrumented.left_out))
@@ -1173,7 +1197,7 @@ impl Steps<'_> {
             mutants: self.to_test,
             settings: self.settings,
             deadline: self.deadline,
-            machine: &crate::limits::Machine::now,
+            machine: self.machine,
             token: crate::sandbox::random_u32().max(1),
             folder: &folder,
         };

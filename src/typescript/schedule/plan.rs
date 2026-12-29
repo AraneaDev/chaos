@@ -251,6 +251,14 @@ impl Said {
     }
 }
 
+/// What failed first in this run, also when it says nothing about the mutant.
+pub fn what_failed(end: &JobEnd) -> Option<String> {
+    match end {
+        JobEnd::Done(result) => noticed(result).map(|by| by.name()),
+        _ => None,
+    }
+}
+
 fn noticed(result: &JobResult) -> Option<By> {
     result.failure()?;
     if let Some(test) = result.tests.iter().find(|t| t.state == State::Failed) {

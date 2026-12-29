@@ -318,8 +318,13 @@ pub struct Report {
     pub unreliable_tests: Vec<String>,
     /// The test that was running when there was no more time for other test files.
     pub still_running: Option<String>,
+    /// How many were used.
     pub workers: usize,
+    /// How many the setting `workers` allows, which can be more than there were.
+    pub workers_allowed: Option<usize>,
     pub one_worker_reason: Option<String>,
+    /// Why there were fewer than `workers_allowed`.
+    pub fewer_workers_reason: Option<String>,
     /// For Python: why each mutant that works while loading got a new pytest after all.
     pub warm_off: Option<String>,
     /// For Python: packages that the process for those sessions did not import ahead.
@@ -493,6 +498,8 @@ pub struct Facts<'a> {
     pub changed_lines: Option<Vec<LineRange>>,
     pub diff_base: Option<String>,
     pub max_survivors: usize,
+    /// The setting `workers`.
+    pub workers_allowed: Option<usize>,
     pub mutants: &'a [Mutant],
     pub skipped: &'a [Skipped],
     pub left_out: &'a [LeftOut],
@@ -604,7 +611,16 @@ impl Report {
             unreliable_tests: results.map_or_else(Vec::new, |r| r.unreliable_tests.clone()),
             still_running: results.and_then(|r| r.still_running.clone()),
             workers: results.map_or(0, |r| r.workers),
+            workers_allowed: facts.workers_allowed,
             one_worker_reason: results.and_then(|r| r.one_worker_reason.map(str::to_string)),
+            fewer_workers_reason: results
+                .filter(|r| {
+                    facts
+                        .workers_allowed
+                        .is_some_and(|allowed| r.workers < allowed)
+                })
+                .and_then(|r| r.one_worker_reason.or(r.fewer_workers_reason))
+                .map(str::to_string),
             warm_off: results.and_then(|r| r.warm_off.map(str::to_string)),
             warm_left_out: results.map_or_else(Vec::new, |r| r.warm_left_out.clone()),
             survivors,
@@ -829,8 +845,17 @@ impl Report {
         if !self.unreliable_tests.is_empty() {
             let _ = writeln!(out, "{}", unreliable(&self.unreliable_tests));
         }
-        if let Some(why) = &self.one_worker_reason {
-            let _ = writeln!(out, "Ran on 1 worker: {why}.");
+        let why = (self.fewer_workers_reason.as_ref()).or(self.one_worker_reason.as_ref());
+        if let Some(why) = why {
+            let of = match self.workers_allowed {
+                Some(allowed) if self.workers < allowed => format!(" of at most {allowed}"),
+                _ => String::new(),
+            };
+            let workers = match self.workers {
+                1 => "1 worker".to_string(),
+                n => format!("{n} workers"),
+            };
+            let _ = writeln!(out, "Ran on {workers}{of}: {why}.");
         }
         if let Some(why) = &self.warm_off {
             let _ = writeln!(
@@ -1348,6 +1373,7 @@ mod tests {
             diff_base: None,
             changed_lines: None,
             max_survivors: 2,
+            workers_allowed: None,
             mutants: &mutants,
             skipped: &[],
             ignored: Vec::new(),
@@ -1494,7 +1520,9 @@ mod tests {
             unreliable_tests: Vec::new(),
             still_running: None,
             workers: 1,
+            workers_allowed: None,
             one_worker_reason: None,
+            fewer_workers_reason: None,
             warm_off: None,
             warm_left_out: Vec::new(),
             survivors: vec![survivor(
@@ -1924,6 +1952,7 @@ Survived, worst first (10 of 10 places):
             no_test_loads_file: false,
             still_running: None,
             partial: false,
+            fewer_workers_reason: None,
             disturbed: Default::default(),
             has_other_reason: false,
             workers: 1,
@@ -1944,6 +1973,7 @@ Survived, worst first (10 of 10 places):
             diff_base: None,
             changed_lines: None,
             max_survivors: 2,
+            workers_allowed: None,
             mutants: &mutants,
             skipped: &skipped,
             ignored: Vec::new(),
@@ -1974,6 +2004,7 @@ Survived, worst first (10 of 10 places):
             diff_base: None,
             changed_lines: None,
             max_survivors,
+            workers_allowed: None,
             mutants: &found.mutants,
             skipped: &found.skipped,
             ignored: Vec::new(),
@@ -1988,6 +2019,7 @@ Survived, worst first (10 of 10 places):
                 no_test_loads_file: false,
                 still_running: None,
                 partial: false,
+                fewer_workers_reason: None,
                 disturbed: Default::default(),
                 has_other_reason: false,
                 workers: 1,
@@ -2102,6 +2134,7 @@ Survived, worst first (10 of 10 places):
             no_test_loads_file: false,
             still_running: None,
             partial: false,
+            fewer_workers_reason: None,
             disturbed: Default::default(),
             has_other_reason: false,
             workers: 1,
@@ -2122,6 +2155,7 @@ Survived, worst first (10 of 10 places):
             diff_base: None,
             changed_lines: None,
             max_survivors: 5,
+            workers_allowed: None,
             mutants: &mutants,
             skipped: &[],
             ignored: Vec::new(),
@@ -2262,6 +2296,7 @@ Survived, worst first (10 of 10 places):
             diff_base: None,
             changed_lines: None,
             max_survivors: 20,
+            workers_allowed: None,
             mutants: &found.mutants,
             skipped: &[],
             ignored: Vec::new(),

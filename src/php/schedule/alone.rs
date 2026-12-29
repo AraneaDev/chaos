@@ -53,11 +53,18 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             let is_disturbed = match (&kill, &outcome) {
                 (_, Outcome::TimedOut | Outcome::NotRun { .. }) => false,
                 (Some((before, by, _)), now) => before != now && !fails_anyway(by),
-                (None, now) => matches!(now, Outcome::Survived { .. }),
+                (None, now) => {
+                    name.is_some()
+                        && matches!(now, Outcome::Survived { .. } | Outcome::Killed { .. })
+                }
             };
-            if let Some(name) = name.filter(|_| is_disturbed) {
-                self.disturbed.lock().unwrap().add(name);
+            let mut disturbed = self.disturbed.lock().unwrap();
+            if is_disturbed {
+                disturbed.add(name);
+            } else if kill.is_some_and(|(before, ..)| before == outcome) {
+                disturbed.add_in_order();
             }
+            drop(disturbed);
             self.set(task.id, outcome);
         }
         Ok(())

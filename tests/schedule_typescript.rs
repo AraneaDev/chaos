@@ -100,6 +100,8 @@ impl World {
             line: None,
             settings: Settings {
                 workers: Some(2),
+                // The projects here are far too small for more than one.
+                workers_at_any_cost: true,
                 ..Settings::default()
             },
             notes: Vec::new(),
@@ -931,6 +933,42 @@ async fn a_test_that_disturbs_itself_kills_nothing() {
             "{disturbed:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn as_many_workers_as_asked_are_used_only_when_they_save_time() {
+    let source: String = (0..4)
+        .map(|n| format!("export function f{n}(a: number, b: number) {{ return a + b; }}\n"))
+        .collect();
+    let audited = async |tests: &str| {
+        let files = [("src/price.ts", &*source), ("tests/price.test.ts", tests)];
+        let mut world = World::new(5, &files).await;
+        world.settings.workers = Some(3);
+        world.settings.workers_at_any_cost = false;
+        world.memory = 8 << 30;
+        world.audit().await.unwrap()
+    };
+    let calls = "price.f0(3, 2) + price.f1(3, 2) + price.f2(3, 2) + price.f3(3, 2)";
+    let start =
+        "import { expect, test } from \"vitest\";\nimport * as price from \"../src/price\";\n";
+    let quick = format!("{start}test(\"all\", () => {{ expect({calls}).toBe(20); }});\n");
+    let results = audited(&quick).await;
+    assert_eq!((results.workers, results.one_worker_reason), (1, None));
+    assert_eq!(
+        results.fewer_workers_reason,
+        Some("more would not save time")
+    );
+    let slow = (0..6).map(|n| {
+        format!(
+            "test(\"slow {n}\", async () => {{
+               expect({calls}).toBeTypeOf(\"number\");
+               await new Promise((done) => setTimeout(done, 400));
+             }});\n"
+        )
+    });
+    let slow: String = slow.collect();
+    let results = audited(&format!("{start}{slow}")).await;
+    assert_eq!(results.workers, 3, "{:?}", results.fewer_workers_reason);
 }
 
 #[tokio::test]

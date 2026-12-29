@@ -85,6 +85,8 @@ pub struct Results {
     pub workers: usize,
     /// Why that was only one, when the tests were the reason.
     pub one_worker_reason: Option<&'static str>,
+    /// Why there were not more, for when the user allows more.
+    pub fewer_workers_reason: Option<&'static str>,
     /// Tests that only seemed to catch changes, because of what other workers did.
     pub disturbed: Disturbed,
     /// Jobs that the final checks of the killing tests needed.
@@ -323,6 +325,7 @@ async fn audit<'a, P: Fn(Progress)>(
             has_other_reason: false,
             workers: 1,
             one_worker_reason: None,
+            fewer_workers_reason: None,
             disturbed: Disturbed::default(),
             confirm_jobs: 0,
             warm_sessions: 0,
@@ -351,7 +354,7 @@ async fn audit<'a, P: Fn(Progress)>(
             reruns_left: signals::MOST_RERUNS,
         })
         .collect();
-    let (lanes, one_worker_reason) =
+    let (lanes, one_worker_reason, fewer_workers_reason) =
         more_lanes(env, lane, &seen, &tasks, first_run_took, copies).await?;
     *others = lanes;
     let workers = others.len() + 1;
@@ -413,6 +416,7 @@ async fn audit<'a, P: Fn(Progress)>(
         has_other_reason: false,
         workers,
         one_worker_reason,
+        fewer_workers_reason,
         disturbed: board.disturbed(),
         confirm_jobs: board.confirm_jobs(),
         warm_sessions: env.warm.sessions(),

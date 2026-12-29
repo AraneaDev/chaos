@@ -1,9 +1,9 @@
 //! Tests mutants in several lanes at once. The outcomes are the same as with one lane: what load
 //! or another lane can change is done once more with nothing else running, see `beside.rs`.
 
-use super::beside::{self, Parts};
+use super::beside::{self, Disturbed, Parts};
 use super::confirm::Noticed;
-use super::first_run::{Seen, plain_job};
+use super::first_run::{Measured, Seen, plain_job};
 use super::lane::{Env, Halt, Lane, Open, UnderLoad};
 use super::mutants::{Tested, in_own_session, in_shared_session};
 use super::together::{
@@ -50,7 +50,8 @@ impl Task {
 }
 
 /// Opens lanes next to `main`, as many as are worth it and fit. A lane that cannot be made
-/// is no error. With a reason when the tests do not allow more than one.
+/// is no error. The first reason is there when the tests do not allow more than one, the second
+/// tells why there are not more in any case.
 pub async fn more_lanes<'a>(
     env: &'a Env<'a>,
     main: &mut Lane<'a>,
@@ -58,22 +59,26 @@ pub async fn more_lanes<'a>(
     tasks: &[Task],
     first_run: Duration,
     copies: &'a Copies,
-) -> Result<(Vec<Lane<'a>>, Option<&'static str>), Failure> {
+) -> Result<(Vec<Lane<'a>>, Option<&'static str>, Option<&'static str>), Failure> {
     let settings = env.ctx.settings;
     // Every lane has a session that waits and a job.
     let each = main.memory() + env.watch.peak();
     let machine = env.watch.machine();
-    let count = worker_count(&machine, each, settings).min(tasks.len());
-    let chosen = settings.workers.is_some();
-    if count < 2 || !main.has_shared_open() {
-        return Ok((Vec::new(), None));
+    let fitting = worker_count(&machine, each, settings);
+    let count = fitting.min(tasks.len());
+    let limit = beside::limit_of(fitting, tasks.len());
+    if count < 2 {
+        return Ok((Vec::new(), None, Some(limit)));
+    }
+    if !main.has_shared_open() {
+        return Ok((Vec::new(), None, Some(beside::NO_START)));
     }
     let made = env.ctx.sandbox.made();
-    if !chosen && !is_worth_it(count, main, seen, tasks, made) {
-        return Ok((Vec::new(), None));
+    if !settings.workers_at_any_cost && !is_worth_it(count, main, seen, tasks, made) {
+        return Ok((Vec::new(), None, Some(beside::NO_GAIN)));
     }
     if first_run > settings.time_limit / 10 {
-        return Ok((Vec::new(), Some(FIRST_RUN_TOOK_LONG)));
+        return Ok((Vec::new(), Some(FIRST_RUN_TOOK_LONG), None));
     }
     let extra = fitting_copies(env.ctx.sandbox).min(count - 1);
     let new = copy(env, extra).await?;
@@ -87,40 +92,50 @@ pub async fn more_lanes<'a>(
     for lane in join_all(opening.collect()).await {
         lanes.extend(lane?);
     }
+    let limit = match lanes.len() + 1 < count {
+        true => beside::NO_START,
+        false => limit,
+    };
     if lanes.is_empty() {
-        return Ok((lanes, None));
+        return Ok((lanes, None, Some(limit)));
     }
     let why_not = why_not_side_by_side(env, main, &mut lanes, seen).await?;
     if why_not.is_some() {
         close_all(&mut lanes).await;
         lanes.clear();
     }
-    Ok((lanes, why_not))
+    Ok((lanes, why_not, Some(limit)))
 }
 
 /// Whether more lanes save more time than it takes to make them.
 fn is_worth_it(count: usize, main: &Lane<'_>, seen: &Seen, tasks: &[Task], made: Made) -> bool {
     let all_tests = Duration::from_millis(seen.tests.iter().map(|m| m.test.millis).sum());
-    let one = |task: &Task| {
-        if task.while_loading {
-            main.start_time() + all_tests + PER_JOB
-        } else {
-            let tests = seen.tests.iter().filter(|m| m.reached.contains(&task.id));
-            Duration::from_millis(tests.map(|m| m.test.millis).sum()) + PER_JOB
-        }
-    };
-    let alone: Duration = tasks.iter().map(one).sum();
-    // As if each test takes the same.
-    let one_test = all_tests / u32::try_from(seen.tests.len().max(1)).unwrap_or(u32::MAX);
-    let once_more = |task: &Task| match task.while_loading {
-        true => main.start_time() + one_test + PER_JOB,
-        false => one_test + PER_JOB,
-    };
-    let once_more = tasks.iter().map(once_more).sum();
+    let (alone, once_more) = costs(tasks, &seen.tests, main.start_time());
     let others = u32::try_from(count - 1).unwrap_or(u32::MAX);
     // The copies are made one after the other, the rest is done side by side.
     let making = made.took * others + main.start_time() + all_tests;
     beside::is_worth_it(count, alone, once_more, making)
+}
+
+/// What all these take with one worker, and what one test of each takes once more.
+fn costs(tasks: &[Task], tests: &[Measured], start: Duration) -> (Duration, Duration) {
+    let (mut alone, mut once_more) = (Duration::ZERO, Duration::ZERO);
+    for task in tasks {
+        let reach = |m: &&Measured| task.while_loading || m.reached.contains(&task.id);
+        let tests = tests.iter().filter(reach);
+        let millis: Vec<u64> = tests.map(|m| m.test.millis).collect();
+        let all = Duration::from_millis(millis.iter().sum());
+        // As if each of its tests takes the same. Others say nothing about it.
+        let one = all / u32::try_from(millis.len().max(1)).unwrap_or(u32::MAX);
+        let session = if task.while_loading {
+            start
+        } else {
+            Duration::ZERO
+        };
+        alone += session + all + PER_JOB;
+        once_more += session + one + PER_JOB;
+    }
+    (alone, once_more)
 }
 
 /// Makes copies of the project until one fails.
@@ -222,6 +237,10 @@ pub async fn test_all<'a, P: Fn(Progress)>(
 ) -> Result<(), Failure> {
     let mut left = VecDeque::from(tasks);
     let mut again = Vec::new();
+    // That was found at the end of the tasks before these.
+    if others.is_empty() && !left.is_empty() && board.disturbed().is_too_much() {
+        board.change_disturbed(|disturbed| disturbed.one_worker_after = true);
+    }
     let mut parts = Parts::new(others.len() + 1);
     while !left.is_empty() {
         let size = parts.next(others.len() + 1, left.len());
@@ -326,6 +345,7 @@ async fn test_caught<P: Fn(Progress)>(
     beside: Tested,
 ) -> Result<(), Failure> {
     board.waits_no_longer(task.id);
+    let mut is_alone_enough = true;
     if let Some(Noticed::By(test)) = &beside.noticed {
         let mut trial = task.trial(seen);
         trial.keep_only(|id| id == test.id);
@@ -334,7 +354,7 @@ async fn test_caught<P: Fn(Progress)>(
                 board.take(task.id, tested);
                 return Ok(());
             }
-            Ok(_) => {}
+            Ok(_) => is_alone_enough = false,
             Err(halt) => {
                 board.take(task.id, not_run(halt)?);
                 return Ok(());
@@ -342,13 +362,21 @@ async fn test_caught<P: Fn(Progress)>(
         }
     }
     let went = test(env, lane, seen, board, task, Beside::Nothing).await?;
-    // It can need the tests before it to notice the mutant, and then it does so again. Without
-    // time nobody knows.
-    if let (Went::Done(now), Outcome::Killed { test }) = (went, beside.outcome) {
-        let again = matches!(&now, Outcome::Killed { test: now } if *now == test);
-        if !again && !matches!(now, Outcome::TimedOut | Outcome::NotRun { .. }) {
-            board.change_disturbed(|disturbed| disturbed.add(test));
+    let Went::Done(now) = went else {
+        return Ok(());
+    };
+    if now == beside.outcome {
+        // It needs the tests before it to notice the mutant.
+        if !is_alone_enough {
+            board.change_disturbed(Disturbed::add_in_order);
         }
+    // Without time nobody knows.
+    } else if !matches!(now, Outcome::TimedOut | Outcome::NotRun { .. }) {
+        let test = match beside.outcome {
+            Outcome::Killed { test } => Some(test),
+            _ => beside.failed_early,
+        };
+        board.change_disturbed(|disturbed| disturbed.add(test));
     }
     Ok(())
 }
@@ -367,6 +395,7 @@ fn not_run(halt: Halt) -> Result<Tested, Failure> {
     Ok(Tested {
         outcome: Outcome::NotRun { reason },
         noticed: None,
+        failed_early: None,
     })
 }
 
@@ -459,9 +488,17 @@ fn can_differ(outcome: &Outcome, lane: usize, load: UnderLoad) -> bool {
     }
 }
 
-/// Whether a test failed while something ran beside it, which can be why it did.
+/// Whether a test failed while something ran beside it, which can be why it did. One that fails
+/// before it comes to the mutant leaves it without a result.
 fn is_only_seen_beside(outcome: &Outcome, load: UnderLoad) -> bool {
-    load.others_ran && matches!(outcome, Outcome::Killed { .. })
+    let is_that = matches!(
+        outcome,
+        Outcome::Killed { .. }
+            | Outcome::NotMeasured {
+                reason: reason::NOT_REACHED_AGAIN | reason::NO_RESULT
+            }
+    );
+    load.others_ran && is_that
 }
 
 pub async fn close_all(lanes: &mut [Lane<'_>]) {
@@ -476,7 +513,39 @@ pub async fn close_all(lanes: &mut [Lane<'_>]) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::trial::KnownTest;
     use super::*;
+
+    #[test]
+    fn a_slow_test_that_reaches_nothing_does_not_count() {
+        let test = |id: &str, millis, reached: &[u32]| Measured {
+            test: KnownTest {
+                id: id.to_string(),
+                millis,
+            },
+            reached: reached.to_vec(),
+            loading: Vec::new(),
+        };
+        let tests = [
+            test("a", 100, &[1]),
+            test("b", 300, &[1]),
+            test("slow", 9000, &[]),
+        ];
+        let task = |while_loading| Task {
+            id: 1,
+            while_loading,
+            reruns_left: 0,
+        };
+        let millis = Duration::from_millis;
+        let start = millis(1000);
+        assert_eq!(
+            costs(&[task(false), task(false)], &tests, start),
+            (2 * (millis(400) + PER_JOB), 2 * (millis(200) + PER_JOB))
+        );
+        let (alone, once_more) = costs(&[task(true)], &tests, start);
+        assert_eq!(alone, start + millis(9400) + PER_JOB);
+        assert_eq!(once_more, start + millis(9400) / 3 + PER_JOB);
+    }
 
     #[test]
     fn failed_session_of_another_lane_is_not_final() {
@@ -496,6 +565,14 @@ mod tests {
         assert!(is_only_seen_beside(&killed, others_ran));
         assert!(!is_only_seen_beside(&killed, alone));
         assert!(!is_only_seen_beside(&Outcome::NotReached, others_ran));
+        for reason in [reason::NOT_REACHED_AGAIN, reason::NO_RESULT] {
+            assert!(is_only_seen_beside(&not_measured(reason), others_ran));
+            assert!(!is_only_seen_beside(&not_measured(reason), alone));
+        }
+        assert!(!is_only_seen_beside(
+            &not_measured(reason::OTHER_TESTS),
+            others_ran
+        ));
         assert!(!can_differ(
             &not_measured(reason::OTHER_TESTS),
             1,

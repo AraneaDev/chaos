@@ -95,6 +95,8 @@ pub struct Trial {
     /// A test that reached the mutant in the first run no longer does, so it has no valid
     /// result.
     no_longer_reached: bool,
+    /// The first test that failed before it came to the mutant.
+    failed_early: Option<usize>,
     outcome: Option<Outcome>,
     decided_by: Option<usize>,
     /// What a signal that ended a job says.
@@ -126,6 +128,7 @@ impl Trial {
             check: None,
             lost,
             no_longer_reached: false,
+            failed_early: None,
             decided_by: None,
             judge: Judge::of_a_mutant(MOST_RERUNS),
         }
@@ -156,6 +159,10 @@ impl Trial {
     /// The test that went wrong, when the outcome is that of a mutant that was noticed.
     pub fn decided_by(&self) -> Option<&KnownTest> {
         self.decided_by.map(|test| &self.tests[test].test)
+    }
+
+    pub fn failed_early(&self) -> Option<&str> {
+        self.failed_early.map(|t| self.tests[t].test.id.as_str())
     }
 
     /// The next step, the same one until `record` or `record_check` is called.
@@ -222,6 +229,7 @@ impl Trial {
                     } else {
                         // The mutant has not run, so it cannot have done it. Alone this
                         // test may still reach it.
+                        self.failed_early.get_or_insert(job[failed]);
                         self.no_longer_reached |= failed == 0 && self.tests[job[0]].reached;
                         self.one_by_one(&job[failed.max(1)..]);
                     }

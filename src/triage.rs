@@ -6,6 +6,7 @@ use crate::audit::{AuditError, AuditRequest, audit_with, blocking, list, remove_
 use crate::changed::{ChangedError, changed_files, checked_base};
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::ignored::{FILE, load_ignored};
+use crate::limits::Machine;
 use crate::project::{Language, SetupError, allowed_folder, git, language_off, locate};
 use crate::report::{ProgressText, Report, Shown, Survivor, copy_is_left, name};
 use crate::rust::build::BuildFolders;
@@ -434,7 +435,7 @@ async fn triage_with(
         tracker.start(index);
         let ask = file_request(&request, &planned.file, Some(limit));
         let on = |done| tracker.audit(done);
-        match audit_with(ask, user, stop.clone(), on, builds).await {
+        match audit_with(ask, user, stop.clone(), on, builds, &Machine::now).await {
             Ok(report) if report.mutants == 0 => nothing_to_change += 1,
             Ok(report) => {
                 take_notes(&mut notes, &report, name);
