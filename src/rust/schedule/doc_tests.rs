@@ -15,8 +15,8 @@ use super::first_run::{LeftOut, Pass, Seen, Test, known, run_all};
 use super::lane::{Lane, Said};
 use super::{NOT_ALL_RAN, Work, judge, say_less};
 use crate::mutant::Outcome;
-use crate::rust::build::{BuildError, doc_tests, fail_without_changes, has_doc_tests};
-use crate::rust::build::{run_without_changes, shows_example};
+use crate::rust::build::{BuildError, Examples, doc_tests, fail_without_changes, has_doc_tests};
+use crate::rust::build::{run_without_changes, shows_example, without_const};
 use crate::rust::instrument::Instrumented;
 use crate::rust::kept::first_with;
 use crate::rust::session::End;
@@ -32,6 +32,8 @@ const SEES_SWITCHES: &str =
     "a doc test can notice it, and does not work with the changes of Chaos in the file";
 const IN_A_CONSTANT: &str = "a doc test can use its function in a constant";
 const NOT_KNOWN: &str = "there was no time to find out whether a doc test can notice it";
+const ONE_NAME: &str =
+    "a doc test can notice it that has the same name as another one, and only one of them works";
 const NOT_BUILT: &str = "the doc tests could not be built, and one of them can notice it";
 
 /// What the report needs of them.
@@ -51,6 +53,8 @@ pub struct DocTestsRun {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Known {
     Some,
+    /// Only some that can notice a change in a `const` function, while they compile.
+    OnlyCompiled,
     None,
     /// Or not looked at, because it seems to have them.
     Unknown,
@@ -58,7 +62,7 @@ pub enum Known {
 
 /// Looks for doc tests before the changes are judged, because there can be no time for that later.
 /// When the sources show examples, that would take as long as building them, and is left out.
-pub async fn look_for_doc_tests(work: &Work<'_>) -> Result<Known, Failure> {
+pub async fn look_for_doc_tests(work: &Work<'_>, built: &Instrumented) -> Result<Known, Failure> {
     let workspace = work.ctx.workspace;
     if !workspace.chosen.iter().any(|target| target.doctest) {
         return Ok(Known::None);
@@ -70,12 +74,13 @@ pub async fn look_for_doc_tests(work: &Work<'_>) -> Result<Known, Failure> {
     }
     work.copy(CopyStates::put_back_loaded).await?;
     let end = Instant::now() + work.bounds.left() / 10;
-    let found = has_doc_tests(&work.build_context(), end).await;
+    let found = has_doc_tests(&work.build_context(), built, end).await;
     // As in `try_doc_tests`.
     work.note_loaded().await?;
     Ok(match unless_stopped(found)? {
-        Ok(true) => Known::Some,
-        Ok(false) => Known::None,
+        Ok(Examples::Run) => Known::Some,
+        Ok(Examples::OnlyCompile) => Known::OnlyCompiled,
+        Ok(Examples::None) => Known::None,
         Err(_) => Known::Unknown,
     })
 }
@@ -99,9 +104,13 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
         )
     };
     let all = work.ctx.mutants.iter().map(|m| m.id).filter(is_open);
-    let open: BTreeSet<u32> = all
+    let mut open: BTreeSet<u32> = all
         .filter(|id| built.switched.binary_search(id).is_ok())
         .collect();
+    if there == Known::OnlyCompiled {
+        let inside = without_const(built);
+        open.retain(|id| inside.contains(id));
+    }
     if open.is_empty() || there == Known::None {
         return Ok(done);
     }
@@ -194,16 +203,22 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
         let test = &made.ready[test];
         (test.package.clone(), test.program.target.clone())
     };
-    let mut suspects = made.not_ready.clone();
-    suspects.extend(failing.keys().map(|&test| name(test)));
-    let broken = broken(work, &suspects).await?;
+    let mut unusable = made.not_ready.clone();
+    unusable.extend(failing.keys().map(|&test| name(test)));
+    let suspects = unusable.union(&made.not_compiled).cloned().collect();
+    let (broken, mixed) = broken(work, &suspects).await?;
     for (test, reached) in failing {
         if !broken.contains(&name(test)) {
             seen.is_unfinished = true;
             seen.left_out.insert(test, (LeftOut::SeesSwitches, reached));
         }
     }
-    let sees: Names = suspects.difference(&broken).cloned().collect();
+    let sees_constants = made.sees_constants || !made.not_compiled.is_subset(&broken);
+    let mixed: Names = mixed.intersection(&unusable).cloned().collect();
+    let sees = unusable
+        .iter()
+        .filter(|it| !broken.contains(it) && !mixed.contains(it));
+    let sees: Names = sees.cloned().collect();
     seen.tests = tests;
 
     let own = Mutex::new(Tally::new(open.len(), |_: Progress| ()));
@@ -233,14 +248,19 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
     for (id, outcome) in own.lock().unwrap().take() {
         late += usize::from(join(&mut tally.lock().unwrap(), id, outcome));
     }
-    if made.ready.len() > made.with_const {
-        let missing = open.intersection(&made.not_in_second).copied().collect();
-        not_measured(tally, &missing, IN_A_CONSTANT);
+    if sees_constants {
+        let inside = open.intersection(&made.in_constants).copied().collect();
+        not_measured(tally, &inside, IN_A_CONSTANT);
     }
     // What such a one would have reached nobody knows.
     if made.not_ready.iter().any(|test| sees.contains(test)) {
         not_measured(tally, &open, SEES_SWITCHES);
     }
+    if made.not_ready.iter().any(|test| mixed.contains(test)) {
+        not_measured(tally, &open, ONE_NAME);
+    }
+    // As when they cannot be built with the changes.
+    done.is_partial |= !sees.is_empty() || !mixed.is_empty();
 
     done.run = seen.tests.len() - seen.not_run.len();
     done.used = seen.known.len();
@@ -282,6 +302,13 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
             of(&sees)
         ));
     }
+    if !mixed.is_empty() {
+        done.notes.push(format!(
+            "More doc tests have this name, and only some of them work without a change, so no \
+             change is judged by those that fail: {}.",
+            of(&mixed)
+        ));
+    }
     Ok(done)
 }
 
@@ -293,7 +320,7 @@ impl DocTestsRun {
         open: &BTreeSet<u32>,
         there: Known,
     ) {
-        if there == Known::Some {
+        if there != Known::Unknown {
             return self.no_time(not_measured(tally, open, NOT_ALL_RAN));
         }
         let those = match not_measured(tally, open, NOT_KNOWN) {
@@ -407,10 +434,10 @@ async fn first_pass<'a>(
     run_all(work, lanes, tests, all, until).await
 }
 
-/// Those that do not pass on the file of the project. None when that could not be found out.
-async fn broken(work: &Work<'_>, tests: &Names) -> Result<Names, Failure> {
+/// Those that do not pass on the file of the project, and the names of which only some do. None when that could not be found out.
+async fn broken(work: &Work<'_>, tests: &Names) -> Result<(Names, Names), Failure> {
     if tests.is_empty() {
-        return Ok(Names::new());
+        return Ok(Default::default());
     }
     work.copy(CopyStates::put_back_loaded).await?;
     let end = Instant::now() + work.bounds.left() / 2;

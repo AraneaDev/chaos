@@ -9,10 +9,12 @@ mod rust;
 mod rust_audit;
 
 use chaos::mutant::Outcome;
+use chaos::schedule::Failure;
 use rust::manifest;
 use rust_audit::*;
 use std::fs;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// Its test looks at nothing.
 const QUIET: &str = "    #[test] fn quiet() { add(1, 2); }";
@@ -284,6 +286,7 @@ async fn a_doc_test_that_reads_the_source() {
     audit.has_survived(DIVIDED);
     assert_eq!(world.notes.len(), 1, "{:?}", world.notes);
     assert!(world.notes[0].contains("works on the original file"));
+    assert!(audit.results.partial);
 }
 
 #[tokio::test]
@@ -296,4 +299,152 @@ async fn a_doc_test_that_fails_once_proves_nothing() {
     let mut world = World::with(&shown(example, ADD), QUIET).await;
     let audit = world.audit(&[MINUS]).await;
     audit.is_not_measured(MINUS, "once");
+}
+
+/// A function in a constant runs while the doc test compiles, and Chaos takes that `const` away.
+#[tokio::test]
+async fn what_only_compiles_can_notice_a_change_in_a_const_function() {
+    let code = |example: &str| shown(example, &ADD.replace("fn", "const fn")) + TIMES;
+    for example in [
+        "```no_run\nconst _: () = assert!(a::add(5, 2) == 7);\n```",
+        "```compile_fail\nconst _: () = assert!(a::add(5, 2) == 0);\n```",
+    ] {
+        let mut world = World::with(&code(example), QUIET).await;
+        let audit = world.audit(&[MINUS, DIVIDED]).await;
+        audit.is_not_measured(MINUS, "in a constant");
+        assert_eq!(audit.of(DIVIDED), &Outcome::NotReached);
+        assert!(world.notes.is_empty(), "{:?}", world.notes);
+    }
+    let broken = code("```no_run\nconst _: () = assert!(a::add(5, 2) == 8);\n```");
+    let mut world = World::with(&broken, QUIET).await;
+    let audit = world.audit(&[MINUS]).await;
+    audit.has_survived(MINUS);
+    assert_eq!(world.notes.len(), 1, "{:?}", world.notes);
+    assert!(world.notes[0].starts_with("This doc test fails without any change"));
+}
+
+/// A macro makes them, so rustdoc gives them one line and one name.
+#[tokio::test]
+async fn doc_tests_with_one_name() {
+    let twins = |examples: [&str; 2]| {
+        let [one, other] = examples.map(|example| example.replace('\n', "\\n"));
+        format!(
+            "pub struct V;
+macro_rules! from {{ ($($t:ty, $example:expr;)*) => {{ $(
+    impl From<$t> for V {{
+        #[doc = $example]
+        fn from(_: $t) -> V {{ V }}
+    }}
+)* }} }}
+from! {{ u8, \"{one}\"; u16, \"{other}\"; }}
+pub fn checked(e: i32) {{ if e > 4 {{ panic!(\"too many\") }} }}
+pub fn halved(f: i32) {{ if f != 4 {{ panic!(\"not four\") }} }}
+{ADD}
+{TIMES}"
+        )
+    };
+    let sum = "```\nassert_eq!(a::add(5, 2), 7);\n```";
+    let product = "```\nassert_eq!(a::times(4, 2), 8);\n```";
+    for toml in [manifest("a", ""), of_2024()] {
+        let mut world = World::with(&twins([sum, product]), QUIET).await;
+        world.repo.write("repo/Cargo.toml", &toml);
+        let audit = world.audit(&[MINUS, DIVIDED]).await;
+        for change in [MINUS, DIVIDED] {
+            assert!(matches!(audit.of(change), Outcome::Killed { .. }));
+        }
+        assert_eq!(audit.results.of_rust.as_ref().unwrap().doc_tests, 2);
+        assert!(world.notes.is_empty(), "{:?}", world.notes);
+    }
+    let (checked, halved) = (
+        "```should_panic\na::checked(5);\n```",
+        "```should_panic\na::halved(5);\n```",
+    );
+    let mut world = World::with(&twins([checked, halved]), QUIET).await;
+    let changes = [("e > 4", "e < 4"), ("f != 4", "f == 4")];
+    let audit = world.audit(&changes).await;
+    for change in changes {
+        assert!(matches!(audit.of(change), Outcome::Killed { .. }));
+    }
+    // A world that is left holds back the next one.
+    drop(world);
+    // One of them fails without a change too, and the name does not say which.
+    let mut world = World::with(&twins([sum, &product.replace('8', "9")]), QUIET).await;
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    assert!(matches!(audit.of(MINUS), Outcome::Killed { .. }));
+    audit.is_not_measured(DIVIDED, "could not be used");
+    assert!(audit.results.partial);
+    assert_eq!(world.notes.len(), 1, "{:?}", world.notes);
+    assert!(world.notes[0].starts_with("More doc tests have this name"));
+}
+
+/// The runner, the flags and the variables of the project, and doc tests in other places.
+#[tokio::test]
+async fn doc_tests_as_the_project_has_them() {
+    let less = "pub fn less(e: i32, f: i32) -> i32 { e - f }";
+    let code =
+        format!("#![doc = include_str!(\"../README.md\")]\npub mod more;\n{ADD}\n{TIMES}\n{less}");
+    let mut world = World::with(&code, QUIET).await;
+    let workspace = manifest("a", "[workspace]\nmembers = [\"b\"]\n");
+    let of_b = manifest("b", "[dependencies]\na = { path = \"..\" }\n");
+    let runner = world.outside("run.sh");
+    let runner = runner.to_str().unwrap();
+    let config = format!(
+        "[target.'cfg(all())']\nrunner = [\"sh\", \"{runner}\"]\n\
+         [build]\nrustdocflags = [\"--cfg\", \"flagged\"]\n[env]\nSET = \"yes\"\n"
+    );
+    let own = "/// ```
+/// assert!(cfg!(flagged));
+/// assert_eq!(std::env::var(\"SET\").unwrap(), \"yes\");
+/// assert_eq!(std::env::var(\"BY_RUNNER\").unwrap(), \"yes\");
+/// assert_eq!(a::add(5, 2), 7);
+/// ```
+pub fn more() {}
+";
+    let of_other = "/// ```\n/// assert_eq!(a::less(5, 3), 2);\n/// ```\npub fn other() {}\n";
+    for (file, text) in [
+        ("run.sh", "BY_RUNNER=yes exec \"$@\"\n"),
+        ("repo/.cargo/config.toml", &config),
+        ("repo/Cargo.toml", &workspace),
+        (
+            "repo/README.md",
+            "```\nassert_eq!(a::times(4, 2), 8);\n```\n",
+        ),
+        ("repo/src/more.rs", own),
+        ("repo/b/Cargo.toml", &of_b),
+        ("repo/b/src/lib.rs", of_other),
+    ] {
+        world.repo.write(file, text);
+    }
+    world.settings.tests = Some(vec![".".to_string(), "b".to_string()]);
+    let more = ("e - f", "e + f");
+    let audit = world.audit(&[MINUS, DIVIDED, more]).await;
+    for (change, file) in [
+        (MINUS, "src/more.rs - "),
+        (DIVIDED, "src/lib.rs - (line 1)"),
+        (more, "other (line 1) (b)"),
+    ] {
+        let by = audit.of(change);
+        assert!(
+            matches!(by, Outcome::Killed { test } if test.contains(file)),
+            "{by:?} {:?}",
+            world.notes
+        );
+    }
+    assert!(world.notes.is_empty(), "{:?}", world.notes);
+}
+
+#[tokio::test]
+async fn a_cancel_while_rustdoc_runs_leaves_nothing() {
+    let mut world = World::with(&shown("```\na::add(5, 2);\n```", ADD), QUIET).await;
+    let (stop, base) = (CancellationToken::new(), world.repo.base.clone());
+    let cancel = async {
+        let is_rustdoc = |command: &String| command.contains("--test-runtool");
+        while !processes_in(&base).iter().any(is_rustdoc) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        stop.cancel();
+    };
+    let audit = world.try_audit(&[MINUS], stop.clone());
+    let ((_, results), ()) = tokio::join!(audit, cancel);
+    assert_eq!(results.unwrap_err(), Failure::Cancelled);
 }

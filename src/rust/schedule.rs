@@ -371,7 +371,7 @@ async fn audit<'a, P: Fn(Progress)>(
     }
     let ids: Vec<u32> = open.intersection(&reached).copied().collect();
     let has_statics = built.instrumented.has_statics;
-    let there = look_for_doc_tests(work).await?;
+    let there = look_for_doc_tests(work, &built.instrumented).await?;
     let (round, left, why) = judge(work, &seen, tally, &mut lanes, ids, has_statics).await?;
     if let Some(why) = why {
         one_lane = Some(why);

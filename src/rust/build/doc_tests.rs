@@ -15,14 +15,16 @@
 //!   name is found, and nothing is said about the changes.
 //! - A doc test with `should_panic` passes for rustdoc when the script fails, so nothing names it.
 //!   When there are more of them, they are built once more, one after the other.
-//! - Those with `no_run` and `compile_fail` never come to a change, and are left out.
+//! - Those with `no_run` and `compile_fail` never come to a switch. But a function that is used in a
+//!   constant runs while they compile, and Chaos takes the `const` of a changed function away. So a
+//!   `no_run` that does not compile is built once more with each `const` in place.
 
 use super::wrapper::{Cargo, DOC_FOLDER, cannot_prepare, for_shell, read_start, recorder_in};
 use super::wrapper::{Round, Start, with_helper};
 use super::{BuildContext, BuildError, Instrumented, Without, put, with_original, write};
 use crate::process::private_folder;
 use crate::rust::cargo::{Program, TargetKind};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -51,12 +53,33 @@ pub struct DocTest {
 pub struct DocTests {
     pub ready: Vec<DocTest>,
     /// Those that rustdoc did not compile, or that could not be found again, by package and name.
-    pub not_ready: BTreeSet<(String, String)>,
-    /// Those of `ready` before this one know all changes. The others are of a build in which every
-    /// `const` of a function was left where it is.
-    pub with_const: usize,
-    /// The changes that are not in that second build.
-    pub not_in_second: BTreeSet<u32>,
+    pub not_ready: Names,
+    /// Those with `no_run` that rustdoc did not compile, also not with each `const` in place.
+    pub not_compiled: Names,
+    /// One of them uses a function in a constant, or could: `compile_fail` does not tell.
+    pub sees_constants: bool,
+    pub has_compile_fail: bool,
+    /// The changes in functions that lost their `const`, and all that are not in the second build,
+    /// in which they have it.
+    pub in_constants: BTreeSet<u32>,
+}
+
+/// Which doc tests can notice something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Examples {
+    Run,
+    /// Only while they compile, so only a change in a `const` function.
+    OnlyCompile,
+    None,
+}
+
+/// The changes in functions whose `const` is taken away.
+pub fn without_const(built: &Instrumented) -> BTreeSet<u32> {
+    let own = built.functions.iter().filter(|it| it.const_at.is_some());
+    let inside = own.flat_map(|function| &function.mutants).copied();
+    inside
+        .filter(|id| built.switched.binary_search(id).is_ok())
+        .collect()
 }
 
 /// Builds all doc tests with the changes that `built` has. For after everything else that needs the
@@ -73,16 +96,17 @@ pub async fn doc_tests(
         let mut keep = Keep::new(ctx, &mut cargo, &folder, package)?;
         keep.build(&[], &mut found).await?;
     }
-    found.with_const = found.ready.len();
-    let functions = built.functions.iter();
-    let keep_const: BTreeSet<usize> = functions.filter_map(|function| function.const_at).collect();
-    let has_lost = |id: &u32| {
-        let mut own = built.functions.iter().filter(|it| it.const_at.is_some());
-        own.any(|function| function.mutants.contains(id))
-    };
-    if found.not_ready.is_empty() || !built.switched.iter().any(has_lost) {
+    found.in_constants = without_const(built);
+    if found.in_constants.is_empty() {
+        found.not_compiled.clear();
         return Ok(found);
     }
+    found.sees_constants = found.has_compile_fail;
+    if found.not_ready.is_empty() && found.not_compiled.is_empty() {
+        return Ok(found);
+    }
+    let functions = built.functions.iter();
+    let keep_const: BTreeSet<usize> = functions.filter_map(|function| function.const_at).collect();
     // One that uses such a function in a constant of its own only compiles with the `const`.
     let all = ctx.found.mutants.iter().map(|m| m.id);
     let without = Without {
@@ -92,10 +116,12 @@ pub async fn doc_tests(
     let input = Arc::new((ctx.source.to_string(), ctx.found.clone()));
     let second = write(ctx, &input, &without).await?;
     let missing = std::mem::take(&mut found.not_ready);
+    let only_compile = std::mem::take(&mut found.not_compiled);
+    let with_all = found.ready.len();
     put(ctx, &second.source)?;
     let tried = async {
         for package in packages(ctx) {
-            let of_it = missing.iter().filter(|(of, _)| of == package);
+            let of_it = missing.union(&only_compile).filter(|(of, _)| of == package);
             let names: Vec<String> = of_it.map(|(_, name)| name.clone()).collect();
             if !names.is_empty() {
                 let mut keep = Keep::new(ctx, &mut cargo, &folder, package)?;
@@ -108,10 +134,13 @@ pub async fn doc_tests(
     put(ctx, &built.source)?;
     tried?;
     let is_missing = |id: &&u32| second.switched.binary_search(id).is_err();
-    found.not_in_second = built.switched.iter().filter(is_missing).copied().collect();
-    // What was not even listed the second time.
+    let more = built.switched.iter().filter(is_missing);
+    found.in_constants.extend(more);
+    found.sees_constants |= found.ready.len() > with_all;
+    // Or it was not even listed the second time.
+    found.sees_constants |= !only_compile.is_subset(&found.not_compiled);
     for (package, name) in missing {
-        let mut ready = found.ready.iter();
+        let mut ready = found.ready[with_all..].iter();
         if !ready.any(|test| test.package == package && test.program.target == name) {
             found.not_ready.insert((package, name));
         }
@@ -119,20 +148,28 @@ pub async fn doc_tests(
     Ok(found)
 }
 
-/// Whether there are doc tests that run. This builds them too, so it is only cheap when there are
-/// few.
-pub async fn has_doc_tests(ctx: &BuildContext<'_>, end: Instant) -> Result<bool, BuildError> {
+/// Which doc tests there are. This builds them too, so it is only cheap when there are few.
+pub async fn has_doc_tests(
+    ctx: &BuildContext<'_>,
+    built: &Instrumented,
+    end: Instant,
+) -> Result<Examples, BuildError> {
     let folder = ctx.folder.for_doc_tests().map_err(cannot_prepare)?;
     let mut cargo = new_cargo(ctx, ctx.folder.path().to_path_buf(), end)?;
+    let can_see = !without_const(built).is_empty();
+    let mut found = Examples::None;
     for package in packages(ctx) {
         let mut keep = Keep::new(ctx, &mut cargo, &folder, package)?;
         let (said, _) = keep.compile(&[]).await?;
-        let does_run = |line: &Line| line.how != How::OnlyCompiles;
-        if !said.outside.is_empty() || said.lines.iter().any(does_run) {
-            return Ok(true);
+        if !said.outside.is_empty() || said.lines.iter().any(|line| line.how.does_run()) {
+            return Ok(Examples::Run);
+        }
+        let mut compiled = said.lines.iter();
+        if can_see && compiled.any(|line| matches!(line.how, How::NotCompiled | How::CompileFail)) {
+            found = Examples::OnlyCompile;
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// Whether a source seems to have an example that runs as a doc test. Not sure in either case: a
@@ -155,32 +192,40 @@ pub fn shows_example(source: &str) -> bool {
     false
 }
 
-/// Runs these doc tests as cargo does, on the unchanged file, and gives those that do not pass there
-/// either.
+/// By package and name, as rustdoc gives it. A macro can make more of them with one name.
+type Names = BTreeSet<(String, String)>;
+
+/// Runs these doc tests as cargo does, on the unchanged file. Gives those that do not pass there
+/// either, and the names of which one passes and another does not.
 pub async fn fail_without_changes(
     ctx: &BuildContext<'_>,
-    tests: &BTreeSet<(String, String)>,
+    tests: &Names,
     end: Instant,
-) -> Result<BTreeSet<(String, String)>, BuildError> {
+) -> Result<(Names, Names), BuildError> {
     with_original(ctx, end, async |cargo| {
-        let mut fail = BTreeSet::new();
+        let (mut fail, mut pass) = (Names::new(), Names::new());
         for package in packages(ctx) {
             let of_it = tests.iter().filter(|(of, _)| of == package);
-            let names: Vec<&String> = of_it.map(|(_, name)| name).collect();
+            let names: Vec<String> = of_it.map(|(_, name)| name.clone()).collect();
             if names.is_empty() {
                 continue;
             }
-            let names: Vec<String> = names.into_iter().cloned().collect();
             let said = run_as_cargo(cargo, package, picking(&names)).await?;
             // One that is not named has perhaps not run.
-            let failed = said
-                .lines
-                .into_iter()
-                .filter(|line| line.how == How::Failed);
-            let failed = failed.filter(|line| names.contains(&line.name));
-            fail.extend(failed.map(|line| (package.clone(), line.name)));
+            for line in said.lines {
+                if !names.contains(&line.name) {
+                    continue;
+                }
+                let into = match line.how {
+                    How::Failed | How::NotCompiled => &mut fail,
+                    How::Passed | How::Compiled => &mut pass,
+                    How::CompileFail | How::Ignored => continue,
+                };
+                into.insert((package.clone(), line.name));
+            }
         }
-        Ok(fail)
+        let both = fail.intersection(&pass).cloned().collect();
+        Ok((fail.difference(&pass).cloned().collect(), both))
     })
     .await
 }
@@ -304,7 +349,11 @@ impl<'c, 'a> Keep<'c, 'a> {
                 }
                 // The script fails, and this passes, so it has to panic.
                 (How::Passed, _) => open.push(line.name),
-                (How::OnlyCompiles, _) => {}
+                (How::NotCompiled, _) => {
+                    into.not_compiled.insert((self.package.clone(), line.name));
+                }
+                (How::CompileFail, _) => into.has_compile_fail = true,
+                (How::Compiled | How::Ignored, _) => {}
             }
         }
         for bundle in said.outside {
@@ -335,7 +384,7 @@ impl<'c, 'a> Keep<'c, 'a> {
             How::Passed => true,
             // Without a word of the script it did not compile.
             How::Failed => line.told.is_some(),
-            How::OnlyCompiles => false,
+            _ => false,
         });
         let ran: Vec<&Line> = ran.collect();
         let is_sure = ran.len() == kept.len()
@@ -343,8 +392,12 @@ impl<'c, 'a> Keep<'c, 'a> {
                 let told = line.told.as_deref();
                 told.is_none_or(|told| Path::new(told) == folder)
             });
+        let mut silent: Vec<usize> = (0..ran.len()).collect();
+        silent.retain(|&at| ran[at].how == How::Passed);
         for name in names {
-            let at = ran.iter().position(|line| line.name == name);
+            // Of those with one name each is taken once.
+            let at = silent.iter().position(|&at| ran[at].name == name);
+            let at = at.map(|place| silent.remove(place));
             match at.filter(|_| is_sure) {
                 Some(at) => self.add(name, &kept[at], None, true, into)?,
                 None => {
@@ -416,15 +469,21 @@ impl<'c, 'a> Keep<'c, 'a> {
         let mut is_sure = said.is_whole;
         let mut found = Vec::new();
         for line in said.lines {
-            if line.how == How::OnlyCompiles {
+            if !line.how.does_run() {
                 continue;
             }
             let number = written.next().unwrap_or_default().to_string();
             is_sure &= !number.is_empty();
-            // One that has to panic says nothing.
-            is_sure &= line.how == How::Passed || line.told.as_deref() == Some(number.as_str());
             found.push((line, number));
         }
+        // What failed has said its number too. With the name alone, because of those with one name
+        // nobody says which was which. One that has to panic says nothing.
+        let failed = || found.iter().filter(|(line, _)| line.how == How::Failed);
+        let told: BTreeSet<_> = failed()
+            .map(|(line, _)| (&line.name, line.told.as_ref()))
+            .collect();
+        let given: BTreeSet<_> = failed().map(|(line, it)| (&line.name, Some(it))).collect();
+        is_sure &= told == given;
         is_sure &= written.next().is_none();
         for (line, number) in found {
             if !names.is_empty() && !names.contains(&line.name) {
@@ -516,6 +575,10 @@ while [ "$left" -gt 0 ]; do
         printf '%s\0' "$2" >> "$folder/runner"
         shift 2
         left=$((left - 2)) ;;
+    --test-runtool=* | --test-runtool-arg=*)
+        printf '%s\0' "${1#*=}" >> "$folder/runner"
+        shift
+        left=$((left - 1)) ;;
     *)
         set -- "$@" "$1"
         shift
@@ -573,8 +636,26 @@ exit 1
 enum How {
     Passed,
     Failed,
-    /// It never runs, whether it did compile or not.
-    OnlyCompiles,
+    /// With `no_run`.
+    Compiled,
+    NotCompiled,
+    /// It has to, and nothing tells why it did not compile.
+    CompileFail,
+    Ignored,
+}
+
+/// What rustdoc puts behind a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Runs,
+    NoRun,
+    CompileFail,
+}
+
+impl How {
+    fn does_run(self) -> bool {
+        matches!(self, How::Passed | How::Failed)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -598,7 +679,8 @@ struct Said {
 fn read(printed: &[String]) -> Said {
     let mut said = Said::default();
     let mut announced = 0;
-    let mut told: BTreeMap<String, String> = BTreeMap::new();
+    // More of them can have one name. Which of those said what makes no difference.
+    let mut told: BTreeMap<String, VecDeque<String>> = BTreeMap::new();
     let mut section: Option<String> = None;
     for line in printed {
         if let Some(count) = line.strip_prefix("running ") {
@@ -612,7 +694,8 @@ fn read(printed: &[String]) -> Said {
         } else if let Some(says) = line.strip_prefix(SAYS) {
             match &section {
                 Some(name) => {
-                    told.insert(name.clone(), says.to_string());
+                    let of_it = told.entry(name.clone()).or_default();
+                    of_it.push_back(says.to_string());
                 }
                 None => said.outside.push(says.to_string()),
             }
@@ -622,11 +705,14 @@ fn read(printed: &[String]) -> Said {
             && let Some((name, end)) =
                 (line.strip_prefix("test ")).and_then(|line| line.rsplit_once(" ... "))
         {
-            let (name, does_run) = name_of(name);
-            let how = match end {
-                _ if !does_run || end.starts_with("ignored") => How::OnlyCompiles,
-                "ok" => How::Passed,
-                _ => How::Failed,
+            let (name, kind) = name_of(name);
+            let how = match (kind, end) {
+                (_, end) if end.starts_with("ignored") => How::Ignored,
+                (Kind::CompileFail, _) => How::CompileFail,
+                (Kind::NoRun, "ok") => How::Compiled,
+                (Kind::NoRun, _) => How::NotCompiled,
+                (Kind::Runs, "ok") => How::Passed,
+                (Kind::Runs, _) => How::Failed,
             };
             said.lines.push(Line {
                 name: name.to_string(),
@@ -635,8 +721,8 @@ fn read(printed: &[String]) -> Said {
             });
         }
     }
-    for line in &mut said.lines {
-        line.told = told.remove(&line.name);
+    for line in said.lines.iter_mut().filter(|it| it.how == How::Failed) {
+        line.told = told.get_mut(&line.name).and_then(VecDeque::pop_front);
     }
     // Without either rustdoc has not come that far.
     let has_begun = printed.iter().any(|line| line.starts_with("running "));
@@ -645,17 +731,17 @@ fn read(printed: &[String]) -> Said {
 }
 
 /// The name without what rustdoc says behind it, and whether such a doc test runs.
-fn name_of(shown: &str) -> (&str, bool) {
-    for (end, does_run) in [
-        (" - compile fail", false),
-        (" - compile", false),
-        (" - should panic", true),
+fn name_of(shown: &str) -> (&str, Kind) {
+    for (end, kind) in [
+        (" - compile fail", Kind::CompileFail),
+        (" - compile", Kind::NoRun),
+        (" - should panic", Kind::Runs),
     ] {
         if let Some(name) = shown.strip_suffix(end) {
-            return (name, does_run);
+            return (name, kind);
         }
     }
-    (shown, true)
+    (shown, Kind::Runs)
 }
 
 #[cfg(test)]
@@ -664,6 +750,28 @@ mod tests {
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn the_runner_of_the_project_is_taken_out() {
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("rustdoc.sh");
+        let of = |name: &str| folder.path().join(name);
+        let text = for_rustdoc(Path::new("/bin/echo"), &of("h"), &of("k"), folder.path());
+        fs::write(&script, text).unwrap();
+        for args in [
+            ["--test-runtool=x", "--test-runtool-arg=a b", "z"].as_slice(),
+            &["--test-runtool", "x", "z", "--test-runtool-arg", "a b"],
+        ] {
+            let mut sh = std::process::Command::new("sh");
+            let ran = sh.arg(&script).args(args).output().unwrap();
+            let said = String::from_utf8(ran.stdout).unwrap();
+            assert!(said.starts_with("z "), "{said}");
+            assert_eq!(said.matches("--test-runtool").count(), 1, "{said}");
+            let made = fs::read_to_string(of("last")).unwrap();
+            let runner = fs::read(Path::new(&made).join("runner")).unwrap();
+            assert_eq!(runner, b"x\0a b\0");
+        }
     }
 
     #[test]
@@ -721,14 +829,22 @@ test result: FAILED. 1 passed; 1 failed",
             [
                 ("src/lib.rs - (line 3)", How::Failed, Some("/d/two")),
                 ("src/lib.rs - a::<T>::b (line 9)", How::Failed, None),
-                ("src/lib.rs - c (line 12)", How::OnlyCompiles, None),
-                ("src/lib.rs - c (line 15)", How::OnlyCompiles, None),
+                ("src/lib.rs - c (line 12)", How::CompileFail, None),
+                ("src/lib.rs - c (line 15)", How::NotCompiled, None),
                 ("src/lib.rs - c (line 18)", How::Passed, None),
-                ("src/lib.rs - c (line 20)", How::OnlyCompiles, None),
+                ("src/lib.rs - c (line 20)", How::Ignored, None),
             ]
         );
         assert_eq!(said.outside, ["/d/one"]);
         assert!(said.is_whole);
+        // One that did not compile, and two that ran.
+        let said = read(&lines(
+            "running 3 tests\ntest a (line 1) ... FAILED\ntest a (line 1) ... FAILED\n\
+             test a (line 1) ... FAILED\n---- a (line 1) stdout ----\nCHAOS-DOC /d/one\n\
+             ---- a (line 1) stdout ----\nCHAOS-DOC /d/two",
+        ));
+        let told: Vec<_> = said.lines.iter().map(|line| line.told.as_deref()).collect();
+        assert_eq!(told, [Some("/d/one"), Some("/d/two"), None]);
         assert!(!read(&lines("running 2 tests\ntest a (line 1) ... ok")).is_whole);
     }
 }
