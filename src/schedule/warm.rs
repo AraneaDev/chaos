@@ -1,13 +1,11 @@
 //! Sessions for mutants that work while the file loads, forked from a process that has
 //! imported the modules from outside the project once (`python::session::Warm`).
 //!
-//! Each lane starts its waiting process in the background as soon as its shared session is
+//! The lane starts its waiting process in the background as soon as its shared session is
 //! ready, so that it has imported by the time the mutants that work while loading come.
-//! Before the first lane forks a session with a mutant, it forks one with nothing active
-//! and runs the tests of the first run there. Unless every result is the same as in the
-//! first run, the audit goes on without waiting processes and starts each session anew, as
-//! it does without them. Meanwhile the other lanes start their sessions anew. A waiting
-//! process is only used when the time it took to import says that it pays back in time.
+//! Before it forks a session with a mutant, it forks one with nothing active and runs the tests of the first run there. Unless every result is the same as in the
+//! first run, the audit goes on without a waiting process and starts each session anew, as
+//! it does without one. A waiting process is only used when the time it took to import says that it pays back in time.
 
 use super::Failure;
 use super::first_run::{Seen, plain_job};
@@ -16,7 +14,6 @@ use super::signals::{Judge, Verdict};
 use super::trial::{self, Ended};
 use crate::config::WarmStart;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -31,34 +28,23 @@ pub mod why {
         "the process that imports the installed modules could not be started";
     pub const NO_MEMORY: &str = "there was not enough memory for the process that imports the \
          installed modules";
-    pub const OTHER_LANE: &str = "the processes that imported the installed modules for two \
-         workers imported different modules";
 }
 
-/// Whether the audit uses waiting processes, shared by all lanes.
+/// Whether the audit uses a waiting process.
 #[derive(Default)]
 pub struct Plan {
     state: Mutex<State>,
     /// Sessions with a mutant that were forked from one.
     sessions: AtomicUsize,
-    /// The lanes that forked them.
-    lanes: Mutex<BTreeSet<usize>>,
-    /// Packages the waiting processes leave out, with the reason.
+    /// Packages the waiting process leaves out, with the reason.
     left_out: Mutex<BTreeMap<String, String>>,
-    /// What the first waiting process that was ready imported: from which files, how many
-    /// modules, and which packages it left out. The others have to be the same.
-    first: Mutex<Option<Imported>>,
 }
-
-/// The files of a lane, how many modules its waiting process imported, and which packages
-/// it left out.
-type Imported = (Vec<PathBuf>, usize, BTreeSet<String>);
 
 #[derive(Default)]
 enum State {
     #[default]
     Unused,
-    /// The lanes start their waiting processes, which are not checked yet.
+    /// The lane starts its waiting process, which is not checked yet.
     Wanted,
     On,
     /// With the reason for the report, `None` when there is nothing to report.
@@ -66,17 +52,17 @@ enum State {
 }
 
 impl Plan {
-    /// Whether lanes fork their sessions from waiting processes: the check has passed.
+    /// Whether sessions are forked from the waiting process: the check has passed.
     pub fn is_on(&self) -> bool {
         matches!(*self.state.lock().unwrap(), State::On)
     }
 
-    /// Whether lanes start waiting processes, or keep those they have.
+    /// Whether the lane starts a waiting process, or keeps the one it has.
     pub fn is_wanted(&self) -> bool {
         matches!(*self.state.lock().unwrap(), State::Wanted | State::On)
     }
 
-    /// From now on no lane uses it. The first reason counts.
+    /// From now on it is not used. The first reason counts.
     pub fn turn_off(&self, why: Option<&'static str>) {
         let mut state = self.state.lock().unwrap();
         if !matches!(*state, State::Off(_)) {
@@ -91,26 +77,15 @@ impl Plan {
         }
     }
 
-    pub fn count_session(&self, lane: usize) {
+    pub fn count_session(&self) {
         self.sessions.fetch_add(1, Ordering::Relaxed);
-        self.lanes.lock().unwrap().insert(lane);
-    }
-
-    /// How many lanes forked sessions.
-    pub fn lanes(&self) -> usize {
-        self.lanes.lock().unwrap().len()
     }
 
     pub fn sessions(&self) -> usize {
         self.sessions.load(Ordering::Relaxed)
     }
 
-    /// What a waiting process found to leave out, so that those of other lanes leave it out
-    /// from the start.
-    pub fn left_out(&self) -> BTreeMap<String, String> {
-        self.left_out.lock().unwrap().clone()
-    }
-
+    /// What the waiting process found to leave out.
     pub fn add_left_out(&self, found: &BTreeMap<String, String>) {
         let mut left_out = self.left_out.lock().unwrap();
         left_out.extend(found.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -122,27 +97,6 @@ impl Plan {
             return Vec::new();
         }
         self.left_out.lock().unwrap().keys().cloned().collect()
-    }
-
-    /// Notes what a waiting process imported. False when it differs from the first one: a
-    /// lane is only checked through the first lane, so they have to be alike.
-    pub fn note_ready(
-        &self,
-        files: &[PathBuf],
-        modules: usize,
-        left_out: &BTreeMap<String, String>,
-    ) -> bool {
-        let names: BTreeSet<String> = left_out.keys().cloned().collect();
-        let mut first = self.first.lock().unwrap();
-        match &*first {
-            None => {
-                *first = Some((files.to_vec(), modules, names));
-                true
-            }
-            Some((first_files, first_modules, first_names)) => {
-                *first_names == names && (first_files != files || *first_modules == modules)
-            }
-        }
     }
 
     fn want(&self) {
@@ -160,29 +114,15 @@ impl Plan {
     }
 }
 
-/// How many mutants that work while loading come to each lane.
-fn per_lane(loading: usize, lanes: usize) -> usize {
-    loading.div_ceil(lanes.clamp(1, loading.max(1)))
-}
-
-/// Before the shared mutants: whether the lanes start waiting processes, for `loading`
-/// mutants on `lanes` lanes. The imports take less than a whole start, so when even that
-/// would not pay, nothing is started.
-pub fn want(lane: &Lane<'_>, seen: &Seen, loading: usize, lanes: usize) -> bool {
+/// Before the shared mutants: whether the lane starts a waiting process, for `loading` mutants. The
+/// imports take less than a whole start, so when even that would not pay, nothing is started.
+pub fn want(lane: &Lane<'_>, seen: &Seen, loading: usize) -> bool {
     let wanted = match lane.env().ctx.settings.warm_start {
         WarmStart::Never => false,
         WarmStart::Always => loading > 0,
         WarmStart::WhenItPays => {
             let start = lane.start_time();
-            loading >= 2
-                && pays(
-                    start,
-                    Duration::ZERO,
-                    start,
-                    tests_time(seen),
-                    loading,
-                    lanes,
-                )
+            loading >= 2 && pays(start, Duration::ZERO, start, tests_time(seen), loading)
         }
     };
     if wanted {
@@ -195,20 +135,17 @@ fn tests_time(seen: &Seen) -> Duration {
     Duration::from_millis(seen.tests.iter().map(|m| m.test.millis).sum())
 }
 
-/// Whether forking saves more time than the check costs, in the lane that waits longest.
-/// Every lane but the first starts its first mutant anew while the first lane checks, so
-/// each saves the imports of all its sessions but one. The check costs a forked start,
-/// which is a start without the imports, and one run of the tests; and a first pass of
-/// the imports, in case it had to start anew without packages to leave out.
+/// Whether forking saves more time than the check costs. The check costs a forked start, which is a
+/// start without the imports, and one run of the tests; and a first pass of the imports, in case it
+/// had to start anew without packages to leave out. All sessions but one have to earn that back.
 fn pays(
     import: Duration,
     first_pass: Duration,
     start: Duration,
     tests: Duration,
     loading: usize,
-    lanes: usize,
 ) -> bool {
-    let saved = import * (per_lane(loading, lanes) as u32).saturating_sub(1);
+    let saved = import * (loading as u32).saturating_sub(1);
     let check = start.saturating_sub(import) + tests + first_pass;
     saved > check.max(MIN_CHECK)
 }
@@ -216,20 +153,15 @@ fn pays(
 /// The least a check costs, whatever the times say: a fork and the messages around it.
 const MIN_CHECK: Duration = Duration::from_millis(50);
 
-/// The first lane, before its first mutant that works while loading: waits for its waiting
+/// Before the first mutant that works while loading: waits for the waiting
 /// process, decides whether it pays, and compares a session forked from it with nothing
 /// active with the first run. Leaves no session open. The plan is on or off afterwards.
-pub async fn check(
-    lane: &mut Lane<'_>,
-    seen: &Seen,
-    loading: usize,
-    lanes: usize,
-) -> Result<(), Failure> {
+pub async fn check(lane: &mut Lane<'_>, seen: &Seen, loading: usize) -> Result<(), Failure> {
     let plan = &lane.env().warm;
     if !plan.is_wanted() {
         return Ok(());
     }
-    match lane.ready_warm(true).await {
+    match lane.ready_warm().await {
         Ok(true) => {}
         Ok(false) => {
             // Without a list of modules nothing has said why.
@@ -247,7 +179,7 @@ pub async fn check(
         Ok(Start::Ready) if lane.own_tests() == lane.tests() => {
             let (start, tests) = (lane.start_time(), tests_time(seen) + lane.close_time());
             if lane.env().ctx.settings.warm_start == WarmStart::WhenItPays
-                && !pays(import, first_pass, start, tests, loading, lanes)
+                && !pays(import, first_pass, start, tests, loading)
             {
                 plan.turn_off(None);
                 lane.close_session().await;
@@ -344,25 +276,16 @@ mod tests {
     #[test]
     fn a_waiting_process_is_used_when_its_imports_save_more_time_than_the_check_costs() {
         let ms = Duration::from_millis;
-        // 2 mutants on 1 lane: the second saves 220 ms, the check costs 60 ms.
-        assert!(pays(ms(220), ms(0), ms(275), ms(6), 2, 1));
-        // 4 on 4 lanes: each lane has one, which starts anew while the check runs.
-        assert!(!pays(ms(300), ms(0), ms(400), ms(10), 4, 4));
+        // The second of the 2 mutants saves 220 ms, the check costs 60 ms.
+        assert!(pays(ms(220), ms(0), ms(275), ms(6), 2));
+        // With only one there is nothing to save.
+        assert!(!pays(ms(300), ms(0), ms(400), ms(10), 1));
         // Little to import.
-        assert!(!pays(ms(20), ms(0), ms(250), ms(10), 2, 1));
+        assert!(!pays(ms(20), ms(0), ms(250), ms(10), 2));
         // Slow tests make the check dear.
-        assert!(!pays(ms(300), ms(0), ms(400), ms(2000), 8, 2));
+        assert!(!pays(ms(300), ms(0), ms(400), ms(2000), 4));
         // So does a first pass of the imports, left behind for packages to leave out.
-        assert!(!pays(ms(300), ms(400), ms(400), ms(10), 4, 2));
-    }
-
-    #[test]
-    fn mutants_are_spread_over_the_lanes_that_get_one() {
-        assert_eq!(per_lane(2, 1), 2);
-        assert_eq!(per_lane(4, 2), 2);
-        assert_eq!(per_lane(5, 2), 3);
-        assert_eq!(per_lane(3, 8), 1);
-        assert_eq!(per_lane(0, 4), 0);
+        assert!(!pays(ms(300), ms(400), ms(400), ms(10), 2));
     }
 
     fn measured(id: &str, reached: Vec<u32>, loading: Vec<u32>) -> Measured {

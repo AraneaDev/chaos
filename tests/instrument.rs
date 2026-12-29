@@ -6,7 +6,7 @@ use chaos::mutant::{Mutant, Mutator, Place};
 use chaos::python::compiler::Compiler;
 use chaos::python::find::{FindOptions, find_mutants};
 use chaos::python::instrument::{
-    DecodeError, Instrumented, decode_source, instrument, instrument_again, instrument_for,
+    DecodeError, Instrumented, decode_source, instrument, instrument_for,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -1036,11 +1036,6 @@ fn a_mutant_that_only_the_interpreter_refuses_is_left_out() {
     let left: Vec<u32> = i.left_out.iter().map(|l| l.id).collect();
     assert_eq!(left, bad);
     assert_compiles(std::slice::from_ref(&i.source));
-    // Another copy of the project gets the same file.
-    assert_eq!(
-        instrument_again(src, &all, &i.left_out, "tok", dir).unwrap(),
-        i
-    );
     // A file that does not compile by itself is no fault of the mutants.
     let broken = "x = a + b\nreturn x\n";
     let i = instrument_for(compiler(), broken, &mutants(broken), "tok", dir).unwrap();

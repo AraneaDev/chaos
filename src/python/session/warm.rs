@@ -74,8 +74,6 @@ struct Ready {
     /// The same of a first pass, when it started anew to leave packages out.
     #[serde(default)]
     first_pass: f64,
-    #[serde(default)]
-    modules: usize,
     /// Packages left out, with the reason.
     #[serde(default)]
     left_out: BTreeMap<String, String>,
@@ -113,8 +111,6 @@ pub struct Warm {
     /// Packages it has not imported: they start a thread, keep a file open or load native
     /// code where threads cannot be seen, or need such a package. With the reason.
     pub left_out: BTreeMap<String, String>,
-    /// How many modules it imported.
-    pub modules: usize,
     /// Resident memory once it was ready, which it keeps while it waits.
     pub memory: u64,
     process: Pytest,
@@ -133,7 +129,6 @@ type Answer = io::Result<(
 pub struct Pending {
     process: Pytest,
     answer: oneshot::Receiver<Answer>,
-    got: Option<Answer>,
     accepting: JoinHandle<()>,
     /// Until it has said how its imports went, or has ended.
     importing: Arc<AtomicBool>,
@@ -207,7 +202,6 @@ impl Warm {
         Ok(Pending {
             process,
             answer,
-            got: None,
             accepting,
             importing,
         })
@@ -287,33 +281,16 @@ impl Pending {
         self.process.id
     }
 
-    /// Whether it has said how its imports went, so that `ready` does not wait for them.
-    pub fn has_answered(&mut self) -> bool {
-        if self.got.is_none() {
-            match self.answer.try_recv() {
-                Ok(answer) => self.got = Some(answer),
-                Err(oneshot::error::TryRecvError::Empty) => return false,
-                Err(oneshot::error::TryRecvError::Closed) => return true,
-            }
-        }
-        true
-    }
-
     /// Waits until it is ready, or has ended, or `stop` is cancelled.
     pub async fn ready(mut self, stop: CancellationToken) -> Result<WarmStart, SessionError> {
-        let answer = match self.got.take() {
-            Some(answer) => Some(answer),
-            None => {
-                let answer = &mut self.answer;
-                tokio::select! {
-                    biased;
-                    answer = &mut *answer => answer.ok(),
-                    _ = stop.cancelled() => None,
-                    _ = self.process.handle.wait() => {
-                        let late = tokio::time::timeout(Duration::from_millis(200), answer).await;
-                        late.ok().and_then(Result::ok)
-                    }
-                }
+        let answer = &mut self.answer;
+        let answer = tokio::select! {
+            biased;
+            answer = &mut *answer => answer.ok(),
+            _ = stop.cancelled() => None,
+            _ = self.process.handle.wait() => {
+                let late = tokio::time::timeout(Duration::from_millis(200), answer).await;
+                late.ok().and_then(Result::ok)
             }
         };
         self.accepting.abort();
@@ -332,7 +309,6 @@ impl Pending {
                         import_time: time(ready.seconds),
                         first_pass: time(ready.first_pass),
                         left_out: ready.left_out,
-                        modules: ready.modules,
                         memory: waiting.memory(),
                         process,
                         write: tokio::sync::Mutex::new(write),

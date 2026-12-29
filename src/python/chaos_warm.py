@@ -319,7 +319,7 @@ def _forget(modules_before):
 
 def _import_all(listing, temporary):
     """Imports the packages one by one, each module in the environment it had in the
-    session. Gives the count, and the packages left out with the reason.
+    session. Gives the packages left out with the reason.
 
     A package that starts a thread, keeps a file open or writes to the temporary folder
     while it is imported is left out, and so is every package that imports one. Its modules
@@ -333,7 +333,6 @@ def _import_all(listing, temporary):
     early_changes = {}
     traces = _Traces(temporary)
     left_out = {}
-    count = 0
     for entry in listing["modules"]:
         name = entry["name"]
         parent = name.rpartition(".")[0]
@@ -350,7 +349,6 @@ def _import_all(listing, temporary):
             if spec is None or _place_of(spec) != entry["place"]:
                 continue
             importlib.import_module(name)
-            count += 1
         except _LeftOut as left:
             why = left.why
         except KeyboardInterrupt:
@@ -370,7 +368,7 @@ def _import_all(listing, temporary):
             _NoProject.left_out.add(top)
             left_out[top] = why
     _set_environment(_changed(base, early_changes))
-    return count, left_out
+    return left_out
 
 
 class _Waiting:
@@ -445,7 +443,7 @@ def serve(socket_path, modules_path, given=None):
     _NoProject.left_out = set(known) | set(listing.get("stubs", ()))
     sys.meta_path.insert(0, _NoProject)
     began = time.perf_counter()
-    count, found = _import_all(listing, temporary)
+    found = _import_all(listing, temporary)
     seconds = time.perf_counter() - began
     if found and not given["last"]:
         known.update(found)
@@ -484,7 +482,7 @@ def serve(socket_path, modules_path, given=None):
     # A forked session gets a temporary folder of its own, but a module may have kept the
     # path of this one. What one session leaves there, the next would see.
     temporary_files = _listing(temporary)
-    ready = {"modules": count, "seconds": seconds, "first_pass": first_pass, "left_out": known}
+    ready = {"seconds": seconds, "first_pass": first_pass, "left_out": known}
     waiting.send({"ready": ready})
     while True:
         ready = {file for file, _ in poll.poll()}

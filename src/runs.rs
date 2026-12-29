@@ -22,8 +22,10 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Of the files that this Chaos writes. Another one can mean something else with the same words. Those
-/// up to 3 can say that a change was caught when only another worker was in the way of the test, and 4 knows nothing of Rust.
-pub const VERSION: u32 = 5;
+/// up to 3 can say that a change was caught when only another worker was in the way of the test, 4
+/// knows nothing of Rust, and up to 5 can say that a change survived when the test got its answer
+/// from what another change had started.
+pub const VERSION: u32 = 6;
 const KEPT: usize = 200;
 /// All of them together. That of a large file can take some megabytes.
 const MOST_MEGABYTES: u64 = 500;
@@ -738,7 +740,7 @@ mod tests {
         // Of a later version nothing else has to be as it is now.
         // Version 1 had no limit and no word on tests left out, version 2 no word on what the
         // tests of that run found, version 3 kills that only another worker caused, version 4
-        // nothing about Rust.
+        // nothing about Rust, version 5 changes that survived because of another one.
         for version in (1..VERSION).chain([VERSION + 1]) {
             fs::write(&path, format!(r#"{{"version": {version}, "id": 7}}"#)).unwrap();
             let text = error();

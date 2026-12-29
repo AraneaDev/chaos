@@ -23,6 +23,13 @@ pub fn python() -> PathBuf {
         .unwrap_or_else(|| "python3".into())
 }
 
+/// A port that nothing listens on now, for tests that all use the same one.
+#[allow(dead_code)]
+pub fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
 /// Git for the test's own setup, free of the machine's configuration.
 #[allow(dead_code)]
 pub fn git(dir: &std::path::Path, args: &[&str]) {

@@ -11,12 +11,12 @@ use chaos::python::find::{FindOptions, find_mutants};
 use chaos::python::instrument::{decode_source, instrument};
 use chaos::python::select::select_tests;
 use chaos::sandbox::Sandbox;
-use chaos::schedule::{Context, Failure, Progress, Results, test_mutants};
+use chaos::schedule::{Context, Failure, ONE_AT_A_TIME, Progress, Results, test_mutants};
 use chaos::select::Selection;
 use chaos::switches::LeftOut;
 use common::expected::{Rows, rows_of};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -136,9 +136,8 @@ def test_net(): price.net(1)
     let all = sample.audit("price.py").await.without_sandbox();
     let all = &all.results().outcomes;
     // Line 7 has some that cannot be switched, and nothing may be said about those here.
-    for (line, workers) in [(1, 1), (3, 3), (5, 1)] {
+    for line in [1, 3, 5] {
         let run = Run {
-            workers: Some(workers),
             line: Some(line),
             ..Run::default()
         };
@@ -245,8 +244,6 @@ struct Run<'a> {
     warm: WarmStart,
     /// Of the mutants that are in the file, only the ones on this line are tested.
     line: Option<u32>,
-    /// Whether fewer workers than asked for are used when more save no time.
-    weighs: bool,
 }
 
 impl Default for Run<'_> {
@@ -259,8 +256,6 @@ impl Default for Run<'_> {
             // Then the tests do not depend on how fast this machine imports.
             warm: WarmStart::Always,
             line: None,
-            // Most projects here are far too small for more than one.
-            weighs: false,
         }
     }
 }
@@ -432,7 +427,6 @@ impl Sample {
             time_limit: Duration::from_secs(run.seconds),
             workers: run.workers,
             warm_start: run.warm,
-            workers_at_any_cost: !run.weighs,
             ..Settings::default()
         };
         let source = decode_source(&fs::read(&project.file).unwrap()).unwrap();
@@ -446,14 +440,11 @@ impl Sample {
         let sandbox = Sandbox::create_in(&project, &[], &self.repo.with_file_name("k")).unwrap();
         let mut instrumented = instrument(&source, &mutants, TOKEN, sandbox.runtime_dir()).unwrap();
         prepare(&mut instrumented.left_out);
-        let switched = mutants.clone();
         mutants.retain(|m| run.line.is_none_or(|line| m.line == line));
         let mut selection = select_tests(&project, &settings).unwrap();
         change(&mut selection);
 
-        // One with several workers runs alone.
-        let turns = if run.workers == Some(1) { 1 } else { 3 };
-        let _turn = AT_ONCE.acquire_many(turns).await.unwrap();
+        let _turn = AT_ONCE.acquire().await.unwrap();
         let sandboxes = self.sandboxes();
         let seen = RefCell::new(Vec::new());
         let began = Instant::now();
@@ -463,7 +454,6 @@ impl Sample {
             source: &source,
             instrumented: &instrumented,
             token: TOKEN,
-            switched: &switched,
             mutants: &mutants,
             selection: &selection,
             settings: &settings,
@@ -1414,10 +1404,9 @@ async fn job_whose_pytest_ends_without_a_word_runs_again() {
     assert!(audit.took < Duration::from_secs(60), "{:?}", audit.took);
 }
 
-/// Never the same signal twice in a row, so nothing is ever measured. A worker that is not the
-/// first gives the mutant to the first, and that one does not start to count again.
+/// Never the same signal twice in a row, so nothing is ever measured.
 #[tokio::test]
-async fn mutant_is_run_again_three_times_at_most_in_all_workers_together() {
+async fn mutant_is_run_again_three_times_at_most() {
     let (mut sample, machine) = noticed_after(
         "if not normal:\n        \
          name = f'run-{total(1, 2)}-{total(7, 2)}'\n        \
@@ -1425,8 +1414,7 @@ async fn mutant_is_run_again_three_times_at_most_in_all_workers_together() {
          machine.stops(name + 'b', range(99), 9)",
     );
     sample.every_change = true;
-    let audit = sample.audit_by("price.py", 2).await;
-    assert_eq!(audit.results().workers, 2);
+    let audit = sample.audit("price.py").await;
     let words = audit.words();
     // Those that give 3 as well are not stopped.
     let stopped = words.values().filter(|word| *word != "survived");
@@ -1435,9 +1423,8 @@ async fn mutant_is_run_again_three_times_at_most_in_all_workers_together() {
         stopped.into_iter().all(|word| word == "not measured"),
         "{words:#?}"
     );
-    // The first run and three more, and the one in the first worker.
-    let most = machine.most_calls("run-");
-    assert!((4..=5).contains(&most), "{most}");
+    // The first run and three more.
+    assert_eq!(machine.most_calls("run-"), 4);
 }
 
 #[tokio::test]
@@ -1467,31 +1454,6 @@ async fn signal_to_pytest_during_a_job_is_not_the_end_of_it() {
         assert!(audit.all_are("killed"), "{when}: {:#?}", audit.words());
         assert!(audit.results().unreliable_tests.is_empty());
     }
-}
-
-#[tokio::test]
-async fn signal_while_the_tests_run_side_by_side_does_not_make_them_clash() {
-    let (mut sample, _machine) = noticed_after("if normal: machine.stops('plain', [2])");
-    sample.every_change = true;
-    let audit = sample.audit_by("price.py", 2).await;
-    let results = audit.results();
-    assert_eq!((results.workers, results.one_worker_reason), (2, None));
-}
-
-#[tokio::test]
-async fn signals_while_the_tests_run_side_by_side_are_the_reason_for_one_worker() {
-    // Only the lane of the first run gets to a second call: its run there, and that run again.
-    let (mut sample, _machine) = noticed_after(
-        "if normal:\n        lane = os.getcwd().replace('/', '-')\n        \
-         machine.stops('first' + lane, [2], 15)\n        \
-         machine.stops('then' + lane, [2], 9)",
-    );
-    sample.every_change = true;
-    let audit = sample.audit_by("price.py", 2).await;
-    let results = audit.results();
-    assert_eq!(results.workers, 1);
-    let reason = results.one_worker_reason.unwrap();
-    assert!(reason.contains("signal 9 (SIGKILL)"), "{reason}");
 }
 
 // --- The first run --------------------------------------------------------------------
@@ -2224,387 +2186,81 @@ async fn two_audits_give_the_same_results() {
     assert_eq!(first.results(), second.results());
 }
 
-// --- Several workers ------------------------------------------------------------------
+// --- More workers allowed ------------------------------------------------------------------
 
-/// Everything but how many workers there were.
-/// The results without what may differ between worker counts: the count itself, which of
-/// the tests that fail with a mutant is the one named (R50), and how many sessions were
-/// forked, which depends on how many mutants that load come to each lane.
-fn without_workers(audit: &Audit) -> Results {
-    let mut results = Results {
-        workers: 0,
-        fewer_workers_reason: None,
-        warm_sessions: 0,
-        warm_lanes: 0,
-        ..audit.results().clone()
-    };
-    // Only with several is a kill tested again, and then it can need the tests before it.
-    results.disturbed.in_order = 0;
-    results.disturbed.one_worker_after &= results.disturbed.changes > 0;
-    for outcome in results.outcomes.values_mut() {
-        if let Outcome::Killed { test } = outcome {
-            test.clear();
-        }
-    }
-    results
-}
-
+/// The user can allow more workers, and there is still one, with the same outcomes.
 #[tokio::test]
-async fn results_are_equal_with_one_and_four_workers() {
+async fn changes_are_tested_one_at_a_time_however_many_workers_are_allowed() {
     for (name, file) in COMPARED {
         let mut sample = Sample::copy_of(name);
         // Each is tested twice, and one project takes seconds for every mutant.
         sample.every_change = false;
         let one = sample.audit_by(file, 1).await.without_sandbox();
         let four = sample.audit_by(file, 4).await.without_sandbox();
-        assert_eq!(one.results().workers, 1);
-        assert!(four.results().workers > 1, "{name}: {:?}", four.result);
-        assert_eq!(without_workers(&one), without_workers(&four), "{name}");
+        assert_eq!(one.results().fewer_workers_reason, None);
+        let results = four.results();
+        assert_eq!((results.workers, results.one_worker_reason), (1, None));
+        assert_eq!(results.fewer_workers_reason, Some(ONE_AT_A_TIME));
+        assert_eq!(one.results().outcomes, results.outcomes, "{name}");
     }
 }
 
-#[tokio::test]
-async fn fixed_file_names_do_not_cause_kills() {
-    let sample = Sample::with(
-        "def total(a, b):\n    if a > 100:\n        return a\n    return a + b\n\n\
-         def half(a):\n    return a / 2\n",
-        "import time\nfrom price import total, half\n\n\
-         def test_total():\n    open('out.txt', 'w').write(str(total(1, 2)))\n    \
-         time.sleep(0.1)\n    assert open('out.txt').read() == '3'\n\n\
-         def test_half():\n    open('out.txt', 'w').write(str(half(4)))\n    \
-         time.sleep(0.1)\n    assert open('out.txt').read() == '2.0'\n",
+/// Two functions, each with a test that asks a server on a fixed port for the sum. As test helpers
+/// often do, a test starts the server when nobody has, and else uses the one that is there.
+fn shares_a_server() -> Sample {
+    let port = common::free_port();
+    let tests = format!(
+        "import socket, threading, time\nimport price\n\n\n\
+         def serve(server):\n    \
+         while True:\n        \
+         try:\n            client, _ = server.accept()\n        \
+         except OSError:\n            return\n        \
+         with client:\n            \
+         name = client.recv(20).decode()\n            \
+         client.sendall(str(getattr(price, name)(5, 3)).encode())\n\n\n\
+         def ask(name):\n    \
+         server = socket.socket()\n    \
+         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n    \
+         try:\n        \
+         server.bind(('127.0.0.1', {port}))\n        \
+         server.listen()\n        \
+         threading.Thread(target=serve, args=(server,), daemon=True).start()\n    \
+         except OSError:\n        \
+         server.close()\n        \
+         server = None\n    \
+         with socket.create_connection(('127.0.0.1', {port})) as client:\n        \
+         client.sendall(name.encode())\n        \
+         answer = client.recv(20).decode()\n    \
+         time.sleep(0.5)\n    \
+         if server:\n        \
+         server.shutdown(socket.SHUT_RDWR)\n        \
+         server.close()\n    \
+         return answer\n\n\n\
+         def test_total():\n    price.total(1, 1)\n    assert ask('total') == '8'\n\n\n\
+         def test_net():\n    price.net(1, 1)\n    assert ask('net') == '2'\n"
     );
-    let one = sample.audit_by("price.py", 1).await.without_sandbox();
-    let four = sample.audit_by("price.py", 4).await.without_sandbox();
-    assert_eq!(four.results().workers, 4);
-    assert!(four.words().values().any(|word| word == "survived"));
-    assert_eq!(without_workers(&one), without_workers(&four));
-}
-
-#[tokio::test]
-async fn tests_that_clash_get_one_worker() {
-    // A folder outside the project is the same one for every worker.
-    let sample = Sample::with(
-        "def total(a, b):\n    return a + b\n\ndef half(a):\n    return a / 2\n",
-        "import os, time\nfrom price import total, half\n\n\
-         def test_total():\n    \
-         os.mkdir(os.environ['PLACE'])\n    time.sleep(0.2)\n    \
-         os.rmdir(os.environ['PLACE'])\n    \
-         assert total(1, 2) == 3\n    assert half(4) == 2\n",
+    let mut sample = Sample::with(
+        "def total(a, b):\n    return a + b\n\n\ndef net(a, b):\n    return a - b\n",
+        &tests,
     );
-    let place = sample.tmp.path().join("taken");
-    sample.write(
-        "conftest.py",
-        &format!("import os\nos.environ['PLACE'] = {place:?}\n"),
-    );
-    let audit = sample.audit_by("price.py", 4).await;
-    let results = audit.results();
-    assert_eq!(results.workers, 1);
-    assert!(results.one_worker_reason.unwrap().contains("side by side"));
-    assert!(audit.all_are("killed"), "{:#?}", audit.words());
-}
-
-#[tokio::test]
-async fn tests_that_disturb_each_other_in_one_process_do_not_count_as_a_clash() {
-    let sample = Sample::with(
-        "def total(a, b):\n    return a + b\n\ndef half(a):\n    return a / 2\n",
-        "from price import total, half\n\nseen = []\n\n\
-         def test_total():\n    assert seen == []\n    seen.append(1)\n    assert total(1, 2) == 3\n\n\
-         def test_half():\n    assert seen == []\n    seen.append(1)\n    assert half(4) == 2\n",
-    );
-    let audit = sample.audit_by("price.py", 2).await;
-    assert_eq!(audit.results().workers, 2);
-    assert!(audit.all_are("killed"), "{:#?}", audit.words());
-}
-
-/// Nine functions and a test that calls them all. When one of them is wrong it needs a folder that
-/// only one test can have, and keeps it until another one wanted it too, or for half a second. So
-/// beside another worker it always fails, and alone it passes. It asserts nothing about them, but
-/// for what is in `asserts`.
-fn disturbs_itself(asserts: &str) -> Sample {
-    let functions: Vec<String> = (0..9)
-        .map(|n| format!("def f{n}(a, b):\n    return a + b\n"))
-        .collect();
-    let sample = Sample::with(
-        &functions.join("\n\n"),
-        &format!(
-            "import os, time\nimport price\n\nPLACE = os.environ['PLACE']\n\n\
-             def test_shares():\n    \
-             seen = [getattr(price, f'f{{n}}')(3, 2) for n in range(9)]\n    \
-             if seen != [5] * 9:\n        \
-             try:\n            os.mkdir(PLACE)\n        \
-             except FileExistsError:\n            \
-             open(PLACE + '.wanted', 'w').close()\n            raise\n        \
-             for _ in range(50):\n            \
-             if os.path.exists(PLACE + '.wanted'):\n                break\n            \
-             time.sleep(0.01)\n        \
-             time.sleep(0.1)\n        os.rmdir(PLACE)\n{asserts}"
-        ),
-    );
-    let place = sample.tmp.path().join("taken");
-    sample.write(
-        "conftest.py",
-        &format!("import os\nos.environ['PLACE'] = {place:?}\n"),
-    );
+    // So there is one change in each.
+    sample.off = vec![Mutator::Return];
     sample
 }
 
+/// With another change beside it, a test could get its answer from the server of that one, and then
+/// its own change survived.
 #[tokio::test]
-async fn a_test_that_disturbs_itself_kills_nothing() {
-    let audit = disturbs_itself("").audit_by("price.py", 4).await;
-    let results = audit.results();
-    assert_eq!((results.workers, results.one_worker_reason), (4, None));
-    assert!(audit.all_are("survived"), "{:#?}", audit.words());
-    assert!(results.unreliable_tests.is_empty() && !results.partial);
-    // Each says so once, and then one worker does the rest.
-    let disturbed = &results.disturbed;
-    assert_eq!(
-        disturbed.tests,
-        BTreeSet::from(["tests/test_price.py::test_shares".to_string()])
-    );
-    assert!(
-        disturbed.changes >= 3 && disturbed.one_worker_after,
-        "{disturbed:?}"
-    );
-}
-
-/// From the first change on, the fixture of the test needs a folder that only one test can have. So
-/// beside others it fails before the test has come to the change.
-#[tokio::test]
-async fn a_test_that_disturbs_itself_before_the_change_is_measured_alone() {
-    let functions: Vec<String> = (0..9)
-        .map(|n| format!("def f{n}(a, b):\n    return a + b\n"))
-        .collect();
-    let sample = Sample::with(
-        &functions.join("\n\n"),
-        "import os, time\nimport price\nimport pytest\n\n\
-         PLACE = os.environ['PLACE']\n\n\n\
-         @pytest.fixture\ndef folder():\n    \
-         shared = os.path.exists(PLACE + '.on')\n    \
-         if shared:\n        \
-         try:\n            os.mkdir(PLACE)\n        \
-         except FileExistsError:\n            \
-         open(PLACE + '.wanted', 'w').close()\n            raise\n    \
-         yield\n    \
-         if shared:\n        \
-         for _ in range(50):\n            \
-         if os.path.exists(PLACE + '.wanted'):\n                break\n            \
-         time.sleep(0.01)\n        \
-         time.sleep(0.1)\n        os.rmdir(PLACE)\n\n\n\
-         def test_shares(folder):\n    \
-         seen = [getattr(price, f'f{n}')(3, 2) for n in range(9)]\n    \
-         if seen != [5] * 9:\n        open(PLACE + '.on', 'w').close()\n    \
-         assert seen[4:] == [5] * 5\n",
-    );
-    let place = sample.tmp.path().join("taken");
-    sample.write(
-        "conftest.py",
-        &format!("import os\nos.environ['PLACE'] = {place:?}\n"),
-    );
-    let audit = sample.audit_by("price.py", 4).await;
-    let results = audit.results();
-    assert_eq!(results.workers, 4, "{:?}", results.one_worker_reason);
-    for mutant in &audit.mutants {
-        let expected = if mutant.line <= 16 {
-            "survived"
-        } else {
-            "killed"
-        };
-        let outcome = &results.outcomes[&mutant.id];
-        assert_eq!(word(outcome), expected, "{mutant:?}: {:#?}", audit.words());
+async fn a_server_of_another_change_never_hides_a_survivor() {
+    let sample = shares_a_server();
+    let mut words = Vec::new();
+    for _ in 0..10 {
+        let audit = sample.audit_by("price.py", 4).await.without_sandbox();
+        assert_eq!(audit.mutants.len(), 2);
+        words.push(audit.words());
     }
-    let disturbed = &results.disturbed;
-    assert_eq!(
-        disturbed.tests,
-        BTreeSet::from(["tests/test_price.py::test_shares".to_string()])
-    );
-    assert!(
-        disturbed.changes >= 3 && disturbed.one_worker_after,
-        "{disturbed:?}"
-    );
-}
-
-/// The second test fails only when the first one ran before it in the same process.
-#[tokio::test]
-async fn kills_that_need_the_tests_before_them_stay_and_leave_one_worker() {
-    let functions: Vec<String> = (0..9)
-        .map(|n| format!("def f{n}(a, b):\n    return a + b\n"))
-        .collect();
-    let sample = Sample::with(
-        &functions.join("\n\n"),
-        "import time\nimport price\n\nseen = []\n\n\
-         def sums():\n    \
-         return [getattr(price, f'f{n}')(3, 2) for n in range(9)]\n\n\
-         def test_first():\n    seen.append(sums())\n\n\
-         def test_second():\n    sums()\n    time.sleep(0.1)\n    \
-         assert seen in ([], [[5] * 9])\n",
-    );
-    let one = sample.audit_by("price.py", 1).await;
-    let four = sample.audit_by("price.py", 4).await;
-    assert!(one.all_are("killed"), "{:#?}", one.words());
-    assert!(four.all_are("killed"), "{:#?}", four.words());
-    assert_eq!(four.results().workers, 4);
-    let disturbed = &four.results().disturbed;
-    assert_eq!(disturbed.changes, 0);
-    assert!(
-        disturbed.in_order >= 3 && disturbed.one_worker_after,
-        "{disturbed:?}"
-    );
-}
-
-/// The three are found at the end of the mutants that share a session. Those that work while the
-/// file loads come after that.
-#[tokio::test]
-async fn one_worker_for_only_the_mutants_that_load_is_told_too() {
-    let sample = Sample::with(
-        "RATE = 2 + 3\n\n\ndef f0(a, b):\n    return a + b\n\n\n\
-         def f1(a, b):\n    return a + b\n\n\ndef f2(a, b):\n    return a + b\n",
-        "import os, time\nimport price\n\nPLACE = os.environ['PLACE']\n\n\
-         def test_shares():\n    \
-         if [price.f0(3, 2), price.f1(3, 2), price.f2(3, 2)] != [5] * 3:\n        \
-         try:\n            os.mkdir(PLACE)\n        \
-         except FileExistsError:\n            \
-         open(PLACE + '.wanted', 'w').close()\n            raise\n        \
-         for _ in range(50):\n            \
-         if os.path.exists(PLACE + '.wanted'):\n                break\n            \
-         time.sleep(0.01)\n        \
-         time.sleep(0.1)\n        os.rmdir(PLACE)\n",
-    );
-    let place = sample.tmp.path().join("taken");
-    sample.write(
-        "conftest.py",
-        &format!("import os\nos.environ['PLACE'] = {place:?}\n"),
-    );
-    let audit = sample.audit_by("price.py", 4).await;
-    let results = audit.results();
-    assert_eq!(results.workers, 4);
-    assert!(audit.all_are("survived"), "{:#?}", audit.words());
-    let disturbed = &results.disturbed;
-    assert!(
-        disturbed.changes >= 3 && disturbed.one_worker_after,
-        "{disturbed:?}"
-    );
-}
-
-#[tokio::test]
-async fn as_many_workers_as_asked_are_used_only_when_they_save_time() {
-    let weighed = || Run {
-        workers: Some(4),
-        weighs: true,
-        ..Run::default()
-    };
-    // One quick test per change, which would run twice.
-    let quick = three_functions("        assert False");
-    let audit = quick.audit_as("price.py", weighed()).await;
-    let results = audit.results();
-    assert_eq!((results.workers, results.one_worker_reason), (1, None));
-    assert_eq!(
-        results.fewer_workers_reason,
-        Some("more were not expected to save time")
-    );
-    assert!(audit.all_are("killed"), "{:#?}", audit.words());
-
-    // Every change survives eight tests that take their time.
-    let tests: String = (0..8)
-        .map(|n| {
-            format!(
-                "def test_{n}():\n    total(1, 2), half(4), twice(3)\n    time.sleep(0.4)\n\n\n"
-            )
-        })
-        .collect();
-    let slow = three_functions("        pass");
-    slow.write(
-        "tests/test_price.py",
-        &format!("import time\nfrom price import total, half, twice\n\n\n{tests}"),
-    );
-    let audit = slow.audit_as("price.py", weighed()).await;
-    assert_eq!(audit.results().workers, 4, "{:?}", audit.results());
-    assert!(audit.all_are("survived"), "{:#?}", audit.words());
-}
-
-/// With one slow test for each change nothing is won when they are caught, since that test runs once
-/// more alone. That they survive shows only after the first ones.
-#[tokio::test]
-async fn more_workers_are_used_after_all_when_changes_survive() {
-    let functions = (0..30).map(|n| format!("def f{n}(a, b):\n    return a + b\n"));
-    let functions: Vec<String> = functions.collect();
-    let audited = async |check: &str| {
-        let tests = format!(
-            "import time\nimport price\n\n\ndef test_all():\n    \
-             seen = [getattr(price, f'f{{n}}')(3, 2) for n in range(30)]\n    \
-             time.sleep(0.5)\n    {check}\n"
-        );
-        let run = Run {
-            workers: Some(4),
-            weighs: true,
-            ..Run::default()
-        };
-        Sample::with(&functions.join("\n\n"), &tests)
-            .audit_as("price.py", run)
-            .await
-    };
-    let audit = audited("assert seen").await;
-    let results = audit.results();
-    assert_eq!(results.workers, 4, "{results:?}");
-    assert!(audit.all_are("survived"), "{:#?}", audit.words());
-
-    let audit = audited("assert seen == [5] * 30").await;
-    let results = audit.results();
-    assert_eq!(results.workers, 1, "{results:?}");
-    assert_eq!(
-        results.fewer_workers_reason,
-        Some("more were not expected to save time")
-    );
-    assert!(audit.all_are("killed"), "{:#?}", audit.words());
-}
-
-/// What is caught beside others has no outcome yet, and tests that never end alone take the time
-/// that the others need.
-#[tokio::test]
-async fn what_there_is_no_time_for_alone_is_not_caught() {
-    let functions: Vec<String> = (0..15)
-        .map(|n| format!("def f{n}(a, b):\n    return a + b\n"))
-        .collect();
-    let sample = Sample::with(
-        &functions.join("\n\n"),
-        "import os, time\nimport price\n\n\
-         def test_all():\n    \
-         seen = [getattr(price, f'f{n}')(3, 2) for n in range(15)]\n    \
-         if seen != [5] * 15:\n        \
-         try:\n            os.mkdir(os.environ['SEEN'] + repr(seen))\n        \
-         except FileExistsError:\n            time.sleep(60)\n        \
-         assert False\n",
-    );
-    let seen = sample.tmp.path().join("seen");
-    sample.write(
-        "conftest.py",
-        &format!("import os\nos.environ['SEEN'] = {seen:?}\n"),
-    );
-    let audit = sample.audit_by_within("price.py", 4, 20).await;
-    let results = audit.results();
-    assert_eq!(results.workers, 4, "{:?}", results.one_worker_reason);
-    assert!(results.partial);
-    let count = |is: fn(&Outcome) -> bool| results.outcomes.values().filter(|o| is(o)).count();
-    assert_eq!(count(|o| matches!(o, Outcome::Killed { .. })), 0);
-    assert!(count(|o| matches!(o, Outcome::NotRun { .. })) > 0);
-    assert!(count(|o| matches!(o, Outcome::TimedOut)) > 0);
-}
-
-#[tokio::test]
-async fn a_true_kill_by_a_test_that_disturbs_itself_stays() {
-    let sample = disturbs_itself("    assert seen[4:] == [5] * 5\n");
-    let audit = sample.audit_by("price.py", 4).await;
-    assert_eq!(audit.results().workers, 4);
-    for mutant in &audit.mutants {
-        // Each function takes four lines.
-        let expected = if mutant.line <= 16 {
-            "survived"
-        } else {
-            "killed"
-        };
-        let outcome = &audit.results().outcomes[&mutant.id];
-        assert_eq!(word(outcome), expected, "{mutant:?}: {:#?}", audit.words());
-    }
+    let is_killed = |words: &BTreeMap<_, _>| words.values().all(|word| *word == "killed");
+    assert!(words.iter().all(is_killed), "{words:#?}");
 }
 
 /// Three functions and one test, that does `on_mistake` when one of them is wrong.
@@ -2621,52 +2277,22 @@ fn three_functions(on_mistake: &str) -> Sample {
 }
 
 #[tokio::test]
-async fn failed_worker_start_continues_with_fewer() {
-    let sample = three_functions("        assert False");
-    let starts = sample.tmp.path().join("starts");
-    // Only the first two sessions can load.
+async fn timeout_with_nothing_beside_it_stands() {
+    // Each mutant hangs the first time and fails at once the second time.
+    let mut sample = three_functions(
+        "        try:\n            os.mkdir(os.path.join(os.environ['SEEN'], repr(results)\
+         .replace('/', '')))\n            time.sleep(60)\n        \
+         except FileExistsError:\n            assert False",
+    );
+    let seen = sample.tmp.path().join("seen");
+    fs::create_dir(&seen).unwrap();
     sample.write(
         "conftest.py",
-        &format!(
-            "import os\nfile = os.open({starts:?}, os.O_RDWR | os.O_CREAT | os.O_APPEND)\n\
-             os.write(file, b'x')\nassert os.lseek(file, 0, os.SEEK_CUR) <= 2\n"
-        ),
+        &format!("import os\nos.environ['SEEN'] = {seen:?}\n"),
     );
-    let audit = sample.audit_by("price.py", 4).await;
-    assert_eq!(audit.results().workers, 2);
-    assert!(audit.all_are("killed"), "{:#?}", audit.words());
-    assert_eq!(fs::read_to_string(&starts).unwrap(), "xxxx");
-}
-
-#[tokio::test]
-async fn timeout_under_load_is_checked_alone() {
-    // Each mutant hangs the first time and fails at once the second time, as if the machine
-    // was too busy before.
-    let hangs_once = |folder: &str| {
-        let mut sample = three_functions(
-            "        try:\n            os.mkdir(os.path.join(os.environ['SEEN'], repr(results)\
-             .replace('/', '')))\n            time.sleep(60)\n        \
-             except FileExistsError:\n            assert False",
-        );
-        let seen = sample.tmp.path().join(folder);
-        fs::create_dir(&seen).unwrap();
-        sample.write(
-            "conftest.py",
-            &format!("import os\nos.environ['SEEN'] = {seen:?}\n"),
-        );
-        // Two mutants for each of the three workers. One more would hang after the others
-        // are done, and then it has run alone already.
-        sample.off = vec![Mutator::Number];
-        sample
-    };
-    let sample = hangs_once("a");
-    let alone = sample.audit_by_within("price.py", 1, FIVE_MINUTES).await;
-    assert!(alone.all_are("timed out"), "{:#?}", alone.words());
-    let sample = hangs_once("b");
-    let audit = sample.audit_by_within("price.py", 3, FIVE_MINUTES).await;
-    assert_eq!(audit.results().workers, 3);
-    assert_eq!(audit.mutants.len(), 6);
-    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+    sample.off = vec![Mutator::Number];
+    let audit = sample.audit_by_within("price.py", 1, FIVE_MINUTES).await;
+    assert!(audit.all_are("timed out"), "{:#?}", audit.words());
 }
 
 /// Fifteen programs that keep one processor busy, not below the audit, until it is dropped.
@@ -2826,32 +2452,25 @@ async fn job_that_fills_memory_is_stopped() {
 #[tokio::test]
 #[ignore = "timing"]
 async fn job_that_fills_memory_is_stopped_in_time() {
-    for took in job_that_fills_memory_is_stopped_case().await {
-        assert!(took < Duration::from_secs(20), "{took:?}");
-    }
+    let took = job_that_fills_memory_is_stopped_case().await;
+    assert!(took < Duration::from_secs(20), "{took:?}");
 }
 
 /// How long it took, for the timing check.
-async fn job_that_fills_memory_is_stopped_case() -> Vec<Duration> {
-    let mut took = Vec::new();
+async fn job_that_fills_memory_is_stopped_case() -> Duration {
     let sample = three_functions(&fills(290, "30"));
     let small_machine = small_machine(&sample);
-    for workers in [1, 2] {
-        let run = Run {
-            workers: Some(workers),
-            machine: &small_machine,
-            ..Run::default()
-        };
-        let audit = sample.audit_as("price.py", run).await.without_sandbox();
-        for outcome in audit.results().outcomes.values() {
-            let reason = "not enough memory";
-            assert_eq!(outcome, &Outcome::NotRun { reason });
-        }
-        assert!(audit.results().partial);
-        assert_eq!(audit.results().workers, workers);
-        took.push(audit.took);
+    let run = Run {
+        machine: &small_machine,
+        ..Run::default()
+    };
+    let audit = sample.audit_as("price.py", run).await;
+    for outcome in audit.results().outcomes.values() {
+        let reason = "not enough memory";
+        assert_eq!(outcome, &Outcome::NotRun { reason });
     }
-    took
+    assert!(audit.results().partial);
+    audit.took
 }
 
 #[tokio::test]
@@ -2946,25 +2565,6 @@ async fn power_that_takes_too_much_memory_or_time_is_stopped() {
 }
 
 #[tokio::test]
-async fn job_that_takes_more_than_its_share_runs_again_alone() {
-    let count = "        os.write(os.open(os.environ['RUNS'], \
-                 os.O_WRONLY | os.O_CREAT | os.O_APPEND), b'x')\n";
-    let sample = three_functions(&format!("{count}{}", fills(150, "0.4")));
-    let runs = sample.tmp.path().join("runs");
-    let small_machine = small_machine(&sample);
-    let run = Run {
-        workers: Some(3),
-        machine: &small_machine,
-        ..Run::default()
-    };
-    let audit = sample.audit_as("price.py", run).await;
-    assert_eq!(audit.results().workers, 3);
-    assert!(audit.all_are("killed"), "{:#?}", audit.words());
-    let runs = fs::read(&runs).unwrap().len();
-    assert!(runs > audit.mutants.len(), "{runs}");
-}
-
-#[tokio::test]
 async fn first_run_that_fills_memory_is_an_error() {
     let sample = Sample::with(
         "def total(a, b):\n    return a + b\n",
@@ -3015,80 +2615,15 @@ async fn project_that_fills_memory_while_loading_is_stopped_case() -> Duration {
     audit.took
 }
 
-#[tokio::test]
-async fn machine_in_danger_stops_a_job_that_is_tested_again() {
-    let sample = three_functions(
-        "        os.write(os.open(os.environ['RUNS'], os.O_WRONLY | os.O_CREAT | os.O_APPEND), \
-         b'x')\n        time.sleep(1.2)\n        assert False",
-    );
-    let runs = sample.tmp.path().join("runs");
-    sample.write(
-        "conftest.py",
-        &format!("import os\nos.environ['RUNS'] = {runs:?}\n"),
-    );
-    // Low for the first time that it is asked after three mutants are running.
-    let danger = std::sync::atomic::AtomicBool::new(true);
-    let machine = || {
-        let running = fs::read(&runs).is_ok_and(|runs| runs.len() >= 3);
-        let low = running && danger.swap(false, std::sync::atomic::Ordering::Relaxed);
-        Machine {
-            cores: 8,
-            total: 8 << 30,
-            available: if low { 400 << 20 } else { 4 << 30 },
-        }
-    };
-    let run = Run {
-        workers: Some(3),
-        machine: &machine,
-        ..Run::default()
-    };
-    let audit = sample.audit_as("price.py", run).await;
-    assert!(audit.all_are("killed"), "{:#?}", audit.words());
-    let runs = fs::read(&runs).unwrap().len();
-    // The stopped one ran again, and so did each that was caught while others ran.
-    assert_eq!(runs, 2 * audit.mutants.len());
-}
-
-#[tokio::test]
-async fn cancel_with_four_workers_leaves_nothing_running() {
-    // `audit_on` looks for what is left.
-    cancelled_when("slow_tests", "numbers_.py", 2, 4).await;
-}
-
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn dropped_audit_leaves_nothing() {
     let sample = three_functions("        time.sleep(60)");
-    let audit = sample.audit_by("price.py", 3);
+    let audit = sample.audit("price.py");
     let dropped = tokio::time::timeout(Duration::from_secs(3), audit).await;
     assert!(dropped.is_err());
     assert_eq!(sample.left_running(), [0; 0]);
     assert_eq!(sample.sandboxes(), 0);
-}
-
-/// About 30 mutants, for the time that workers save.
-#[tokio::test]
-#[ignore = "measures time"]
-async fn time_with_one_and_four_workers() {
-    let mut source = String::new();
-    let mut tests = String::from("import time, price\n");
-    for n in 0..10 {
-        source += &format!("def f{n}(a, b):\n    return a * {n} + b\n\n");
-        tests += &format!(
-            "\ndef test_{n}():\n    time.sleep(0.3)\n    assert price.f{n}(2, 3) == {}\n",
-            2 * n + 3
-        );
-    }
-    let sample = Sample::with(&source, &tests);
-    for workers in [1, 4] {
-        let audit = sample.audit_by("price.py", workers).await.without_sandbox();
-        println!(
-            "{} mutants, {} workers: {:?}",
-            audit.mutants.len(),
-            audit.results().workers,
-            audit.took
-        );
-    }
 }
 
 // --- Compared with plain pytest -------------------------------------------------------
@@ -3355,21 +2890,12 @@ fn failing_names(failure: &Failure) -> Vec<String> {
 
 /// Audits with and without a waiting process, and gives both.
 async fn with_and_without_warm(sample: &Sample, file: &str) -> (Audit, Audit) {
-    with_and_without_warm_on(sample, file, 1).await
-}
-
-async fn with_and_without_warm_on(sample: &Sample, file: &str, workers: usize) -> (Audit, Audit) {
     let without = Run {
         warm: WarmStart::Never,
-        workers: Some(workers),
         ..Run::default()
     };
     let cold = sample.audit_as(file, without).await.without_sandbox();
-    let with = Run {
-        workers: Some(workers),
-        ..Run::default()
-    };
-    let warm = sample.audit_as(file, with).await;
+    let warm = sample.audit_as(file, Run::default()).await;
     assert_eq!(warm.words(), cold.words(), "{file}");
     assert_eq!(cold.results().warm_sessions, 0);
     (warm, cold)
@@ -3653,50 +3179,6 @@ async fn waiting_process_is_left_unused_when_it_would_not_pay_back() {
     assert_eq!(audit.results().warm_off, None);
 }
 
-/// Mutants at module level, and in a function, so that every lane has a shared session.
-#[cfg(target_os = "linux")]
-const LOADING_AND_LATER: &str = "A = 1 + 2\nB = 3 + 4\nC = 5 + 6\nD = 7 + 8\n\n\n\
-     def double(x):\n    return x * 2 - 0\n\n\n\
-     def triple(x):\n    return x * 3 - 0\n";
-
-/// Eight operators at module level and a function, so that every lane has a shared session
-/// and still has mutants that load once the first lane has checked.
-const EIGHT_LOADING: &str = "A = 1 + 2\nB = 3 + 4\nC = 5 + 6\nD = 7 + 8\n\
-     E = 9 + 1\nF = 2 + 2\nG = 4 + 4\nH = 6 + 6\n\n\n\
-     def double(x):\n    return x * 2 - 0\n";
-
-/// Each session runs the slow test first, so a lane does not run out of mutants before
-/// the check is done.
-const TESTS_OF_EIGHT_LOADING: &str = "import time\nimport price\n\n\
-     def test_0_slow():\n    time.sleep(0.2)\n\n\
-     def test_values():\n    \
-     assert (price.A, price.B, price.C, price.D) == (3, 7, 11, 15)\n    \
-     assert (price.E, price.F, price.G, price.H) == (10, 4, 8, 12)\n\n\
-     def test_double():\n    assert price.double(5) == 10\n";
-
-#[tokio::test]
-async fn outcomes_are_the_same_with_waiting_processes_on_two_lanes() {
-    let sample = Sample::with(EIGHT_LOADING, TESTS_OF_EIGHT_LOADING);
-    let (warm, _) = with_and_without_warm_on(&sample, "price.py", 2).await;
-    assert_eq!(warm.results().workers, 2);
-    assert_eq!(warm.results().warm_off, None);
-    // Each lane forked from the waiting process it started from its own module list.
-    assert_eq!(warm.results().warm_lanes, 2, "{:?}", warm.results());
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn cancel_with_waiting_processes_on_two_lanes_leaves_nothing_running() {
-    let sample = Sample::with(LOADING_AND_LATER, &marking_tests(""));
-    sample.write("price.py", LOADING_AND_LATER);
-    let run = Run {
-        workers: Some(2),
-        ..Run::default()
-    };
-    // Each lane started its own while the shared mutants ran.
-    assert_eq!(cancel_while_waiting(&sample, run).await, 2);
-}
-
 #[tokio::test]
 async fn sessions_are_started_anew_once_a_forked_one_left_files_for_the_next() {
     // The module keeps the temporary folder of the waiting process, so the check session
@@ -3855,7 +3337,7 @@ async fn mutant_that_times_out_while_the_waiting_process_imports_keeps_its_outco
 }
 
 #[tokio::test]
-async fn every_mutant_is_in_the_results_once_with_any_workers_and_waiting_process() {
+async fn every_mutant_is_in_the_results_once_with_and_without_a_waiting_process() {
     let sample = endless_loop_that_also_loads();
     runs_that_never_ended(&sample);
     for workers in [1, 2] {

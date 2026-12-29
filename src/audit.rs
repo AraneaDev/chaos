@@ -1126,7 +1126,6 @@ impl Steps<'_> {
             source: &self.read.source,
             instrumented: &instrumented,
             token: self.token,
-            switched: &self.read.found.mutants,
             mutants: self.to_test,
             selection: &selection,
             settings: self.settings,

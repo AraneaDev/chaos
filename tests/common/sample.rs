@@ -225,7 +225,6 @@ pub async fn audit_with(
         source: &source,
         instrumented: &instrumented,
         token: TOKEN,
-        switched: &found.mutants,
         mutants: &found.mutants,
         selection: &selection,
         settings: &settings,

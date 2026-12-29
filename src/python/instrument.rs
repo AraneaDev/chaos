@@ -87,18 +87,6 @@ pub fn instrument_for(
     })
 }
 
-/// Writes the file once more, for another copy of the project, without what was left out of
-/// the first one.
-pub fn instrument_again(
-    source: &str,
-    mutants: &[Mutant],
-    left_out: &[LeftOut],
-    token: &str,
-    runtime_dir: &Path,
-) -> Result<Instrumented, NoStack> {
-    on_big_stack(|| write(source, mutants, left_out, token, runtime_dir))
-}
-
 fn leave_out_broken(
     written: Instrumented,
     mutants: &[Mutant],

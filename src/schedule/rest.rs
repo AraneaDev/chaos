@@ -151,7 +151,6 @@ pub async fn try_rest<P: Fn(Progress)>(
                         Tested {
                             outcome,
                             noticed: None,
-                            failed_early: None,
                         }
                     }
                     Err(Halt::Memory) => Tested {
@@ -159,7 +158,6 @@ pub async fn try_rest<P: Fn(Progress)>(
                             reason: reason::NO_MEMORY,
                         },
                         noticed: None,
-                        failed_early: None,
                     },
                 };
                 rest.unreached.remove(&id);
@@ -169,14 +167,7 @@ pub async fn try_rest<P: Fn(Progress)>(
                 } else {
                     survived.remove(&id);
                 }
-                board.take(
-                    id,
-                    Tested {
-                        outcome,
-                        noticed,
-                        failed_early: None,
-                    },
-                );
+                board.take(id, Tested { outcome, noticed });
             }
         }
         rest.out_of_time |= !confirm(env, lane, board).await?;

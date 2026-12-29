@@ -9,10 +9,10 @@ mod mutants;
 pub(crate) mod queue;
 mod rest;
 pub(crate) mod signals;
+mod tasks;
 pub(crate) mod together;
 pub(crate) mod trial;
 mod warm;
-mod workers;
 
 use crate::config::Settings;
 use crate::limits::{Machine, Process};
@@ -25,8 +25,7 @@ use crate::sandbox::{PutBackError, Sandbox};
 use crate::select::Selection;
 use crate::switches::LeftOut;
 pub use beside::Disturbed;
-use beside::{NO_GAIN, NO_START, SAMPLE, Share};
-use confirm::{Noticed, ToConfirm, confirm};
+use confirm::{ToConfirm, confirm};
 use first_run::first_run;
 use lane::{Env, Lane};
 use mutants::Tested;
@@ -35,9 +34,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tasks::{Task, test_all};
 use tokio_util::sync::CancellationToken;
 use trial::Trial;
-use workers::{Copies, Task, close_all, more_lanes, test_all};
+
+/// Why there is one worker, for when the user allows more. A test can get its answer from what
+/// another one has started, such as a server, and with two changes at the same time that hides
+/// what the change does.
+pub const ONE_AT_A_TIME: &str =
+    "changes are tested one at a time, and more workers do not help with that";
+
+/// The reason for the one worker of these settings, `None` when they allow no more.
+pub(crate) fn why_one_worker(settings: &Settings) -> Option<&'static str> {
+    (settings.workers != Some(1)).then_some(ONE_AT_A_TIME)
+}
 
 /// Everything that is known before the first test runs.
 pub struct Context<'a> {
@@ -48,9 +58,7 @@ pub struct Context<'a> {
     pub instrumented: &'a Instrumented,
     /// The token that was given to `instrument`.
     pub token: &'a str,
-    /// Every mutant that was given to `instrument`.
-    pub switched: &'a [Mutant],
-    /// Those of them to test. Nothing is said about the others.
+    /// The mutants to test. `instrumented` can have more, about which nothing is said.
     pub mutants: &'a [Mutant],
     pub selection: &'a Selection,
     pub settings: &'a Settings,
@@ -98,8 +106,6 @@ pub struct Results {
     /// Sessions for mutants that work while loading that were forked from a process that
     /// had imported the installed modules, and not started anew.
     pub warm_sessions: usize,
-    /// How many lanes forked such sessions.
-    pub warm_lanes: usize,
     /// Why the audit went on without such a process although it had planned to use one.
     pub warm_off: Option<&'static str>,
     /// Packages that such a process did not import, by name.
@@ -301,16 +307,13 @@ pub async fn test_mutants(
     stop: CancellationToken,
     progress: impl Fn(Progress),
 ) -> Result<Results, Failure> {
-    // In this order, because what is made last is dropped first.
     let env = Env::new(ctx, stop);
-    let copies = Copies::new();
     let board = Board::new(ctx.mutants.len(), progress);
     let results = {
         let mut lane = Lane::new(&env, ctx.sandbox, ctx.instrumented);
-        let mut others = Vec::new();
         let work = async {
-            let results = audit(&env, &mut lane, &mut others, &copies, &board).await;
-            tokio::join!(lane.close(), close_all(&mut others));
+            let results = audit(&env, &mut lane, &board).await;
+            lane.close().await;
             results
         };
         tokio::select! {
@@ -319,8 +322,6 @@ pub async fn test_mutants(
             () = env.watch.run() => unreachable!("it watches until it is dropped"),
         }
     };
-    // Deleting many files takes a while.
-    let _ = tokio::task::spawn_blocking(move || drop(copies)).await;
     env.check_left()?;
     if env.stop.is_cancelled() {
         return Err(Failure::Cancelled);
@@ -328,11 +329,9 @@ pub async fn test_mutants(
     results
 }
 
-async fn audit<'a, P: Fn(Progress)>(
-    env: &'a Env<'a>,
-    lane: &mut Lane<'a>,
-    others: &mut Vec<Lane<'a>>,
-    copies: &'a Copies,
+async fn audit<P: Fn(Progress)>(
+    env: &Env<'_>,
+    lane: &mut Lane<'_>,
     board: &Board<P>,
 ) -> Result<Results, Failure> {
     let left_out = env.ctx.instrumented.left_out.iter();
@@ -370,16 +369,13 @@ async fn audit<'a, P: Fn(Progress)>(
             notes_of_file: Vec::new(),
             confirm_jobs: 0,
             warm_sessions: 0,
-            warm_lanes: 0,
             warm_off: None,
             warm_left_out: Vec::new(),
             config_above_unused: false,
             of_rust: None,
         });
     }
-    let began = Instant::now();
     let mut seen = first_run(env, lane, &written).await?;
-    let first_run_took = began.elapsed();
     if !seen.loaded
         && let Some(path) = seen.other_copy.take()
     {
@@ -395,45 +391,25 @@ async fn audit<'a, P: Fn(Progress)>(
             reruns_left: signals::MOST_RERUNS,
         })
         .collect();
-    let of_all = (&tasks[..], Share::ALL);
-    let mut lanes = more_lanes(env, lane, &seen, of_all, first_run_took, copies).await?;
     // Those with a session of their own come last, because each closes the shared one.
-    let (own, mut shared): (Vec<Task>, Vec<Task>) =
-        tasks.iter().partition(|task| task.while_loading);
-    if lanes.2 == Some(NO_GAIN) && shared.len() > SAMPLE {
-        let rest = shared.split_off(SAMPLE);
-        let ids: Vec<u32> = shared.iter().map(|task| task.id).collect();
-        test_all(env, lane, others, &seen, board, shared, None).await?;
-        let share = Share::of(ids.iter().map(|&id| board.outcome(id)));
-        let left: Vec<Task> = rest.iter().chain(&own).copied().collect();
-        let of_left = (&left[..], share);
-        match more_lanes(env, lane, &seen, of_left, first_run_took, copies).await {
-            // One worker can go on without another copy.
-            Err(Failure::ProjectChanged { .. }) => lanes.2 = Some(NO_START),
-            more => lanes = more?,
-        }
-        shared = rest;
-    }
-    let (lanes, one_worker_reason, fewer_workers_reason) = lanes;
-    *others = lanes;
-    let workers = others.len() + 1;
-    // Each lane starts its waiting process in the background once its shared session is
-    // ready, so that it has imported by the time the mutants that load come.
-    let lanes_for_own = (others.len() + 1).min(own.len());
-    if warm::want(lane, &seen, own.len(), lanes_for_own) {
-        // A lane whose shared session is not open yet starts it when it opens one.
+    let (own, shared): (Vec<Task>, Vec<Task>) =
+        tasks.into_iter().partition(|task| task.while_loading);
+    // The waiting process starts in the background, so that it has imported by the time the
+    // mutants that load come.
+    if warm::want(lane, &seen, own.len()) {
+        // When the shared session is not open yet, the lane starts it when it opens one.
         lane.spawn_warm();
-        others.iter_mut().for_each(Lane::spawn_warm);
     }
-    test_all(env, lane, others, &seen, board, shared, None).await?;
+    test_all(env, lane, &seen, board, shared).await?;
     // While the session for it is still open.
     let shared_confirmed = confirm(env, lane, board).await?;
-    let check = Some((own.len(), lanes_for_own));
-    test_all(env, lane, others, &seen, board, own, check).await?;
-    // The check covered the files of these lanes only, not those of `rest`.
+    if !own.is_empty() {
+        warm::check(lane, &seen, own.len()).await?;
+        test_all(env, lane, &seen, board, own).await?;
+    }
+    // The check covered the files of this lane only, not those of `rest`.
     env.warm.turn_off(None);
     lane.close_warm().await;
-    close_all(others).await;
     let all_confirmed = confirm(env, lane, board).await? && shared_confirmed;
 
     let unreached: BTreeSet<u32> = written.difference(&reached).copied().collect();
@@ -471,14 +447,13 @@ async fn audit<'a, P: Fn(Progress)>(
         still_running: seen.still_running,
         partial,
         has_other_reason: false,
-        workers,
-        one_worker_reason,
-        fewer_workers_reason,
-        disturbed: board.disturbed(),
+        workers: 1,
+        one_worker_reason: None,
+        fewer_workers_reason: why_one_worker(env.ctx.settings),
+        disturbed: Disturbed::default(),
         notes_of_file: Vec::new(),
         confirm_jobs: board.confirm_jobs(),
         warm_sessions: env.warm.sessions(),
-        warm_lanes: env.warm.lanes(),
         warm_off: env.warm.off_reason(),
         warm_left_out: env.warm.left_out_names(),
         config_above_unused: false,
@@ -486,7 +461,7 @@ async fn audit<'a, P: Fn(Progress)>(
     })
 }
 
-/// What all lanes have found so far.
+/// What was found so far.
 struct Board<P> {
     state: Mutex<State<P>>,
 }
@@ -494,11 +469,10 @@ struct Board<P> {
 struct State<P> {
     tally: Tally<P>,
     to_confirm: ToConfirm,
-    disturbed: Disturbed,
     /// Jobs that the final checks have run.
     confirm_jobs: usize,
-    /// The slowest test of the mutant that each lane is testing.
-    running: BTreeMap<usize, u64>,
+    /// The slowest test of the mutant that is being tested.
+    running: Option<u64>,
 }
 
 /// How a note starts that tells that PHPUnit did not run all tests, by a setting of the project.
@@ -572,9 +546,8 @@ impl<P: Fn(Progress)> Board<P> {
             state: Mutex::new(State {
                 tally: Tally::new(total, progress),
                 to_confirm: ToConfirm::default(),
-                disturbed: Disturbed::default(),
                 confirm_jobs: 0,
-                running: BTreeMap::new(),
+                running: None,
             }),
         }
     }
@@ -595,29 +568,9 @@ impl<P: Fn(Progress)> Board<P> {
         self.state.lock().unwrap().confirm_jobs
     }
 
-    /// Something of this kill was noticed beside other workers. It has no outcome before it is
-    /// tested alone, and the time for that is kept free from now on.
-    fn wait(&self, task: Task, noticed: Option<&Noticed>) {
-        let mut state = self.state.lock().unwrap();
-        state.to_confirm.wait(task, noticed);
-    }
-
-    /// The kill of this mutant is tested alone now.
-    fn waits_no_longer(&self, id: u32) {
-        self.state.lock().unwrap().to_confirm.waits_no_longer(id);
-    }
-
-    fn disturbed(&self) -> Disturbed {
-        self.state.lock().unwrap().disturbed.clone()
-    }
-
-    fn change_disturbed(&self, change: impl FnOnce(&mut Disturbed)) {
-        change(&mut self.state.lock().unwrap().disturbed);
-    }
-
     fn take_to_confirm(&self) -> ToConfirm {
         let mut state = self.state.lock().unwrap();
-        state.running.clear();
+        state.running = None;
         std::mem::take(&mut state.to_confirm)
     }
 
@@ -632,24 +585,22 @@ impl<P: Fn(Progress)> Board<P> {
         self.set(id, tested.outcome);
     }
 
-    /// A lane starts on the mutant of `trial`. Keeps the time free that `confirm` needs when
+    /// The lane starts on the mutant of `trial`. Keeps the time free that `confirm` needs when
     /// this one is noticed as well.
     fn begin(&self, env: &Env<'_>, lane: &Lane<'_>, trial: &Trial) {
         let mut state = self.state.lock().unwrap();
-        state.running.insert(lane.number(), trial.slowest());
+        state.running = Some(trial.slowest());
         let session_stays = !trial.is_while_loading() && lane.has_shared_open();
         let start = if session_stays && !state.to_confirm.needs_start() {
             Duration::ZERO
         } else {
             lane.start_time()
         };
-        let running = state.running.values().copied();
-        let alone = state.to_confirm.time_alone(lane.start_time());
-        env.keep_free(state.to_confirm.time_needed(start, running) + alone);
+        env.keep_free(state.to_confirm.time_needed(start, state.running));
     }
 
-    fn end(&self, lane: &Lane<'_>) {
-        self.state.lock().unwrap().running.remove(&lane.number());
+    fn end(&self) {
+        self.state.lock().unwrap().running = None;
     }
 }
 

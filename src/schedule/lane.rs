@@ -13,7 +13,7 @@ use crate::python::session::{
     Job, JobEnd, LEFT_FILES, Pending, Session, SessionError, TestResult, Warm, WarmStart, unusable,
 };
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -118,8 +118,6 @@ pub enum Open {
 /// finds the project as it was when the session had loaded it. A second session at the same
 /// time would see files change under it, and takes the memory of the whole project again.
 pub struct Lane<'a> {
-    /// 0 for the one that the audit begins with.
-    number: usize,
     env: &'a Env<'a>,
     sandbox: &'a Sandbox,
     /// What the audited file is in the sandbox: with switches, or as it was.
@@ -143,12 +141,10 @@ pub struct Lane<'a> {
     /// For lists of tests that ran in this order with nothing active, how many passed
     /// before the first that did not.
     orders: Vec<(Vec<String>, usize)>,
-    /// The same, with a test that did not pass while something else ran, which can be why.
-    orders_beside: Vec<(Vec<String>, usize)>,
     under_load: UnderLoad,
 }
 
-/// What happened in a lane while others were busy as well, since `Lane::begin`.
+/// What happened in a lane while its waiting process still imported, since `Lane::begin`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnderLoad {
     /// Something else ran at the same time.
@@ -164,10 +160,9 @@ struct Opened {
 }
 
 impl<'a> Lane<'a> {
-    /// No other lane may have a session open in the same sandbox.
+    /// Nothing else may have a session open in the same sandbox.
     pub fn new(env: &'a Env<'a>, sandbox: &'a Sandbox, source: &'a Instrumented) -> Lane<'a> {
         Lane {
-            number: 0,
             env,
             sandbox,
             source,
@@ -180,25 +175,7 @@ impl<'a> Lane<'a> {
             tests: Vec::new(),
             start_time: Duration::ZERO,
             orders: Vec::new(),
-            orders_beside: Vec::new(),
             under_load: UnderLoad::default(),
-        }
-    }
-
-    /// A lane for the same tests in another sandbox. `source` was made for that one.
-    pub fn another(
-        &self,
-        number: usize,
-        sandbox: &'a Sandbox,
-        source: &'a Instrumented,
-    ) -> Lane<'a> {
-        Lane {
-            number,
-            files: self.files.clone(),
-            tests: self.tests.clone(),
-            start_time: self.start_time,
-            orders: self.orders.clone(),
-            ..Lane::new(self.env, sandbox, source)
         }
     }
 
@@ -209,16 +186,6 @@ impl<'a> Lane<'a> {
 
     pub fn under_load(&self) -> UnderLoad {
         self.under_load
-    }
-
-    /// What the open session and the waiting process use while they wait.
-    pub fn memory(&self) -> u64 {
-        let session = (self.session.as_ref()).map_or(0, |opened| opened.session.waiting().memory());
-        session + self.warm.as_ref().map_or(0, |warm| warm.memory)
-    }
-
-    pub fn number(&self) -> usize {
-        self.number
     }
 
     pub fn env(&self) -> &'a Env<'a> {
@@ -328,7 +295,7 @@ impl<'a> Lane<'a> {
             return Box::pin(self.start_once(files, active, limit, false)).await;
         }
         if was_forked && active != 0 && result.is_ok() {
-            self.env.warm.count_session(self.number);
+            self.env.warm.count_session();
         }
         let start = match result {
             Err(SessionError::StillRunning { processes }) => {
@@ -469,7 +436,7 @@ impl<'a> Lane<'a> {
         reruns_left: &mut usize,
     ) -> Result<Start, Halt> {
         let files = self.files.clone();
-        let forked = self.has_warm().await?;
+        let forked = self.has_warm().await;
         Ok(self
             .start(&files, mutant, limit, forked, reruns_left)
             .await?
@@ -483,21 +450,17 @@ impl<'a> Lane<'a> {
         Ok(self.start(&files, mutant, limit, true, &mut 1).await?.0)
     }
 
-    /// Whether this lane has a waiting process to fork from. Only once the check has
-    /// passed, and without waiting for one that still imports: then this session starts anew.
-    async fn has_warm(&mut self) -> Result<bool, Halt> {
-        if self.env.warm.is_on() {
-            return self.ready_warm(false).await;
-        }
+    /// Whether this lane has a waiting process to fork from, which is only so once the check has
+    /// passed.
+    async fn has_warm(&mut self) -> bool {
         if !self.env.warm.is_wanted() {
             self.close_warm().await;
         }
-        Ok(false)
+        self.env.warm.is_on() && self.warm.is_some()
     }
 
     /// Starts the waiting process of this lane in the background, from what the shared
-    /// session that is open imported: the files of each lane are in a sandbox of its own.
-    /// Only while the audit wants them, and once.
+    /// session that is open imported. Only while the audit wants them, and once.
     pub fn spawn_warm(&mut self) {
         if !self.env.warm.is_wanted() || self.warm_started {
             return;
@@ -506,9 +469,9 @@ impl<'a> Lane<'a> {
             return;
         };
         self.warm_started = true;
-        let left_out = self.env.warm.left_out();
         let (project, sandbox, source) = (self.env.ctx.project, self.sandbox, self.source);
-        let Ok(pending) = Warm::spawn(project, sandbox, source, (&modules, &left_out)) else {
+        let Ok(pending) = Warm::spawn(project, sandbox, source, (&modules, &BTreeMap::new()))
+        else {
             return;
         };
         // Its own token: the watch cancels it when it stops the import, and `ready` sees that.
@@ -518,24 +481,16 @@ impl<'a> Lane<'a> {
         self.pending = Some((pending, slot));
     }
 
-    /// Whether the waiting process of this lane can be used, once it has said so. With
-    /// `wait`, waits for its imports; without, only takes an answer that is there. When it
-    /// cannot be used, the audit goes on without them.
-    pub async fn ready_warm(&mut self, wait: bool) -> Result<bool, Halt> {
+    /// Waits for the imports of the waiting process, and tells whether it can be used. When it
+    /// cannot, the audit goes on without it.
+    pub async fn ready_warm(&mut self) -> Result<bool, Halt> {
         if self.warm.is_some() {
             return Ok(true);
-        }
-        let Some((pending, slot)) = self.pending.as_mut() else {
-            return Ok(false);
-        };
-        let stopped = slot.stopped();
-        if !wait && !stopped && !pending.has_answered() {
-            return Ok(false);
         }
         let Some((pending, slot)) = self.pending.take() else {
             return Ok(false);
         };
-        if stopped {
+        if slot.stopped() {
             // Stopped for its memory while it imported in the background.
             drop(slot);
             let closed = pending.close_or_stop(&self.env.stop).await;
@@ -569,13 +524,8 @@ impl<'a> Lane<'a> {
             }
             (Ok(WarmStart::Ready(warm)), None) => {
                 self.env.warm.add_left_out(&warm.left_out);
-                let same = (self.env.warm).note_ready(&self.files, warm.modules, &warm.left_out);
                 self.warm = Some(warm);
-                if !same {
-                    self.env.warm.turn_off(Some(why::OTHER_LANE));
-                    self.close_warm().await;
-                }
-                Ok(same)
+                Ok(true)
             }
             (Ok(WarmStart::Ready(warm)), Some(halt)) => {
                 let _ = warm.close_or_stop(&self.env.stop).await;
@@ -725,8 +675,7 @@ impl<'a> Lane<'a> {
         run_all: bool,
     ) -> Result<bool, Halt> {
         let ids: Vec<String> = tests.iter().map(|test| test.id.clone()).collect();
-        let known = known_order(&self.orders, &ids[..upto]);
-        if let Some(answer) = known.or_else(|| known_order(&self.orders_beside, &ids[..upto])) {
+        if let Some(answer) = known_order(&self.orders, &ids[..upto]) {
             return Ok(answer);
         }
         let count = if run_all { ids.len() } else { upto };
@@ -768,18 +717,8 @@ impl<'a> Lane<'a> {
             }
             good += 1;
         }
-        let orders = if others_ran && good < ids.len() {
-            &mut self.orders_beside
-        } else {
-            &mut self.orders
-        };
-        orders.push((ids.to_vec(), good));
+        self.orders.push((ids.to_vec(), good));
         Ok(good >= upto)
-    }
-
-    /// From now on nothing runs beside this lane, so what failed then has to do so again.
-    pub fn trust_only_alone(&mut self) {
-        self.orders_beside.clear();
     }
 
     /// Closes the session and the waiting process. The lane can be used again.
