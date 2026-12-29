@@ -65,7 +65,7 @@ use crate::schedule::together::{
 };
 use crate::schedule::{Failure, Progress, Results, Tally, reason, stopped_later_note};
 use crate::select::Selection;
-use alone::Doubted;
+use alone::{Beside, Lists};
 use answers::{NoAnswer, Sum, Taken};
 use doubts::Doubts;
 use first_run::{Seen, first_run, try_rest};
@@ -487,15 +487,6 @@ enum Tested {
     Unsure(&'static str),
 }
 
-/// What the lanes share while they test mutants.
-#[derive(Default)]
-struct Lists {
-    /// To be tested alone as soon as all lanes wait.
-    doubted: Mutex<Vec<Doubted>>,
-    /// To be tested alone when all others are done.
-    again: Mutex<Vec<Task>>,
-}
-
 /// The state of testing the mutants, for all lanes.
 struct Round<'a, P> {
     work: &'a Work<'a>,
@@ -520,17 +511,6 @@ struct Round<'a, P> {
     kept_free: Mutex<Duration>,
     /// There is more than one lane, or was.
     has_lanes: AtomicBool,
-}
-
-/// What can run at the same time as a mutant is tested.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Beside {
-    /// Other lanes.
-    Lanes,
-    /// Nothing, since there is one lane.
-    NoLane,
-    /// Nothing, and nothing that ran before is trusted either.
-    Nothing,
 }
 
 impl<'a, P: Fn(Progress)> Round<'a, P> {
@@ -617,48 +597,6 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             self.set(task.id, outcome);
         }
         Ok(checked)
-    }
-
-    /// Tests a mutant in one of `count` lanes.
-    async fn test_one(
-        &self,
-        lane: &mut Lane<'a>,
-        task: Task,
-        count: usize,
-        lists: &Lists,
-    ) -> Result<(), Failure> {
-        let beside = match count {
-            1 => Beside::NoLane,
-            _ => Beside::Lanes,
-        };
-        let tested = self.test(lane, &task, beside).await;
-        let is_doubtful = beside == Beside::Lanes && lane.has_been_beside;
-        match tested {
-            Ok(Tested::Outcome(outcome)) => self.set(task.id, outcome),
-            Ok(Tested::Killed { outcome, by }) if is_doubtful => {
-                let took = lane.took;
-                *self.kept_free.lock().unwrap() += took;
-                self.keep_time_for(lane, &by);
-                let kill = Some((outcome, by, took));
-                lists.doubted.lock().unwrap().push(Doubted { task, kill });
-            }
-            Ok(Tested::Killed { outcome, by }) => {
-                self.set(task.id, outcome);
-                self.keep_time_for(lane, &by);
-                self.kills.lock().unwrap().push((by, task));
-            }
-            Ok(Tested::Unsure(_)) if is_doubtful => {
-                let kill = None;
-                lists.doubted.lock().unwrap().push(Doubted { task, kill });
-            }
-            Ok(Tested::Unsure(_)) | Err(Halt::Memory) => lists.again.lock().unwrap().push(task),
-            Err(Halt::Deadline) => {
-                let reason = reason::TIME_UP;
-                self.set(task.id, Outcome::NotRun { reason });
-            }
-            Err(Halt::Failed(failure)) => return Err(failure),
-        }
-        Ok(())
     }
 
     /// Tests a mutant.
@@ -847,17 +785,6 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             sum.no_answer.get_or_insert(NoAnswer::DoesLess);
         }
         Ok(None)
-    }
-
-    /// Whether these tests can be tried alone at once, after a defect beside other lanes. Then only
-    /// that decides, and trying them here first would say nothing more. That is still done for those
-    /// that are known to fail alone without a mutant, since the next tests can notice it.
-    fn needs_no_more(&self, lane: &Lane<'a>, suspects: &Tests, run: &Run) -> bool {
-        let fails = matches!(
-            self.alone.lock().unwrap().get(suspects),
-            Some(Without::Fail)
-        );
-        lane.others_ran && run.reached && !fails
     }
 
     /// Tests that say something about the mutant only when they pass without it.
