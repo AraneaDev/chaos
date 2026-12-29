@@ -793,6 +793,25 @@ fn doc_tests_that_cannot_be_built_can_be_there_the_next_time() {
         assert_eq!(audit["partial"], false, "{audit}");
         assert_eq!(audit["reused"], 0, "{audit}");
     }
+
+    // One program with all of them, which lists nothing when the changes are in the file.
+    let manifest = "[package]\nname = \"price\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    project.write("Cargo.toml", manifest);
+    let script = "[ -n \"$RUSTDOC_DOCTEST_BIN_PATH\" ] && grep -q chaos_rt src/lib.rs && exit 3\n\
+                  exec \"$@\"\n";
+    project.write("../run.sh", script);
+    let runner = project.base().join("run.sh");
+    let config = format!("[target.'cfg(all())']\nrunner = [\"sh\", {runner:?}]\n");
+    project.write(".cargo/config.toml", &config);
+    for _ in 0..2 {
+        let audit = chaos_json(&project, &["audit", "src/lib.rs"]);
+        let notes = audit["notes"].to_string();
+        assert!(notes.contains("does not list them all"), "{audit}");
+        assert_eq!(audit["partial"], true, "{audit}");
+        assert_eq!(audit["survived"], 0, "{audit}");
+        assert_eq!(audit["not_reached"], 0, "{audit}");
+        assert_eq!(audit["reused"], 0, "{audit}");
+    }
 }
 
 /// It can change without the compiler, and it says which doc tests pass.
