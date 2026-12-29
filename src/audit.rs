@@ -527,6 +527,7 @@ async fn audit_located(
         left_behind,
         fingerprint,
         reused,
+        mut notes_of_file,
     } = job.run(location, stop, progress, notes).await?;
 
     let ignored_mutants: Vec<IgnoredChange> = (read.ignored.iter())
@@ -579,7 +580,12 @@ async fn audit_located(
         return Ok(report);
     }
     if !all_looked_at {
-        report.notes.push(not_saved(&STILL_LOOKING));
+        let note = not_saved(&STILL_LOOKING);
+        notes_of_file.push(note.clone());
+        report.notes.push(note);
+    }
+    report.notes_of_file = notes_of_file;
+    if !all_looked_at {
         return Ok(report);
     }
     // Also when all are ignored, so that `ignore --remove` can name them by their numbers.
@@ -692,6 +698,8 @@ pub(crate) struct Tested {
     pub fingerprint: Option<String>,
     /// The results that were used again, by number, with the run that measured each.
     pub reused: Vec<(u32, RunId)>,
+    /// Those of the notes that are about the file and not about the project.
+    pub notes_of_file: Vec<String>,
 }
 
 impl Job<'_> {
@@ -753,6 +761,7 @@ impl Job<'_> {
                 left_behind: None,
                 fingerprint: None,
                 reused: Vec::new(),
+                notes_of_file: Vec::new(),
             });
         }
 
@@ -824,6 +833,7 @@ impl Job<'_> {
         if to_test.is_empty() {
             // All is known, so there is nothing to copy or run.
             progress(Progress { done: 0, total: 0 });
+            let before = notes.len();
             repeat_notes(&earlier_runs, &carriers, notes);
             // With no test run, what those runs found out about the tests is all there is.
             let results = Results {
@@ -844,6 +854,7 @@ impl Job<'_> {
                 left_behind: None,
                 fingerprint: print,
                 reused: carried.reused,
+                notes_of_file: notes[before..].to_vec(),
             });
         }
         let sandbox = blocking({
@@ -853,6 +864,10 @@ impl Job<'_> {
         })
         .await??;
         notes.extend(sandbox.large_copy_note());
+        if let TestRunner::Cargo(workspace) = &runner {
+            notes.extend(workspace.not_run_note());
+        }
+        let before = notes.len();
         // Whatever happens in the steps, the copy of the project is deleted below, before the
         // caller prints anything, and a copy that stays is named in the result.
         let outcome = async {
@@ -886,6 +901,7 @@ impl Job<'_> {
                 notes.extend(results.disturbed.notes());
                 results.outcomes.extend(carried.outcomes);
                 repeat_notes(&earlier_runs, &carriers, notes);
+                let notes_of_file = notes[before..].to_vec();
                 // Saved with the results only when nothing changed while the tests ran.
                 let not_locked = (results.of_rust.as_mut()).and_then(|of| of.not_locked.take());
                 let print = match (print, not_locked) {
@@ -924,6 +940,7 @@ impl Job<'_> {
                     left_behind,
                     fingerprint: print,
                     reused: carried.reused,
+                    notes_of_file,
                 })
             }
             (Err(error), Some(folder)) => Err(AuditError::CopyLeft {
@@ -1186,7 +1203,6 @@ impl Steps<'_> {
         let folder = folder.map_err(|error| Failure::Runner {
             text: format!("Chaos could not make a folder to build in: {error}"),
         })?;
-        notes.extend(workspace.not_run_note());
         let locked = Lock::of_copy(self.sandbox, workspace);
         let context = rust::schedule::Context {
             project: self.project,

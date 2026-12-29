@@ -354,6 +354,9 @@ pub struct Report {
     /// What you should know about the project and its tests, such as a folder that is not copied,
     /// tests that fail without any change, or which config of a workspace was used.
     pub notes: Vec<String>,
+    /// Those of `notes` that are about this file and not about the project, for a triage.
+    #[serde(skip)]
+    pub notes_of_file: Vec<String>,
     /// Its fields are beside the others. They are absent for another language.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub of_rust: Option<RustReport>,
@@ -632,6 +635,7 @@ impl Report {
             reused_from: Vec::new(),
             sandbox_left_behind: None,
             notes: vec![],
+            notes_of_file: vec![],
             of_rust: (results.and_then(|r| r.of_rust.as_ref()))
                 .map(|of| RustReport::new(of, &by_id)),
         }
@@ -1196,7 +1200,7 @@ pub(crate) fn files(n: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mutant::{Place, Span};
     use crate::python::find::{FindOptions, find_mutants};
@@ -1539,6 +1543,7 @@ mod tests {
             reused_from: Vec::new(),
             sandbox_left_behind: None,
             notes: vec![],
+            notes_of_file: vec![],
             of_rust: None,
         }
     }
@@ -1991,7 +1996,7 @@ Survived, worst first (10 of 10 places):
     }
 
     /// The report of an audit of `source` in which every mutant has survived.
-    fn all_survived(source: &str, max_survivors: usize) -> Report {
+    pub(crate) fn all_survived(source: &str, max_survivors: usize) -> Report {
         let found = find_mutants(source, &FindOptions::default()).unwrap();
         let outcomes = (found.mutants.iter())
             .map(|m| (m.id, Outcome::Survived { tests_run: 1 }))

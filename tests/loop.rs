@@ -956,6 +956,32 @@ fn the_next_file_gets_its_own_program() {
 }
 
 #[test]
+fn a_package_that_does_not_build_is_built_for_one_file_of_a_triage() {
+    let project = Project::priced_rust();
+    let count = project.base().join("count");
+    project.write("build.rs", &counting(&count));
+    project.write("src/lib.rs", "pub mod a;\npub mod b;\n");
+    project.write("src/a.rs", "pub fn f(a: i32) -> i32 {\n    a * 3\n}\n");
+    project.write("src/b.rs", "pub fn g(a: i32) -> i32 {\n    a * no\n}\n");
+    let once = project.chaos(&["audit", "src/a.rs"]).output().unwrap();
+    assert!(!once.status.success());
+    let of_one = lines_in(&count);
+    assert!(of_one > 0);
+    let output = project.chaos(&["triage", "src", "--json"]).output();
+    let triage: Value = serde_json::from_slice(&output.unwrap().stdout).unwrap();
+    let failed = triage["failed"].as_array().unwrap();
+    let files: Vec<&Value> = failed
+        .iter()
+        .flat_map(|it| it["files"].as_array().unwrap())
+        .collect();
+    assert_eq!(files.len(), 2, "{triage}");
+    assert!(
+        failed[0]["reason"].as_str().unwrap().contains("no"),
+        "{triage}"
+    );
+    assert_eq!(lines_in(&count), 2 * of_one, "it was built for each file");
+}
+#[test]
 fn a_stopped_triage_of_rust_files_leaves_nothing() {
     let project = Project::priced_rust();
     let marker = project.base().join("runs");

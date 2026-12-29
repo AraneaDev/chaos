@@ -241,6 +241,9 @@ fn is_invalid(reason: &str) -> bool {
 fn failure(error: BuildError) -> Failure {
     match error {
         BuildError::Halt(Halt::Failed(failure)) => failure,
+        BuildError::DoesNotBuild { .. } => Failure::DoesNotBuild {
+            text: error.to_string(),
+        },
         error => Failure::Runner {
             text: error.to_string(),
         },

@@ -70,6 +70,7 @@ fn row(file: &str, score: Option<u8>, survived: usize, not_reached: usize) -> Tr
         mutants: survived + not_reached + 4,
         survived,
         not_reached,
+        not_measured: 0,
         ignored: 0,
         reused: 0,
         partial: false,
@@ -199,6 +200,48 @@ fn what_tests_names_is_audited_in_a_rust_project() {
         assert_eq!(folder.sources(), expected, "{tests}");
     }
 }
+
+#[test]
+fn what_is_not_measured_stands_in_the_table() {
+    let mut measured = row("a.py", Some(50), 2, 0);
+    measured.not_measured = 26;
+    let report = TriageReport {
+        files: vec![measured, row("b.py", Some(60), 1, 0)],
+        failed: vec![],
+        not_run: vec![],
+        left_out: vec![],
+        max_files: 25,
+        nothing_to_change: 0,
+        seconds: 1,
+        partial: false,
+        diff_base: None,
+        not_run_reason: None,
+        error: None,
+        notes: vec![],
+    };
+    let text = report.text();
+    let lines: Vec<&str> = text.lines().filter(|line| line.contains(".py")).collect();
+    assert!(lines[0].ends_with("   26 not measured"), "{text}");
+    assert!(!lines[1].contains("not measured"), "{text}");
+}
+
+/// The same words about two files are two things to know, and about the project they are one.
+#[test]
+fn a_note_about_a_file_names_it() {
+    let mut report = crate::report::tests::all_survived("x = 5 + 5\n", 20);
+    report.notes = vec!["the copy is large".to_string(), "a test failed".to_string()];
+    report.notes_of_file = vec!["a test failed".to_string()];
+    let mut notes = vec![];
+    take_notes(&mut notes, &report, "a.py");
+    take_notes(&mut notes, &report, "b.py");
+    let expected = [
+        "the copy is large",
+        "a.py: a test failed",
+        "b.py: a test failed",
+    ];
+    assert_eq!(notes, expected);
+}
+
 /// A folder that Composer installs in is only one for PHP, outside git and in it.
 #[test]
 fn a_folder_of_composer_holds_no_packages_of_other_languages() {

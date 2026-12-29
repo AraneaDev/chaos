@@ -192,6 +192,9 @@ pub enum Failure {
     /// The runner could not load the project or run its tests, as it says itself.
     #[error("{text}")]
     Runner { text: String },
+    /// A Rust project does not compile, also without a change. No other file of it can do better.
+    #[error("{text}")]
+    DoesNotBuild { text: String },
     #[error("{} has changed since the audit started. Start it again", .path.display())]
     ProjectChanged { path: PathBuf },
     /// The next result could be the work of the mutant before it.

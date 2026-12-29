@@ -12,7 +12,7 @@ use crate::report::{ProgressText, Report, Shown, Survivor, copy_is_left, name};
 use crate::rust::build::BuildFolders;
 use crate::rust::is_never_audited;
 use crate::sandbox::Rules;
-use crate::schedule::Progress;
+use crate::schedule::{Failure, Progress};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -212,6 +212,9 @@ impl TriageReport {
             if row.ignored > 0 {
                 let _ = write!(out, "   {} ignored", row.ignored);
             }
+            if row.not_measured > 0 {
+                let _ = write!(out, "   {} not measured", row.not_measured);
+            }
             if row.reused > 0 {
                 let _ = write!(out, "   {} reused", row.reused);
             }
@@ -261,6 +264,8 @@ pub struct TriageRow {
     pub survived: usize,
     pub not_reached: usize,
     pub ignored: usize,
+    /// Changes about which the tests could not say anything. They do not count for the score.
+    pub not_measured: usize,
     /// Results that an earlier audit of the same code and tests measured.
     pub reused: usize,
     /// The audit stopped before every result was in.
@@ -415,7 +420,18 @@ async fn triage_with(
     let mut stopped = found_stopped || stop.is_cancelled();
     let mut not_run_reason = stopped.then(|| STOPPED.to_string());
     let mut error = None;
+    // The Rust packages that do not build, also without a change, with what cargo said.
+    let mut not_built: HashMap<PathBuf, String> = HashMap::new();
     for (index, name) in chosen.iter().enumerate() {
+        let package = package_of(&by_name[name].file);
+        if !stop.is_cancelled()
+            && let Some(reason) = package.as_ref().and_then(|package| not_built.get(package))
+        {
+            // Another file of it would only wait for the same errors.
+            tracker.start(index);
+            failures.push((reason.clone(), name.clone()));
+            continue;
+        }
         let left = request.time_limit.saturating_sub(began.elapsed());
         let planned = &by_name[name];
         let shares = shares(&planned.file, chosen.len() - index, builds);
@@ -458,7 +474,15 @@ async fn triage_with(
                 not_run.extend(chosen[index..].iter().cloned());
                 break;
             }
-            Err(fault) => failures.push((reason_of(&fault), name.clone())),
+            Err(fault) => {
+                let reason = reason_of(&fault);
+                if does_not_build(&fault)
+                    && let Some(package) = package
+                {
+                    not_built.insert(package, reason.clone());
+                }
+                failures.push((reason, name.clone()));
+            }
         }
     }
     if not_run.is_empty() {
@@ -536,14 +560,15 @@ fn row_of(name: &str, report: &Report) -> TriageRow {
         survived: report.survived,
         not_reached: report.not_reached,
         ignored: report.not_scored.ignored,
+        not_measured: report.not_scored.not_measured,
         reused: report.reused,
         partial: report.partial,
         worst: report.survivors.first().cloned(),
     }
 }
 
-/// What the audit of a file had to say that the row does not. The same note from several
-/// files is told once.
+/// What the audit of a file had to say that the row does not. What is about this file alone begins
+/// with its name. The same note about the project from several files is told once.
 fn take_notes(notes: &mut Vec<String>, report: &Report, name: &str) {
     let mut add = |note: String| {
         if !notes.contains(&note) {
@@ -551,7 +576,10 @@ fn take_notes(notes: &mut Vec<String>, report: &Report, name: &str) {
         }
     };
     for note in &report.notes {
-        add(note.clone());
+        add(match report.notes_of_file.contains(note) {
+            true => format!("{name}: {note}"),
+            false => note.clone(),
+        });
     }
     if let Some(path) = &report.sandbox_left_behind {
         add(copy_is_left(path));
@@ -616,6 +644,25 @@ fn is_about_the_project(error: &AuditError) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether the package of a Rust file does not build, also without a change.
+fn does_not_build(error: &AuditError) -> bool {
+    match error {
+        AuditError::Noted { error, .. } => does_not_build(error),
+        AuditError::Failed(failure) => matches!(failure, Failure::DoesNotBuild { .. }),
+        _ => false,
+    }
+}
+
+/// The folder of the package that a Rust file is in.
+fn package_of(file: &Path) -> Option<PathBuf> {
+    if Language::of(file) != Some(Language::Rust) {
+        return None;
+    }
+    let mut folders = file.ancestors().skip(1);
+    let package = folders.find(|folder| folder.join("Cargo.toml").is_file())?;
+    Some(package.to_path_buf())
 }
 
 /// Why a file could not be audited, without its name where the message starts with it, so that
