@@ -855,3 +855,28 @@ async fn a_build_that_only_fails_here_says_why_it_can() {
         "{said}"
     );
 }
+
+/// A package that its own dev-dependency has once more, such as the published version of itself.
+#[tokio::test]
+async fn a_package_whose_name_a_dependency_has_too() {
+    let needs = "[dev-dependencies]\nother = { path = \"other\" }\n[workspace]\nexclude = [\"other\", \"old\"]\n";
+    let old = manifest("a", "[workspace]\n").replace("0.1.0", "0.2.0");
+    let other = "[dependencies]\na = { path = \"../old\" }\n[workspace]\n";
+    let repo = Repo::new(&[
+        ("Cargo.toml", &manifest("a", needs)),
+        (
+            "src/lib.rs",
+            &format!("{TWO}#[test]\nfn old() {{ assert_eq!(other::two(), 3); }}\n"),
+        ),
+        ("other/Cargo.toml", &manifest("other", other)),
+        ("other/src/lib.rs", "pub fn two() -> i32 { a::two() }\n"),
+        ("old/Cargo.toml", &old),
+        ("old/src/lib.rs", "pub fn two() -> i32 { 3 }\n"),
+    ]);
+    let opened = repo.open("src/lib.rs", &Settings::default());
+    let folder = repo.folder();
+    let built = opened.build_in(&folder).await.unwrap();
+    let minus = opened.id("1 + 1", "1 - 1");
+    assert!(run(&opened, &built.programs[0], 0).await.passed);
+    assert!(!run(&opened, &built.programs[0], minus).await.passed);
+}

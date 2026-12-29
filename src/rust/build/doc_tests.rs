@@ -90,7 +90,7 @@ pub async fn doc_tests(
     end: Instant,
 ) -> Result<DocTests, BuildError> {
     let folder = ctx.folder.for_doc_tests().map_err(cannot_prepare)?;
-    let mut cargo = new_cargo(ctx, ctx.folder.path().to_path_buf(), end)?;
+    let mut cargo = new_cargo(ctx, ctx.folder.path().to_path_buf(), end).await?;
     let mut found = DocTests::default();
     for package in packages(ctx) {
         let mut keep = Keep::new(ctx, &mut cargo, &folder, package)?;
@@ -155,7 +155,7 @@ pub async fn has_doc_tests(
     end: Instant,
 ) -> Result<Examples, BuildError> {
     let folder = ctx.folder.for_doc_tests().map_err(cannot_prepare)?;
-    let mut cargo = new_cargo(ctx, ctx.folder.path().to_path_buf(), end)?;
+    let mut cargo = new_cargo(ctx, ctx.folder.path().to_path_buf(), end).await?;
     let can_see = !without_const(built).is_empty();
     let mut found = Examples::None;
     for package in packages(ctx) {
@@ -284,12 +284,13 @@ fn packages<'a>(ctx: &BuildContext<'a>) -> BTreeSet<&'a String> {
     with.map(|target| &target.package).collect()
 }
 
-fn new_cargo<'a>(
+async fn new_cargo<'a>(
     ctx: &'a BuildContext<'a>,
     target: PathBuf,
     end: Instant,
 ) -> Result<Cargo<'a>, BuildError> {
-    Cargo::new(ctx, target, end).map_err(cannot_prepare)
+    let cargo = Cargo::new(ctx, target, end).await;
+    cargo.map_err(cannot_prepare)
 }
 
 fn arguments(cargo: &Cargo<'_>, package: &String) -> Vec<OsString> {

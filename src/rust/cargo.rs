@@ -34,7 +34,7 @@ use crate::typescript::runner::without_dots;
 pub(crate) use configs::{Configs, config_in, programs_of_variables, without_included};
 use configs::{configs_above, configs_above_cache, read_toml};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -318,6 +318,7 @@ struct Metadata {
 #[derive(Debug, Deserialize)]
 struct Package {
     name: String,
+    id: String,
     manifest_path: PathBuf,
     edition: String,
     dependencies: Vec<Dependency>,
@@ -373,6 +374,17 @@ fn metadata(
         return Err(failed(&answer.stderr));
     }
     serde_json::from_str(&answer.stdout).map_err(|error| failed(&error.to_string()))
+}
+
+/// What cargo calls each package of the workspace around `folder`, by its name. A name alone can also
+/// be that of a dependency, such as the published version of the package itself. The path of the
+/// folder is in it, so the copy has other ones than the project.
+pub(crate) fn package_ids(
+    toolchain: &Toolchain,
+    folder: &Path,
+) -> Result<BTreeMap<String, String>, SetupError> {
+    let packages = metadata(toolchain, folder, TIMEOUT)?.packages.into_iter();
+    Ok(packages.map(|package| (package.name, package.id)).collect())
 }
 
 /// The folder in which the project is built when a setting names it, for the copy to leave out. Cargo

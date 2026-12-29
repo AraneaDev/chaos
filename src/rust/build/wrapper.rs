@@ -6,7 +6,7 @@ use super::{BuildContext, BuildError};
 use crate::limits::{Slot, worker_count};
 use crate::process::{Started, private_folder};
 use crate::rust::cargo::{Configs, Features, Homes, Program, Target, TargetKind};
-use crate::rust::cargo::{config_in, real, without_included};
+use crate::rust::cargo::{config_in, package_ids, real, without_included};
 use crate::schedule::Failure;
 use crate::schedule::bounds::Halt;
 use crate::typescript::runner::without_dots;
@@ -124,6 +124,8 @@ pub(super) struct Cargo<'a> {
     scripts: PathBuf,
     target_dir: PathBuf,
     target: Option<String>,
+    /// What cargo calls the packages in the copy, by their names.
+    ids: BTreeMap<String, String>,
     /// To give with `--config`, the last one counts most.
     configs: Vec<PathBuf>,
     /// The number of jobs comes from the user.
@@ -137,16 +139,27 @@ pub(super) struct Cargo<'a> {
 }
 
 impl<'a> Cargo<'a> {
-    pub fn new(ctx: &'a BuildContext<'a>, target_dir: PathBuf, end: Instant) -> io::Result<Self> {
+    pub async fn new(
+        ctx: &'a BuildContext<'a>,
+        target_dir: PathBuf,
+        end: Instant,
+    ) -> io::Result<Self> {
         let scripts = ctx.sandbox.runtime_dir().join("build");
         private_folder(&scripts)?;
         let configs = configs_around(ctx);
         let has_jobs = std::env::var_os("CARGO_BUILD_JOBS").is_some() || configs.sets_jobs();
+        // The folder without a link in it, as cargo finds it when it starts there.
+        let folder = real(&ctx.sandbox.path_of(&ctx.workspace.folder));
+        let toolchain = ctx.workspace.toolchain.clone();
+        let asking = tokio::task::spawn_blocking(move || package_ids(&toolchain, &folder));
+        let ids = asking.await.map_err(io::Error::other)?;
         let cargo = Cargo {
             ctx,
             scripts,
             target_dir,
             target: target_of_build(ctx.workspace),
+            // It has worked in the project. When it does not here, the build says why.
+            ids: ids.unwrap_or_default(),
             configs: configs_for_copy(ctx)?,
             has_jobs,
             one_job: false,
@@ -367,8 +380,8 @@ impl<'a> Cargo<'a> {
                 beside.filter(|file| artifact.is(SCRIPT) && file.extension() == Some("d".as_ref())),
             );
             let mut dependents = self.ctx.workspace.dependents.iter();
-            let package = package_of(&artifact.package_id);
-            dependents.any(|name| name == package) || lists.any(|list| self.names_file(&list))
+            dependents.any(|name| *self.id_of(name) == artifact.package_id)
+                || lists.any(|list| self.names_file(&list))
         })
     }
 
@@ -389,6 +402,10 @@ impl<'a> Cargo<'a> {
         }
     }
 
+    fn id_of<'s>(&'s self, name: &'s String) -> &'s String {
+        self.ids.get(name).unwrap_or(name)
+    }
+
     /// The command with what it has in every start, but for the number of jobs.
     fn common(&self, command: &str) -> Vec<OsString> {
         let workspace = self.ctx.workspace;
@@ -407,7 +424,7 @@ impl<'a> Cargo<'a> {
             args.extend(["--target".into(), target.into()]);
         }
         for package in packages {
-            args.extend(["-p".into(), package.into()]);
+            args.extend(["-p".into(), self.id_of(package).into()]);
         }
         match &workspace.features {
             Features::Default => {}
@@ -662,15 +679,6 @@ fn picking(targets: &[&Target]) -> Vec<OsString> {
         [Some(OsString::from(option)), name]
     });
     args.flatten().collect()
-}
-
-/// The name in `path+file:///folder/name#0.1.0`, or in `..#name@0.1.0` when the folder has another.
-fn package_of(id: &str) -> &str {
-    let (place, version) = id.rsplit_once('#').unwrap_or((id, ""));
-    match version.split_once('@') {
-        Some((name, _)) => name,
-        None => place.rsplit('/').next().unwrap_or(place),
-    }
 }
 
 /// The list of source files that the compiler has written for something that it built. Cargo puts

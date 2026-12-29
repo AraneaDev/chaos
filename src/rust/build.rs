@@ -184,7 +184,8 @@ pub async fn build(ctx: &BuildContext<'_>) -> Result<Built, BuildError> {
     let time = ctx.settings.time_limit / 2;
     prepare_copy(ctx).await.map_err(cannot_prepare)?;
     let target = ctx.folder.path().to_path_buf();
-    let mut cargo = Cargo::new(ctx, target, began + time).map_err(cannot_prepare)?;
+    let cargo = Cargo::new(ctx, target, began + time).await;
+    let mut cargo = cargo.map_err(cannot_prepare)?;
     let input = Arc::new((ctx.source.to_string(), ctx.found.clone()));
     let mut written = write(ctx, &input, &Without::default()).await?;
     // The first one has taken nothing out, so what it leaves out is no matter of the build.
@@ -319,7 +320,8 @@ async fn with_original<T>(
     let copied = tokio::task::spawn_blocking(ctx.folder.for_original()).await;
     let copied = copied.map_err(|error| cannot_prepare(io::Error::other(error)))?;
     let target = copied.map_err(cannot_prepare)?;
-    let mut cargo = Cargo::new(ctx, target, end).map_err(cannot_prepare)?;
+    let cargo = Cargo::new(ctx, target, end).await;
+    let mut cargo = cargo.map_err(cannot_prepare)?;
     put(ctx, ctx.source)?;
     let done = work(&mut cargo).await;
     put(ctx, &changed)?;
