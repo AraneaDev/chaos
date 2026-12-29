@@ -8,6 +8,7 @@ use crate::audit::Listing;
 use crate::ignored::{Entry, FILE, IgnoredChange};
 use crate::mutant::{FIRST_SIDE, LAST_SIDE, Mutant, Mutator, Outcome, Place, RAISES, Skipped};
 use crate::project::Language;
+use crate::rust::build::is_of_build;
 use crate::schedule::{Progress, Results, STOPPED_BY_SETTING, reason};
 use crate::switches::{LeftOut, NOT_VALID};
 use crate::typescript::instrument::BREAKS_FILE;
@@ -778,11 +779,15 @@ impl Report {
         }
         if self.reused > 0 {
             let n = &self.not_scored;
+            // What the build of a Rust project says of a change is no result of the tests.
+            let of_build = n.reasons.iter();
+            let of_build = of_build.filter(|r| r.kind == NOT_MEASURED && is_of_build(&r.reason));
+            let of_build: usize = of_build.map(|r| r.count).sum();
             let results = self.killed
                 + self.timed_out
                 + self.survived
                 + self.not_reached
-                + n.not_measured
+                + (n.not_measured - of_build)
                 + n.not_run;
             let mut runs: Vec<&str> = self.reused_from.iter().map(|r| r.run.as_str()).collect();
             runs.sort_unstable();

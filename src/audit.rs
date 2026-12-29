@@ -22,6 +22,7 @@ use crate::runs::{self, Limit, RunError, RunId, SavedMutant, SavedResult, SavedR
 use crate::rust::build::BuildFolders;
 use crate::rust::cargo::{Workspace, find_workspace};
 use crate::rust::lock::Lock;
+use crate::rust::scripts;
 use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, OfRust, Progress, Results, test_mutants};
 use crate::switches::LeftOut;
@@ -903,8 +904,8 @@ impl Job<'_> {
                 repeat_notes(&earlier_runs, &carriers, notes);
                 let notes_of_file = notes[before..].to_vec();
                 // Saved with the results only when nothing changed while the tests ran.
-                let not_locked = (results.of_rust.as_mut()).and_then(|of| of.not_locked.take());
-                let print = match (print, not_locked) {
+                let not_seen = (results.of_rust.as_mut()).and_then(|of| of.not_seen.take());
+                let print = match (print, not_seen) {
                     (Some(_), Some(why)) => {
                         notes.push(not_for_reuse(&why));
                         None
@@ -1221,7 +1222,11 @@ impl Steps<'_> {
         let mut left_out = Vec::new();
         if let Some(of_rust) = &mut results.of_rust {
             left_out.clone_from(&of_rust.left_out);
-            of_rust.not_locked = locked.is_incomplete(&Lock::of_copy(self.sandbox, workspace));
+            let after = Lock::of_copy(self.sandbox, workspace);
+            of_rust.not_seen = (locked.is_incomplete(&after)).or_else(|| {
+                let seen = [self.sandbox.copy(), folder.path()];
+                scripts::reads_outside(folder.path(), &after, &seen)
+            });
         }
         Ok((results, left_out))
     }

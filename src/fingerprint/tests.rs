@@ -638,6 +638,7 @@ impl RustFolder {
         workspace.toolchain.rustc = self.base.join("bin/rustc");
         workspace.toolchain.verbose = verbose.to_string();
         workspace.folder = root.join("a");
+        workspace.members = vec![root.join("a"), root.join("b")];
         workspace.features = settings.features.clone();
         workspace.configs_above_cache = vec![self.base.join("k/.cargo/config.toml")];
         fingerprint_rust(&project, &workspace, &settings)
@@ -646,6 +647,18 @@ impl RustFolder {
     fn take(&self) -> Result<String, String> {
         self.take_with("rustc 1.94.1", &[])
     }
+}
+
+#[test]
+fn what_is_ignored_in_any_package_of_the_workspace_does_not_count() {
+    let f = RustFolder::new();
+    let first = f.take().unwrap();
+    f.write("p/a/.chaos/ignored.json", "[]");
+    f.write("p/b/.chaos/ignored.json", "[]");
+    assert_eq!(f.take().unwrap(), first);
+    // One that is in no package is as any other file.
+    f.write("p/c/.chaos/ignored.json", "[]");
+    assert_ne!(f.take().unwrap(), first);
 }
 
 const FROM_ELSEWHERE: &str =

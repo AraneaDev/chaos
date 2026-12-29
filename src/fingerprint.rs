@@ -156,6 +156,10 @@ fn take(print: &mut Print, project: &Project, settings: &Settings, tests: Tests)
         _ => None,
     };
     print.lock = lock.filter(|lock| names_nothing_from_elsewhere(lock));
+    if let Tests::Cargo(workspace) = &tests {
+        let folders = workspace.members.iter();
+        print.members = folders.filter_map(|it| it.canonicalize().ok()).collect();
+    }
     print.files(project, &copy_root, &settings, node, remembered)?;
     match tests {
         Tests::Pytest => print.python(project, &copy_root)?,
@@ -250,6 +254,8 @@ struct Print {
     why: Option<String>,
     /// A `Cargo.lock` that says nothing, for `files` to leave out.
     lock: Option<PathBuf>,
+    /// The folders of the packages of a Rust workspace.
+    members: Vec<PathBuf>,
 }
 
 impl Print {
@@ -258,6 +264,7 @@ impl Print {
             hash: Sha256::new(),
             why: None,
             lock: None,
+            members: Vec::new(),
         }
     }
 
@@ -334,8 +341,8 @@ impl Print {
     }
 
     /// Every entry that the copy of the project holds, as the copy decides, except the list of
-    /// ignored changes: an ignored change is never tested, and setting one aside changes no
-    /// other result.
+    /// ignored changes, for Rust that of every package of the workspace: an ignored change is never
+    /// tested, and setting one aside changes no other result.
     fn files(
         &mut self,
         project: &Project,
@@ -361,7 +368,9 @@ impl Print {
             copy_root,
             packages: (Language::of(&project.file) == Some(Language::Php))
                 .then(|| Packages::find(&choice, copy_root)),
-            ignored: root.join(ignored::FILE),
+            ignored: (std::iter::once(&root).chain(&self.members))
+                .map(|folder| folder.join(ignored::FILE))
+                .collect(),
             remembered,
             lock: self.lock.clone(),
         };
@@ -711,8 +720,9 @@ struct Walk<'a> {
     copy_root: &'a Path,
     /// What the links of a PHP project lead to, `None` for any other project.
     packages: Option<Packages>,
-    /// `.chaos/ignored.json` of the project, which is left out.
-    ignored: PathBuf,
+    /// `.chaos/ignored.json` of the project, and of the other packages of a Rust workspace, which are
+    /// left out.
+    ignored: Vec<PathBuf>,
     /// What PHPUnit writes at each run, which is left out too.
     remembered: Option<Remembered>,
     /// A `Cargo.lock` that says nothing, which is left out as well.
@@ -735,7 +745,7 @@ impl Walk<'_> {
                 }
                 Copied::Yes => {}
             }
-            if path == self.ignored || Some(&path) == self.lock.as_ref() {
+            if self.ignored.contains(&path) || Some(&path) == self.lock.as_ref() {
                 continue;
             }
             let remembered = self.remembered.as_ref();
@@ -746,7 +756,8 @@ impl Walk<'_> {
             // makes its own folder too.
             let is_of_phpunit =
                 kind.is_dir() && remembered.is_some_and(|own| own.folders.contains(&path));
-            if is_of_phpunit || Some(path.as_path()) == self.ignored.parent() {
+            let mut of_ignored = self.ignored.iter().filter_map(|file| file.parent());
+            if is_of_phpunit || of_ignored.any(|folder| folder == path) {
                 self.folder(print, &path, &rel, total)?;
                 continue;
             }

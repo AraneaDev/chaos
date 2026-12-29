@@ -11,6 +11,7 @@ pub(crate) mod lock;
 pub(crate) mod modules;
 pub mod parse;
 pub mod schedule;
+pub(crate) mod scripts;
 pub mod session;
 pub(crate) mod statements;
 

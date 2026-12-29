@@ -506,7 +506,10 @@ fn a_second_audit_of_a_rust_file_builds_nothing() {
     }
     let output = project.chaos(&["audit", "src/lib.rs"]).output().unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
-    assert!(text.contains("come from an earlier audit"), "{text}");
+    // What only the build says of a change is no result.
+    let reused = &second["reused"];
+    let all = format!("{reused} of {reused} results come from an earlier audit");
+    assert!(text.contains(&all), "{text}");
     assert!(
         !text.contains("Ran 0") && !text.contains("not reused"),
         "{text}"
@@ -677,6 +680,42 @@ fn without_a_whole_lock_file_nothing_is_reused() {
         assert_eq!(audit["reused"] != 0, round == 4, "{round}: {audit}");
     }
     assert_eq!(lines_in(&count), 3);
+}
+
+#[test]
+fn a_build_script_that_reads_outside_the_project_stops_reuse() {
+    let project = Project::priced_rust();
+    let outside = project.base().join("rate");
+    std::fs::write(&outside, "2").unwrap();
+    let build = |more: &str| {
+        format!(
+            "fn main() {{\n    let rate = std::fs::read_to_string({outside:?}).unwrap();\n    \
+             println!(\"cargo::rustc-env=RATE={{rate}}\");\n{more}}}\n"
+        )
+    };
+    let rerun = |file: &str| format!("    println!(\"cargo::rerun-if-changed={file}\");\n");
+    project.write(
+        "src/lib.rs",
+        "pub fn f(a: i32) -> i32 {\n    a * 3\n}\n#[test]\nfn is_six() {\n    \
+         assert_eq!(f(2), if env!(\"RATE\") == \"2\" { 6 } else { f(2) });\n}\n",
+    );
+    let audit = || chaos_json(&project, &["audit", "src/lib.rs"]);
+    let note = "This run is not saved for reuse: the build script of price names";
+
+    project.write("build.rs", &build(&rerun(outside.to_str().unwrap())));
+    let first = audit();
+    assert!(first["notes"].to_string().contains(note), "{first}");
+    assert_eq!(first["survived"], 0, "{first}");
+    std::fs::write(&outside, "3").unwrap();
+    let second = audit();
+    assert_eq!(second["reused"], 0, "{second}");
+    assert_ne!(second["survived"], 0, "{second}");
+
+    // One in the project is in the fingerprint.
+    project.write("build.rs", &build(&rerun("build.rs")));
+    let third = audit();
+    assert!(!third["notes"].to_string().contains(note), "{third}");
+    assert_ne!(audit()["reused"], 0);
 }
 
 /// Audits twice, changes something outside the project, and audits again.

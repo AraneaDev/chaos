@@ -10,21 +10,33 @@ use toml::Table;
 /// A package in `Cargo.lock`: its name, its version and where it is from.
 type Locked = [Option<String>; 3];
 
-/// What the copy had before the build, which writes the rest in it.
-pub(crate) struct Lock(BTreeSet<Locked>);
+/// What the copy had before the build, which writes the rest in it, or after it.
+pub(crate) struct Lock {
+    from_elsewhere: BTreeSet<Locked>,
+    /// The names of the packages of the project itself.
+    pub own: BTreeSet<String>,
+}
 
 impl Lock {
     pub fn of_copy(sandbox: &Sandbox, workspace: &Workspace) -> Lock {
         let file = sandbox.path_of(&workspace.root.join("Cargo.lock"));
-        Lock(from_elsewhere(
-            &std::fs::read_to_string(file).unwrap_or_default(),
-        ))
+        Lock::of(&std::fs::read_to_string(file).unwrap_or_default())
+    }
+
+    fn of(lock: &str) -> Lock {
+        let (from_elsewhere, own): (BTreeSet<Locked>, BTreeSet<Locked>) =
+            packages(lock).into_iter().partition(is_from_elsewhere);
+        Lock {
+            from_elsewhere,
+            own: own.into_iter().filter_map(|[name, ..]| name).collect(),
+        }
     }
 
     /// Why another audit of the same files can have other packages, as the end of a sentence.
     /// `self` is from before the build and `after` from after it.
     pub fn is_incomplete(&self, after: &Lock) -> Option<String> {
-        let added = after.0.difference(&self.0).next()?;
+        let mut added = after.from_elsewhere.difference(&self.from_elsewhere);
+        let added = added.next()?;
         let name = added[0].as_deref().unwrap_or("a package");
         Some(format!(
             "Cargo.lock does not say which version of {name} is used, so the next build can have \
@@ -37,15 +49,20 @@ impl Lock {
 /// there: cargo writes the same one.
 pub(crate) fn names_nothing_from_elsewhere(file: &Path) -> bool {
     let lock = std::fs::read_to_string(file).ok();
-    lock.is_some_and(|lock| lock.parse::<Table>().is_ok() && from_elsewhere(&lock).is_empty())
+    lock.is_some_and(|lock| {
+        lock.parse::<Table>().is_ok() && !packages(&lock).iter().any(is_from_elsewhere)
+    })
 }
 
 /// Those of the project itself have no source, and their code is in the copy.
-fn from_elsewhere(lock: &str) -> BTreeSet<Locked> {
+fn is_from_elsewhere([.., source]: &Locked) -> bool {
+    source.is_some()
+}
+
+fn packages(lock: &str) -> BTreeSet<Locked> {
     let table: Table = lock.parse().unwrap_or_default();
     let packages = table.get("package").and_then(|all| all.as_array());
     let packages = packages.into_iter().flatten();
-    let packages = packages.filter(|package| package.get("source").is_some());
     let text = |package: &toml::Value, key: &str| Some(package.get(key)?.as_str()?.to_string());
     let packages =
         packages.map(|package| ["name", "version", "source"].map(|key| text(package, key)));
@@ -64,8 +81,9 @@ mod tests {
                 "[[package]]\nname = \"dep\"\nversion = \"{version}\"\nsource = \"registry+x\"\n"
             )
         };
-        let lock = |text: &str| Lock(from_elsewhere(text));
+        let lock = Lock::of;
         let full = format!("{own}{}", dep("1.0.0"));
+        assert_eq!(lock(&full).own, BTreeSet::from(["own".to_string()]));
         let why = |before: &str, after: &str| lock(before).is_incomplete(&lock(after));
         assert_eq!(why("", own), None);
         assert_eq!(why(&full, &full), None);
