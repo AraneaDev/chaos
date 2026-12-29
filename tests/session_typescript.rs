@@ -14,7 +14,6 @@ use chaos::typescript::runner::{Runner, find_runner};
 use chaos::typescript::session::{
     FirstRun, JobEnd, JobResult, Options, Session, SessionError, State, TestFile, TestId,
 };
-use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -1151,25 +1150,6 @@ async fn decide(
     verdict(&end, false, what)
 }
 
-/// The first run as two sessions do it together. `None` when one of them has to do it all.
-async fn shared_first_run(world: &World) -> Option<FirstRun> {
-    let mut parts = Vec::new();
-    let mut list = None;
-    for number in 0..2 {
-        world.put_back();
-        let mut session = world.open(Options::default()).await.unwrap();
-        let stop = CancellationToken::new();
-        if list.is_none() {
-            list = Some(session.list(None, &stop).await.unwrap());
-        }
-        let share = list.as_ref().unwrap().share(number, 2);
-        let part = session.first_part(&share, &stop).await;
-        parts.push(part.unwrap());
-        session.close().await.unwrap();
-    }
-    FirstRun::joined(parts)
-}
-
 /// Runs all of `cases.txt` or of `CHAOS_CASES_FILE`, or those named in `CHAOS_CASES`, and
 /// compares each outcome.
 async fn compare_with_plain(major: u32) {
@@ -1207,18 +1187,6 @@ async fn compare_with_plain(major: u32) {
         }
         if red {
             continue;
-        }
-        if let Some(shared) = shared_first_run(&world).await {
-            for mutant in &world.mutants {
-                let (one, two) = (first.plan(mutant.id), shared.plan(mutant.id));
-                let set = |ids: &[TestId]| ids.iter().cloned().collect::<HashSet<_>>();
-                let is_same = set(&one.reaching) == set(&two.reaching)
-                    && set(&one.whole) == set(&two.whole)
-                    && (one.loading, one.from_start) == (two.loading, two.from_start);
-                if !is_same {
-                    wrong.push(format!("{what}: shared {two:?}, alone {one:?}"));
-                }
-            }
         }
         let mut plain = std::collections::HashMap::new();
         for change in case
@@ -1688,8 +1656,8 @@ async fn memory_of_files_that_do_not_run_again_does_not_count() {
     let answers = std::sync::Mutex::new(vec![30, 0, 900, 0, 10]);
     let peak = || answers.lock().unwrap().pop().unwrap();
     let stop = CancellationToken::new();
-    let all = session.list(None, &stop).await.unwrap().all();
-    let first = session.first_part_with(&all, &stop, &peak).await;
+    let all = session.list(None, &stop).await.unwrap();
+    let first = session.first_run_of(&all, &stop, &peak).await;
     let first = first.unwrap();
     assert_eq!(first.files.len(), 2);
     assert_eq!(first.peak, 30);

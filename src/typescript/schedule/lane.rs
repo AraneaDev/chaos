@@ -24,8 +24,6 @@ const NO_LIMIT: Duration = Duration::from_secs(2 * 86_400);
 const START_TIME: Duration = Duration::from_secs(10);
 
 pub struct Lane<'a> {
-    /// 0 for the one that the audit begins with.
-    number: usize,
     work: &'a Work<'a>,
     sandbox: &'a Sandbox,
     open: Option<Opened>,
@@ -38,10 +36,6 @@ pub struct Lane<'a> {
     setups: u32,
     /// The longest it took to start a session.
     start_time: Duration,
-    /// What the waiting session uses.
-    memory: u64,
-    /// Others were busy at the same time.
-    pub others_ran: bool,
     /// `lists` has opened the session, and the first run can go on in it.
     begun: Begun,
 }
@@ -121,9 +115,8 @@ enum Start {
 }
 
 impl<'a> Lane<'a> {
-    pub fn new(work: &'a Work<'a>, number: usize, sandbox: &'a Sandbox) -> Lane<'a> {
+    pub fn new(work: &'a Work<'a>, sandbox: &'a Sandbox) -> Lane<'a> {
         Lane {
-            number,
             work,
             sandbox,
             open: None,
@@ -131,18 +124,8 @@ impl<'a> Lane<'a> {
             setup: 0,
             setups: 0,
             start_time: Duration::ZERO,
-            memory: 0,
-            others_ran: false,
             begun: Begun::No,
         }
-    }
-
-    pub fn number(&self) -> usize {
-        self.number
-    }
-
-    pub fn memory(&self) -> u64 {
-        self.memory
     }
 
     /// Opens a session for a first run, in the copy as the project was copied. The inner error is
@@ -254,15 +237,13 @@ impl<'a> Lane<'a> {
     }
 
     /// Runs the test files without a mutant, for at most `limit`. `None` for those that load
-    /// the audited file, and `source` is what that file is. `part` is the number of this lane,
-    /// from 0, and how many share the files. The first one to get there puts them in `list`.
-    /// The inner error is what the runner says is wrong, and `None` in there means that it
+    /// the audited file, and `source` is what that file is. `list` keeps which these are, for when
+    /// this runs again. The inner error is what the runner says is wrong, and `None` in there means that it
     /// took too long.
     pub async fn first_run(
         &mut self,
         files: Option<&[PathBuf]>,
         list: &OnceCell<TestFiles>,
-        (number, count): (usize, usize),
         source: &Instrumented,
         limit: Duration,
     ) -> Result<Result<FirstRun, Option<SessionError>>, Halt> {
@@ -287,8 +268,7 @@ impl<'a> Lane<'a> {
                 let list = list
                     .get_or_try_init(|| open.session.list(files, &token))
                     .await?;
-                let share = list.share(number, count);
-                open.session.first_part_with(&share, &token, &peak).await
+                open.session.first_run_of(list, &token, &peak).await
             })
             .await?;
         if let Some(halt) = run.halt {
@@ -302,7 +282,6 @@ impl<'a> Lane<'a> {
                 open.compiled = first.files.iter().map(|f| f.file.clone()).collect();
                 // A program that the config has started can come with the first file.
                 open.waiting = look(&open.session).await;
-                self.memory = open.waiting.memory();
                 // Without what only the files needed that will not run again.
                 self.work.bounds.watch.note_peak(first.peak);
                 Ok(Ok(first))
@@ -317,7 +296,7 @@ impl<'a> Lane<'a> {
         }
     }
 
-    /// Tells the open session what the whole first run gave, when it has run a part of it.
+    /// Tells the open session what the first run gave, which can be put together from two runs.
     pub fn know_first(&mut self) {
         if let Some(open) = &mut self.open {
             open.session.know(self.work.first());
@@ -478,15 +457,9 @@ impl<'a> Lane<'a> {
         let ahead = async {
             if job.more && job.place == Where::New && self.ahead.is_none() {
                 let source = self.work.ctx.instrumented;
-                start_session(
-                    self.work,
-                    self.sandbox,
-                    (self.number, 0, self.setup),
-                    source,
-                    NO_LIMIT,
-                )
-                .await
-                .ok()
+                start_session(self.work, self.sandbox, (0, self.setup), source, NO_LIMIT)
+                    .await
+                    .ok()
             } else {
                 None
             }
@@ -502,7 +475,6 @@ impl<'a> Lane<'a> {
         }
         let run = run?;
         open.used = true;
-        self.others_ran |= run.others_ran;
         if let Some(halt) = run.halt {
             self.close().await;
             return Err(halt);
@@ -572,21 +544,13 @@ impl<'a> Lane<'a> {
         limit: Duration,
     ) -> Result<Start, Halt> {
         let began = Instant::now();
-        let run = start_session(
-            self.work,
-            self.sandbox,
-            (self.number, active, self.setup),
-            source,
-            limit,
-        )
-        .await?;
-        self.others_ran |= run.others_ran;
+        let run =
+            start_session(self.work, self.sandbox, (active, self.setup), source, limit).await?;
         self.work.bounds.check_left().map_err(Halt::Failed)?;
         match run.result {
             _ if run.halt.is_some() => Err(run.halt.unwrap_or(Halt::Deadline)),
             Ok((session, waiting)) => {
                 self.start_time = self.start_time.max(began.elapsed());
-                self.memory = waiting.memory();
                 self.open = Some(Opened::new(session, waiting, active));
                 Ok(Start::Ready)
             }
@@ -643,14 +607,14 @@ fn failed(reason: String) -> Ran {
 async fn start_session(
     work: &Work<'_>,
     sandbox: &Sandbox,
-    (number, active, state): (usize, u32, u32),
+    (active, state): (u32, u32),
     source: &Instrumented,
     limit: Duration,
 ) -> Result<Run<Result<(Session, Waiting), SessionError>>, Halt> {
     let options = Options {
-        worker: number,
         active_from_start: active,
         state,
+        ..Options::default()
     };
     let ctx = work.ctx;
     (work.bounds)

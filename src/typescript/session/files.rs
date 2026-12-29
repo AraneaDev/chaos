@@ -1,4 +1,4 @@
-//! The test files of a first run: one list for all sessions, and who runs which.
+//! The test files of a first run, and whether each of them has run.
 
 use super::results::{FileId, FirstRun};
 use serde::{Deserialize, Serialize};
@@ -28,8 +28,8 @@ pub(super) struct Listed {
     pub(super) found: Found,
 }
 
-/// Every test file that matters for an audit. One session makes this list, and all of them run
-/// their share of that one: vitest gives its files in another order each time it is asked.
+/// Every test file that matters for an audit. A first run that is done again uses the same list:
+/// vitest gives its files in another order each time it is asked.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TestFiles {
     pub(super) files: Vec<Listed>,
@@ -39,50 +39,9 @@ pub struct TestFiles {
     pub(super) skips: Option<String>,
 }
 
-/// What one session runs of a first run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Share {
-    pub(super) files: Vec<Listed>,
-    pub(super) notes: Vec<String>,
-    pub(super) skips: Option<String>,
-}
-
 impl TestFiles {
-    pub fn all(&self) -> Share {
-        self.share(0, 1)
-    }
-
-    /// Share `number`, from 0, of `count`. Files that share a process are all in the first one.
-    /// The sure ones are divided apart from the others, because those take more time.
-    pub fn share(&self, number: usize, count: usize) -> Share {
-        let mut given = [0; 2];
-        let mut is_mine = |one: &Listed| {
-            if one.shared {
-                return number == 0;
-            }
-            let at = &mut given[usize::from(one.found == Found::Loads)];
-            *at += 1;
-            (*at - 1) % count == number
-        };
-        Share {
-            files: (self.files.iter().filter(|one| is_mine(one)).cloned()).collect(),
-            notes: if number == 0 {
-                self.notes.clone()
-            } else {
-                Vec::new()
-            },
-            skips: self.skips.clone(),
-        }
-    }
-
     /// Whether each file was run, and only once. Without that nothing is known about what
-    /// "survives". See `Share::check` for the error.
-    pub fn check(&self, first: &FirstRun) -> Result<(), String> {
-        self.all().check(first)
-    }
-}
-
-impl Share {
+    /// "survives".
     pub(super) fn check(&self, first: &FirstRun) -> Result<(), String> {
         let mut times: BTreeMap<&FileId, i32> = BTreeMap::new();
         for one in &self.files {
@@ -124,7 +83,7 @@ pub(super) struct Asked {
     pub(super) skips: bool,
 }
 
-impl Share {
+impl TestFiles {
     /// With the files where `place` says that they are.
     pub(super) fn asked(&self, place: impl Fn(&PathBuf) -> PathBuf) -> Asked {
         let mut files = self.files.clone();
@@ -175,28 +134,15 @@ mod tests {
         }
     }
 
-    fn ids(share: &Share) -> Vec<FileId> {
-        share.files.iter().map(|one| one.id.clone()).collect()
-    }
-
-    #[test]
-    fn every_file_is_in_exactly_one_share() {
-        let all = many();
-        for count in 1..6 {
-            let shares: Vec<_> = (0..count).map(|number| all.share(number, count)).collect();
-            let together = shares.iter().flat_map(ids);
-            assert_eq!(all.check(&ran(together)), Ok(()), "{count}");
-            let of_a_process = |share: &Share| share.files.iter().any(|one| one.shared);
-            assert!(!shares[1..].iter().any(of_a_process));
-            assert!(shares[1..].iter().all(|share| share.notes.is_empty()));
-            assert!(shares.iter().all(|share| !share.files.is_empty()));
-        }
+    fn ids(all: &TestFiles) -> Vec<FileId> {
+        all.files.iter().map(|one| one.id.clone()).collect()
     }
 
     #[test]
     fn a_file_that_ran_twice_or_not_is_named() {
         let all = many();
-        let mut files = ids(&all.all());
+        assert_eq!(all.check(&ran(ids(&all))), Ok(()));
+        let mut files = ids(&all);
         files[0] = files[1].clone();
         let said = all.check(&ran(files)).unwrap_err();
         assert_eq!(
@@ -205,7 +151,7 @@ mod tests {
         );
         // It is the same file for the disk, but not for vitest.
         let other = |id: &FileId| id.project != "two";
-        let less = ids(&all.all()).into_iter().filter(other);
+        let less = ids(&all).into_iter().filter(other);
         assert!(all.check(&ran(less)).unwrap_err().contains("[two] 6"));
     }
 
@@ -214,9 +160,7 @@ mod tests {
         let all = many();
         let some = |skipped| FirstRun {
             skipped,
-            ..ran(ids(&all.all())
-                .into_iter()
-                .filter(|id| !id.project.is_empty()))
+            ..ran(ids(&all).into_iter().filter(|id| !id.project.is_empty()))
         };
         assert!(all.check(&some(false)).is_err());
         assert_eq!(all.check(&some(true)), Ok(()));

@@ -8,7 +8,7 @@ use chaos::limits::Machine;
 use chaos::mutant::{Mutant, Outcome};
 use chaos::project::{Project, locate, open_project};
 use chaos::sandbox::Sandbox;
-use chaos::schedule::{Failure, Results};
+use chaos::schedule::{Failure, ONE_AT_A_TIME, Results};
 use chaos::typescript::find::find_mutants;
 use chaos::typescript::instrument::instrument;
 use chaos::typescript::runner::find_runner;
@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 const TOKEN: &str = "tok";
 const VERSIONS: [u32; 2] = [4, 5];
-/// The machine is shared with the person who works on it, and each audit has up to two workers.
+/// The machine is shared with the person who works on it.
 static AUDITS: Semaphore = Semaphore::const_new(1);
 
 const PRICE: &str = "\
@@ -98,12 +98,7 @@ impl World {
             only: Vec::new(),
             memory: 0,
             line: None,
-            settings: Settings {
-                workers: Some(2),
-                // The projects here are far too small for more than one.
-                workers_at_any_cost: true,
-                ..Settings::default()
-            },
+            settings: Settings::default(),
             notes: Vec::new(),
             mutants: Vec::new(),
             _permit: permit,
@@ -361,7 +356,6 @@ test("discount", () => { expect(discount(200)).toBe(190); });
         ("amount > 100", "amount >= 100"),
         ("amount - 10", "amount + 10"),
     ]);
-    world.settings.workers = Some(1);
     let results = world.audit().await.unwrap();
     let of = |from, to| letter(world.outcome(&results, from, to));
     assert_eq!(of("a + b", "a - b"), 'S');
@@ -395,7 +389,6 @@ test("twice", () => { expect(twice(2)).toBeTypeOf("number"); });
             ("i < n", "i <= n"),
             ("a * 2", "a / 2"),
         ]);
-        world.settings.workers = Some(1);
         let results = world.audit().await.unwrap();
         let of = |from, to| letter(world.outcome(&results, from, to));
         assert_eq!(of("i++", "i--"), 'T', "vitest {major}");
@@ -462,7 +455,6 @@ async fn a_test_that_fails_once_is_left_out() {
            expect(ran).toBe(true);\n}});\n"
     );
     let mut world = World::new(5, &[("tests/price.test.ts", &tests)]).await;
-    world.settings.workers = Some(1);
     let results = world.audit().await.unwrap();
     let unreliable = &results.unreliable_tests;
     assert!(
@@ -495,7 +487,6 @@ test("shared", () => {
         ("amount > 100", "amount >= 100"),
         ("amount - 10", "amount + 10"),
     ]);
-    world.settings.workers = Some(1);
     let results = world.audit().await.unwrap();
     for (from, to) in [
         ("amount > 100", "amount >= 100"),
@@ -507,37 +498,12 @@ test("shared", () => {
 }
 
 #[tokio::test]
-async fn tests_that_cannot_run_side_by_side_get_one_worker() {
-    let tests = format!(
-        "{TESTS}import net from 'node:net';\n\
-         test('port', async () => {{\n\
-           const server = net.createServer();\n\
-           await new Promise<void>((ok, no) => {{\n\
-             server.on('error', no); server.listen(45682, '127.0.0.1', ok); }});\n\
-           expect(discount(200)).toBe(190);\n\
-           await new Promise((ok) => setTimeout(ok, 1500));\n\
-           await new Promise((ok) => server.close(ok));\n}});\n"
-    );
-    let world = World::new(5, &[("tests/price.test.ts", &tests)]).await;
-    let mut world = world.only(&[("a + b", "a - b"), ("amount > 100", "amount >= 100")]);
-    let results = world.audit().await.unwrap();
-    assert_eq!(results.workers, 1);
-    assert!(results.one_worker_reason.is_some());
-    assert_eq!(letter(world.outcome(&results, "a + b", "a - b")), 'K');
-    assert_eq!(
-        letter(world.outcome(&results, "amount > 100", "amount >= 100")),
-        'S'
-    );
-}
-
-#[tokio::test]
 async fn what_there_was_no_time_for_is_not_run() {
     let slow = format!(
         "{TESTS}import {{ beforeEach }} from 'vitest';\n\
          beforeEach(async () => {{ await new Promise((ok) => setTimeout(ok, 1200)); }});\n"
     );
     let mut world = World::new(5, &[("tests/price.test.ts", &slow)]).await;
-    world.settings.workers = Some(1);
     world.settings.time_limit = Duration::from_secs(14);
     let began = Instant::now();
     let results = world.audit().await.unwrap();
@@ -843,7 +809,7 @@ async fn another_version_of_jest_is_refused() {
 }
 
 #[tokio::test]
-async fn the_workers_share_the_test_files() {
+async fn every_test_file_is_used() {
     let of = |name: &str, call: &str| {
         format!(
             "import {{ expect, test }} from 'vitest';\nimport {{ {name} }} from '../src/price';\n\
@@ -860,7 +826,7 @@ async fn the_workers_share_the_test_files() {
     for major in VERSIONS {
         let mut world = World::new(major, &files).await;
         let results = world.audit().await.unwrap();
-        assert_eq!((results.workers, results.files_used), (2, 3));
+        assert_eq!(results.files_used, 3);
         assert_eq!(results.tests_used, 6);
         for (from, to, letter_of) in [
             ("a + b", "a - b", 'K'),
@@ -873,180 +839,78 @@ async fn the_workers_share_the_test_files() {
     }
 }
 
-/// Some functions and a test that calls them all. When one of them is wrong it needs a folder that
-/// only one test can have, and keeps it until another one wanted it too, or for half a second. So
-/// beside another worker it always fails, and alone it passes. It asserts nothing about them, but
-/// for what is in `asserts`.
-async fn disturbs_itself(major: u32, asserts: &str) -> World {
-    let functions =
-        (0..8).map(|n| format!("export function f{n}(a: number, b: number) {{ return a + b; }}\n"));
-    let test = format!(
-        r#"import {{ expect, test }} from "vitest";
-import {{ existsSync, mkdirSync, rmdirSync, writeFileSync }} from "node:fs";
-import * as price from "../src/price";
-test("shares", async () => {{
-  const seen = [price.f0, price.f1, price.f2, price.f3, price.f4, price.f5, price.f6, price.f7]
-    .map((f) => f(3, 2));
-  if (seen.some((sum) => sum !== 5)) {{
-    try {{
-      mkdirSync("OUTSIDE/taken");
-    }} catch (error) {{
-      writeFileSync("OUTSIDE/wanted", "");
-      throw error;
-    }}
-    for (let i = 0; i < 50 && !existsSync("OUTSIDE/wanted"); i++) {{
-      await new Promise((done) => setTimeout(done, 10));
-    }}
-    await new Promise((done) => setTimeout(done, 200));
-    rmdirSync("OUTSIDE/taken");
-  }}
-  {asserts}
-}});
-"#
-    );
-    let source: String = functions.collect();
-    let files = [("src/price.ts", &*source), ("tests/price.test.ts", &test)];
-    let mut world = World::new(major, &files).await;
-    world.settings.workers = Some(3);
-    // Its tests need little, and with less than three workers they would show nothing.
-    world.memory = 8 << 30;
-    world
-}
-
+/// The user can allow more workers, and there is still one, with the same outcomes.
 #[tokio::test]
-async fn a_test_that_disturbs_itself_kills_nothing() {
+async fn changes_are_tested_one_at_a_time_however_many_workers_are_allowed() {
     for major in VERSIONS {
-        let mut world = disturbs_itself(major, "expect(seen.length).toBe(8);").await;
-        let results = world.audit().await.unwrap();
-        assert_eq!((results.workers, results.one_worker_reason), (3, None));
-        let survives = |outcome: &Outcome| matches!(outcome, Outcome::Survived { .. });
-        assert!(results.outcomes.values().all(survives), "{results:#?}");
-        assert!(
-            results.unreliable_tests.is_empty() && !results.partial,
-            "{results:#?}"
-        );
-        // Each says so once, and then one worker does the rest.
-        let disturbed = &results.disturbed;
-        assert_eq!(
-            disturbed.tests,
-            BTreeSet::from(["tests/price.test.ts > shares".to_string()])
-        );
-        assert!(
-            disturbed.changes >= 3 && disturbed.one_worker_after,
-            "{disturbed:?}"
-        );
+        let mut world = World::new(major, &[("tests/price.test.ts", TESTS)]).await;
+        world.settings.workers = Some(1);
+        let one = world.audit().await.unwrap();
+        world.settings.workers = Some(4);
+        let four = world.audit().await.unwrap();
+        assert_eq!(one.fewer_workers_reason, None);
+        assert_eq!((four.workers, four.one_worker_reason), (1, None));
+        assert_eq!(four.fewer_workers_reason, Some(ONE_AT_A_TIME));
+        assert_eq!(one.outcomes, four.outcomes, "vitest {major}");
+        let letters: BTreeSet<char> = four.outcomes.values().map(letter).collect();
+        assert_eq!(letters, BTreeSet::from(['K', 'N', 'S']));
     }
 }
 
+/// Two functions, each with a test that asks a server on a fixed port for the sum. As test helpers
+/// often do, a test starts the server when nobody has, and else uses the one that is there. So with
+/// another change beside it, a test could get its answer from the server of that one, and then its
+/// own change survived.
 #[tokio::test]
-async fn as_many_workers_as_asked_are_used_only_when_they_save_time() {
-    let source: String = (0..4)
-        .map(|n| format!("export function f{n}(a: number, b: number) {{ return a + b; }}\n"))
-        .collect();
-    let audited = async |tests: &str| {
-        let files = [("src/price.ts", &*source), ("tests/price.test.ts", tests)];
-        let mut world = World::new(5, &files).await;
-        world.settings.workers = Some(3);
-        world.settings.workers_at_any_cost = false;
-        world.memory = 8 << 30;
-        world.audit().await.unwrap()
-    };
-    let calls = "price.f0(3, 2) + price.f1(3, 2) + price.f2(3, 2) + price.f3(3, 2)";
-    let start =
-        "import { expect, test } from \"vitest\";\nimport * as price from \"../src/price\";\n";
-    let quick = format!("{start}test(\"all\", () => {{ expect({calls}).toBe(20); }});\n");
-    let results = audited(&quick).await;
-    assert_eq!((results.workers, results.one_worker_reason), (1, None));
-    assert_eq!(
-        results.fewer_workers_reason,
-        Some("more were not expected to save time")
-    );
-    let slow = (0..6).map(|n| {
-        format!(
-            "test(\"slow {n}\", async () => {{
-               expect({calls}).toBeTypeOf(\"number\");
-               await new Promise((done) => setTimeout(done, 400));
-             }});\n"
-        )
-    });
-    let slow: String = slow.collect();
-    let results = audited(&format!("{start}{slow}")).await;
-    assert_eq!(results.workers, 3, "{:?}", results.fewer_workers_reason);
-}
-
-/// That they survive shows only after the first ones.
-#[tokio::test]
-async fn more_workers_are_used_after_all_when_changes_survive() {
-    let source: String = (0..30)
-        .map(|n| format!("export function f{n}(a: number, b: number) {{ return a + b; }}\n"))
-        .collect();
-    let test = "import { expect, test } from \"vitest\";
-import * as price from \"../src/price\";
-test(\"all\", async () => {
-  const seen = Object.values(price).map((f) => f(3, 2));
-  await new Promise((done) => setTimeout(done, 500));
-  expect(seen).toHaveLength(30);
-});
+async fn a_server_of_another_change_never_hides_a_survivor() {
+    let source = "\
+export function total(a: number, b: number) { return a + b; }
+export function net(a: number, b: number) { return a - b; }
 ";
-    let files = [("src/price.ts", &*source), ("tests/price.test.ts", test)];
-    let mut world = World::new(5, &files).await;
-    world.settings.workers = Some(3);
-    world.settings.workers_at_any_cost = false;
-    world.memory = 8 << 30;
-    let results = world.audit().await.unwrap();
-    assert_eq!(results.workers, 3, "{:?}", results.fewer_workers_reason);
-    let survive = results.outcomes.values().all(|it| letter(it) == 'S');
-    assert!(survive, "{results:#?}");
-}
-
-/// What is caught beside others has no outcome yet, and a test that never ends alone takes the time
-/// that the others need.
-#[tokio::test]
-async fn what_there_is_no_time_for_alone_is_not_caught() {
-    let source: String = (0..15)
-        .map(|n| format!("export function f{n}(a: number, b: number) {{ return a + b; }}\n"))
-        .collect();
-    // Fails the first time that it sees a change, and never ends the second time.
-    let test = r#"import { expect, test } from "vitest";
-import { existsSync, writeFileSync } from "node:fs";
+    let helper = r#"import { once } from "node:events";
+import net from "node:net";
 import * as price from "../src/price";
-test("all", async () => {
-  const seen = Object.values(price).map((f) => f(3, 2));
-  if (seen.some((sum) => sum !== 5)) {
-    const place = "OUTSIDE/" + seen.join("_");
-    if (existsSync(place)) await new Promise((done) => setTimeout(done, 60000));
-    writeFileSync(place, "");
-    throw new Error("no sum");
-  }
-  expect(seen).toHaveLength(15);
-}, 100000);
+export const ask = async (name: string) => {
+  const server = net.createServer((client) => {
+    client.on("data", (data) => client.end(String(price[`${data}`](5, 3))));
+  });
+  const isMine = await new Promise((done) => {
+    server.once("error", () => done(false));
+    server.listen(PORT, "127.0.0.1", () => done(true));
+  });
+  const client = net.connect(PORT, "127.0.0.1");
+  client.write(name);
+  const [answer] = await once(client, "data");
+  await new Promise((done) => setTimeout(done, 1000));
+  if (isMine) server.close();
+  return String(answer);
+};
 "#;
-    let files = [("src/price.ts", &*source), ("tests/price.test.ts", test)];
-    let mut world = World::new(5, &files).await;
-    world.settings.workers = Some(3);
-    world.settings.time_limit = Duration::from_secs(25);
+    let helper = helper.replace("PORT", &common::free_port().to_string());
+    let test = |name: &str, answer: u32| {
+        format!(
+            "import {{ expect, test }} from 'vitest';\n\
+             import {{ {name} }} from '../src/price';\nimport {{ ask }} from './ask';\n\
+             test('{name}', async () => {{\n  {name}(1, 1);\n  \
+             expect(await ask('{name}')).toBe('{answer}');\n}});\n"
+        )
+    };
+    let files = [
+        ("src/price.ts", source),
+        ("tests/ask.ts", &helper),
+        ("tests/total.test.ts", &test("total", 8)),
+        ("tests/net.test.ts", &test("net", 2)),
+    ];
+    let changes = [("a + b", "a - b"), ("a - b", "a + b")];
+    let mut world = World::new(5, &files).await.only(&changes);
+    world.settings.workers = Some(4);
     world.memory = 8 << 30;
-    let results = world.audit().await.unwrap();
-    assert_eq!(results.workers, 3, "{:?}", results.one_worker_reason);
-    assert!(results.partial);
-    let letters: BTreeSet<char> = results.outcomes.values().map(letter).collect();
-    assert!(
-        !letters.contains(&'K') && letters.contains(&'-'),
-        "{letters:?} {results:#?}"
-    );
-}
-
-#[tokio::test]
-async fn a_true_kill_by_a_test_that_disturbs_itself_stays() {
-    let asserts = "expect(seen.slice(4)).toEqual([5, 5, 5, 5]);";
-    let mut world = disturbs_itself(5, asserts).await;
-    let results = world.audit().await.unwrap();
-    assert_eq!(results.workers, 3);
-    for mutant in &world.mutants {
-        let expected = if mutant.line <= 4 { 'S' } else { 'K' };
-        let outcome = &results.outcomes[&mutant.id];
-        assert_eq!(letter(outcome), expected, "{mutant:?} {results:#?}");
+    let mut letters = Vec::new();
+    for _ in 0..10 {
+        let results = world.audit().await.unwrap();
+        letters.push(results.outcomes.values().map(letter).collect::<String>());
     }
+    assert_eq!(letters, ["KK"; 10]);
 }
 
 /// With a global setup and with several selections, of which none can decide.
@@ -1079,7 +943,6 @@ test("shared", () => {
         ("amount > 100", "amount >= 100"),
         ("amount - 10", "amount + 10"),
     ]);
-    world.settings.workers = Some(1);
     let results = world.audit().await.unwrap();
     for (from, to) in [
         ("amount > 100", "amount >= 100"),
@@ -1129,7 +992,6 @@ test("discount", () => { expect(discount(200)).toBe(190); });
             ("amount > 100", "amount >= 100"),
             ("amount - 10", "amount + 10"),
         ]);
-        world.settings.workers = Some(1);
         let results = world.audit().await.unwrap();
         let of = |from, to| letter(world.outcome(&results, from, to));
         assert_eq!(of("a + b", "a - b"), 'S');
@@ -1261,7 +1123,6 @@ test("slow", async () => {
         ),
     ];
     let mut world = World::new(5, &files).await.only(&[("a + b", "a - b")]);
-    world.settings.workers = Some(1);
     let results = world.audit().await.unwrap();
     let outcome = world.outcome(&results, "a + b", "a - b");
     assert_eq!(letter(outcome), 'T', "{outcome:?}");
@@ -1293,7 +1154,6 @@ test("once", () => {
         ("amount > 100", "amount >= 100"),
         ("amount - 10", "amount + 10"),
     ]);
-    world.settings.workers = Some(1);
     let results = world.audit().await.unwrap();
     let of = |from, to| letter(world.outcome(&results, from, to));
     assert_eq!(of("amount > 100", "amount >= 100"), 'S');
@@ -1403,7 +1263,6 @@ async fn a_signal_from_outside_is_no_kill_unless_it_comes_again() {
         let tests = waits("sum !== 3", once, pid);
         let world = World::new(major, &[("tests/a.test.ts", &tests)]).await;
         let mut world = world.only(&[("a + b", "a - b"), ("amount - 10", "amount + 10")]);
-        world.settings.workers = Some(1);
         let guard = stop_what_waits(&world, signal);
         let results = world.audit().await.unwrap();
         guard.abort();
@@ -1425,7 +1284,6 @@ async fn a_signal_from_outside_in_the_first_run_is_told() {
         let tests = waits("true", true, pid);
         let world = World::new(5, &[("tests/a.test.ts", &tests)]).await;
         let mut world = world.only(&[("a + b", "a - b"), ("amount - 10", "amount + 10")]);
-        world.settings.workers = Some(1);
         let guard = stop_what_waits(&world, signal);
         let results = world.audit().await.unwrap();
         guard.abort();
@@ -1489,7 +1347,6 @@ async fn an_extra_file_that_is_stopped_from_outside_runs_again() {
     ];
     let world = World::new(5, &files).await;
     let mut world = world.only(&[("a + b", "a - b")]);
-    world.settings.workers = Some(1);
     let guard = stop_what_waits(&world, libc::SIGKILL);
     let results = world.audit().await.unwrap();
     guard.abort();
@@ -1561,7 +1418,6 @@ async fn a_worker_that_is_killed_while_it_starts_is_no_timeout() {
     ] {
         let world = World::new(major, &[("tests/price.test.ts", TESTS)]).await;
         let mut world = world.only(&TWO);
-        world.settings.workers = Some(1);
         // The first one has the first run, which must not wait either.
         let guard = stop_workers_that_start(&world, signal, |number| number % 2 == 1);
         let began = Instant::now();
@@ -1594,7 +1450,6 @@ async fn what_is_stopped_from_outside_every_time_is_not_measured() {
     for major in VERSIONS {
         let world = World::new(major, &[("tests/price.test.ts", TESTS)]).await;
         let mut world = world.only(&TWO);
-        world.settings.workers = Some(1);
         let guard = stop_workers_that_start(&world, libc::SIGKILL, |number| number > 1);
         let results = world.audit().await.unwrap();
         fs::write(world.base().join("over"), "").unwrap();
@@ -1615,7 +1470,6 @@ async fn what_is_stopped_from_outside_every_time_is_not_measured() {
 async fn a_mutant_runs_again_at_most_three_times() {
     let world = World::new(5, &[("tests/price.test.ts", TESTS)]).await;
     let mut world = world.only(&TWO);
-    world.settings.workers = Some(1);
     let guard = stop_what_starts(&world, WORKER, |number| match number {
         // The first run, and the two checks without a mutant of the first one.
         1 => None,
@@ -1655,7 +1509,6 @@ test("guard", async () => {
         let files = [("src/price.ts", source), ("tests/price.test.ts", test)];
         let world = World::new(major, &files).await;
         let mut world = world.only(&[("n - 10", "n + 10"), ("n > 5", "n < 5")]);
-        world.settings.workers = Some(1);
         // Those of the check without a mutant, so that the signal is sure to be from outside.
         let guard =
             stop_workers_that_start(&world, libc::SIGKILL, |number| (2..=3).contains(&number));
@@ -1683,7 +1536,6 @@ async fn a_session_that_is_killed_while_it_starts_starts_again() {
     for signal in [libc::SIGKILL, libc::SIGTERM] {
         let world = World::new(5, &files).await;
         let mut world = world.only(&TWO);
-        world.settings.workers = Some(1);
         let hit = move |number: usize| number.is_multiple_of(2).then_some(signal);
         let guard = stop_what_starts(&world, SESSION, hit);
         let results = world.audit().await.unwrap();
@@ -1700,7 +1552,6 @@ async fn a_session_that_is_killed_while_it_starts_starts_again() {
 async fn a_check_that_is_stopped_from_outside_is_done_again() {
     let world = World::new(5, &[("tests/price.test.ts", TESTS)]).await;
     let mut world = world.only(&TWO);
-    world.settings.workers = Some(1);
     // Those of the first run without a mutant, and of its second try.
     let guard = stop_workers_that_start(&world, libc::SIGKILL, |number| (2..=3).contains(&number));
     let results = world.audit().await.unwrap();
@@ -1803,7 +1654,6 @@ export const none = (a: number) => a > 1;
         let files = [("src/price.ts", source), ("tests/price.test.ts", tests)];
         let world = World::new(major, &files).await;
         let mut world = world.only(&[("a > 1", "a >= 1"), ("fs.existsSync(file())", "true")]);
-        world.settings.workers = Some(1);
         let results = world.audit().await.unwrap();
         let of = |from, to| letter(world.outcome(&results, from, to));
         assert_eq!(of("a > 1", "a >= 1"), 'S', "vitest {major}");
@@ -1947,7 +1797,6 @@ test("second", () => { expect(typeof net(1)).toBe("number"); });
         let files = [("src/price.ts", source), ("tests/price.test.ts", &*test)];
         let world = World::new(major, &files).await;
         let mut world = world.only(&[("a - 1", "a + 1")]);
-        world.settings.workers = Some(1);
         let results = world.audit().await.unwrap();
         assert!(outside.path().join("hung").exists());
         let outcome = world.outcome(&results, "a - 1", "a + 1");
@@ -1955,10 +1804,9 @@ test("second", () => { expect(typeof net(1)).toBe("number"); });
     }
 }
 
-/// The workers share the files of two vitest projects that have the same ones, and one worker
-/// has to do its share again after a signal. The first project has no name and notices nothing.
+/// Two vitest projects have the same files, and the first run has to start again after a signal. The first project has no name and notices nothing.
 #[tokio::test]
-async fn every_file_of_every_project_runs_once_for_all_workers_together() {
+async fn every_file_of_every_project_runs_once() {
     const FOLDERS: usize = 12;
     let config = r#"
 const one = (name, where) =>
@@ -1994,7 +1842,6 @@ test("yes", () => {{
             .map(|(name, text)| (name.as_str(), text.as_str()))
             .collect();
         let mut world = World::new(major, &files).await;
-        world.settings.workers = Some(3);
         for what in ["with a signal", "without"] {
             let is_first = !outside.path().join("killed").exists();
             assert_eq!(is_first, what == "with a signal");

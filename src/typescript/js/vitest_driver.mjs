@@ -574,8 +574,8 @@ function howItLooks() {
 }
 
 // The test files of the project, and what their source tells about the audited file. vitest reads
-// folders and projects side by side, so its own order is another one each time. Only one session
-// is asked for this, and Chaos hands the files out.
+// folders and projects side by side, so its own order is another one each time. Chaos keeps
+// this list for when the first run has to start again.
 async function list({ files: asked }) {
   // This compiles much of what the first run needs.
   await compiled.begin(start.active);

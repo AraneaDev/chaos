@@ -1,10 +1,9 @@
 //! The run without a mutant, and who is at fault when something fails in it.
 
+use super::Work;
 use super::lane::Lane;
-use super::{Work, close_all};
 use crate::process::Signal;
 use crate::schedule::bounds::Halt;
-use crate::schedule::together::{TESTS_CLASH, join_all};
 use crate::schedule::{Failure, stopped_note};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::session::{
@@ -32,79 +31,26 @@ pub struct Seen {
     pub is_incomplete: bool,
 }
 
-/// Runs the tests without a mutant, for at most half of the time. The lanes share the files.
-/// When something goes wrong that way, the first lane runs all of them, and the others go when
-/// that shows that the tests cannot run side by side. Then the answer says so.
-pub async fn first_runs(
+/// Runs the tests without a mutant, for at most half of the time.
+pub async fn first_run(
     work: &Work<'_>,
-    lanes: &mut Vec<Lane<'_>>,
+    lane: &mut Lane<'_>,
     notes: &mut Vec<String>,
-) -> Result<(Seen, Option<&'static str>), Failure> {
+) -> Result<Seen, Failure> {
     let end = Instant::now() + work.bounds.left() / 2;
-    let asked = asked(work);
-    let asked = asked.as_deref();
-    let source = work.ctx.instrumented;
-    // Also for a lane that starts again, or every file would not run exactly once.
-    let list = OnceCell::new();
-    let mut failed = None;
-    // There was no memory for all of them.
-    let mut is_short = false;
-    if lanes.len() > 1 {
-        let count = lanes.len();
-        let part = async |lane: &mut Lane<'_>| {
-            let began = Instant::now();
-            let part = (lane.number(), count);
-            (
-                run(work, lane, (asked, &list), part, source, end).await,
-                began.elapsed(),
-            )
-        };
-        let runs = lanes.iter_mut().map(|lane| Box::pin(part(lane)));
-        let mut parts = Vec::new();
-        // What it would have taken one lane.
-        let mut took = Duration::ZERO;
-        for (run, time) in join_all(runs.collect()).await {
-            took += time;
-            match run {
-                Ok(Ok(first)) => parts.push(first),
-                // One lane needs less memory, and shows whether the error has to do with it.
-                Ok(Err(_)) => {}
-                Err(Failure::NotEnoughMemory { .. }) => is_short = true,
-                Err(failure) => return Err(failure),
-            }
-        }
-        if work.bounds.stop.is_cancelled() {
-            return Err(Failure::Cancelled);
-        }
-        if parts.len() == count
-            && let Some(first) = FirstRun::joined(parts)
-            && list.get().is_some_and(|list| list.check(&first).is_ok())
-        {
-            let wrong = Failed::of(&first);
-            if wrong.is_empty() {
-                let seen = judge(work, &mut lanes[0], (Ok(first), took), end, notes).await?;
-                return Ok((seen, None));
-            }
-            failed = Some(wrong);
-        }
-        close_all(&mut lanes[1..]).await;
-    }
     let began = Instant::now();
-    let all = run(work, &mut lanes[0], (asked, &list), (0, 1), source, end).await?;
-    let all = all.map(|first| FirstRun::joined(vec![first]).expect("there is one part"));
-    let took = began.elapsed();
-    let seen = judge(work, &mut lanes[0], (all, took), end, notes).await?;
-    let mut clash = None;
-    if lanes.len() > 1 {
-        let alone = Failed::of(&seen.first);
-        if failed.is_some_and(|failed| !failed.without(&alone).is_empty()) {
-            clash = Some(TESTS_CLASH);
-        }
-        if clash.is_some() || is_short {
-            lanes.truncate(1);
-        }
+    let mut ran = run_all(
+        work,
+        lane,
+        asked(work).as_deref(),
+        work.ctx.instrumented,
+        end,
+    )
+    .await?;
+    if let Ok(first) = &mut ran {
+        first.note_unused();
     }
-    Ok((seen, clash))
+    judge(work, lane, (ran, began.elapsed()), end, notes).await
 }
 
 type Ran = Result<Result<FirstRun, SessionError>, Failure>;
@@ -264,10 +210,7 @@ fn is_open(first: &FirstRun) -> bool {
     !failed.contains(&None) && first.ran.iter().any(works)
 }
 
-/// The test files that are asked for, and the list that the first lane makes of them.
-type Files<'a> = (Option<&'a [PathBuf]>, &'a OnceCell<TestFiles>);
-
-/// Runs all of these in one lane.
+/// Runs these test files. When a signal from outside stops that, they run again, with a note.
 pub(super) async fn run_all(
     work: &Work<'_>,
     lane: &mut Lane<'_>,
@@ -275,19 +218,8 @@ pub(super) async fn run_all(
     source: &Instrumented,
     end: Instant,
 ) -> Ran {
-    run(work, lane, (files, &OnceCell::new()), (0, 1), source, end).await
-}
-
-/// When a signal from outside stops it, it runs again, with a note.
-async fn run(
-    work: &Work<'_>,
-    lane: &mut Lane<'_>,
-    files: Files<'_>,
-    part: (usize, usize),
-    source: &Instrumented,
-    end: Instant,
-) -> Ran {
-    let ran = run_once(work, lane, files, part, source, end).await;
+    let list = OnceCell::new();
+    let ran = run_once(work, lane, (files, &list), source, end).await;
     let signal = match &ran {
         Ok(Ok(first)) => first.signal.map(Signal::Number),
         Ok(Err(error)) => signal_in(error),
@@ -296,7 +228,7 @@ async fn run(
     let Some(signal) = signal else {
         return ran;
     };
-    let mut again = run_once(work, lane, files, part, source, end).await;
+    let mut again = run_once(work, lane, (files, &list), source, end).await;
     if let Ok(Ok(first)) = &mut again {
         first.notes.push(stopped_note(signal));
     }
@@ -313,14 +245,13 @@ fn signal_in(error: &SessionError) -> Option<Signal> {
 async fn run_once(
     work: &Work<'_>,
     lane: &mut Lane<'_>,
-    (files, list): Files<'_>,
-    part: (usize, usize),
+    (files, list): (Option<&[PathBuf]>, &OnceCell<TestFiles>),
     source: &Instrumented,
     end: Instant,
 ) -> Ran {
     let limit = end.saturating_duration_since(Instant::now());
     let runner = work.ctx.runner.kind.name();
-    match lane.first_run(files, list, part, source, limit).await {
+    match lane.first_run(files, list, source, limit).await {
         Ok(Ok(first)) => Ok(Ok(first)),
         Ok(Err(Some(error))) => Ok(Err(error)),
         Ok(Err(None)) | Err(Halt::Deadline) => Err(Failure::TooSlowFor { runner }),

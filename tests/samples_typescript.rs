@@ -1,7 +1,7 @@
 //! Sample projects in TypeScript with every mutant and its outcome worked out by hand, in
 //! `tests/projects/typescript/*/expected.toml`. A run that gives another outcome, a mutant that
 //! is not listed or no mutant that is listed fails and prints the difference. Each runs on real
-//! vitest 4 and 5, with two workers.
+//! vitest 4 and 5.
 //!
 //! `CHAOS_VITEST=5` runs them on one version only.
 
@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 const TOKEN: &str = "tok";
 
-/// The machine is shared with the person who works on it, and each audit has up to two workers.
+/// The machine is shared with the person who works on it.
 static AUDITS: Semaphore = Semaphore::const_new(1);
 
 fn versions() -> Vec<u32> {
@@ -95,8 +95,6 @@ async fn audit(copy: &Copy, file: &str) -> (Audited, Vec<String>) {
         host: chaos::host::HostCheck::default(),
     };
     let mut settings = chaos::config::load_settings(&copy.repo).unwrap();
-    settings.workers = Some(2);
-    settings.workers_at_any_cost = true;
     // Far more than any of them needs, also on a busy machine.
     settings.time_limit = Duration::from_secs(1800);
     let location = locate(&copy.repo.join(file), &user).unwrap();
@@ -385,10 +383,10 @@ async fn a_project_below_the_root_of_the_repository() {
 }
 
 /// Vitest reads folders side by side, so it gives the test files in another order each time.
-/// The workers must still share them out so that none is lost. Each folder here has the only
+/// None may be lost. Each folder here has the only
 /// test of one function.
 #[tokio::test]
-async fn every_test_file_runs_when_two_workers_share_them() {
+async fn every_test_file_runs_in_whatever_order_they_come() {
     let mut source = String::new();
     for n in 0..16 {
         source += &format!("export const yes{n} = () => true;\n");

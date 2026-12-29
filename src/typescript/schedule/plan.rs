@@ -68,12 +68,6 @@ impl<'a> Known<'a> {
         Duration::from_millis(files.len() as u64 * self.per_file + self.sum(tests))
     }
 
-    /// About how long one of these tests takes by itself, as if each takes the same.
-    pub fn usual_cost(&self, tests: &[TestId]) -> Duration {
-        let one = self.sum(tests) / u64::try_from(tests.len().max(1)).unwrap_or(u64::MAX);
-        Duration::from_millis(self.per_file + one)
-    }
-
     /// The selections for a mutant, the last of which is all that can notice it. One before
     /// that is cheaper and is likely to notice it too. `kills` has how many mutants each test
     /// file has noticed so far. With `apart` each runs in a session of its own, in which only
@@ -248,14 +242,6 @@ impl Said {
             JobEnd::TimedOut { .. } => Said::Noticed(By::Hang),
             JobEnd::Cut | JobEnd::Stopped { .. } | JobEnd::Failed { .. } => Said::Nothing,
         }
-    }
-}
-
-/// What failed first in this run, also when it says nothing about the mutant.
-pub fn what_failed(end: &JobEnd) -> Option<String> {
-    match end {
-        JobEnd::Done(result) => noticed(result).map(|by| by.name()),
-        _ => None,
     }
 }
 

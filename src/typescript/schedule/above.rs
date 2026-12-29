@@ -293,7 +293,7 @@ async fn in_lane<T>(
 ) -> Result<T, Failure> {
     let ctx = Context { runner, ..*ctx };
     let work = Work::new(&ctx, stop.clone());
-    let mut lane = Lane::new(&work, 0, ctx.sandbox);
+    let mut lane = Lane::new(&work, ctx.sandbox);
     let looking = async {
         let seen = look(&work, &mut lane).await;
         lane.close().await;

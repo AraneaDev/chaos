@@ -28,7 +28,7 @@ mod node;
 mod results;
 mod wire;
 
-pub use files::{Share, TestFiles};
+pub use files::TestFiles;
 pub use results::{
     Failure, FileId, FirstRun, JobResult, Outside, Plan, SetupFile, State, TestFile, TestId,
     TestResult,
@@ -413,13 +413,12 @@ impl Session {
         stop: &CancellationToken,
     ) -> Result<FirstRun, SessionError> {
         let list = self.list(test_files, stop).await?;
-        let mut first = self.first_part(&list.all(), stop).await?;
+        let mut first = self.first_run_of(&list, stop, &|| 0).await?;
         first.note_unused();
         Ok(first)
     }
 
-    /// The test files that a first run is about, which one session asks for all. `test_files`
-    /// is as in `first_run`.
+    /// The test files that a first run is about. `test_files` is as in `first_run`.
     pub async fn list(
         &mut self,
         test_files: Option<&[PathBuf]>,
@@ -436,36 +435,26 @@ impl Session {
         Ok(list)
     }
 
-    /// One part of the first run, when several sessions share it. `FirstRun::joined` puts the
-    /// parts together, which every session then has to know. It is an error when not every file
-    /// of the share has run.
-    pub async fn first_part(
+    /// The first run of the files in `list`, without the note of `FirstRun::note_unused`. `peak` gives
+    /// the most memory that the session has used since it was last called. Files that turn out not to
+    /// use the audited file do not run again, so theirs does not count for `FirstRun::peak`. It is an
+    /// error when not every file of the list has run.
+    pub async fn first_run_of(
         &mut self,
-        share: &Share,
-        stop: &CancellationToken,
-    ) -> Result<FirstRun, SessionError> {
-        self.first_part_with(share, stop, &|| 0).await
-    }
-
-    /// As `first_part`. `peak` gives the most memory that the session has used since it was last
-    /// called. Files that turn out not to use the audited file do not run again, so theirs does
-    /// not count for `FirstRun::peak`.
-    pub async fn first_part_with(
-        &mut self,
-        share: &Share,
+        list: &TestFiles,
         stop: &CancellationToken,
         peak: &(dyn Fn() -> u64 + Sync),
     ) -> Result<FirstRun, SessionError> {
-        let request = Request::First(share.asked(|file| self.launch.copy.join(file)));
+        let request = Request::First(list.asked(|file| self.launch.copy.join(file)));
         let mut value = self.ask_now(&request, stop).await?;
         let rest = value["rest"].take();
         let mut first: FirstRun = serde_json::from_value(value).map_err(io::Error::from)?;
         let rest: Vec<Extra> = serde_json::from_value(rest).map_err(io::Error::from)?;
         first.peak = peak();
-        first.notes.splice(0..0, share.notes.iter().cloned());
+        first.notes.splice(0..0, list.notes.iter().cloned());
         first
             .notes
-            .extend(share.skips.iter().filter(|_| first.skipped).cloned());
+            .extend(list.skips.iter().filter(|_| first.skipped).cloned());
         self.run_extra(&mut first, rest, stop, peak).await?;
         if first.global_setup {
             let value = self.ask_now(&Request::TearDown(true), stop).await?;
@@ -491,7 +480,7 @@ impl Session {
         for note in first.notes.iter_mut().chain(why) {
             launch.name_in(note);
         }
-        share.check(&first).map_err(SessionError::Files)?;
+        list.check(&first).map_err(SessionError::Files)?;
         self.know(&first);
         Ok(first)
     }

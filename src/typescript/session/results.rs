@@ -179,7 +179,7 @@ pub struct FirstRun {
     /// Those of which the source does not lead to the audited file did not run, with a note.
     #[serde(default)]
     pub skipped: bool,
-    /// The most memory that the files in here needed, as `Session::first_part` measured it.
+    /// The most memory that the files in here needed, as `Session::first_run_of` measured it.
     #[serde(skip)]
     pub peak: u64,
     /// The signal that ended a process of the tests, when nothing in vitest sent it.
@@ -235,38 +235,8 @@ pub struct Plan {
 }
 
 impl FirstRun {
-    /// The parts of a first run as one. `None` when there are none, or when the sessions do not
-    /// agree on what they have loaded themselves: then one can have left out a file that
-    /// another would have kept.
-    pub fn joined(parts: Vec<FirstRun>) -> Option<FirstRun> {
-        let mut parts = parts.into_iter();
-        let mut first = parts.next()?;
-        for part in parts {
-            if part.outside != first.outside {
-                return None;
-            }
-            first.tests.extend(part.tests);
-            first.files.extend(part.files);
-            first.errors.extend(part.errors);
-            first.unhandled.extend(part.unhandled);
-            first.global_setup |= part.global_setup;
-            add_new(&mut first.others, &part.others);
-            add_new(&mut first.notes, &part.notes);
-            first.failed_files.extend(part.failed_files);
-            first.late_files.extend(part.late_files);
-            first.teardown_fails |= part.teardown_fails;
-            first.lost.extend(part.lost);
-            first.ran.extend(part.ran);
-            first.skipped |= part.skipped;
-            first.peak = first.peak.max(part.peak);
-            first.signal = first.signal.or(part.signal);
-        }
-        first.note_unused();
-        Some(first)
-    }
-
-    /// One note for all parts, so this comes once the numbers are known.
-    pub(super) fn note_unused(&mut self) {
+    /// Tells which files are not used, in one note, so this comes once the numbers are known.
+    pub fn note_unused(&mut self) {
         let mut why = Vec::new();
         if !self.failed_files.is_empty() {
             // Without any file that uses it, one of these may have been the one.
@@ -627,34 +597,28 @@ mod tests {
     }
 
     #[test]
-    fn parts_become_one_with_one_note() {
+    fn one_note_tells_which_files_are_not_used() {
         let files =
             |name: &str, count| (0..count).map(|n| format!("{name}{n}")).collect::<Vec<_>>();
-        let part = |failed, late, tokens: &str| {
+        let noted = |failed, late, tokens: &str| {
             let first = serde_json::json!({
                 "tests": [], "files": [], "errors": [], "unhandled": [], "others": ["a.js"],
                 "outside": {"ids": [], "tokens": tokens.split_terminator(' ').collect::<Vec<_>>()},
-                "globalSetup": false, "notes": ["same"],
+                "globalSetup": false, "notes": ["other"],
                 "failed_files": (files("f", failed).iter())
                     .map(|file| (file, format!("no {file}")))
                     .collect::<Vec<_>>(), "late_files": files("l", late),
             });
-            serde_json::from_value::<FirstRun>(first).unwrap()
+            let mut first = serde_json::from_value::<FirstRun>(first).unwrap();
+            first.note_unused();
+            first.notes
         };
-        let joined = FirstRun::joined(vec![part(2, 0, ""), part(1, 4, "")]).unwrap();
-        assert_eq!(joined.others, [PathBuf::from("a.js")]);
-        assert_eq!(joined.notes.len(), 2, "{:?}", joined.notes);
-        assert!(joined.notes[1].starts_with("7 test files"));
-        assert!(joined.notes[1].contains("did not load it: f0 (no f0), f1 (no f1), f0 (no f0)."));
-        assert!(joined.notes[1].contains("did not finish: l0, l1, l2, l3."));
-        let joined = FirstRun::joined(vec![part(2, 0, "t"), part(0, 0, "t")]).unwrap();
-        assert!(joined.notes[1].contains("did not load it: f0, f1."));
-        let joined = FirstRun::joined(vec![part(0, 0, ""), part(0, 0, "")]).unwrap();
-        assert_eq!(joined.notes, ["same"]);
-        // Only one of them knows that a server has loaded the file.
-        assert_eq!(
-            FirstRun::joined(vec![part(0, 0, ""), part(0, 0, "t")]),
-            None
-        );
+        let notes = noted(2, 4, "");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[1].starts_with("6 test files"));
+        assert!(notes[1].contains("did not load it: f0 (no f0), f1 (no f1)."));
+        assert!(notes[1].contains("did not finish: l0, l1, l2, l3."));
+        assert!(noted(2, 0, "t")[1].contains("did not load it: f0, f1."));
+        assert_eq!(noted(0, 0, ""), ["other"]);
     }
 }
