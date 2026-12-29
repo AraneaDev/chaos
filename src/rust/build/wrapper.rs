@@ -406,18 +406,14 @@ impl<'a> Cargo<'a> {
         self.ids.get(name).unwrap_or(name)
     }
 
-    /// The command with what it has in every start, but for the number of jobs.
-    fn common(&self, command: &str) -> Vec<OsString> {
+    /// The command with what it has in every start, but for the number of jobs. It always has all
+    /// packages, also when it is for one of them, because they share their features.
+    pub(super) fn common(&self, command: &str) -> Vec<OsString> {
         let workspace = self.ctx.workspace;
         let mut packages = vec![&workspace.package];
         packages.extend(workspace.chosen.iter().map(|target| &target.package));
         packages.sort();
         packages.dedup();
-        self.common_for(command, &packages)
-    }
-
-    pub(super) fn common_for(&self, command: &str, packages: &[&String]) -> Vec<OsString> {
-        let workspace = self.ctx.workspace;
         let mut args: Vec<OsString> = vec![command.into(), "--target-dir".into()];
         args.push(self.target_dir.clone().into());
         if let Some(target) = &self.target {

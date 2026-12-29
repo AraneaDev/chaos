@@ -525,6 +525,52 @@ fn tests_picks_programs_and_packages() {
 }
 
 #[test]
+fn each_package_gets_the_features_that_it_has() {
+    let f = Fixture::new();
+    f.package("repo/a", "[features]\none = []\nboth = []\n");
+    f.package(
+        "repo/b",
+        "[features]\ntwo = []\nboth = []\n[dependencies]\nother = { package = \"a\", path = \"../a\" }\n",
+    );
+    let give = |tests: Option<&[&str]>, names: &[&str]| {
+        let own = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let settings = Settings {
+            tests: tests.map(own),
+            features: Features::Named(own(names)),
+            ..Settings::default()
+        };
+        let found = f.find(&f.project("repo/a", "src/lib.rs"), &settings)?;
+        let Features::Named(given) = found.features else {
+            panic!("{:?}", found.features);
+        };
+        Ok::<_, String>(given.join(" "))
+    };
+    let both = Some(&[".", "b"][..]);
+    assert_eq!(give(None, &["one", "both"]).unwrap(), "one both");
+    assert_eq!(give(both, &["one", "two"]).unwrap(), "one b/two");
+    assert_eq!(give(both, &["both"]).unwrap(), "both b/both");
+    // The name of a package, and what a package calls its dependency.
+    assert_eq!(give(both, &["b/two"]).unwrap(), "b/two");
+    assert_eq!(give(both, &["other/one"]).unwrap(), "other/one");
+    assert_eq!(give(both, &["other?/one"]).unwrap(), "other?/one");
+    for (tests, name, packages) in [
+        (None, "two", "a"),
+        (None, "b/two", "a"),
+        (both, "three", "a or b"),
+        (both, "b/one", "a or b"),
+        (both, "dep:other", "a or b"),
+    ] {
+        let message = give(tests, &["one", name]).unwrap_err();
+        assert!(
+            message.contains("a/chaos.toml: `features` must be"),
+            "{message}"
+        );
+        let end = format!("(`{name}` is no feature of {packages}).");
+        assert!(message.ends_with(&end), "{message}");
+    }
+}
+
+#[test]
 fn files_that_no_test_runs_are_refused_wherever_they_are() {
     let f = Fixture::empty();
     f.package(
@@ -684,6 +730,7 @@ fn a_rustc_workspace_wrapper_of_the_project_is_refused() {
 #[test]
 fn features_come_from_the_settings() {
     let f = Fixture::new();
+    f.package("repo/a", "[features]\nx = []\n");
     let settings = Settings {
         features: Features::Named(vec!["x".to_string()]),
         ..Settings::default()

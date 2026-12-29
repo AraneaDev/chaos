@@ -97,6 +97,7 @@ pub struct Workspace {
     pub dependents: Vec<String>,
     /// The folders of all packages of the workspace.
     pub members: Vec<PathBuf>,
+    /// As cargo has to get them for these packages, see `Metadata::features`.
     pub features: Features,
     /// The config files of cargo in folders above the project, the nearest first. Cargo does not find
     /// them from the copy, so the build gives them to it.
@@ -245,15 +246,16 @@ fn find_workspace_with(
     own.refuse_if_never_tested(project)?;
     let others = check_copied(project, settings, &toolchain, &read, timeout)?;
     let targets = own.targets();
+    let chosen = chosen(project, settings, &read, &targets)?;
     Ok(Workspace {
-        chosen: chosen(project, settings, &read, &targets)?,
+        features: read.features(project, settings, own, &chosen)?,
+        chosen,
         targets,
         edition,
         package: own.name.clone(),
         folder: own.folder(),
         dependents: read.dependents(own, &others),
         members: read.packages.iter().map(Package::folder).collect(),
-        features: settings.features.clone(),
         configs_above: configs_above(project, source),
         configs_above_cache: configs_above_cache(project, source),
         includes_outside: Configs::around(&project.root, None).includes_outside(&project.copy_root),
@@ -319,6 +321,8 @@ struct Metadata {
 struct Package {
     name: String,
     id: String,
+    /// Also those that an optional dependency makes.
+    features: BTreeMap<String, Vec<String>>,
     manifest_path: PathBuf,
     edition: String,
     dependencies: Vec<Dependency>,
@@ -327,6 +331,8 @@ struct Package {
 
 #[derive(Debug, Deserialize)]
 struct Dependency {
+    name: String,
+    rename: Option<String>,
     /// Only for one from a folder.
     path: Option<PathBuf>,
     /// `dev`, `build`, or none for a usual one.
@@ -422,6 +428,55 @@ impl Metadata {
         let folder = real(folder);
         let mut packages = self.packages.iter();
         packages.find(|package| real(&package.folder()) == folder)
+    }
+
+    /// What to give to `--features`, so that each package that is built gets those that it has.
+    ///
+    /// With resolver 1 cargo gives a plain name only to the package in the folder where it starts,
+    /// and stops when that one does not have it. With the later ones it goes to each package that has
+    /// it. `package/name` works with all of them, for every other package.
+    fn features(
+        &self,
+        project: &Project,
+        settings: &Settings,
+        own: &Package,
+        chosen: &[Target],
+    ) -> Result<Features, SetupError> {
+        let Features::Named(names) = &settings.features else {
+            return Ok(settings.features.clone());
+        };
+        let is_built =
+            |p: &&Package| p.id == own.id || chosen.iter().any(|target| target.package == p.name);
+        let built: Vec<&Package> = self.packages.iter().filter(is_built).collect();
+        let mut given = vec![];
+        for name in names {
+            let before = given.len();
+            if let Some((of, feature)) = name.split_once('/') {
+                let of = of.trim_end_matches('?');
+                let has = |p: &&Package| p.name == of && p.features.contains_key(feature);
+                let is_known =
+                    |p: &&Package| has(p) || p.dependencies.iter().any(|d| d.key() == of);
+                given.extend(built.iter().any(is_known).then(|| name.clone()));
+            } else {
+                let having = built.iter().filter(|p| p.features.contains_key(name));
+                given.extend(having.map(|p| match p.id == own.id {
+                    true => name.clone(),
+                    false => format!("{}/{name}", p.name),
+                }));
+            }
+            if given.len() == before {
+                let packages: Vec<&str> = built.iter().map(|p| p.name.as_str()).collect();
+                return Err(SetupError::InvalidValue {
+                    file: project.root.join("chaos.toml"),
+                    key: "features",
+                    allowed: format!(
+                        "a list of features of the packages that are tested, or the text \"all\" (`{name}` is no feature of {})",
+                        packages.join(" or ")
+                    ),
+                });
+            }
+        }
+        Ok(Features::Named(given))
     }
 
     /// `others` are packages outside the workspace that lead back into it.
@@ -663,6 +718,13 @@ fn check_copied(
         }
     }
     Ok(others)
+}
+
+impl Dependency {
+    /// By which the package that needs it calls it.
+    fn key(&self) -> &str {
+        self.rename.as_ref().unwrap_or(&self.name)
+    }
 }
 
 impl Package {

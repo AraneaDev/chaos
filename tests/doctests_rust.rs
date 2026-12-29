@@ -522,3 +522,43 @@ async fn a_cancel_while_rustdoc_runs_leaves_nothing() {
     let (_, results) = audit.await;
     assert_eq!(results.unwrap_err(), Failure::Cancelled);
 }
+
+/// As the README has it: the doc test of another package, and a feature that only the audited one
+/// has. With the first resolver cargo gives a plain name only to the package in its folder.
+#[tokio::test]
+async fn doc_tests_of_another_package_with_features() {
+    for resolver in ["2", "1"] {
+        let code = format!("#[cfg(feature = \"serde\")]\n{ADD}");
+        let shop = shown(
+            "```\nassert_eq!(shop::three(), 3);\n```",
+            "pub fn three() -> i32 { a::add(1, 2) }\n#[test]\nfn is_on() { assert!(cfg!(feature = \"more\")); }\n",
+        );
+        let top = format!(
+            "[features]\nserde = []\n[workspace]\nmembers = [\"shop\"]\nresolver = \"{resolver}\"\n"
+        );
+        let mut world = World::new(&[
+            ("Cargo.toml", &manifest("a", &top)),
+            (
+                "src/lib.rs",
+                &lib(&code, "    #[test] fn quiet() { add(1, 2); }"),
+            ),
+            (
+                "shop/Cargo.toml",
+                &manifest(
+                    "shop",
+                    "[features]\nmore = []\n[dependencies]\na = { path = \"..\" }\n",
+                ),
+            ),
+            ("shop/src/lib.rs", &shop),
+        ])
+        .await;
+        world.settings.tests = Some(vec![".".to_string(), "shop".to_string()]);
+        let names = ["serde", "more"].map(String::from).to_vec();
+        world.settings.features = chaos::rust::cargo::Features::Named(names);
+        let audit = world.audit(&[MINUS]).await;
+        match audit.of(MINUS) {
+            Outcome::Killed { test } => assert!(test.contains("shop/src/lib.rs - three"), "{test}"),
+            other => panic!("resolver {resolver}: {other:?} {:?}", world.notes),
+        }
+    }
+}

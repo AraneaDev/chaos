@@ -9,6 +9,8 @@
 //!
 //! - rustdoc reads the changed file and links the library that is built already. The script in front
 //!   of rustdoc only adds where the helper is.
+//! - Cargo is always given all packages of the build, so that each keeps the features that it has
+//!   there. The scripts in front of rustdoc do nothing for the packages whose turn it is not.
 //! - From edition 2024 on most doc tests are one program, which starts itself for each of them, with
 //!   the number of the doc test in its environment. Chaos lets it start a script once, to learn which
 //!   number has which name, and then starts it with a number itself. When rustdoc changes that, or
@@ -258,12 +260,17 @@ async fn run_as_cargo(
 ) -> Result<Said, BuildError> {
     let compilers = cargo.compilers().to_string();
     // The one of this toolchain, also when there is another one in the path.
+    let mut script = only_for(package);
+    script.extend(b"exec ");
+    script.extend(for_shell(cargo.rustdoc().as_os_str()));
+    script.extend(b" \"$@\"\n");
+    (cargo.write_script("rustdoc-as-it-is.sh", &script)).map_err(cannot_prepare)?;
     let env = vec![
         ("RUST_TEST_THREADS".into(), compilers.into()),
-        ("RUSTDOC".into(), cargo.rustdoc().into()),
+        ("RUSTDOC".into(), cargo.script("rustdoc-as-it-is.sh").into()),
     ];
     cargo.give(env, after);
-    let round = cargo.run(&arguments(cargo, package)).await?;
+    let round = cargo.run(&arguments(cargo)).await?;
     Ok(read(&round.printed))
 }
 
@@ -293,10 +300,18 @@ async fn new_cargo<'a>(
     cargo.map_err(cannot_prepare)
 }
 
-fn arguments(cargo: &Cargo<'_>, package: &String) -> Vec<OsString> {
-    let mut args = cargo.common_for("test", &[package]);
+fn arguments(cargo: &Cargo<'_>) -> Vec<OsString> {
+    let mut args = cargo.common("test");
     args.push("--doc".into());
     args
+}
+
+/// The begin of a script in front of rustdoc that does nothing for other packages.
+fn only_for(package: &String) -> Vec<u8> {
+    let mut text = b"#!/bin/sh\n[ \"$CARGO_PKG_NAME\" = ".to_vec();
+    text.extend(for_shell(package.as_ref()));
+    text.extend(b" ] || exit 0\n");
+    text
 }
 
 /// One package, and where its doc tests go.
@@ -319,7 +334,7 @@ impl<'c, 'a> Keep<'c, 'a> {
         let scripts = [
             (
                 "rustdoc.sh",
-                for_rustdoc(&rustdoc, ctx.helper, &keeper, folder),
+                for_rustdoc(package, &rustdoc, ctx.helper, &keeper, folder),
             ),
             ("keeper.sh", keeper_script()),
             ("number.sh", number_script()),
@@ -432,7 +447,7 @@ impl<'c, 'a> Keep<'c, 'a> {
             ("RUST_TEST_THREADS".into(), threads.to_string().into()),
         ];
         self.cargo.give(env, picking(names));
-        let round = self.cargo.run(&arguments(self.cargo, self.package)).await?;
+        let round = self.cargo.run(&arguments(self.cargo)).await?;
         let Ok(folder) = fs::read_to_string(&last) else {
             return Err(no_doc_tests(&round));
         };
@@ -574,8 +589,15 @@ fn no_doc_tests(round: &Round) -> BuildError {
 
 /// In front of rustdoc. Takes the runner of the project out of the arguments, for `start_of`, and
 /// puts the script there that keeps the programs.
-fn for_rustdoc(rustdoc: &Path, helper: &Path, keeper: &Path, folder: &Path) -> Vec<u8> {
-    let mut text = b"#!/bin/sh\nfolder=$(mktemp -d ".to_vec();
+fn for_rustdoc(
+    package: &String,
+    rustdoc: &Path,
+    helper: &Path,
+    keeper: &Path,
+    folder: &Path,
+) -> Vec<u8> {
+    let mut text = only_for(package);
+    text.extend(b"folder=$(mktemp -d ");
     text.extend(for_shell(folder.join("XXXXXX").as_os_str()));
     text.extend(b") || exit 1\nprintf '%s' \"$folder\" > ");
     text.extend(for_shell(folder.join("last").as_os_str()));
@@ -770,20 +792,26 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let script = folder.path().join("rustdoc.sh");
         let of = |name: &str| folder.path().join(name);
-        let text = for_rustdoc(Path::new("/bin/echo"), &of("h"), &of("k"), folder.path());
+        let own = "a".to_string();
+        let echo = Path::new("/bin/echo");
+        let text = for_rustdoc(&own, echo, &of("h"), &of("k"), folder.path());
         fs::write(&script, text).unwrap();
         for args in [
             ["--test-runtool=x", "--test-runtool-arg=a b", "z"].as_slice(),
             &["--test-runtool", "x", "z", "--test-runtool-arg", "a b"],
         ] {
             let mut sh = std::process::Command::new("sh");
-            let ran = sh.arg(&script).args(args).output().unwrap();
+            sh.arg(&script).args(args).env("CARGO_PKG_NAME", "b");
+            assert_eq!(sh.output().unwrap().stdout, b"", "another package");
+            assert!(!of("last").exists());
+            let ran = sh.env("CARGO_PKG_NAME", "a").output().unwrap();
             let said = String::from_utf8(ran.stdout).unwrap();
             assert!(said.starts_with("z "), "{said}");
             assert_eq!(said.matches("--test-runtool").count(), 1, "{said}");
             let made = fs::read_to_string(of("last")).unwrap();
             let runner = fs::read(Path::new(&made).join("runner")).unwrap();
             assert_eq!(runner, b"x\0a b\0");
+            fs::remove_file(of("last")).unwrap();
         }
     }
 
