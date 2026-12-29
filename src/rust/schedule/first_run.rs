@@ -428,7 +428,12 @@ async fn sort_out<'a>(
     if names.is_empty() {
         return Ok(());
     }
-    Err(Failure::TestsFail { names, output })
+    let is_in_git = work.ctx.workspace.is_in_git();
+    Err(Failure::CargoTestsFail {
+        names,
+        output,
+        is_in_git,
+    })
 }
 
 /// Whether a test passed in a run of its whole program.

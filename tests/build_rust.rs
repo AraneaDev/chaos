@@ -816,3 +816,42 @@ async fn a_real_crate_builds() {
         }
     }
 }
+
+/// `cargo test` passes for the first one, and for the second one in the project.
+#[tokio::test]
+async fn a_build_that_only_fails_here_says_why_it_can() {
+    let main = "#[cfg(not(test))]\ncompile_error!(\"no abort\");\nfn main() {}\n";
+    let repo = Repo::package(&[("src/lib.rs", TWO), ("src/main.rs", main)]);
+    let opened = repo.open("src/lib.rs", &Settings::default());
+    let said = opened
+        .build_in(&repo.folder())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(said.contains("no abort"), "{said}");
+    assert!(
+        said.contains("the build of `a` as a usual program, without its tests"),
+        "{said}"
+    );
+    assert!(!said.contains(".git"), "{said}");
+
+    let script =
+        "fn main() { assert!(std::path::Path::new(\".git\").exists(), \"no history\"); }\n";
+    let repo = Repo::package(&[("src/lib.rs", TWO), ("build.rs", script)]);
+    let ran = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repo.base.join("repo"))
+        .status();
+    assert!(ran.unwrap().success());
+    let opened = repo.open("src/lib.rs", &Settings::default());
+    let said = opened
+        .build_in(&repo.folder())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(said.contains("no history"), "{said}");
+    assert!(
+        said.contains("The copy that Chaos builds has no `.git`"),
+        "{said}"
+    );
+}

@@ -139,6 +139,14 @@ pub enum Failure {
         /// searched for files the copy left out.
         output: String,
     },
+    /// The same for Rust, where the copy can be why.
+    #[error("{}", cargo_tests_fail(.names, .output, *.is_in_git))]
+    CargoTestsFail {
+        names: Vec<String>,
+        output: String,
+        /// The project has a `.git`, and the copy has none.
+        is_in_git: bool,
+    },
     #[error(
         "These tests pass on the original file and fail on the copy Chaos has prepared: {}. \
          A possible cause is that they look at the names in the module, because Chaos adds \
@@ -195,6 +203,31 @@ pub enum Failure {
     StillRunning { processes: Vec<Process> },
     #[error("The audit was cancelled")]
     Cancelled,
+}
+
+/// How much of the output of failed tests a message shows.
+const LAST_LINES: usize = 20;
+
+fn cargo_tests_fail(names: &[String], output: &str, is_in_git: bool) -> String {
+    let mut text = format!(
+        "These tests fail without any change to the code: {}",
+        names.join(", ")
+    );
+    let lines: Vec<&str> = output.trim().lines().collect();
+    let last = &lines[lines.len().saturating_sub(LAST_LINES)..];
+    if !last.is_empty() {
+        text.push_str(&format!(
+            ". The last lines of their output:\n{}",
+            last.join("\n")
+        ));
+    }
+    if is_in_git {
+        text.push_str(if last.is_empty() { ". " } else { "\n" });
+        text.push_str(
+            "They ran in a copy of the project that has no `.git`, so a test that needs it fails here",
+        );
+    }
+    text
 }
 
 /// How a process ended. Only the two signals that a machine short of memory sends have a name.

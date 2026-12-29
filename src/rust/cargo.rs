@@ -170,6 +170,12 @@ impl Workspace {
         }
     }
 
+    /// Whether the project has a `.git`, which the copy does not get.
+    pub(crate) fn is_in_git(&self) -> bool {
+        let mut above = self.root.ancestors();
+        above.any(|folder| folder.join(".git").exists())
+    }
+
     /// Tells of config files that cargo reads in an audit and not in the project.
     pub(crate) fn configs_note(&self) -> Option<String> {
         let files = self.configs_above_cache.iter();

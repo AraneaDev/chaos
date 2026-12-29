@@ -57,7 +57,7 @@ async fn a_test_that_always_fails_stops_the_audit() {
     #[test] fn bad() { assert_eq!(add(1, 2), 4, \"it says so\"); }";
     let mut world = World::with(ADD, tests).await.workers(2);
     match world.fail().await {
-        Failure::TestsFail { names, output } => {
+        Failure::CargoTestsFail { names, output, .. } => {
             assert_eq!(names, ["tests::bad"]);
             assert!(output.contains("it says so"), "{output}");
         }
@@ -74,7 +74,7 @@ async fn a_test_that_always_aborts_stops_the_audit() {
     )
     .await;
     match world.fail().await {
-        Failure::TestsFail { names, .. } => assert_eq!(names, ["tests::bad"]),
+        Failure::CargoTestsFail { names, .. } => assert_eq!(names, ["tests::bad"]),
         other => panic!("{other:?}"),
     }
 }
@@ -1016,4 +1016,25 @@ async fn a_build_for_the_host_by_its_other_name() {
     world.repo.write("repo/.cargo/config.toml", config);
     let audit = world.audit(&[MINUS]).await;
     audit.is_killed_by(MINUS, "tests::sum");
+}
+
+#[tokio::test]
+async fn a_test_that_needs_git_is_told_with_its_output() {
+    let tests = "    #[test] fn needs_git() {
+        let ran = std::process::Command::new(\"git\").args([\"log\", \"-1\"]).output().unwrap();
+        assert!(ran.status.success(), \"no history\");
+    }";
+    for in_git in [true, false] {
+        let mut world = World::with(ADD, tests).await;
+        if in_git {
+            common::git(&world.outside("repo"), &["init", "-q"]);
+        }
+        let said = world.fail().await.to_string();
+        assert!(
+            said.contains("without any change to the code: tests::needs_git"),
+            "{said}"
+        );
+        assert!(said.contains("no history"), "{said}");
+        assert_eq!(said.contains("has no `.git`"), in_git, "{said}");
+    }
 }

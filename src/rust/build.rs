@@ -302,8 +302,7 @@ pub async fn build_original(ctx: &BuildContext<'_>) -> Result<Vec<Program>, Buil
     with_original(ctx, end, async |cargo| {
         let round = cargo.build().await?;
         if !round.is_built {
-            let text = text_of(&faults(cargo, &round), &round);
-            return Err(BuildError::DoesNotBuild { text });
+            return Err(does_not_build(ctx, cargo, &round));
         }
         cargo.programs(&round.artifacts).await
     })
@@ -403,11 +402,39 @@ async fn unexplained(ctx: &BuildContext<'_>, cargo: &mut Cargo<'_>, text: String
     }
     match cargo.build().await {
         Ok(round) if round.is_built => BuildError::BrokenByChaos { text },
-        Ok(round) => BuildError::DoesNotBuild {
-            text: text_of(&faults(cargo, &round), &round),
-        },
+        Ok(round) => does_not_build(ctx, cargo, &round),
         Err(error) => error,
     }
+}
+
+/// With what can be different from `cargo test` in the project.
+fn does_not_build(ctx: &BuildContext<'_>, cargo: &Cargo<'_>, round: &Round) -> BuildError {
+    let mut text = text_of(&faults(cargo, round), round);
+    if let Some(names) = only_programs_failed(&round.text) {
+        text.push_str(&format!(
+            "\nThis is the build of {names} as a usual program, without its tests. Chaos always \
+             does that, and `cargo test` only when there are test programs in `tests`."
+        ));
+    }
+    if text.contains("failed to run custom build command") && ctx.workspace.is_in_git() {
+        text.push_str("\nThe copy that Chaos builds has no `.git`, so a build script that needs it fails here.");
+    }
+    BuildError::DoesNotBuild { text }
+}
+
+/// The programs that did not compile without their tests, when nothing else failed.
+fn only_programs_failed(said: &str) -> Option<String> {
+    let failed = said.lines().filter_map(|line| {
+        let line = line.trim().strip_prefix("error: could not compile `")?;
+        line.split_once("` ").map(|(_, rest)| rest)
+    });
+    let names = failed.map(|what| {
+        let (name, rest) = what.strip_prefix("(bin \"")?.split_once('"')?;
+        rest.starts_with(')').then(|| format!("`{name}`"))
+    });
+    let names: Option<BTreeSet<String>> = names.collect();
+    let names: Vec<String> = names?.into_iter().collect();
+    (!names.is_empty()).then(|| names.join(" and "))
 }
 
 /// Splits what has no switch, or none that was compiled, into that of `instrument`, which stays
@@ -502,6 +529,21 @@ mod tests {
         assert!(!may_try(85, 25, Some(5)));
         assert!(!may_try(60, 50, Some(1)));
         assert!(!may_try(100, 0, None));
+    }
+
+    #[test]
+    fn a_program_that_only_fails_without_its_tests_is_told() {
+        let of = |target: &str| {
+            format!(
+                "error: could not compile `a` ({target}) due to 1 previous error; 2 warnings emitted\n"
+            )
+        };
+        let bin = of("bin \"rb\"");
+        let failed = |said: &str| only_programs_failed(said);
+        assert_eq!(failed(&bin).as_deref(), Some("`rb`"));
+        assert_eq!(failed(&format!("{bin}{}", of("bin \"rb\" test"))), None);
+        assert_eq!(failed(&format!("{bin}{}", of("lib"))), None);
+        assert_eq!(failed("error: no matching package"), None);
     }
 
     #[test]
