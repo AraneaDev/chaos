@@ -83,6 +83,11 @@ pub(super) struct Places {
     /// Chains of calls that can give a part of something that they made themselves. Their switch
     /// goes around the expression at whose end that goes away.
     parts: HashMap<Span, Around>,
+    /// Numbers behind a sign that the compiler refuses some with, as in `a / 0`, and the whole of
+    /// that. It only sees it with the switch around both sides.
+    operands: HashMap<Span, Span>,
+    /// Numbers that are an index, and the code in front of the `[`, which only names something.
+    indexes: HashMap<Span, Span>,
     /// What has to stand around brackets that take the place of these expressions.
     signs: HashMap<Span, (&'static str, &'static str)>,
 }
@@ -134,7 +139,15 @@ impl Places {
         if let Some(held) = around(&self.held, |it| it.inside, span) {
             return Around::At(held.around);
         }
+        if let Some(whole) = self.operands.get(&span) {
+            return Around::At(*whole);
+        }
         self.parts.get(&span).copied().unwrap_or(Around::At(span))
+    }
+
+    /// What this number is an index into, when it does no harm to look there once more.
+    pub fn indexed(&self, span: Span) -> Option<Span> {
+        self.indexes.get(&span).copied()
     }
 
     /// Whether this can give a part of something that is gone at the end of a switch around it.
@@ -157,6 +170,8 @@ struct Reader {
     whole: Option<Whole>,
     /// Set just before the walk goes to what a method, a field or a `?` is on.
     is_base: bool,
+    /// Set just before the walk goes to something that is changed, or that a pattern looks at.
+    is_used: bool,
     /// How many calls of the same chain are behind that.
     calls: usize,
     /// Whether what the walk was last in can give a part of something that it made itself.
@@ -243,6 +258,56 @@ fn is_place(it: &Expr) -> bool {
         Expr::Unary(node) => matches!(node.op, UnOp::Deref(_)),
         _ => false,
     }
+}
+
+/// Whether this names something without doing anything, also when it is there twice.
+fn only_names(it: &Expr) -> bool {
+    match without_brackets(it) {
+        Expr::Path(_) => true,
+        Expr::Field(node) => only_names(&node.base),
+        Expr::Index(node) => {
+            only_names(&node.expr)
+                && matches!(without_brackets(&node.index), Expr::Path(_) | Expr::Lit(_))
+        }
+        Expr::Unary(node) => matches!(node.op, UnOp::Deref(_)) && only_names(&node.expr),
+        _ => false,
+    }
+}
+
+/// A whole number as it is written, and its value.
+fn whole_number(it: &Expr) -> Option<(Span, u128)> {
+    let Expr::Lit(ExprLit { lit, .. }) = without_brackets(it) else {
+        return None;
+    };
+    let Lit::Int(number) = lit else { return None };
+    Some((span_of(lit), number.base10_parse().ok()?))
+}
+
+/// Whether the compiler can refuse this with a number on the right that is one more or one less.
+fn can_be_refused(op: &BinOp, right: u128) -> bool {
+    match op {
+        BinOp::Div(_) | BinOp::Rem(_) | BinOp::DivAssign(_) | BinOp::RemAssign(_) => right == 1,
+        BinOp::Shl(_) | BinOp::Shr(_) | BinOp::ShlAssign(_) | BinOp::ShrAssign(_) => {
+            [7, 15, 31, 63, 127].contains(&right)
+        }
+        _ => false,
+    }
+}
+
+fn is_assignment(op: &BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::AddAssign(_)
+            | BinOp::SubAssign(_)
+            | BinOp::MulAssign(_)
+            | BinOp::DivAssign(_)
+            | BinOp::RemAssign(_)
+            | BinOp::BitXorAssign(_)
+            | BinOp::BitAndAssign(_)
+            | BinOp::BitOrAssign(_)
+            | BinOp::ShlAssign(_)
+            | BinOp::ShrAssign(_)
+    )
 }
 
 fn can_be_copied(span: Span) -> bool {
@@ -336,7 +401,9 @@ impl Reader {
         if let Some(whole) = &mut self.whole {
             whole.with_head.get_or_insert_with(|| span_of(it));
         }
+        self.is_used = true;
         self.visit_expr(head);
+        self.is_used = false;
         self.whole = whole;
     }
 
@@ -371,6 +438,27 @@ impl Reader {
         };
         if let Some((inside, around)) = found {
             self.places.held.push(Held { inside, around });
+        }
+    }
+
+    /// Notes the numbers in this whose change the compiler can refuse by a lint, which does not look
+    /// through a switch.
+    fn refusable(&mut self, it: &Expr, is_used: bool) {
+        match it {
+            Expr::Binary(node) => {
+                if let Some((number, value)) = whole_number(&node.right)
+                    && can_be_refused(&node.op, value)
+                    && can_be_copied(span_of(it))
+                {
+                    self.places.operands.insert(number, span_of(it));
+                }
+            }
+            Expr::Index(node) if !is_used && only_names(&node.expr) => {
+                if let Some((number, _)) = whole_number(&node.index) {
+                    self.places.indexes.insert(number, span_of(&*node.expr));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -502,6 +590,7 @@ impl<'ast> Visit<'ast> for Reader {
                         is_place: true,
                         ..Whole::of(other)
                     });
+                    this.is_used = true;
                     this.visit_expr(other);
                 }),
                 // What is made behind this `&` stays for the rest of the block.
@@ -551,6 +640,7 @@ impl<'ast> Visit<'ast> for Reader {
 
     fn visit_expr(&mut self, it: &'ast Expr) {
         let is_base = std::mem::take(&mut self.is_base);
+        let is_used = std::mem::take(&mut self.is_used) || is_base;
         let calls = if is_base { self.calls } else { 0 };
         // Nothing can be around a `let`, as in the guard of an arm.
         if self.whole.is_none() && !has_let(it) {
@@ -563,6 +653,7 @@ impl<'ast> Visit<'ast> for Reader {
             self.held(it);
             self.is_held = self.places.held.len() > before;
         }
+        self.refusable(it, is_used);
         match it {
             Expr::Paren(node) => gives_a_part = self.base(&node.expr, calls),
             Expr::Group(node) => gives_a_part = self.base(&node.expr, calls),
@@ -592,12 +683,21 @@ impl<'ast> Visit<'ast> for Reader {
                     }
                 }
             }
+            Expr::Binary(node) if is_assignment(&node.op) => {
+                self.is_used = true;
+                self.visit_expr(&node.left);
+                self.visit_expr(&node.right);
+            }
             Expr::Assign(node) => {
+                self.is_used = true;
                 self.visit_expr(&node.left);
                 self.value(&node.right);
             }
             Expr::If(node) => self.r#if(it, node),
-            Expr::Let(node) => self.visit_expr(&node.expr),
+            Expr::Let(node) => {
+                self.is_used = true;
+                self.visit_expr(&node.expr);
+            }
             Expr::Match(node) => {
                 self.head(it, &node.expr);
                 self.apart(|this| node.arms.iter().for_each(|arm| this.visit_arm(arm)));

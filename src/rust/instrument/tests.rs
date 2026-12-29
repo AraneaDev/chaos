@@ -437,6 +437,65 @@ fn a_table_is_not_copied_without_end() {
     assert!(made.switched.len() > 20 && made.left_out.iter().all(|it| it.reason == reason));
 }
 
+/// The compiler only sees that it divides by zero when the switch is around both.
+#[test]
+fn what_the_compiler_can_refuse_is_shown_to_it() {
+    for (code, from, to) in [
+        ("a / 1", "1", "0"),
+        ("a(b) % 1", "1", "0"),
+        ("a << 31", "31", "32"),
+        ("a >> 0x7u8", "0x7u8", "0x8u8"),
+        ("a /= 1", "1", "0"),
+        ("a <<= 63", "63", "64"),
+    ] {
+        let changed = code.replace(from, &format!("({to})"));
+        assert_eq!(
+            one(&format!("{code};"), from, to),
+            format!("(if on{{{changed}}}else {{{code}}});")
+        );
+    }
+    for code in ["a / 2", "a << 30", "1 / a", "a - 1"] {
+        let number = code.split(' ').find(|it| it.parse::<u8>().is_ok()).unwrap();
+        let more = (number.parse::<u8>().unwrap() + 1).to_string();
+        let made = one(&format!("x = {code};"), number, &more);
+        let switch = format!("(if on{{{more}}}else {{{number}}})");
+        assert_eq!(made, format!("x = {};", code.replace(number, &switch)));
+    }
+    let shown = |base: &str| {
+        let seen = format!("if !on {{ match {base}[(2)] {{ _ => () }} }} 2");
+        format!("{base}[(if on{{({{ {seen} }})}}else {{1}})]")
+    };
+    for (before, base, behind) in [
+        ("x = ", "a", ";"),
+        ("x = b + ", "self.a.0", ";"),
+        ("f(", "(*a)", ");"),
+        ("let b = ", "a[0]", ";"),
+        ("println!(\"{}\", ", "a", ");"),
+        ("x[b] = ", "a", ";"),
+        ("if ", "a", " == b {}"),
+    ] {
+        let made = one(&format!("{before}{base}[1]{behind}"), "1", "2");
+        assert_eq!(made, format!("{before}{}{behind}", shown(base)));
+    }
+    // What is looked at once more here can be borrowed, or do something.
+    for body in [
+        "a[@] = b;",
+        "a[@] += b;",
+        "x = &mut a[@];",
+        "a[@].push(b);",
+        "a[@].b = c;",
+        "x = a()[@];",
+        "x = a.b()[@];",
+        "x = a[b()][@];",
+        "match a[@] { ref mut b => c }",
+        "let ref mut b = a[@];",
+        "if let Some(b) = a[@] {}",
+    ] {
+        let made = one(&body.replace('@', "1"), "1", "2");
+        assert_eq!(made, body.replace('@', "(if on{2}else {1})"));
+    }
+}
+
 #[test]
 fn a_head_with_too_much_behind_it_is_left_out() {
     let rest = "d();".repeat(places::MAX_COPY / 4);

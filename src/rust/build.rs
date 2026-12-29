@@ -23,6 +23,7 @@ mod doc_tests;
 mod edits;
 mod errors;
 mod folder;
+mod lints;
 mod names;
 mod proof;
 mod rounds;
@@ -42,6 +43,7 @@ pub use doc_tests::{run_without_changes, shows_example, without_const};
 use errors::Fault;
 pub(crate) use folder::{BUILDS_DIR, remove_left_behind};
 pub use folder::{BuildFolder, BuildFolders};
+use lints::Warning;
 use names::ConstNames;
 use rounds::{Known, MOST_ROUNDS, Next, Search};
 use std::collections::BTreeSet;
@@ -54,7 +56,8 @@ use wrapper::{Cargo, Holds, Round, cannot_prepare};
 
 /// Reasons in `Built::left_out`. Only this one makes a change invalid, so that it does not count in
 /// the score: with no other change in its function it does not build, and neither does the edit without
-/// a switch. All others say that it was not measured.
+/// a switch. Or only the edit does not, when a lint of the compiler refuses it. All others say that it
+/// was not measured.
 /// There are two more, of `instrument`, for what a constant uses and for a place where the switch
 /// can be what does not compile.
 pub const DOES_NOT_COMPILE: &str = "it does not compile";
@@ -69,6 +72,9 @@ pub const NO_TIME_TO_TRY: &str =
 pub const NO_SWITCH_HERE: &str = "a switch does not compile here";
 /// The same, when the time was up before that was seen, or cargo or the linker failed.
 pub const NO_EDIT_SEEN: &str = "a switch does not compile here, and it was not tried without one";
+/// There was no time left to see what the project allows, or it is code that runs during the build.
+pub const CAN_BE_REFUSED: &str =
+    "the compiler can refuse it, and it was not tried without a switch to see that";
 pub const NOT_COMPILED_HERE: &str = "not compiled here: another system or a feature that is off";
 
 const NOT_BUILT: &str =
@@ -195,8 +201,10 @@ pub async fn build(ctx: &BuildContext<'_>) -> Result<Built, BuildError> {
     let without_switch = ids(&written.left_out);
     let mut search = new_search(&input, &written).await?;
     let mut first_end = None;
+    let mut has_own_levels = false;
     let mut round = loop {
         put(ctx, &written.source)?;
+        (cargo.use_levels_of_project(has_own_levels)).map_err(cannot_prepare)?;
         let round_began = Instant::now();
         let round = cargo.build().await?;
         let first_end = *first_end.get_or_insert_with(Instant::now);
@@ -208,12 +216,20 @@ pub async fn build(ctx: &BuildContext<'_>) -> Result<Built, BuildError> {
             (search.rounds() > 0).then(|| round_began.elapsed()),
         );
         let faults = (!round.is_built).then(|| faults(&cargo, &round));
+        if round.is_built {
+            search.doubt(doubted(&cargo, &round, &written));
+        }
         if round.is_built && cargo.runs_file(&round.artifacts) {
             search.make_no_edits();
         }
-        match search.after(faults.as_ref(), &written, has_time) {
+        let next = search.after(faults.as_ref(), &written, has_time);
+        has_own_levels = next == Next::Lint;
+        match next {
             Next::Build => written = write(ctx, &input, &search.without()).await?,
-            Next::Edit => written = edit(ctx, &input, search.edits()).await?,
+            Next::Edit => written = edit(ctx, &input, search.edits(), false).await?,
+            Next::Lint => {
+                written = edit(ctx, &input, search.refusals().next(), true).await?;
+            }
             Next::Done => break round,
             Next::Unexplained => {
                 let text = text_of(&faults.unwrap_or_default(), &round);
@@ -357,10 +373,11 @@ async fn edit(
     ctx: &BuildContext<'_>,
     input: &Arc<(String, Found)>,
     changes: BTreeSet<u32>,
+    all: bool,
 ) -> Result<Instrumented, BuildError> {
     let input = Arc::clone(input);
     let (token, edition) = (ctx.token, ctx.workspace.edition);
-    let editing = move || edits::make(&input.0, &input.1, &changes, token, edition);
+    let editing = move || edits::make(&input.0, &input.1, &changes, all, token, edition);
     let made = tokio::task::spawn_blocking(editing).await;
     made.map_err(|error| cannot_prepare(io::Error::other(error)))
 }
@@ -376,6 +393,13 @@ fn compiled(cargo: &Cargo<'_>, round: &Round, written: &Instrumented) -> BTreeSe
     let is_file = cargo.is_audited_file();
     let said = round.said.iter();
     said.filter_map(|said| said.compiled_switch(&is_file, &written.pieces))
+        .collect()
+}
+
+fn doubted(cargo: &Cargo<'_>, round: &Round, written: &Instrumented) -> BTreeSet<Warning> {
+    let is_file = cargo.is_audited_file();
+    let said = round.said.iter();
+    said.filter_map(|said| said.doubted(&is_file, &written.pieces))
         .collect()
 }
 
@@ -463,6 +487,15 @@ fn sort_out(
         id,
         reason: elsewhere,
     }));
+    // These have a switch too, and are compiled: only by hand the compiler does not take them.
+    let refusals = search.refusals();
+    for (ids, reason) in [
+        (refusals.refused(), DOES_NOT_COMPILE),
+        (&refusals.doubted(), CAN_BE_REFUSED),
+    ] {
+        let is_in = |id: &&u32| written.switched.contains(id) && compiled.contains(id);
+        of_build.extend(ids.iter().filter(is_in).map(|&id| LeftOut { id, reason }));
+    }
     of_build.sort_by_key(|left_out| left_out.id);
     (written, of_build)
 }

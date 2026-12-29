@@ -3,6 +3,7 @@
 //! The compiler points at one main place and often at others. Most errors have their main place in
 //! the text of one change. The rest is a guess: the switch around the place, or the function.
 
+use super::lints::{LINTS, Warning};
 use crate::rust::instrument::{Function, Instrumented, Piece};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -86,6 +87,16 @@ impl Fault {
         let mut main = self.main.iter();
         main.any(|place| new_code_at(pieces, place) == Some(id))
     }
+
+    /// As `has_main_in`, or the new code of this change is in a main place.
+    pub fn has_main_near(&self, id: u32, pieces: &[Piece]) -> bool {
+        let mut own = pieces.iter().filter(|it| it.id == id && it.is_new_code);
+        let is_in = |piece: &Piece| {
+            let mut main = self.main.iter();
+            main.any(|&(start, end)| start <= piece.at.start && piece.at.end <= end)
+        };
+        self.has_main_in(id, pieces) || own.any(is_in)
+    }
 }
 
 impl Diagnostic {
@@ -131,6 +142,22 @@ impl Diagnostic {
             }
         }
         places
+    }
+
+    /// The change in whose new code there is something that the compiler can refuse, see `lints`.
+    pub fn doubted(
+        &self,
+        is_changed_file: &dyn Fn(&str) -> bool,
+        pieces: &[Piece],
+    ) -> Option<Warning> {
+        let code = self.code.as_ref()?;
+        let lint = LINTS.into_iter().find(|lint| code.code == *lint)?;
+        let mut places = vec![];
+        for place in self.spans.iter().filter(|place| place.is_primary) {
+            place.add_to(&mut places, is_changed_file);
+        }
+        let id = places.iter().find_map(|place| new_code_at(pieces, place))?;
+        Some((id, lint))
     }
 
     /// The change whose switch this names.

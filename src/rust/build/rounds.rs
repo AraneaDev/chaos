@@ -10,6 +10,7 @@
 
 use super::edits::{Edits, is_of_new_code};
 use super::errors::{Blame, Fault, blame, function_of, holds};
+use super::lints::{Refusals, Warning};
 use super::names::{ConstNames, Needed};
 use super::proof::proven;
 use super::{
@@ -31,6 +32,8 @@ pub(super) enum Next {
     Build,
     /// The source without a switch, with what `edits` gives.
     Edit,
+    /// The same with what `doubted` gives, and with the lints of the project.
+    Lint,
     /// The last build is the one to use.
     Done,
     /// It also fails without any change.
@@ -56,6 +59,8 @@ enum Stage {
     Trying,
     /// Edits are made without a switch.
     Editing,
+    /// The same, for what the compiler has warned about.
+    Linting,
     /// The last build, of all that was found good.
     Closing,
     /// That did not build, so it is the one of before that did.
@@ -99,6 +104,7 @@ pub(super) struct Search {
     is_late: bool,
     reasons: BTreeMap<u32, &'static str>,
     edits: Edits,
+    refusals: Refusals,
     /// What the last build that worked was without.
     worked: Option<Without>,
 }
@@ -185,6 +191,7 @@ impl Search {
             is_late: false,
             reasons: BTreeMap::new(),
             edits: Edits::default(),
+            refusals: Refusals::default(),
             worked: None,
         }
     }
@@ -201,6 +208,18 @@ impl Search {
     pub fn make_no_edits(&mut self) {
         self.known.replaceable.clear();
         self.edits.clear();
+        self.refusals.stop();
+    }
+
+    /// Notes the changes that a build has warned about, before `after`.
+    pub fn doubt(&mut self, warnings: BTreeSet<Warning>) {
+        if ![Stage::Editing, Stage::Linting].contains(&self.stage) {
+            self.refusals.doubt(warnings);
+        }
+    }
+
+    pub fn refusals(&self) -> &Refusals {
+        &self.refusals
     }
 
     /// `None` for one that `instrument` has a reason for, or that can stay.
@@ -255,7 +274,7 @@ impl Search {
         self.rounds += 1;
         self.is_late |= !has_time;
         let built = self.without();
-        let has_edited = self.stage == Stage::Editing;
+        let has_edited = [Stage::Editing, Stage::Linting].contains(&self.stage);
         if faults.is_none() && !has_edited {
             self.worked = Some(built.clone());
         }
@@ -275,6 +294,7 @@ impl Search {
                 let failed = self.edits.after(faults, written).into_iter();
                 (self.reasons).extend(failed.map(|id| (id, DOES_NOT_COMPILE)));
             }
+            (Stage::Linting, _) => self.refusals.after(faults, written),
             (Stage::Closing, Some(_)) => {
                 self.stage = Stage::GoingBack;
                 let not_tried = self.not_tried();
@@ -294,6 +314,10 @@ impl Search {
             if !self.edits().is_empty() {
                 self.stage = Stage::Editing;
                 return Next::Edit;
+            }
+            if !self.refusals.next().is_empty() {
+                self.stage = Stage::Linting;
+                return Next::Lint;
             }
         }
         self.close();
@@ -738,7 +762,7 @@ mod tests {
             assert!(search.rounds() <= most);
             match next {
                 Next::Build => {}
-                Next::Edit => panic!("no change is known to be replaceable"),
+                Next::Edit | Next::Lint => panic!("no change is known to be replaceable"),
                 Next::Unexplained => panic!("unexplained"),
                 Next::Done => {
                     // What is used is what was built last, and all else has a reason.
@@ -885,6 +909,44 @@ mod tests {
             };
             assert_eq!(search.reason(1), Some(expected));
         }
+    }
+
+    /// Change 2 is refused by a lint, and change 3 is allowed.
+    #[test]
+    fn what_the_compiler_warned_about_is_made_as_an_edit() {
+        let functions = [vec![1, 2, 3]];
+        let all = written(&functions, &Without::default());
+        let lint = Fault {
+            code: "overflowing_literals".to_string(),
+            ..error(0, Some(2))
+        };
+        let warnings = [(2, "overflowing_literals"), (3, "overflowing_literals")];
+        for has_time in [true, false] {
+            let mut search = Search::new(&all, Known::default(), MOST_ROUNDS);
+            search.doubt(warnings.into());
+            let next = search.after(None, &all, has_time);
+            if !has_time {
+                assert_eq!(next, Next::Done);
+                assert_eq!(search.refusals().doubted(), [2, 3].into());
+                continue;
+            }
+            assert_eq!(next, Next::Lint);
+            assert_eq!(search.refusals().next(), [2, 3].into());
+            let faults = [lint.clone()].into();
+            assert_eq!(search.after(Some(&faults), &all, true), Next::Build);
+            // The switches of all are good, so the last build is the first one again.
+            assert_eq!(search.without().mutants, [].into());
+            search.doubt(warnings.into());
+            assert_eq!(search.after(None, &all, true), Next::Done);
+            assert_eq!(*search.refusals().refused(), [2].into());
+            assert_eq!(search.refusals().doubted(), [].into());
+        }
+        // What runs during the build is never edited.
+        let mut search = Search::new(&all, Known::default(), MOST_ROUNDS);
+        search.make_no_edits();
+        search.doubt([warnings[0]].into());
+        assert_eq!(search.after(None, &all, true), Next::Done);
+        assert_eq!(search.refusals().doubted(), [2].into());
     }
 
     #[test]

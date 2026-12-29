@@ -66,7 +66,8 @@ fn compiles_by_hand(opened: &Opened, id: u32) -> bool {
     let edited = format!("{}{code}{}", &source[..m.span.start], &source[end..]);
     std::fs::write(&file, &edited).unwrap();
     let mut rustc = Command::new("rustc");
-    rustc.args(["--edition=2021", "--crate-type=lib", "--emit=metadata"]);
+    // With only the metadata it does not tell of a division by zero.
+    rustc.args(["--edition=2021", "--crate-type=lib", "--emit=obj"]);
     let ran = rustc
         .arg("--out-dir")
         .arg(folder.path())
@@ -711,6 +712,93 @@ pub fn three(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[test]
 fn m() { assert_eq!(m::three!(), 3); }";
     is_not_edited(&files, more).await;
+}
+
+/// The compiler refuses these by hand, and only says so of a build where nothing hides it.
+#[tokio::test]
+async fn what_the_compiler_only_refuses_by_a_lint() {
+    let source = "pub fn is_top(b: u8) -> bool { b == 255 }
+pub fn is_last(b: u32) -> bool { b == 4294967295 }
+pub fn second(v: [i32; 2]) -> i32 { v[1] }
+pub fn of_list(v: &[i32]) -> i32 { v[1] }
+pub fn whole(a: i32) -> i32 { a / 1 }
+pub fn high(a: u32) -> u32 { a << 31 }
+pub fn same(a: i32) -> i32 { a + 0 }
+#[test]
+fn t() {
+    assert!(is_top(255) && is_last(u32::MAX) && second([1, 2]) == 2 && of_list(&[1, 2]) == 2);
+    assert_eq!((whole(3), high(1), same(2)), (3, 1 << 31, 2));
+}
+";
+    let out = built_with(source, &[]).await;
+    let refused = [
+        ("255", "256"),
+        ("4294967295", "4294967296"),
+        ("1", "0"),
+        ("31", "32"),
+        ("a + 0", "(a) / (0)"),
+        ("a + 0", "(a) % (0)"),
+    ];
+    for (original, new) in refused {
+        let all = out.opened.found.mutants.iter();
+        let line = |id: u32| all.clone().find(|m| m.id == id).unwrap().line;
+        let ids = all
+            .clone()
+            .filter(|m| m.original == original && m.replacement == new);
+        let reasons = ids.map(|m| (line(m.id), out.reasons.get(&m.id).copied()));
+        for (line, reason) in reasons {
+            // `v[0]` is fine in both, and so is `v[2]` in a list.
+            let expected = (![3, 4].contains(&line)).then_some(DOES_NOT_COMPILE);
+            assert_eq!(reason, expected, "{line}: {original} to {new}");
+        }
+    }
+    let seconds = out
+        .opened
+        .found
+        .mutants
+        .iter()
+        .filter(|m| m.original == "1" && m.replacement == "2");
+    let seconds: Vec<_> = seconds
+        .map(|m| (m.line, out.reasons.get(&m.id).copied()))
+        .collect();
+    assert_eq!(seconds, [(3, Some(DOES_NOT_COMPILE)), (4, None), (5, None)]);
+    assert_eq!(out.reasons.len(), 7);
+    // All of them, two edits of the same place after each other, and all again.
+    assert!(out.rounds <= 4, "{}", out.rounds);
+}
+
+/// Who allows the lint can build the edit.
+#[tokio::test]
+async fn a_lint_that_the_project_allows_refuses_nothing() {
+    let source = "#![deny(warnings)]
+#[allow(overflowing_literals)]
+pub fn is_top(b: u8) -> bool { b == 255 }
+pub fn second(v: [i32; 2]) -> i32 { v[1] }
+#[test]
+fn t() { assert!(is_top(255) && second([1, 2]) == 2); }
+";
+    let changes = [("255", "256"), ("1", "2")];
+    let lints = "[lints.rust]\nunconditional_panic = \"warn\"\n";
+    for (more, count) in [("", 1), (lints, 0)] {
+        let toml = manifest("own", more);
+        let source = source.replace(
+            "#![deny(warnings)]",
+            if count == 1 { "#![deny(warnings)]" } else { "" },
+        );
+        let repo = Repo::new(&[("Cargo.toml", &toml), ("src/lib.rs", &source)]);
+        let mut opened = repo.open("src/lib.rs", &Settings::default());
+        opened = opened.only(&changes);
+        let folder = repo.folder();
+        let built = opened.build_in(&folder).await.unwrap();
+        let out = left_out(&built);
+        assert_eq!(out.len(), count, "{out:?}");
+        assert!(
+            out.iter()
+                .all(|(id, reason)| { *id == opened.id("1", "2") && *reason == DOES_NOT_COMPILE })
+        );
+        let ran = run(&opened, &built.programs[0], 0).await;
+        assert!(ran.passed, "{}", ran.output);
+    }
 }
 
 /// Each number of such a table has a switch around all of the table.

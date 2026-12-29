@@ -152,3 +152,11 @@ impl T for S {}
 thread_local! { static A: Cell<u32> = Cell::new(HOOK(2) + 1); static B: Cell<u32> = const { Cell::new(3) }; }
 thread_local!(static C: LazyLock<u32> = LazyLock::new(|| { 2 * 3 }));
 fn main() { println!("{:?} {} {}", *PRIMES, HOOK(4), F(4) || F(7)); println!("{} {} [{}]", S::G(1), S::G(3), S::H(" a ")); A.set(A.get() + B.get()); println!("{} {}", A.get(), C.with(|c| **c)); }
+//= numbers that the compiler looks at
+use std::sync::Mutex;
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct P { x: i32 }
+struct S { v: [i32; 2], w: Vec<String> }
+impl S { fn f(&mut self) -> i32 { self.v[1] = self.v[0] + self.v[1]; self.w[1].push('a'); self.v[1] += 2; self.v[1] / 1 + self.v[1] % 3 } }
+fn g(p: &[P; 2], q: &mut [i32]) -> i32 { let P { x } = p[1]; q[0] = q[1]; let r = &mut q[1]; *r += 1; x << 7 }
+fn main() { let mut s = S { v: [1, 2], w: vec!["b".to_string(), "c".to_string()] }; println!("{} {:?} {}", s.f(), s.v, s.w[1]); println!("{}", s.w[1] == "ca" && s.w[0] != s.w[1]); let mut q = [4, 5]; println!("{} {:?}", g(&[P { x: 1 }, P { x: 2 }], &mut q), q); let m = Mutex::new([7u8, 255]); let mut l = m.lock().unwrap(); l[0] = l[1]; println!("{} {:?}", l[1] == 255, l[0]); let mut a = 6u32; a /= 1; a <<= 3; println!("{} {:?}", a, [P { x: 3 }; 2][1]); let n = [[1, 2], [3, 4]]; println!("{} {}", n[1][0], n[0][1]); }

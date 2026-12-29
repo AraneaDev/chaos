@@ -373,7 +373,11 @@ impl Writer<'_> {
                     Around::TooLong => return Err(TOO_LONG_BEHIND),
                     Around::Copy => return Err(WORKS_ON_COPY),
                 };
-                let code = if around == m.span {
+                let code = if let Some(indexed) = self.places.indexed(m.span)
+                    && around == m.span
+                {
+                    self.shown_to_the_compiler(m, &on, indexed)
+                } else if around == m.span {
                     m.code().to_string()
                 } else {
                     self.with(around, m.span, &format!("({})", m.code()))
@@ -403,6 +407,14 @@ impl Writer<'_> {
             _ => return Err(NOT_FOUND),
         };
         Ok(Plan::Edits(edits))
+    }
+
+    /// The new index, and the same index in code that never runs. The compiler refuses `a[2]` when
+    /// there are only two, and does not see that through a switch. A `match` moves nothing.
+    fn shown_to_the_compiler(&self, m: &Mutant, on: &str, indexed: Span) -> String {
+        let of = splice(self.source, &self.parsed.tokens, indexed, &[]);
+        let code = m.code();
+        format!("{{ if !{on} {{ match {of}[({code})] {{ _ => () }} }} {code} }}")
     }
 
     /// The whole `assert!` once more, since it shows its code when it fails.

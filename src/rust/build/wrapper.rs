@@ -2,6 +2,7 @@
 //! how it starts the test programs.
 
 use super::errors::Diagnostic;
+use super::lints::LINTS;
 use super::{BuildContext, BuildError};
 use crate::limits::{Slot, worker_count};
 use crate::process::{Started, private_folder};
@@ -170,9 +171,14 @@ impl<'a> Cargo<'a> {
             env: vec![],
             after: vec![],
         };
-        cargo.write_script("wrapper.sh", &wrapper(ctx.helper))?;
+        cargo.use_levels_of_project(false)?;
         cargo.write_script("runner.sh", &recorder(&cargo.recorded()))?;
         Ok(cargo)
+    }
+
+    /// Whether the next builds take the levels of lints that the project sets, see `lints`.
+    pub fn use_levels_of_project(&self, is_so: bool) -> io::Result<()> {
+        self.write_script("wrapper.sh", &wrapper(self.ctx.helper, is_so))
     }
 
     pub(super) fn write_script(&self, name: &str, text: &[u8]) -> io::Result<()> {
@@ -633,12 +639,18 @@ impl Round {
 // What cargo is given.
 
 /// `rustc` for the packages of the workspace. The path of the real one is the first argument.
-fn wrapper(helper: &Path) -> Vec<u8> {
+fn wrapper(helper: &Path, has_own_levels: bool) -> Vec<u8> {
     let mut text = b"#!/bin/sh\nexec \"$@\"".to_vec();
     text.extend(with_helper(helper));
     // The project can forbid warnings. The switches ask something deprecated, so the compiler names
     // each one that it has compiled.
-    text.extend(b" --cap-lints warn -A warnings --force-warn deprecated\n");
+    if !has_own_levels {
+        text.extend(b" --cap-lints warn");
+        for lint in LINTS {
+            text.extend(format!(" --force-warn {lint}").as_bytes());
+        }
+    }
+    text.extend(b" -A warnings --force-warn deprecated\n");
     text
 }
 
@@ -1035,7 +1047,7 @@ mod tests {
 
     #[test]
     fn the_scripts_take_any_path() {
-        let text = wrapper(Path::new("/a b/it's/libchaos_rt.rlib"));
+        let text = wrapper(Path::new("/a b/it's/libchaos_rt.rlib"), false);
         let text = String::from_utf8(text).unwrap();
         assert!(
             text.contains("--extern chaos_rt='/a b/it'\\''s/libchaos_rt.rlib' -L"),

@@ -101,6 +101,7 @@ fn what_the_build_says_is_used_again_unless_the_time_was_up() {
             "in code that would be there too many times, once for each change in it",
             true,
         ),
+        (reasons::CAN_BE_REFUSED, false),
         (reasons::NO_TIME_TO_TRY, false),
         (reasons::NO_EDIT_SEEN, false),
         (crate::schedule::reason::LOST_PROCESS, false),

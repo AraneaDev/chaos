@@ -33,7 +33,7 @@ line = 16
 mutator = "arithmetic"
 replacement = "(sum) % (0)"
 outcome = "not_measured"
-reason = "the tests start a process in which Chaos cannot switch mutants on"
+reason = "the compiler can refuse it, and it was not tried without a switch to see that"
 
 [[mutant]]
 file = "src/lib.rs"
@@ -57,7 +57,7 @@ line = 16
 mutator = "arithmetic"
 replacement = "(sum) / (0)"
 outcome = "not_measured"
-reason = "the tests start a process in which Chaos cannot switch mutants on"
+reason = "the compiler can refuse it, and it was not tried without a switch to see that"
 
 [[mutant]]
 file = "src/lib.rs"

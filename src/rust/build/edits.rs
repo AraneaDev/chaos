@@ -54,11 +54,13 @@ pub(super) fn replaceable(mutants: &[Mutant]) -> BTreeSet<u32> {
     replaced.map(|m| m.id).collect()
 }
 
-/// The source with the edits of these changes, one in each function. `switched` says which are in.
+/// The source with the edits of these changes, one in each function or `all` that are not in each
+/// other's place. `switched` says which are in.
 pub(super) fn make(
     source: &str,
     found: &Found,
     ids: &BTreeSet<u32>,
+    all: bool,
     token: u32,
     edition: Edition,
 ) -> Instrumented {
@@ -80,7 +82,7 @@ pub(super) fn make(
     for m in found.mutants.iter().filter(|m| ids.contains(&m.id)) {
         let is_free = (chosen.iter()).all(|other| {
             let is_apart = other.span.end <= m.span.start || m.span.end <= other.span.start;
-            is_apart && (index_of(m).is_none() || index_of(other) != index_of(m))
+            is_apart && (all || index_of(m).is_none() || index_of(other) != index_of(m))
         });
         if is_free {
             chosen.push(m);
@@ -253,7 +255,7 @@ const fn last(c: u8) -> u8 { c * 7 }";
         };
         let (inner, outer, last) = (all("b - 5"), all("inner(a) + 6"), all("c * 7"));
         let ids = [&inner[..], &outer, &last].concat().into_iter().collect();
-        let made = make(source, &found, &ids, 1, Edition::E2021);
+        let made = make(source, &found, &ids, false, 1, Edition::E2021);
         let mut expected = vec![inner[0], outer[0], last[0]];
         expected.sort_unstable();
         let mut switched = made.switched.clone();
@@ -302,7 +304,7 @@ const fn last(c: u8) -> u8 { c * 7 }";
             );
         }
         // Alone it is the reason of every error.
-        let alone = make(source, &found, &[last[0]].into(), 1, Edition::E2021);
+        let alone = make(source, &found, &[last[0]].into(), false, 1, Edition::E2021);
         assert_eq!(
             after(&alone, "E0277", "(a: u8)"),
             ([last[0]].into(), rest(last[0]))
@@ -317,7 +319,7 @@ const fn last(c: u8) -> u8 { c * 7 }";
         assert_eq!(edits.next(&BTreeSet::new()), BTreeSet::new());
         // A body with an edit of its own in it has to wait for that one.
         let bodies = replaceable(&found.mutants);
-        let made = make(source, &found, &bodies, 1, Edition::E2021);
+        let made = make(source, &found, &bodies, false, 1, Edition::E2021);
         let mut spans: Vec<_> = (found.mutants.iter())
             .filter(|m| made.switched.contains(&m.id))
             .map(|m| (m.span.start, m.span.end))
