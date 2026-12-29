@@ -29,10 +29,11 @@ its Node, PHPUnit and its PHP, or cargo and its Rust. Do what its answer says to
 change, then ask the user to restart the server: the machine is checked once, when the server
 starts.
 
-A first audit of a Rust file starts with a build of the project with all changes in it, so it can
-take minutes before the first test runs. That is no hang: wait for the answer, and raise
-`timeLimit` when the build takes too long. Chaos downloads nothing, so when a crate is missing, ask
-the user to run `cargo fetch` in the project.
+Every audit and every `verify` of a Rust file starts with a build of the project and all of its
+dependencies, so it can take minutes before the first test runs. That is no hang: wait for the
+answer, and raise `timeLimit` when the build takes too long. Only an audit that can reuse all of its
+results builds nothing. Chaos downloads nothing, so when a crate is missing, ask the user to run
+`cargo fetch` in the project.
 
 ## The loop
 
@@ -51,7 +52,8 @@ the user to run `cargo fetch` in the project.
    behaviour that the change breaks: the boundary, the branch, the returned value. A test that
    only runs the code catches nothing.
 5. **Verify.** Call `verify` with the `runId`. It tests only what survived or was not reached in
-   that run, so it is faster than a new audit. Repeat steps 4 and 5 until `still_missed` holds
+   that run, so it is faster than a new audit. For Rust it builds the project again, so write the
+   tests for several survivors before you call it. Repeat steps 4 and 5 until `still_missed` holds
    only what no test should catch.
 6. **Ignore with a reason** what no test can or should notice. Call `ignore` with the `runId`,
    the numbers in `mutants`, and one line in `reason` that says why. See "When to ignore".
@@ -77,8 +79,9 @@ the user to run `cargo fetch` in the project.
 - **`not_reached`**, with **`not_reached_mutants`**: no test runs that code at all. Write a test
   that calls it. If the code is dead, tell the user rather than deleting it on your own.
 - **`not_scored`**: not measured, not run, or could not be switched, each with its reason. These
-  say nothing about the tests. In Rust that includes a change that does not compile. Read the reason; if it points at the setup (a missing package, a
-  test that fails without any change), tell the user.
+  say nothing about the tests. In Rust that includes a change that does not compile. Read the
+  reason; if it points at the setup (a missing package, a test that fails without any change), tell
+  the user.
 - **`notes`**: what you should know about the project and its tests, such as tests that fail
   without any change, or which config of a workspace was used. Read every note. A note can mean
   the score is not what it seems.

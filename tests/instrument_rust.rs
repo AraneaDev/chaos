@@ -5,6 +5,8 @@
 //! hours, so all of them are modules of one program, each in a file of its own. What does not
 //! compile is taken out by the file that the error is in.
 
+#[path = "common/rust_toolchain.rs"]
+mod asked;
 mod common;
 
 use chaos::find::{FindOptions, Found};
@@ -119,6 +121,9 @@ fn by_hand(source: &str, m: &Mutant, edition: Edition) -> String {
 
 /// The rustc of these tests, without the rustup in front of it.
 fn toolchain() -> Toolchain {
+    if let Some(toolchain) = asked::asked_toolchain() {
+        return toolchain;
+    }
     let output = Command::new("rustc")
         .args(["--print", "sysroot"])
         .output()

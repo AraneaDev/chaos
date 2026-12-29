@@ -1,5 +1,8 @@
 //! Rust projects that are built with all changes in them, and their programs.
 
+#[path = "rust_toolchain.rs"]
+mod toolchain;
+
 use chaos::config::{Settings, UserSettings};
 use chaos::find::{FindOptions, Found};
 use chaos::host::HostCheck;
@@ -19,6 +22,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
+use toolchain::asked_toolchain;
 
 pub const GB: u64 = 1024 * 1024 * 1024;
 
@@ -71,7 +75,10 @@ impl Repo {
         };
         let location = locate(&self.base.join("repo").join(file), &user)?;
         let project = open_project(location, settings, &user)?;
-        let workspace = find_workspace(&project, settings)?;
+        let mut workspace = find_workspace(&project, settings)?;
+        if let Some(toolchain) = asked_toolchain() {
+            workspace.toolchain = toolchain;
+        }
         let sandbox = Sandbox::create_in(&project, &[], &self.base.join("k")).unwrap();
         let source = fs::read_to_string(&project.file).unwrap();
         Ok(Opened {

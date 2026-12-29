@@ -7,6 +7,8 @@
 //! A sample that has no `Cargo.toml` gets the usual one.
 
 mod common;
+#[path = "common/rust_toolchain.rs"]
+mod toolchain;
 
 use chaos::config::{UserSettings, load_settings};
 use chaos::find::FindOptions;
@@ -14,7 +16,7 @@ use chaos::host::HostCheck;
 use chaos::limits::Machine;
 use chaos::project::{locate, open_project};
 use chaos::rust::build::BuildFolder;
-use chaos::rust::cargo::{Toolchain, find_workspace};
+use chaos::rust::cargo::find_workspace;
 use chaos::rust::find::find_mutants;
 use chaos::rust::schedule::{Context, test_mutants};
 use chaos::sandbox::Sandbox;
@@ -23,10 +25,10 @@ use common::sample::{Copy, copy_folder};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use toolchain::asked_toolchain;
 
 const MANIFEST: &str = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
 
@@ -51,37 +53,6 @@ fn copy_of(name: &str) -> Copy {
 /// The rows of `file` in one of the lists of the sample.
 fn expected_in(name: &str, list: &str, file: &str) -> Rows {
     Rows::from_file(&sample(name).join(list)).of_file(file)
-}
-
-fn output_of(program: &Path, args: &[&str]) -> String {
-    let output = Command::new(program).args(args).output().unwrap();
-    assert!(output.status.success(), "{program:?} {args:?}: {output:?}");
-    String::from_utf8(output.stdout).unwrap().trim().to_string()
-}
-
-/// The toolchain of `CHAOS_TEST_RUST`, such as `1.94.1`.
-fn asked_toolchain() -> Option<Toolchain> {
-    let name = std::env::var("CHAOS_TEST_RUST").ok()?;
-    let rustup = Path::new("rustup");
-    let which = |tool: &str| output_of(rustup, &["which", "--toolchain", &name, tool]);
-    let rustc = PathBuf::from(which("rustc"));
-    let verbose = output_of(&rustc, &["-vV"]);
-    let line = |start: &str| {
-        let found = verbose.lines().find_map(|line| line.strip_prefix(start));
-        found.unwrap().to_string()
-    };
-    let numbers: Vec<u32> = line("release: ")
-        .split(['.', '-'])
-        .map_while(|part| part.parse().ok())
-        .collect();
-    Some(Toolchain {
-        cargo: which("cargo").into(),
-        version: (numbers[0], numbers[1], numbers[2]),
-        host: line("host: "),
-        name: Some(name),
-        rustc,
-        verbose,
-    })
 }
 
 /// What an audit gave.

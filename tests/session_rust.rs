@@ -3,6 +3,9 @@
 //! The programs are built once for all tests, with the arguments that the wrapper of the build
 //! gives to rustc. Their source is in `tests/fixtures/rust/session`.
 
+#[path = "common/rust_toolchain.rs"]
+mod asked;
+
 use chaos::process::Signal;
 use chaos::rust::cargo::{Program, TargetKind, Toolchain};
 use chaos::rust::helper;
@@ -32,6 +35,9 @@ const MB: u64 = 1024 * 1024;
 const LONG: Duration = Duration::from_secs(60);
 
 fn toolchain() -> Toolchain {
+    if let Some(toolchain) = asked::asked_toolchain() {
+        return toolchain;
+    }
     let output = Command::new("rustc").args(["--print", "sysroot"]).output();
     let sysroot = String::from_utf8(output.unwrap().stdout).unwrap();
     let programs = Path::new(sysroot.trim()).join("bin");

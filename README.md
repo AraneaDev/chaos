@@ -31,7 +31,7 @@ The installer never asks for root. It downloads the binary for your machine with
 
 With `curl | sh`, options go after `sh -s --`, as in `sh -s -- --dir ~/bin`.
 
-Chaos supports Linux and macOS, Python 3.11 to 3.15 with pytest 9, TypeScript and JavaScript with vitest 4 or 5 or jest 30 on Node 22 or newer, PHP 8.3 to 8.6 with PHPUnit 12 or 13, and, on Linux, Rust 1.94 or newer with `cargo test`. Other versions are refused with a message. There are binaries for Linux on x86-64 and ARM and for macOS on Apple and Intel chips; on any other machine, build from source. I have never run it on a real Mac yet, and auditing Rust there is not tried at all.
+Chaos supports Linux and macOS, Python 3.11 to 3.15 with pytest 9, TypeScript and JavaScript with vitest 4 or 5 or jest 30 on Node 22 or newer, PHP 8.3 to 8.6 with PHPUnit 12 or 13, and Rust 1.94 or newer with `cargo test`. Other versions are refused with a message. There are binaries for Linux on x86-64 and ARM and for macOS on Apple and Intel chips; on any other machine, build from source. I have never run it on a real Mac yet, so auditing Rust is only tried on Linux. On a Mac it is not refused.
 
 ### From source
 
@@ -570,7 +570,7 @@ chaos audit src/price.rs
 
 Chaos never downloads anything here. When the toolchain of the project or a crate is not on this machine, it stops and says which one. Run `rustup toolchain install` or `cargo fetch` in the project, and start again. A toolchain that `rust-toolchain.toml` names by its `path` is a program that the project chose, so it needs `allow_project_commands = true` in your own settings file. A project that sets a `rustc-workspace-wrapper` is refused, because Chaos needs that place itself. A `rustc-wrapper` such as `sccache` is not used during an audit.
 
-All changes go into one build, each behind a switch, and each run of a test turns one of them on. So an audit starts with a build, which can take minutes the first time, and after that a change costs only the time of its tests. When changes keep the project from compiling, Chaos takes them out and builds again. The build may take half of the time limit. A triage builds the dependencies once for all files of a workspace. Packages in the project itself are built again for each file, so a triage of a large workspace takes longer.
+All changes go into one build, each behind a switch, and each run of a test turns one of them on. So every audit and every `verify` with something left to test starts with a build of the project and all of its dependencies, which can take minutes. What is built belongs to that one command and is removed at its end, and the build needs at least 1 GB of free disk space. After the build a change costs only the time of its tests. An audit that can reuse all of its results builds nothing. When changes keep the project from compiling, Chaos takes them out and builds again. The build may take half of the time limit. Only a triage shares something between files: it builds the dependencies once for all files of a workspace. Packages in the project itself are built again for each file, so a triage of a large workspace takes longer.
 
 The kinds of change have the same names as for the other languages:
 
@@ -580,14 +580,14 @@ The kinds of change have the same names as for the other languages:
 | `assignment` | The same for `+=` and the like. A statement that is only an assignment goes away. |
 | `boundary`, `equality` | Each of `<`, `<=`, `>` and `>=` into the other three and into `==`. `==` into `!=` and back. |
 | `logic` | `&&` and `\|\|` into each other, one operator of a chain at a time and all of them at once, and `!a` into `a`. Methods into their counterpart: `any` and `all`, `min` and `max`, `min_by_key` and `max_by_key`, `is_some` and `is_none`, `is_ok` and `is_err`. `is_empty` gets a `!`. |
-| `condition` | Every test, guard, comparison and `&&` or `\|\|` into `true` and `false`. The test of a loop never becomes `true`. A test with a `let` in it becomes `false` only. A `!` goes in front of a test, of each side of a row of `&&` or `\|\|` and of all sides at once, but not where another change does the same. |
+| `condition` | Every test, guard, comparison and `&&` or `\|\|` into `true` and `false`. The test of a loop never becomes `true`. A test with a `let` in it becomes `false` only, a guard with a `let` is skipped, and so is an `&&` with a `let` in its row. A `!` goes in front of a test, of each side of a row of `&&` or `\|\|` and of all sides at once, but not where another change does the same. |
 | `boolean`, `number` | `true` into `false` and back. A number one up and one down, but a `0` without a minus only into `1`. It keeps its base and its type, so `0xff` becomes `0x100`, and `255u8` gets no `256`. |
 | `sign` | `-a` into `a`. |
 | `return` | A value that a function gives back into another one of its type, at each place where it gives one back. |
-| `block` | The whole body of a function into each value that fits its type: `0`, `1` and `-1`, `true` and `false`, an empty and a filled text, a list without and with an item, `None`, and `Some(..)` and `Ok(..)` with each value of what is in them. A type that Chaos does not know gets `Default::default()`. One for which nothing can be made up, such as `impl Display`, is skipped. At most 64 values for each type. |
+| `block` | The body of a function that gives nothing back becomes empty. Any other body becomes each value that fits its type: `0`, `1` and `-1`, `true` and `false`, an empty and a filled text, a list without and with an item, `None`, and `Some(..)` and `Ok(..)` with each value of what is in them. A type that Chaos does not know gets `Default::default()`. One for which nothing can be made up, such as `impl Display`, is skipped. At most 64 values for each type. |
 | `call` | A statement that is only a call goes away, also with `?` or `.await` behind it, and so do `let _ = a();`, `write!`, `writeln!`, `panic!`, `bail!` and `ensure!`. `println!` and `assert!` stay. |
-| `loop` | A `for` goes over `[]`, a `while` never runs, and `break` and `continue` into each other. |
-| `match` | An arm never matches, when there is a `_` arm for the rest. An arm with a guard gets this from its guard, which becomes `false`. |
+| `loop` | A `for` goes over `[]`, a `while let` never runs, and `break` and `continue` into each other. That a plain `while` never runs is a `condition`, and a `loop` only when `condition` is off. |
+| `match` | An arm never matches, when there is a `_` arm for the rest. An arm with a guard gets this from its guard, which becomes `false`, unless there is a `let` in it. |
 | `collection` | `vec![a]` into `Vec::new()`. In `S { a, b, ..base }` each field goes away, so that it has the value of `base`. |
 | `unwrap` | `trim` and the like, `to_lowercase` and the like and `replace` become the text that they work on. `find` and `rfind`, `starts_with` and `ends_with`, `first` and `last`, and `trim_start` and `trim_end` into each other. The closure of `filter`, `take_while` and `skip_while` lets everything through, `skip(n)` becomes `skip(0)`, and `take(n)` takes all. |
 | `string` | A text into an empty one, and an empty one into a filled one. The text that says how `println!` and the like print never changes. Off by default, as for Python. |
@@ -600,7 +600,7 @@ What is left alone. A place where something would have changed is listed as skip
 - Patterns, as in an arm of a `match`. A guard does change.
 - The visibility of functions and methods, because a declaration cannot hold a switch. Each `pub` is skipped and counted, also `pub(crate)`.
 - The inside of an `unsafe fn`, since all of it is marked unsafe. cargo-mutants skips those too. An `unsafe` block in another function does change.
-- Macros that Chaos does not know, since only the macro says what its arguments mean. It reads `vec!`, `format!`, `println!`, `write!`, `panic!`, `assert!`, `assert_eq!`, `matches!` and their relatives, and `anyhow!`, `bail!` and `ensure!`. In a `matches!` only the guard changes. `macro_rules!` is left alone.
+- Macros that Chaos does not know, since only the macro says what its arguments mean. It reads `vec!`, `format!`, `println!`, `write!`, `panic!`, `assert!`, `assert_eq!`, `matches!` and their relatives, and `anyhow!`, `bail!` and `ensure!`. In a `matches!` only the guard changes. `todo!`, `unimplemented!` and `unreachable!` with a text in them are not read. `macro_rules!` is left alone.
 - Calls on `log` and `tracing`, and macros such as `info!` and `debug_span!`, are left alone and not counted. A macro of your own with such a name is taken for one of theirs.
 - Code behind `#[cfg(test)]` or `#[test]`, which is not counted either.
 
@@ -629,11 +629,11 @@ A file that no test has to notice is refused: `build.rs`, a benchmark, an exampl
 
 #### When a change to Rust is not measured
 
-These changes do not count for the score. The report counts them by their reason, and the JSON names those that the build left out in `not_compiled`:
+These changes do not count for the score. The report counts them by their reason, and the JSON names those that the build left out in `not_compiled`. In the JSON a change that does not compile counts under `could_not_be_switched`. The others count under `not_measured`, or under `not_run` when no test was started for them:
 
 - **It does not compile.** Chaos only says so when the same edit by hand does not compile either, for example when a type has no `Default`. The report says how many there are and gives one of them.
 - **A switch does not compile there.** The edit by hand is fine, or Chaos had no time left to find out. This is mostly the borrow checker, which looks at the old code and the new code together.
-- **It is not compiled here.** The code is for another system, or behind a feature that is off. Turn the feature on with `features`.
+- **It is not compiled here.** The code is for another system, or behind a feature that is off. Turn the feature on with `features`. When the whole file is not in the build, because no `mod` names it or for one of these reasons, Chaos refuses the audit and says so.
 - **A test needs others.** A test that only passes after another one in the same program fails when it runs alone. It then decides nothing, the report names it as unreliable, and what only that test reaches is not measured.
 - **A test does something else from run to run**, or passes on your file and not on the one with the changes in it, for example because it reads the source. The report names such a test.
 - **A test starts a program with an environment of its own.** That program does not know which change is switched on. Give it the variables of the test as well, so no `env_clear()`.
@@ -641,7 +641,7 @@ These changes do not count for the score. The report counts them by their reason
 
 #### What reuse looks at
 
-For Rust the results of an earlier audit also depend on the toolchain, the features, every config file that cargo reads, also above the project, and the runner and linker that such a file names. When one of those changes, everything is tested again. When all results can be reused, nothing is built. There is no reuse when cargo takes packages from a folder outside the project, or when `Cargo.lock` does not say which version of a dependency is used, and a note says so. A linker that is named in `rustflags`, and the one that Rust takes by itself, count by name only, so use `--fresh` after you update one.
+For Rust the results of an earlier audit also depend on the toolchain, the features, every config file that cargo reads, also above the project, and the runner and linker that such a file names. When one of those changes, everything is tested again. When all results can be reused, nothing is built. There is no reuse when a config file of cargo takes packages from a folder outside the project, or when `Cargo.lock` does not say which version of a dependency is used, and a note says so. A linker that is named in `rustflags`, and the one that Rust takes by itself, count by name only, so use `--fresh` after you update one.
 
 The copy lies in your cache folder, so cargo also reads a config file above that folder. When the project itself does not get that file, a note names it.
 
@@ -656,7 +656,7 @@ This is about cargo-mutants 27.1.0 with its default settings, as its documentati
 | Comparison | `<` becomes `<=`, `==`, `>` and `>=` | `<` becomes `==` and `>` |
 | Calculation | `+` becomes each of `-`, `*`, `/` and `%` | `+` becomes `-` and `*` |
 | Other changes | Also conditions, numbers, `true` and `false`, calls and assignments that go away, loops, each `return`, and methods such as `trim` and `any` | Values for a whole function, operators, arms and guards of a `match`, fields before a `..base` |
-| A change that does not compile | Not measured, and named | Unviable, and counted |
+| A change that does not compile | Left out of the score, and named in the JSON | Unviable, and counted |
 | Tests for one change | Those that reach it, up to the first that notices it | `cargo test` for the package |
 | Tests that do not give the same answer each time | Tried again, and the change is not measured when that does not help | One run decides |
 | Time for one change | 3 times the usual time of each test and 2 seconds | 5 times the time of all tests, and at least 20 seconds |
@@ -664,7 +664,7 @@ This is about cargo-mutants 27.1.0 with its default settings, as its documentati
 
 Two kinds of change differ in form. For `a + b % c` cargo-mutants puts the new sign in the text, which gives `a * b % c`, while Chaos keeps what the old sign worked on and makes `a * (b % c)`. And some values for a function are written in another way.
 
-I ran both tools on three files of a Rust project with 523 tests, on two cores. cargo-mutants makes 747 changes there and Chaos TODO-T12. Twenty changes took cargo-mutants 202 seconds, 11 of them for the run without a change, so about 9.5 seconds for each. Chaos took TODO-T12 seconds for each change, with its build and its first run counted in, and TODO-T12 for the three files together, where cargo-mutants took TODO-T12. Of the changes that both make, TODO-T12 got the same answer. `bench/cargo_mutants_gaps.py` lists what cargo-mutants changes in any file and Chaos does not, and `bench/compare_rust.py` makes the whole comparison for a project of yours.
+I ran both tools on three files of a Rust project with 523 tests, with 2 build jobs. cargo-mutants makes 747 changes there and Chaos TODO-T12. Twenty changes took cargo-mutants 202 seconds, 11 of them for the run without a change, so about 9.5 seconds for each. Chaos took TODO-T12 seconds for each change, with its build and its first run counted in, and TODO-T12 for the three files together, where cargo-mutants took TODO-T12. Of the changes that both make, TODO-T12 got the same answer. `bench/cargo_mutants_gaps.py` lists what cargo-mutants changes in any file and Chaos does not, and `bench/compare_rust.py` makes the whole comparison for a project of yours.
 
 ### Compared with Infection
 
@@ -793,9 +793,10 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - For PHP, an error from a `match` or an array that is written over several lines can name another line of it than in your file. A test that expects the exact line of such an error can fail on the copy, and so can a test that reads the source of the audited file. The audit then stops and names the test.
 - The config that PHPUnit 13.5 writes makes PHPUnit fail its own run when `memory_limit` in PHP is not -1, as in the official Docker images. The audit then stops with that message. Set `memory_limit` to -1, or take `warnWhenPhpIsNotConfiguredForDevelopment` out of the config.
 - For Rust, the build takes disk space for as long as a command runs: about 300 MB for a small project, and more with many dependencies. Chaos does not start a build with less than 1 GB free.
-- For Rust on macOS there is no hard memory limit for a test. The system takes the limit and does not keep it, so only the look that Chaos takes at the memory every now and then stops a change that asks for more and more.
+- For Rust on macOS there is no hard memory limit for a test. The system takes the limit and does not keep it, so a change that asks for more and more goes on until its test is out of time, or until the memory of the whole machine runs short. In that last case Chaos stops the test and counts the change as not run.
 - For Rust, each test runs in a process of its own. When the audited file has a `static` that can change, or changes the environment or the current folder, each survivor is also tried once with all tests of its programs in one process, because a test can see what another has left behind. When only another file keeps something that way, Chaos does not do that, since it can take longer than the rest of the audit. A note then names the file and how many survivors `cargo test` may still notice.
 - For Rust, what an expression makes on the way and does not give back, such as the guard of a lock, can go away a little earlier in the copy than in your code: at the end of the expression with a change in it, and not at the end of the statement. Before edition 2024, what the head of a `match` or an `if let` at the end of a function makes can go away at another moment too. A test that fails because of that is named and decides nothing.
+- For Rust, some config files of cargo work in the project and not in its copy. A `runner` with a relative path that leads out of the project does not start, and a `[source]` with such a `directory` is not found. Two config files above the project that include the same file can stop the build with cargo 1.100. Each stops the audit with a message.
 - For Rust, a script of a version manager that stands in front of a rustup older than 1.28 hides that version from Chaos. Such a rustup can then download a toolchain that is missing.
 - For TypeScript and JavaScript only the tests of the nearest package run, unless a vitest config above it lists the package as a project and runs all of its tests too. Otherwise the tests of other packages in a workspace do not run, and the report says so. Tests that run in a browser or only check types are left out too.
 - Tests that fail without any change are left out for TypeScript and JavaScript, and the report names them. A change that only they would notice survives or is not measured. For Python and PHP such a test stops the audit, and for Rust too, unless it is a doc test.
