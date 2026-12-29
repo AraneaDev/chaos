@@ -311,13 +311,14 @@ impl Search {
             if self.put_back() {
                 return Next::Build;
             }
-            if !self.edits().is_empty() {
-                self.stage = Stage::Editing;
-                return Next::Edit;
-            }
+            // First, since it is one build for all of them. The edits can take all that is left.
             if !self.refusals.next().is_empty() {
                 self.stage = Stage::Linting;
                 return Next::Lint;
+            }
+            if !self.edits().is_empty() {
+                self.stage = Stage::Editing;
+                return Next::Edit;
             }
         }
         self.close();

@@ -801,6 +801,24 @@ fn t() { assert!(is_top(255) && second([1, 2]) == 2); }
     }
 }
 
+/// Many edits have to be made one by one, for the switches in `table`. The two in `f` do not wait for
+/// those.
+#[tokio::test]
+async fn what_a_lint_refuses_is_seen_before_all_edits_are_made() {
+    let source = "pub fn table() -> &'static [u32] { &[10 / 1, 7 << 31, 255] }
+pub fn f(v: [u8; 2]) -> bool { v[1] == 255 }
+#[test]
+fn t() { assert!(f([0, 255]) && table()[0] == 10); }
+";
+    let out = built_in(&Repo::package(&[("src/lib.rs", source)]), &[]).await;
+    let of_f = (out.opened.found.mutants.iter()).filter(|m| m.line == 2);
+    let refused: Vec<_> = of_f
+        .filter(|m| ["2", "256"].contains(&&*m.replacement))
+        .map(|m| out.reasons.get(&m.id).copied())
+        .collect();
+    assert_eq!(refused, [Some(DOES_NOT_COMPILE); 2]);
+}
+
 /// Each number of such a table has a switch around all of the table.
 #[tokio::test]
 async fn a_large_table_builds() {
