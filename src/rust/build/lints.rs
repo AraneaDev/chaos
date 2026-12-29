@@ -12,7 +12,7 @@
 //! A lint does not look through a switch: in `a / (if on { 0 } else { 1 })` it sees no zero. See
 //! `Places::operands` and `Places::indexes` of `instrument` for what is done about that. What is still
 //! missed is judged like any other change: a number that comes to its place by way of a variable, and
-//! an index in something that is changed, borrowed or called.
+//! an index in something that is changed, borrowed, called or indexed again.
 
 use super::errors::Fault;
 use crate::rust::instrument::Instrumented;
