@@ -3336,6 +3336,40 @@ async fn mutant_that_times_out_while_the_waiting_process_imports_keeps_its_outco
     assert_eq!(warm.results().warm_sessions, 2);
 }
 
+/// The waiting process imports until a change has hung, so that change always runs beside it.
+/// When it runs again it does not hang, and its test catches it.
+#[tokio::test]
+async fn mutant_that_hangs_beside_the_waiting_process_is_tested_again() {
+    let mut sample = Sample::with("A = 1 + 2\n\n\ndef double(x):\n    return x * 2\n", "");
+    let hung = sample.tmp.path().join("hung");
+    sample.write(
+        "tests/test_price.py",
+        &format!(
+            "import os\nimport time\nimport waits\nimport price\n\n\
+             def test_a():\n    assert price.A == 3\n\n\
+             def test_double():\n    \
+             if price.double(5) != 10 and not os.path.exists({hung:?}):\n        \
+             open({hung:?}, 'w').close()\n        time.sleep(3600)\n    \
+             assert price.double(5) == 10\n"
+        ),
+    );
+    sample.install(
+        "waits",
+        &format!(
+            "import os\nimport sys\nimport time\n\n\
+             if sys.argv[0].endswith('chaos_warm.py'):\n    \
+             end = time.monotonic() + 60\n    \
+             while not os.path.exists({hung:?}) and time.monotonic() < end:\n        \
+             time.sleep(0.01)\n"
+        ),
+    );
+    let audit = audit_warm(&sample, WarmStart::Always).await;
+    assert!(hung.exists());
+    assert_eq!(audit.results().warm_off, None);
+    assert!(audit.results().warm_sessions > 0);
+    assert!(audit.all_are("killed"), "{:#?}", audit.words());
+}
+
 #[tokio::test]
 async fn every_mutant_is_in_the_results_once_with_and_without_a_waiting_process() {
     let sample = endless_loop_that_also_loads();

@@ -171,6 +171,7 @@ pub fn signal_of(status: &str) -> Option<Signal> {
 pub struct Options {
     /// From 0, different for sessions that run at the same time. Tests see it in
     /// `VITEST_POOL_ID` or `JEST_WORKER_ID`.
+    /// An audit leaves it 0. It stays because vitest gives tests other numbers of its own.
     pub worker: usize,
     /// The mutant that is on from before the config of the project loads, 0 for none.
     pub active_from_start: u32,
@@ -435,10 +436,10 @@ impl Session {
         Ok(list)
     }
 
-    /// The first run of the files in `list`, without the note of `FirstRun::note_unused`. `peak` gives
-    /// the most memory that the session has used since it was last called. Files that turn out not to
-    /// use the audited file do not run again, so theirs does not count for `FirstRun::peak`. It is an
-    /// error when not every file of the list has run.
+    /// The first run of the files in `list`, without the note of `FirstRun::note_unused`.
+    /// `peak` gives the most memory that the session has used since it was last called. Files
+    /// that turn out not to use the audited file do not run again, so theirs does not count for
+    /// `FirstRun::peak`. It is an error when not every file of the list has run.
     pub async fn first_run_of(
         &mut self,
         list: &TestFiles,

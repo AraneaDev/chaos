@@ -2403,8 +2403,7 @@ impl World {
         usual.close().await;
         let stop = CancellationToken::new();
         let (p, s, i) = (&self.project, &self.sandbox, &self.instrumented);
-        let none = std::collections::BTreeMap::new();
-        match Warm::start(p, s, i, (&modules, &none), stop, |_| {}).await {
+        match Warm::start(p, s, i, &modules, stop, |_| {}).await {
             Ok(WarmStart::Ready(warm)) => *warm,
             Ok(WarmStart::Unusable(why)) => panic!("unusable: {why}"),
             Ok(WarmStart::Failed(why)) => panic!("failed: {why}"),

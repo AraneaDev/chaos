@@ -13,7 +13,7 @@ use crate::python::session::{
     Job, JobEnd, LEFT_FILES, Pending, Session, SessionError, TestResult, Warm, WarmStart, unusable,
 };
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -470,8 +470,7 @@ impl<'a> Lane<'a> {
         };
         self.warm_started = true;
         let (project, sandbox, source) = (self.env.ctx.project, self.sandbox, self.source);
-        let Ok(pending) = Warm::spawn(project, sandbox, source, (&modules, &BTreeMap::new()))
-        else {
+        let Ok(pending) = Warm::spawn(project, sandbox, source, &modules) else {
             return;
         };
         // Its own token: the watch cancels it when it stops the import, and `ready` sees that.

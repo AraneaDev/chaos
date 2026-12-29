@@ -238,8 +238,8 @@ impl<'a> Lane<'a> {
 
     /// Runs the test files without a mutant, for at most `limit`. `None` for those that load
     /// the audited file, and `source` is what that file is. `list` keeps which these are, for when
-    /// this runs again. The inner error is what the runner says is wrong, and `None` in there means that it
-    /// took too long.
+    /// this runs again. The inner error is what the runner says is wrong, and `None` in there
+    /// means that it took too long.
     pub async fn first_run(
         &mut self,
         files: Option<&[PathBuf]>,

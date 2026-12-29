@@ -136,17 +136,16 @@ pub struct Pending {
 
 impl Warm {
     /// Starts the process, which imports the modules of `modules` (written by a session
-    /// with nothing active, see `Session::imported_modules`) and then waits. It leaves out
-    /// the packages of `left_out` from the start, which another one found.
+    /// with nothing active, see `Session::imported_modules`) and then waits.
     pub async fn start(
         p: &Project,
         s: &Sandbox,
         i: &Instrumented,
-        wanted: (&[u8], &BTreeMap<String, String>),
+        modules: &[u8],
         stop: CancellationToken,
         started: impl FnOnce(libc::pid_t),
     ) -> Result<WarmStart, SessionError> {
-        let pending = Warm::spawn(p, s, i, wanted)?;
+        let pending = Warm::spawn(p, s, i, modules)?;
         started(pending.pid());
         pending.ready(stop).await
     }
@@ -156,7 +155,7 @@ impl Warm {
         p: &Project,
         s: &Sandbox,
         i: &Instrumented,
-        (modules, left_out): (&[u8], &BTreeMap<String, String>),
+        modules: &[u8],
     ) -> Result<Pending, SessionError> {
         let name = format!("w-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
         prepare(p, s, i, &name)?;
@@ -173,10 +172,6 @@ impl Warm {
         command
             .args(["-m".as_ref(), "chaos_warm".as_ref(), socket.as_os_str()])
             .arg(&listing)
-            .args(
-                (!left_out.is_empty())
-                    .then(|| serde_json::json!({"left_out": left_out, "last": false}).to_string()),
-            )
             .current_dir(s.root())
             // No job, and the folder of no session: nothing here may count for one.
             .envs(environment(s, &temporary, &folder, 0));

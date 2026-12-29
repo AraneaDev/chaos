@@ -11,7 +11,8 @@
 //!
 //! - the start of a session, new or forked from a waiting process, with a mutant that works
 //!   while loading or with none: `Lane::start`;
-//! - a job without a mutant, for the first run, the check of an order, the files of `rest` and the final check of one test: `Lane::run_plain`;
+//! - a job without a mutant, for the first run, the check of an order, the files of `rest`
+//!   and the final check of one test: `Lane::run_plain`;
 //! - a job without a mutant in a forked session, for the check of the waiting process:
 //!   `warm::check`;
 //! - a job with a mutant: `Trial::record`.
@@ -27,8 +28,8 @@
 
 use crate::process::Signal;
 
-/// How many starts and jobs of one mutant are run again after a signal stopped them. A mutant that stops its process in every job would double its time
-/// otherwise.
+/// How many starts and jobs of one mutant are run again after a signal stopped them. A
+/// mutant that stops its process in every job would double its time otherwise.
 pub const MOST_RERUNS: usize = 3;
 
 /// The signals that a program that guards the memory sends, as the kernel does.

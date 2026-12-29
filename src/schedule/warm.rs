@@ -3,9 +3,11 @@
 //!
 //! The lane starts its waiting process in the background as soon as its shared session is
 //! ready, so that it has imported by the time the mutants that work while loading come.
-//! Before it forks a session with a mutant, it forks one with nothing active and runs the tests of the first run there. Unless every result is the same as in the
-//! first run, the audit goes on without a waiting process and starts each session anew, as
-//! it does without one. A waiting process is only used when the time it took to import says that it pays back in time.
+//! Before it forks a session with a mutant, it forks one with nothing active and runs the
+//! tests of the first run there. Unless every result is the same as in the first run, the
+//! audit goes on without a waiting process and starts each session anew, as it does without
+//! one. A waiting process is only used when the time it took to import says that it pays back
+//! in time.
 
 use super::Failure;
 use super::first_run::{Seen, plain_job};
@@ -153,9 +155,9 @@ fn pays(
 /// The least a check costs, whatever the times say: a fork and the messages around it.
 const MIN_CHECK: Duration = Duration::from_millis(50);
 
-/// Before the first mutant that works while loading: waits for the waiting
-/// process, decides whether it pays, and compares a session forked from it with nothing
-/// active with the first run. Leaves no session open. The plan is on or off afterwards.
+/// Before the first mutant that works while loading: waits for the waiting process, decides
+/// whether it pays, and compares a session forked from it with nothing active with the first
+/// run. Leaves no session open. The plan is on or off afterwards.
 pub async fn check(lane: &mut Lane<'_>, seen: &Seen, loading: usize) -> Result<(), Failure> {
     let plan = &lane.env().warm;
     if !plan.is_wanted() {
