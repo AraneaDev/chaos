@@ -48,11 +48,16 @@ const NOTHING_RUNS: [&str; 10] = [
     "stringify",
 ];
 
+/// Macros that show the code of their only argument when they fail.
+pub(in crate::rust) fn shows_its_code(name: &str) -> bool {
+    matches!(name, "assert" | "debug_assert" | "ensure")
+}
+
 /// What stands between the brackets of a `matches!`.
-struct Matches {
+pub(in crate::rust) struct Matches {
     value: Expr,
     pattern: Pat,
-    guard: Option<Expr>,
+    pub guard: Option<Expr>,
 }
 
 impl syn::parse::Parse for Matches {
@@ -73,6 +78,16 @@ impl syn::parse::Parse for Matches {
             guard,
         })
     }
+}
+
+/// `a; b`, as in a `vec!`.
+pub(in crate::rust) fn repeated(mac: &Macro) -> Option<[Expr; 2]> {
+    let parts = mac.parse_body_with(|input: ParseStream<'_>| {
+        let value: Expr = input.parse()?;
+        input.parse::<Token![;]>()?;
+        Ok([value, input.parse()?])
+    });
+    parts.ok()
 }
 
 impl Finder<'_> {
@@ -103,12 +118,7 @@ impl Finder<'_> {
 
     /// Of a `vec!`: `a, b` or `a; b`. All of these say whether they could read the macro.
     fn items(&mut self, mac: &Macro) -> bool {
-        let repeat = mac.parse_body_with(|input: ParseStream<'_>| {
-            let value: Expr = input.parse()?;
-            input.parse::<Token![;]>()?;
-            Ok([value, input.parse()?])
-        });
-        let Ok(repeat) = repeat else {
+        let Some(repeat) = repeated(mac) else {
             return self.values(mac, None);
         };
         // Here the length is a value like any other.
@@ -134,8 +144,7 @@ impl Finder<'_> {
         else {
             return false;
         };
-        let name = name_of(&mac.path);
-        let is_test = matches!(name.as_str(), "assert" | "debug_assert" | "ensure");
+        let is_test = shows_its_code(&name_of(&mac.path));
         for (index, value) in values.iter().enumerate() {
             // These macros look at what they get, also where `write!` writes to. Only a test is a
             // value.

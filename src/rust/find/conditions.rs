@@ -19,7 +19,7 @@ pub(super) enum Role {
 }
 
 /// Whether there is a `let` in a test. Nothing can stand around one, no brackets either.
-pub(super) fn has_let(it: &Expr) -> bool {
+pub(in crate::rust) fn has_let(it: &Expr) -> bool {
     match it {
         Expr::Let(_) => true,
         Expr::Binary(node) => {

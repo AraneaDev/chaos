@@ -2,13 +2,13 @@
 
 use crate::mutant::Span;
 use crate::rust::find::{
-    MAX_OPERATORS, gives_a_part_of_a_temporary, holds_a_closure, name_of, without_brackets,
+    MAX_OPERATORS, Matches, gives_a_part_of_a_temporary, has_let, holds_a_closure, name_of,
+    repeated, shows_its_code, without_brackets,
 };
 use crate::rust::kept::keeps_something;
 use crate::rust::parse::{place_of, span_of};
 use quote::ToTokens;
 use std::collections::{HashMap, HashSet};
-use syn::parse::ParseStream;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::*;
@@ -16,9 +16,6 @@ use syn::*;
 /// How much code can be written once more for each change in it. Without an end a table of
 /// thousands of numbers would be in the file thousands of times.
 pub(super) const MAX_COPY: usize = 10_000;
-
-/// Macros that show the code of their only argument when they fail.
-const SHOWS_CODE: [&str; 3] = ["assert", "debug_assert", "ensure"];
 
 pub(super) struct FunctionPlace {
     /// From its first word to the end of its body.
@@ -227,17 +224,6 @@ fn typed_by_cast(it: &Expr) -> Option<Span> {
     }
 }
 
-/// Whether this is a `let`, or one of the tests in a row of `&&` is.
-fn has_let(mut it: &Expr) -> bool {
-    while let Expr::Binary(node) = it {
-        if matches!(*node.right, Expr::Let(_)) {
-            return true;
-        }
-        it = &node.left;
-    }
-    matches!(it, Expr::Let(_))
-}
-
 /// What a link of a chain is on.
 fn base_of(it: &Expr) -> Option<&Expr> {
     match it {
@@ -438,7 +424,7 @@ impl Reader {
     fn read_macro(&mut self, mac: &Macro, whole: Span, is_closed: bool) {
         let list = Punctuated::<Expr, Token![,]>::parse_terminated;
         if let Ok(values) = mac.parse_body_with(list) {
-            let shows = values.len() == 1 && SHOWS_CODE.contains(&name_of(&mac.path).as_str());
+            let shows = values.len() == 1 && shows_its_code(&name_of(&mac.path));
             let is_first = shows && !self.is_shown;
             if is_first {
                 self.places.asserts.push(whole);
@@ -453,28 +439,10 @@ impl Reader {
             }
             return;
         }
-        // `a; b` of a `vec!`, and `a, pattern if b` of a `matches!`.
-        let others = mac.parse_body_with(|input: ParseStream<'_>| {
-            let value: Expr = input.parse()?;
-            if input.parse::<Option<Token![;]>>()?.is_some() {
-                return Ok([Some(value), Some(input.parse()?)]);
-            }
-            input.parse::<Token![,]>()?;
-            Pat::parse_multi_with_leading_vert(input)?;
-            let guard = match input.parse::<Option<Token![if]>>()? {
-                Some(_) => Some(input.parse()?),
-                None => None,
-            };
-            input.parse::<Option<Token![,]>>()?;
-            Ok([None, guard])
-        });
-        let is_vec = name_of(&mac.path) == "vec";
-        for value in others.into_iter().flatten().flatten() {
-            if is_vec {
-                self.visit_expr(&value);
-            } else {
-                self.value(&value);
-            }
+        if let Some(parts) = repeated(mac) {
+            parts.iter().for_each(|value| self.visit_expr(value));
+        } else if let Ok(Matches { guard, .. }) = mac.parse_body() {
+            guard.iter().for_each(|value| self.value(value));
         }
     }
 }
