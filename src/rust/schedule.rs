@@ -72,6 +72,18 @@ const USUAL_PEAK: u64 = 64 * 1024 * 1024;
 const NOT_ALL_RAN: &str =
     "there was no time to run every test, and one of the others can notice it";
 
+/// The reasons that only this module gives. Time, memory or another try can change each of them:
+/// also what is said about a constant or a name, when there was no time to look at the original file.
+#[cfg(test)]
+pub(crate) const OF_THIS_RUN: [&str; 6] = [
+    NOT_ALL_RAN,
+    doc_tests::SEES_SWITCHES,
+    doc_tests::IN_A_CONSTANT,
+    doc_tests::NOT_BUILT,
+    doc_tests::NOT_KNOWN,
+    doc_tests::ONE_NAME,
+];
+
 /// Everything that is known before the build.
 pub struct Context<'a> {
     pub project: &'a Project,

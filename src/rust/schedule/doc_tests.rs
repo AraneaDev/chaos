@@ -28,13 +28,14 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-const SEES_SWITCHES: &str =
+pub(super) const SEES_SWITCHES: &str =
     "a doc test can notice it, and does not work with the changes of Chaos in the file";
-const IN_A_CONSTANT: &str = "a doc test can use its function in a constant";
-const NOT_KNOWN: &str = "there was no time to find out whether a doc test can notice it";
-const ONE_NAME: &str =
+pub(super) const IN_A_CONSTANT: &str = "a doc test can use its function in a constant";
+pub(super) const NOT_KNOWN: &str = "there was no time to find out whether a doc test can notice it";
+pub(super) const ONE_NAME: &str =
     "a doc test can notice it that has the same name as another one, and only one of them works";
-const NOT_BUILT: &str = "the doc tests could not be built, and one of them can notice it";
+pub(super) const NOT_BUILT: &str =
+    "the doc tests could not be built, and one of them can notice it";
 
 /// What the report needs of them.
 #[derive(Debug, Default)]

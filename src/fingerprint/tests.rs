@@ -87,7 +87,8 @@ fn a_partial_run_gives_only_its_kills() {
 #[test]
 fn what_the_build_says_is_used_again_unless_the_time_was_up() {
     use crate::rust::build as reasons;
-    for (reason, is_used) in [
+    let of_this_run = crate::rust::schedule::OF_THIS_RUN.map(|reason| (reason, false));
+    let others = [
         (reasons::NOT_WITH_OTHERS, true),
         (reasons::NOT_TRIED, true),
         (reasons::NO_SWITCH_HERE, true),
@@ -100,7 +101,15 @@ fn what_the_build_says_is_used_again_unless_the_time_was_up() {
         (reasons::NO_EDIT_SEEN, false),
         (crate::schedule::reason::LOST_PROCESS, false),
         (crate::schedule::reason::TIME_UP, false),
-    ] {
+        (crate::schedule::reason::FAILED_ONCE, false),
+        (crate::schedule::reason::OTHER_CAUSE, false),
+        (crate::schedule::reason::UNRELIABLE, false),
+        (crate::schedule::reason::ALSO_UNRELIABLE, false),
+        (crate::schedule::reason::NO_MEMORY, false),
+        (crate::schedule::reason::UNFINISHED, false),
+        (crate::schedule::reason::RINGS_LEFT_OUT, false),
+    ];
+    for (reason, is_used) in others.into_iter().chain(of_this_run) {
         let result = SavedResult::NotMeasured {
             reason: reason.into(),
         };

@@ -820,7 +820,20 @@ fn another_rustdoc_counts() {
     let path = std::env::split_paths(&path);
     let path = std::iter::once(project.base().join("bin")).chain(path);
     let path = std::env::join_paths(path).unwrap();
-    nothing_is_reused_after(&project, &[("PATH", Path::new(&path))], || {
+    let count = project.base().join("count");
+    let run = real.join("bin/rustdoc");
+    script(
+        "own/bin/rustdoc",
+        &format!("echo >> {count:?}\nexec {run:?} \"$@\""),
+    );
+    let variables = [("PATH", Path::new(&path))];
+    let audit = || chaos_json_with(&project, &variables, &["audit", "src/lib.rs"]);
+    audit();
+    let asked = lines_in(&count);
+    assert!(asked > 0);
+    let second = audit();
+    assert_eq!(lines_in(&count), asked, "rustdoc has run again: {second}");
+    nothing_is_reused_after(&project, &variables, || {
         let real = real.join("bin/rustdoc");
         script(
             "own/bin/rustdoc",
