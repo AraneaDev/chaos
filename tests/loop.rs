@@ -1110,6 +1110,18 @@ fn a_triage_tells_once_what_is_about_the_project() {
     );
 }
 
+/// The output of the test has a time and the number of a thread in it.
+#[test]
+fn a_triage_tells_once_that_a_test_fails_in_a_rust_project() {
+    let project = two_files("#[test]\nfn is_seven() {\n    assert_eq!(f(2), 7);\n}\n");
+    let triage = chaos_json(&project, &["triage", "src"]);
+    let failed = triage["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{triage}");
+    assert_eq!(failed[0]["files"], json!(["src/a.rs", "src/b.rs"]));
+    let reason = failed[0]["reason"].as_str().unwrap();
+    assert_eq!(reason.matches("panicked at").count(), 1, "{reason}");
+}
+
 #[test]
 fn a_stopped_triage_of_rust_files_leaves_nothing() {
     let project = Project::priced_rust();

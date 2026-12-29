@@ -245,6 +245,25 @@ fn what_earlier_runs_have_said_is_told_once() {
     assert_eq!(told, expected);
 }
 
+#[test]
+fn the_same_tests_that_fail_are_one_reason_in_a_package() {
+    let fails = |thread: u32| {
+        AuditError::Failed(Failure::CargoTestsFail {
+            names: vec!["tests::bad".to_string()],
+            output: format!("thread 'tests::bad' ({thread}) panicked"),
+            is_in_git: false,
+        })
+    };
+    let failed = told_once(vec![
+        Failed::new(&fails(1), "a.rs".to_string(), Some(Path::new("/p"))),
+        Failed::new(&fails(2), "b.rs".to_string(), Some(Path::new("/p"))),
+        Failed::new(&fails(3), "c.rs".to_string(), Some(Path::new("/q"))),
+    ]);
+    let files: Vec<&[String]> = failed.iter().map(|it| &it.files[..]).collect();
+    assert_eq!(files, [&["a.rs", "b.rs"][..], &["c.rs"]]);
+    assert!(failed[0].reason.contains("(1)"), "{failed:?}");
+}
+
 /// The same words about two files are two things to know, and about the project they are one.
 #[test]
 fn a_note_about_a_file_names_it() {
@@ -561,10 +580,15 @@ fn more_files_than_the_limit_are_counted_and_not_hidden() {
 
 #[test]
 fn the_same_failure_is_told_once() {
+    let failed = |reason: &str, file: &str| Failed {
+        cause: reason.to_string(),
+        reason: reason.to_string(),
+        file: file.to_string(),
+    };
     let failed = told_once(vec![
-        ("broken: line 1".to_string(), "b.py".to_string()),
-        ("no pytest".to_string(), "c.py".to_string()),
-        ("broken: line 1".to_string(), "a.py".to_string()),
+        failed("broken: line 1", "b.py"),
+        failed("no pytest", "c.py"),
+        failed("broken: line 1", "a.py"),
     ]);
     assert_eq!(
         failed,

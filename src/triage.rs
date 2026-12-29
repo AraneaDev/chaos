@@ -381,8 +381,8 @@ async fn triage_with(
         stopped: found_stopped,
         not_reached,
     } = found;
-    let mut failures: Vec<(String, String)> = (failed.iter())
-        .map(|(error, file)| (reason_of(error), shown(file)))
+    let mut failures: Vec<Failed> = (failed.iter())
+        .map(|(error, file)| Failed::new(error, shown(file), None))
         .collect();
 
     // Counted the way an audit finds them, with nothing copied or run.
@@ -405,7 +405,7 @@ async fn triage_with(
                 by_name.insert(name, planned);
             }
             Err(error) if is_about_the_project(&error) => return Err(error),
-            Err(error) => failures.push((reason_of(&error), name)),
+            Err(error) => failures.push(Failed::new(&error, name, None)),
         }
     }
     let counts: HashMap<String, usize> = counted.iter().cloned().collect();
@@ -422,15 +422,15 @@ async fn triage_with(
     let mut error = None;
     let mut repeated = Repeated::new();
     // The Rust packages that do not build, also without a change, with what cargo said.
-    let mut not_built: HashMap<PathBuf, String> = HashMap::new();
+    let mut not_built: HashMap<PathBuf, AuditError> = HashMap::new();
     for (index, name) in chosen.iter().enumerate() {
         let package = package_of(&by_name[name].file);
         if !stop.is_cancelled()
-            && let Some(reason) = package.as_ref().and_then(|package| not_built.get(package))
+            && let Some(fault) = package.as_ref().and_then(|package| not_built.get(package))
         {
             // Another file of it would only wait for the same errors.
             tracker.start(index);
-            failures.push((reason.clone(), name.clone()));
+            failures.push(Failed::new(fault, name.clone(), None));
             continue;
         }
         let left = request.time_limit.saturating_sub(began.elapsed());
@@ -476,13 +476,12 @@ async fn triage_with(
                 break;
             }
             Err(fault) => {
-                let reason = reason_of(&fault);
+                failures.push(Failed::new(&fault, name.clone(), package.as_deref()));
                 if does_not_build(&fault)
                     && let Some(package) = package
                 {
-                    not_built.insert(package, reason.clone());
+                    not_built.insert(package, fault);
                 }
-                failures.push((reason, name.clone()));
             }
         }
     }
@@ -1195,20 +1194,62 @@ fn most_mutants_first(mut counted: Vec<(String, usize)>, max: usize) -> (Vec<Str
     (chosen, left_out)
 }
 
-/// Each reason once, with its files in order.
-fn told_once(failures: Vec<(String, String)>) -> Vec<FailedFile> {
-    let mut by_reason: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (reason, file) in failures {
-        by_reason.entry(reason).or_default().push(file);
+/// Why a file could not be audited.
+struct Failed {
+    /// The same for files that failed for the same reason.
+    cause: String,
+    reason: String,
+    file: String,
+}
+
+impl Failed {
+    /// `package` is that of a Rust file.
+    fn new(error: &AuditError, file: String, package: Option<&Path>) -> Failed {
+        let reason = reason_of(error);
+        let cause = match (tests_that_fail(error), package) {
+            // Two packages can have tests with the same names.
+            (Some(names), Some(package)) => format!("{}: {}", package.display(), names.join(", ")),
+            _ => reason.clone(),
+        };
+        Failed {
+            cause,
+            reason,
+            file,
+        }
     }
-    by_reason
-        .into_iter()
-        .map(|(reason, mut files)| {
-            files.sort();
-            files.dedup();
-            FailedFile { reason, files }
-        })
-        .collect()
+}
+
+/// The tests that fail without a change, when their output is in the message. That has a time and the
+/// number of a thread in it, so it is another one for each file.
+fn tests_that_fail(error: &AuditError) -> Option<&[String]> {
+    match error {
+        AuditError::Noted { error, .. } => tests_that_fail(error),
+        AuditError::Failed(Failure::CargoTestsFail { names, .. }) => Some(names),
+        _ => None,
+    }
+}
+
+/// Each reason once, with its files in order.
+fn told_once(failures: Vec<Failed>) -> Vec<FailedFile> {
+    let mut by_cause: BTreeMap<String, FailedFile> = BTreeMap::new();
+    for Failed {
+        cause,
+        reason,
+        file,
+    } in failures
+    {
+        let files = Vec::new();
+        let failed = by_cause.entry(cause);
+        let failed = failed.or_insert_with(|| FailedFile { reason, files });
+        failed.files.push(file);
+    }
+    let mut all: Vec<FailedFile> = by_cause.into_values().collect();
+    for failed in &mut all {
+        failed.files.sort();
+        failed.files.dedup();
+    }
+    all.sort_by(|a, b| a.reason.cmp(&b.reason));
+    all
 }
 
 /// Over how many files to divide the time that is left. The first Rust file of a workspace waits for
