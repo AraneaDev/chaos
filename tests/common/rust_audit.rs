@@ -9,7 +9,7 @@ use chaos::schedule::{Failure, Results};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
@@ -108,9 +108,19 @@ impl World {
             mutants: &opened.found.mutants,
             settings: &self.settings,
             deadline: Instant::now() + self.settings.time_limit,
-            machine: &|| Machine {
-                cores: 5,
-                ..Machine::now()
+            // A test makes the machine short of memory for a moment with this file.
+            machine: &|| {
+                let made = base.join("short").metadata().and_then(|it| it.modified());
+                let age = made.ok().and_then(|made| made.elapsed().ok());
+                let now = Machine::now();
+                Machine {
+                    cores: 5,
+                    available: match age {
+                        Some(age) if age < Duration::from_millis(500) => 0,
+                        _ => now.available,
+                    },
+                    ..now
+                }
             },
             token: 7,
             folder: &folder,

@@ -192,6 +192,7 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
     let (round, left, _) = judge(work, &seen, &own, &mut lanes, ids, false).await?;
     say_less(work, &seen, &round);
 
+    let doubt_note = round.doubt_note();
     let mut late = 0;
     for (id, outcome) in own.lock().unwrap().take() {
         late += usize::from(join(&mut tally.lock().unwrap(), id, outcome));
@@ -219,6 +220,7 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
     let more = left.notes();
     done.is_partial |= !more.is_empty();
     done.notes.extend(more);
+    done.notes.extend(doubt_note);
     let of = |all: &Names| -> String {
         let names: Vec<&str> = all.iter().map(|(_, name)| name.as_str()).collect();
         names.join(", ")

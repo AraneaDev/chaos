@@ -386,6 +386,7 @@ async fn audit<'a, P: Fn(Progress)>(
     let is_whole = left_notes.is_empty() && !doc_tests.is_partial;
     notes.extend(left_notes);
     notes.extend(doc_tests.notes);
+    notes.extend(round.doubt_note());
     if !has_statics {
         notes.extend(kept_elsewhere(work, round.with_neighbours()).await?);
     }

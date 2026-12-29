@@ -788,6 +788,67 @@ async fn a_failure_every_other_time_is_not_forgotten() {
     a_test_that_fails(every_other_time, "").await;
 }
 
+/// With the likely killer first a change can give the same test two doubts.
+#[tokio::test]
+async fn two_doubts_about_one_change_count_once() {
+    let code = format!("{ADD}\n{TIMES}\npub fn less(e: i32, f: i32) -> i32 {{ e - f }}");
+    let tests = "
+    #[test] fn all() {
+        assert_eq!(add(1, 2), 3);
+        if times(4, 2) != 8 || less(5, 3) != 2 {
+            let count = std::fs::read(\"OUTSIDE/count\").unwrap_or_default().len();
+            std::fs::write(\"OUTSIDE/count\", vec![0; count + 1]).unwrap();
+            assert!(count % 2 == 1);
+        }
+    }";
+    let mut world = World::with(&code, tests).await.workers(4);
+    let more = ("e - f", "e + f");
+    let audit = world.audit(&[MINUS, DIVIDED, more]).await;
+    audit.is_killed_by(MINUS, "tests::all");
+    for change in [DIVIDED, more] {
+        audit.is_not_measured(change, "failed once with it and passed the next time");
+    }
+    assert!(audit.results.unreliable_tests.is_empty());
+    let note = "This test does not always do the same with a change, so 2 changes are not \
+                measured: tests::all. It did not fail without a change.";
+    assert_eq!(world.notes, [note]);
+}
+
+/// Then the change starts again, and what was heard before still counts.
+#[tokio::test]
+async fn a_failure_before_a_lack_of_memory_is_not_forgotten() {
+    // The failure is asked again when the memory runs out.
+    let one = "
+    #[test] fn sum() {
+        if add(1, 2) == 3 { return; }
+        let count = std::fs::read(\"OUTSIDE/count\").unwrap_or_default().len();
+        std::fs::write(\"OUTSIDE/count\", vec![0; count + 1]).unwrap();
+        assert!(count > 0);
+        if count == 1 {
+            std::fs::write(\"OUTSIDE/short\", \"\").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(20));
+        }
+    }";
+    // It is a doubt already.
+    let two = "
+    #[test] fn once() {
+        assert!(add(1, 2) == 3 || std::fs::create_dir(\"OUTSIDE/once\").is_err());
+    }
+    #[test] fn slower() {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if add(1, 2) != 3 && !std::path::Path::new(\"OUTSIDE/short\").exists() {
+            std::fs::write(\"OUTSIDE/short\", \"\").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(20));
+        }
+    }";
+    for tests in [one, two] {
+        let mut world = World::with(ADD, tests).await;
+        let audit = world.audit(&[MINUS]).await;
+        assert!(world.outside("short").exists());
+        audit.is_not_measured(MINUS, "failed once with it and passed the next time");
+    }
+}
+
 #[tokio::test]
 async fn the_folder_of_cargo_for_tests_is_a_part_of_the_copy() {
     let file = "concat!(env!(\"CARGO_TARGET_TMPDIR\"), \"/out.txt\")";
