@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+const LANGUAGES: [&str; 5] = ["Python", "TypeScript", "JavaScript", "PHP", "Rust"];
 
 fn json(relative: &str) -> Value {
     let text = fs::read_to_string(Path::new(ROOT).join(relative)).unwrap();
@@ -35,6 +36,16 @@ fn the_manifest_names_chaos_by_araneadev_at_the_crate_version() {
         description.to_lowercase().contains("mutation"),
         "{description}"
     );
+    let skill = skill();
+    for language in LANGUAGES {
+        for (text, of) in [
+            (description, "plugin.json"),
+            (env!("CARGO_PKG_DESCRIPTION"), "Cargo.toml"),
+            (skill.as_str(), "SKILL.md"),
+        ] {
+            assert!(text.contains(language), "{of} does not name {language}");
+        }
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 ---
 name: chaos
-description: "Use for mutation testing of Python, TypeScript, JavaScript or PHP with the Chaos MCP server: to measure test strength, to answer \"are my tests good enough\", to find which files have the weakest tests, and after changing code, to check that your own change is tested before you say the work is done."
+description: "Use for mutation testing of Python, TypeScript, JavaScript, PHP or Rust with the Chaos MCP server: to measure test strength, to answer \"are my tests good enough\", to find which files have the weakest tests, and after changing code, to check that your own change is tested before you say the work is done."
 ---
 
 # Chaos
@@ -25,8 +25,14 @@ A score is only worth something when the tests earned it.
 
 Call `check` when an audit is refused because a language is off, or on a new machine. Give it a
 `folder` to see what an audit there would use: pytest and its interpreter, vitest or jest and
-its Node, or PHPUnit and its PHP. Do what its answer says to install or change, then ask the user to restart the server:
-the machine is checked once, when the server starts.
+its Node, PHPUnit and its PHP, or cargo and its Rust. Do what its answer says to install or
+change, then ask the user to restart the server: the machine is checked once, when the server
+starts.
+
+A first audit of a Rust file starts with a build of the project with all changes in it, so it can
+take minutes before the first test runs. That is no hang: wait for the answer, and raise
+`timeLimit` when the build takes too long. Chaos downloads nothing, so when a crate is missing, ask
+the user to run `cargo fetch` in the project.
 
 ## The loop
 
@@ -71,7 +77,7 @@ the machine is checked once, when the server starts.
 - **`not_reached`**, with **`not_reached_mutants`**: no test runs that code at all. Write a test
   that calls it. If the code is dead, tell the user rather than deleting it on your own.
 - **`not_scored`**: not measured, not run, or could not be switched, each with its reason. These
-  say nothing about the tests. Read the reason; if it points at the setup (a missing package, a
+  say nothing about the tests. In Rust that includes a change that does not compile. Read the reason; if it points at the setup (a missing package, a
   test that fails without any change), tell the user.
 - **`notes`**: what you should know about the project and its tests, such as tests that fail
   without any change, or which config of a workspace was used. Read every note. A note can mean

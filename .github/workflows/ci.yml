@@ -104,6 +104,30 @@ jobs:
 
       - run: cargo test --test instrument_php --test session_php --test schedule_php --test samples_php
 
+  # The oldest Rust that Chaos supports, and the newest. Chaos itself is built with the pinned one.
+  rust:
+    name: ${{ matrix.os }} / rust ${{ matrix.rust }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        rust: ["1.94", "stable"]
+    env:
+      # The sample projects are audited with this toolchain.
+      CHAOS_TEST_RUST: ${{ matrix.rust }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install the pinned Rust toolchain and the audited one
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup toolchain install ${{ matrix.rust }} --profile minimal
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - run: cargo test --test instrument_rust --test build_rust --test session_rust --test schedule_rust --test doctests_rust --test samples_rust
+
   # install.sh checks the signature with minisign when it is on the PATH, else with OpenSSL.
   # The other jobs have no minisign, so this one checks the minisign path for real.
   install-with-minisign:

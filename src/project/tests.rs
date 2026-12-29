@@ -346,7 +346,7 @@ fn a_typescript_project_is_the_folder_with_its_package_json() {
     let text = locate(&types, &user).unwrap_err().to_string();
     assert!(text.contains("no .d.ts files"), "{text}");
     assert!(
-        text.contains(".ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs or .php"),
+        text.contains(".ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs, .php or .rs"),
         "{text}"
     );
 }

@@ -225,7 +225,7 @@ pub enum SetupError {
     },
     #[error("{} is a broken link: what it points to does not exist.", .0.display())]
     BrokenLink(PathBuf),
-    #[error("{} is not a Python file, and not a TypeScript, JavaScript or PHP file either. Chaos reads files that end in .py, .ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs or .php, but no .d.ts files, which hold only types.", .0.display())]
+    #[error("{} is not a Python file, and not a TypeScript, JavaScript, PHP or Rust file either. Chaos reads files that end in .py, .ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs, .php or .rs, but no .d.ts files, which hold only types.", .0.display())]
     UnknownLanguage(PathBuf),
     #[error("{0} is a test file. Audit the code it tests instead.")]
     TestFile(String),

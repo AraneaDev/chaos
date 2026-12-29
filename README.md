@@ -1,6 +1,6 @@
 # Chaos
 
-Chaos is a mutation testing tool for Python, TypeScript, JavaScript and PHP, written in Rust. It changes one source file in small ways, for example `>` to `>=`, and runs your tests against each change. A change that no test notices is a place where your tests are weak.
+Chaos is a mutation testing tool for Python, TypeScript, JavaScript, PHP and Rust, written in Rust. It changes one source file in small ways, for example `>` to `>=`, and runs your tests against each change. A change that no test notices is a place where your tests are weak.
 
 It audits one file at a time, also when `chaos triage` goes through several, and runs the tests in a copy. The only file it writes in your project is `.chaos/ignored.json`, through a temporary file beside it, and only through `chaos ignore`.
 
@@ -31,7 +31,7 @@ The installer never asks for root. It downloads the binary for your machine with
 
 With `curl | sh`, options go after `sh -s --`, as in `sh -s -- --dir ~/bin`.
 
-Chaos supports Linux and macOS, Python 3.11 to 3.15 with pytest 9, TypeScript and JavaScript with vitest 4 or 5 or jest 30 on Node 22 or newer, and PHP 8.3 to 8.6 with PHPUnit 12 or 13. Other versions are refused with a message. There are binaries for Linux on x86-64 and ARM and for macOS on Apple and Intel chips; on any other machine, build from source. I have never run it on a real Mac yet.
+Chaos supports Linux and macOS, Python 3.11 to 3.15 with pytest 9, TypeScript and JavaScript with vitest 4 or 5 or jest 30 on Node 22 or newer, PHP 8.3 to 8.6 with PHPUnit 12 or 13, and, on Linux, Rust 1.94 or newer with `cargo test`. Other versions are refused with a message. There are binaries for Linux on x86-64 and ARM and for macOS on Apple and Intel chips; on any other machine, build from source. I have never run it on a real Mac yet, and auditing Rust there is not tried at all.
 
 ### From source
 
@@ -57,13 +57,13 @@ What the key does not protect against:
 
 ## What this machine supports
 
-Each time Chaos starts, every command and once when `chaos mcp` starts, it checks which languages this machine can run. Python needs the first `python3` on your path to be 3.11 to 3.15: an older or a newer one counts as off. TypeScript and JavaScript need Node 22 or newer: the one that `node` in your own settings file names, else the first on your path outside any `node_modules`. PHP needs 8.3 to 8.6: the one that `php` in your own settings file names, else the first on your path outside any `vendor/bin`. Each is asked `--version` once, which takes well under a second, and nothing is kept for the next start, so a Node you install later is simply found.
+Each time Chaos starts, every command and once when `chaos mcp` starts, it checks which languages this machine can run. Python needs the first `python3` on your path to be 3.11 to 3.15: an older or a newer one counts as off. TypeScript and JavaScript need Node 22 or newer: the one that `node` in your own settings file names, else the first on your path outside any `node_modules`. PHP needs 8.3 to 8.6: the one that `php` in your own settings file names, else the first on your path outside any `vendor/bin`. Rust needs 1.94 or newer: the `cargo` that your own settings file names, else the first on your path outside the project, else the one in the folder where rustup puts it. A rustup in front of it has to be 1.28 or newer, because an older one downloads a toolchain that is missing. Each is asked `--version` once, which takes well under a second, and nothing is kept for the next start, so a Node you install later is simply found.
 
 ```text
 chaos check [<folder>] [--json]
 ```
 
-`chaos check` shows each language with its version and path, or why it is off and what to install or change. With a folder it also shows what an audit of a file there would use: pytest and its interpreter, vitest or jest and its Node, or PHPUnit and its PHP, or why an audit there cannot run. It runs no tests, but it does ask the project's interpreter for its versions, as an audit does. A language that is off is no failure of the check, so it exits with 0.
+`chaos check` shows each language with its version and path, or why it is off and what to install or change. With a folder it also shows what an audit of a file there would use: pytest and its interpreter, vitest or jest and its Node, PHPUnit and its PHP, or cargo and the Rust of that project, or why an audit there cannot run. It runs no tests, but it does ask the project's interpreter for its versions, as an audit does. A language that is off is no failure of the check, so it exits with 0.
 
 An audit, verify or triage of a file whose language is off stops before anything is copied or run, with a message that says why and what to do. Triage gives such a file its row with the reason and goes on with the others. A project with an interpreter of its own (a `.venv` or `venv`, an active virtual environment, or `python` in `chaos.toml`) is audited with that one, so it is not refused because the `python3` on your path is missing or too old. `--list` and `chaos ignore` run no tests, so a missing or too old interpreter does not stop them: only a language you turned off yourself does. Like every command, they still start with the host check, which asks each interpreter for its version.
 
@@ -158,10 +158,10 @@ After adding tests: verify 504a5a
 - `--max-survivors N` shows at most N places with survivors. The rest are counted. Changes of one kind at one place that survived are one entry.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
 - `--fresh` tests every change again, also those that an earlier audit of the same code and tests measured. See below.
-- `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit, and those that `.chaos/ignored.json` sets aside are listed apart with their reason. Nothing is copied and no test runs. It also reads TypeScript, JavaScript and PHP files, see below. With `--json` each mutant has the bytes of the file it replaces and what is written there. For these languages that text has no brackets around the whole, and an expression can need them once it stands in the file: `b && c` in `a || b && c` becomes `b ?? c`, which is only valid as `(b ?? c)`. Also, the places that were skipped or left out have their reason.
+- `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit, and those that `.chaos/ignored.json` sets aside are listed apart with their reason. Nothing is copied and no test runs. It also reads TypeScript, JavaScript, PHP and Rust files, see below. With `--json` each mutant has the bytes of the file it replaces and what is written there. For these languages that text has no brackets around the whole, and an expression can need them once it stands in the file: `b && c` in `a || b && c` becomes `b ?? c`, which is only valid as `(b ?? c)`. Also, the places that were skipped or left out have their reason.
 - `--json` prints the same numbers as structured output, with the changes of an entry in `replacements` and the number of each in `numbers`. It also lists the mutants that no test reaches (`not_reached_mutants`, with number, line, function, mutator and the change), which the text only counts.
 
-Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends. On Linux a PHPUnit that is running ends with it too. The processes of vitest and jest end within a few seconds. The copy stays until the next audit.
+Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends. On Linux a PHPUnit that is running ends with it too. The processes of vitest and jest end within a few seconds. The copy, and the build folder of a Rust project, stay until the next audit.
 
 Every audit is saved as a run. The first line of the report ends with its id, and `#17` behind a change is the number of that change in the run. The JSON has the id in `run`. A run keeps `lines`, `diff_base` and `changed_lines` of its audit, so a later command can tell which part of the file it was. The runs are in your cache folder, in `chaos/runs`: those of the last 200 audits, or fewer when they take more than 500 MB together.
 
@@ -184,7 +184,7 @@ The report only claims what was measured. The line under a place says what no te
 
 ### Reusing earlier results
 
-An audit uses the results of earlier ones where nothing that could change them has changed: the file, every other file that goes into the copy except `.chaos/ignored.json`, the settings apart from `time_limit` and `max_survivors`, the interpreter, Node or PHP and its version, the runner and its version, the installed packages, Chaos itself, and the environment variables, apart from those that differ from one terminal to the next (`TERM`, `COLUMNS` and the like). A change that was caught is used from any such run. One that survived or that no test reached is used only from a run that did not stop early, ran every test file that could load the file, and used every vitest config above the package that lists it. A run that ran out of time counts as one that stopped early, so a triage, which gives each file a share of its time, and a later audit with more time can use each other's results. A time-out, and whatever said nothing about the tests, is tested again. A run of `--lines` or `--diff-base` helps a later audit of the whole file this way, and ignoring a change costs the others nothing. When everything is known, nothing is copied and no test runs. The report says how many results come from an earlier audit, with the run that measured them, and the JSON has the number of each in `reused_from`. What that run said about the tests is said again in the notes, marked as from that run: a test file that broke while collecting, one missing from `tests`, test files left out or not tried, unreliable tests, a test that was still running, and which config ran the tests. When every result is reused, `no_test_loads_file` is what those runs found. The counts `test_files_used`, `test_files_left_out` and `test_files_not_tried`, and `unreliable_tests` and `still_running`, are those of this audit's own tests, so with every result reused they are 0 or empty. `verify` never uses earlier results. A run is used again only when the project was the same before the copy and after the tests: a file that changes during the audit makes it a run that nothing reuses.
+An audit uses the results of earlier ones where nothing that could change them has changed: the file, every other file that goes into the copy except `.chaos/ignored.json`, the settings apart from `time_limit` and `max_survivors`, the interpreter, Node, PHP or Rust and its version, the runner and its version, the installed packages, Chaos itself, and the environment variables, apart from those that differ from one terminal to the next (`TERM`, `COLUMNS` and the like). A change that was caught is used from any such run. One that survived or that no test reached is used only from a run that did not stop early, ran every test file that could load the file, and used every vitest config above the package that lists it. A run that ran out of time counts as one that stopped early, so a triage, which gives each file a share of its time, and a later audit with more time can use each other's results. A time-out, and whatever said nothing about the tests, is tested again. A run of `--lines` or `--diff-base` helps a later audit of the whole file this way, and ignoring a change costs the others nothing. When everything is known, nothing is copied and no test runs. The report says how many results come from an earlier audit, with the run that measured them, and the JSON has the number of each in `reused_from`. What that run said about the tests is said again in the notes, marked as from that run: a test file that broke while collecting, one missing from `tests`, test files left out or not tried, unreliable tests, a test that was still running, and which config ran the tests. When every result is reused, `no_test_loads_file` is what those runs found. The counts `test_files_used`, `test_files_left_out` and `test_files_not_tried`, and `unreliable_tests` and `still_running`, are those of this audit's own tests, so with every result reused they are 0 or empty. `verify` never uses earlier results. A run is used again only when the project was the same before the copy and after the tests: a file that changes during the audit makes it a run that nothing reuses.
 
 With the test of `discount(100)` added and change #22 ignored, as the sections below show, an audit of `price.py` tests the 37 changes that are left. A second audit straight after it, with nothing changed, tests none of them:
 
@@ -205,7 +205,7 @@ After adding tests: verify 9f5123
 
 #### What reuse cannot see
 
-When there is no reuse for one of the reasons below, or a run is not saved for reuse because the project changed while its tests ran, a note says so and why. There is no reuse when the copy is over 2 GB, a file in it cannot be read, a link in it leads to a folder outside the project, or a folder or package that Python or Node loads code from lies outside the project and is no installed package with a version: an editable install of another folder, a `file:` dependency, `npm link`, or a workspace package outside the allowed folders. Some places the fingerprint does not see, so an edit there is not noticed: a folder outside the project that a `conftest.py` adds to `sys.path` while the tests run, the folders in `NODE_PATH` and the global Node folders, and the content of a single file in `site-packages`, such as `sitecustomize.py`, of which only the name counts. Of the files that PHP runs before and after every script by its settings, `auto_prepend_file` and `auto_append_file`, the content counts, but not that of what they load from outside the project. What PHPUnit remembers of its last run, in its `cacheDirectory` or `.phpunit.result.cache`, is left out, so running PHPUnit yourself between two audits costs no results. An installed package edited in place, or a `file:` dependency installed as a copy, is seen by its version only, so use `--fresh` after editing one. Nor can Chaos see what the tests reach outside the files: a database, a service, or the clock. When your tests depend on one of those, use `--fresh`.
+When there is no reuse for one of the reasons below, or a run is not saved for reuse because the project changed while its tests ran, a note says so and why. There is no reuse when the copy is over 2 GB, a file in it cannot be read, a link in it leads to a folder outside the project, or a folder or package that Python or Node loads code from lies outside the project and is no installed package with a version: an editable install of another folder, a `file:` dependency, `npm link`, or a workspace package outside the allowed folders. Some places the fingerprint does not see, so an edit there is not noticed: a folder outside the project that a `conftest.py` adds to `sys.path` while the tests run, the folders in `NODE_PATH` and the global Node folders, and the content of a single file in `site-packages`, such as `sitecustomize.py`, of which only the name counts. Of the files that PHP runs before and after every script by its settings, `auto_prepend_file` and `auto_append_file`, the content counts, but not that of what they load from outside the project. What PHPUnit remembers of its last run, in its `cacheDirectory` or `.phpunit.result.cache`, is left out, so running PHPUnit yourself between two audits costs no results. An installed package edited in place, or a `file:` dependency installed as a copy, is seen by its version only, so use `--fresh` after editing one. What counts for Rust, and what does not, is under [Rust](#what-reuse-looks-at). Nor can Chaos see what the tests reach outside the files: a database, a service, or the clock. When your tests depend on one of those, use `--fresh`.
 
 ### `chaos verify`
 
@@ -314,10 +314,10 @@ Not audited: 1 file skipped as a test, fixture, configuration or generated code.
 Everything about tax.py: chaos audit tax.py. After adding tests: verify 2d49f4
 ```
 
-- A folder gives its source files. It leaves out the tests and what only serves them: test files by their names, anything in a `tests`, `test`, `__tests__`, `__mocks__`, `__fixtures__`, `fixtures` or `migrations` folder, and what `tests` in `chaos.toml` names. It also leaves out configuration and generated code: `setup.py`, `noxfile.py`, `docs/conf.py`, `*_pb2.py`, `*.config.*`, `*.stories.*`, `*.cy.*`, `*.min.js`, `vitest.setup.*`, `jest.setup.*` and `setupTests.*`, and `.d.ts` files. For PHP also what is in a `Tests`, `Fixtures`, `Migrations` or `stubs` folder, `*.blade.php`, `*.tpl.php`, `_ide_helper*`, `rector.php`, `ecs.php` and `scoper.inc.php`. Links, hidden files and folders, `node_modules`, the `vendor` of Composer, virtual environments, what `exclude` names and what git ignores stay out too. A repository inside the folder, untracked or a submodule, is listed from its own top, so what it ignores, such as its build output, stays out as well, also when the folder is not in git. Every file that is skipped this way is counted in the notes by kind, with the first five skipped folders by name, and a folder that cannot be listed is named there. Name a skipped fixture, configuration, generated or hidden file, or its folder, to audit it anyway; tests, packages, environments and what the project leaves out stay out. Below a folder you name, only the parts below it are judged, and a file you name goes to the audit as it is, which still refuses a test file. Files of more than one project can be in one triage.
+- A folder gives its source files. It leaves out the tests and what only serves them: test files by their names, anything in a `tests`, `test`, `__tests__`, `__mocks__`, `__fixtures__`, `fixtures` or `migrations` folder, and what `tests` in `chaos.toml` names. It also leaves out configuration and generated code: `setup.py`, `noxfile.py`, `docs/conf.py`, `*_pb2.py`, `*.config.*`, `*.stories.*`, `*.cy.*`, `*.min.js`, `vitest.setup.*`, `jest.setup.*` and `setupTests.*`, and `.d.ts` files. For PHP also what is in a `Tests`, `Fixtures`, `Migrations` or `stubs` folder, `*.blade.php`, `*.tpl.php`, `_ide_helper*`, `rector.php`, `ecs.php` and `scoper.inc.php`. For Rust also what is in a `benches` or `examples` folder, `build.rs`, `tests.rs`, `*_test.rs`, `*_tests.rs`, a file whose `mod` is behind `#[cfg(test)]`, and packages that `cargo vendor` has put in the project. Links, hidden files and folders, `node_modules`, the `vendor` of Composer, virtual environments, what `exclude` names and what git ignores stay out too. A repository inside the folder, untracked or a submodule, is listed from its own top, so what it ignores, such as its build output, stays out as well, also when the folder is not in git. Every file that is skipped this way is counted in the notes by kind, with the first five skipped folders by name, and a folder that cannot be listed is named there. Name a skipped fixture, configuration, generated or hidden file, or its folder, to audit it anyway; tests, packages, environments and what the project leaves out stay out. Below a folder you name, only the parts below it are judged, and a file you name goes to the audit as it is, which still refuses a test file. Files of more than one project can be in one triage.
 - `--diff-base main` takes only the files below the paths that changed since `main`, and audits each on its changed lines, as `chaos audit --diff-base` does. Without a path it takes the folder Chaos runs in. With neither a path nor `--diff-base`, triage asks for one of them.
 - `--max-files N` audits at most N files, 25 by default: those with the most changes. The files are audited in that order too, most changes first, so a cut by the time keeps the same files as this one. The others are named in `left_out`, and the text says how many.
-- `--time-limit SECONDS` is for the whole triage, an hour by default. Each file gets an equal share of the time that is left, and at most the `time_limit` of its project. What a file does not use goes to the files after it. Each file gets at least 10 seconds while that much is left, so a short limit audits the first files instead of none. When less than 10 seconds is left, the files that are left are not run. The files that are not reached are named in `not_run`, with the reason in `not_run_reason`, and the result is partial.
+- `--time-limit SECONDS` is for the whole triage, an hour by default. Each file gets an equal share of the time that is left, and at most the `time_limit` of its project. The first Rust file of a workspace gets up to half of the time that is left, because it waits for the build of all dependencies. What a file does not use goes to the files after it. Each file gets at least 10 seconds while that much is left, so a short limit audits the first files instead of none. When less than 10 seconds is left, the files that are left are not run. The files that are not reached are named in `not_run`, with the reason in `not_run_reason`, and the result is partial.
 - A file that cannot be audited, such as one with a syntax error, one whose tests fail without any change, or one that is deleted while the triage runs, is told with its reason, and the others go on. Files that failed for the same reason are told once. When every file failed, the exit code is 1. An error that concerns the whole project, such as a broken `.chaos/ignored.json` or a file outside the allowed folders, stops the triage with exit code 1. When it comes after the first file, the rows so far are still printed, the error is in `error`, the files that are left are in `not_run`, and the result is partial.
 - Ctrl-C stops the audit that is running and deletes its copy, and the triage reports what it has, as partial, with exit code 0.
 - After a triage of a whole project without `--diff-base`, in which no file was left out or not reached, the notes name the entries of `.chaos/ignored.json` for files that no longer exist. They stay in the file until you remove them.
@@ -343,7 +343,7 @@ There are five tools, `audit`, `verify`, `ignore`, `triage` and `check`. The inp
 
 | Input | Meaning |
 |---|---|
-| `file` | The Python, TypeScript, JavaScript or PHP file to audit. Required. |
+| `file` | The Python, TypeScript, JavaScript, PHP or Rust file to audit. Required. |
 | `lines` | `{"start": 10, "end": 40}`. Both start at 1, and `end` is not before `start`. |
 | `diffBase` | A commit, such as `"main"`: only the lines that changed since then, as `--diff-base`. |
 | `strings` | Also change string literals. |
@@ -357,7 +357,7 @@ There are five tools, `audit`, `verify`, `ignore`, `triage` and `check`. The inp
 
 `ignore` takes `runId`, the numbers of the changes in `mutants`, and either `reason` or `remove: true`. It waits for its turn like an audit, so an audit never reads `.chaos/ignored.json` while it is written.
 
-`check` takes an optional `folder` and answers what `chaos check --json` prints. The machine is checked once, when the server starts, and the server writes the result to stderr. Every audit of that server goes by it, so restart the server after you install Python, Node or PHP.
+`check` takes an optional `folder` and answers what `chaos check --json` prints. The machine is checked once, when the server starts, and the server writes the result to stderr. Every audit of that server goes by it, so restart the server after you install Python, Node, PHP or Rust.
 
 Inputs that are left out come from the project's `chaos.toml`, else the defaults: no string changes, 20 places with survivors, 900 seconds. Unknown inputs are refused with a message that names them. The result is the same text as the command line, plus the same numbers as structured data. An audit that cannot run comes back as a tool error with its message.
 
@@ -378,9 +378,10 @@ The skill teaches an agent the loop of the tools: `triage` to find the weakest f
 |---|---|---|
 | `.chaos/ignored.json` in the project folder | The changes set aside, with their reasons. Meant to be committed. | `chaos ignore` only |
 | `chaos.toml` in the project root | The settings of the project, see below | you |
-| `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml` | Your own settings: the allowed folders, project commands, Node and PHP, see [What is copied](#what-is-copied) | you |
+| `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml` | Your own settings: the allowed folders, project commands, Node, PHP and cargo, see [What is copied](#what-is-copied) | you |
 | `chaos/runs` in `$XDG_CACHE_HOME`, else `~/.cache` | One file per run, readable only by you: the changes with their numbers and results, and the fingerprint that reuse compares. `verify` and `ignore` read them. The last 200, or fewer when they take more than 500 MB together. | every audit, unless its report says why it has no run |
 | `chaos/sandboxes` in the same cache folder | The copies of the project in which the tests run, deleted at the end of each audit, or at the next audit after one was killed | every audit and `verify` |
+| `chaos/builds` in the same cache folder | For Rust, what cargo builds: one folder for each command and workspace, readable only by you, deleted at the end of the command, or by the next audit after one was killed | every audit, `verify` and triage of a Rust file that builds |
 | `chaos/locks` in the same cache folder | One empty lock file for each project, so that two `chaos ignore` at once do not overwrite each other | `chaos ignore` |
 | `.chaos/.ignored.json.new` in the project folder | The new `ignored.json` for a moment, until it replaces the old one | `chaos ignore` |
 | `chaos` in `~/.local/bin`, or the folder you chose | The binary | `install.sh`, `chaos self-update` |
@@ -396,7 +397,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | Key | Meaning | Default |
 |---|---|---|
 | `exclude` | Paths that are not copied and not used as tests | none |
-| `tests` | Test files and folders to run, instead of choosing the test files that lead to the audited file. Patterns such as `tests/test_*.py` work for Python and PHP only | chosen from imports |
+| `tests` | Test files and folders to run, instead of choosing the test files that lead to the audited file. Patterns such as `tests/test_*.py` work for Python and PHP only. For Rust: test programs such as `tests/it.rs`, and folders of packages, see [Which tests of a Rust project run](#which-tests-of-a-rust-project-run) | chosen from imports; for Rust all that `cargo test` runs in the package |
 | `strings` | Change string literals | `false` |
 | `mutations_off` | Kinds of change to skip, such as `"number"` or `"call"` | none |
 | `time_limit` | Seconds for the whole audit, 1 to 86400 | 900 |
@@ -405,9 +406,10 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `max_survivors` | How many places with survivors are shown | 20 |
 | `runner` | The test runner: `"pytest"`, `"phpunit"`, or `"vitest"` or `"jest"` for TypeScript and JavaScript. A name of another language is ignored | found in the project |
 | `runner_config` | The config file of vitest, jest or PHPUnit, relative to `chaos.toml` and inside what is copied | the one of the `test` script or of the vitest workspace; for PHPUnit the one it finds itself |
+| `features` | For Rust: a list of features to build with besides the default ones, such as `["serde"]`, or `"all"` | the default ones |
 | `python` | The interpreter that runs the tests | see below |
 
-The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `exception`, `arithmetic`, `sign`, `call`, `decorator`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`. For TypeScript there are also `chain` and `regex`, and for PHP those and `cast`, `unwrap` and `match`.
+The kinds of change are `condition`, `equality`, `boundary`, `logic`, `return`, `block`, `loop`, `exception`, `arithmetic`, `sign`, `call`, `decorator`, `assignment`, `branch`, `boolean`, `number`, `collection` and `string`. For TypeScript there are also `chain` and `regex`, and for PHP those and `cast`, `unwrap` and `match`. Rust has `unwrap` and `match` too, and no `exception`, `decorator` or `branch`.
 
 `boundary` and `equality` put each of the other seven in the place of one of `<`, `<=`, `>`, `>=`, `==`, `!=`, `is` and `is not`, in a chained comparison one operator at a time. `boundary` does so for `<`, `<=`, `>` and `>=`, `equality` for the rest. These survive when no test uses the one value that tells them apart:
 
@@ -558,6 +560,112 @@ A change is reported as not measured, and does not count for the score, when the
 - **A test does something else from run to run.** It skips itself now and then, or only sometimes reaches the change. The report names such a test. When it catches a change, that counts. When it does not, nobody knows whether it would have the next time. Give random input a fixed seed, and do not let the test depend on the clock, a server or a lock.
 - **A test starts PHP with an environment of its own.** That process then does not know which change is switched on. Give it the variables of the test as well, such as `[...getenv(), 'APP_ENV' => 'test']`.
 
+### Rust
+
+Chaos audits a `.rs` file with the Rust that the project itself uses, from 1.94 on, in the editions 2018, 2021 and 2024. It follows `rust-toolchain.toml`, an override of rustup and `RUSTUP_TOOLCHAIN`. I test it with Rust 1.94.1 and 1.100.1, on Linux only. You install nothing else, in the project or in Rust, and Chaos adds nothing to `Cargo.toml` or `Cargo.lock`. An audit goes as for the other languages:
+
+```text
+chaos audit src/price.rs
+```
+
+Chaos never downloads anything here. When the toolchain of the project or a crate is not on this machine, it stops and says which one. Run `rustup toolchain install` or `cargo fetch` in the project, and start again. A toolchain that `rust-toolchain.toml` names by its `path` is a program that the project chose, so it needs `allow_project_commands = true` in your own settings file. A project that sets a `rustc-workspace-wrapper` is refused, because Chaos needs that place itself. A `rustc-wrapper` such as `sccache` is not used during an audit.
+
+All changes go into one build, each behind a switch, and each run of a test turns one of them on. So an audit starts with a build, which can take minutes the first time, and after that a change costs only the time of its tests. When changes keep the project from compiling, Chaos takes them out and builds again. The build may take half of the time limit. A triage builds the dependencies once for all files of a workspace. Packages in the project itself are built again for each file, so a triage of a large workspace takes longer.
+
+The kinds of change have the same names as for the other languages:
+
+| Kind | Change |
+|---|---|
+| `arithmetic` | Each of `+`, `-`, `*`, `/` and `%` into the others, each of `&`, `\|` and `^` into the others, and `<<` into `>>` and back. The operands stay the same, with brackets around them. A `+` next to a text is left alone. |
+| `assignment` | The same for `+=` and the like. A statement that is only an assignment goes away. |
+| `boundary`, `equality` | Each of `<`, `<=`, `>` and `>=` into the other three and into `==`. `==` into `!=` and back. |
+| `logic` | `&&` and `\|\|` into each other, one operator of a chain at a time and all of them at once, and `!a` into `a`. Methods into their counterpart: `any` and `all`, `min` and `max`, `min_by_key` and `max_by_key`, `is_some` and `is_none`, `is_ok` and `is_err`. `is_empty` gets a `!`. |
+| `condition` | Every test, guard, comparison and `&&` or `\|\|` into `true` and `false`. The test of a loop never becomes `true`. A test with a `let` in it becomes `false` only. A `!` goes in front of a test, of each side of a row of `&&` or `\|\|` and of all sides at once, but not where another change does the same. |
+| `boolean`, `number` | `true` into `false` and back. A number one up and one down, but a `0` without a minus only into `1`. It keeps its base and its type, so `0xff` becomes `0x100`, and `255u8` gets no `256`. |
+| `sign` | `-a` into `a`. |
+| `return` | A value that a function gives back into another one of its type, at each place where it gives one back. |
+| `block` | The whole body of a function into each value that fits its type: `0`, `1` and `-1`, `true` and `false`, an empty and a filled text, a list without and with an item, `None`, and `Some(..)` and `Ok(..)` with each value of what is in them. A type that Chaos does not know gets `Default::default()`. One for which nothing can be made up, such as `impl Display`, is skipped. At most 64 values for each type. |
+| `call` | A statement that is only a call goes away, also with `?` or `.await` behind it, and so do `let _ = a();`, `write!`, `writeln!`, `panic!`, `bail!` and `ensure!`. `println!` and `assert!` stay. |
+| `loop` | A `for` goes over `[]`, a `while` never runs, and `break` and `continue` into each other. |
+| `match` | An arm never matches, when there is a `_` arm for the rest. An arm with a guard gets this from its guard, which becomes `false`. |
+| `collection` | `vec![a]` into `Vec::new()`. In `S { a, b, ..base }` each field goes away, so that it has the value of `base`. |
+| `unwrap` | `trim` and the like, `to_lowercase` and the like and `replace` become the text that they work on. `find` and `rfind`, `starts_with` and `ends_with`, `first` and `last`, and `trim_start` and `trim_end` into each other. The closure of `filter`, `take_while` and `skip_while` lets everything through, `skip(n)` becomes `skip(0)`, and `take(n)` takes all. |
+| `string` | A text into an empty one, and an empty one into a filled one. The text that says how `println!` and the like print never changes. Off by default, as for Python. |
+
+An `if let` that never matches still works out the value it looks at in the editions 2018 and 2021, and no longer does in edition 2024. Both are fair changes, but the same code can give another result after a move to edition 2024.
+
+What is left alone. A place where something would have changed is listed as skipped, with its reason:
+
+- Constants: the value of a `const` or a `static`, the length of an array, the numbers of an enum and what stands in a type. The compiler works them out, so they cannot hold a switch.
+- Patterns, as in an arm of a `match`. A guard does change.
+- The visibility of functions and methods, because a declaration cannot hold a switch. Each `pub` is skipped and counted, also `pub(crate)`.
+- The inside of an `unsafe fn`, since all of it is marked unsafe. cargo-mutants skips those too. An `unsafe` block in another function does change.
+- Macros that Chaos does not know, since only the macro says what its arguments mean. It reads `vec!`, `format!`, `println!`, `write!`, `panic!`, `assert!`, `assert_eq!`, `matches!` and their relatives, and `anyhow!`, `bail!` and `ensure!`. In a `matches!` only the guard changes. `macro_rules!` is left alone.
+- Calls on `log` and `tracing`, and macros such as `info!` and `debug_span!`, are left alone and not counted. A macro of your own with such a name is taken for one of theirs.
+- Code behind `#[cfg(test)]` or `#[test]`, which is not counted either.
+
+A `const fn` does change. Chaos takes the `const` away in the copy, unless a constant uses that function. Then its changes are not measured.
+
+`#[mutants::skip]`, the attribute for cargo-mutants, is not followed. Use `chaos ignore`, or `mutations_off` for a whole kind.
+
+#### Which tests of a Rust project run
+
+Chaos runs what `cargo test` runs for the package of the file: the unit tests of its library and its programs, the programs in `tests/`, and last the doc tests. Tests with `#[ignore]` stay ignored. A test program with `harness = false` counts as one test. First each test runs once without a change, in a process of its own, which tells which changes it reaches. After that each change gets only the tests that reach it, the quickest first, up to the first one that notices it. That test has to fail a second time with the change, and pass without it. A test gets 3 times its usual time and 2 seconds, and on Linux 4 times the memory it uses, but at least 512 MB, or less when `memory_limit` says so.
+
+Packages of the workspace that depend on this one do not run by themselves. A note names them. To run their tests too, name them in `tests`, by their folder. An entry can also be a single test program. The paths count from the folder of `chaos.toml`, or else from the top of the workspace, and only what you name runs, so name the own package as well:
+
+```toml
+tests = [".", "crates/shop"]
+features = ["serde"]
+```
+
+`chaos.toml` stands next to the `Cargo.toml` of the package. Without `features` the project is built with its default features. With a list those come on too, and with `"all"` every one of them. Code behind a feature that is off, or for another system, is not in the build, and its changes are not measured.
+
+`workers` means something else here than for the other languages. Changes are judged one at a time, and the workers run different tests of that one change side by side: the tests of one test program at once, one program after the other, as `cargo test` does. So a test never runs beside itself or beside another change. More workers help where many tests reach a change, and hardly where the first one catches it. `workers` is a maximum, and Chaos may use fewer: when memory or cores are short, when tests fail beside each other, or when they change files in the project.
+
+Doc tests come last, and only for the changes that no other test has noticed. They are compiled once and then run like other tests, so a doc test that fails with a change catches it. Those with `no_run`, `compile_fail` or `ignore` say nothing about a change and are left out. A doc test that also fails without a change is named in a note and decides nothing.
+
+A file that no test has to notice is refused: `build.rs`, a benchmark, an example, a test file, and a module behind `#[cfg(test)]`.
+
+#### When a change to Rust is not measured
+
+These changes do not count for the score. The report counts them by their reason, and the JSON names those that the build left out in `not_compiled`:
+
+- **It does not compile.** Chaos only says so when the same edit by hand does not compile either, for example when a type has no `Default`. The report says how many there are and gives one of them.
+- **A switch does not compile there.** The edit by hand is fine, or Chaos had no time left to find out. This is mostly the borrow checker, which looks at the old code and the new code together.
+- **It is not compiled here.** The code is for another system, or behind a feature that is off. Turn the feature on with `features`.
+- **A test needs others.** A test that only passes after another one in the same program fails when it runs alone. It then decides nothing, the report names it as unreliable, and what only that test reaches is not measured.
+- **A test does something else from run to run**, or passes on your file and not on the one with the changes in it, for example because it reads the source. The report names such a test.
+- **A test starts a program with an environment of its own.** That program does not know which change is switched on. Give it the variables of the test as well, so no `env_clear()`.
+- **There was no time for all tests or doc tests.** One of the others could have noticed the change, so it is not called survived. Raise `time_limit`.
+
+#### What reuse looks at
+
+For Rust the results of an earlier audit also depend on the toolchain, the features, every config file that cargo reads, also above the project, and the runner and linker that such a file names. When one of those changes, everything is tested again. When all results can be reused, nothing is built. There is no reuse when cargo takes packages from a folder outside the project, or when `Cargo.lock` does not say which version of a dependency is used, and a note says so. A linker that is named in `rustflags`, and the one that Rust takes by itself, count by name only, so use `--fresh` after you update one.
+
+The copy lies in your cache folder, so cargo also reads a config file above that folder. When the project itself does not get that file, a note names it.
+
+### Compared with cargo-mutants
+
+This is about cargo-mutants 27.1.0 with its default settings, as its documentation has it.
+
+| | Chaos | cargo-mutants |
+|---|---|---|
+| What is changed | One file at a time | Every source file, or those you choose |
+| How a change is built | All changes of a file in one build, each behind a switch | A build for each change |
+| Comparison | `<` becomes `<=`, `==`, `>` and `>=` | `<` becomes `==` and `>` |
+| Calculation | `+` becomes each of `-`, `*`, `/` and `%` | `+` becomes `-` and `*` |
+| Other changes | Also conditions, numbers, `true` and `false`, calls and assignments that go away, loops, each `return`, and methods such as `trim` and `any` | Values for a whole function, operators, arms and guards of a `match`, fields before a `..base` |
+| A change that does not compile | Not measured, and named | Unviable, and counted |
+| Tests for one change | Those that reach it, up to the first that notices it | `cargo test` for the package |
+| Tests that do not give the same answer each time | Tried again, and the change is not measured when that does not help | One run decides |
+| Time for one change | 3 times the usual time of each test and 2 seconds | 5 times the time of all tests, and at least 20 seconds |
+| Switching changes off | By kind, with `mutations_off`, or one at a time with `chaos ignore` | With `#[mutants::skip]` on a function, and by name or file in its config |
+
+Two kinds of change differ in form. For `a + b % c` cargo-mutants puts the new sign in the text, which gives `a * b % c`, while Chaos keeps what the old sign worked on and makes `a * (b % c)`. And some values for a function are written in another way.
+
+I ran both tools on three files of a Rust project with 523 tests, on two cores. cargo-mutants makes 747 changes there and Chaos TODO-T12. Twenty changes took cargo-mutants 202 seconds, 11 of them for the run without a change, so about 9.5 seconds for each. Chaos took TODO-T12 seconds for each change, with its build and its first run counted in, and TODO-T12 for the three files together, where cargo-mutants took TODO-T12. Of the changes that both make, TODO-T12 got the same answer. `bench/cargo_mutants_gaps.py` lists what cargo-mutants changes in any file and Chaos does not, and `bench/compare_rust.py` makes the whole comparison for a project of yours.
+
 ### Compared with Infection
 
 This is about Infection 0.35.8 with its default settings, as its code has it.
@@ -642,13 +750,16 @@ For TypeScript and JavaScript the copy gets its own `node_modules` folders. They
 
 For PHP the `vendor` folder is copied with the rest, since Composer would load the original project through a link to it. A link in it to a package in the same repository leads to the copy of that package. Outside git, when only a folder above the project has PHPUnit, everything from that folder down is copied, as far as `allowed_folders` permits, and a note says so.
 
-Five settings cannot be set in a project, because a project must not decide what Chaos may copy or run. They go in `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`:
+For Rust the folder that cargo builds in is not copied, whatever a setting calls it. The copy has to hold the whole workspace and every package that it takes from a folder. When one of those is outside the copy, or in `exclude`, the project is refused with a message that names it. Outside git the whole workspace is copied, as far as `allowed_folders` permits, and a note says so.
+
+Six settings cannot be set in a project, because a project must not decide what Chaos may copy or run. They go in `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml`:
 
 ```toml
 allowed_folders = ["~/code"]
 allow_project_commands = false
 node = "~/.nvm/versions/node/v22.20.0/bin/node"
 php = "/usr/bin/php8.4"
+cargo = "~/.cargo/bin/cargo"
 languages_off = []
 ```
 
@@ -667,7 +778,7 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - The tests see the paths of the copy. For PHP, a test that expects the full path of your project fails without any change, and that stops the audit. For TypeScript and JavaScript such a test is left out, and a transformer, resolver or plugin of your own that looks at full paths gets those of the copy.
 - A TypeScript or JavaScript project with a global setup, or with a test that always fails, can take several times longer to audit, because many changes then get a new session of the runner.
 - In a vitest workspace, tests are compared by name to choose the config. A test whose name is another one each time, with a random part or a full path, counts as lost there, and then the config of the package is used. Of two cases of `test.each` whose names only differ in digits, one can stand in for another that is lost. The same test on random data can make the choice differ between two audits. When the system stops the process that loads the config above, that config is not used, and the report says so. Set `runner_config` in such a project.
-- The copies live in `$XDG_CACHE_HOME/chaos/sandboxes`, else `~/.cache/chaos/sandboxes`, and are deleted at the end. Every worker has its own copy, so a 1 GB project with four workers needs about 4 GB there, less on a file system that shares blocks between copies. Chaos makes no extra copies once less than 512 MB would be left.
+- The copies live in `$XDG_CACHE_HOME/chaos/sandboxes`, else `~/.cache/chaos/sandboxes`, and are deleted at the end. Every worker has its own copy, except for Rust, where all workers share one. So a 1 GB project with four workers needs about 4 GB there, less on a file system that shares blocks between copies. Chaos makes no extra copies once less than 512 MB would be left.
 - Runs are saved in `chaos/runs` in the same cache folder, readable only by you. They hold pieces of the audited code and the names of tests. The newest 200 are kept. When a run cannot be saved, or when the time is up before Chaos has looked at the whole file, the report has no id and says why. A file without anything to change has no run either.
 - A Unix socket path is limited to about 100 bytes, and the sockets live in that cache folder. When its path is too long, Chaos says so: set `XDG_CACHE_HOME` to a shorter folder.
 - A mutant that takes far longer than usual counts as timed out. On Linux, time in which other programs kept it from running does not count, up to 60 seconds. On macOS it does count, so leave the machine some room there.
@@ -681,8 +792,13 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - For PHP, a test that skips itself at random can do so in both runs with a change and not in the run without it that is made in between. The change is then reported as survived, though nothing was tested. Another program that holds what the test waits for, such as a lock or a port, can do the same.
 - For PHP, an error from a `match` or an array that is written over several lines can name another line of it than in your file. A test that expects the exact line of such an error can fail on the copy, and so can a test that reads the source of the audited file. The audit then stops and names the test.
 - The config that PHPUnit 13.5 writes makes PHPUnit fail its own run when `memory_limit` in PHP is not -1, as in the official Docker images. The audit then stops with that message. Set `memory_limit` to -1, or take `warnWhenPhpIsNotConfiguredForDevelopment` out of the config.
+- For Rust, the build takes disk space for as long as a command runs: about 300 MB for a small project, and more with many dependencies. Chaos does not start a build with less than 1 GB free.
+- For Rust on macOS there is no hard memory limit for a test. The system takes the limit and does not keep it, so only the look that Chaos takes at the memory every now and then stops a change that asks for more and more.
+- For Rust, each test runs in a process of its own. When the audited file has a `static` that can change, or changes the environment or the current folder, each survivor is also tried once with all tests of its programs in one process, because a test can see what another has left behind. When only another file keeps something that way, Chaos does not do that, since it can take longer than the rest of the audit. A note then names the file and how many survivors `cargo test` may still notice.
+- For Rust, what an expression makes on the way and does not give back, such as the guard of a lock, can go away a little earlier in the copy than in your code: at the end of the expression with a change in it, and not at the end of the statement. Before edition 2024, what the head of a `match` or an `if let` at the end of a function makes can go away at another moment too. A test that fails because of that is named and decides nothing.
+- For Rust, a script of a version manager that stands in front of a rustup older than 1.28 hides that version from Chaos. Such a rustup can then download a toolchain that is missing.
 - For TypeScript and JavaScript only the tests of the nearest package run, unless a vitest config above it lists the package as a project and runs all of its tests too. Otherwise the tests of other packages in a workspace do not run, and the report says so. Tests that run in a browser or only check types are left out too.
-- Tests that fail without any change are left out for TypeScript and JavaScript, and the report names them. A change that only they would notice survives or is not measured. For Python and PHP such a test stops the audit.
+- Tests that fail without any change are left out for TypeScript and JavaScript, and the report names them. A change that only they would notice survives or is not measured. For Python and PHP such a test stops the audit, and for Rust too, unless it is a doc test.
 - The copy of the project has no `.git`. A vitest test that asks git for the history or the status of the project fails there without any change, so it is not used, and the report names the file.
 - With vitest and jest, the tests of a change get three times what they usually take and 2 seconds more, or one and a half times and 5 seconds more when that is longer. After that the change counts as timed out.
 - When a process that runs the tests is stopped from outside, as the system does when memory runs out, the tests run again, and the report says how often that happened. If it keeps happening, the change is not measured, and the report names the signal.

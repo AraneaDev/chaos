@@ -1,7 +1,7 @@
 {
   "name": "chaos",
   "version": "0.1.0",
-  "description": "Mutation testing for Python, TypeScript, JavaScript and PHP: find where your tests are weak, add tests that catch what they miss, and check your own change before you call it done.",
+  "description": "Mutation testing for Python, TypeScript, JavaScript, PHP and Rust: find where your tests are weak, add tests that catch what they miss, and check your own change before you call it done.",
   "author": {
     "name": "AraneaDev",
     "url": "https://github.com/AraneaDev"
@@ -15,6 +15,7 @@
     "python",
     "typescript",
     "javascript",
-    "php"
+    "php",
+    "rust"
   ]
 }

@@ -3,7 +3,7 @@ name = "chaos"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Mutation testing for Python, TypeScript, JavaScript and PHP, written in Rust"
+description = "Mutation testing for Python, TypeScript, JavaScript, PHP and Rust, written in Rust"
 license = "MIT"
 publish = false
 
