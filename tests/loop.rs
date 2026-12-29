@@ -1020,6 +1020,54 @@ fn a_package_that_does_not_build_is_built_for_one_file_of_a_triage() {
     );
     assert_eq!(lines_in(&count), 2 * of_one, "it was built for each file");
 }
+
+#[test]
+fn a_list_refuses_what_an_audit_refuses() {
+    let project = Project::priced_rust();
+    project.write("src/lib.rs", "#[cfg(test)]\nmod testing;\n");
+    project.write(
+        "src/testing.rs",
+        "pub fn f(a: i32) -> i32 {\n    a * 3\n}\n",
+    );
+    let said = |command: &[&str]| {
+        let output = project.chaos(command).output().unwrap();
+        assert!(!output.status.success(), "{command:?}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let of_audit = said(&["audit", "src/testing.rs"]);
+    assert!(of_audit.contains("src/testing.rs"), "{of_audit}");
+    assert_eq!(said(&["audit", "src/testing.rs", "--list"]), of_audit);
+    let old = "[package]\nname = \"price\"\nversion = \"0.1.0\"\nedition = \"2015\"\n";
+    project.write("Cargo.toml", old);
+    let of_audit = said(&["audit", "src/lib.rs"]);
+    assert!(of_audit.contains("2015"), "{of_audit}");
+    assert_eq!(said(&["audit", "src/lib.rs", "--list"]), of_audit);
+}
+
+#[test]
+fn settings_at_the_top_of_a_workspace_are_told_to_be_unread() {
+    let project = Project::new();
+    project.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    );
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    project.write("app/Cargo.toml", manifest);
+    let code = "pub fn f(a: i32) -> i32 {\n    a * 3\n}\n#[test]\nfn is_six() {\n    \
+                assert_eq!(f(2), 6);\n}\n";
+    project.write("app/src/lib.rs", code);
+    project.write("chaos.toml", "workers = 1\n");
+    let told = || {
+        let audit = chaos_json(&project, &["audit", "app/src/lib.rs"]);
+        audit["notes"]
+            .to_string()
+            .contains("is not read for this package")
+    };
+    assert!(told());
+    project.write("app/chaos.toml", "workers = 1\n");
+    assert!(!told());
+}
+
 #[test]
 fn a_stopped_triage_of_rust_files_leaves_nothing() {
     let project = Project::priced_rust();

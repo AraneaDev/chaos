@@ -223,10 +223,14 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     }
     let language = location.language;
     let file = shown_name(&location.file, &location.root);
+    let chosen = request.chosen_lines(&location.file)?;
+    if language == Language::Rust && !chosen.is_empty() {
+        rust::check_unasked(&location.file, &location.root)?;
+    }
     // As for an audit: a file that cannot be read stops the list.
     let ignored = load_ignored(&location.root)?;
     let of_file = ignored.of_file(&file);
-    let mut subset = request.chosen_lines(&location.file)?.subset();
+    let mut subset = chosen.subset();
     subset.ignored = of_file.keys().cloned().collect();
     let Read {
         source,
@@ -778,6 +782,7 @@ impl Job<'_> {
         }
         if let TestRunner::Cargo(workspace) = &runner {
             notes.extend(workspace.configs_note());
+            notes.extend(unread_settings_note(workspace));
         }
         // Before the copy, so that a change after this shows in the one after the tests.
         let print = match reuse {
@@ -955,6 +960,18 @@ impl Job<'_> {
 
 fn not_saved(why: &dyn std::fmt::Display) -> String {
     format!("This audit is not saved as a run: {why}")
+}
+
+/// Tells of a `chaos.toml` at the top of the workspace, when the package has none.
+fn unread_settings_note(workspace: &Workspace) -> Option<String> {
+    let [unread, own] = [&workspace.root, &workspace.folder].map(|it| it.join("chaos.toml"));
+    (unread.is_file() && !own.is_file()).then(|| {
+        format!(
+            "{} is not read for this package, only one next to its Cargo.toml: {}.",
+            unread.display(),
+            own.display()
+        )
+    })
 }
 
 fn not_for_reuse(why: &str) -> String {

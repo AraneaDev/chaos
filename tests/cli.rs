@@ -3487,7 +3487,10 @@ fn check_counts_a_python_newer_than_supported_as_off() {
 #[test]
 fn list_shows_the_mutants_of_a_rust_file() {
     let project = Project::priced();
-    project.write("crate/Cargo.toml", "[package]\nname = \"a\"\n");
+    project.write(
+        "crate/Cargo.toml",
+        "[package]\nname = \"a\"\nedition = \"2021\"\n",
+    );
     project.write(
         "crate/src/lib.rs",
         "pub fn total(a: i32, b: i32) -> i32 {\n    let c = a;\n    c & b\n}\n",
@@ -3526,7 +3529,10 @@ fn list_shows_the_mutants_of_a_rust_file() {
 #[test]
 fn list_of_a_rust_file_as_json_has_the_place_of_each_mutant_and_why_others_are_not_made() {
     let project = Project::priced();
-    project.write("crate/Cargo.toml", "[package]\nname = \"a\"\n");
+    project.write(
+        "crate/Cargo.toml",
+        "[package]\nname = \"a\"\nedition = \"2021\"\n",
+    );
     let source =
         "\u{feff}const A: u8 = 1;\r\nfn f() { g(\"é😀\"); assert!({ for a in b {} c }); }\r\n";
     project.write("crate/src/lib.rs", source);

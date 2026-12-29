@@ -619,7 +619,7 @@ tests = [".", "crates/shop"]
 features = ["serde"]
 ```
 
-`chaos.toml` stands next to the `Cargo.toml` of the package. Without `features` the project is built with its default features. With a list those come on too, each in every package that has it, and with `"all"` every one of them. To turn one on in a single package, write it as `"shop/serde"`. A feature that none of the packages has stops the audit with a message. Code behind a feature that is off, or for another system, is not in the build, and its changes are not measured.
+`chaos.toml` stands next to the `Cargo.toml` of the package. One at the top of the workspace is not read for a package below it, and a note says so when the package has none. Without `features` the project is built with its default features. With a list those come on too, each in every package that has it, and with `"all"` every one of them. To turn one on in a single package, write it as `"shop/serde"`. A feature that none of the packages has stops the audit with a message. Code behind a feature that is off, or for another system, is not in the build, and its changes are not measured.
 
 `workers` means something else here than for the other languages. Changes are judged one at a time, and the workers run different tests of that one change side by side: the tests of one test program at once, one program after the other, as `cargo test` does. So a test never runs beside itself or beside another change. More workers help where many tests reach a change, and hardly where the first one catches it. `workers` is a maximum, and Chaos may use fewer: when memory or cores are short, when no test program has that many tests, when tests fail beside each other, or when they change files in the project. The report says why.
 
@@ -640,6 +640,15 @@ These changes do not count for the score. The report counts them by their reason
 - **A test starts a program with an environment of its own.** That program does not know which change is switched on. Give it the variables of the test as well, so no `env_clear()`.
 - **A doc test could have noticed it, and Chaos could not use that doc test.** It does not build or work with the changes in the file, it cannot be listed, or it shares its name with another one and only one of them works. A note says which it was.
 - **There was no time for all tests or doc tests.** One of the others could have noticed the change, so it is not called survived. Raise `time_limit`.
+
+#### What the JSON has for Rust
+
+| Field | What it says |
+|---|---|
+| `tests_run` | How many tests ran before the changes were tried |
+| `test_programs` | The test programs that were built and run, by the name of their target |
+| `doc_tests` | How many doc tests ran |
+| `phases_ms` | How many milliseconds each part took: `building` the project with all changes in it, the `first_run` of every test without a change, and the tests with the `changes` |
 
 #### What reuse looks at
 
