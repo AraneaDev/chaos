@@ -13,9 +13,11 @@ use chaos::rust::session::{End, Job, JobEnd, Session, Tests, make_lost_file, mem
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -338,9 +340,53 @@ async fn a_log_does_not_hide_a_pass() {
 
 #[tokio::test]
 async fn other_output_is_never_an_early_exit() {
-    let test = "ends::leaves_a_child_that_prints_all_the_time";
-    let unclear = unclear_ends(test, 200).await;
-    assert!(unclear < 100, "{unclear}");
+    // How often it is unclear says how the machine divides its processors, and nothing about Chaos.
+    unclear_ends("ends::leaves_a_child_that_prints_all_the_time", 200).await;
+}
+
+/// What a harness writes to stdout when it runs this test, one text for each time it writes.
+fn writes(test: &str) -> Vec<String> {
+    let (read, write) = UnixDatagram::pair().unwrap();
+    let mut harness = Command::new(Built::get().program("lib").file)
+        .args(["--exact", test, "--test-threads", "1", "--show-output"])
+        .stdout(OwnedFd::from(write.try_clone().unwrap()))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let reader = std::thread::spawn(move || {
+        let (mut texts, mut buffer) = (Vec::new(), [0; 4096]);
+        while let count @ 1.. = read.recv(&mut buffer).unwrap() {
+            texts.push(String::from_utf8(buffer[..count].to_vec()).unwrap());
+        }
+        texts
+    });
+    assert!(harness.wait().unwrap().success());
+    // An empty one, which no harness writes, ends the list.
+    write.send(&[]).unwrap();
+    reader.join().unwrap()
+}
+
+/// The same without luck: the text of another at each place where it can come between.
+#[tokio::test]
+async fn other_output_can_come_between_all_that_a_harness_writes() {
+    // It prints nothing to stdout itself.
+    let test = "ends::logs_all_the_time";
+    let writes = writes(test);
+    let last = |text: &str| writes.iter().rposition(|write| write.contains(text));
+    let (names, numbers) = (last("successes:\n").unwrap(), last("; finished").unwrap());
+    let folder = TempDir::new().unwrap();
+    let printed = folder.path().join("printed");
+    let program = script(folder.path(), &format!("cat '{}'", printed.display()));
+    for other in ["", "a line\n", "a part"] {
+        for at in 0..=writes.len() {
+            let (before, after) = (writes[..at].concat(), writes[at..].concat());
+            fs::write(&printed, format!("{before}{other}{after}")).unwrap();
+            let is_damaged = !other.is_empty() && at > names && at <= numbers;
+            let expected = if is_damaged { End::Unclear } else { passed(1) };
+            let end = run(&program, test, None).await.end;
+            assert_eq!(end, expected, "{before:?} {other:?} {after:?}");
+        }
+    }
 }
 
 #[tokio::test]
