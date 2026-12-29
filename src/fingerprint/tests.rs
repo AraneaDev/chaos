@@ -97,6 +97,7 @@ fn what_the_build_says_is_used_again_unless_the_time_was_up() {
         ("in the head of something with too much code in it", true),
         ("a switch would change a copy here", true),
         (reasons::NO_TIME_TO_TRY, false),
+        (reasons::NO_EDIT_SEEN, false),
         (crate::schedule::reason::LOST_PROCESS, false),
         (crate::schedule::reason::TIME_UP, false),
     ] {

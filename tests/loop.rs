@@ -741,6 +741,94 @@ fn a_runner_outside_the_project_counts() {
     }
 }
 
+/// Doc tests are in the comments of any file, and one of them can be all that catches a change.
+#[test]
+fn a_doc_test_counts_for_reuse() {
+    let project = Project::priced_rust();
+    let source = "mod other;\npub use other::g;\npub fn f(a: i32) -> i32 {\n    a * 3\n}\n\
+                  pub fn large(a: i32) -> bool {\n    a > 100\n}\n\
+                  #[test]\nfn is_large() {\n    large(200);\n}\n";
+    project.write("src/lib.rs", source);
+    let other = |text: &str| {
+        let text = format!("/// ```\n/// {text}\n/// ```\npub fn g() {{}}\n");
+        project.write("src/other.rs", &text);
+    };
+    let audit = || chaos_json(&project, &["audit", "src/lib.rs"]);
+    let count = |audit: &Value| (audit["killed"].as_u64(), audit["survived"].as_u64());
+    other("assert_eq!(price::f(2), 6);");
+    let first = audit();
+    let (killed, survived) = count(&first);
+    assert!(killed > Some(0) && survived > Some(0), "{first}");
+    assert_eq!(first["doc_tests"], 1, "{first}");
+    let second = audit();
+    let both = killed.unwrap() + survived.unwrap();
+    assert_eq!(second["reused"].as_u64(), Some(both), "{second}");
+    assert_eq!(count(&second), (killed, survived), "{second}");
+
+    // Only a comment has changed, in another file.
+    other("price::f(2);");
+    let third = audit();
+    assert_eq!(third["reused"], 0, "{third}");
+    assert_eq!(count(&third).0, Some(0), "{third}");
+
+    // One that fails by itself can work the next time, and catch what is left.
+    other("assert!(std::env::args().count() > 9);");
+    assert_eq!(audit()["reused"], 0);
+    let again = audit();
+    assert_eq!(again["reused"], 0, "{again}");
+    assert_eq!(count(&again).0, Some(0), "{again}");
+}
+
+#[test]
+fn doc_tests_that_cannot_be_built_can_be_there_the_next_time() {
+    let project = Project::priced_rust();
+    let source = "/// ```\n/// assert_eq!(price::f(2), 6);\n/// ```\n\
+                  pub fn f(a: i32) -> i32 {\n    a * 3\n}\n";
+    project.write("src/lib.rs", source);
+    let variables = [("RUSTDOCFLAGS", Path::new("--no-such-option"))];
+    for _ in 0..2 {
+        let audit = chaos_json_with(&project, &variables, &["audit", "src/lib.rs"]);
+        let notes = audit["notes"].to_string();
+        assert!(notes.contains("cannot be built, also without"), "{audit}");
+        assert_eq!(audit["partial"], false, "{audit}");
+        assert_eq!(audit["reused"], 0, "{audit}");
+    }
+}
+
+/// It can change without the compiler, and it says which doc tests pass.
+#[test]
+fn another_rustdoc_counts() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let project = Project::priced_rust();
+    let output = Command::new("rustc").args(["--print", "sysroot"]).output();
+    let real = String::from_utf8(output.unwrap().stdout).unwrap();
+    let real = Path::new(real.trim());
+    let own = project.base().join("own");
+    let script = |file: &str, text: &str| {
+        project.write(&format!("../{file}"), &format!("#!/bin/sh\n{text}\n"));
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(project.base().join(file), mode).unwrap();
+    };
+    for name in ["cargo", "rustc", "rustdoc"] {
+        let real = real.join("bin").join(name);
+        script(&format!("own/bin/{name}"), &format!("exec {real:?} \"$@\""));
+        let text = format!("[ \"$2\" = sysroot ] && echo {own:?} && exit\nexec {real:?} \"$@\"");
+        script(&format!("bin/{name}"), &text);
+    }
+    symlink(real.join("lib"), own.join("lib")).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::split_paths(&path);
+    let path = std::iter::once(project.base().join("bin")).chain(path);
+    let path = std::env::join_paths(path).unwrap();
+    nothing_is_reused_after(&project, &[("PATH", Path::new(&path))], || {
+        let real = real.join("bin/rustdoc");
+        script(
+            "own/bin/rustdoc",
+            &format!("# another\nexec {real:?} \"$@\""),
+        );
+    });
+}
+
 /// The variable of cargo with the runner for this machine.
 fn runner_variable() -> String {
     let output = Command::new("rustc").arg("-vV").output().unwrap();

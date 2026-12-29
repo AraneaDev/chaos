@@ -110,6 +110,8 @@ pub struct OfRust {
     pub tests_run: usize,
     /// The doc tests that were run, for the changes that no other test has noticed.
     pub doc_tests: usize,
+    /// Some of them fail without a change too. The next time they can work, and notice something.
+    pub do_doc_tests_fail: bool,
     /// The changes that are proven not to compile, so that no test can say anything about them.
     pub left_out: Vec<LeftOut>,
     /// Those that the build did not have in it, for whatever reason. Some are in `left_out` too.

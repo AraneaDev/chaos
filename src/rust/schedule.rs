@@ -382,6 +382,7 @@ async fn audit<'a, P: Fn(Progress)>(
     tally.lock().unwrap().settle_all();
     rust.changes = began.elapsed();
     rust.doc_tests = doc_tests.run;
+    rust.do_doc_tests_fail = doc_tests.do_some_fail;
 
     let left_notes = left.notes();
     let is_whole = left_notes.is_empty() && !doc_tests.is_partial;

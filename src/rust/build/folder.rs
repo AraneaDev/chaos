@@ -153,7 +153,7 @@ impl BuildFolder {
     /// the next one, and their many megabytes go. Libraries and build scripts stay. Cargo gives what
     /// it builds of another copy other names, so it does not miss them.
     fn clear_programs(&self) -> io::Result<()> {
-        for other in ["o", "u"] {
+        for other in ["o", "u", "d"] {
             let other = self.folder.join(other);
             if other.exists() {
                 remove_tree(&other)?;

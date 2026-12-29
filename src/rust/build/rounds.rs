@@ -12,7 +12,9 @@ use super::edits::{Edits, is_of_new_code};
 use super::errors::{Blame, Fault, blame, function_of, holds};
 use super::names::{ConstNames, Needed};
 use super::proof::proven;
-use super::{DOES_NOT_COMPILE, NO_SWITCH_HERE, NO_TIME_TO_TRY, NOT_TRIED, NOT_WITH_OTHERS};
+use super::{
+    DOES_NOT_COMPILE, NO_EDIT_SEEN, NO_SWITCH_HERE, NO_TIME_TO_TRY, NOT_TRIED, NOT_WITH_OTHERS,
+};
 use crate::rust::instrument::{Instrumented, Without};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -645,6 +647,8 @@ impl Search {
                 self.reasons.insert(id, not_tried);
             }
         }
+        let unseen = self.edits.unseen(self.is_late).into_iter();
+        (self.reasons).extend(unseen.map(|id| (id, NO_EDIT_SEEN)));
     }
 }
 
@@ -850,6 +854,37 @@ mod tests {
         assert_eq!(rest.switched, [0; 0]);
         assert_eq!(search.after(None, &rest, false), Next::Done);
         assert_eq!(search.reason(1), Some(NO_TIME_TO_TRY));
+    }
+
+    #[test]
+    fn an_edit_that_was_not_tried_for_lack_of_time_is_told() {
+        let functions = [vec![1]];
+        let failed = BTreeSet::from([error(0, None)]);
+        for has_time in [true, false] {
+            let known = Known {
+                replaceable: [1].into(),
+                ..Known::default()
+            };
+            let mut search = Search::new(&written(&functions, &Without::default()), known, 40);
+            // Until it has failed alone, there is time.
+            while search.edits().is_empty() {
+                let now = written(&functions, &search.without());
+                let faults = (!now.switched.is_empty()).then_some(&failed);
+                let is_last = search.rounds() > 0 && faults.is_some();
+                search.after(faults, &now, has_time || !is_last);
+                assert!(search.rounds() < 10);
+            }
+            if has_time {
+                let made = written(&functions, &Without::default());
+                search.after(None, &made, true);
+            }
+            let expected = if has_time {
+                NO_SWITCH_HERE
+            } else {
+                NO_EDIT_SEEN
+            };
+            assert_eq!(search.reason(1), Some(expected));
+        }
     }
 
     #[test]

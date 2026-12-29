@@ -571,6 +571,7 @@ async fn audit_located(
         let reason = change.reason.clone();
         saved.insert(change.number, SavedResult::Ignored { reason });
     }
+    let of_rust = results.as_ref().and_then(|r| r.of_rust.as_ref());
     let run = NewRun {
         strings: settings.strings,
         mutations_off: settings.mutations_off,
@@ -580,7 +581,8 @@ async fn audit_located(
             || report.test_files_not_tried > 0
             || report.still_running.is_some()
             || !report.unreliable_tests.is_empty()
-            || results.as_ref().is_some_and(|r| r.config_above_unused),
+            || results.as_ref().is_some_and(|r| r.config_above_unused)
+            || of_rust.is_some_and(|of| of.do_doc_tests_fail),
         notes: report.notes.clone(),
         test_files_left_out: report.test_files_left_out,
         test_files_not_tried: report.test_files_not_tried,

@@ -67,6 +67,8 @@ pub const NO_TIME_TO_TRY: &str =
     "no time to try it alone: the build failed with it and others together";
 /// Without a switch it is fine, or there was no round left to see that. See `edits`.
 pub const NO_SWITCH_HERE: &str = "a switch does not compile here";
+/// The same, when the time was up before that was seen, or cargo or the linker failed.
+pub const NO_EDIT_SEEN: &str = "a switch does not compile here, and it was not tried without one";
 pub const NOT_COMPILED_HERE: &str = "not compiled here: another system or a feature that is off";
 
 const NOT_BUILT: &str =
@@ -436,7 +438,7 @@ fn sort_out(
 fn reason_of(found: Option<&'static str>, own: &'static str) -> &'static str {
     match found {
         // It says more there: the switch can be what does not compile.
-        Some(DOES_NOT_COMPILE | NO_SWITCH_HERE) if own != NO_COMPILE => own,
+        Some(DOES_NOT_COMPILE | NO_SWITCH_HERE | NO_EDIT_SEEN) if own != NO_COMPILE => own,
         Some(found) => found,
         None => own,
     }

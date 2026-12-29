@@ -47,6 +47,8 @@ pub struct DocTestsRun {
     /// Failed or changed their minds without a change, and have no note.
     pub unreliable: Vec<String>,
     pub is_partial: bool,
+    /// Also on the file of the project, or none can be built there.
+    pub do_some_fail: bool,
 }
 
 /// Whether the package has doc tests that run.
@@ -140,6 +142,7 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
                 not_measured(tally, &open, NOT_BUILT);
                 done.without(&format!("Chaos could not build them:\n{error}"));
             } else {
+                done.do_some_fail = true;
                 done.notes.push(format!(
                     "The doc tests of this package cannot be built, also without a change:\n{error}"
                 ));
@@ -281,6 +284,7 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
         let names: Vec<&str> = all.iter().map(|(_, name)| name.as_str()).collect();
         names.join(", ")
     };
+    done.do_some_fail = !broken.is_empty();
     if !broken.is_empty() {
         let (these, them) = match broken.len() {
             1 => ("This doc test fails", "it"),

@@ -132,6 +132,8 @@ pub(super) fn make(
 pub(super) struct Edits {
     unsure: BTreeSet<u32>,
     alone: Option<u32>,
+    /// What was unsure when a build of edits failed for a reason that is not in the code.
+    given_up: BTreeSet<u32>,
 }
 
 impl Edits {
@@ -141,6 +143,13 @@ impl Edits {
 
     pub fn clear(&mut self) {
         *self = Edits::default();
+    }
+
+    /// Those of which another build of the same files can still show that the edit fails too.
+    /// `is_late` when there was no time for what is left.
+    pub fn unseen(&self, is_late: bool) -> BTreeSet<u32> {
+        let left = self.unsure.iter().filter(|_| is_late);
+        left.chain(&self.given_up).copied().collect()
     }
 
     /// What to make now, for `make`, which can leave some for later. `leaking` are those of
@@ -175,7 +184,7 @@ impl Edits {
             faults.iter().filter(is_of_code)
         };
         if faults().next().is_none() {
-            self.clear();
+            self.given_up = std::mem::take(&mut self.unsure);
             return BTreeSet::new();
         }
         let failed: BTreeSet<u32> = if let [id] = tried[..] {
@@ -254,6 +263,7 @@ const fn last(c: u8) -> u8 { c * 7 }";
         let edits = || Edits {
             unsure: made.switched.iter().copied().collect(),
             alone: None,
+            ..Edits::default()
         };
         let after = |made: &Instrumented, code: &str, text: &str| {
             let at = made.source.find(text).unwrap();

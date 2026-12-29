@@ -492,12 +492,17 @@ impl Print {
     }
 
     /// Of a Rust project: the toolchain, what cargo says about the workspace, every config file that
-    /// cargo reads, also those above the project or the copy, and the programs that those name. The files of the workspace are in `files`
-    /// already, and so is `Cargo.lock`, which has a checksum of each package from elsewhere.
+    /// cargo reads, and the programs that those name. `files` has the rest: the code with its doc
+    /// tests, and `Cargo.lock` with a checksum of each package from elsewhere.
     fn rust(&mut self, workspace: &Workspace, copy_root: &Path) -> Option<()> {
         self.part("rust");
         self.program(&workspace.toolchain.cargo)?;
         self.program(&workspace.toolchain.rustc)?;
+        // It compiles the doc tests, and not every toolchain has it.
+        let rustdoc = workspace.toolchain.rustc.with_file_name("rustdoc");
+        if rustdoc.exists() {
+            self.program(&rustdoc)?;
+        }
         // With `rustc -vV` and the features.
         self.field(format!("{workspace:?}").as_bytes());
         let configs = Configs::of_audit(workspace);
