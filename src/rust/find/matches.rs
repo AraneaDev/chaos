@@ -1,13 +1,24 @@
-//! `match`: an arm that is left out.
+//! `match`: an arm that is left out, and what its pattern takes.
 
 use super::conditions::has_let;
 use super::*;
 
 /// A pattern and its guard. The guard is a part of the pattern in the tree.
-fn parts(arm: &Arm) -> (&Pat, Option<&Expr>) {
+fn parts_of_arm(arm: &Arm) -> (&Pat, Option<&Expr>) {
     match &arm.pat {
         Pat::Guard(node) => (&node.pat, Some(&node.guard)),
         other => (other, None),
+    }
+}
+
+/// Whether it takes every value: `_` or a name. A name with a capital is that of a constant.
+fn is_for_the_rest(arm: &Arm) -> bool {
+    match parts_of_arm(arm) {
+        (Pat::Wild(_), None) => true,
+        (Pat::Ident(name), None) => {
+            name.subpat.is_none() && !name.ident.to_string().starts_with(char::is_uppercase)
+        }
+        _ => false,
     }
 }
 
@@ -17,16 +28,16 @@ impl Finder<'_> {
         let arms: Vec<&Arm> = (node.arms.iter())
             .filter(|arm| !is_test(&arm.attrs))
             .collect();
-        // Without an arm for all the rest the compiler does not let one go.
-        let has_rest = (arms.iter()).any(|arm| matches!(parts(arm), (Pat::Wild(_), None)));
-        for arm in arms {
-            let (pattern, guard) = parts(arm);
+        // Without a later arm for all the rest the compiler does not let one go.
+        let last = arms.iter().rposition(|arm| is_for_the_rest(arm));
+        for (index, arm) in arms.iter().enumerate() {
+            let (pattern, guard) = parts_of_arm(arm);
+            let has_rest = last.is_some_and(|last| index < last);
             // Once the guard is false the arm is left out as well.
             let by_guard =
                 guard.is_some_and(|guard| !has_let(guard) && self.wanted(Mutator::Condition));
-            let is_rest = matches!((pattern, guard), (Pat::Wild(_), None));
             let range = span_of(pattern);
-            if has_rest && !is_rest && !by_guard && !self.too_long(Mutator::Match, range) {
+            if has_rest && !by_guard && !self.too_long(Mutator::Match, range) {
                 let place = Place::MatchCase {
                     guard: guard.map(span_of),
                     colon: place_of(arm.fat_arrow_token.spans[0]).start,
@@ -57,21 +68,32 @@ mod tests {
 
     #[test]
     fn an_arm_is_left_out_when_there_is_one_for_the_rest() {
-        let src = "match a { 1 | 2 => b, Some(c) if d => c, #[e] f => g, _ => h }";
+        let src = "match a { -1 => b, Some(c) if d => c, #[e] f => g, _ => h }";
         assert_eq!(
             made(src, Match),
-            ["1:11 1 | 2 -> never matches", "1:47 f -> never matches"]
+            ["1:11 -1 -> never matches", "1:44 f -> never matches"]
         );
-        let m = one(src, "1:11 1 | 2 -> never matches");
+        let m = one(src, "1:11 -1 -> never matches");
         let colon = START + src.find("=>").unwrap();
         assert_eq!(m.place, Place::MatchCase { guard: None, colon });
         for src in [
-            "match a { 1 => b, c => d }",
-            "match a { 1 => b, _ if c => d, e => f }",
+            "match a { 1 => b, C => d }",
+            "match a { 1 => b, _ if c => d }",
             "match a { _ => b }",
+            "match a { b => c }",
         ] {
             assert!(made(src, Match).is_empty(), "{src}");
         }
+    }
+
+    #[test]
+    fn a_name_takes_the_rest_too() {
+        let src = "match a { 1 => b, _ if c => d, e => f }";
+        assert_eq!(made(src, Match), ["1:11 1 -> never matches"]);
+        let src = "match a { 1 => b, mut c => d, _ => e }";
+        assert_eq!(made(src, Match).len(), 2);
+        // Nothing comes to what is behind it.
+        assert!(made("match a { _ => b, 1 => c }", Match).is_empty());
     }
 
     #[test]
