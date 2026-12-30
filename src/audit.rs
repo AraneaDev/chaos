@@ -342,14 +342,18 @@ impl Read {
     fn put_back(&mut self, outcomes: &mut BTreeMap<u32, Outcome>) {
         let covered = std::mem::take(&mut self.covered);
         for (mutant, by) in covered {
-            match outcomes.get(&by) {
-                Some(none @ (Outcome::NotMeasured { .. } | Outcome::NotRun { .. })) => {
-                    let none = none.clone();
-                    outcomes.insert(mutant.id, none);
-                    self.chosen.push(mutant);
+            let none = match outcomes.get(&by) {
+                Some(none @ (Outcome::NotMeasured { .. } | Outcome::NotRun { .. })) => none.clone(),
+                Some(_) => {
+                    self.covered.push((mutant, by));
+                    continue;
                 }
-                _ => self.covered.push((mutant, by)),
-            }
+                None => Outcome::NotMeasured {
+                    reason: "the change that covers it has no result",
+                },
+            };
+            outcomes.insert(mutant.id, none);
+            self.chosen.push(mutant);
         }
         self.chosen.sort_by_key(|m| m.id);
     }
@@ -1471,6 +1475,11 @@ mod tests {
         read.put_back(&mut outcomes);
         assert_eq!((read.covered.len(), &outcomes), (1, &before));
         // Without one it has none either, and that is said.
+        let mut nothing = BTreeMap::new();
+        let mut read = read_of("if (a) f();\n", &Subset::default());
+        read.put_back(&mut nothing);
+        assert!(matches!(nothing[&3], Outcome::NotMeasured { .. }));
+        assert!(read.covered.is_empty());
         for none in [
             Outcome::NotRun { reason: "no time" },
             Outcome::NotMeasured { reason: "why" },
