@@ -106,7 +106,7 @@ struct AuditArgs {
     /// Leave string literals alone, also when chaos.toml says `strings = true`
     #[arg(long, conflicts_with = "strings")]
     no_strings: bool,
-    /// Show at most this many places with survivors
+    /// Show at most this many places with survivors, and for Rust as many patterns with values that no test uses
     #[arg(long, value_name = "N")]
     max_survivors: Option<usize>,
     /// Stop after this many seconds, for the whole audit [default: chaos.toml, else 900]
