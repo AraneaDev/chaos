@@ -43,6 +43,11 @@ pub(crate) struct Remembered {
 }
 
 impl Runner {
+    /// Whether this PHP loads an extension, by the name that it has there.
+    pub(crate) fn has_extension(&self, name: &str) -> bool {
+        self.said.extensions.contains_key(name)
+    }
+
     /// The files that PHP runs before and after every other one by its settings, those that exist.
     pub(crate) fn around(&self) -> Vec<PathBuf> {
         let find = |file: &String| {

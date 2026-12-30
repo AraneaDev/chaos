@@ -1787,3 +1787,292 @@ async fn a_test_that_is_tried_again_is_one_test() {
     let reached = &test(&end, "ATest::testAgain").reached;
     assert!(reached.contains(&world.twice()) && reached.contains(&world.net()));
 }
+
+// Compiled code that later runs load.
+
+/// Tells whether the run has compiled code, and what the audited file and another one do.
+const TELLS: &str = "
+    public function testTells(): void {
+        $sum = 'total';
+        $has = ini_get('opcache.enable_cli') === '1' && (string) ini_get('opcache.file_cache') !== '';
+        file_put_contents('OUTSIDE/told', ($has ? 'with ' : 'without ') . $sum(1, 2) . ' ' . other() . \"\\n\", FILE_APPEND);
+        self::assertTrue(true);
+    }";
+
+struct Kept {
+    world: World,
+    session: Session,
+    job: Job,
+}
+
+impl Kept {
+    /// A project whose files are an hour old, after one run without compiled code.
+    async fn new(body: &str, change: impl FnOnce(&mut World)) -> (Kept, JobEnd) {
+        let load = "require_once dirname(__DIR__) . '/src/other.php';\nfinal class";
+        let test = class("ATest", body).replace("final class", load);
+        let mut world = World::with(&[
+            ("tests/ATest.php", &*test),
+            (
+                "src/other.php",
+                "<?php function other(): string { return 'old'; }",
+            ),
+        ])
+        .await;
+        let outside = world.repo.parent().unwrap().to_path_buf();
+        let test = test.replace("OUTSIDE", outside.to_str().unwrap());
+        fs::write(world.put("tests/ATest.php"), test).unwrap();
+        let find = "find \"$0\" -exec touch -h -d '1 hour ago' {} +";
+        let mut touch = Command::new("sh");
+        touch.args(["-c", find]).arg(world.sandbox.root());
+        assert!(touch.status().unwrap().success());
+        change(&mut world);
+        let mut session = world.session();
+        let job = Job {
+            files: vec![world.repo.join("tests/ATest.php")],
+            tells_files: true,
+            ..Job::default()
+        };
+        let first = session.run(&job, LIMIT, stop()).await;
+        accepted(&first);
+        (
+            Kept {
+                world,
+                session,
+                job,
+            },
+            first,
+        )
+    }
+
+    async fn compile(&mut self, first: &JobEnd) -> bool {
+        let audited = self.world.put("src/price.php");
+        let (session, tests) = (&mut self.session, &self.job.files);
+        (session.compile(&first.files, &audited, tests, LIMIT, stop(), |_| {})).await
+    }
+
+    async fn run(&mut self) -> JobEnd {
+        self.session.run(&self.job, LIMIT, stop()).await
+    }
+
+    fn told(&self) -> String {
+        fs::read_to_string(self.world.repo.with_file_name("told")).unwrap()
+    }
+
+    /// The files that there is compiled code of, by the end of their paths.
+    fn compiled(&self) -> Vec<String> {
+        let mut find = Command::new("find");
+        find.arg(self.world.sandbox.runtime_dir().join("compiled"));
+        let found = find.args(["-name", "*.bin"]).output().unwrap().stdout;
+        let found = String::from_utf8(found).unwrap();
+        found.lines().map(str::to_string).collect()
+    }
+}
+
+fn has_opcache() -> bool {
+    let mut php = Command::new("php");
+    php.args(["-r", "exit((int) !extension_loaded('Zend OPcache'));"]);
+    let has = php.status().unwrap().success();
+    if !has {
+        eprintln!("NOT TESTED: this PHP has no opcache");
+    }
+    has
+}
+
+/// Gives a file other text of the same length, and leaves the second in which it was changed.
+fn change_within_the_second(path: &Path, from: &str, to: &str) {
+    assert_eq!(from.len(), to.len());
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.contains(from), "{text}");
+    let modified = fs::metadata(path).unwrap().modified().unwrap();
+    fs::write(path, text.replace(from, to)).unwrap();
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(modified).unwrap();
+}
+
+#[tokio::test]
+async fn compiled_code_gives_the_same_run() {
+    if !has_opcache() {
+        return;
+    }
+    let (mut kept, first) = Kept::new(&format!("{USUAL}{TELLS}"), |_| {}).await;
+    assert!(kept.compile(&first).await);
+    let compiled = kept.compiled();
+    let has = |name: &str| compiled.iter().any(|file| file.ends_with(name));
+    assert!(has("/src/other.php.bin") && has("/tests/ATest.php.bin"));
+    assert!(has("/src/Framework/TestCase.php.bin"));
+    assert!(!has("/src/price.php.bin"));
+    for _ in 0..2 {
+        let end = kept.run().await;
+        assert!(end.is_same(&first), "{first:#?}\n{end:#?}");
+    }
+    // A run adds nothing.
+    assert_eq!(kept.compiled(), compiled);
+    assert_eq!(kept.told(), "without 3 old\nwith 3 old\nwith 3 old\n");
+    assert!(!kept.session.may_be_stale());
+    // Another choice of files was not tried with it.
+    let all = kept.session.run(&Job::default(), LIMIT, stop()).await;
+    accepted(&all);
+    assert!(kept.told().ends_with("without 3 old\n"));
+}
+
+#[tokio::test]
+async fn the_audited_file_is_never_an_earlier_one() {
+    if !has_opcache() {
+        return;
+    }
+    let (mut kept, first) = Kept::new(TELLS, |_| {}).await;
+    assert!(kept.compile(&first).await);
+    let audited = kept.world.put("src/price.php");
+    kept.run().await;
+    // Twice within the same second and of the same size. The file was old enough to be kept.
+    for (from, to) in [(":($a + $b)", ":($a - $b)"), (":($a - $b)", ":($a % $b)")] {
+        change_within_the_second(&audited, from, to);
+        accepted(&kept.run().await);
+    }
+    let told = kept.told();
+    let told: Vec<&str> = told.lines().collect();
+    assert_eq!(
+        told,
+        ["without 3 old", "with 3 old", "with -1 old", "with 1 old"]
+    );
+    assert!(!kept.session.may_be_stale());
+}
+
+#[tokio::test]
+async fn another_file_in_the_place_of_a_compiled_one_is_seen() {
+    if !has_opcache() {
+        return;
+    }
+    let (mut kept, first) = Kept::new(TELLS, |_| {}).await;
+    assert!(kept.compile(&first).await);
+    kept.run().await;
+    assert!(!kept.session.may_be_stale());
+    change_within_the_second(&kept.world.put("src/other.php"), "'old'", "'new'");
+    kept.run().await;
+    // This is what opcache does, and why the run says nothing.
+    assert!(kept.told().ends_with("with 3 old\n"), "{}", kept.told());
+    assert!(kept.session.may_be_stale());
+    kept.session.stop_compiled();
+    kept.run().await;
+    assert!(kept.told().ends_with("without 3 new\n"), "{}", kept.told());
+    assert!(!kept.session.may_be_stale());
+}
+
+/// PHP tells this only when it compiles the file.
+#[tokio::test]
+async fn a_file_that_php_says_something_about_is_compiled_each_time() {
+    if !has_opcache() {
+        return;
+    }
+    let body = format!(
+        "{TELLS}
+    public function testLoads(): void {{
+        $said = [];
+        set_error_handler(static function (int $kind, string $text) use (&$said): bool {{ $said[] = $text; return true; }});
+        require dirname(__DIR__) . '/src/says.php';
+        restore_error_handler();
+        self::assertCount(1, $said);
+    }}"
+    );
+    let says = "<?php function says(int $a = 1, $b) { return $b; }";
+    let old = |world: &mut World| {
+        let path = world.put("src/says.php");
+        fs::write(&path, says).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        file.set_modified(hour_ago).unwrap();
+    };
+    let (mut kept, first) = Kept::new(&body, old).await;
+    assert!(
+        first
+            .files
+            .iter()
+            .any(|file| file.ends_with("src/says.php"))
+    );
+    assert!(kept.compile(&first).await);
+    assert!(!kept.compiled().iter().any(|f| f.ends_with("says.php.bin")));
+    let end = kept.run().await;
+    assert!(end.is_same(&first), "{end:#?}");
+    assert!(kept.told().ends_with("with 3 old\n"));
+}
+
+/// Now a run could still change it within the second in which it was made.
+#[tokio::test]
+async fn a_file_that_was_just_made_is_not_kept() {
+    if !has_opcache() {
+        return;
+    }
+    let young = |world: &mut World| {
+        let later = std::time::SystemTime::now() + Duration::from_secs(20);
+        let path = world.put("src/other.php");
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(later).unwrap();
+    };
+    let (mut kept, first) = Kept::new(TELLS, young).await;
+    assert!(kept.compile(&first).await);
+    assert!(!kept.compiled().iter().any(|f| f.ends_with("other.php.bin")));
+    assert!(kept.compiled().iter().any(|f| f.ends_with("ATest.php.bin")));
+}
+
+/// These are for a server, and would change what tests see.
+#[tokio::test]
+async fn settings_of_the_user_for_opcache_do_not_count() {
+    if !has_opcache() {
+        return;
+    }
+    let body = format!(
+        "{TELLS}
+    /** Said here. */
+    public function testComment(): void {{
+        $method = new ReflectionMethod(self::class, 'testComment');
+        self::assertStringContainsString('Said here', (string) $method->getDocComment());
+    }}
+    #[RunInSeparateProcess]
+    public function testApart(): void {{ self::assertSame(3, total(1, 2)); }}"
+    );
+    let set = |world: &mut World| {
+        let more = "-d opcache.enable=0 -d opcache.save_comments=0 -d opcache.blacklist_filename=/nowhere \
+             -d opcache.restrict_api=/nowhere -d opcache.jit=tracing -d opcache.jit_buffer_size=1M";
+        let php = world.runner.php.display().to_string();
+        world.wrap_php(&format!("#!/bin/sh\nexec {php} {more} \"$@\"\n"));
+    };
+    let (mut kept, first) = Kept::new(&body, set).await;
+    assert!(kept.compile(&first).await);
+    assert!(!kept.compiled().is_empty());
+    let end = kept.run().await;
+    assert!(end.is_same(&first), "{end:#?}");
+    assert!(kept.told().ends_with("with 3 old\n"));
+}
+
+#[tokio::test]
+async fn without_opcache_every_run_compiles() {
+    // Chaos believes that it is there.
+    let without = |world: &mut World| {
+        world.wrap_php(
+            "#!/bin/sh
+for argument; do case $argument in */chaos_compile.php) echo 'Call to undefined function'; exit 255;; esac; done
+RUN
+",
+        );
+    };
+    let (mut kept, first) = Kept::new(TELLS, without).await;
+    assert!(!kept.compile(&first).await);
+    let end = kept.run().await;
+    assert!(end.is_same(&first), "{end:#?}");
+    assert_eq!(kept.told(), "without 3 old\nwithout 3 old\n");
+}
+
+/// PHP does not start when the folder is gone, which would look like the work of a mutant.
+#[tokio::test]
+async fn a_run_goes_on_without_the_folder() {
+    if !has_opcache() {
+        return;
+    }
+    let (mut kept, first) = Kept::new(TELLS, |_| {}).await;
+    assert!(kept.compile(&first).await);
+    let folder = kept.world.sandbox.runtime_dir().join("compiled");
+    fs::remove_dir_all(folder).unwrap();
+    let end = kept.run().await;
+    assert!(end.is_same(&first), "{end:#?}");
+    assert_eq!(kept.told(), "without 3 old\nwithout 3 old\n");
+}

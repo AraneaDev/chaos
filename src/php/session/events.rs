@@ -15,6 +15,8 @@
 //! - `ready` with `fails_on`, `started` before the first test, `aborted` with `by` when PHPUnit stops early,
 //!   `outside` with the files that were loaded from outside of the copy, and `finished` with the
 //!   exit `code`.
+//! - `files` with every file that was loaded, when the run was asked for them. A process that PHPUnit
+//!   starts writes this too.
 //! - `process` when PHPUnit starts a process of its own. That one writes `process_outside` when it
 //!   ends, once or twice, as `outside`.
 //! - `class` and `class_end` around the tests of a class, with the `millis` that were not of a test.
@@ -52,6 +54,9 @@ enum Event {
         by: Vec<String>,
     },
     Outside {
+        files: Vec<PathBuf>,
+    },
+    Files {
         files: Vec<PathBuf>,
     },
     Finished {
@@ -180,6 +185,8 @@ pub(super) struct Events {
     pub tokens: BTreeSet<String>,
     /// `None` as long as a process did not tell.
     pub outside: Option<Vec<PathBuf>>,
+    /// All that were loaded, when the run was asked to tell these.
+    pub files: BTreeSet<PathBuf>,
     pub lost_process: bool,
     pub lost: BTreeSet<u32>,
 }
@@ -315,6 +322,7 @@ impl Reader {
                 self.waits = false;
                 self.outside.extend(files);
             }
+            Event::Files { files } => events.files.extend(files),
             Event::Finished { code } => events.code = Some(code),
             Event::Class => {
                 self.end_class(0);

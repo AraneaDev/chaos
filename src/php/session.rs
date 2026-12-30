@@ -4,11 +4,14 @@
 //! line of the project's bootstrap file. `php/chaos_prepend.php` runs before PHPUnit and loads the
 //! helper and an extension, which write down what happens. The settings of the project stay as
 //! they are, but for logs and coverage, which nobody reads in the copy, and the cache folder: each
-//! run has an empty one, so what failed in one run does not come first in the next.
+//! run has an empty one, so what failed in one run does not come first in the next. opcache is off
+//! as well, unless `Session::compile` has filled a folder for it. See `compiled`.
 
+mod compiled;
 mod events;
 mod known;
 
+pub use compiled::wait_to_compile;
 pub use events::{Problem, TestResult, Unfinished};
 
 use crate::limits::{Process, Starved};
@@ -16,13 +19,16 @@ use crate::php::instrument::RUNTIME;
 use crate::php::runner::Runner;
 use crate::process::{Signal, Started, put_file};
 use crate::python::session;
-use crate::sandbox::{Runtime, Sandbox};
+use crate::sandbox::{Runtime, Sandbox, SessionFolder};
+use compiled::Compiled;
 use events::Events;
-use known::{Known, class_of};
+use known::{Chosen, Known, class_of};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -40,10 +46,14 @@ const FILES: [(&str, &str); 3] = [
         include_str!("php/chaos_extension.php"),
     ),
 ];
+/// Compiles files for later runs, see `compiled.rs`.
+const COMPILE: (&str, &str) = ("chaos_compile.php", include_str!("php/chaos_compile.php"));
 /// The class in `chaos_extension.php`.
 const EXTENSION: &str = "ChaosExtension";
 /// The file in the folder of a run that `chaos_runtime.php` writes to and looks for.
 const EVENTS: &str = "events";
+/// The file in the folder of a run by which the helper knows that it has to tell every file.
+const TELL_FILES: &str = "tell_files";
 /// The folder in the folder of a run where PHPUnit keeps what it wants to know the next time.
 const CACHE: &str = "cache";
 /// How often to look whether others keep the run from going on.
@@ -72,6 +82,8 @@ pub struct Job {
     /// risky one, stops the run when the session knows these settings: from a run before this one,
     /// or from `Session::know`.
     pub stop_on_defect: bool,
+    /// Fill `JobEnd::files`.
+    pub tells_files: bool,
 }
 
 /// How a run ended, and all that is known about it by then.
@@ -101,6 +113,8 @@ pub struct JobEnd {
     /// `None` when that is not known: PHPUnit did not come to the end of the tests, or one of these
     /// processes was killed. What a test starts by itself does not tell this.
     pub outside: Option<Vec<PathBuf>>,
+    /// With `Job::tells_files` the files in the copy that were loaded, by their place there.
+    pub files: Vec<PathBuf>,
     /// The tests that should have run and did not, as in `TestResult::method`: those that were
     /// asked for by name, and those that wait for a test that has not passed. Without a mutant
     /// this has every test that never runs in this project, and later runs leave that one out
@@ -162,6 +176,7 @@ impl JobEnd {
             loading: Vec::new(),
             tokens: Vec::new(),
             outside: None,
+            files: Vec::new(),
             not_run: Vec::new(),
             startup_millis: 0,
             lost_process: false,
@@ -237,6 +252,26 @@ impl JobEnd {
         }
     }
 
+    /// Whether this run and another one of the same tests have the same results in the same order.
+    /// How long it took and what was printed does not matter.
+    pub fn is_same(&self, other: &JobEnd) -> bool {
+        let without_words = |end: &JobEnd| {
+            let mut end = end.clone();
+            for test in &mut end.tests {
+                (test.millis, test.class_millis) = (0, 0);
+                test.message.clear();
+            }
+            JobEnd {
+                files: Vec::new(),
+                startup_millis: 0,
+                output: String::new(),
+                starved: Duration::ZERO,
+                ..end
+            }
+        };
+        without_words(self) == without_words(other)
+    }
+
     /// Every mutant that was reached, wherever that was.
     pub fn reached(&self) -> BTreeSet<u32> {
         let tests = self.tests.iter().flat_map(|test| &test.reached);
@@ -278,6 +313,11 @@ pub struct Session {
     /// The deprecations and notices that the project has without a mutant too.
     given: BTreeSet<String>,
     known: Known,
+    /// opcache is there.
+    can_compile: bool,
+    compiled: Option<Compiled>,
+    /// The last run had what is in `compiled`.
+    used_compiled: bool,
 }
 
 impl Session {
@@ -302,7 +342,98 @@ impl Session {
             fails_on: Vec::new(),
             given: BTreeSet::new(),
             known: Known::default(),
+            can_compile: runner.has_extension(compiled::EXTENSION),
+            compiled: None,
+            used_compiled: false,
         }
+    }
+
+    /// Whether `compile` can do anything.
+    pub fn can_compile(&self) -> bool {
+        self.can_compile
+    }
+
+    /// Compiles these files, which must be as they were copied, so that later runs start faster.
+    /// Only runs of nothing but these test files use it. `audited` is left out, by its path in the
+    /// copy. False when it cannot be done, and then later runs are as they were.
+    pub async fn compile(
+        &mut self,
+        files: &[PathBuf],
+        audited: &Path,
+        tests: &[PathBuf],
+        limit: Duration,
+        stop: CancellationToken,
+        started: impl FnOnce(libc::pid_t),
+    ) -> bool {
+        self.compiled = None;
+        let job = Job {
+            files: tests.to_vec(),
+            ..Job::default()
+        };
+        let audited = audited.canonicalize();
+        let Ok(audited) = audited else { return false };
+        let files = files.iter().filter(|file| **file != audited);
+        let files: Vec<PathBuf> = files.cloned().collect();
+        let first = wait_to_compile(&files);
+        let folder = self.runtime_path.join(compiled::FOLDER);
+        let tests = self.whole(&job).files.into_iter().collect();
+        let compiled = Compiled::new(folder, files, tests);
+        if !self.can_compile || compiled.files().next().is_none() {
+            return false;
+        }
+        tokio::select! {
+            _ = stop.cancelled() => return false,
+            _ = tokio::time::sleep(first) => {}
+        }
+        let Ok((mut php, _)) = self.start_compiling(&compiled) else {
+            return false;
+        };
+        started(php.id());
+        let (ended, _) = wait(&mut php, limit, &stop).await;
+        let left = php.end().await;
+        let output = php.output().await;
+        let is_done = matches!(ended, Ended::ByItself(Ok(status)) if status.success())
+            && left.is_empty()
+            && output.trim_end().ends_with(compiled::DONE);
+        if is_done {
+            self.compiled = Some(compiled);
+        }
+        is_done
+    }
+
+    fn start_compiling(&mut self, compiled: &Compiled) -> io::Result<(Started, PathBuf)> {
+        let (name, folder) = self.next_run()?;
+        put_file(&self.runtime_path, COMPILE.0, COMPILE.1, &name)?;
+        self.runtime.remove(compiled::FOLDER)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(compiled.folder())?;
+        let list = folder.path().join("files");
+        let files: Vec<&[u8]> = compiled.files().map(|f| f.as_os_str().as_bytes()).collect();
+        fs::write(&list, files.join(&0))?;
+        let mut command = Command::new(&self.php);
+        command
+            .args(compiled::on(compiled.folder(), true))
+            // Nothing of the user runs here.
+            .args(["-d", "auto_prepend_file=", "-d", "auto_append_file="])
+            .args(["-d", "memory_limit=-1"])
+            .arg(self.runtime_path.join(COMPILE.0))
+            .args([&list, compiled.folder()])
+            .current_dir(&self.root)
+            .env("TMPDIR", folder.temporary())
+            .env("CHAOS_EVENTS", folder.path().join(EVENTS));
+        let path = folder.path().to_path_buf();
+        Ok((Started::start(command, &path)?, path))
+    }
+
+    /// From now on every run compiles all it needs by itself.
+    pub fn stop_compiled(&mut self) {
+        self.compiled = None;
+    }
+
+    /// The last run may have used what a file was before, so it says nothing. See `Compiled`.
+    pub fn may_be_stale(&self) -> bool {
+        self.used_compiled && self.compiled.as_ref().is_some_and(|all| !all.is_whole())
     }
 
     /// Whether PHPUnit loads the same test files for both, so that one that runs first does so in the
@@ -384,7 +515,7 @@ impl Session {
         // What a test has left running could change the next run, or still write down something.
         let left = phpunit.end().await;
         let output = phpunit.output().await;
-        let events = match std::fs::read(folder.join(EVENTS)) {
+        let events = match fs::read(folder.join(EVENTS)) {
             Ok(text) => Events::read(&text),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Events::default(),
             Err(error) => {
@@ -426,23 +557,38 @@ impl Session {
         missing.into_iter().map(String::from).collect()
     }
 
-    fn start(&mut self, job: &Job) -> Result<(Started, PathBuf), String> {
-        let prepare = |error: io::Error| format!("Cannot prepare the run of the tests: {error}");
+    /// Makes the folder of the next run, in the place of that of the last one.
+    fn next_run(&mut self) -> io::Result<(String, SessionFolder)> {
         // The helper looks for `w-` when it does not know the run.
         let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
         let name = format!("w-{run}");
-        let folder = self.runtime_path.join(&name);
-        let arguments = self.arguments(job, &folder.join(CACHE))?;
-        self.runtime.check().map_err(prepare)?;
+        self.runtime.check()?;
         if let Some(before) = self.folder.take() {
             // One that stays costs only room, until the sandbox is deleted.
             let _ = self.runtime.remove(&before);
         }
+        let made = self.runtime.session_folder(&name)?;
+        self.folder = Some(name.clone());
+        Ok((name, made))
+    }
+
+    fn start(&mut self, job: &Job) -> Result<(Started, PathBuf), String> {
+        let prepare = |error: io::Error| format!("Cannot prepare the run of the tests: {error}");
+        let chosen = self.chosen(job)?;
+        let compiled = self.compiled.as_ref();
+        let compiled = compiled.filter(|compiled| compiled.is_for(&chosen.files));
+        let settings = compiled.map(|compiled| compiled::on(compiled.folder(), false));
+        self.used_compiled = settings.is_some();
+        let settings = settings.unwrap_or_else(compiled::off);
+        let (name, made) = self.next_run().map_err(prepare)?;
+        let folder = self.runtime_path.join(&name);
+        let arguments = self.arguments(job, chosen, settings, &folder.join(CACHE))?;
         for (file, text) in FILES {
             put_file(&self.runtime_path, file, text, &name).map_err(prepare)?;
         }
-        let made = self.runtime.session_folder(&name).map_err(prepare)?;
-        self.folder = Some(name);
+        if job.tells_files {
+            fs::write(folder.join(TELL_FILES), "").map_err(prepare)?;
+        }
         let mut command = Command::new(&self.php);
         command
             .args(arguments)
@@ -454,15 +600,29 @@ impl Session {
             .env("CHAOS_WORKER", "0")
             .env("CHAOS_EVENTS", folder.join(EVENTS));
         // The helper also finds a run by this file.
-        std::fs::write(folder.join(EVENTS), "").map_err(prepare)?;
+        fs::write(folder.join(EVENTS), "").map_err(prepare)?;
         let phpunit = Started::start(command, &folder)
             .map_err(|error| format!("Cannot start PHP {}: {error}", self.php.display()))?;
         Ok((phpunit, folder))
     }
 
+    /// What PHPUnit gets for `job`.
+    fn chosen(&self, job: &Job) -> Result<Chosen, String> {
+        if job.methods.as_ref().is_some_and(Vec::is_empty) {
+            return Err("There is no test to run".to_string());
+        }
+        self.known.choose(&self.whole(job))
+    }
+
     /// None of these may make PHPUnit warn about something that it is silent about in the project's
     /// own run: a project can refuse a run for that.
-    fn arguments(&self, job: &Job, cache: &Path) -> Result<Vec<OsString>, String> {
+    fn arguments(
+        &self,
+        job: &Job,
+        chosen: Chosen,
+        settings: Vec<OsString>,
+        cache: &Path,
+    ) -> Result<Vec<OsString>, String> {
         let prepend = self.runtime_path.join(PREPEND);
         // In a setting of PHP these mean something else, and there is no way to write them.
         let special = |byte: &u8| b"\"\\$\n\r".contains(byte);
@@ -475,7 +635,7 @@ impl Session {
         let mut setting = OsString::from("auto_prepend_file=");
         setting.push(prepend);
         let mut arguments: Vec<OsString> = vec!["-d".into(), setting];
-        arguments.extend(["-d", "opcache.enable_cli=0"].map(OsString::from));
+        arguments.extend(settings);
         arguments.push(self.phpunit.clone().into());
         match &self.config {
             Some(config) => arguments.extend(["--configuration".into(), config.into()]),
@@ -488,10 +648,6 @@ impl Session {
         if job.stop_on_defect {
             arguments.extend(stops(&self.fails_on, &self.given).map(OsString::from));
         }
-        if job.methods.as_ref().is_some_and(Vec::is_empty) {
-            return Err("There is no test to run".to_string());
-        }
-        let chosen = self.known.choose(&self.whole(job))?;
         if let Some(methods) = &chosen.methods {
             let filter = filter(methods);
             if filter.len() > LONGEST_FILTER {
@@ -550,6 +706,9 @@ impl Session {
             loading: events.loading.into_iter().collect(),
             tokens: events.tokens.into_iter().collect(),
             outside: events.outside,
+            files: (events.files.into_iter())
+                .filter(|file| file.starts_with(&self.copy))
+                .collect(),
             lost_process: events.lost_process,
             lost: events.lost.into_iter().collect(),
             stopped_early: events.aborted,

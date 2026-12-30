@@ -11,6 +11,7 @@ use crate::schedule::Failure;
 use crate::schedule::bounds::Halt;
 use crate::schedule::signals::{Judge, Verdict};
 use crate::schedule::trial::limit;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -56,6 +57,31 @@ impl<'a> Lane<'a> {
             changed: instrument(ctx.source, ctx.found, ctx.token, &runtime).source,
             has_noted: false,
         })
+    }
+
+    /// Whether the code that PHP compiles can be kept for later runs.
+    pub fn can_compile(&self) -> bool {
+        self.session.can_compile()
+    }
+
+    /// Compiles these files of the copy for the runs of these test files, see `Session::compile`.
+    pub async fn compile(&mut self, files: &[PathBuf], tests: &[PathBuf]) -> Result<bool, Halt> {
+        self.prepare(Source::Changed(None)).await?;
+        let audited = self.sandbox.path_of(&self.work.ctx.project.file);
+        let limit = self.half_of_the_time();
+        let session = &mut self.session;
+        let run = (self.work.bounds)
+            .limited(NO_LIMIT, None, async |token, slot| {
+                let started = |id| slot.set_pytest(id);
+                (session.compile(files, &audited, tests, limit, token, started)).await
+            })
+            .await?;
+        run.halt.map_or(Ok(run.result), Err)
+    }
+
+    /// From now on every run compiles all it needs.
+    pub fn stop_compiled(&mut self) {
+        self.session.stop_compiled();
     }
 
     /// Whether a run of `tests` in which only `suspects` have run so far was the same as one of
@@ -138,7 +164,9 @@ impl<'a> Lane<'a> {
         let mut judge = Judge::of_one_step();
         let mut before = None;
         loop {
-            let end = self.run_once(&tests.job(None), source, limit).await?;
+            let mut job = tests.job(None);
+            job.tells_files = true;
+            let end = self.run_once(&job, source, limit).await?;
             let signal = end.signal();
             let stopped_by = match judge.judge(signal) {
                 Verdict::RunAgain => {
@@ -153,6 +181,21 @@ impl<'a> Lane<'a> {
     }
 
     async fn run_once(
+        &mut self,
+        job: &Job,
+        source: Source,
+        limit: Duration,
+    ) -> Result<JobEnd, Halt> {
+        let end = self.run_as_it_is(job, source, limit).await?;
+        if !self.session.may_be_stale() {
+            return Ok(end);
+        }
+        // A test, or the mutant, changes files that were compiled before.
+        self.stop_compiled();
+        self.run_as_it_is(job, source, limit).await
+    }
+
+    async fn run_as_it_is(
         &mut self,
         job: &Job,
         source: Source,

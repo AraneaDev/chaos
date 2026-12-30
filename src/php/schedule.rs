@@ -10,6 +10,7 @@
 //!   was the first to run, with no other test file loaded, was alone already. It does not run again,
 //!   unless this is the first mutant that it notices: that run shows whether it fails only now and
 //!   then.
+//! - Runs load compiled code when a trial shows that the tests do the same with it, see `compiled`.
 //! - It has survived only when every test that has to run with it has given an answer, in a run that
 //!   PHPUnit accepts. Each data set is a test. In that run it was not skipped or incomplete, unless
 //!   it always is, it reached the mutant itself if it did so in the first run, and it made as many
@@ -39,6 +40,7 @@
 //!   work of something outside of the project, and those mutants are tested again.
 
 mod answers;
+mod compiled;
 mod doubts;
 mod first_run;
 mod known;
@@ -226,6 +228,7 @@ async fn audit<'a, P: Fn(Progress)>(
     let round = Round::new(work, known, tally);
     let reached = round.known.reached();
     let tasks = written.intersection(&reached).map(|&id| Task::new(id));
+    compiled::try_compiled(lane, &seen.runs, tasks.clone().count()).await?;
     let mut checked = round.test_all(lane, tasks.collect()).await?;
     seen.unreliable
         .append(&mut round.unreliable.lock().unwrap());

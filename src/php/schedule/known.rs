@@ -29,7 +29,7 @@ impl Tests {
             mutant,
             files: self.files.clone(),
             methods: self.methods.clone(),
-            stop_on_defect: false,
+            ..Job::default()
         }
     }
 }
@@ -769,6 +769,7 @@ pub mod tests {
             loading: loading.to_vec(),
             tokens: vec![],
             outside: None,
+            files: vec![],
             not_run: vec![],
             startup_millis: 0,
             lost_process: false,

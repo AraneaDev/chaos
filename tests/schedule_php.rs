@@ -2301,3 +2301,127 @@ async fn what_a_test_does_to_the_copy_is_gone_in_the_next_run() {
         assert_eq!(world.notes, [] as [&str; 0], "{does}");
     }
 }
+
+// Compiled code that later runs load.
+
+/// So many changes that it is worth a trial.
+const ROWS: usize = 16;
+
+/// A class with a method for each row, which `testRow` tests, and `more_code` for `body`.
+async fn many(body: &str, more_code: &str, files: &[(&str, &str)]) -> World {
+    let rows = (0..ROWS).map(|n| {
+        format!(
+            "    public static function row{n}(int $a): int {{ return $a - {}; }}\n",
+            n + 2
+        )
+    });
+    let price = format!(
+        "<?php\nnamespace App;\nfinal class Price\n{{\n{more_code}\n{}}}\n",
+        rows.collect::<String>()
+    );
+    let test = class(
+        "ATest",
+        &format!(
+            "{body}
+    public function testRow(): void {{
+        for ($n = 0; $n < {ROWS}; $n++) {{ self::assertSame(-1 - $n, Price::{{'row' . $n}}(1)); }}
+    }}"
+        ),
+    );
+    let usual = [("src/Price.php", &*price), ("tests/ATest.php", &*test)];
+    let mut world = World::counted(&[&usual[..], files].concat()).await;
+    let first = 5;
+    world.lines = (first..=first + ROWS as u32).collect();
+    world
+}
+
+fn has_opcache() -> bool {
+    let mut php = std::process::Command::new("php");
+    php.args(["-r", "exit((int) !extension_loaded('Zend OPcache'));"]);
+    let has = php.status().unwrap().success();
+    if !has {
+        eprintln!("NOT TESTED: this PHP has no opcache");
+    }
+    has
+}
+
+#[tokio::test]
+async fn compiled_code_is_used_when_it_changes_nothing() {
+    let mut world = many("", "", &[]).await;
+    let results = world.audit().await;
+    assert!(
+        results.outcomes.values().all(|o| letter(o) == 'K'),
+        "{results:#?}"
+    );
+    assert_eq!(world.notes, [] as [&str; 0]);
+    let runs = world.runs();
+    // The first run tells what is right.
+    assert_eq!(runs[0], (0, false));
+    let has = has_opcache();
+    assert!(runs[1..].iter().all(|(_, with)| *with == has), "{runs:?}");
+    // The same report the next time.
+    let again = world.audit().await;
+    assert_eq!(again.outcomes, results.outcomes);
+}
+
+#[tokio::test]
+async fn compiled_code_is_not_used_when_a_test_does_something_else_with_it() {
+    let body = "public function testSees(): void {
+        if (ini_get('opcache.enable_cli') === '1') { self::markTestSkipped('no'); }
+        self::assertTrue(true);
+    }";
+    let mut world = many(body, "", &[]).await;
+    let results = world.audit().await;
+    assert!(
+        results.outcomes.values().all(|o| letter(o) == 'K'),
+        "{results:#?}"
+    );
+    assert_eq!(world.notes, [] as [&str; 0]);
+    let with = world.runs().iter().filter(|(_, with)| *with).count();
+    assert_eq!(with, usize::from(has_opcache()));
+}
+
+/// The change puts another file with the same date and size in the place of one that is compiled
+/// already. With the code from before, no test would notice that.
+#[tokio::test]
+async fn a_change_that_exchanges_a_compiled_file_is_noticed() {
+    let code = "    public static function keep(): bool { return true || rename(__DIR__ . '/../tests/new.php', __DIR__ . '/../tests/old.php'); }";
+    let body = "public function testKeeps(): void {
+        Price::keep();
+        self::assertSame('old', require __DIR__ . '/old.php');
+    }";
+    let files = [
+        ("tests/old.php", "<?php return 'old';"),
+        ("tests/new.php", "<?php return 'new';"),
+    ];
+    let mut world = many(body, code, &files).await;
+    let results = world.audit().await;
+    let on_line = |line: u32| {
+        let all = world.mutants.iter().filter(move |m| m.line == line);
+        all.map(|m| (&*m.replacement, letter(&results.outcomes[&m.id])))
+            .collect::<Vec<_>>()
+    };
+    let keep = on_line(5);
+    assert!(keep.iter().any(|(_, letter)| *letter == 'K'), "{keep:?}");
+    let runs = world.runs();
+    if has_opcache() {
+        assert!(runs[1].1, "{runs:?}");
+        assert!(!runs.last().unwrap().1, "{runs:?}");
+    }
+}
+
+/// `try_audit` looks for what stays behind.
+#[tokio::test]
+async fn nothing_of_the_compiled_code_stays_after_a_stop() {
+    let mut world = many("", "", &[]).await;
+    let stop = CancellationToken::new();
+    let (later, runs) = (stop.clone(), world.base().join("runs"));
+    tokio::spawn(async move {
+        while fs::read_to_string(&runs).map_or(0, |text| text.lines().count()) < 6 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        later.cancel();
+    });
+    assert_eq!(world.try_audit(&stop).await, Err(Failure::Cancelled));
+    assert_eq!(world.runs().last().unwrap().1, has_opcache());
+}

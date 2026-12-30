@@ -43,6 +43,7 @@ final class ChaosRuntime
         }
         foreach ($files as $file) {
             self::open($file);
+            $state->tells = $state->tells || is_file(dirname($file) . '/tell_files');
         }
         // A test can also give a process only a part of its environment.
         $state->lost = $state->lost || ($files !== [] && $mutant === false);
@@ -109,6 +110,9 @@ final class ChaosRuntime
         $own = dirname(__DIR__) . '/';
         $isOutside = static fn (string $file): bool => !str_starts_with($file, $own);
         self::event(['event' => $event, 'files' => array_values(array_filter(get_included_files(), $isOutside))]);
+        if (self::state()->tells) {
+            self::event(['event' => 'files', 'files' => get_included_files()]);
+        }
     }
 
     /**
@@ -219,6 +223,8 @@ final class ChaosRuntime
             'outside' => [],
             // How many calls deep the line was that loaded it, the last time that was looked up.
             'depth' => 0,
+            // Whether to tell every file that was loaded.
+            'tells' => false,
             // The environment does not say which run this belongs to.
             'lost' => false,
         ];

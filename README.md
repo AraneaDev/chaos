@@ -535,6 +535,8 @@ Chaos audits a `.php` file with PHP 8.3 to 8.6 and the PHPUnit 12 or 13 that Com
 chaos audit src/Price.php
 ```
 
+A larger audit is faster when your PHP has opcache. Chaos then keeps the compiled code of the project in its own temporary folder until the audit is over, but only when your tests do the same with it as without. Your own opcache and its settings are not used, and you set nothing for this.
+
 A project with Pest or Codeception installed is refused, also when all of its own tests are plain PHPUnit, because PHPUnit alone would pass over the tests of the other two without a word. When your tests do not need the package, the message says how to remove it.
 
 The settings in your PHPUnit config are kept: a change counts as caught when PHPUnit itself would not accept the run. So a change that only makes a test risky is caught with `failOnRisky` and survives without it. A deprecation or notice that is there without any change does not count, also when your config does not accept it, and a note names it.
