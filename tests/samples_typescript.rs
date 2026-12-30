@@ -691,6 +691,17 @@ const END = Symbol();
 export const end = END;
 export const ended = (token) => token !== END;
 export const many = (a) => a > 5;
+export function tally(all, five) {
+  let at;
+  class Mark {
+    hit = at === five;
+  }
+  let found = 0;
+  for (at of all) {
+    if (new Mark().hit) found++;
+  }
+  return found;
+}
 "#;
 
 /// Each leaves out one case: two that are equal, one that is larger, and so on.
@@ -706,6 +717,7 @@ test("all", () => {
   expect(it.named("a")).toBe(false);
   const names = ["b", "b", "a", "c"];
   expect([it.twins(names, "b"), it.unlike(names, "b")]).toEqual([2, 2]);
+  expect(it.tally([5, 5, 1, 9], 5)).toBe(2);
   expect([it.other("m"), it.other("a")]).toEqual([false, true]);
   expect(it.strange("m")).toBe(false);
   expect([it.both(false, false), it.both(true, false), it.both(false, true)]).toEqual(["no", "no", "no"]);
@@ -722,7 +734,13 @@ test("all", () => {
 });
 "#;
 
-const GAP_LINES: [Line; 19] = [
+const GAP_LINES: [Line; 20] = [
+    // Each `new` asks what is in a field.
+    Line {
+        code: "hit = at === five",
+        survive: &["at != five", "at !== five", "at == five"],
+        covered: &[],
+    },
     // Half of them match, so the count stays the same when the test is turned around.
     Line {
         code: "=> each === name",

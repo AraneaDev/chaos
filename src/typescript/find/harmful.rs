@@ -60,7 +60,7 @@ pub(super) fn harmful_in(program: &Program<'_>) -> (Harmful, Repeated) {
 struct Collector {
     harmful: Vec<Span>,
     repeated: Vec<Span>,
-    /// How many functions, arguments of a call and tagged templates are around this place.
+    /// How many functions, arguments of a call, tagged templates and JSX elements are around this place.
     around: usize,
 }
 
@@ -72,6 +72,16 @@ impl Collector {
         self.around += 1;
         walk(self);
         self.around -= 1;
+    }
+
+    /// Each object that is made asks what is in a field. A static one is asked once, with the class.
+    fn field(&mut self, is_static: bool, value: Option<&Expression<'_>>) {
+        if let Some(value) = value
+            && !is_static
+            && self.around > 0
+        {
+            self.repeated.push(span_of(value.span()));
+        }
     }
 }
 
@@ -152,13 +162,32 @@ impl<'a> Visit<'a> for Collector {
     }
 
     fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        self.repeated.push(span_of(it.left.span()));
         self.repeated.push(span_of(it.body.span()));
         walk::walk_for_in_statement(self, it);
     }
 
     fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        self.repeated.push(span_of(it.left.span()));
         self.repeated.push(span_of(it.body.span()));
         walk::walk_for_of_statement(self, it);
+    }
+
+    fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+        self.field(it.r#static, it.value.as_ref());
+        walk::walk_property_definition(self, it);
+    }
+
+    fn visit_accessor_property(&mut self, it: &AccessorProperty<'a>) {
+        self.field(it.r#static, it.value.as_ref());
+        walk::walk_accessor_property(self, it);
+    }
+
+    /// It becomes a call, with what is in it as arguments.
+    fn visit_jsx_element(&mut self, it: &JSXElement<'a>) {
+        self.around += 1;
+        walk::walk_jsx_element(self, it);
+        self.around -= 1;
     }
 
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {

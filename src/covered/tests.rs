@@ -1015,6 +1015,7 @@ fn left_out(language: &str, src: &str) -> Vec<String> {
     let found = match language {
         "py" => python::find::find_mutants(src, &options).unwrap(),
         "ts" => typescript::find::find_mutants(src, Path::new("a.ts"), &options).unwrap(),
+        "tsx" => typescript::find::find_mutants(src, Path::new("a.tsx"), &options).unwrap(),
         "php" => php::find::find_mutants(src, Path::new("a.php"), &options).unwrap(),
         _ => rust::find::find_mutants(src, &options).unwrap(),
     };
@@ -1032,6 +1033,7 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
         gone.iter()
             .any(|text| turned.iter().any(|sign| text.contains(sign)))
     };
+    let mut wrong: Vec<&str> = Vec::new();
     for (language, once, more) in [
         (
             "py",
@@ -1061,6 +1063,13 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
                 "const f = (a, n) => { if (a === n) g(); };",
                 "class A { f(a, n) { if (a && n) g(); } }",
                 "const A = { f(a, n) { if (a === n) g(); } };",
+                "const A = { get c() { return this.b === n; } };",
+                "class A { ok = this.b === n; }",
+                "function f(n) { class A { static ok = a === n; } }",
+                "function f(n) { class A { static accessor ok = a === n; } }",
+                "function f(n) { class A { static { if (a === n) g(); } } }",
+                "function f(a, n, b = a === n) {}",
+                "const { b = a === n } = c;",
                 "for (let i = a === n ? 1 : 2; ; ) { g(); }",
             ],
             &[
@@ -1079,6 +1088,29 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
                 "function f(n) { return { g(b) { if (b === n) h(); } }; }",
                 "class A { f(n) { return { g(b) { if (b === n) h(); } }; } }",
                 "const a = css`x ${(b) => (b === n ? 1 : 2)}`;",
+                "function f(n) { class A { ok = this.b === n; } }",
+                "function f(n) { return class { ok = this.b === n; }; }",
+                "function f(n) { class A { accessor ok = this.b === n; } }",
+                "f(class { ok = this.b === n; });",
+                "function f(n) { function g(b = c === n) {} }",
+                "function f(g = (b) => b === n) {}",
+                "@f((b) => b === n) class A {}",
+                "for (const { b = a === n } of c) { g(b); }",
+                "for (const [b = a === n] in c) { g(b); }",
+            ],
+        ),
+        (
+            "tsx",
+            &[
+                "const a = <B c={b === n} />;",
+                "const a = <B>{b === n ? 1 : 2}</B>;",
+            ],
+            &[
+                "const a = <B c={(b) => b === n} />;",
+                "const a = <B {...{ c: (b) => b === n }} />;",
+                "const a = <B>{(b) => b === n}</B>;",
+                "const a = <><B>{(b) => b === n}</B></>;",
+                "const a = <B c={class { ok = this.b === n; }} />;",
             ],
         ),
         (
@@ -1123,17 +1155,10 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
             ],
         ),
     ] {
-        for src in once {
-            assert!(has_turned(language, src), "{src}");
-        }
-        for src in more {
-            assert!(
-                !has_turned(language, src),
-                "{src}: {:?}",
-                left_out(language, src)
-            );
-        }
+        wrong.extend(once.iter().filter(|src| !has_turned(language, src)));
+        wrong.extend(more.iter().filter(|src| has_turned(language, src)));
     }
+    assert_eq!(wrong, [""; 0]);
     // So is an order, and the rest is covered there too.
     for (from, opposite) in [("<", ">="), (">=", "<"), (">", "<="), ("<=", ">")] {
         for (language, once, more) in [
