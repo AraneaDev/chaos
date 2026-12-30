@@ -372,6 +372,21 @@ fn bare_pattern(mut it: &Pat) -> &Pat {
     }
 }
 
+/// When two different names are taken for two values.
+#[derive(Default, Clone, Copy)]
+enum Apart {
+    /// Unless both can be constants by how they are written.
+    #[default]
+    Likely,
+    /// Only when they can be nothing else. For what is left out in silence.
+    Surely,
+    /// Also when both are written as variants, `Kind::Close`: the compiler warns about a constant
+    /// with such a name. It only decides whether the report names what no test uses. If two are
+    /// constants with the same value after all, it names one too many, and without this it would name
+    /// hardly any variant of an `enum` in another file.
+    ByConvention,
+}
+
 /// The values that a change takes out of a pattern.
 #[derive(Default)]
 struct Out<'p> {
@@ -379,8 +394,7 @@ struct Out<'p> {
     path: Vec<(&'p PatOr, &'p Pat)>,
     /// The end of this range, `None` when its number is not known.
     end: Option<(&'p PatRange, Option<i128>)>,
-    /// Whether two names count as one where they can stand for the same value.
-    is_careful: bool,
+    apart: Apart,
     enums: Rc<Enums>,
     /// What `Self` is.
     own: Option<String>,
@@ -423,10 +437,13 @@ impl Out<'_> {
         if one.name != other.name {
             // Two constants can have the same value, and that of a variant.
             let is_apart = |it: &Named| {
-                if self.is_careful {
-                    it.is_variant
-                } else {
-                    it.has_brackets || it.name.contains(char::is_lowercase)
+                let has_small = it.name.contains(char::is_lowercase);
+                match self.apart {
+                    Apart::Likely => it.has_brackets || has_small,
+                    Apart::Surely => it.is_variant,
+                    Apart::ByConvention => {
+                        it.is_variant || has_small && it.name.starts_with(char::is_uppercase)
+                    }
                 }
             };
             if is_apart(&one) && is_apart(&other) || self.are_of_one_enum(&one, &other) {
@@ -627,7 +644,7 @@ impl Finder<'_> {
             } else if is_covered(&change.out) && !gives_another(&walk, &change.out) {
                 self.skip(Mutator::Match, change.span, COVERED);
             } else if self.does_the_same(pattern, &change.out, around.arms) {
-                change.out.is_careful = true;
+                change.out.apart = Apart::Surely;
                 if !self.does_the_same(pattern, &change.out, around.arms) {
                     self.skip(Mutator::Match, change.span, SAME_TYPE);
                 }
@@ -713,7 +730,7 @@ impl Finder<'_> {
                 end: Some((*range, value)),
                 enums: enums.clone(),
                 own: own.clone(),
-                is_careful: false,
+                apart: Apart::default(),
             };
             if let Some(first) = &range.start {
                 let text = span_of(&**first);
@@ -803,7 +820,7 @@ fn others<'p>(row: &'p PatOr, case: &'p Pat) -> impl Iterator<Item = &'p Pat> {
 
 /// Whether a value that goes can fit another alternative as well, or two names can be the same.
 fn overlaps(out: &mut Out<'_>) -> bool {
-    out.is_careful = true;
+    out.apart = Apart::ByConvention;
     let mut path = out.path.iter();
     path.any(|(row, case)| others(row, case).any(|other| !out.is_apart(case, other)))
 }
@@ -1111,6 +1128,7 @@ mod tests {
                  impl Kind {{ fn f(self) {{ match self {{ {pattern} => b(), _ => h() }} }} }}"
             )
         };
+        let mut wrong = Vec::new();
         for (pattern, expected) in [
             ("\"/\" | \"c:/\"", false),
             ("None | Some(1)", false),
@@ -1118,8 +1136,15 @@ mod tests {
             ("Self::Sub | Self::Add(_)", false),
             ("Self::Sub | Kind::D", false),
             ("Other::Add(_) | Other::Sub(_)", false),
+            // By how they are written.
+            ("Other::Add | Other::Sub", false),
+            ("Add | Sub", false),
+            ("Other::Esc | Other::Char('n')", false),
+            ("m::Aa(1) | m::Bb(1)", false),
             // These can be constants, or two names of one type.
-            ("Other::Add | Other::Sub", true),
+            ("Other::A | Other::B", true),
+            ("Other::Add | Other::B", true),
+            ("_SC_A | _SC_B", true),
             ("Kind::Sub | Kind::LAST", true),
             ("m::kFirst | m::kVoid", true),
             ("m::A(1) | m::B(1)", true),
@@ -1133,8 +1158,11 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(all, [expected; 2], "{pattern}");
+            if all != [expected; 2] {
+                wrong.push((pattern, all));
+            }
         }
+        assert_eq!(wrong, []);
     }
 
     #[test]
