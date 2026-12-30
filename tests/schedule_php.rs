@@ -2141,7 +2141,7 @@ async fn an_audit_can_be_cancelled() {
     assert!(began.elapsed() < Duration::from_secs(12));
 }
 
-// A test that notices a change runs once more alone, unless it was alone already.
+// A test that notices a change runs once more alone.
 
 /// Leaves the number of the mutant for each process of PHPUnit, and whether there is compiled code of
 /// this file.
@@ -2177,26 +2177,6 @@ impl World {
 const IS_TWO: &str = "public function testB(): void { self::assertSame(2, Price::net(3)); }";
 /// It reaches the mutants too, so there is something to leave out.
 const LATER: &str = "public function testC(): void { self::assertIsInt(Price::net(3)); }";
-
-#[tokio::test]
-async fn a_test_that_ran_first_does_not_run_alone_again() {
-    let died = "public function testB(): void { if (Price::net(3) !== 2) { exit(7); } self::assertTrue(true); }";
-    let rows = "public static function rows(): array { return [[4], [3]]; }
-        #[DataProvider('rows')]
-        public function testB(int $n): void { self::assertSame($n === 4 ? 3 : 2, $n === 4 ? 3 : Price::net(3)); }";
-    for test in [IS_TWO, died, rows] {
-        let body = class("ATest", &format!("{test}\n{LATER}"));
-        let mut world = World::counted(&[("tests/ATest.php", &*body)]).await;
-        world.lines = vec![NET];
-        let results = world.audit().await;
-        assert_eq!(world.letters(&results, NET), "K", "{results:#?}");
-        let runs = world.runs_of_each(&results);
-        assert!(runs.len() > 2, "{runs:?}");
-        // The first time shows that it fails again.
-        assert_eq!(runs[0], 2, "{test}: {runs:?}");
-        assert!(runs[1..].iter().all(|runs| *runs == 1), "{test}: {runs:?}");
-    }
-}
 
 /// Each has something that a run alone would not have, or that it would have to show.
 #[tokio::test]
@@ -2250,25 +2230,29 @@ async fn a_test_that_fails_by_another_file_is_not_named() {
     }
 }
 
-/// It fails with the first change and with the next one, and never twice in a row.
+/// It fails with a change and passes when it runs again. That it did fail again with an earlier
+/// change says nothing about this one.
 #[tokio::test]
-async fn a_test_that_fails_now_and_then_is_not_trusted_after_its_first_time() {
-    let body = "
+async fn a_test_that_fails_now_and_then_is_asked_again_each_time() {
+    // How often the test has failed again alone, before it stops doing that.
+    for (failing, caught) in [("[1, 4]", 0), ("[1, 2, 3]", 1)] {
+        let body = "
     public function testB(): void {
         $net = Price::net(3);
         if ($net !== 2) {
             file_put_contents('OUTSIDE/count', '.', FILE_APPEND);
             clearstatcache();
-            self::assertNotContains(filesize('OUTSIDE/count'), [1, 4]);
+            self::assertNotContains(filesize('OUTSIDE/count'), FAILING);
         }
         self::assertTrue(true);
     }
     public function testC(): void { self::assertIsInt(Price::net(3)); }";
-    let mut world = World::with(body, &[]).await.on(&[NET]);
-    let results = world.audit().await;
-    assert!(results.outcomes.len() > 2);
-    for outcome in results.outcomes.values() {
-        assert_ne!(letter(outcome), 'K', "{results:#?}");
+        let body = body.replace("FAILING", failing);
+        let mut world = World::with(&body, &[]).await.on(&[NET]);
+        let results = world.audit().await;
+        assert!(results.outcomes.len() > 2);
+        let killed = results.outcomes.values().filter(|o| letter(o) == 'K');
+        assert_eq!(killed.count(), caught, "{failing}: {results:#?}");
     }
 }
 
