@@ -3,41 +3,37 @@
 
 use super::*;
 
-/// Methods and functions that only give an answer, by name. A project can give one of its own the
-/// same name, so only names that hardly mean anything else are here.
-const HARMLESS: [&str; 38] = [
-    "Boolean",
-    "Number",
-    "String",
-    "at",
+/// Functions of the language that only give an answer.
+const FUNCTIONS: [&str; 5] = ["Boolean", "Number", "String", "isFinite", "isNaN"];
+
+const OF_OBJECTS: [(&str, &str); 11] = [
+    ("Array", "isArray"),
+    ("Math", "max"),
+    ("Math", "min"),
+    ("Number", "isFinite"),
+    ("Number", "isInteger"),
+    ("Number", "isNaN"),
+    ("Number", "isSafeInteger"),
+    ("Object", "entries"),
+    ("Object", "hasOwn"),
+    ("Object", "keys"),
+    ("Object", "values"),
+];
+
+/// Methods that only give an answer, whatever they are called on. A name that a project would also
+/// give to something with an effect is not here: `cache.get`, `room.join`, `pane.split`.
+const METHODS: [&str; 17] = [
     "charAt",
     "charCodeAt",
     "codePointAt",
-    "concat",
     "endsWith",
-    "entries",
-    "get",
-    "has",
-    "hasOwn",
     "hasOwnProperty",
     "includes",
     "indexOf",
-    "isArray",
-    "isFinite",
-    "isInteger",
-    "isNaN",
-    "isSafeInteger",
-    "join",
-    "keys",
     "lastIndexOf",
-    "match",
-    "max",
-    "min",
     "slice",
-    "split",
     "startsWith",
     "substring",
-    "test",
     "toLowerCase",
     "toString",
     "toUpperCase",
@@ -49,7 +45,9 @@ const HARMLESS: [&str; 38] = [
 /// These call what they are given, so that has to be written out.
 const CALLS_BACK: [&str; 6] = ["every", "filter", "find", "findIndex", "map", "some"];
 
-/// The code in a file that does more than give a value, in the order of the text.
+/// The code in a file that does more than give a value, in the order of the text. A property is not
+/// in it, though reading one can raise or run a getter: a test that only expects that catches
+/// "always true" and "always false", and then what they cover is passed over.
 #[derive(Default)]
 pub(super) struct Harmful(Vec<Range>);
 
@@ -69,20 +67,34 @@ impl Harmful {
     }
 }
 
+/// With `g` or `y` it remembers where it was.
+fn is_plain_regex(it: &Expression<'_>) -> bool {
+    matches!(it.without_parentheses(), Expression::RegExpLiteral(it)
+        if !it.regex.flags.intersects(RegExpFlags::G | RegExpFlags::Y))
+}
+
 fn is_harmless(it: &CallExpression<'_>) -> bool {
-    let name = match it.callee.get_inner_expression() {
-        Expression::Identifier(name) => name.name.as_str(),
-        Expression::StaticMemberExpression(member) => member.property.name.as_str(),
+    let member = match it.callee.get_inner_expression() {
+        Expression::Identifier(name) => return FUNCTIONS.contains(&name.name.as_str()),
+        Expression::StaticMemberExpression(member) => member,
         _ => return false,
     };
-    let is_written_out = |argument: &Argument<'_>| {
-        matches!(
-            argument,
-            Argument::ArrowFunctionExpression(_) | Argument::FunctionExpression(_)
-        )
-    };
-    HARMLESS.contains(&name)
-        || CALLS_BACK.contains(&name) && it.arguments.first().is_some_and(is_written_out)
+    let name = member.property.name.as_str();
+    if let Expression::Identifier(object) = &member.object
+        && OF_OBJECTS.contains(&(object.name.as_str(), name))
+    {
+        return true;
+    }
+    let first = it.arguments.first();
+    match name {
+        "test" => is_plain_regex(&member.object),
+        "match" => (first.and_then(Argument::as_expression)).is_some_and(is_plain_regex),
+        _ if CALLS_BACK.contains(&name) => matches!(
+            first,
+            Some(Argument::ArrowFunctionExpression(_) | Argument::FunctionExpression(_))
+        ),
+        _ => METHODS.contains(&name),
+    }
 }
 
 impl<'a> Visit<'a> for Harmful {

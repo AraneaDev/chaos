@@ -4,8 +4,8 @@
 use super::conditions::is_act;
 use super::*;
 
-/// Functions of PHP that only give an answer.
-const HARMLESS: [&str; 80] = [
+/// Functions of PHP that only give an answer. Not those that can load a class, which runs its file.
+const HARMLESS: [&str; 75] = [
     "abs",
     "array_is_list",
     "array_key_exists",
@@ -15,7 +15,6 @@ const HARMLESS: [&str; 80] = [
     "array_slice",
     "array_values",
     "basename",
-    "class_exists",
     "count",
     "ctype_alnum",
     "ctype_alpha",
@@ -36,7 +35,6 @@ const HARMLESS: [&str; 80] = [
     "is_a",
     "is_array",
     "is_bool",
-    "is_callable",
     "is_dir",
     "is_file",
     "is_float",
@@ -50,7 +48,6 @@ const HARMLESS: [&str; 80] = [
     "is_resource",
     "is_scalar",
     "is_string",
-    "is_subclass_of",
     "is_writable",
     "lcfirst",
     "ltrim",
@@ -60,11 +57,9 @@ const HARMLESS: [&str; 80] = [
     "mb_strtolower",
     "mb_strtoupper",
     "mb_substr",
-    "method_exists",
     "min",
     "ord",
     "preg_match",
-    "property_exists",
     "round",
     "rtrim",
     "sizeof",
@@ -96,7 +91,8 @@ const CALLS_BACK: [(&str, usize); 4] = [
     ("array_map", 0),
 ];
 
-/// The code in a file that does more than give a value, in the order of the text.
+/// The code in a file that does more than give a value, in the order of the text. Reading a property
+/// or a key is not in it, though that can run `__get` or `offsetGet`.
 #[derive(Default)]
 pub(super) struct Harmful(Vec<Span>);
 
