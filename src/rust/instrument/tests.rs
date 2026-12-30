@@ -322,6 +322,68 @@ fn what_has_no_name_is_held() {
     }
 }
 
+/// Whether the guard holds the value, and does not read it again.
+fn is_held(source: &str, edition: Edition) -> bool {
+    narrowed(source, edition).contains("ref chaos_seen @ (")
+}
+
+#[test]
+fn a_name_that_is_in_the_value_too_does_not_hide_it() {
+    for (value, pattern, expected) in [
+        ("s", "[1 | 2, s @ ..]", true),
+        ("s", "[1 | 2, t @ ..]", false),
+        ("(s)", "A { s, t: 1 | 2 }", true),
+        ("v[i]", "(i, 1 | 2)", true),
+        ("v[N]", "(N, 1 | 2)", true),
+        ("*s.t", "(ref s, 1 | 2)", true),
+        // Only a field has the name.
+        ("a.s", "[1 | 2, s @ ..]", false),
+        // The name is the same value.
+        ("s", "s @ (1 | 2)", false),
+        ("s", "ref s @ (1 | 2)", true),
+        ("s.0", "s @ (1 | 2)", true),
+    ] {
+        let source = format!("fn f() {{ match {value} {{ {pattern} => b, _ => c }} }}");
+        assert_eq!(is_held(&source, E2021), expected, "{source}");
+        let source = format!("fn f() {{ matches!({value}, {pattern} if b) }}");
+        assert_eq!(is_held(&source, E2024), expected, "{source}");
+        let source = format!("fn f() {{ if let {pattern} = {value} {{}} }}");
+        assert_eq!(is_held(&source, E2021), expected, "{source}");
+        // The switches stand before it.
+        assert!(!is_held(&source, E2024), "{source}");
+    }
+    let source = "fn f() { match s { [_, s @ ..] if let [1 | 2, s @ ..] = s => b, _ => c } }";
+    assert!(!is_held(source, E2024));
+}
+
+#[test]
+fn a_move_closure_takes_nothing_more() {
+    for (closure, count) in [
+        ("move || match s { (1 | 2, s) => s, _ => c }", 2),
+        ("async move { match s { (1 | 2, s) => s, _ => c } }", 2),
+        ("|| match s { (1 | 2, s) => s, _ => c }", 0),
+        ("move || match s { (1 | 2, t) => t, _ => c }", 0),
+        ("(move || a, match s { (1 | 2, s) => s, _ => c })", 0),
+    ] {
+        let made = all(&format!("fn f() {{ g({closure}) }}"), E2021);
+        let left_out = made.left_out.iter().filter(|it| it.reason == TAKES_MORE);
+        assert_eq!(left_out.count(), count, "{closure}");
+    }
+}
+
+#[test]
+fn a_constant_is_not_a_name() {
+    // Each alternative has to give the same names.
+    let made = narrowed(
+        "fn f() { match a { (low, 1) | (4, 2) => b, _ => c } }",
+        E2021,
+    );
+    assert!(
+        made.contains("match a { (low, 1) => 1, (4, 2) => 2,"),
+        "{made}"
+    );
+}
+
 #[test]
 fn all_changes_of_an_arm_share_a_guard() {
     let source = "fn f() { match a { 1 | 2 => b, _ => c } if let 1 | 2 = a {} }";

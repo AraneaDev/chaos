@@ -93,6 +93,8 @@ const WORKS_ON_COPY: &str = "a switch would change a copy here";
 const OLD_LET: &str =
     "before edition 2024 a `let` of a `while` or beside other tests cannot hold a switch";
 
+const TAKES_MORE: &str = "a switch would take more of the value into the `move` closure";
+
 const TOO_OFTEN: &str = "in code that would be there too many times, once for each change in it";
 
 /// Whether a change has no switch for a reason that is in the source alone.
@@ -100,6 +102,7 @@ pub(super) fn is_of_source(reason: &str) -> bool {
     let known = [
         IN_ASSERT,
         OLD_LET,
+        TAKES_MORE,
         TOO_LARGE,
         TOO_LONG_BEHIND,
         TOO_OFTEN,
@@ -476,8 +479,11 @@ impl Writer<'_> {
                 let is_old = self.edition != Edition::E2024
                     && (pattern.r#let)
                         .is_some_and(|it| !self.places.if_lets.contains_key(&it.start));
+                let is_held = pattern.value.is_some() && self.read_again(pattern).is_none();
                 return if is_old {
                     Err(OLD_LET)
+                } else if is_held && pattern.is_moved {
+                    Err(TAKES_MORE)
                 } else {
                     Ok(Plan::Pattern(whole.start))
                 };
@@ -541,7 +547,7 @@ impl Writer<'_> {
     fn narrowed(&self, pattern: &Pattern, changes: &[&Mutant], is_guarded: bool) -> Vec<Edit> {
         let id = changes[0].id;
         let mut tests = self.tests(pattern, changes);
-        let (open, close) = seen(pattern);
+        let (open, close) = self.seen(pattern);
         let mut edits = vec![Edit {
             open: vec![New::of(id, open)],
             close: vec![New::of(id, close)],
@@ -570,7 +576,7 @@ impl Writer<'_> {
                 }
             }
             // A `let` has taken the value apart before the next test, other than an arm.
-            (None, Some(r#let)) if pattern.value.is_some() => {
+            (None, Some(r#let)) if self.read_again(pattern).is_some() => {
                 tests.push(and(" && "));
                 put(r#let.start, tests)
             }
@@ -590,7 +596,7 @@ impl Writer<'_> {
     /// needs what goes asks for its switch, so a test that has no such value does not reach it.
     fn tests(&self, pattern: &Pattern, changes: &[&Mutant]) -> Vec<New> {
         let first = changes[0].id;
-        let value = match pattern.value {
+        let value = match self.read_again(pattern) {
             Some(value) => splice(self.source, &self.parsed.tokens, value, &[]),
             None => format!("*{SEEN}"),
         };
@@ -670,6 +676,22 @@ impl Writer<'_> {
         new
     }
 
+    /// The value, when the switches can read it once more. From edition 2024 on those of a `let` stand
+    /// before it, where the names of the pattern are not there yet.
+    fn read_again(&self, pattern: &Pattern) -> Option<Span> {
+        let is_before = pattern.r#let.is_some() && self.edition == Edition::E2024;
+        (pattern.value).filter(|_| is_before || !pattern.is_hidden)
+    }
+
+    /// What goes around a pattern so that its guard can look at a value that cannot be read again.
+    fn seen(&self, pattern: &Pattern) -> (String, String) {
+        if self.read_again(pattern).is_some() {
+            Default::default()
+        } else {
+            (format!("ref {SEEN} @ ("), ")".to_string())
+        }
+    }
+
     /// A part of a pattern that gives nothing a name.
     fn unnamed(&self, pattern: &Pattern, part: Span) -> String {
         let names = pattern.shape.unnamed.iter();
@@ -712,7 +734,7 @@ impl Writer<'_> {
                 guard.push(New::of(ids[0], " && ".to_string()));
             }
             guard.extend(self.tests(pattern, changes));
-            (before, behind) = seen(pattern);
+            (before, behind) = self.seen(pattern);
         }
         let id = ids[0];
         let pattern = splice(self.source, &self.parsed.tokens, parts.pattern, &[]);
@@ -772,15 +794,6 @@ fn is_alternative(m: &Mutant) -> bool {
         return false;
     };
     gone == Gone::Alternative
-}
-
-/// What goes around a pattern so that its guard can look at the value.
-fn seen(pattern: &Pattern) -> (String, String) {
-    if pattern.value.is_some() {
-        Default::default()
-    } else {
-        (format!("ref {SEEN} @ ("), ")".to_string())
-    }
 }
 
 fn skipped(statement: Span, id: u32, on: &str) -> Edit {

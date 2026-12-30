@@ -51,3 +51,27 @@ fn main() { for n in 0..5 { print!("{} ", f(n)); } for a in ["a", "b", "c"] { pr
 //= alternatives in an assert
 fn f(n: u8) { assert!(matches!(n, 1 | 2 | 4..=6)); println!("{}", n); }
 fn main() { for n in [1, 2, 4, 5, 6] { let _ = std::panic::catch_unwind(move || f(n)); } }
+//= names that are in the value as well
+fn f(s: &[u8]) -> usize { match s { [1 | 2, s @ ..] => s.len(), _ => 99 } }
+fn g(s: &[u8]) -> &[u8] { if let [b' ' | b'\t', s @ ..] = s { g(s) } else { s } }
+enum N<'a> { Wrap(&'a N<'a>), Paren(&'a N<'a>), Num(u8), Nothing }
+fn h(n: &N) -> u8 { match n { N::Wrap(n) | N::Paren(n) => h(n) + 1, N::Num(n) => *n, _ => 0 } }
+fn i(s: &[u8]) -> bool { matches!(s, [1 | 2, s @ ..] if s.len() == 1) }
+fn j(v: &[[usize; 2]], i: usize) -> usize { match v[i] { [1 | 2, i] => i, [i, 3..=5] => i + 10, _ => 0 } }
+fn k(p: (u8, u8)) -> u8 { match p.0 { p @ (1 | 2) => p, _ => 9 } }
+#[derive(Debug)] enum K { A, B, C }
+fn l(k: K) -> String { match k { k @ (K::A | K::B) => format!("{:?}", k), k => format!("other {:?}", k) } }
+fn m(s: &[u8]) -> usize { match s { [1 | 2, s @ ..] => match s { [3 | 4, s @ ..] => s.len(), _ => 50 }, _ => 99 } }
+struct P { s: u8, t: u8 }
+fn n(s: &P) -> u8 { match s { P { s: 1 | 2, t } => *t, P { s, t: 5..=7 } => *s + 100, _ => 0 } }
+fn o(s: &mut &[u8]) -> usize { match *s { [1 | 2, s @ ..] => s.len(), _ => 9 } }
+fn main() { let all: [&[u8]; 9] = [&[1], &[2, 1], &[3], &[1, 3, 5], &[2, 4], &[1, 4, 1], &[2, 2, 2], b" \ta ", b"\t b"]; for s in all { println!("{} {:?} {} {} {}", f(s), g(s), i(s), m(s), o(&mut { s })); } println!("{} {} {}", h(&N::Wrap(&N::Paren(&N::Num(3)))), h(&N::Paren(&N::Wrap(&N::Num(4)))), h(&N::Nothing)); let v = [[1, 1], [2, 0], [0, 2], [7, 3], [6, 5], [0, 0]]; for n in 0..6 { println!("{}", j(&v, n)); } for a in 0..4 { println!("{}", k((a, 1))); } println!("{} {} {}", l(K::A), l(K::B), l(K::C)); for a in 0..4 { for b in 4..9 { print!("{} ", n(&P { s: a, t: b })); } } println!(); }
+//= constants that look like a name
+#[allow(non_upper_case_globals)] const low: u8 = 3;
+fn f(n: u8) -> u8 { match n { low | 5 => 1, _ => 0 } }
+fn g(p: (u8, u8)) -> u8 { match p { (low, b) | (4, b) => b, (1 | 2, low) => 7, _ => 0 } }
+fn main() { for n in 0..7 { print!("{} ", f(n)); for b in 1..5 { print!("{} ", g((n, b))); } } println!(); }
+//= names that are in the value as well, beside other tests 2024
+fn f(s: &[u8]) -> usize { if let [1 | 2, s @ ..] = s && let [3 | 4, s @ ..] = s { s.len() } else { s.len() + 50 } }
+fn g(mut s: &[u8]) -> usize { while let [1 | 2, rest @ ..] = s { s = rest; } s.len() }
+fn main() { let all: [&[u8]; 8] = [&[], &[1, 3], &[2, 4], &[1, 3, 9], &[2, 2, 5], &[1, 1, 2], &[3, 2], &[7, 1, 1]]; for s in all { println!("{} {}", f(s), g(s)); } }

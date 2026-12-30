@@ -8,6 +8,7 @@
 use super::matches::{is_for_the_rest, parts_of_arm};
 use super::*;
 use crate::mutant::Gone;
+use std::collections::BTreeSet;
 
 /// Where the alternatives and the ranges of a pattern are, for whoever writes the switches.
 #[derive(Debug, Default)]
@@ -16,6 +17,10 @@ pub(in crate::rust) struct Shape {
     pub ranges: Vec<Ends>,
     /// The edits after which it gives nothing a name.
     pub unnamed: Vec<(Span, String)>,
+    /// The names that it gives, and those that it may give.
+    names: Vec<String>,
+    /// The name in front of the `@` around all of it, when that is the value itself.
+    of_all: Option<String>,
 }
 
 /// An `A | B`.
@@ -61,7 +66,34 @@ impl Shape {
             rows: rows.collect(),
             ranges: ranges.collect(),
             unnamed: walk.unnamed,
+            names: (walk.names.into_iter().map(|(_, name)| name))
+                .chain(walk.capitals)
+                .collect(),
+            of_all: match pattern {
+                Pat::Ident(it) if it.by_ref.is_none() => Some(it.ident.to_string()),
+                _ => None,
+            },
         })
+    }
+
+    /// Whether a name in this value is something else in the guard, where the names of the pattern
+    /// count already. In `match a { a @ (1 | 2) .. }` it is the same.
+    pub fn hides(&self, value: &Expr) -> bool {
+        struct Words<'s>(&'s [String], bool);
+        impl<'e> Visit<'e> for Words<'_> {
+            fn visit_expr_path(&mut self, it: &'e ExprPath) {
+                self.1 |=
+                    (it.path.get_ident()).is_some_and(|word| self.0.iter().any(|it| word == it));
+            }
+        }
+        if let (Expr::Path(it), Some(name)) = (without_brackets(value), &self.of_all)
+            && it.path.is_ident(name)
+        {
+            return false;
+        }
+        let mut words = Words(&self.names, false);
+        words.visit_expr(value);
+        words.1
     }
 }
 
@@ -73,6 +105,8 @@ struct Walk<'p> {
     ranges: Vec<&'p PatRange>,
     unnamed: Vec<(Span, String)>,
     names: Vec<(Span, String)>,
+    /// What is taken for constants, but can be names as well.
+    capitals: Vec<String>,
     borrows_mut: bool,
     /// A macro, or something that the parser does not know.
     is_unread: bool,
@@ -108,7 +142,21 @@ impl<'p> Visit<'p> for Walk<'p> {
 
     fn visit_pat_or(&mut self, it: &'p PatOr) {
         self.rows.push(it);
-        visit::visit_pat_or(self, it);
+        let before = self.names.len();
+        let mut of_each = Vec::new();
+        for case in &it.cases {
+            let start = self.names.len();
+            self.visit_pat(case);
+            let names = self.names[start..].iter().map(|(_, name)| name.clone());
+            of_each.push(names.collect::<BTreeSet<_>>());
+        }
+        // Each alternative gives the same names, so any other word is that of a constant.
+        let is_given = |name: &String| of_each.iter().all(|names| names.contains(name));
+        let words = self.names.split_off(before);
+        let (given, constants): (Vec<_>, Vec<_>) =
+            words.into_iter().partition(|(_, name)| is_given(name));
+        self.names.extend(given);
+        (self.unnamed).retain(|(at, _)| constants.iter().all(|(constant, _)| constant != at));
     }
 
     fn visit_field_pat(&mut self, it: &'p FieldPat) {
@@ -124,6 +172,7 @@ impl<'p> Visit<'p> for Walk<'p> {
 
     fn visit_pat_ident(&mut self, it: &'p PatIdent) {
         if is_name_of_constant(it) {
+            self.capitals.push(it.ident.to_string());
             return;
         }
         let whole = span_of(it);

@@ -47,6 +47,10 @@ pub(super) struct Pattern {
     pub shape: Shape,
     /// What it looks at, when that can be read once more.
     pub value: Option<Span>,
+    /// Whether that says something else where the names of the pattern count.
+    pub is_hidden: bool,
+    /// Whether it is in what takes all that it uses with it, a `move` closure.
+    pub is_moved: bool,
     /// Its guard, and whether that has a `let` in it.
     pub guard: Option<(Span, bool)>,
     /// From the `let` in front of it to the end of the value.
@@ -199,6 +203,8 @@ struct Reader {
     is_held: bool,
     /// Whether the walk is in one of `asserts`.
     is_shown: bool,
+    /// Whether the walk is in a `move` closure, or an `async move`.
+    is_moved: bool,
 }
 
 /// `A`, `a::B` or `None`: a constant, or a variant.
@@ -516,6 +522,8 @@ impl Reader {
         let Some(shape) = Shape::of(it) else { return };
         let pattern = Pattern {
             span: span_of(it),
+            is_hidden: shape.hides(value),
+            is_moved: self.is_moved,
             shape,
             value: can_be_read_again(value).then(|| span_of(value)),
             guard: guard.map(|guard| (span_of(guard), has_let(guard))),
@@ -750,7 +758,18 @@ impl<'ast> Visit<'ast> for Reader {
                 });
                 self.visit_block(&node.body);
             }
-            Expr::Closure(node) => self.value(&node.body),
+            Expr::Closure(node) => {
+                let was_moved = self.is_moved;
+                self.is_moved |= node.capture.is_some();
+                self.value(&node.body);
+                self.is_moved = was_moved;
+            }
+            Expr::Async(node) => {
+                let was_moved = self.is_moved;
+                self.is_moved |= node.capture.is_some();
+                self.visit_block(&node.block);
+                self.is_moved = was_moved;
+            }
             Expr::Return(ExprReturn { expr, .. }) | Expr::Break(ExprBreak { expr, .. }) => {
                 expr.iter().for_each(|value| self.value(value));
             }
