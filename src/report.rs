@@ -2276,24 +2276,23 @@ Survived, worst first (10 of 10 places):
             );
         }
 
+        let changed = |id, to: &str| Mutant {
+            replacement: to.into(),
+            ..mutant(id, Mutator::Condition, 4)
+        };
         let listing = Listing {
             file: "a.ts".into(),
-            mutants: vec![mutant(1, Mutator::Condition, 4)],
+            mutants: vec![changed(1, "true")],
             skipped: Vec::new(),
             left_out: Vec::new(),
             ignored: Vec::new(),
-            covered: vec![(
-                mutant(2, Mutator::Condition, 4),
-                mutant(1, Mutator::Condition, 4),
-            )],
+            covered: vec![(changed(2, "!a"), changed(1, "true"))],
         };
         assert!(list_text(&listing).contains("Left out 1 more change, "));
         let json: serde_json::Value = serde_json::from_str(&list_json(&listing).unwrap()).unwrap();
         let covered = &json["covered"][0];
-        assert_eq!(
-            (&covered["number"], &covered["covered_by"]["number"]),
-            (&2.into(), &1.into())
-        );
+        assert_eq!(covered["replacement"], "!a");
+        assert_eq!(covered["covered_by"]["replacement"], "true");
     }
 
     #[test]

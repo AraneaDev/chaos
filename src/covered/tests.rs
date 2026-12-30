@@ -153,11 +153,11 @@ fn an_order_that_takes_what_is_equal() {
             ("false", "$a > 5"),
             ("$a !== 5", "true"),
             ("$a < 5", turned),
-            ("5 + 1", "$a > 5"),
         ]
     };
     only_covers("<?php if ($a >= 5) { f(); }", &beside_five("$a > 5"));
-    only_covers("if (a >= 5) f();", &beside_five("$a <= 5"));
+    let with_number = [&beside_five("$a <= 5")[..], &[("5 + 1", "$a > 5")]].concat();
+    only_covers("if (a >= 5) f();", &with_number);
 }
 
 #[test]
@@ -266,19 +266,15 @@ fn a_whole_number_beside_a_comparison() {
         ("5 > $a", "5 + 1", "5 >= $a"),
         ("5 >= $a", "5 - 1", "5 > $a"),
     ] {
-        for src in both(test) {
-            let covered = covered_in(&src);
-            let numbers: Vec<_> = covered.iter().filter(|c| c.starts_with("5 ->")).collect();
-            let (test, by) = match src.starts_with("<?php") {
-                true => (test.to_string(), by.to_string()),
-                false => (test.replace('$', ""), by.replace('$', "")),
-            };
-            assert_eq!(
-                numbers,
-                [&format!("5 -> {number} | {test} -> {by}")],
-                "{src}"
-            );
-        }
+        let numbers = |src: &str| -> Vec<String> {
+            let covered = covered_in(src).into_iter();
+            covered.filter(|c| c.starts_with("5 ->")).collect()
+        };
+        let [php, script] = both(test);
+        let expected = format!("5 -> {number} | {test} -> {by}").replace('$', "");
+        assert_eq!(numbers(&script), [expected], "{script}");
+        // `true >= 5` is true in PHP, and `true > 5` and `true > 4` are both false.
+        assert!(numbers(&php).is_empty(), "{php}");
     }
     for test in ["$a === 5", "5 === $a", "$a !== 5"] {
         for src in both(test) {
@@ -296,18 +292,6 @@ fn a_whole_number_beside_a_comparison() {
             );
         }
     }
-}
-
-/// `null >= 0` is true, but `null > -1` is false: PHP compares two booleans there.
-#[test]
-fn null_beside_zero_in_php() {
-    let zeros = |src: &str| {
-        let covered = covered_in(src);
-        covered.iter().filter(|c| c.starts_with("0 ->")).count()
-    };
-    assert_eq!(zeros("<?php if ($a > 0) { f(); }"), 0);
-    assert_eq!(zeros("if (a > 0) f();"), 1);
-    assert_eq!(zeros("<?php if ($a === 0) { f(); }"), 2);
 }
 
 #[test]

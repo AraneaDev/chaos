@@ -98,12 +98,10 @@ pub(super) fn number_of(literal: &Literal<'_>) -> Option<f64> {
 
 fn comparison(node: &Binary<'_>) -> Option<Kind> {
     let operator = known_comparison(node)?;
-    let is_order = is_order(operator);
-    // `null` counts as 0 there, but it is not more than -1: both are booleans then, and false.
+    // Not beside an order: with a boolean or `null` the number counts as one too. So `true >= 5` is
+    // true, but `true > 5` and `true > 4` are both false.
     let number = |side: &Expression<'_>| match side.unparenthesized() {
-        Expression::Literal(literal @ Literal::Integer(number))
-            if !(is_order && number.value == Some(0)) =>
-        {
+        Expression::Literal(literal @ Literal::Integer(_)) if !is_order(operator) => {
             Some(span_of(literal))
         }
         _ => None,
