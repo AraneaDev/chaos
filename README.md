@@ -184,15 +184,15 @@ The report only claims what was measured. The line under a place says what no te
 
 #### Changes that another one covers
 
-In Python, TypeScript, JavaScript and PHP, Chaos leaves out a change when another one on the same line covers it. Take `if a < 5`. Where "always false" gives another answer than your code, so does `a >= 5`, and it is the same answer. A test that catches the first catches the second, so testing both tells you nothing new. If no test catches the first, that one is in the report and names the line. On files of my own projects this takes away about 28% of the changes in PHP, 23% in TypeScript and 14% in Python. I tested nearly all changes of those files, also the ones that go, and each line that had a survivor still has one.
+Chaos leaves out a change when another one on the same line covers it. Take `if a < 5`. Where "always false" gives another answer than your code, so does `a >= 5`, and it is the same answer. A test that catches the first catches the second, so testing both tells you nothing new. If no test catches the first, that one is in the report and names the line. On files of my own projects this takes away about 28% of the changes in PHP, 23% in TypeScript, 15% in Rust and 14% in Python. I tested nearly all changes of those files, also the ones that go, and each line that had a survivor still has one.
 
 The report says how many changes were left out, and `--list` names each one with the change that covers it. They are not in the score. The other changes keep their numbers.
 
 These can go:
 
-- **A comparison.** Of `a < 5`, "always false" covers `a == 5`, `a > 5` and `a >= 5`, and `a <= 5` covers "always true". A change of the number by one goes when a change of the comparison already tells the same: `a <= 5` covers `a < 5 + 1`, except in PHP.
+- **A comparison.** Of `a < 5`, "always false" covers `a == 5`, `a > 5` and `a >= 5`, and `a <= 5` covers "always true". A change of the number by one goes when a change of the comparison already tells the same: `a <= 5` covers `a < 5 + 1`, or `a < 6` in Rust. PHP does not have this.
 - **A test that is turned around.** "Always true" or "always false" covers `not a`, or `!a` in the other languages.
-- **`and` and `or`, `&&` and `||`.** What makes the whole row false covers what makes one side of an `and` false. In TypeScript, JavaScript and PHP "always true" for the last side also covers "always true" for the row.
+- **`and` and `or`, `&&` and `||`.** What makes the whole row false covers what makes one side of an `and` false. In TypeScript, JavaScript, PHP and Rust "always true" for the last side also covers "always true" for the row.
 
 When I was not sure, the change stays:
 
@@ -201,7 +201,7 @@ When I was not sure, the change stays:
 - A comparison that can raise an error where your code does not covers nothing. In Python an order (`<`, `<=`, `>`, `>=`) only covers something next to a number, a text or `len()`, and next to `None` it covers nothing.
 - In Python a comparison outside a test keeps all its forms, because a class can return anything there, as the columns of SQLAlchemy do. A test is an `if`, a `while`, an `assert`, a conditional expression or the `if` of a comprehension.
 - A change that you ignored, switched off with `mutations_off`, or that cannot be switched covers nothing. What it covered is then tested again.
-- In Rust nothing is left out for this.
+- In Rust what can panic counts as doing more than answer: `v[i]`, `unwrap()` and a calculation that can overflow. So do `?`, a macro other than `matches!`, and `contains`, unless what it looks in is written out there. Changes in a pattern cover nothing and are never covered. When a change does not compile, what it covered is tested in the same audit.
 
 There are three cases where a survivor can be missed. When the only test of a line expects an error from the comparison itself, or from reading a property in it, that test catches "always true" and "always false" but maybe not what they cover. When reading a key or a property does more than answer, such as a `defaultdict` that adds the key, `__get` in PHP or a getter in TypeScript, a test that only looks at that effect does the same. And a Python class or mock can answer in a way that makes no sense, such as `a < b` and `a == b` both being true, or have `>` but no `>=`.
 
@@ -711,7 +711,7 @@ This is about cargo-mutants 27.1.0 with its default settings, as its documentati
 
 Two kinds of change differ in form. For `a + b % c` cargo-mutants puts the new sign in the text, which gives `a * b % c`, while Chaos keeps what the old sign worked on and makes `a * (b % c)`. And some values for a function are written in another way.
 
-I ran both tools on three files of a Rust project with 523 tests, with 2 build jobs, on a machine that did other work too. cargo-mutants makes 747 changes there and took 39 minutes, 3.2 seconds for each. Chaos makes 2359 and took 18 minutes, 0.45 seconds for each, with its build and its first run counted in. Every one of the 50 changes that survived cargo-mutants survived Chaos too. Two that Chaos let survive were caught by cargo-mutants. By hand both survive as well: that project has tests that fail now and then, also without a change. The report of Chaos names the changes that survived and not each one that was caught, so the caught ones cannot be put side by side one by one. I made 60 changes from the report of Chaos by hand, 30 caught and 30 not, and `cargo test` said the same for all of them. `bench/cargo_mutants_gaps.py` lists what cargo-mutants changes in any file and Chaos does not, and `bench/compare_rust.py` makes the whole comparison for a project of yours.
+I ran both tools on three files of a Rust project with 523 tests, with 2 build jobs, on a machine that did other work too. cargo-mutants makes 747 changes there and took 39 minutes, 3.2 seconds for each. Chaos makes 2359 and took 18 minutes, 0.45 seconds for each, with its build and its first run counted in. That was before Chaos left out changes that another one covers. Every one of the 50 changes that survived cargo-mutants survived Chaos too. Two that Chaos let survive were caught by cargo-mutants. By hand both survive as well: that project has tests that fail now and then, also without a change. The report of Chaos names the changes that survived and not each one that was caught, so the caught ones cannot be put side by side one by one. I made 60 changes from the report of Chaos by hand, 30 caught and 30 not, and `cargo test` said the same for all of them. `bench/cargo_mutants_gaps.py` lists what cargo-mutants changes in any file and Chaos does not. A change that [another one covers](#changes-that-another-one-covers) does not count as missing, as long as that other one is made. `bench/compare_rust.py` makes the whole comparison for a project of yours.
 
 ### Compared with Infection
 
