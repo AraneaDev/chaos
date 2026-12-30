@@ -421,3 +421,15 @@ file = "src/lib.rs"
 line = 157
 mutator = "match"
 reason = "a `let` with an `else` cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 194
+mutator = "match"
+reason = "another alternative takes the same"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 194
+mutator = "match"
+reason = "another alternative takes the same"

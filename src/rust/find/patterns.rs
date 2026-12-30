@@ -9,7 +9,8 @@ use super::matches::{is_for_the_rest, parts_of_arm};
 use super::*;
 use crate::mutant::Gone;
 use quote::ToTokens;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 /// Where the alternatives and the ranges of a pattern are, for whoever writes the switches.
 #[derive(Debug, Default)]
@@ -241,7 +242,8 @@ fn is_lent_mut(value: &Expr) -> bool {
 fn number(it: &Expr) -> Option<i128> {
     match it {
         Expr::Lit(node) => match &node.lit {
-            Lit::Int(value) => value.base10_parse().ok(),
+            // The largest one stands for no end at all, and an `u128` goes further.
+            Lit::Int(value) => (value.base10_parse().ok()).filter(|value| *value < i128::MAX),
             Lit::Char(value) => Some(u32::from(value.value()).into()),
             Lit::Byte(value) => Some(value.value().into()),
             _ => None,
@@ -293,12 +295,41 @@ fn ends_of(range: &PatRange) -> Option<(i128, i128)> {
     Some((end(&range.start, i128::MIN)?, last))
 }
 
+/// The variants of each `enum` in a file.
+#[derive(Default)]
+pub(super) struct Enums(HashMap<String, BTreeSet<String>>);
+
+impl Enums {
+    pub fn of(file: &syn::File) -> Enums {
+        let mut all = Enums::default();
+        all.visit_file(file);
+        all
+    }
+}
+
+impl<'f> Visit<'f> for Enums {
+    fn visit_item_enum(&mut self, it: &'f ItemEnum) {
+        let names = it.variants.iter().map(|variant| variant.ident.to_string());
+        let all = self.0.entry(it.ident.to_string()).or_default();
+        // Of two with one name, only what both have.
+        if all.is_empty() {
+            all.extend(names);
+        } else {
+            let names: BTreeSet<_> = names.collect();
+            all.retain(|name| names.contains(name));
+        }
+    }
+}
+
 /// What a pattern says by a name.
 struct Named {
     name: String,
     /// Whether it has brackets behind it, as only a variant or a `struct` has.
     has_brackets: bool,
-    /// Whether it cannot be another word for the same `struct`, as after `type A = B;`.
+    /// The type in front of it, when there is nothing else.
+    of_type: Option<String>,
+    /// Whether it is surely a variant. A name without brackets can be that of a constant, and one
+    /// without a type in front another word for the same `struct`, as after `type A = B;`.
     is_variant: bool,
 }
 
@@ -314,7 +345,8 @@ fn named(it: &Pat) -> Option<Named> {
             Some(Named {
                 name,
                 has_brackets,
-                is_variant: known || in_a_type,
+                of_type: (path.segments.len() == 2).then(|| path.segments[0].ident.to_string()),
+                is_variant: known || in_a_type && has_brackets,
             })
         };
     match it {
@@ -347,8 +379,11 @@ struct Out<'p> {
     path: Vec<(&'p PatOr, &'p Pat)>,
     /// The end of this range, `None` when its number is not known.
     end: Option<(&'p PatRange, Option<i128>)>,
-    /// Whether two names count as one where they can be of the same `struct`.
+    /// Whether two names count as one where they can stand for the same value.
     is_careful: bool,
+    enums: Rc<Enums>,
+    /// What `Self` is.
+    own: Option<String>,
 }
 
 impl Out<'_> {
@@ -388,10 +423,13 @@ impl Out<'_> {
         if one.name != other.name {
             // Two constants can have the same value, and that of a variant.
             let is_apart = |it: &Named| {
-                (it.has_brackets || it.name.contains(char::is_lowercase))
-                    && (it.is_variant || !self.is_careful)
+                if self.is_careful {
+                    it.is_variant
+                } else {
+                    it.has_brackets || it.name.contains(char::is_lowercase)
+                }
             };
-            if is_apart(&one) && is_apart(&other) {
+            if is_apart(&one) && is_apart(&other) || self.are_of_one_enum(&one, &other) {
                 return true;
             }
         }
@@ -418,10 +456,25 @@ impl Out<'_> {
         known.into_iter().any(|(a, b)| self.is_apart(a, b))
     }
 
-    /// Whether it is certain that all of `narrow` that goes fits `wide`.
+    /// Whether these are variants of an `enum` in this file.
+    fn are_of_one_enum(&self, one: &Named, other: &Named) -> bool {
+        let type_of = |it: &Named| match it.of_type.as_deref() {
+            Some("Self") => self.own.clone(),
+            _ => it.of_type.clone(),
+        };
+        let (Some(name), Some(same)) = (type_of(one), type_of(other)) else {
+            return false;
+        };
+        name == same
+            && (self.enums.0.get(&name))
+                .is_some_and(|all| all.contains(&one.name) && all.contains(&other.name))
+    }
+
+    /// Whether it is certain that all of `narrow` that goes fits `wide`. In what gives no name every
+    /// word is a constant, and only `_` takes all.
     fn covers(&self, wide: &Pat, narrow: &Pat) -> bool {
         let (wide, narrow) = (bare_pattern(wide), bare_pattern(narrow));
-        if takes_all(wide) {
+        if matches!(wide, Pat::Wild(_)) {
             return true;
         }
         match (wide, narrow) {
@@ -440,12 +493,15 @@ impl Out<'_> {
                 return is_same_text(&a.path, &b.path) && self.all_covered(&a.elems, &b.elems);
             }
             (Pat::Struct(a), Pat::Struct(b)) => {
+                let mut fields = a.fields.iter().chain(&b.fields);
+                // With an attribute a field may not be there.
                 return is_same_text(&a.path, &b.path)
+                    && fields.all(|field| field.attrs.is_empty())
                     && a.fields.iter().all(|a| {
                         let mut same = b.fields.iter().filter(|b| a.member == b.member);
                         match same.next() {
                             Some(b) => self.covers(&a.pat, &b.pat),
-                            None => takes_all(&a.pat),
+                            None => matches!(bare_pattern(&a.pat), Pat::Wild(_)),
                         }
                     });
             }
@@ -569,7 +625,7 @@ impl Finder<'_> {
             if let Some(reason) = cannot {
                 self.skip(Mutator::Match, change.span, reason);
             } else if is_covered(&change.out) && !gives_another(&walk, &change.out) {
-                // Nothing changes when it goes.
+                self.skip(Mutator::Match, change.span, COVERED);
             } else if self.does_the_same(pattern, &change.out, around.arms) {
                 change.out.is_careful = true;
                 if !self.does_the_same(pattern, &change.out, around.arms) {
@@ -584,7 +640,7 @@ impl Finder<'_> {
                     whole: span_of(pattern),
                     edit: change.edit,
                     gone: change.gone,
-                    overlaps: overlaps(&change.out),
+                    overlaps: overlaps(&mut change.out),
                 };
                 let text = format!("without {}", self.splice(change.text, &[]));
                 let count = self.mutants.len();
@@ -598,6 +654,10 @@ impl Finder<'_> {
     }
 
     fn narrowed<'p>(&mut self, walk: &Walk<'p>) -> Vec<Narrowed<'p>> {
+        let enums = self.enums.clone();
+        let mut types = self.scope.iter().rev();
+        let own = types.find(|name| name.starts_with(char::is_uppercase));
+        let own = own.cloned();
         let path_to = |span: Span| -> Vec<(&'p PatOr, &'p Pat)> {
             let rows = walk.rows.iter();
             rows.filter_map(|row| {
@@ -634,6 +694,8 @@ impl Finder<'_> {
                     code: String::new(),
                     out: Out {
                         path: path_to(span),
+                        enums: enums.clone(),
+                        own: own.clone(),
                         ..Out::default()
                     },
                 });
@@ -649,6 +711,8 @@ impl Finder<'_> {
             let out = |value| Out {
                 path: path_to(span),
                 end: Some((*range, value)),
+                enums: enums.clone(),
+                own: own.clone(),
                 is_careful: false,
             };
             if let Some(first) = &range.start {
@@ -737,8 +801,9 @@ fn others<'p>(row: &'p PatOr, case: &'p Pat) -> impl Iterator<Item = &'p Pat> {
     row.cases.iter().filter(move |it| !std::ptr::eq(*it, case))
 }
 
-/// Whether a value that goes can fit another alternative as well.
-fn overlaps(out: &Out<'_>) -> bool {
+/// Whether a value that goes can fit another alternative as well, or two names can be the same.
+fn overlaps(out: &mut Out<'_>) -> bool {
+    out.is_careful = true;
     let mut path = out.path.iter();
     path.any(|(row, case)| others(row, case).any(|other| !out.is_apart(case, other)))
 }
@@ -759,15 +824,6 @@ fn is_covered(out: &Out<'_>) -> bool {
         others(row, case).any(|other| out.covers(other, case))
             || out.is_covered_by_ranges(case, others(row, case))
     })
-}
-
-/// Whether every value fits.
-fn takes_all(it: &Pat) -> bool {
-    match bare_pattern(it) {
-        Pat::Wild(_) => true,
-        Pat::Ident(name) => !is_name_of_constant(name),
-        _ => false,
-    }
 }
 
 fn is_same_text(a: &impl ToTokens, b: &impl ToTokens) -> bool {
@@ -969,31 +1025,68 @@ mod tests {
     }
 
     #[test]
-    fn what_another_alternative_takes_for_certain_stays() {
-        for (pattern, expected) in [
-            ("1..=5 | 3..=9", vec!["1..=5", "1", "3..=9", "9"]),
-            ("3 | 1..=5", vec!["1..=5", "1", "5"]),
-            ("1 | 1..=4", vec!["1..=4", "4"]),
-            // Two of them take it together.
-            ("1..=6 | 1..=3 | 4..=9", vec!["4..=9", "9"]),
-            ("'b' | 'a'..='c'", vec!["'a'..='c'", "'a'", "'c'"]),
-            ("\"b\" | \"b\"", vec![]),
-            ("Some(1) | Some(_)", vec!["Some(_)"]),
+    fn what_another_alternative_takes_for_certain_is_counted() {
+        for (pattern, expected, count) in [
+            ("1..=5 | 3..=9", vec!["1..=5", "1", "3..=9", "9"], 2),
+            ("3 | 1..=5", vec!["1..=5", "1", "5"], 1),
+            ("1 | 1..=4", vec!["1..=4", "4"], 2),
+            // Two of them take it together. A place is counted once for all that is gone there.
+            ("1..=6 | 1..=3 | 4..=9", vec!["4..=9", "9"], 3),
+            ("'b' | 'a'..='c'", vec!["'a'..='c'", "'a'", "'c'"], 1),
+            ("\"b\" | \"b\"", vec![], 2),
+            ("Some(1) | Some(_)", vec!["Some(_)"], 1),
             (
                 "Some(1 | 2) | Some(2) | None",
                 vec!["Some(1 | 2)", "1", "None"],
+                2,
             ),
-            ("(1, 2) | (1, ..)", vec!["(1, ..)"]),
-            ("[1, 2] | [1, ..]", vec!["[1, ..]"]),
-            ("[1, ..] | [1, 2]", vec!["[1, ..]"]),
-            ("[1, .., 2] | [1, 2]", vec!["[1, .., 2]", "[1, 2]"]),
-            ("(1..=5, 2) | (5, _)", vec!["(1..=5, 2)", "1", "(5, _)"]),
-            ("B { c: 1, d: 2 } | B { c: 1, .. }", vec!["B { c: 1, .. }"]),
-            ("B { c: 1, .. } | B { c: 1, d: 2 }", vec!["B { c: 1, .. }"]),
+            ("(1, 2) | (1, ..)", vec!["(1, ..)"], 1),
+            ("[1, 2] | [1, ..]", vec!["[1, ..]"], 1),
+            ("[1, ..] | [1, 2]", vec!["[1, ..]"], 1),
+            ("[1, .., 2] | [1, 2]", vec!["[1, .., 2]", "[1, 2]"], 0),
+            ("(1..=5, 2) | (5, _)", vec!["(1..=5, 2)", "1", "(5, _)"], 1),
+            (
+                "B { c: 1, d: 2 } | B { c: 1, .. }",
+                vec!["B { c: 1, .. }"],
+                1,
+            ),
+            (
+                "B { c: 1, .. } | B { c: 1, d: 2 }",
+                vec!["B { c: 1, .. }"],
+                1,
+            ),
             // Not certain.
-            ("1..=X | 3", vec!["1..=X", "1", "X", "3"]),
-            ("X | 3", vec!["X", "3"]),
-            ("B(1) | C(_)", vec!["B(1)", "C(_)"]),
+            ("1..=X | 3", vec!["1..=X", "1", "X", "3"], 0),
+            ("X | 3", vec!["X", "3"], 0),
+            ("B(1) | C(_)", vec!["B(1)", "C(_)"], 0),
+            // Words that not every alternative has are constants.
+            ("_SC_A | _SC_B", vec!["_SC_A", "_SC_B"], 0),
+            ("low | 3", vec!["low", "3"], 0),
+            ("Some(low) | Some(3)", vec!["Some(low)", "Some(3)"], 0),
+            ("(low, 1) | (3, 1)", vec!["(low, 1)", "(3, 1)"], 0),
+            (
+                "B { low } | B { low: 3 }",
+                vec!["B { low }", "B { low: 3 }"],
+                0,
+            ),
+            // The field may not be there.
+            (
+                "B { #[cfg(x)] c: 1, .. } | B { c: 1, .. }",
+                vec!["B { #[cfg(x)] c: 1, .. }", "B { c: 1, .. }"],
+                0,
+            ),
+            // More than the largest number that is known here.
+            (
+                "0..=170141183460469231731687303715884105727 | 5..",
+                vec![
+                    "0..=170141183460469231731687303715884105727",
+                    "0",
+                    "170141183460469231731687303715884105727",
+                    "5..",
+                    "5",
+                ],
+                0,
+            ),
         ] {
             let src = format!("match a {{ {pattern} => b(), _ => h() }}");
             let expected: Vec<String> = expected.iter().map(|it| format!("without {it}")).collect();
@@ -1003,8 +1096,52 @@ mod tests {
                 .map(|it| it.split_once(" -> ").unwrap().1)
                 .collect();
             assert_eq!(made, expected, "{pattern}");
-            assert_eq!(reasons(&src), [], "{pattern}");
+            let reasons = reasons(&src);
+            assert_eq!(reasons.len(), count, "{pattern}");
+            let expected = COVERED;
+            assert!(reasons.iter().all(|it| it.1 == expected), "{reasons:?}");
         }
+    }
+
+    #[test]
+    fn only_what_is_surely_another_value_does_not_overlap() {
+        let file = |pattern: &str| {
+            format!(
+                "enum Kind {{ Add(u8), Sub, D }}
+                 impl Kind {{ fn f(self) {{ match self {{ {pattern} => b(), _ => h() }} }} }}"
+            )
+        };
+        for (pattern, expected) in [
+            ("\"/\" | \"c:/\"", false),
+            ("None | Some(1)", false),
+            ("Kind::Sub | Kind::D", false),
+            ("Self::Sub | Self::Add(_)", false),
+            ("Self::Sub | Kind::D", false),
+            ("Other::Add(_) | Other::Sub(_)", false),
+            // These can be constants, or two names of one type.
+            ("Other::Add | Other::Sub", true),
+            ("Kind::Sub | Kind::LAST", true),
+            ("m::kFirst | m::kVoid", true),
+            ("m::A(1) | m::B(1)", true),
+            ("E::ON | E::OFF", true),
+            ("low | 3", true),
+        ] {
+            let found = found_in(&file(pattern), &FindOptions::default());
+            let all: Vec<bool> = (found.mutants.iter())
+                .filter_map(|m| match m.place {
+                    Place::Pattern { overlaps, .. } => Some(overlaps),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(all, [expected; 2], "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_later_constant_can_be_the_same_as_a_variant() {
+        let src = "match a { E::Up | E::Go => b(), E::No => c(), _ => b() }";
+        assert!(left_out(src).is_empty());
+        assert_eq!(reasons(src).last().unwrap().1, SAME_TYPE);
     }
 
     #[test]

@@ -46,9 +46,11 @@ pub(super) use conditions::{has_let, whole_if};
 use loggers::Loggers;
 use loops::Around;
 pub(super) use macros::{Matches, repeated, shows_its_code, thread_locals};
+use patterns::Enums;
 pub(super) use patterns::{Shape, can_be_read_again, only_names};
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::result::Result;
 use syn::visit::{self, Visit};
 use syn::*;
@@ -61,6 +63,7 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, FindError> {
     let parsed = read(source)?;
     let mut finder = Finder::new(source, &parsed.tokens, options);
     finder.loggers = Loggers::of(&parsed.file);
+    finder.enums = Rc::new(Enums::of(&parsed.file));
     if !is_test(&parsed.file.attrs) {
         finder.visit_file(&parsed.file);
     }
@@ -78,7 +81,8 @@ const NO_REST: &str = "no arm takes all other values, so each of these is needed
 const LET_ELSE: &str = "a `let` with an `else` cannot hold a switch";
 const LENT_MUT: &str = "a switch cannot read what the pattern borrows as `&mut`";
 const TWO_FIT: &str = "a value can fit two of these, and a name in them is another part of it then";
-const SAME_TYPE: &str = "a later arm does the same, unless two names here are of one type";
+const SAME_TYPE: &str = "a later arm does the same, unless two names here can be the same";
+const COVERED: &str = "another alternative takes the same";
 const NO_NEXT: &str = "the value after the first one of this range is not known";
 const NO_LAST: &str = "a range with `..` does not name its last value";
 const UNSAFE: &str = "code that is marked unsafe as a whole";
@@ -108,6 +112,7 @@ struct Finder<'t> {
     options: &'t FindOptions,
     lines: LineStarts,
     loggers: Loggers,
+    enums: Rc<Enums>,
     /// The line and the offset of the last mutant, and the characters before it on that line. A
     /// line can hold a whole file, so they are not counted anew for each mutant.
     column: (u32, usize, usize),
@@ -150,6 +155,7 @@ impl<'t> Finder<'t> {
             options,
             lines: line_starts(source),
             loggers: Loggers::default(),
+            enums: Rc::default(),
             column: (0, 0, 0),
             scope: Vec::new(),
             operators: 0,
