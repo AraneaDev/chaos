@@ -13,6 +13,8 @@ pub(super) const NAMED: usize = 5;
 /// How much of a pattern the text shows, in characters.
 const SHOWN: usize = 60;
 
+const SHOW_MORE: &str = "For the others raise `max_survivors` in chaos.toml, `--max-survivors` or, over MCP, `maxSurvivors`.";
+
 /// A pattern that a test gets to and of which no change survived, with what no test uses of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct UnusedInPattern {
@@ -137,9 +139,9 @@ pub(super) fn entries(
         .collect()
 }
 
-/// `No test uses "a" (#3), "b" (#4) or 2 others here.`
-pub(super) fn unused_line(values: &[UnusedValue], has_run: bool) -> String {
-    let mut named: Vec<String> = (values.iter().take(NAMED))
+/// `"a" (#3)` for the first ones, and how many there are after those.
+fn named(values: &[UnusedValue], has_run: bool) -> (Vec<String>, Option<String>) {
+    let named = (values.iter().take(NAMED))
         .map(|it| {
             let value = short(&it.value);
             // Without a run there is nothing to use the number for.
@@ -150,11 +152,18 @@ pub(super) fn unused_line(values: &[UnusedValue], has_run: bool) -> String {
             }
         })
         .collect();
-    match values.len().saturating_sub(NAMED) {
-        0 => {}
-        1 => named.push("1 other".to_string()),
-        more => named.push(format!("{more} others")),
-    }
+    let more = match values.len().saturating_sub(NAMED) {
+        0 => None,
+        1 => Some("1 other".to_string()),
+        more => Some(format!("{more} others")),
+    };
+    (named, more)
+}
+
+/// `No test uses "a" (#3), "b" (#4) or 2 others here.`
+pub(super) fn unused_line(values: &[UnusedValue], has_run: bool) -> String {
+    let (mut named, more) = named(values, has_run);
+    named.extend(more);
     let last = named.pop().unwrap_or_default();
     let before = if named.is_empty() {
         String::new()
@@ -164,7 +173,7 @@ pub(super) fn unused_line(values: &[UnusedValue], has_run: bool) -> String {
     format!("No test uses {before}{last} here.")
 }
 
-/// The patterns of which no change survived.
+/// The patterns of which no change survived, each on one line.
 pub(super) fn lines(shown: &[UnusedInPattern], hidden: usize, has_run: bool, out: &mut String) {
     let patterns = shown.len() + hidden;
     if patterns == 0 {
@@ -180,14 +189,18 @@ pub(super) fn lines(shown: &[UnusedInPattern], hidden: usize, has_run: bool, out
     let w_function = shown.iter().map(|it| it.function.chars().count()).max();
     let w_function = w_function.unwrap_or(0);
     for it in shown {
+        let (named, more) = named(&it.unused_values, has_run);
+        let more = more.map_or_else(String::new, |more| format!(" and {more}"));
         let _ = writeln!(
             out,
-            " line {:<w_line$}  {:<w_function$}   match   {}",
+            " line {:<w_line$}  {:<w_function$}   {}{more}",
             it.line,
             it.function,
-            short(&it.original)
+            named.join(", ")
         );
-        let _ = writeln!(out, "          {}", unused_line(&it.unused_values, has_run));
+    }
+    if hidden > 0 {
+        let _ = writeln!(out, " {SHOW_MORE}");
     }
 }
 
@@ -305,8 +318,7 @@ mod tests {
         let expected = |number: &str| {
             format!(
                 "Values that no test uses (1 of 1 pattern):
- line 3  f   match   \"/\" | \"c:\" | \"d:\" | \"e:\"
-          No test uses \"c:\"{number} here.
+ line 3  f   \"c:\"{number}
 "
             )
         };
@@ -337,7 +349,7 @@ mod tests {
         let source = "fn f(a: u8) -> u8 { match a { 1..=9 => g(), _ => h() } }";
         let report = report(source, &[], &["without 1", "without 9"], 20);
         let text = entries_of(&report);
-        assert!(text.contains("No test uses 1 or 9 here."), "{text}");
+        assert!(text.contains(" f   1, 9\n"), "{text}");
     }
 
     #[test]
@@ -348,10 +360,7 @@ mod tests {
         let report = report(source, &[], &parts, 20);
         assert_eq!(report.not_reached, 4);
         let text = entries_of(&report);
-        assert!(
-            text.contains("No test uses Some(1 | 2) or 4 here."),
-            "{text}"
-        );
+        assert!(text.contains(" f   Some(1 | 2), 4\n"), "{text}");
     }
 
     #[test]
@@ -381,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_is_for_both_and_survivors_go_first() {
+    fn survivors_take_no_room_of_what_no_test_uses() {
         let source = "fn f(a: u8) -> bool { matches!(a, 1 | 2) }
 fn g(a: u8) -> bool { matches!(a, 3 | 4) }
 fn h(a: u8) -> bool { matches!(a, 5 | 6) }
@@ -394,22 +403,29 @@ fn h(a: u8) -> bool { matches!(a, 5 | 6) }
                 max,
             )
         };
-        let two = of(2);
-        assert_eq!((two.survivors.len(), two.survivors_hidden), (1, 0));
-        assert_eq!(two.unused_in_patterns[0].line, 1);
-        assert_eq!(
-            (two.unused_in_patterns.len(), two.unused_in_patterns_hidden),
-            (1, 1)
-        );
-        let text = entries_of(&two);
+        let one = of(1);
+        assert_eq!((one.survivors.len(), one.survivors_hidden), (1, 0));
+        let unused = (one.unused_in_patterns.len(), one.unused_in_patterns_hidden);
+        assert_eq!(unused, (1, 1));
+        let text = entries_of(&one);
         assert!(text.contains("(1 of 1 place)"), "{text}");
-        assert!(text.contains("(1 of 2 patterns)"), "{text}");
+        assert!(
+            text.ends_with(
+                "
+Values that no test uses (1 of 2 patterns):
+ line 1  f   1
+ For the others raise `max_survivors` in chaos.toml, `--max-survivors` or, over MCP, `maxSurvivors`.
+"
+            ),
+            "{text}"
+        );
+        assert!(!of(2).text().contains("For the others"));
         let none = of(0);
         assert_eq!(
             (none.survivors_hidden, none.unused_in_patterns_hidden),
             (1, 2)
         );
-        assert!(!none.text().contains("No test uses"));
+        assert!(none.text().contains("(0 of 2 patterns)"));
     }
 
     #[test]

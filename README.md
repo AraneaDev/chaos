@@ -155,7 +155,7 @@ After adding tests: verify 504a5a
 - `--lines 10-40` only changes code that starts on those lines. `--lines 12` is one line.
 - `--diff-base main` only changes code on the lines that changed since that commit, so you can check your own change quickly. The file is compared as it is now, changes that are not committed included, with the commit where `HEAD` left the line of `main`, or with `main` itself when they have none in common. A change is tested when any of its lines changed, so a change on the second line of a statement also tests the operator on its first. Where lines were only deleted, the line before and the line after count as changed, so removing a guard tests the code around it. A renamed file counts by its own changes, and a file that git does not track counts whole. With `--lines` as well, a change has to start on those lines too. When nothing on them can be changed, the report has no score and says `Nothing to change on the changed lines.`, or with `--lines` that no change on the changed lines starts on the asked lines, and nothing is copied, run or saved. Such a run is never complete, so it does not tell which entries of `.chaos/ignored.json` match nothing any more. In the JSON, `lines` is what `--lines` asked for and absent without it, `diff_base` the base as you gave it, and `changed_lines` the lines that changed since then: empty when none changed, and absent when the file is new since then or without a base. The text names both limits in one line, with one line as `3` and more as `3-5`, and says when the file is new.
 - `--strings` also changes string literals. They are left alone by default, because most of those changes are noise. `--no-strings` leaves them alone also when `chaos.toml` says `strings = true`.
-- `--max-survivors N` shows at most N places with survivors. The rest are counted. Changes of one kind at one place that survived are one entry.
+- `--max-survivors N` shows at most N places with survivors. The rest are counted. For Rust it also shows at most N patterns with values that no test uses. Changes of one kind at one place that survived are one entry.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
 - `--fresh` tests every change again, also those that an earlier audit of the same code and tests measured. See below.
 - `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit, and those that `.chaos/ignored.json` sets aside are listed apart with their reason. Nothing is copied and no test runs. It also reads TypeScript, JavaScript, PHP and Rust files, see below. With `--json` each mutant has the bytes of the file it replaces and what is written there. For these languages that text has no brackets around the whole, and an expression can need them once it stands in the file: `b && c` in `a || b && c` becomes `b ?? c`, which is only valid as `(b ?? c)`. Also, the places that were skipped or left out have their reason.
@@ -347,7 +347,7 @@ There are five tools, `audit`, `verify`, `ignore`, `triage` and `check`. The inp
 | `lines` | `{"start": 10, "end": 40}`. Both start at 1, and `end` is not before `start`. |
 | `diffBase` | A commit, such as `"main"`: only the lines that changed since then, as `--diff-base`. |
 | `strings` | Also change string literals. |
-| `maxSurvivors` | Show at most this many places with survivors. |
+| `maxSurvivors` | Show at most this many places with survivors, and for Rust at most as many patterns with values that no test uses. |
 | `timeLimit` | Seconds for the whole audit, 1 to 86400. |
 | `fresh` | Test every change again, as `--fresh`. |
 
@@ -403,7 +403,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `time_limit` | Seconds for the whole audit, 1 to 86400 | 900 |
 | `workers` | Only for Rust: at most how many tests of one change run side by side, and how many compilers during the build. Chaos can use fewer, and then the report says why. For Python, TypeScript, JavaScript and PHP it does nothing, because changes are tested one at a time. When it is above 1 for such a file, the report gives that reason, and a triage gives it once | for Rust chosen from free memory, cores and what the tests need |
 | `memory_limit` | Only for Rust: megabytes that all workers together may use, which limits how many there are. One test never gets more than this either | none |
-| `max_survivors` | How many places with survivors are shown. For Rust the patterns with values that no test uses count too, after the survivors | 20 |
+| `max_survivors` | How many places with survivors are shown. For Rust also how many patterns with values that no test uses, which is a list of its own | 20 |
 | `runner` | The test runner: `"pytest"`, `"phpunit"`, or `"vitest"` or `"jest"` for TypeScript and JavaScript. A name of another language is ignored | found in the project |
 | `runner_config` | The config file of vitest, jest or PHPUnit, relative to `chaos.toml` and inside what is copied | the one of the `test` script or of the vitest workspace; for PHPUnit the one it finds itself |
 | `features` | For Rust: a list of features to build with besides the default ones, such as `["serde"]`, or `"all"` | the default ones |
@@ -596,11 +596,10 @@ All changes in one pattern are one entry in the report. When a test gets to a pa
 
 ```text
 Values that no test uses (1 of 1 pattern):
- line 12  is_root   match   "/" | "c:\\" | "c:/"
-          No test uses "c:/" (#7) here.
+ line 12  is_root   "c:/" (#7)
 ```
 
-What is missing there is a test that calls `is_root` with `"c:/"`. An entry names at most five, and `--json` has them all. A pattern that no test gets to is only counted.
+What is missing there is a test that calls `is_root` with `"c:/"`. An entry names at most five, and `--json` has them all, with the whole pattern. A pattern that no test gets to is only counted.
 
 An `if let` that never matches still works out the value it looks at in the editions 2018 and 2021, and no longer does in edition 2024. Both are fair changes, but the same code can give another result after a move to edition 2024.
 

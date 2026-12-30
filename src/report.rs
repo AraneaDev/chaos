@@ -341,7 +341,8 @@ pub struct Report {
     pub survivors_hidden: usize,
     /// For Rust: patterns such as `1 | 2` that a test gets to, with the alternatives or ends of a
     /// range that no test uses. They are among `not_reached` and are no survivors. A pattern in
-    /// `survivors` has them there. `max_survivors` is for both together, and survivors go first.
+    /// `survivors` has them there. At most `max_survivors` of them, however many
+    /// survivors there are.
     pub unused_in_patterns: Vec<UnusedInPattern>,
     /// Entries that are not in `unused_in_patterns`, because of `max_survivors`.
     pub unused_in_patterns_hidden: usize,
@@ -607,9 +608,9 @@ impl Report {
         survivors.truncate(facts.max_survivors);
         // Only those without a survivor are left.
         let mut unused_in_patterns = patterns::entries(&unused, facts.source);
-        let room = facts.max_survivors - survivors.len();
-        let unused_in_patterns_hidden = unused_in_patterns.len().saturating_sub(room);
-        unused_in_patterns.truncate(room);
+        let unused_in_patterns_hidden =
+            unused_in_patterns.len().saturating_sub(facts.max_survivors);
+        unused_in_patterns.truncate(facts.max_survivors);
         unreached.sort_by_key(|m| (m.line, m.column, m.id));
         let not_reached_mutants = unreached
             .iter()
