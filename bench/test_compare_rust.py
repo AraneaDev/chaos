@@ -112,6 +112,15 @@ class ReadingResults(unittest.TestCase):
         self.assertEqual([(m["same_as"], m["how"]) for m in found], [(None, "missing"), (None, "skipped: why"), (None, "skipped: why")])
         self.assertEqual(found[0]["line"], 1)
 
+    def test_a_covered_change_tells_what_became_of_its_cover(self):
+        block, minus, times = LISTING["mutants"]
+        listing = {**LISTING, "mutants": [block, times], "covered": [{**minus, "covered_by": times}]}
+        found = rust.cargo_mutants_mutants(REPORT, SOURCE.encode(), listing)
+        self.assertEqual([(m["same_as"], m["covered_by"]) for m in found], [(0, None), (1, None), (None, 1)])
+        chaos = [{**m, "verdict": verdict} for m, verdict in ((block, "survived"), (times, "survived"))]
+        [left] = rust.judged(found, chaos)["not_there"]
+        self.assertEqual(left["how"], "covered by another change on the same line, which: survived")
+
     def test_problems(self):
         mutants = self.read()
         self.assertEqual(rust.cargo_mutants_problems(REPORT, mutants, LISTED), [])

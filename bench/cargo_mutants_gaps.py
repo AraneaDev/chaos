@@ -331,6 +331,12 @@ class File:
                 return each["reason"]
         return None
 
+    def cover(self, theirs, edit):
+        """What covers the same change as this one, when Chaos left that out for it."""
+        covered = [m for m in self.listing.get("covered", []) if cover_of(self.listing, m)]
+        found = self.match(theirs, edit, covered)
+        return found and cover_of(self.listing, found[1])
+
     def reason(self, theirs, edit):
         """What this change of cargo-mutants counts as, or None when Chaos lacks it."""
         if theirs["genre"] == "FnValue" and in_other_words(self.source[edit[0] : edit[1]]) == in_other_words(edit[2]):
@@ -338,8 +344,7 @@ class File:
         found = self.match(theirs, edit, self.listing["mutants"])
         if found:
             return f"exception: {found[0]}" if found[0] else "the same"
-        covered = [m for m in self.listing.get("covered", []) if has_cover(self.listing, m)]
-        if self.match(theirs, edit, covered):
+        if self.cover(theirs, edit):
             return "covered by another change on the same line"
         for name, changes in (("left out", self.listing["left_out"]), ("ignored", self.listing.get("ignored", []))):
             if found := self.match(theirs, edit, changes):
@@ -368,10 +373,11 @@ class File:
         }
 
 
-def has_cover(listing, change):
-    """Whether what covers this change is made, on the same line."""
+def cover_of(listing, change):
+    """What covers this change, when that is made and on the same line."""
     cover = change["covered_by"]
-    return cover["line"] == change["line"] and any(cover.items() <= m.items() for m in listing["mutants"])
+    made = (m for m in listing["mutants"] if cover["line"] == change["line"] and cover.items() <= m.items())
+    return next(made, None)
 
 
 def compare(source, mutants, listing):

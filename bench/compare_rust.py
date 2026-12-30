@@ -78,7 +78,7 @@ TEST_COUNTS = ("tests_used", "tests_run", "tests")
 
 
 def cargo_mutants_mutants(report, source, listing):
-    """Every mutant of `outcomes.json`, with the index of the same one in the list of Chaos."""
+    """Every mutant of `outcomes.json`, with the index of the same one in the list of Chaos, or of the one that covers it."""
     file, found = gaps.File(source, listing), []
     index_of = {id(change): index for index, change in enumerate(listing["mutants"])}
     for each in report["outcomes"]:
@@ -88,6 +88,7 @@ def cargo_mutants_mutants(report, source, listing):
         start, end, new = gaps.edit_of(source, theirs)
         edit = start, end, new.encode().decode("latin-1")
         same, change = file.match(theirs, edit, listing["mutants"]) or (None, None)
+        cover = None if change else file.cover(theirs, edit)
         gap, first = file.gap(theirs, edit), theirs["span"]["start"]
         # The body of a function starts at its `{`.
         line = change["line"] if change else file.line_of(file.body_of(edit)) if theirs["genre"] == "FnValue" else first["line"]
@@ -103,6 +104,7 @@ def cargo_mutants_mutants(report, source, listing):
                 "verdict": VERDICTS.get(each["summary"], each["summary"]),
                 "seconds": sum(phase["duration"] for phase in each["phase_results"]),
                 "same_as": index_of[id(change)] if change else None,
+                "covered_by": index_of[id(cover)] if cover else None,
                 "how": same or "the same" if change else file.reason(theirs, edit) or "missing",
             }
         )
@@ -164,7 +166,8 @@ def judged(mutants, chaos):
             found["not_compiled"].append({**m, "chaos": "unclear" if unclear else own["verdict"] if own else m["how"]})
             continue
         if own is None:
-            found["not_there"].append(m)
+            cover = m.get("covered_by")
+            found["not_there"].append(m if cover is None else {**m, "how": f"{m['how']}, which: {chaos[cover]['verdict']}"})
             continue
         caught_there, caught_here = m["verdict"] in other.CAUGHT, own["verdict"] == "caught"
         if unclear:
