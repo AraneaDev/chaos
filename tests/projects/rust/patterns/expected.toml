@@ -1,0 +1,437 @@
+[[mutant]]
+file = "src/lib.rs"
+line = 41
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 41
+mutator = "match"
+replacement = "without Kind::One(it)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 41
+mutator = "match"
+replacement = "without Kind::Two(it)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 46
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 46
+mutator = "match"
+replacement = "without 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 46
+mutator = "match"
+replacement = "without 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 57
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 57
+mutator = "match"
+replacement = "without Kind::One(_)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 57
+mutator = "match"
+replacement = "without Kind::Two(_)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 58
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 58
+mutator = "match"
+replacement = "without 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 58
+mutator = "match"
+replacement = "without 5"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 68
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 68
+mutator = "match"
+replacement = "without 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 68
+mutator = "match"
+replacement = "without 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 84
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 84
+mutator = "match"
+replacement = "without 1"
+outcome = "not_measured"
+reason = "a switch does not compile here"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 84
+mutator = "match"
+replacement = "without 2"
+outcome = "not_measured"
+reason = "a switch does not compile here"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 95
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 95
+mutator = "match"
+replacement = "without (1, _)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 95
+mutator = "match"
+replacement = "without (_, 1)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 103
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 103
+mutator = "match"
+replacement = "without 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 103
+mutator = "match"
+replacement = "without 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 118
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 118
+mutator = "match"
+replacement = "without Kind::One(_)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 118
+mutator = "match"
+replacement = "without Kind::Two(_)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 118
+mutator = "match"
+replacement = "without None"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 118
+mutator = "match"
+replacement = "without Some(Kind::One(_) | Kind::Two(_))"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 129
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 129
+mutator = "match"
+replacement = "without Kind::One(it)"
+outcome = "not_measured"
+reason = "a switch does not compile here"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 129
+mutator = "match"
+replacement = "without Kind::Two(it)"
+outcome = "not_measured"
+reason = "a switch does not compile here"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 140
+mutator = "match"
+replacement = "without 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 140
+mutator = "match"
+replacement = "without 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 150
+mutator = "match"
+replacement = "without 1"
+outcome = "not_measured"
+reason = "before edition 2024 a `let` of a `while` or beside other tests cannot hold a switch"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 150
+mutator = "match"
+replacement = "without 2"
+outcome = "not_measured"
+reason = "before edition 2024 a `let` of a `while` or beside other tests cannot hold a switch"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 165
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 165
+mutator = "match"
+replacement = "without 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 165
+mutator = "match"
+replacement = "without 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 166
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 166
+mutator = "match"
+replacement = "without 3"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 166
+mutator = "match"
+replacement = "without 7"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 175
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 175
+mutator = "match"
+replacement = "without 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 175
+mutator = "match"
+replacement = "without 2"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 187
+mutator = "match"
+replacement = "without '0'"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 187
+mutator = "match"
+replacement = "without '0'..='9'"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 187
+mutator = "match"
+replacement = "without '9'"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 187
+mutator = "match"
+replacement = "without 'a'"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 187
+mutator = "match"
+replacement = "without 'b'"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 188
+mutator = "match"
+replacement = "without Kind::One(it)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 188
+mutator = "match"
+replacement = "without Kind::Two(it)"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 194
+mutator = "match"
+replacement = "without 1"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 194
+mutator = "match"
+replacement = "without 1..=5"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 194
+mutator = "match"
+replacement = "without 3"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 194
+mutator = "match"
+replacement = "without 3..=9"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 194
+mutator = "match"
+replacement = "without 5"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 194
+mutator = "match"
+replacement = "without 9"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 200
+mutator = "match"
+replacement = "never matches"
+outcome = "survived"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 201
+mutator = "match"
+replacement = "never matches"
+outcome = "killed"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 157
+mutator = "match"
+reason = "a `let` with an `else` cannot hold a switch"
+
+[[skipped]]
+file = "src/lib.rs"
+line = 157
+mutator = "match"
+reason = "a `let` with an `else` cannot hold a switch"

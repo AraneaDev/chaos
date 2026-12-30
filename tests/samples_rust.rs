@@ -399,6 +399,22 @@ async fn a_list_that_grows_for_ever() {
     check_quiet("memory", "src/lib.rs").await;
 }
 
+#[tokio::test]
+async fn alternatives_and_ranges_in_patterns() {
+    check_quiet("patterns", "src/lib.rs").await;
+}
+
+/// Values go away at another time there, and a `while let` can hold a switch.
+#[tokio::test]
+async fn alternatives_and_ranges_in_patterns_of_2024() {
+    let copy = copy_of("patterns");
+    copy.write("Cargo.toml", &MANIFEST.replace("2021", "2024"));
+    let expected = expected_in("patterns", "expected_2024.toml", "src/lib.rs");
+    let audited = audit_as(&copy, "src/lib.rs", &expected).await;
+    assert_eq!(audited.notes, [""; 0]);
+    assert_eq!(audited.unreliable, [""; 0]);
+}
+
 /// Only the switch does not compile: the arm still borrows in its pattern.
 #[tokio::test]
 async fn an_arm_that_borrows_what_is_matched() {

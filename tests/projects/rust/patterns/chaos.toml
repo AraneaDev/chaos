@@ -1,0 +1,4 @@
+mutations_off = [
+    "arithmetic", "assignment", "block", "boolean", "boundary", "call", "collection", "condition",
+    "equality", "logic", "loop", "number", "return", "sign", "string", "unwrap",
+]

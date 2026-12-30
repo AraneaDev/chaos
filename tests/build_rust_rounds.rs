@@ -5,7 +5,7 @@
 mod common;
 
 use chaos::config::Settings;
-use chaos::mutant::Place;
+use chaos::mutant::{Mutant, Place};
 use chaos::rust::build::{Built, DOES_NOT_COMPILE, NO_SWITCH_HERE, NOT_TRIED, NOT_WITH_OTHERS};
 use common::{Opened, Repo, manifest, run};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +52,7 @@ fn compiles_by_hand(opened: &Opened, id: u32) -> bool {
     let m = all.find(|m| m.id == id).unwrap();
     let source = &opened.source;
     let (end, code) = match m.place {
+        Place::Pattern { edit, .. } => (edit.end, m.code().to_string()),
         // A macro can want a number, and `(8)` is none. No test here has one next to another sign.
         Place::Expression if m.code().parse::<i64>().is_ok() => (m.span.end, m.code().to_string()),
         Place::Expression => (m.span.end, format!("({})", m.code())),
@@ -65,7 +66,11 @@ fn compiles_by_hand(opened: &Opened, id: u32) -> bool {
     };
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("lib.rs");
-    let edited = format!("{}{code}{}", &source[..m.span.start], &source[end..]);
+    let start = match m.place {
+        Place::Pattern { edit, .. } => edit.start,
+        _ => m.span.start,
+    };
+    let edited = format!("{}{code}{}", &source[..start], &source[end..]);
     std::fs::write(&file, &edited).unwrap();
     let mut rustc = Command::new("rustc");
     // With only the metadata it does not tell of a division by zero.
@@ -859,4 +864,45 @@ fn t() {{ assert_eq!(at(0), 100_001); }}
     let built = opened.build_in(&repo.folder()).await.unwrap();
     assert!(built.instrumented.switched.len() > 20);
     assert!(built.took.as_secs() < 60, "{:?}", built.took);
+}
+
+/// The guard reads what the arm takes or changes. One round shows it for all patterns, one is without
+/// their switches, one makes the edits, and the last one is as the second.
+#[tokio::test]
+async fn a_guard_that_cannot_read_the_value() {
+    let source = "pub enum K { A(String), B(String), C(String), D(String), N }
+pub fn new(k: &mut K) { match k { K::A(s) | K::B(s) | K::C(s) => s.push('x'), _ => () } }
+fn make(n: u8) -> K { [K::A, K::B, K::C, K::D][n as usize](n.to_string()) }
+pub fn text(n: u8) -> String {
+    let first = match make(n) { K::A(s) | K::D(s) => s, _ => String::new() };
+    match make(3 - n) { K::B(s) | K::D(s) => first + &s, _ => first }
+}
+pub fn is_low(n: u8) -> bool { matches!(n, 1 | 2) }
+#[test]
+fn t() {
+    let mut k = K::A(String::new());
+    new(&mut k);
+    assert!(matches!(k, K::A(s) if s == \"x\"));
+    assert_eq!((text(0), text(1), is_low(2)), (\"03\".into(), String::new(), true));
+}
+";
+    let repo = Repo::package(&[("src/lib.rs", source)]);
+    let mut opened = repo.open("src/lib.rs", &Settings::default());
+    let is_of_pattern = |m: &Mutant| matches!(m.place, Place::Pattern { .. });
+    opened.found.mutants.retain(is_of_pattern);
+    let folder = repo.folder();
+    let built = opened.build_in(&folder).await.unwrap();
+    assert_eq!(built.rounds, 4);
+    let ran = run(&opened, &built.programs[0], 0).await;
+    assert!(ran.passed, "{}", ran.output);
+    let left_out = left_out(&built);
+    let ids: Vec<u32> = left_out.iter().map(|(id, _)| *id).collect();
+    let all = opened.found.mutants.iter();
+    let expected = all.filter(|m| m.original.contains("K::"));
+    assert_eq!(ids, expected.map(|m| m.id).collect::<Vec<_>>());
+    assert_eq!(ids.len(), 7);
+    for (id, reason) in left_out {
+        assert_eq!(reason, NO_SWITCH_HERE);
+        assert!(compiles_by_hand(&opened, id));
+    }
 }
