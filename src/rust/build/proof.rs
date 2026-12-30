@@ -99,8 +99,9 @@ fn needs_nothing(code: TokenStream, names: &BTreeSet<String>) -> bool {
 }
 
 /// The changes whose types can be seen in another function: behind an `impl` in the output, in what
-/// an `async fn` waits with, or in a constant. An unknown attribute can make any of these. A pattern
-/// that takes less changes no type.
+/// an `async fn` waits with, or in a constant. An unknown attribute can make any of these. Not those of
+/// a pattern: the edit changes no type. Their guard can, when it holds a value while an `async fn`
+/// waits, but that is found as an error of the guard, for all changes of the pattern at once.
 pub(super) fn leaking(source: &str, mutants: &[Mutant]) -> BTreeSet<u32> {
     let reader = reader_of(source);
     let has_type = |m: &&Mutant| !matches!(m.place, Place::Pattern { .. });
