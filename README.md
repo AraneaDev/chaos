@@ -178,9 +178,32 @@ This is what each outcome means:
 | could not be switched | Chaos cannot put the change in the file, see below for such places | not counted |
 | ignored | Set aside with `chaos ignore`, with a reason | not counted |
 
-The score is caught divided by caught plus missed, rounded down, so 100 means nothing was missed. It counts every change by itself, also where the report shows several as one entry. Caught is killed plus timed out. Missed is survived plus not reached by any test. Mutants that could not be switched, were not measured, were not run or are ignored are not scored, and the report counts them. A file with nothing to score has no score. A file that no test loads scores 0 and the report says so. A project without any test file gets a message and no report, since nothing can be said about its tests. `--list` works there too.
+The score is caught divided by caught plus missed, rounded down, so 100 means nothing was missed. It counts every change by itself, also where the report shows several as one entry, but not the ones that [another change covers](#changes-that-another-one-covers). Caught is killed plus timed out. Missed is survived plus not reached by any test. Mutants that could not be switched, were not measured, were not run or are ignored are not scored, and the report counts them. A file with nothing to score has no score. A file that no test loads scores 0 and the report says so. A project without any test file gets a message and no report, since nothing can be said about its tests. `--list` works there too.
 
 The report only claims what was measured. The line under a place says what no test notices, and not that nothing is checked there: the tests may well catch the other changes at that place. When some test files were not tried, it says how many instead of saying "not reached by any test". When the time limit stops the audit, the report is marked partial and the score covers only what ran.
+
+#### Changes that another one covers
+
+In Python, TypeScript, JavaScript and PHP, Chaos leaves out a change when another one on the same line covers it. Take `if a < 5`. Where "always false" gives another answer than your code, so does `a >= 5`, and it is the same answer. A test that catches the first catches the second, so testing both tells you nothing new. If no test catches the first, that one is in the report and names the line. On files of my own projects this takes away about 28% of the changes in PHP, 23% in TypeScript and 14% in Python. I tested every change of those files, and each line that had a survivor still has one.
+
+The report says how many changes were left out, and `--list` names each one with the change that covers it. They are not in the score. The other changes keep their numbers.
+
+These can go:
+
+- **A comparison.** Of `a < 5`, "always false" covers `a == 5`, `a > 5` and `a >= 5`, and `a <= 5` covers "always true". A change of the number by one goes when a change of the comparison already tells the same: `a <= 5` covers `a < 5 + 1`.
+- **A test that is turned around.** "Always true" or "always false" covers `not a`, or `!a` in the other languages.
+- **`and` and `or`, `&&` and `||`.** What makes the whole row false covers what makes one side of an `and` false. In TypeScript, JavaScript and PHP "always true" for the last side also covers "always true" for the row.
+
+When I was not sure, the change stays:
+
+- `===` and `==` never cover each other, and neither do `is` and `==` in Python. Only a value of another type or another object tells those apart, so they often survive good tests.
+- "Always true" and "always false" cover nothing when the test calls something that may do more than answer. Chaos knows a short list of functions that only answer, such as `len`, `count` and `Array.isArray`. An assignment, `await` or `yield` counts as doing more.
+- A comparison that can raise an error where your code does not covers nothing. In Python an order (`<`, `<=`, `>`, `>=`) only covers something next to a number, a text or `len()`, and next to `None` it covers nothing.
+- In Python a comparison outside a test keeps all its forms, because a class can return anything there, as the columns of SQLAlchemy do. A test is an `if`, a `while`, an `assert`, a conditional expression or the `if` of a comprehension.
+- A change that you ignored, switched off with `mutations_off`, or that cannot be switched covers nothing. What it covered is then tested again.
+- In Rust nothing is left out for this.
+
+There are two cases where a survivor can be missed. When the only test of a line expects an error from the comparison itself, or from reading a property in it, that test catches "always true" and "always false" but maybe not what they cover. And a Python class can answer in a way that makes no sense, such as `a < b` and `a == b` both being true.
 
 ### Reusing earlier results
 
@@ -452,11 +475,10 @@ Left out altogether:
 Every change that cosmic-ray 8.9 makes by default, Chaos makes too, except:
 
 - the places above that are left out;
-- changes that no program can notice, such as 5 to 6 in `if 5`.
+- changes that no program can notice, such as 5 to 6 in `if 5`, also for a class that gives operators a meaning of its own;
+- changes in a test that [another change on the same line covers](#changes-that-another-one-covers).
 
-Those hold for every class, also for one that gives operators a meaning of its own, as the columns of SQLAlchemy do. No change is left out because another one would mostly show the same.
-
-VariableReplacer and VariableInserter are no part of that: they only run for a name that you configure. `bench/cosmic_ray_gaps.py` checks all this for any file and prints what is missing.
+VariableReplacer and VariableInserter are no part of that: they only run for a name that you configure. `bench/cosmic_ray_gaps.py` checks all this for any file and prints what is missing. A covered change only counts as such when the change that covers it is really made on that line.
 
 ### TypeScript and JavaScript
 
@@ -482,7 +504,7 @@ Chaos tests changes in TypeScript and JavaScript with the vitest 4 or 5 or the j
 
 Some changes are left out of a test run, each with its reason, because a build tool reads that code before it runs: the arguments of `import.meta.glob`, of `new URL(.., import.meta.url)` and of a worker made with one, and `vi.mock`, `vi.hoisted` and `jest.mock` with what is in them. The same goes for a `case` that only declares functions or classes, since nothing in it can be skipped, and for one with a class that runs code while it is made.
 
-`bench/stryker_gaps.py` compares this with the changes that Stryker 10.2 makes to any file and prints what is missing. Where Chaos fills an empty text or array, it uses another text than Stryker of the same length and with the same spaces, which does not count as missing. `bench/random_typescript.py` writes files with odd code to try it on.
+`bench/stryker_gaps.py` compares this with the changes that Stryker 10.2 makes to any file and prints what is missing. A change that [another one covers](#changes-that-another-one-covers) is not missing, as long as that other one is made. Where Chaos fills an empty text or array, it uses another text than Stryker of the same length and with the same spaces, which does not count as missing. `bench/random_typescript.py` writes files with odd code to try it on.
 
 An emptied block or `case` still declares its names. So where the code after it uses a `var` from that block, it finds `undefined` and not an error, and a name from an emptied `case` hides one with the same name outside the `switch`. Such a change can survive where the same edit by hand would fail.
 
@@ -542,7 +564,7 @@ What is left alone:
 - Constants, the default values of properties and parameters, the arguments of attributes, the cases of an enum and the first value of a `static` variable. PHP works them out before a change can be switched on. The list names those of parameters, attributes of functions and `static` variables as skipped.
 - The visibility of methods, because a declaration cannot hold a switch. Each `public` or `protected` method that could be narrower is skipped and counted. Chaos reads one file, so that count can include a method that a parent class declares.
 
-`bench/infection_gaps.py` compares this with the changes that Infection 0.35.8 makes to any file and prints what is missing. It loads the classes of the file as Infection does, so only run it on code that you trust.
+`bench/infection_gaps.py` compares this with the changes that Infection 0.35.8 makes to any file and prints what is missing. A change that [another one covers](#changes-that-another-one-covers) is not missing, as long as that other one is made. It loads the classes of the file as Infection does, so only run it on code that you trust.
 
 #### Which tests run
 
@@ -699,14 +721,14 @@ This is about Infection 0.35.8 with its default settings, as its code has it.
 |---|---|---|
 | What is changed | One file at a time | Every file in the `source` of its config |
 | What it needs | PHPUnit | PHPUnit and a way to measure coverage: Xdebug, PCOV or phpdbg |
-| Comparison | `>` becomes each of the other comparisons | `>` becomes `>=` and `<=` |
+| Comparison | `>` becomes each of the other comparisons that no other change covers | `>` becomes `>=` and `<=` |
 | Calculation | `+` becomes each of `-`, `*`, `/`, `%` and `**` | `+` becomes `-` |
 | Visibility of methods | Skipped and counted | `public` becomes `protected`, `protected` becomes `private` |
 | Tests that do not give the same answer each time | Tried again, and the change is not measured when that does not help | One run decides |
 | Time for one change | 3 times the usual time and 2 seconds | 10 seconds |
 | Switching changes off | By kind, with `mutations_off`, or one at a time with `chaos ignore` | Also with an `@infection-ignore-all` comment |
 
-I ran both tools on five files of another project of mine, once with all their tests and once with half of them. Chaos took 2 to 5 times as long as Infection. It also makes about 2.4 times as many changes. Changes of visibility aside, every line where a change of Infection went unnoticed also had one of Chaos that did. `bench/compare_php.py` makes this comparison for a file of yours.
+I ran both tools on five files of another project of mine, once with all their tests and once with half of them. Chaos took 2 to 5 times as long as Infection. It also made about 2.4 times as many changes. That was before Chaos left out changes that another one covers. Changes of visibility aside, every line where a change of Infection went unnoticed also had one of Chaos that did. `bench/compare_php.py` makes this comparison for a file of yours.
 
 ### Compared with Stryker
 
@@ -716,7 +738,7 @@ This is about Stryker 10.2 with its default settings, as its code and the descri
 |---|---|---|
 | What is changed | One file at a time | Every file that the setting `mutate` names |
 | Text in the code | Only with `--strings` or `strings = true` | Changed by default |
-| Comparison | `a < b` becomes each of the other comparisons, and so does `a === b` | `<` becomes `<=` and `>=`, `===` becomes `!==` |
+| Comparison | `a < b` and `a === b` become each of the other comparisons that no other change covers | `<` becomes `<=` and `>=`, `===` becomes `!==` |
 | Conditions | Also turned around with a `!` | Only `true` and `false` |
 | Calculation | `+` becomes each of `-`, `*`, `/`, `%` and `**` | `+` becomes `-` |
 | Tests that fail without any change | Left out and named in the report | The run stops |

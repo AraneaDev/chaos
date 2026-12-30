@@ -84,9 +84,9 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
   say nothing about the tests. In Rust that includes a change that does not compile. Read the
   reason; if it points at the setup (a missing package, a test that fails without any change), tell
   the user.
-- **`covered`**: changes of PHP or TypeScript that were not tested, because another change on the same
-  line covers them: a test that catches that one catches these too. They come on top of `mutants`,
-  and there is nothing to do for them.
+- **`covered`**: changes that were not tested, because another change on the same line covers them. A
+  test that catches that one catches these too, unless it only expects an error from that line. They
+  come on top of `mutants`. Rust has none.
 - **`notes`**: what you should know about the project and its tests, such as tests that fail
   without any change, or which config of a workspace was used. Read every note. A note can mean
   the score is not what it seems.
