@@ -679,6 +679,9 @@ export function apart(first, second) {
   return first
     && second === "m" ? "yes" : "no";
 }
+const END = Symbol();
+export const end = END;
+export const ended = (token) => token !== END;
 export const many = (a) => a > 5;
 "#;
 
@@ -703,11 +706,13 @@ test("all", () => {
   it.marked({ mark: (id) => marks.push(id) > 0 });
   expect(marks).toEqual([1]);
   expect(it.apart(true, "m")).toBe("yes");
+  expect(it.ended(it.end)).toBe(false);
+  it.ended("x");
   expect([it.many(7), it.many(3)]).toEqual([true, false]);
 });
 "#;
 
-const GAP_LINES: [Line; 16] = [
+const GAP_LINES: [Line; 17] = [
     // Two that are equal.
     Line {
         code: "less",
@@ -749,8 +754,8 @@ const GAP_LINES: [Line; 16] = [
     },
     Line {
         code: "strange",
-        survive: &["a < \"m\"", "a > \"m\""],
-        covered: &["false"],
+        survive: &["false", "a < \"m\"", "a > \"m\""],
+        covered: &[],
     },
     Line {
         code: "both",
@@ -765,8 +770,8 @@ const GAP_LINES: [Line; 16] = [
     // Another text while the first side is true.
     Line {
         code: "last",
-        survive: &["b >= \"m\"", "b <= \"m\"", "a ?? b === \"m\""],
-        covered: &["true"],
+        survive: &["true", "b >= \"m\"", "b <= \"m\"", "a ?? b === \"m\""],
+        covered: &[],
     },
     Line {
         code: "none",
@@ -793,8 +798,15 @@ const GAP_LINES: [Line; 16] = [
     },
     Line {
         code: "&& second",
-        survive: &["second >= \"m\"", "second <= \"m\""],
-        covered: &["true"],
+        survive: &["true", "second >= \"m\"", "second <= \"m\""],
+        covered: &[],
+    },
+    // Nobody looks at the answer for another token. A symbol raises beside `<`, so that is caught
+    // and may not cover this.
+    Line {
+        code: "ended",
+        survive: &["false", "token != END"],
+        covered: &[],
     },
     // The number itself, and those beside it.
     Line {

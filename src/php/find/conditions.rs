@@ -106,9 +106,25 @@ fn comparison(node: &Binary<'_>) -> Option<Kind> {
         }
         _ => None,
     };
+    let sides = [node.lhs, node.rhs].map(|side| side.unparenthesized());
+    let has = |is: fn(&Literal<'_>) -> bool| {
+        (sides.iter()).any(|side| matches!(side, Expression::Literal(literal) if is(literal)))
+    };
+    let values = if has(|it| {
+        matches!(
+            it,
+            Literal::String(_) | Literal::True(_) | Literal::False(_)
+        )
+    }) {
+        Values::PhpLiteral
+    } else if has(|it| matches!(it, Literal::Integer(_) | Literal::Float(_))) {
+        Values::PhpNumber
+    } else {
+        Values::Php
+    };
     Some(Kind::Comparison {
         operator,
-        values: Values::Php,
+        values,
         numbers: [number(node.lhs), number(node.rhs)],
     })
 }

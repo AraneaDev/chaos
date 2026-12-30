@@ -1103,7 +1103,7 @@ fn is_one_of(mutant: &Mutant, pair: &[&str; 2]) -> bool {
 }
 
 /// What it says when the changes at one place give both a smaller and a larger value the other
-/// answer. PHP and TypeScript have no other change left that says it, see `covered`.
+/// answer. In PHP often no other change is left that says it, see `covered`.
 fn pair_hint(here: &[&Mutant], language: Language) -> Option<(&'static str, [&'static str; 2])> {
     if !matches!(language, Language::Php | Language::TypeScript) {
         return None;

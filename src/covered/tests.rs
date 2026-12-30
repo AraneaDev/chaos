@@ -174,48 +174,43 @@ fn being_equal() {
     only_covers(
         "if (a == 'x') f();",
         &[
-            ("true", "a >= 'x'"),
             ("a != 'x'", "false"),
             ("a > 'x'", "false"),
             ("a < 'x'", "false"),
         ],
     );
-    covers(
-        "$a != 'x'",
-        &[
-            ("false", "$a < 'x'"),
-            ("$a == 'x'", "true"),
-            ("$a <= 'x'", "true"),
-            ("$a >= 'x'", "true"),
-        ],
-    );
+    let turned = [
+        ("$a == 'x'", "true"),
+        ("$a <= 'x'", "true"),
+        ("$a >= 'x'", "true"),
+    ];
+    only_covers("if (a != 'x') f();", &turned);
+    let by_order = [&turned[..], &[("false", "$a < 'x'")]].concat();
+    only_covers("<?php if ($a != 'x') { f(); }", &by_order);
 }
 
 #[test]
 fn being_the_same() {
-    covers(
-        "$a === 'x'",
-        &[
-            ("true", "$a >= 'x'"),
-            ("$a !== 'x'", "false"),
-            ("$a > 'x'", "false"),
-            ("$a < 'x'", "false"),
-        ],
-    );
-    covers(
-        "$a !== 'x'",
-        &[
-            ("false", "$a < 'x'"),
-            ("$a === 'x'", "true"),
-            ("$a <= 'x'", "true"),
-            ("$a >= 'x'", "true"),
-        ],
-    );
+    let turned = [
+        ("$a !== 'x'", "false"),
+        ("$a > 'x'", "false"),
+        ("$a < 'x'", "false"),
+    ];
+    only_covers("if (a === 'x') f();", &turned);
+    let by_order = [&turned[..], &[("true", "$a >= 'x'")]].concat();
+    only_covers("<?php if ($a === 'x') { f(); }", &by_order);
+    let turned = [
+        ("$a === 'x'", "true"),
+        ("$a <= 'x'", "true"),
+        ("$a >= 'x'", "true"),
+    ];
+    only_covers("if (a !== 'x') f();", &turned);
+    let by_order = [&turned[..], &[("false", "$a < 'x'")]].concat();
+    only_covers("<?php if ($a !== 'x') { f(); }", &by_order);
     // The change to `==` covers nothing and is always made.
     only_covers(
         "<?php if ($a === $b) { f(); }",
         &[
-            ("true", "$a >= $b"),
             ("$a !== $b", "false"),
             ("$a != $b", "false"),
             ("$a > $b", "false"),
@@ -224,7 +219,43 @@ fn being_the_same() {
     );
 }
 
-/// `undefined <= undefined` is false, so `<=` can be caught where no test notices "always true".
+/// A symbol or an object without a prototype raises beside `<`, two PHP objects that hold each other
+/// end the program, and an object beside a number gives a warning. None of them does so beside
+/// `===`, so a cover that can be caught that way says nothing about "always true".
+#[test]
+fn what_can_raise_covers_nothing_that_can_not() {
+    let covers_of = |test: &str, script: bool| -> Vec<String> {
+        let [php, js] = both(test);
+        let covered = covered_in(if script { &js } else { &php });
+        (covered.iter())
+            .map(|c| c.rsplit(" -> ").next().unwrap().to_string())
+            .collect()
+    };
+    let has = |covers: &[String], operators: &[&str]| {
+        (covers.iter()).any(|c| operators.iter().any(|op| c.contains(&format!(" {op} "))))
+    };
+    let order = ["<", "<=", ">", ">="];
+    let loose = ["==", "!=", "<", "<=", ">", ">="];
+    // Also with a call that keeps the constants from covering.
+    for left in ["$a", "$a[0]", "f()"] {
+        for right in ["$b", "5", "'x'", "true"] {
+            for op in ["===", "!=="] {
+                let test = format!("{left} {op} {right}");
+                assert!(!has(&covers_of(&test, true), &loose), "{test}");
+                let is_safe = ["'x'", "true"].contains(&right);
+                let found = has(&covers_of(&test, false), &loose);
+                assert_eq!(found, is_safe, "{test}");
+            }
+            for op in ["==", "!="] {
+                let test = format!("{left} {op} {right}");
+                assert!(!has(&covers_of(&test, true), &order), "{test}");
+                let found = has(&covers_of(&test, false), &order);
+                assert_eq!(found, right != "$b", "{test}");
+            }
+        }
+    }
+}
+
 #[test]
 fn undefined_is_the_same_without_an_order() {
     only_covers(
@@ -383,10 +414,9 @@ fn a_side_is_covered_by_its_row() {
             ("b !== 'x'", "false"),
             ("b > 'x'", "false"),
             ("b < 'x'", "false"),
-            ("true", "b >= 'x'"),
-            ("true", "b >= 'x'"),
-            ("a || b === 'x'", "b >= 'x'"),
             ("!(a && b === 'x')", "false"),
+            ("a || b === 'x'", "true"),
+            ("true", "true"),
         ],
     );
 }

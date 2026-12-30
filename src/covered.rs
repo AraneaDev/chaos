@@ -51,6 +51,11 @@ pub enum Kind {
 pub enum Values {
     /// Two values that are the same are never smaller or larger than each other.
     Php,
+    /// One of them is a number as it is written. An object beside it gives a warning, which many
+    /// projects raise, but not for `===`.
+    PhpNumber,
+    /// One of them is a text or a boolean as it is written. That can be compared with anything.
+    PhpLiteral,
     /// `undefined` is the same as itself without an order, and two dates of the same time have an
     /// order that says equal while `==` does not.
     JavaScript,
@@ -77,7 +82,9 @@ const EQUAL_APART: Cases = 1 << 7;
 impl Values {
     fn cases(self) -> Cases {
         match self {
-            Values::Php => BELOW | SAME | ABOVE | EQUAL | APART,
+            Values::Php | Values::PhpNumber | Values::PhpLiteral => {
+                BELOW | SAME | ABOVE | EQUAL | APART
+            }
             Values::JavaScript => Cases::MAX,
             Values::JavaScriptLiteral => !(SAME_APART | EQUAL_APART),
         }
@@ -108,6 +115,26 @@ fn only_drops_the_type(from: &str, to: &str) -> bool {
         (from, to),
         ("===", "==") | ("==", "===") | ("!==", "!=") | ("!=", "!==")
     )
+}
+
+/// Whether `to` can raise with values that `from` gives an answer for. A test that catches that
+/// does not look at the answer, so then `to` covers nothing.
+///
+/// `===` never raises. In JavaScript `==` does for an object without a prototype, and an order for
+/// a symbol as well. In PHP two objects that hold each other end the program, with both.
+/// No other change has to be asked this. A constant works out less than the code does. And where a
+/// side with another answer has the next one worked out, what it covers does that too.
+fn can_raise_more(from: &str, to: &str, values: Values) -> bool {
+    let step = |operator: &str| match operator {
+        "===" | "!==" => 0,
+        "==" | "!=" => 1,
+        _ => 2,
+    };
+    match values {
+        Values::PhpLiteral => false,
+        Values::PhpNumber => step(from) == 0 && step(to) > 0,
+        Values::Php | Values::JavaScript | Values::JavaScriptLiteral => step(to) > step(from),
+    }
 }
 
 /// The covered changes of `found`, each with the one that covers it. That one is on the same line,
@@ -306,7 +333,9 @@ impl<'a> Places<'a> {
                 (Some(Answer::Always(value)), _) => (always(value), is_harmless),
                 (Some(Answer::Not), _) => (Cases::MAX, false),
                 (None, Some((from, to))) if from == operator => match holds(to) {
-                    Some(cases) if !only_drops_the_type(from, to) => (cases ^ says, true),
+                    Some(cases) if !only_drops_the_type(from, to) => {
+                        (cases ^ says, !can_raise_more(from, to, values))
+                    }
                     _ => continue,
                 },
                 _ => continue,

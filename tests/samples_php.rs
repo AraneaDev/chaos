@@ -370,6 +370,7 @@ final class Gaps
         return $first
             && $second === 'm' ? 'yes' : 'no';
     }
+    public static function isOther($a, $b) { return $a !== $b; }
     public static function many($a) { return $a > 5; }
 }
 "#;
@@ -407,12 +408,20 @@ final class GapsTest extends TestCase
         Gaps::marked($store);
         self::assertSame([1], $store->marks);
         self::assertSame('yes', Gaps::apart(true, 'm'));
+        $nodes = [];
+        foreach ([1, 2] as $id) {
+            $child = (object) [];
+            $child->parent = (object) ['child' => $child];
+            $nodes[] = $child;
+        }
+        self::assertSame(false, Gaps::isOther($nodes[0], $nodes[0]));
+        Gaps::isOther(...$nodes);
         self::assertSame([true, false], [Gaps::many(7), Gaps::many(3)]);
     }
 }
 "#;
 
-const GAP_LINES: [Line; 16] = [
+const GAP_LINES: [Line; 17] = [
     // Two that are equal.
     Line {
         code: "less(",
@@ -496,6 +505,13 @@ const GAP_LINES: [Line; 16] = [
         code: "&& $second",
         survive: &["$second >= 'm'", "$second <= 'm'"],
         covered: &["true"],
+    },
+    // Nobody looks at the answer for the other node. `<` between two nodes that hold each other ends
+    // the program, so that is caught and may not cover this.
+    Line {
+        code: "isOther(",
+        survive: &["false"],
+        covered: &[],
     },
     // The number itself, and those beside it.
     Line {
