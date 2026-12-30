@@ -455,31 +455,31 @@ reason = "a declaration cannot hold a switch"
 file = "src/lib.rs"
 line = 16
 mutator = "number"
-reason = "a pattern cannot hold a switch"
+reason = "a literal in a pattern cannot get another value"
 
 [[skipped]]
 file = "src/lib.rs"
 line = 17
 mutator = "number"
-reason = "a pattern cannot hold a switch"
+reason = "a literal in a pattern cannot get another value"
 
 [[skipped]]
 file = "src/lib.rs"
 line = 17
 mutator = "number"
-reason = "a pattern cannot hold a switch"
+reason = "a literal in a pattern cannot get another value"
 
 [[skipped]]
 file = "src/lib.rs"
 line = 18
 mutator = "number"
-reason = "a pattern cannot hold a switch"
+reason = "a literal in a pattern cannot get another value"
 
 [[skipped]]
 file = "src/lib.rs"
 line = 18
 mutator = "number"
-reason = "a pattern cannot hold a switch"
+reason = "a literal in a pattern cannot get another value"
 
 [[skipped]]
 file = "src/lib.rs"

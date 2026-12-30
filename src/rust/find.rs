@@ -72,7 +72,7 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, FindError> {
 
 const LONG_CHAIN: &str = "one of more than 200 operators or calls in a row";
 const CONSTANT: &str = "a constant cannot hold a switch";
-const PATTERN: &str = "a pattern cannot hold a switch";
+const PATTERN: &str = "a literal in a pattern cannot get another value";
 const MACRO_IN_PATTERN: &str = "a pattern with a macro in it cannot be read";
 const NO_REST: &str = "no arm takes all other values, so each of these is needed";
 const LET_ELSE: &str = "a `let` with an `else` cannot hold a switch";
