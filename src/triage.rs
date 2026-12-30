@@ -234,7 +234,7 @@ impl TriageReport {
                     worst.line,
                     worst.function,
                     name(worst.mutator),
-                    worst.original
+                    worst.shown()
                 );
             }
         }

@@ -1,7 +1,7 @@
 //! What only the report of an audit of a Rust file has.
 
 use super::name;
-use crate::mutant::{Mutant, Mutator};
+use crate::mutant::{Gone, Mutant, Mutator, Place};
 use crate::rust::build::DOES_NOT_COMPILE;
 use crate::schedule::OfRust;
 use schemars::JsonSchema;
@@ -130,6 +130,14 @@ pub(super) fn hint(mutant: &Mutant) -> Option<&'static str> {
         Mutator::Loop if replacement.starts_with("continue") => {
             "No test notices when this loop goes on instead of stopping."
         }
+        Mutator::Match => match mutant.place {
+            Place::Pattern {
+                gone: Gone::Alternative,
+                ..
+            } => "No test notices when this alternative is left out.",
+            Place::Pattern { .. } => "No test notices when this range is one value shorter.",
+            _ => return None,
+        },
         Mutator::Boolean => "No test tells this true or false from its opposite.",
         Mutator::Assignment if matches!(replacement, ";" | "()") => {
             "No test notices when this assignment is left out."
@@ -225,6 +233,18 @@ mod tests {
                 "b",
                 "never matches",
                 "arm is never chosen",
+            ),
+            (
+                "matches!(a, 1 | 2)",
+                "2",
+                "without 2",
+                "alternative is left out",
+            ),
+            (
+                "matches!(a, 1..=5)",
+                "1..=5",
+                "without 5",
+                "one value shorter",
             ),
         ] {
             let source = format!("fn f() {{ {code} }}");

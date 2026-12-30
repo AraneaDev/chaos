@@ -485,6 +485,7 @@ async fn audit_located(
         // Nothing changed, so there is nothing to find, copy or run.
         let mut report = Report::build(&Facts {
             file: shown_name(&location.file, &location.root),
+            source: "",
             seconds: began.elapsed().as_secs(),
             strings: settings.strings,
             lines: chosen.shown().0,
@@ -550,6 +551,7 @@ async fn audit_located(
     let (shown_lines, changed_lines) = chosen.shown();
     let mut report = Report::build(&Facts {
         file: shown_name(&project.file, &project.root),
+        source: &read.source,
         seconds: began.elapsed().as_secs(),
         strings: settings.strings,
         lines: shown_lines,

@@ -2,16 +2,20 @@
 //!
 //! Both forms come from the same `Report`, so they never disagree about a number.
 
+mod patterns;
 mod rust;
 
 use crate::audit::Listing;
 use crate::ignored::{Entry, FILE, IgnoredChange};
-use crate::mutant::{FIRST_SIDE, LAST_SIDE, Mutant, Mutator, Outcome, Place, RAISES, Skipped};
+use crate::mutant::{
+    FIRST_SIDE, LAST_SIDE, Mutant, Mutator, Outcome, Place, RAISES, Skipped, Span,
+};
 use crate::project::Language;
 use crate::rust::build::is_of_build;
 use crate::schedule::{Progress, Results, STOPPED_BY_SETTING, reason};
 use crate::switches::{LeftOut, NOT_VALID};
 use crate::typescript::instrument::BREAKS_FILE;
+use patterns::{NAMED, UnusedInPattern, UnusedValue, short};
 use rust::RustReport;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -335,8 +339,14 @@ pub struct Report {
     pub survivors: Vec<Survivor>,
     /// Entries that are not in `survivors`, because of `max_survivors`.
     pub survivors_hidden: usize,
+    /// For Rust: patterns such as `1 | 2` that a test gets to, with the alternatives or ends of a
+    /// range that no test uses. They are among `not_reached` and are no survivors. A pattern in
+    /// `survivors` has them there. `max_survivors` is for both together, and survivors go first.
+    pub unused_in_patterns: Vec<UnusedInPattern>,
+    /// Entries that are not in `unused_in_patterns`, because of `max_survivors`.
+    pub unused_in_patterns_hidden: usize,
     /// The mutants no test reaches, by line. One entry for each of `not_reached`. They are
-    /// not in the text, which only counts them.
+    /// not in the text, which only counts them, except for what `unused_in_patterns` has.
     pub not_reached_mutants: Vec<Unreached>,
     /// The changes that `.chaos/ignored.json` sets aside, which were not tested. One for each of
     /// `not_scored.ignored`.
@@ -432,6 +442,22 @@ pub struct Survivor {
     pub numbers: Vec<u32>,
     /// What the tests do not notice. Fewer than `replacements` when changes share a hint.
     pub hints: Vec<String>,
+    /// For a pattern in Rust: what no test uses of it. These are among `not_reached`.
+    pub unused_values: Vec<UnusedValue>,
+    /// Whether the changes leave out a part of a pattern, which can be a long list.
+    #[serde(skip)]
+    pub(crate) in_pattern: bool,
+}
+
+impl Survivor {
+    /// The code as the text shows it.
+    pub(crate) fn shown(&self) -> String {
+        if self.in_pattern {
+            short(&self.original)
+        } else {
+            self.original.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -496,6 +522,7 @@ impl Shown for Report {
 /// What an audit knew when it ended.
 pub struct Facts<'a> {
     pub file: String,
+    pub source: &'a str,
     pub seconds: u64,
     pub strings: bool,
     pub lines: Option<Vec<LineRange>>,
@@ -574,9 +601,15 @@ impl Report {
             not_run: of_kind(NOT_RUN),
             reasons,
         };
-        let mut survivors = entries(missed, language_of(&facts.file));
+        let mut unused = patterns::unused(facts.mutants, outcomes);
+        let mut survivors = entries(missed, facts, &mut unused);
         let survivors_hidden = survivors.len().saturating_sub(facts.max_survivors);
         survivors.truncate(facts.max_survivors);
+        // Only those without a survivor are left.
+        let mut unused_in_patterns = patterns::entries(&unused, facts.source);
+        let room = facts.max_survivors - survivors.len();
+        let unused_in_patterns_hidden = unused_in_patterns.len().saturating_sub(room);
+        unused_in_patterns.truncate(room);
         unreached.sort_by_key(|m| (m.line, m.column, m.id));
         let not_reached_mutants = unreached
             .iter()
@@ -629,6 +662,8 @@ impl Report {
             warm_left_out: results.map_or_else(Vec::new, |r| r.warm_left_out.clone()),
             survivors,
             survivors_hidden,
+            unused_in_patterns,
+            unused_in_patterns_hidden,
             not_reached_mutants,
             ignored_mutants: facts.ignored.clone(),
             outdated_ignored: Vec::new(),
@@ -692,6 +727,12 @@ impl Report {
         }
         self.extra_lines(&mut out);
         self.survivor_lines(&mut out);
+        patterns::lines(
+            &self.unused_in_patterns,
+            self.unused_in_patterns_hidden,
+            self.run.is_some(),
+            &mut out,
+        );
         if let Some(id) = &self.run
             && self.survived + self.not_reached > 0
         {
@@ -932,12 +973,13 @@ impl Report {
                 " {line:<w_line$}  {:<w_fn$}   {:<w_kind$}   {}",
                 s.function,
                 name(s.mutator),
-                s.original
+                s.shown()
             );
             // The first change stands behind the original, the others below it.
             let below = " ".repeat(start.chars().count());
-            for (index, (replacement, number)) in s.replacements.iter().zip(&s.numbers).enumerate()
-            {
+            let most = if s.in_pattern { NAMED } else { usize::MAX };
+            let changes = s.replacements.iter().zip(&s.numbers).take(most);
+            for (index, (replacement, number)) in changes.enumerate() {
                 let before = if index == 0 { &start } else { &below };
                 let _ = write!(out, "{before}  ->  {replacement}");
                 // Without a run there is nothing to use the number for.
@@ -946,8 +988,21 @@ impl Report {
                 }
                 out.push('\n');
             }
+            match s.replacements.len().saturating_sub(most) {
+                0 => {}
+                1 => {
+                    let _ = writeln!(out, "{below}  and 1 other");
+                }
+                more => {
+                    let _ = writeln!(out, "{below}  and {more} others");
+                }
+            }
             for hint in &s.hints {
                 let _ = writeln!(out, "          {hint}");
+            }
+            if !s.unused_values.is_empty() {
+                let unused = patterns::unused_line(&s.unused_values, self.run.is_some());
+                let _ = writeln!(out, "          {unused}");
             }
         }
     }
@@ -1013,10 +1068,24 @@ pub(crate) fn unreliable(tests: &[String]) -> String {
     format!("Left out {n} unreliable {word}: {names}")
 }
 
-/// The survivors as entries, worst first: one for each place and mutator.
-fn entries(mut missed: Vec<&Mutant>, language: Language) -> Vec<Survivor> {
-    let place = |m: &Mutant| (rank(m.mutator), m.line, m.column, m.span.start, m.span.end);
-    missed.sort_by_key(|m| (place(m), m.id));
+/// The survivors as entries, worst first: one for each place and mutator. Takes what no test uses
+/// of the patterns among them out of `unused`.
+fn entries(
+    mut missed: Vec<&Mutant>,
+    facts: &Facts<'_>,
+    unused: &mut BTreeMap<usize, Vec<&Mutant>>,
+) -> Vec<Survivor> {
+    let language = language_of(&facts.file);
+    let place = |m: &Mutant| {
+        let Span { start, end } = patterns::place_of(m);
+        (
+            rank(m.mutator),
+            patterns::line_of(m, facts.source),
+            start,
+            end,
+        )
+    };
+    missed.sort_by_cached_key(|m| (place(m), m.id));
     missed
         .chunk_by(|a, b| place(a) == place(b))
         .map(|here| {
@@ -1026,14 +1095,21 @@ fn entries(mut missed: Vec<&Mutant>, language: Language) -> Vec<Survivor> {
                     hints.push(hint.to_string());
                 }
             }
+            let is_match = here[0].mutator == Mutator::Match;
+            let unused = is_match.then(|| unused.remove(&patterns::place_of(here[0]).start));
+            let unused_values = patterns::values_of(&unused.flatten().unwrap_or_default());
+            let in_pattern = !unused_values.is_empty()
+                || (here.iter()).any(|m| matches!(m.place, Place::Pattern { .. }));
             Survivor {
-                line: here[0].line,
+                line: patterns::line_of(here[0], facts.source),
                 function: here[0].function.clone(),
                 mutator: here[0].mutator,
-                original: here[0].original.clone(),
+                original: patterns::original_of(here[0], facts.source),
                 replacements: here.iter().map(|m| m.replacement.clone()).collect(),
                 numbers: here.iter().map(|m| m.id).collect(),
                 hints,
+                unused_values,
+                in_pattern,
             }
         })
         .collect()
@@ -1224,6 +1300,8 @@ pub(crate) mod tests {
             replacements: vec![replacement.into()],
             numbers: vec![line],
             hints: vec![hint(mutator).into()],
+            unused_values: Vec::new(),
+            in_pattern: false,
         }
     }
 
@@ -1376,6 +1454,7 @@ pub(crate) mod tests {
         ];
         let report = Report::build(&Facts {
             file: "a.py".into(),
+            source: "",
             seconds: 1,
             strings: true,
             lines: None,
@@ -1541,6 +1620,8 @@ pub(crate) mod tests {
                 "total >= 100",
             )],
             survivors_hidden: 9,
+            unused_in_patterns: Vec::new(),
+            unused_in_patterns_hidden: 0,
             not_reached_mutants: Vec::new(),
             ignored_mutants: Vec::new(),
             outdated_ignored: Vec::new(),
@@ -1976,6 +2057,7 @@ Survived, worst first (10 of 10 places):
         };
         let report = Report::build(&Facts {
             file: "a.py".into(),
+            source: "",
             seconds: 1,
             strings: true,
             lines: None,
@@ -2007,6 +2089,7 @@ Survived, worst first (10 of 10 places):
             .collect();
         Report::build(&Facts {
             file: "a.py".into(),
+            source,
             seconds: 1,
             strings: true,
             lines: None,
@@ -2156,6 +2239,7 @@ Survived, worst first (10 of 10 places):
         };
         let report = Report::build(&Facts {
             file: "a.py".into(),
+            source: "",
             seconds: 1,
             strings: true,
             lines: None,
@@ -2297,6 +2381,7 @@ Survived, worst first (10 of 10 places):
         };
         let report = Report::build(&Facts {
             file: "src/x.ts".into(),
+            source: "",
             seconds: 1,
             strings: false,
             lines: None,

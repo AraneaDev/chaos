@@ -85,6 +85,8 @@ enum Now<'a> {
 
 /// For a change that no test runs the code of. The other hints say what the tests do not notice.
 const NOT_REACHED_HINT: &str = "None of the tests that ran reaches this code.";
+/// For a part of a pattern. A test can get to the rest of it.
+const NOT_USED_HINT: &str = "None of the tests that ran uses this value here.";
 const OTHER_COUNT: &str = "this change stands another number of times in its function now, so which one it was is not known";
 
 /// Tests again what survived or was not reached in this run. The time limit is that of
@@ -325,7 +327,11 @@ impl VerifyReport {
                 return;
             }
             Some(SavedResult::NotReached) => {
-                let hint = Some(NOT_REACHED_HINT.to_string());
+                let hint = match mutant.place {
+                    Place::Pattern { .. } => NOT_USED_HINT,
+                    _ => NOT_REACHED_HINT,
+                };
+                let hint = Some(hint.to_string());
                 self.still_missed.push(Change { hint, ..change });
                 return;
             }

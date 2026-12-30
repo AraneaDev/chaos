@@ -403,7 +403,7 @@ Put a `chaos.toml` in the project root. Every key is optional.
 | `time_limit` | Seconds for the whole audit, 1 to 86400 | 900 |
 | `workers` | Only for Rust: at most how many tests of one change run side by side, and how many compilers during the build. Chaos can use fewer, and then the report says why. For Python, TypeScript, JavaScript and PHP it does nothing, because changes are tested one at a time. When it is above 1 for such a file, the report gives that reason, and a triage gives it once | for Rust chosen from free memory, cores and what the tests need |
 | `memory_limit` | Only for Rust: megabytes that all workers together may use, which limits how many there are. One test never gets more than this either | none |
-| `max_survivors` | How many places with survivors are shown | 20 |
+| `max_survivors` | How many places with survivors are shown. For Rust the patterns with values that no test uses count too, after the survivors | 20 |
 | `runner` | The test runner: `"pytest"`, `"phpunit"`, or `"vitest"` or `"jest"` for TypeScript and JavaScript. A name of another language is ignored | found in the project |
 | `runner_config` | The config file of vitest, jest or PHPUnit, relative to `chaos.toml` and inside what is copied | the one of the `test` script or of the vitest workspace; for PHPUnit the one it finds itself |
 | `features` | For Rust: a list of features to build with besides the default ones, such as `["serde"]`, or `"all"` | the default ones |
@@ -587,20 +587,34 @@ The kinds of change have the same names as for the other languages:
 | `block` | The body of a function that gives nothing back becomes empty. Any other body becomes each value that fits its type: `0`, `1` and `-1`, `true` and `false`, an empty and a filled text, a list without and with an item, `None`, and `Some(..)` and `Ok(..)` with each value of what is in them. A type that Chaos does not know gets `Default::default()`. One for which nothing can be made up, such as `impl Display`, is skipped. At most 64 values for each type. |
 | `call` | A statement that is only a call goes away, also with `?` or `.await` behind it, and so do `let _ = a();`, `write!`, `writeln!`, `panic!`, `bail!` and `ensure!`. `println!` and `assert!` stay. |
 | `loop` | A `for` goes over `[]`, a `while let` never runs, and `break` and `continue` into each other. That a plain `while` never runs is a `condition`, and a `loop` only when `condition` is off. |
-| `match` | An arm never matches, when there is a `_` arm for the rest. An arm with a guard gets this from its guard, which becomes `false`, unless there is a `let` in it. |
+| `match` | An arm never matches, when there is an arm for the rest behind it: `_` or only a name. An arm with a guard gets this from its guard, which becomes `false`, unless there is a `let` in it. A pattern no longer takes one of its alternatives, so `"a" \| "b"` becomes `"b"` and `"a"`, or the first or the last value of a range, so `1..=9` becomes `2..=9` and `1..=8`. That goes for `match`, `if let`, `while let` and `matches!`. |
 | `collection` | `vec![a]` into `Vec::new()`. In `S { a, b, ..base }` each field goes away, so that it has the value of `base`. |
 | `unwrap` | `trim` and the like, `to_lowercase` and the like and `replace` become the text that they work on. `find` and `rfind`, `starts_with` and `ends_with`, `first` and `last`, and `trim_start` and `trim_end` into each other. The closure of `filter`, `take_while` and `skip_while` lets everything through, `skip(n)` becomes `skip(0)`, and `take(n)` takes all. |
 | `string` | A text into an empty one, and an empty one into a filled one. The text that says how `println!` and the like print never changes. Off by default, as for Python. |
 
+All changes in one pattern are one entry in the report. When a test gets to a pattern and no test uses one of its alternatives, the report names that alternative. It counts as not reached and is no survivor:
+
+```text
+Values that no test uses (1 of 1 pattern):
+ line 12  is_root   match   "/" | "c:\\" | "c:/"
+          No test uses "c:/" (#7) here.
+```
+
+What is missing there is a test that calls `is_root` with `"c:/"`. An entry names at most five, and `--json` has them all. A pattern that no test gets to is only counted.
+
 An `if let` that never matches still works out the value it looks at in the editions 2018 and 2021, and no longer does in edition 2024. Both are fair changes, but the same code can give another result after a move to edition 2024.
+
+The switch for a part of a pattern reads the matched value again. When that is behind a `Deref` or an `Index` of your own, as in `match *x` or `match x[i]`, that code runs once more, also while every switch is off.
 
 What is left alone. A place where something would have changed is listed as skipped, with its reason:
 
 - Constants: the value of a `const` or a `static`, the length of an array, the numbers of an enum and what stands in a type. The compiler works them out, so they cannot hold a switch. A closure in the value of a `const` or a `static`, as in `LazyLock::new(|| ..)`, runs later and does change, and so does a value in a `thread_local!` that is not in a `const {}`.
-- Patterns, as in an arm of a `match`. A guard does change.
+- Other values in a pattern: `1` in a pattern never becomes `2`. Only leaving out an alternative or an end of a range is a change there, and a guard does change.
+- Alternatives and ranges where a switch does not fit: in a `match` without an arm for the rest, since the compiler needs each of them there; in a `let` with an `else`; before edition 2024 in a `while let`, and in a `let` beside other tests; and where the pattern borrows a part as `&mut`. In some patterns that take apart a value that is not kept anywhere, the switch does not compile.
+- Alternatives that can fit the same value and give names to its parts, the first value of a range that starts with a constant or a float, a pattern with a macro in it, and a pattern with many hundreds of alternatives.
 - The visibility of functions and methods, because a declaration cannot hold a switch. Each `pub` is skipped and counted, also `pub(crate)`.
 - The inside of an `unsafe fn`, since all of it is marked unsafe. cargo-mutants skips those too. An `unsafe` block in another function does change.
-- Macros that Chaos does not know, since only the macro says what its arguments mean. It reads `vec!`, `format!`, `println!`, `write!`, `panic!`, `assert!`, `assert_eq!`, `matches!` and their relatives, and `anyhow!`, `bail!` and `ensure!`. In a `matches!` only the guard changes. `todo!`, `unimplemented!` and `unreachable!` with a text in them are not read. `macro_rules!` is left alone.
+- Macros that Chaos does not know, since only the macro says what its arguments mean. It reads `vec!`, `format!`, `println!`, `write!`, `panic!`, `assert!`, `assert_eq!`, `matches!` and their relatives, and `anyhow!`, `bail!` and `ensure!`. In a `matches!` only the pattern and the guard change. `todo!`, `unimplemented!` and `unreachable!` with a text in them are not read. `macro_rules!` is left alone.
 - Calls on `log` and `tracing`, such as `log::logger().flush()`, and macros such as `info!` and `debug_span!`, are left alone and not counted. A macro of your own with such a name is taken for one of theirs. A module of your own with the name `log` or `tracing` does change, when the file has it as a `mod` or names it in a `use`. Without that, only names that the two crates do not have, such as `log::append`, are taken for yours.
 - Code behind `#[cfg(test)]` or `#[test]`, which is not counted either.
 

@@ -77,7 +77,9 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
   `numbers`, and sometimes `hints`. Write a test that fails for that replacement. This is the
   main work.
 - **`not_reached`**, with **`not_reached_mutants`**: no test runs that code at all. Write a test
-  that calls it. If the code is dead, tell the user rather than deleting it on your own.
+  that calls it. If the code is dead, tell the user rather than deleting it on your own. In Rust,
+  **`unused_in_patterns`** and the `unused_values` of a survivor name values in a pattern such as
+  `"a" | "b"` that no test uses, while a test does get to that pattern. Write a test with that value.
 - **`not_scored`**: not measured, not run, or could not be switched, each with its reason. These
   say nothing about the tests. In Rust that includes a change that does not compile. Read the
   reason; if it points at the setup (a missing package, a test that fails without any change), tell
