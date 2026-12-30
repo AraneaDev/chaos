@@ -79,6 +79,21 @@ pub enum Place {
     /// A switch goes around what that arrow is on, since PHP can want a reference from the call
     /// at the end of the chain, and has none when anything stands around that call.
     NullSafe { arrow: usize },
+    /// Rust only: a pattern that takes less. The span is the alternative or the range that changes.
+    /// `whole` is the pattern of the arm or the `let`, without its guard, and the same for all
+    /// changes in it. Somebody who makes the change puts `Mutant::code` in the place of `edit`.
+    Pattern { whole: Span, edit: Span, gone: Gone },
+}
+
+/// What a pattern no longer takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gone {
+    /// One side of a `|`.
+    Alternative,
+    /// The first value of a range.
+    First,
+    /// The last value of a range.
+    Last,
 }
 
 /// See `Mutant::compared`.

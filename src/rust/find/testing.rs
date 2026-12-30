@@ -67,6 +67,10 @@ fn written(file: &str, m: &Mutant) -> String {
     let (before, after) = (&file[..m.span.start], &file[m.span.end..]);
     match m.place {
         Place::Expression => format!("{before}({}){after}", m.code()),
+        Place::Pattern { edit, .. } => {
+            let (before, after) = (&file[..edit.start], &file[edit.end..]);
+            format!("{before}{}{after}", m.code())
+        }
         Place::MatchCase { guard, colon } => {
             assert!(file[colon..].starts_with("=>"));
             let guard = guard.map_or("true", |guard| &file[guard.start..guard.end]);

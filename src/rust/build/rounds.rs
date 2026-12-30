@@ -7,6 +7,9 @@
 //! all others of its function out. Only when it fails there it can be one that does not compile: an
 //! error with others in can come from them, also when it does not name them. When the error can be of
 //! the switch, the edit is made without one at the end. See `edits`.
+//!
+//! The changes of a pattern share one guard, which reads the value once more. When the compiler does
+//! not take that, it is so for all of them, and trying each alone would only take rounds.
 
 use super::edits::{Edits, is_of_new_code};
 use super::errors::{Blame, Fault, blame, function_of, holds};
@@ -77,6 +80,8 @@ pub(super) struct Known {
     pub leaking: BTreeSet<u32>,
     /// Those of `proof::closed`.
     pub closed: BTreeSet<u32>,
+    /// Those of `edits::patterns`.
+    pub patterns: BTreeMap<u32, usize>,
 }
 
 #[derive(Debug)]
@@ -341,9 +346,17 @@ impl Search {
         let sure = faults
             .iter()
             .filter_map(|fault| Some((fault, of_fault(fault)?)));
-        let sure: BTreeMap<&Fault, u32> = sure.collect();
+        let mut sure: BTreeMap<&Fault, u32> = sure.collect();
         for id in sure.values() {
             self.reasons.insert(*id, DOES_NOT_COMPILE);
+        }
+        for fault in faults {
+            if !sure.contains_key(fault)
+                && let Some(id) = self.in_a_pattern(fault, written)
+            {
+                self.no_guard(self.known.patterns[&id]);
+                sure.insert(fault, id);
+            }
         }
         for group in self.groups.values_mut() {
             let is_out = |id: &u32| self.reasons.contains_key(id);
@@ -354,6 +367,32 @@ impl Search {
             group.alone.take_if(|id| is_out(id));
         }
         sure
+    }
+
+    /// A change of the pattern whose guard this error is in, and no other change is.
+    fn in_a_pattern(&self, fault: &Fault, written: &Instrumented) -> Option<u32> {
+        let Some(Blame::Changes(ids)) = blame(fault, written) else {
+            return None;
+        };
+        let is_of_pattern = |id: &u32| self.known.patterns.contains_key(id);
+        let is_constant = self.known.names.needed(fault, written).is_some();
+        (!is_constant && ids.iter().all(is_of_pattern)).then(|| ids.first().copied())?
+    }
+
+    /// Takes out all changes of the pattern that starts here. For all of them one edit is made: they
+    /// only differ in which alternative goes.
+    fn no_guard(&mut self, start: usize) {
+        let all = self.known.patterns.iter().filter(|(_, at)| **at == start);
+        let all: Vec<u32> = all.map(|(id, _)| *id).collect();
+        if let Some(first) = all.first()
+            && self.known.replaceable.contains(first)
+            && !self.reasons.contains_key(first)
+        {
+            self.edits.add(*first);
+        }
+        for id in all {
+            self.reasons.entry(id).or_insert(NO_SWITCH_HERE);
+        }
     }
 
     // Until the first build that works.
@@ -613,7 +652,7 @@ impl Search {
             let has_other = in_new_code.iter().any(|other| *other != id);
             let reason = if tried.builds_alone || has_other {
                 NOT_WITH_OTHERS
-            } else if is_of_new_code(faults, id, pieces) {
+            } else if !self.known.patterns.contains_key(&id) && is_of_new_code(faults, id, pieces) {
                 DOES_NOT_COMPILE
             } else {
                 if self.known.replaceable.contains(&id) {

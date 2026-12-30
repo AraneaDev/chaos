@@ -155,6 +155,20 @@ outcome = "killed"
 [[mutant]]
 file = "src/lib.rs"
 line = 17
+mutator = "match"
+replacement = "without 1"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
+mutator = "match"
+replacement = "without 9"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 17
 mutator = "return"
 replacement = "Default::default()"
 outcome = "killed"
@@ -164,6 +178,20 @@ file = "src/lib.rs"
 line = 18
 mutator = "match"
 replacement = "never matches"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 18
+mutator = "match"
+replacement = "without 10"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 18
+mutator = "match"
+replacement = "without 99"
 outcome = "not_reached"
 
 [[mutant]]

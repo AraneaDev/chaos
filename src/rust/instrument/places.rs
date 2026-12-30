@@ -2,8 +2,9 @@
 
 use crate::mutant::Span;
 use crate::rust::find::{
-    MAX_OPERATORS, Matches, gives_a_part_of_a_temporary, has_let, holds_a_closure, name_of,
-    repeated, shows_its_code, thread_locals, without_brackets,
+    MAX_OPERATORS, Matches, Shape, can_be_read_again, gives_a_part_of_a_temporary, has_let,
+    holds_a_closure, name_of, only_names, repeated, shows_its_code, thread_locals, whole_if,
+    without_brackets,
 };
 use crate::rust::kept::keeps_something;
 use crate::rust::parse::{place_of, span_of};
@@ -28,6 +29,8 @@ pub(super) struct FunctionPlace {
 
 /// An `if` with nothing but a `let` in its test.
 pub(super) struct IfLet {
+    /// Without its attributes.
+    pub whole: Span,
     /// From `if` up to and with the `=`.
     pub head: Span,
     pub pattern: Span,
@@ -36,6 +39,18 @@ pub(super) struct IfLet {
     pub else_word: Option<Span>,
     /// Behind the `else` of another `if`, where only a block or an `if` can stand.
     pub is_else: bool,
+}
+
+/// A pattern with alternatives or a range in it, of an arm, a `let` or a `matches!`.
+pub(super) struct Pattern {
+    pub span: Span,
+    pub shape: Shape,
+    /// What it looks at, when that can be read once more.
+    pub value: Option<Span>,
+    /// Its guard, and whether that has a `let` in it.
+    pub guard: Option<(Span, bool)>,
+    /// From the `let` in front of it to the end of the value.
+    pub r#let: Option<Span>,
 }
 
 /// Where the switch of an expression goes.
@@ -74,6 +89,8 @@ pub(super) struct Places {
     pub functions: Vec<FunctionPlace>,
     /// By the start of the test.
     pub if_lets: HashMap<usize, IfLet>,
+    /// By where they start.
+    pub patterns: HashMap<usize, Pattern>,
     /// Where the guards of arms start that have a `let` among their tests.
     pub guards_with_let: HashSet<usize>,
     /// The outermost macros that show their code, in the order of the source.
@@ -256,20 +273,6 @@ fn is_place(it: &Expr) -> bool {
     match without_brackets(it) {
         Expr::Field(_) | Expr::Index(_) => true,
         Expr::Unary(node) => matches!(node.op, UnOp::Deref(_)),
-        _ => false,
-    }
-}
-
-/// Whether this names something without doing anything, also when it is there twice.
-fn only_names(it: &Expr) -> bool {
-    match without_brackets(it) {
-        Expr::Path(_) => true,
-        Expr::Field(node) => only_names(&node.base),
-        Expr::Index(node) => {
-            only_names(&node.expr)
-                && matches!(without_brackets(&node.index), Expr::Path(_) | Expr::Lit(_))
-        }
-        Expr::Unary(node) => matches!(node.op, UnOp::Deref(_)) && only_names(&node.expr),
         _ => false,
     }
 }
@@ -481,12 +484,13 @@ impl Reader {
     fn r#if(&mut self, it: &Expr, node: &ExprIf) {
         let is_else = std::mem::take(&mut self.is_else);
         if let Expr::Let(test) = &*node.cond {
-            let start = place_of(node.if_token.span).start;
+            let whole = whole_if(node);
             self.places.if_lets.insert(
                 span_of(&*node.cond).start,
                 IfLet {
+                    whole,
                     head: Span {
-                        start,
+                        start: whole.start,
                         end: place_of(test.eq_token.span).end,
                     },
                     pattern: span_of(&*test.pat),
@@ -508,8 +512,33 @@ impl Reader {
         }
     }
 
+    fn pattern(&mut self, it: &Pat, value: &Expr, guard: Option<&Expr>, r#let: Option<Span>) {
+        let Some(shape) = Shape::of(it) else { return };
+        let pattern = Pattern {
+            span: span_of(it),
+            shape,
+            value: can_be_read_again(value).then(|| span_of(value)),
+            guard: guard.map(|guard| (span_of(guard), has_let(guard))),
+            r#let,
+        };
+        self.places.patterns.insert(pattern.span.start, pattern);
+    }
+
     /// `is_closed` says that nothing has to stand behind it.
     fn read_macro(&mut self, mac: &Macro, whole: Span, is_closed: bool) {
+        if name_of(&mac.path) == "matches" {
+            // Its pattern can also be read as a value.
+            if let Ok(Matches {
+                value,
+                pattern,
+                guard,
+            }) = mac.parse_body()
+            {
+                self.pattern(&pattern, &value, guard.as_ref(), None);
+                guard.iter().for_each(|value| self.value(value));
+            }
+            return;
+        }
         let list = Punctuated::<Expr, Token![,]>::parse_terminated;
         if let Ok(values) = mac.parse_body_with(list) {
             let shows = values.len() == 1 && shows_its_code(&name_of(&mac.path));
@@ -529,8 +558,6 @@ impl Reader {
         }
         if let Some(parts) = repeated(mac) {
             parts.iter().for_each(|value| self.visit_expr(value));
-        } else if let Ok(Matches { guard, .. }) = mac.parse_body() {
-            guard.iter().for_each(|value| self.value(value));
         } else if let Some(all) = thread_locals(mac) {
             all.iter().for_each(|one| self.value(&one.value));
         }
@@ -695,11 +722,20 @@ impl<'ast> Visit<'ast> for Reader {
             }
             Expr::If(node) => self.r#if(it, node),
             Expr::Let(node) => {
+                self.pattern(&node.pat, &node.expr, None, Some(span_of(node)));
                 self.is_used = true;
                 self.visit_expr(&node.expr);
             }
             Expr::Match(node) => {
                 self.head(it, &node.expr);
+                for arm in &node.arms {
+                    match &arm.pat {
+                        Pat::Guard(own) => {
+                            self.pattern(&own.pat, &node.expr, Some(&own.guard), None);
+                        }
+                        pattern => self.pattern(pattern, &node.expr, None, None),
+                    }
+                }
                 self.apart(|this| node.arms.iter().for_each(|arm| this.visit_arm(arm)));
             }
             Expr::ForLoop(node) => {

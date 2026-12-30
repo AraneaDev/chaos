@@ -25,10 +25,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
-const FORMS: [&str; 3] = [
+const FORMS: [&str; 4] = [
     include_str!("fixtures/rust/forms/values.rs"),
     include_str!("fixtures/rust/forms/flow.rs"),
     include_str!("fixtures/rust/forms/functions.rs"),
+    include_str!("fixtures/rust/forms/patterns.rs"),
 ];
 
 /// Changes that compile by hand and not with a switch: the snippet, the original and how the
@@ -100,7 +101,7 @@ fn by_hand(source: &str, m: &Mutant, edition: Edition) -> String {
             } else {
                 // What it looks at is worked out, as in a `match` without the arm.
                 let (pattern, value) = test.split_once(" = ").unwrap();
-                let pattern = pattern.strip_prefix("let ").unwrap();
+                let pattern = pattern.strip_prefix("let").unwrap().trim_start();
                 format!("let Some({pattern}) = Some({value}).filter(|_| false)")
             };
             (m.span, code)
@@ -109,6 +110,7 @@ fn by_hand(source: &str, m: &Mutant, edition: Edition) -> String {
             assert!(guard.is_none());
             (m.span, format!("{} if false", text(m.span)))
         }
+        Place::Pattern { edit, .. } => (edit, m.code().to_string()),
         Place::Expression => (m.span, format!("({})", m.code())),
         _ => (m.span, m.code().to_string()),
     };

@@ -37,8 +37,8 @@ pub(in crate::rust) fn shows_its_code(name: &str) -> bool {
 
 /// What stands between the brackets of a `matches!`.
 pub(in crate::rust) struct Matches {
-    value: Expr,
-    pattern: Pat,
+    pub value: Expr,
+    pub pattern: Pat,
     pub guard: Option<Expr>,
 }
 
@@ -150,6 +150,14 @@ impl Finder<'_> {
             return false;
         };
         self.apart(MATCHED, |this| this.visit_expr(&parts.value));
+        self.pattern(
+            &parts.pattern,
+            &patterns::Around {
+                value: &parts.value,
+                arms: &[],
+                cannot: None,
+            },
+        );
         self.visit_pat(&parts.pattern);
         if let Some(guard) = &parts.guard {
             self.guard(guard);

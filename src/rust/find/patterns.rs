@@ -1,0 +1,774 @@
+//! Patterns: one alternative of an `A | B` is left out, or the first or the last value of a range.
+//!
+//! Then less fits, and nothing else changes. What no longer fits has to go somewhere, so there is
+//! an arm for all other values, or a pattern that may fail anyway. For another literal nothing is
+//! made: where it is one of the alternatives, leaving that out says the same, and where it fills an
+//! arm the arm never matches already.
+
+use super::matches::{is_for_the_rest, parts_of_arm};
+use super::*;
+use crate::mutant::Gone;
+
+/// Where the alternatives and the ranges of a pattern are, for whoever writes the switches.
+#[derive(Debug, Default)]
+pub(in crate::rust) struct Shape {
+    pub rows: Vec<Row>,
+    pub ranges: Vec<Ends>,
+    /// The edits after which it gives nothing a name.
+    pub unnamed: Vec<(Span, String)>,
+}
+
+/// An `A | B`.
+#[derive(Debug)]
+pub(in crate::rust) struct Row {
+    pub span: Span,
+    pub cases: Vec<Span>,
+}
+
+impl Row {
+    /// The alternative that this is in.
+    pub fn case_with(&self, inside: Span) -> Option<Span> {
+        let mut cases = self.cases.iter();
+        cases.find(|case| holds(**case, inside)).copied()
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::rust) struct Ends {
+    pub span: Span,
+    pub first: Option<Span>,
+    pub last: Option<Span>,
+}
+
+impl Shape {
+    /// `None` when there is nothing in it that can be left out.
+    pub fn of(pattern: &Pat) -> Option<Shape> {
+        let walk = Walk::of(pattern);
+        if walk.rows.is_empty() && walk.ranges.is_empty() {
+            return None;
+        }
+        let rows = walk.rows.iter().map(|row| Row {
+            span: span_of(*row),
+            cases: row.cases.iter().map(span_of).collect(),
+        });
+        let end = |it: &Option<Box<Expr>>| it.as_ref().map(|it| span_of(&**it));
+        let ranges = walk.ranges.iter().map(|range| Ends {
+            span: span_of(*range),
+            first: end(&range.start),
+            last: end(&range.end),
+        });
+        Some(Shape {
+            rows: rows.collect(),
+            ranges: ranges.collect(),
+            unnamed: walk.unnamed,
+        })
+    }
+}
+
+/// What there is in a pattern.
+#[derive(Default)]
+struct Walk<'p> {
+    /// The outer ones first.
+    rows: Vec<&'p PatOr>,
+    ranges: Vec<&'p PatRange>,
+    unnamed: Vec<(Span, String)>,
+    names: Vec<(Span, String)>,
+    borrows_mut: bool,
+    /// A macro, or something that the parser does not know.
+    is_unread: bool,
+}
+
+impl<'p> Walk<'p> {
+    fn of(pattern: &'p Pat) -> Walk<'p> {
+        let mut walk = Walk::default();
+        walk.visit_pat(pattern);
+        walk
+    }
+}
+
+/// `None` and `LIMIT`: for the parser such a name alone is one that is given.
+fn is_name_of_constant(it: &PatIdent) -> bool {
+    let is_plain = it.by_ref.is_none() && it.mutability.is_none() && it.subpat.is_none();
+    is_plain && it.ident.to_string().starts_with(char::is_uppercase)
+}
+
+impl<'p> Visit<'p> for Walk<'p> {
+    fn visit_attribute(&mut self, _: &'p Attribute) {}
+    fn visit_path(&mut self, _: &'p Path) {}
+    fn visit_expr(&mut self, _: &'p Expr) {}
+    fn visit_expr_const(&mut self, _: &'p ExprConst) {}
+
+    fn visit_pat(&mut self, it: &'p Pat) {
+        match it {
+            Pat::Macro(_) | Pat::Verbatim(_) => self.is_unread = true,
+            Pat::Range(range) => self.ranges.push(range),
+            _ => visit::visit_pat(self, it),
+        }
+    }
+
+    fn visit_pat_or(&mut self, it: &'p PatOr) {
+        self.rows.push(it);
+        visit::visit_pat_or(self, it);
+    }
+
+    fn visit_field_pat(&mut self, it: &'p FieldPat) {
+        let before = self.unnamed.len();
+        visit::visit_field_pat(self, it);
+        // In `A { b }` it is the name of the field too.
+        if let (None, Member::Named(field)) = (&it.colon_token, &it.member) {
+            self.unnamed.truncate(before);
+            self.unnamed
+                .push((span_of(&*it.pat), format!("{field}: _")));
+        }
+    }
+
+    fn visit_pat_ident(&mut self, it: &'p PatIdent) {
+        if is_name_of_constant(it) {
+            return;
+        }
+        let whole = span_of(it);
+        self.borrows_mut |= it.by_ref.is_some() && it.mutability.is_some();
+        self.names.push((whole, it.ident.to_string()));
+        if let Some((_, inner)) = &it.subpat {
+            let name = Span {
+                start: whole.start,
+                end: span_of(&**inner).start,
+            };
+            self.unnamed.push((name, String::new()));
+            self.visit_pat(inner);
+        } else {
+            self.unnamed.push((whole, "_".to_string()));
+        }
+    }
+}
+
+fn holds(outer: Span, inner: Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+/// Whether looking at it once more does nothing and gives the same thing. A constant is made anew
+/// each time, and goes away again.
+pub(in crate::rust) fn can_be_read_again(value: &Expr) -> bool {
+    let mut it = without_brackets(value);
+    loop {
+        it = without_brackets(match it {
+            Expr::Field(node) => &node.base,
+            Expr::Index(node) => &node.expr,
+            Expr::Unary(node) => &node.expr,
+            Expr::Path(node) => {
+                let is_constant = name_of(&node.path).starts_with(char::is_uppercase);
+                return !is_constant && only_names(value);
+            }
+            _ => return false,
+        });
+    }
+}
+
+/// Whether this names something without doing anything, also when it is there twice.
+pub(in crate::rust) fn only_names(it: &Expr) -> bool {
+    match without_brackets(it) {
+        Expr::Path(_) => true,
+        Expr::Field(node) => only_names(&node.base),
+        Expr::Index(node) => {
+            only_names(&node.expr)
+                && matches!(without_brackets(&node.index), Expr::Path(_) | Expr::Lit(_))
+        }
+        Expr::Unary(node) => matches!(node.op, UnOp::Deref(_)) && only_names(&node.expr),
+        _ => false,
+    }
+}
+
+/// Whether what is looked at can surely be changed through the names in a pattern. A switch reads
+/// it while they hold it.
+fn is_lent_mut(value: &Expr) -> bool {
+    match without_brackets(value) {
+        Expr::Reference(node) => node.mutability.is_some(),
+        Expr::MethodCall(node) => node.method.to_string().ends_with("_mut"),
+        _ => false,
+    }
+}
+
+fn number(it: &Expr) -> Option<i128> {
+    match it {
+        Expr::Lit(node) => match &node.lit {
+            Lit::Int(value) => value.base10_parse().ok(),
+            Lit::Char(value) => Some(u32::from(value.value()).into()),
+            Lit::Byte(value) => Some(value.value().into()),
+            _ => None,
+        },
+        Expr::Unary(node) if matches!(node.op, UnOp::Neg(_)) => Some(-number(&node.expr)?),
+        _ => None,
+    }
+}
+
+/// The value after this one, as it is written in a pattern.
+fn next_value(it: &Expr) -> Option<String> {
+    use proc_macro2::Literal;
+    match it {
+        Expr::Lit(ExprLit { lit, .. }) => match lit {
+            Lit::Char(value) => {
+                let next = (value.value()..=char::MAX).nth(1)?;
+                Some(Literal::character(next).to_string())
+            }
+            Lit::Byte(value) => {
+                let next = value.value().checked_add(1)?;
+                Some(Literal::byte_character(next).to_string())
+            }
+            Lit::Int(value) => {
+                let next = value.base10_parse::<i128>().ok()?.checked_add(1)?;
+                Some(format!("{next}{}", value.suffix()))
+            }
+            _ => None,
+        },
+        Expr::Unary(node) => match &*node.expr {
+            Expr::Lit(ExprLit {
+                lit: Lit::Int(value),
+                ..
+            }) => Some(format!("{}{}", number(it)? + 1, value.suffix())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The first and the last value.
+fn ends_of(range: &PatRange) -> Option<(i128, i128)> {
+    let end = |it: &Option<Box<Expr>>, open: i128| match it {
+        Some(it) => number(it),
+        None => Some(open),
+    };
+    let last = end(&range.end, i128::MAX)?;
+    let is_open = range.end.is_some() && matches!(range.limits, RangeLimits::HalfOpen(_));
+    let last = if is_open { last.checked_sub(1)? } else { last };
+    Some((end(&range.start, i128::MIN)?, last))
+}
+
+/// The path of a constant or a variant, and whether it has brackets behind it, as only a variant or
+/// a `struct` has.
+fn named(it: &Pat) -> Option<(String, bool)> {
+    match it {
+        Pat::Path(node) => Some((name_of(&node.path), false)),
+        Pat::Ident(node) if is_name_of_constant(node) => Some((node.ident.to_string(), false)),
+        Pat::TupleStruct(node) => Some((name_of(&node.path), true)),
+        Pat::Struct(node) => Some((name_of(&node.path), true)),
+        _ => None,
+    }
+}
+
+/// Without brackets and names.
+fn bare_pattern(mut it: &Pat) -> &Pat {
+    loop {
+        it = match it {
+            Pat::Paren(node) => &node.pat,
+            Pat::Ident(PatIdent {
+                subpat: Some((_, inner)),
+                ..
+            }) => inner,
+            _ => return it,
+        };
+    }
+}
+
+/// The values that a change takes out of a pattern.
+#[derive(Default)]
+struct Out<'p> {
+    /// The alternative that they are in, of each row around them.
+    path: Vec<(&'p PatOr, &'p Pat)>,
+    /// The end of this range, `None` when its number is not known.
+    end: Option<(&'p PatRange, Option<i128>)>,
+}
+
+impl Out<'_> {
+    /// Whether it is certain that none of them fits both. Outside of the pattern that they are taken
+    /// out of, this is so for all values.
+    fn is_apart(&self, a: &Pat, b: &Pat) -> bool {
+        let (a, b) = (bare_pattern(a), bare_pattern(b));
+        match (a, b) {
+            (Pat::Or(row), other) | (other, Pat::Or(row)) => {
+                let mut path = self.path.iter();
+                return match path.find(|(it, _)| std::ptr::eq(*it, row)) {
+                    Some((_, case)) => self.is_apart(case, other),
+                    None => row.cases.iter().all(|case| self.is_apart(case, other)),
+                };
+            }
+            (Pat::Reference(a), Pat::Reference(b)) => return self.is_apart(&a.pat, &b.pat),
+            (Pat::Tuple(a), Pat::Tuple(b)) => return self.some_apart(&a.elems, &b.elems),
+            (Pat::Slice(a), Pat::Slice(b)) => {
+                let has_rest = a.elems.iter().chain(&b.elems).any(is_rest);
+                return !has_rest && a.elems.len() != b.elems.len()
+                    || self.some_apart(&a.elems, &b.elems);
+            }
+            (Pat::Lit(a), Pat::Lit(b)) => match (&a.lit, &b.lit) {
+                (Lit::Str(a), Lit::Str(b)) => return a.value() != b.value(),
+                (Lit::ByteStr(a), Lit::ByteStr(b)) => return a.value() != b.value(),
+                (Lit::Bool(a), Lit::Bool(b)) => return a.value != b.value,
+                _ => {}
+            },
+            _ => {}
+        }
+        if let (Some(a), Some(b)) = (self.numbers(a), self.numbers(b)) {
+            return a.1 < b.0 || b.1 < a.0;
+        }
+        let (Some((one, has_brackets)), Some((other, too))) = (named(a), named(b)) else {
+            return false;
+        };
+        if one != other {
+            // Two constants can have the same value, and that of a variant.
+            let is_variant = |name: &str| name.contains(char::is_lowercase);
+            return (has_brackets || is_variant(&one)) && (too || is_variant(&other));
+        }
+        match (a, b) {
+            (Pat::TupleStruct(a), Pat::TupleStruct(b)) => self.some_apart(&a.elems, &b.elems),
+            (Pat::Struct(a), Pat::Struct(b)) => a.fields.iter().any(|a| {
+                let mut same = b.fields.iter().filter(|b| a.member == b.member);
+                same.any(|b| self.is_apart(&a.pat, &b.pat))
+            }),
+            _ => false,
+        }
+    }
+
+    /// The same for what stands beside each other. Behind a `..` nobody knows what that is.
+    fn some_apart(
+        &self,
+        a: &punctuated::Punctuated<Pat, Token![,]>,
+        b: &punctuated::Punctuated<Pat, Token![,]>,
+    ) -> bool {
+        let known = a
+            .iter()
+            .zip(b)
+            .take_while(|(a, b)| !is_rest(a) && !is_rest(b));
+        known.into_iter().any(|(a, b)| self.is_apart(a, b))
+    }
+
+    fn numbers(&self, it: &Pat) -> Option<(i128, i128)> {
+        match it {
+            Pat::Lit(node) => {
+                let value = number(&Expr::Lit(node.clone()))?;
+                Some((value, value))
+            }
+            Pat::Range(range) => match self.end {
+                Some((own, value)) if std::ptr::eq(own, range) => Some((value?, value?)),
+                _ => ends_of(range),
+            },
+            _ => None,
+        }
+    }
+}
+
+fn is_rest(it: &Pat) -> bool {
+    matches!(bare_pattern(it), Pat::Rest(_))
+}
+
+/// Where a pattern stands.
+pub(super) struct Around<'p> {
+    /// What it looks at.
+    pub value: &'p Expr,
+    /// Its arm and the ones behind that. None when it is not in a `match`.
+    pub arms: &'p [&'p Arm],
+    /// Why nothing can be left out here.
+    pub cannot: Option<&'static str>,
+}
+
+/// One change of a pattern.
+struct Narrowed<'p> {
+    /// The alternative or the range.
+    span: Span,
+    gone: Gone,
+    /// What goes, as it is written.
+    text: Span,
+    /// The edit by hand.
+    edit: Span,
+    code: String,
+    out: Out<'p>,
+}
+
+impl Finder<'_> {
+    pub(super) fn pattern(&mut self, pattern: &Pat, around: &Around<'_>) {
+        let walk = Walk::of(pattern);
+        if (walk.rows.is_empty() && walk.ranges.is_empty()) || !self.wanted(Mutator::Match) {
+            return;
+        }
+        let cannot = around.cannot.or_else(|| {
+            let lends = walk.borrows_mut || !walk.names.is_empty() && is_lent_mut(around.value);
+            if walk.is_unread {
+                Some(MACRO_IN_PATTERN)
+            } else {
+                lends.then_some(LENT_MUT)
+            }
+        });
+        for change in self.narrowed(&walk) {
+            if let Some(reason) = cannot {
+                self.skip(Mutator::Match, change.span, reason);
+            } else if !self.does_the_same(pattern, &change.out, around.arms) {
+                if gives_another(&walk, &change.out) {
+                    self.skip(Mutator::Match, change.span, TWO_FIT);
+                    continue;
+                }
+                let place = Place::Pattern {
+                    whole: span_of(pattern),
+                    edit: change.edit,
+                    gone: change.gone,
+                };
+                let text = format!("without {}", self.splice(change.text, &[]));
+                let count = self.mutants.len();
+                self.emit_at(Mutator::Match, change.span, text, place);
+                if let Some(made) = self.mutants.get_mut(count) {
+                    made.written = Some(change.code);
+                }
+            }
+        }
+    }
+
+    fn narrowed<'p>(&mut self, walk: &Walk<'p>) -> Vec<Narrowed<'p>> {
+        let path_to = |span: Span| -> Vec<(&'p PatOr, &'p Pat)> {
+            let rows = walk.rows.iter();
+            rows.filter_map(|row| {
+                let mut cases = row.cases.iter();
+                Some((*row, cases.find(|case| holds(span_of(*case), span))?))
+            })
+            .collect()
+        };
+        let mut all = Vec::new();
+        for row in &walk.rows {
+            let mut before = None;
+            for case in row.cases.pairs() {
+                let sign = case.punct().map(|sign| place_of(sign.span));
+                let span = span_of(*case.value());
+                // With the `|` behind it, or in front of the last one.
+                let edit = match (sign, before) {
+                    (Some(sign), _) => Span {
+                        start: span.start,
+                        end: sign.end,
+                    },
+                    (None, Some(Span { start, .. })) => Span {
+                        start,
+                        end: span.end,
+                    },
+                    // Only a `|` in front of one pattern.
+                    (None, None) => continue,
+                };
+                before = sign;
+                all.push(Narrowed {
+                    span,
+                    gone: Gone::Alternative,
+                    text: span,
+                    edit,
+                    code: String::new(),
+                    out: Out {
+                        path: path_to(span),
+                        end: None,
+                    },
+                });
+            }
+        }
+        for range in &walk.ranges {
+            let span = span_of(*range);
+            let ends = ends_of(range);
+            // Without its only value it would take nothing.
+            if ends.is_some_and(|(first, last)| first >= last) {
+                continue;
+            }
+            let out = |value| Out {
+                path: path_to(span),
+                end: Some((*range, value)),
+            };
+            if let Some(first) = &range.start {
+                let text = span_of(&**first);
+                match next_value(first) {
+                    Some(code) => all.push(Narrowed {
+                        span,
+                        gone: Gone::First,
+                        text,
+                        edit: text,
+                        code,
+                        out: out(ends.map(|ends| ends.0).or_else(|| number(first))),
+                    }),
+                    None => self.skip(Mutator::Match, span, NO_NEXT),
+                }
+            }
+            if let (Some(last), RangeLimits::Closed(sign)) = (&range.end, &range.limits) {
+                let signs = sign.spans.map(place_of);
+                all.push(Narrowed {
+                    span,
+                    gone: Gone::Last,
+                    text: span_of(&**last),
+                    edit: Span {
+                        start: signs[0].start,
+                        end: signs[2].end,
+                    },
+                    code: "..".to_string(),
+                    out: out(number(last)),
+                });
+            }
+        }
+        all
+    }
+
+    /// Whether what goes out of the first of these arms comes to the same code in a later one.
+    fn does_the_same(&self, pattern: &Pat, out: &Out<'_>, arms: &[&Arm]) -> bool {
+        let Some((own, later)) = arms.split_first() else {
+            return false;
+        };
+        let mut is_taken = false;
+        for arm in later {
+            let (other, guard) = parts_of_arm(arm);
+            if out.is_apart(pattern, other) {
+                continue;
+            }
+            if guard.is_some() || !self.is_same_code(own, arm) {
+                return false;
+            }
+            is_taken = true;
+            // Nothing comes behind it, unless it is for another system.
+            if is_for_the_rest(arm) && arm.attrs.is_empty() {
+                break;
+            }
+        }
+        is_taken
+    }
+
+    /// A name of the pattern in it can be something else in the other arm, also in a text to print.
+    fn is_same_code(&self, one: &Arm, other: &Arm) -> bool {
+        let code = |arm: &Arm| {
+            let span = span_of(&*arm.body);
+            let first = (self.tokens).partition_point(|token| token.span.start < span.start);
+            let inside = self.tokens[first..].iter();
+            inside
+                .take_while(move |token| token.span.end <= span.end)
+                .map(|token| self.text(token.span))
+        };
+        if !code(one).eq(code(other)) {
+            return false;
+        }
+        let names = |arm: &Arm| Walk::of(parts_of_arm(arm).0).names;
+        let mut names = names(one).into_iter().chain(names(other));
+        !names.any(|(_, name)| {
+            let mut words =
+                code(one).flat_map(|text| text.split(|c: char| !c.is_alphanumeric() && c != '_'));
+            words.any(|word| word == name)
+        })
+    }
+}
+
+/// Whether a value that goes can fit another alternative as well, where a name gets another part of
+/// it. A switch lets such a value through, with the names as they were.
+fn gives_another(walk: &Walk<'_>, out: &Out<'_>) -> bool {
+    out.path.iter().any(|(row, case)| {
+        let span = span_of(*case);
+        let has_names = walk.names.iter().any(|(name, _)| holds(span, *name));
+        let mut others = row.cases.iter().filter(|it| !std::ptr::eq(*it, *case));
+        has_names && others.any(|other| !out.is_apart(case, other))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::*;
+    use super::*;
+    use Mutator::Match;
+
+    /// Only the changes in patterns, without where they are.
+    fn left_out(src: &str) -> Vec<String> {
+        let all = made(src, Match).into_iter();
+        all.filter(|it| it.contains("-> without "))
+            .map(|it| it.split_once(' ').unwrap().1.to_string())
+            .collect()
+    }
+
+    /// The code after each change, as somebody would write it.
+    fn edited(src: &str) -> Vec<String> {
+        let file = format!("fn f() {{ {src} }}");
+        let found = found_in(&file, &FindOptions::default());
+        let edits = found.mutants.iter().filter_map(|m| match m.place {
+            Place::Pattern { edit, .. } => {
+                let (before, after) = (&file[..edit.start], &file[edit.end..]);
+                let made = format!("{before}{}{after}", m.code());
+                Some(made[9..made.len() - 2].to_string())
+            }
+            _ => None,
+        });
+        edits.collect()
+    }
+
+    fn reasons(src: &str) -> Vec<(String, &'static str)> {
+        let skipped = skipped(src).into_iter().filter(|it| it.2 == Match);
+        skipped.map(|it| (it.1, it.3)).collect()
+    }
+
+    #[test]
+    fn each_alternative_is_left_out() {
+        let src = "match a { \"b\" | \"c\" => d, _ => e }";
+        assert_eq!(
+            left_out(src),
+            ["\"b\" -> without \"b\"", "\"c\" -> without \"c\""]
+        );
+        assert_eq!(
+            edited(src),
+            [
+                "match a {  \"c\" => d, _ => e }",
+                "match a { \"b\"  => d, _ => e }"
+            ]
+        );
+        let src = "if let B(1 | 2) | C { d: 3 | 4 | 5, .. } = a {}";
+        assert_eq!(left_out(src).len(), 7);
+        assert_eq!(edited(src)[3], "if let B(1 | 2)  = a {}");
+        assert_eq!(
+            edited(src)[5],
+            "if let B(1 | 2) | C { d: 3 |  5, .. } = a {}"
+        );
+        for (src, count) in [
+            ("while let 1 | 2 = a {}", 2),
+            ("x = matches!(a, 1 | 2 | 3);", 3),
+            ("x = matches!(a, 1 | 2 if b);", 2),
+            ("match a { | b::C | b::D => c, _ => d }", 2),
+            ("match a { | B => c, _ => d }", 0),
+            ("let (1 | _) = a;", 0),
+        ] {
+            assert_eq!(left_out(src).len(), count, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_range_loses_its_first_and_its_last_value() {
+        for (range, expected) in [
+            ("1..=5", vec!["2..=5", "1..5"]),
+            ("-1..=5", vec!["0..=5", "-1..5"]),
+            ("0x1fu8..=99", vec!["32u8..=99", "0x1fu8..99"]),
+            ("'a'..='z'", vec!["'b'..='z'", "'a'..'z'"]),
+            ("'\\u{d7ff}'..", vec!["'\\u{e000}'.."]),
+            ("b'0'..=b'9'", vec!["b'1'..=b'9'", "b'0'..b'9'"]),
+            ("..=5", vec!["..5"]),
+            ("5..", vec!["6.."]),
+            ("1..5", vec!["2..5"]),
+            ("..5", vec![]),
+            ("5..=5", vec![]),
+            ("5..6", vec![]),
+        ] {
+            let src = format!("match a {{ {range} => b, _ => c }}");
+            let expected: Vec<_> = (expected.iter())
+                .map(|to| format!("match a {{ {to} => b, _ => c }}"))
+                .collect();
+            assert_eq!(edited(&src), expected);
+        }
+        let src = "match a { 1..=3 | 7 => b, _ => c }";
+        assert_eq!(
+            left_out(src),
+            [
+                "1..=3 -> without 1..=3",
+                "1..=3 -> without 1",
+                "1..=3 -> without 3",
+                "7 -> without 7"
+            ]
+        );
+        // What comes after it is not known.
+        let src = "match a { B..=C => b, _ => c }";
+        assert_eq!(edited(src), ["match a { B..C => b, _ => c }"]);
+        assert_eq!(reasons(src), [("B..=C".to_string(), NO_NEXT)]);
+    }
+
+    #[test]
+    fn all_changes_of_a_pattern_have_its_place() {
+        let src = "fn f() { match a { (1 | 2, 3..=4) if b => c, _ => d } }";
+        let found = found_in(src, &FindOptions::default());
+        let mut places = Vec::new();
+        for m in &found.mutants {
+            if let Place::Pattern { whole, .. } = m.place {
+                places.push(&src[whole.start..whole.end]);
+            }
+        }
+        assert_eq!(places, ["(1 | 2, 3..=4)"; 4]);
+    }
+
+    #[test]
+    fn a_value_needs_a_place_to_go_to() {
+        for src in [
+            "match a { 1 | 2 => b, c => d }",
+            "match a { 1 | 2 => b, mut c => d }",
+            "match a { 1 | 2 => b, _ => d }",
+        ] {
+            assert_eq!(left_out(src).len(), 2, "{src}");
+        }
+        for rest in ["_ if c => d", "C => d", "Some(_) => d", "c @ 5 => d"] {
+            let src = format!("match a {{ 1 | 2 => b, {rest} }}");
+            assert!(left_out(&src).is_empty(), "{src}");
+            let noted = ["1", "2"].map(|it| (it.to_string(), NO_REST));
+            assert_eq!(reasons(&src), noted);
+        }
+        let src = "let (1 | 2) = a else { return };";
+        assert!(left_out(src).is_empty());
+        assert_eq!(reasons(src).len(), 2);
+        assert_eq!(reasons(src)[0].1, LET_ELSE);
+        assert_eq!(
+            reasons("const { match a { 1 | 2 => b, _ => c } }")[0].1,
+            CONSTANT
+        );
+        assert_eq!(
+            reasons("match a { b!() | 2 => b, _ => c }")[0].1,
+            MACRO_IN_PATTERN
+        );
+    }
+
+    #[test]
+    fn what_is_borrowed_to_change_it_stays() {
+        for src in [
+            "match a { B(ref mut c) | D(ref mut c) => c, _ => d }",
+            "match &mut a { B(c) | D(c) => c, _ => d }",
+            "if let Some(B(c) | D(c)) = a.last_mut() {}",
+        ] {
+            assert!(left_out(src).is_empty(), "{src}");
+            assert_eq!(reasons(src)[0].1, LENT_MUT, "{src}");
+        }
+        for src in [
+            "match a { B(ref c) | D(ref c) => c, _ => d }",
+            "match &mut a { B(_) | D(..) => c, _ => d }",
+        ] {
+            assert_eq!(left_out(src).len(), 2, "{src}");
+        }
+    }
+
+    #[test]
+    fn nothing_changes_when_the_same_code_comes_after_it() {
+        for (arms, count) in [
+            ("1 | 2 => b(), _ => b()", 0),
+            ("1 | 2 => b(), _ => { b() }", 2),
+            ("1 | 2 => b(), 1 => c(), _ => b()", 1),
+            ("1 | 2 => b(), 3 => c(), _ => b()", 0),
+            ("1 | 2 => b(), _ if d => b(), _ => b()", 2),
+            ("1 | 2 => b(), 2 if d => b(), _ => b()", 1),
+            ("1..=5 => b(), 5 => c(), _ => b()", 1),
+            ("(1 | 2, 3 | 4) => b(), (1, 3) => c(), _ => b()", 2),
+            ("E::Go | E::No => b(), E::No => c(), _ => b()", 1),
+            // Two constants can be the same.
+            ("E::ON | E::OFF => b(), E::OFF => c(), _ => b()", 2),
+            ("F(1) | F(2) => b(), F(2) => c(), _ => b()", 1),
+            ("[1] | [1, 2] => b(), [_] => c(), _ => b()", 1),
+            ("[1, ..] | [2] => b(), [.., 3] => c(), _ => b()", 2),
+            ("true | false => b(), true => c(), _ => b()", 1),
+            ("&(1 | 2) => b(), &1 => c(), _ => b()", 1),
+            // The same word can be something else.
+            ("(c, 1 | 2) => c, c => c", 2),
+            ("(c, 1 | 2) => e(\"{c}\"), c => e(\"{c}\")", 2),
+            ("(c, 1 | 2) => b(), c => b()", 0),
+        ] {
+            let src = format!("match a {{ {arms}, _ => h() }}");
+            assert_eq!(left_out(&src).len(), count, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_name_keeps_what_it_is_given() {
+        for (pattern, count) in [
+            ("B(c) | D(c)", 2),
+            ("(c, 1) | (2, c)", 0),
+            ("(1, c) | (2, c)", 2),
+            ("(_, 1) | (2, _)", 2),
+            ("c @ (1 | 1..=2)", 4),
+            ("(c, 1 | X)", 2),
+            ("(c, 1 | 2) | (3, c)", 0),
+        ] {
+            let src = format!("match a {{ {pattern} => b(), _ => h() }}");
+            assert_eq!(left_out(&src).len(), count, "{src}");
+            assert_eq!(count == 0, reasons(&src).iter().any(|it| it.1 == TWO_FIT));
+        }
+    }
+}

@@ -17,14 +17,15 @@
 //!
 //! None of these says whether the edit compiles. For `let sum = a - b;` that follows from what is
 //! done with `sum`. So the edit is made and compiled, for one change of each function at a time.
+//! Patterns that take less have nothing to do with each other, so of those there can be more.
 //! Nothing can turn an edit off, so none is made in what runs during a build, such as a macro.
 
 use super::errors::{Fault, function_around};
 use crate::find::Found;
-use crate::mutant::{Mutant, Place};
+use crate::mutant::{Mutant, Place, Span};
 use crate::rust::cargo::Edition;
 use crate::rust::instrument::{Instrumented, Piece, Without, instrument};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Errors that can be of the switch, also with their main place in the new code: of a constant, of
 /// a value where a place was, and of what is borrowed, moved or not there yet.
@@ -48,9 +49,12 @@ pub(super) fn is_of_new_code(faults: &[&Fault], id: u32, pieces: &[Piece]) -> bo
 
 /// The changes that can be made without a switch by putting their code in the place of the old.
 pub(super) fn replaceable(mutants: &[Mutant]) -> BTreeSet<u32> {
-    let replaced = mutants
-        .iter()
-        .filter(|m| matches!(m.place, Place::Expression | Place::FunctionBody { .. }));
+    let replaced = mutants.iter().filter(|m| {
+        matches!(
+            m.place,
+            Place::Expression | Place::FunctionBody { .. } | Place::Pattern { .. }
+        )
+    });
     replaced.map(|m| m.id).collect()
 }
 
@@ -70,6 +74,19 @@ fn is_plain(source: &str, m: &Mutant) -> bool {
         // `return-1` is no `return0`.
         let is_of_word = |c: char| c.is_alphanumeric() || c == '_';
         !before.ends_with(is_of_word) && !after.starts_with(is_of_word) && !code.ends_with('.')
+    }
+}
+
+/// The changes of a pattern, with the place of that. It cannot lose two alternatives at once.
+pub(super) fn patterns(mutants: &[Mutant]) -> BTreeMap<u32, usize> {
+    let all = mutants.iter().filter_map(|m| Some((m.id, pattern_of(m)?)));
+    all.collect()
+}
+
+fn pattern_of(m: &Mutant) -> Option<usize> {
+    match m.place {
+        Place::Pattern { whole, .. } => Some(whole.start),
+        _ => None,
     }
 }
 
@@ -101,7 +118,11 @@ pub(super) fn make(
     for m in found.mutants.iter().filter(|m| ids.contains(&m.id)) {
         let is_free = (chosen.iter()).all(|other| {
             let is_apart = other.span.end <= m.span.start || m.span.end <= other.span.start;
-            is_apart && (all || index_of(m).is_none() || index_of(other) != index_of(m))
+            let is_free = match (pattern_of(m), pattern_of(other)) {
+                (Some(own), Some(other)) => own != other,
+                _ => all || index_of(m).is_none() || index_of(other) != index_of(m),
+            };
+            is_apart && is_free
         });
         if is_free {
             chosen.push(m);
@@ -113,9 +134,13 @@ pub(super) fn make(
         let code = match m.place {
             Place::Expression if is_plain(source, m) => m.code().to_string(),
             Place::Expression => format!("({})", m.code()),
+            Place::Pattern { .. } => m.code().to_string(),
             _ => format!("{{ {} }}", m.code()),
         };
-        let (start, end) = (m.span.start, m.span.end);
+        let Span { start, end } = match m.place {
+            Place::Pattern { edit, .. } => edit,
+            _ => m.span,
+        };
         made.source.replace_range(start..end, &code);
         let moved = |at: usize| {
             if at >= end {

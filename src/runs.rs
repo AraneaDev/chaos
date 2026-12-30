@@ -24,7 +24,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Of the files that this Chaos writes. Another one can mean something else with the same words. Those
 /// up to 3 can say that a change was caught when only another worker was in the way of the test, 4
 /// knows nothing of Rust, and up to 5 can say that a change survived when the test got its answer
-/// from what another change had started.
+/// from what another change had started. New kinds of changes need no other number: a change that is
+/// in no run is tested.
 pub const VERSION: u32 = 6;
 const KEPT: usize = 200;
 /// All of them together. That of a large file can take some megabytes.

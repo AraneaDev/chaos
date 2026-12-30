@@ -176,6 +176,20 @@ outcome = "killed"
 [[mutant]]
 file = "src/lib.rs"
 line = 21
+mutator = "match"
+replacement = "without 0"
+outcome = "not_reached"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 21
+mutator = "match"
+replacement = "without 5"
+outcome = "killed"
+
+[[mutant]]
+file = "src/lib.rs"
+line = 21
 mutator = "return"
 replacement = "\"\""
 outcome = "killed"

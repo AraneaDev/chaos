@@ -540,10 +540,11 @@ fn plan(
                 vec![edit(statement, Layer::Statement, open, "")]
             }
         },
-        // Only PHP has these.
-        Place::CaseLabel { .. } | Place::CatchBody { .. } | Place::NullSafe { .. } => {
-            return Err(NOT_FOUND);
-        }
+        // Only PHP and Rust have these.
+        Place::CaseLabel { .. }
+        | Place::CatchBody { .. }
+        | Place::NullSafe { .. }
+        | Place::Pattern { .. } => return Err(NOT_FOUND),
         Place::MatchCase { .. } => {
             let case = places.cases.get(&m.span).ok_or(NOT_FOUND)?;
             let first = case.first;

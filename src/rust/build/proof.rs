@@ -99,10 +99,12 @@ fn needs_nothing(code: TokenStream, names: &BTreeSet<String>) -> bool {
 }
 
 /// The changes whose types can be seen in another function: behind an `impl` in the output, in what
-/// an `async fn` waits with, or in a constant. An unknown attribute can make any of these.
+/// an `async fn` waits with, or in a constant. An unknown attribute can make any of these. A pattern
+/// that takes less changes no type.
 pub(super) fn leaking(source: &str, mutants: &[Mutant]) -> BTreeSet<u32> {
     let reader = reader_of(source);
-    let leaking = mutants.iter().filter(|m| {
+    let has_type = |m: &&Mutant| !matches!(m.place, Place::Pattern { .. });
+    let leaking = mutants.iter().filter(has_type).filter(|m| {
         let around = (reader.leaks.iter())
             .filter(|((start, end), _)| *start <= m.span.start && m.span.end <= *end);
         let body = around.min_by_key(|((start, end), _)| end - start);

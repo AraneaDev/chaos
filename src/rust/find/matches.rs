@@ -1,10 +1,11 @@
 //! `match`: an arm that is left out, and what its pattern takes.
 
 use super::conditions::has_let;
+use super::patterns::Around;
 use super::*;
 
 /// A pattern and its guard. The guard is a part of the pattern in the tree.
-fn parts_of_arm(arm: &Arm) -> (&Pat, Option<&Expr>) {
+pub(super) fn parts_of_arm(arm: &Arm) -> (&Pat, Option<&Expr>) {
     match &arm.pat {
         Pat::Guard(node) => (&node.pat, Some(&node.guard)),
         other => (other, None),
@@ -12,7 +13,7 @@ fn parts_of_arm(arm: &Arm) -> (&Pat, Option<&Expr>) {
 }
 
 /// Whether it takes every value: `_` or a name. A name with a capital is that of a constant.
-fn is_for_the_rest(arm: &Arm) -> bool {
+pub(super) fn is_for_the_rest(arm: &Arm) -> bool {
     match parts_of_arm(arm) {
         (Pat::Wild(_), None) => true,
         (Pat::Ident(name), None) => {
@@ -44,6 +45,12 @@ impl Finder<'_> {
                 };
                 self.emit_at(Mutator::Match, range, "never matches".to_string(), place);
             }
+            let around = Around {
+                value: &node.expr,
+                arms: &arms[index..],
+                cannot: (!has_rest).then_some(NO_REST),
+            };
+            self.pattern(pattern, &around);
             self.visit_pat(pattern);
             if let Some(guard) = guard {
                 self.guard(guard);

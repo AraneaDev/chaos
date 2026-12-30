@@ -29,6 +29,29 @@ pub(in crate::rust) fn has_let(it: &Expr) -> bool {
     }
 }
 
+/// From the `if` to the end of its last block, without its attributes.
+pub(in crate::rust) fn whole_if(node: &ExprIf) -> Span {
+    let mut end = &node.then_branch;
+    let mut last = node;
+    while let Some((_, other)) = &last.else_branch {
+        match &**other {
+            Expr::If(next) => {
+                last = next;
+                end = &next.then_branch;
+            }
+            Expr::Block(next) => {
+                end = &next.block;
+                break;
+            }
+            _ => break,
+        }
+    }
+    Span {
+        start: place_of(node.if_token.span).start,
+        end: place_of(end.brace_token.span.close()).end,
+    }
+}
+
 /// Names of methods that give the opposite of each other.
 pub(super) const OPPOSITES: [[&str; 2]; 2] = [["is_some", "is_none"], ["is_ok", "is_err"]];
 
@@ -137,26 +160,7 @@ impl Finder<'_> {
     }
 
     pub(super) fn r#if(&mut self, node: &ExprIf) {
-        let mut end = &node.then_branch;
-        let mut last = node;
-        while let Some((_, other)) = &last.else_branch {
-            match &**other {
-                Expr::If(next) => {
-                    last = next;
-                    end = &next.then_branch;
-                }
-                Expr::Block(next) => {
-                    end = &next.block;
-                    break;
-                }
-                _ => break,
-            }
-        }
-        let statement = Span {
-            start: place_of(node.if_token.span).start,
-            end: place_of(end.brace_token.span.close()).end,
-        };
-        self.tested(&node.cond, false, Some(statement));
+        self.tested(&node.cond, false, Some(whole_if(node)));
         if node.else_branch.is_none() {
             self.unit_block(&node.then_branch);
         }

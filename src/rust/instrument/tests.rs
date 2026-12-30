@@ -240,6 +240,139 @@ fn an_arm_is_left_out() {
     );
 }
 
+/// The source with a switch for each change of a pattern, and nothing else.
+fn narrowed(source: &str, edition: Edition) -> String {
+    let mut found = found(source);
+    (found.mutants).retain(|m| matches!(m.place, Place::Pattern { .. }));
+    let made = instrument(source, &found, &Without::default(), 1, edition);
+    check(source, &made);
+    assert_eq!(made.left_out, []);
+    let mut text = made.source;
+    for (index, m) in found.mutants.iter().enumerate() {
+        let on = format!("::chaos_rt::on({:#x})", 1u64 << 32 | u64::from(m.id));
+        text = text.replace(&on, &format!("on{}", index + 1));
+    }
+    text
+}
+
+#[test]
+fn a_guard_looks_at_the_value_again() {
+    let test = "(match (match a { 1 => 1, 2 => 2, _ => 0 }, match a { 2 => 2, 1 => 1, _ => 0 }) \
+                { (1, 1) => !on1, (2, 2) => !on2, _ => true })";
+    for edition in [E2021, E2024] {
+        assert_eq!(
+            narrowed("fn f() { match a { 1 | 2 => b, _ => c } }", edition),
+            format!("fn f() {{ match a {{ 1 | 2 if {test} => b, _ => c }} }}")
+        );
+        assert_eq!(
+            narrowed("fn f() { matches!(a, 1 | 2 if b || c) }", edition),
+            format!("fn f() {{ matches!(a, 1 | 2 if {test} && (b || c)) }}")
+        );
+    }
+    let source = "fn f() { match a { 1 | 2 if let Some(b) = c => b, _ => c } }";
+    assert!(narrowed(source, E2024).contains(&format!("if {test} && let Some(b) = c =>")));
+    let source = "fn f() { if c && let 1 | 2 = a && d {} }";
+    assert!(narrowed(source, E2024).contains(&format!("if c && {test} && let 1 | 2 = a && d {{")));
+    let source = "fn f() { if let 1 | 2 = a() { b } }";
+    assert!(narrowed(source, E2024).contains("if let ref chaos_seen @ (1 | 2) = a() && (match"));
+    let source = "fn f() { if let 1 | 2 = a { b } }";
+    assert_eq!(
+        narrowed(source, E2024),
+        format!("fn f() {{ if {test} && let 1 | 2 = a {{ b }} }}")
+    );
+    assert_eq!(
+        narrowed(source, E2021),
+        format!("fn f() {{ match a {{1 | 2 if {test} => {{ b }} _ => {{}}}} }}")
+    );
+}
+
+#[test]
+fn a_guard_gives_nothing_a_name() {
+    let source = "fn f() { match a { B(b, 1..=5) | C { b, c: ref d @ 7, .. } => e, _ => f } }";
+    let made = narrowed(source, E2021);
+    let (one, two) = ("B(_, 1..=5)", "C { b: _, c:  7, .. }");
+    for part in [
+        format!("(match a {{ {one} => 1, {two} => 2, _ => 0 }}"),
+        // The end of the range only goes where nothing else takes it.
+        format!("(match a {{ {two} => true, B(_, (1)) | {two} => !on2, B(_, (5)) | {two} => !on3,"),
+    ] {
+        assert!(made.contains(&part), "{part} in {made}");
+    }
+}
+
+#[test]
+fn what_has_no_name_is_held() {
+    for value in [
+        "a()", "(a, b)", "a.b()?", "&a", "A", "B::C", "A.b", "a[b + 1]",
+    ] {
+        let made = narrowed(
+            &format!("fn f() {{ match {value} {{ 1 | 2 => b, _ => c }} }}"),
+            E2021,
+        );
+        let start =
+            format!("match {value} {{ ref chaos_seen @ (1 | 2) if (match (match *chaos_seen {{");
+        assert!(made.contains(&start), "{made}");
+    }
+    for value in ["a", "(a)", "self.b", "*a", "a[0]", "a[b].c", "a[B]"] {
+        let made = narrowed(
+            &format!("fn f() {{ match {value} {{ 1 | 2 => b, _ => c }} }}"),
+            E2021,
+        );
+        assert!(!made.contains("chaos_seen"), "{made}");
+    }
+}
+
+#[test]
+fn all_changes_of_an_arm_share_a_guard() {
+    let source = "fn f() { match a { 1 | 2 => b, _ => c } if let 1 | 2 = a {} }";
+    let made = all(source, E2021);
+    assert_eq!(made.left_out, []);
+    assert!(
+        made.source.contains("1 | 2 if !::chaos_rt::on("),
+        "{}",
+        made.source
+    );
+    let source = "fn f() { match a { b if c => d, 1 | 2 if c => d, _ => e } }";
+    all(source, E2024);
+}
+
+#[test]
+fn a_while_let_can_hold_none_before_2024() {
+    let source = "fn f() { while let 1 | 2 = a {} }";
+    for edition in [E2018, E2021] {
+        let made = all(source, edition);
+        let reasons = made.left_out.iter().filter(|it| it.reason == OLD_LET);
+        assert_eq!(reasons.count(), 2);
+    }
+    assert_eq!(all(source, E2024).left_out, []);
+}
+
+#[test]
+fn a_pattern_in_an_assert_changes_with_all_of_that() {
+    let source = "fn f() { assert!(matches!(a, 1 | 2)); }";
+    let made = one_in(source, "1", "without 1", E2021);
+    assert_eq!(
+        made,
+        "fn f() { (if on{assert!(matches!(a,  2))}else {assert!(matches!(a, 1 | 2))}); }"
+    );
+}
+
+#[test]
+fn a_guard_does_not_grow_without_end() {
+    let list = |count: usize| {
+        let cases: Vec<String> = (0..count).map(|it| format!("\"{it:04}\"")).collect();
+        format!(
+            "fn f() {{ match a {{ {} => b, 5 | 6 => c, _ => d }} }}",
+            cases.join(" | ")
+        )
+    };
+    let left_out = |count: usize| all(&list(count), E2021).left_out.len();
+    assert_eq!(left_out(500), 0);
+    let left = all(&list(1000), E2021).left_out;
+    assert_eq!(left.len(), 1000);
+    assert!(left.iter().all(|it| it.reason == TOO_OFTEN));
+}
+
 #[test]
 fn an_arm_without_a_comma_gets_one() {
     let source = "fn f() -> u8 { match a { b => loop { c() } _ => unsafe { d } } }";

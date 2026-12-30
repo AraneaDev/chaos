@@ -19,6 +19,8 @@
 //! - `Statement` with `[]`: the span is what the `for` in `statement` goes over.
 //! - `FunctionBody`: the replacement is a block with one value or none.
 //! - `MatchCase`: the span is the pattern of an arm, without its guard.
+//! - `Pattern`: the span is an alternative or a range in the pattern of an arm, of a `let` that can
+//!   fail or of a `matches!`.
 
 mod calls;
 mod conditions;
@@ -29,6 +31,7 @@ mod loops;
 mod macros;
 mod matches;
 mod operators;
+mod patterns;
 #[cfg(test)]
 mod testing;
 mod values;
@@ -39,10 +42,11 @@ use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
 pub(super) use calls::{gives_a_part_of_a_temporary, holds_a_closure};
 use conditions::Role;
-pub(super) use conditions::has_let;
+pub(super) use conditions::{has_let, whole_if};
 use loggers::Loggers;
 use loops::Around;
 pub(super) use macros::{Matches, repeated, shows_its_code, thread_locals};
+pub(super) use patterns::{Shape, can_be_read_again, only_names};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::result::Result;
@@ -69,6 +73,12 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, FindError> {
 const LONG_CHAIN: &str = "one of more than 200 operators or calls in a row";
 const CONSTANT: &str = "a constant cannot hold a switch";
 const PATTERN: &str = "a pattern cannot hold a switch";
+const MACRO_IN_PATTERN: &str = "a pattern with a macro in it cannot be read";
+const NO_REST: &str = "no arm takes all other values, so each of these is needed";
+const LET_ELSE: &str = "a `let` with an `else` cannot hold a switch";
+const LENT_MUT: &str = "a switch cannot read what the pattern borrows as `&mut`";
+const TWO_FIT: &str = "a value can fit two of these, and a name in them is another part of it then";
+const NO_NEXT: &str = "the value after the first one of this range is not known";
 const UNSAFE: &str = "code that is marked unsafe as a whole";
 const DECLARATION: &str = "a declaration cannot hold a switch";
 const LET: &str = "a `let` cannot be a side of `||`";
@@ -639,6 +649,14 @@ impl<'ast> Visit<'ast> for Finder<'_> {
         self.is_place = !matches!(name, Pat::Ident(name) if name.by_ref.is_none());
         self.visit_expr(&init.expr);
         if let Some((_, other)) = &init.diverge {
+            self.pattern(
+                &it.pat,
+                &patterns::Around {
+                    value: &init.expr,
+                    arms: &[],
+                    cannot: Some(LET_ELSE),
+                },
+            );
             self.visit_expr(other);
         }
     }
@@ -716,6 +734,14 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 self.visit_expr(&node.right);
             }
             Expr::Let(node) => {
+                self.pattern(
+                    &node.pat,
+                    &patterns::Around {
+                        value: &node.expr,
+                        arms: &[],
+                        cannot: None,
+                    },
+                );
                 self.visit_pat(&node.pat);
                 self.in_place(None, &node.expr);
             }

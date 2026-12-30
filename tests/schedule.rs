@@ -2658,8 +2658,11 @@ fn mutated(source: &str, m: &Mutant) -> String {
             guard: Some(guard), ..
         } => replace(guard.start, guard.end, "False"),
         Place::MatchCase { guard: None, colon } => replace(colon, colon, " if False"),
-        Place::CaseLabel { .. } | Place::CatchBody { .. } | Place::NullSafe { .. } => {
-            unreachable!("only PHP has them")
+        Place::CaseLabel { .. }
+        | Place::CatchBody { .. }
+        | Place::NullSafe { .. }
+        | Place::Pattern { .. } => {
+            unreachable!("only PHP and Rust have them")
         }
     }
 }

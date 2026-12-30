@@ -293,6 +293,7 @@ async fn new_search(
             replaceable: edits::replaceable(mutants),
             leaking: proof::leaking(source, mutants),
             closed: proof::closed(source, mutants),
+            patterns: edits::patterns(mutants),
         }
     };
     let known = tokio::task::spawn_blocking(reading).await;

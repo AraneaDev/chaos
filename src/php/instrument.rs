@@ -248,6 +248,8 @@ fn plan(source: &str, m: &Mutant, places: &Places) -> Result<Plan, &'static str>
         // when none is written. All that is between the braces, since the first statement can be
         // text outside of the code.
         Place::FunctionBody { .. } => skipped(m.span),
+        // Only Rust has it.
+        Place::Pattern { .. } => return Err(NOT_FOUND),
         Place::MatchCase { colon, .. } => {
             let body = Span {
                 start: colon + 1,

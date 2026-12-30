@@ -7,6 +7,12 @@
 //! Whether all of it compiles only the compiler knows, since nothing here knows a type. So the
 //! output also says which of its bytes belong to which mutant.
 //!
+//! A pattern cannot hold a switch, and a guard can. So a pattern that takes less stays as it is, and
+//! the guard sends away what the changed one would not take. It looks at the value again, which a
+//! guard may do before anything is moved out of it. It never does so by another name when the value
+//! has one: `ref a @ (..)` holds all of the value, so a closure would take all of it along, and
+//! nothing can be moved out of it. A temporary has no name, so there it is the only way.
+//!
 //! One thing is different with every switch off: what an expression with a switch makes on the way
 //! and does not give back, such as the guard of a lock, goes away at the end of that expression and
 //! not at the end of the statement.
@@ -17,10 +23,10 @@ use super::cargo::Edition;
 use super::find::splice;
 use super::parse::{Parsed, STACK_BYTES, read};
 use crate::find::Found;
-use crate::mutant::{Mutant, Mutator, Place, Span};
+use crate::mutant::{Gone, Mutant, Mutator, Place, Span};
 use crate::stack::on_stack;
 use crate::switches::LeftOut;
-use places::{Around, IfLet, Places};
+use places::{Around, Pattern, Places};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -84,12 +90,16 @@ const TOO_LARGE: &str = "in an assert with too much code in it";
 const TOO_LONG_BEHIND: &str = "in the head of something with too much code in it";
 const WORKS_ON_COPY: &str = "a switch would change a copy here";
 
+const OLD_LET: &str =
+    "before edition 2024 a `let` of a `while` or beside other tests cannot hold a switch";
+
 const TOO_OFTEN: &str = "in code that would be there too many times, once for each change in it";
 
 /// Whether a change has no switch for a reason that is in the source alone.
 pub(super) fn is_of_source(reason: &str) -> bool {
     let known = [
         IN_ASSERT,
+        OLD_LET,
         TOO_LARGE,
         TOO_LONG_BEHIND,
         TOO_OFTEN,
@@ -105,10 +115,17 @@ const MAX_ASSERT: usize = 10_000;
 /// for a table goes up with the square of this.
 const MAX_COPIES: usize = 250_000;
 const MAX_ALL_COPIES: usize = 1_000_000;
+/// The same for what the guard of one pattern looks at. That can have far more switches in it than
+/// any code has around it.
+const MAX_GUARD: usize = 50_000;
+/// About what a switch adds to that.
+const SWITCH: usize = 60;
+/// The value that a pattern looks at, when it has no name of its own.
+const SEEN: &str = "chaos_seen";
 
 /// Puts the mutants of `found` into `source`. Both must come from the same `find_mutants` call.
-/// Which ones get no switch does not depend on `edition`, nor on `token`, the number of this
-/// build that each switch tells the helper.
+/// Which ones get no switch does not depend on `token`, the number of this build that each switch
+/// tells the helper, and on `edition` only for a pattern of a `while let`.
 pub fn instrument(
     source: &str,
     found: &Found,
@@ -221,6 +238,11 @@ enum Plan {
     Expression { around: Span, code: String },
     /// Text that is the same whatever other mutants there are.
     Edits(Vec<Edit>),
+    /// With all others of the pattern that starts here.
+    Pattern(usize),
+    /// The `if let` whose `let` starts here never matches, and becomes a `match` for that. The
+    /// changes of its pattern go into the same one.
+    Match(usize),
 }
 
 struct Writer<'s> {
@@ -237,6 +259,10 @@ impl Writer<'_> {
         let (mut left_out, mut switched) = (Vec::new(), Vec::new());
         let mut edits = Vec::new();
         let mut switches: BTreeMap<(usize, usize), Vec<(u32, String)>> = BTreeMap::new();
+        let mut patterns: BTreeMap<usize, Vec<&Mutant>> = BTreeMap::new();
+        let mut as_match: BTreeMap<usize, u32> = BTreeMap::new();
+        // The patterns that have a guard now.
+        let mut guarded = BTreeSet::new();
         let too_often = self.too_often(mutants);
         for m in mutants {
             let function = self.places.function_of(m.span);
@@ -245,7 +271,16 @@ impl Writer<'_> {
                     left_out.push(LeftOut { id: m.id, reason });
                     continue;
                 }
-                Ok(Plan::Edits(own)) => edits.extend(own),
+                Ok(Plan::Edits(own)) => {
+                    if let Place::MatchCase { guard: None, .. } = m.place {
+                        guarded.insert(m.span.start);
+                    }
+                    edits.extend(own);
+                }
+                Ok(Plan::Pattern(start)) => patterns.entry(start).or_default().push(m),
+                Ok(Plan::Match(start)) => {
+                    as_match.insert(start, m.id);
+                }
                 Ok(Plan::Expression { around, code }) => {
                     let key = (around.start, around.end);
                     switches.entry(key).or_default().push((m.id, code));
@@ -255,6 +290,19 @@ impl Writer<'_> {
             if let Some(function) = function {
                 functions[function].push(m.id);
             }
+        }
+        for (start, changes) in &patterns {
+            let pattern = &self.places.patterns[start];
+            let alone = pattern.r#let.map(|it| it.start);
+            if let Some(start) = alone.filter(|_| self.edition != Edition::E2024) {
+                let never = as_match.remove(&start);
+                edits.extend(self.as_match(start, never, Some((pattern, changes))));
+            } else {
+                edits.extend(self.narrowed(pattern, changes, guarded.contains(start)));
+            }
+        }
+        for (start, id) in as_match {
+            edits.extend(self.as_match(start, Some(id), None));
         }
         edits.extend(
             (switches.into_iter())
@@ -319,7 +367,27 @@ impl Writer<'_> {
     fn too_often(&self, mutants: &[Mutant]) -> BTreeSet<u32> {
         let (mut of_each, mut of_all) = (BTreeMap::new(), 0);
         let mut left_out = BTreeSet::new();
+        // A row of alternatives or a range is written once for all changes in it.
+        let (mut of_pattern, mut fits) = (BTreeMap::new(), BTreeMap::new());
         for m in mutants {
+            if let Place::Pattern { whole, .. } = m.place
+                && self.places.assert_around(m.span).is_none()
+                && let Some((part, size)) = self.size_in_guard(m, whole)
+            {
+                let is_in = *fits.entry(part).or_insert_with(|| {
+                    let of_this = of_pattern.entry(whole.start).or_insert(0);
+                    let fits = *of_this + size <= MAX_GUARD && of_all + size <= MAX_ALL_COPIES;
+                    if fits {
+                        *of_this += size;
+                        of_all += size;
+                    }
+                    fits
+                });
+                if !is_in {
+                    left_out.insert(m.id);
+                }
+                continue;
+            }
             let around = match (self.places.assert_around(m.span), m.place) {
                 (Some(assert), _) if assert.end - assert.start <= MAX_ASSERT => assert,
                 (None, Place::Expression) => match self.places.around(m.span) {
@@ -338,6 +406,25 @@ impl Writer<'_> {
             }
         }
         left_out
+    }
+
+    /// What part of the guard a change of a pattern is in, and about how much code that is.
+    fn size_in_guard(&self, m: &Mutant, whole: Span) -> Option<((usize, usize, bool), usize)> {
+        let size = |span: Span| span.end - span.start;
+        let shape = &self.places.patterns.get(&whole.start)?.shape;
+        let key = |span: Span, is_row| (span.start, span.end, is_row);
+        if !is_alternative(m) {
+            // Each row around it is there without the alternative that it is in.
+            let around = (shape.rows.iter()).filter(|row| row.case_with(m.span).is_some());
+            let copies = around.count() + 2;
+            return Some((key(m.span, false), copies * size(whole) + 2 * SWITCH));
+        }
+        let row = (shape.rows.iter()).find(|row| row.cases.contains(&m.span))?;
+        let around = size(whole) - size(row.span);
+        let of_all: usize = (row.cases.iter())
+            .map(|case| 2 * (around + size(*case)) + SWITCH)
+            .sum();
+        Some((key(row.span, true), of_all))
     }
 
     /// Whether it leaves a statement out, which is written as `if !on { .. }`.
@@ -384,7 +471,26 @@ impl Writer<'_> {
                 };
                 return Ok(Plan::Expression { around, code });
             }
-            Place::Statement { .. } if m.mutator == Mutator::Condition => self.if_let(m, &on)?,
+            Place::Pattern { whole, .. } => {
+                let pattern = self.places.patterns.get(&whole.start).ok_or(NOT_FOUND)?;
+                let is_old = self.edition != Edition::E2024
+                    && (pattern.r#let)
+                        .is_some_and(|it| !self.places.if_lets.contains_key(&it.start));
+                return if is_old {
+                    Err(OLD_LET)
+                } else {
+                    Ok(Plan::Pattern(whole.start))
+                };
+            }
+            Place::Statement { .. } if m.mutator == Mutator::Condition => {
+                let is_alone = self.places.if_lets.contains_key(&m.span.start);
+                if is_alone && self.edition != Edition::E2024 {
+                    return Ok(Plan::Match(m.span.start));
+                }
+                // Only this edition has a `let` next to other tests.
+                let text = format!("!{on} && ");
+                vec![Edit::at(m.span.start, New::of(m.id, text))]
+            }
             // Of a loop too, so what it goes over is not worked out either.
             Place::Statement { statement } => vec![skipped(statement, m.id, &on)],
             Place::FunctionBody { insert_at } => {
@@ -419,39 +525,199 @@ impl Writer<'_> {
 
     /// The whole `assert!` once more, since it shows its code when it fails.
     fn in_an_assert(&self, m: &Mutant, around: Span) -> Result<Plan, &'static str> {
-        let code = match m.place {
+        let (span, code) = match m.place {
             _ if around.end - around.start > MAX_ASSERT => return Err(TOO_LARGE),
-            Place::Expression => format!("({})", m.code()),
-            Place::Statement { statement } if m.span == statement => m.code().to_string(),
+            Place::Expression => (m.span, format!("({})", m.code())),
+            Place::Statement { statement } if m.span == statement => (m.span, m.code().to_string()),
+            Place::Pattern { edit, .. } => (edit, m.code().to_string()),
             _ => return Err(IN_ASSERT),
         };
-        let code = self.with(around, m.span, &code);
+        let code = self.with(around, span, &code);
         Ok(Plan::Expression { around, code })
     }
 
-    fn if_let(&self, m: &Mutant, on: &str) -> Result<Vec<Edit>, &'static str> {
-        let alone = self.places.if_lets.get(&m.span.start);
-        match alone {
-            Some(parts) if self.edition != Edition::E2024 => {
-                let Place::Statement { statement } = m.place else {
-                    return Err(NOT_FOUND);
+    /// The switches of a pattern, in its guard. `is_guarded` when it has none in the source and got
+    /// one from another change.
+    fn narrowed(&self, pattern: &Pattern, changes: &[&Mutant], is_guarded: bool) -> Vec<Edit> {
+        let id = changes[0].id;
+        let mut tests = self.tests(pattern, changes);
+        let (open, close) = seen(pattern);
+        let mut edits = vec![Edit {
+            open: vec![New::of(id, open)],
+            close: vec![New::of(id, close)],
+            ids: changes.iter().map(|m| m.id).collect(),
+            ..Edit::new(pattern.span)
+        }];
+        let and = |text: &str| New::of(id, text.to_string());
+        let put = |at: usize, open: Vec<New>| Edit {
+            open,
+            ..Edit::new(Span { start: at, end: at })
+        };
+        edits.push(match (pattern.guard, pattern.r#let) {
+            // The own guard comes last, so it runs as often as before.
+            (Some((guard, has_let)), _) => {
+                // Brackets cannot stand around a `let`.
+                let (open, close) = if has_let {
+                    (" && ", "")
+                } else {
+                    (" && (", ")")
                 };
-                Ok(self.as_match(m.id, on, statement, parts))
+                tests.push(and(open));
+                Edit {
+                    open: tests,
+                    close: vec![and(close)],
+                    ..Edit::new(guard)
+                }
             }
-            // Only this edition has a `let` next to other tests.
-            _ => {
-                let text = format!("!{on} && ");
-                Ok(vec![Edit::at(m.span.start, New::of(m.id, text))])
+            // A `let` has taken the value apart before the next test, other than an arm.
+            (None, Some(r#let)) if pattern.value.is_some() => {
+                tests.push(and(" && "));
+                put(r#let.start, tests)
             }
-        }
+            (None, Some(r#let)) => {
+                tests.insert(0, and(" && "));
+                put(r#let.end, tests)
+            }
+            (None, None) => {
+                tests.insert(0, and(if is_guarded { " && " } else { " if " }));
+                put(pattern.span.end, tests)
+            }
+        });
+        edits
     }
 
-    /// `if let P = e {} else {}` as `match e { P if !on => {} _ => {} }`. Everything that `e` makes
-    /// goes away as late as before.
-    fn as_match(&self, id: u32, on: &str, whole: Span, parts: &IfLet) -> Vec<Edit> {
+    /// Whether the value still fits, with the switches of what no longer takes it. Only a value that
+    /// needs what goes asks for its switch, so a test that has no such value does not reach it.
+    fn tests(&self, pattern: &Pattern, changes: &[&Mutant]) -> Vec<New> {
+        let first = changes[0].id;
+        let value = match pattern.value {
+            Some(value) => splice(self.source, &self.parsed.tokens, value, &[]),
+            None => format!("*{SEEN}"),
+        };
+        let mut new = Vec::new();
+        let mut test = |of: String, arms: Vec<New>| {
+            let and = if new.is_empty() { "" } else { " && " };
+            new.push(New::of(first, format!("{and}(match {of} {{ ")));
+            new.extend(arms);
+            new.push(New::of(first, "_ => true })".to_string()));
+        };
+        for row in &pattern.shape.rows {
+            let of_row = |(index, case): (usize, &Span)| {
+                let is_it = |m: &&&Mutant| is_alternative(m) && m.span == *case;
+                let id = changes.iter().find(is_it)?.id;
+                let number = index + 1;
+                Some(New::of(
+                    id,
+                    format!("({number}, {number}) => !{}, ", self.on(id)),
+                ))
+            };
+            let arms: Vec<New> = row.cases.iter().enumerate().filter_map(of_row).collect();
+            if arms.is_empty() {
+                continue;
+            }
+            // Which one it fits from the front and from the back. When that is the same one, no
+            // other alternative takes it.
+            let mut cases: Vec<String> = (row.cases.iter().enumerate())
+                .map(|(index, case)| {
+                    let case = self.unnamed(pattern, *case);
+                    let with_it = self.unnamed_with(pattern, row.span, &case);
+                    format!("{with_it} => {}, ", index + 1)
+                })
+                .collect();
+            let from_the_front = cases.concat();
+            cases.reverse();
+            let of = format!(
+                "(match {value} {{ {from_the_front}_ => 0 }}, match {value} {{ {}_ => 0 }})",
+                cases.concat()
+            );
+            test(of, arms);
+        }
+        for range in &pattern.shape.ranges {
+            let mut arms = Vec::new();
+            for m in changes.iter().filter(|m| m.span == range.span) {
+                let end = match m.place {
+                    Place::Pattern {
+                        gone: Gone::First, ..
+                    } => range.first,
+                    Place::Pattern {
+                        gone: Gone::Last, ..
+                    } => range.last,
+                    _ => None,
+                };
+                if let Some(end) = end {
+                    let end = self.unnamed(pattern, end);
+                    let taken = self.unnamed_with(pattern, range.span, &end);
+                    arms.push(New::of(m.id, format!("{taken} => !{}, ", self.on(m.id))));
+                }
+            }
+            if arms.is_empty() {
+                continue;
+            }
+            // What fits without this range stays.
+            for row in &pattern.shape.rows {
+                let Some(own) = row.case_with(range.span) else {
+                    continue;
+                };
+                let others = row.cases.iter().filter(|case| **case != own);
+                let others: Vec<String> = others.map(|it| self.unnamed(pattern, *it)).collect();
+                if !others.is_empty() {
+                    let others = self.unnamed_with(pattern, row.span, &others.join(" | "));
+                    arms.insert(0, New::of(first, format!("{others} => true, ")));
+                }
+            }
+            test(value.clone(), arms);
+        }
+        new
+    }
+
+    /// A part of a pattern that gives nothing a name.
+    fn unnamed(&self, pattern: &Pattern, part: Span) -> String {
+        let names = pattern.shape.unnamed.iter();
+        let inside = names.filter(|(at, _)| part.start <= at.start && at.end <= part.end);
+        let edits: Vec<_> = inside.cloned().collect();
+        splice(self.source, &self.parsed.tokens, part, &edits)
+    }
+
+    /// The whole pattern without names, with `text` in the place of a part.
+    fn unnamed_with(&self, pattern: &Pattern, part: Span, text: &str) -> String {
+        if part == pattern.span {
+            return text.to_string();
+        }
+        let names = pattern.shape.unnamed.iter();
+        let outside = names.filter(|(at, _)| at.end <= part.start || part.end <= at.start);
+        let mut edits: Vec<_> = outside.cloned().collect();
+        edits.push((part, format!("({text})")));
+        splice(self.source, &self.parsed.tokens, pattern.span, &edits)
+    }
+
+    /// `if let P = e {} else {}` as `match e { P if !on => {} _ => {} }`, for the `let` that starts
+    /// here. Everything that `e` makes goes away as late as before.
+    fn as_match(
+        &self,
+        start: usize,
+        never: Option<u32>,
+        narrowed: Option<(&Pattern, &[&Mutant])>,
+    ) -> Vec<Edit> {
+        let parts = &self.places.if_lets[&start];
         let lines = |span: Span| self.source[span.start..span.end].matches('\n').count();
         let head = format!("match{}", "\n".repeat(lines(parts.head)));
+        let mut ids: Vec<u32> = never.into_iter().collect();
+        let mut guard: Vec<New> = (never.iter())
+            .map(|id| New::of(*id, format!("!{}", self.on(*id))))
+            .collect();
+        let (mut before, mut behind) = Default::default();
+        if let Some((pattern, changes)) = narrowed {
+            ids.extend(changes.iter().map(|m| m.id));
+            if never.is_some() {
+                guard.push(New::of(ids[0], " && ".to_string()));
+            }
+            guard.extend(self.tests(pattern, changes));
+            (before, behind) = seen(pattern);
+        }
+        let id = ids[0];
         let pattern = splice(self.source, &self.parsed.tokens, parts.pattern, &[]);
+        guard.insert(0, New::of(id, format!("{{{before}{pattern}{behind} if ")));
+        guard.push(New::of(id, " => ".to_string()));
         let (open, close) = if parts.is_else { ("{", "}") } else { ("", "") };
         let rest = match parts.else_word {
             Some(_) => format!("}}{close}"),
@@ -460,13 +726,17 @@ impl Writer<'_> {
         let mut edits = vec![
             Edit {
                 is_innermost: true,
-                ..Edit::around(whole, id, open.to_string(), rest)
+                ids,
+                ..Edit::around(parts.whole, id, open.to_string(), rest)
             },
             Edit::instead_of(parts.head, New::of(id, head)),
-            Edit::at(
-                parts.block.start,
-                New::of(id, format!("{{{pattern} if !{on} => ")),
-            ),
+            Edit {
+                open: guard,
+                ..Edit::new(Span {
+                    start: parts.block.start,
+                    end: parts.block.start,
+                })
+            },
         ];
         if let Some(word) = parts.else_word {
             edits.push(Edit::instead_of(word, New::of(id, "_ =>".to_string())));
@@ -494,6 +764,22 @@ impl Writer<'_> {
             ids,
             ..Edit::new(span)
         }
+    }
+}
+
+fn is_alternative(m: &Mutant) -> bool {
+    let Place::Pattern { gone, .. } = m.place else {
+        return false;
+    };
+    gone == Gone::Alternative
+}
+
+/// What goes around a pattern so that its guard can look at the value.
+fn seen(pattern: &Pattern) -> (String, String) {
+    if pattern.value.is_some() {
+        Default::default()
+    } else {
+        (format!("ref {SEEN} @ ("), ")".to_string())
     }
 }
 
