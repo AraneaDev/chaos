@@ -443,6 +443,18 @@ def are_same(left, right):
     return "yes" if left == right else "no"
 
 
+def count_same(names, name):
+    return sum(1 for each in names if each == name)
+
+
+def count_other(names, name):
+    count = 0
+    for each in names:
+        if each != name:
+            count += 1
+    return count
+
+
 def is_free(price, buyer):
     return (
         "yes"
@@ -467,6 +479,11 @@ def test_it_never_holds():
     assert [gaps.is_free(0, None), gaps.is_free(1, 2)] == ["no", "no"]
 
 
+def test_only_a_total():
+    names = ["b", "b", "a", "c"]
+    assert [gaps.count_same(names, "b"), gaps.count_other(names, "b")] == [2, 2]
+
+
 def test_only_the_effect():
     gaps.save(3)
     assert gaps.seen == [3]
@@ -485,7 +502,28 @@ def test_values_without_an_order():
     assert gaps.are_same(None, 1) == "no"
 "#;
 
-const GAP_LINES: [Line; 7] = [
+const GAP_LINES: [Line; 9] = [
+    // Half of them match, so the count stays the same when the test is turned around.
+    Line {
+        code: "if each == name",
+        survive: &[
+            "each != name",
+            "each is name",
+            "each is not name",
+            "not each == name",
+        ],
+        covered: &[],
+    },
+    Line {
+        code: "if each != name",
+        survive: &[
+            "each == name",
+            "each is name",
+            "each is not name",
+            "not each != name",
+        ],
+        covered: &[],
+    },
     Line {
         code: "if count >",
         survive: &["count >= 5", "5 + 1"],

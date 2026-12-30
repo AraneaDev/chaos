@@ -484,9 +484,40 @@ pub fn many(count: u32) -> &'static str {
     \"few\"
 }
 
+pub fn percents(text: &str) -> usize {
+    text.bytes().filter(|c| *c == b'%').count()
+}
+
+pub fn others(all: &[u8], me: u8) -> u32 {
+    let mut found = 0;
+    for each in all {
+        if *each != me {
+            found += 1;
+        }
+    }
+    found
+}
+
+pub fn sixes(all: &[u8]) -> u32 {
+    let mut found = 0;
+    for each in all {
+        match *each {
+            each if each == 6 => found += 1,
+            _ => {}
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_total() {
+        assert_eq!(percents(\"a%\"), 1);
+        assert_eq!([others(&[1, 2], 1), sixes(&[6, 9])], [1, 1]);
+    }
 
     #[test]
     fn never_above() {
@@ -516,7 +547,23 @@ mod tests {
 }
 ";
 
-const GAP_LINES: [Line; 5] = [
+const GAP_LINES: [Line; 8] = [
+    // Half of them match, so the count stays the same when the test is turned around.
+    Line {
+        code: "text.bytes()",
+        survive: &["(*c) != (b'%')"],
+        covered: &[],
+    },
+    Line {
+        code: "if *each != me",
+        survive: &["(*each) == (me)"],
+        covered: &[],
+    },
+    Line {
+        code: "each if each == 6",
+        survive: &["(each) != (6)"],
+        covered: &[],
+    },
     Line {
         code: "if total >= 50",
         survive: &["(total) == (50)", "49"],

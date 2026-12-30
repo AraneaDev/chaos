@@ -52,6 +52,7 @@ fn switched(file: &str, mutants: &[Mutant], runtime: &Path) -> String {
         mutants: mutants.to_vec(),
         skipped: Vec::new(),
         tests: Vec::new(),
+        repeated: Default::default(),
     };
     let made = instrument(file, &found, "tok", runtime);
     assert_eq!(made.left_out, [], "{file}");

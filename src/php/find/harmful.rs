@@ -93,15 +93,16 @@ const CALLS_BACK: [(&str, usize); 4] = [
 
 impl Finder<'_> {
     /// The code that does more than give a value. Reading a property or a key is not in it, though
-    /// that can run `__get` or `offsetGet`.
-    pub(super) fn harmful_in(&self, program: &Program<'_>) -> Harmful {
-        let mut found = Vec::new();
-        self.collect_harmful(Node::Program(program), &mut found);
-        Harmful::new(found)
+    /// that can run `__get` or `offsetGet`. With it comes the code that one call can run more than
+    /// once.
+    pub(super) fn harmful_in(&self, program: &Program<'_>) -> (Harmful, Repeated) {
+        let (mut found, mut repeated) = (Vec::new(), Vec::new());
+        self.collect_harmful(Node::Program(program), &mut found, &mut repeated);
+        (Harmful::new(found), Repeated::new(repeated))
     }
 
     /// Goes into functions as well: what they are given to can call them.
-    fn collect_harmful(&self, node: Node<'_, '_>, found: &mut Vec<Span>) {
+    fn collect_harmful(&self, node: Node<'_, '_>, found: &mut Vec<Span>, repeated: &mut Vec<Span>) {
         // The one inside says which call it is.
         let is_harmful = match node {
             Node::Call(Call::Function(call)) => !self.is_harmless(call),
@@ -111,8 +112,19 @@ impl Finder<'_> {
         if is_harmful {
             found.push(span_of(&node));
         }
+        repeated.extend(match node {
+            Node::Closure(_) | Node::ArrowFunction(_) | Node::While(_) | Node::DoWhile(_) => {
+                Some(span_of(&node))
+            }
+            Node::For(it) => Some(Span {
+                start: span_of(&it.initializations_semicolon).end,
+                ..span_of(&node)
+            }),
+            Node::Foreach(it) => Some(span_of(&it.body)),
+            _ => None,
+        });
         for child in node.children() {
-            self.collect_harmful(child, found);
+            self.collect_harmful(child, found, repeated);
         }
     }
 

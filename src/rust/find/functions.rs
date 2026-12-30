@@ -137,6 +137,7 @@ impl Finder<'_> {
 
     /// Only a closure that says what it gives back has values for that.
     pub(super) fn closure(&mut self, node: &ExprClosure) {
+        self.repeated.push(span_of(node));
         for input in &node.inputs {
             self.visit_pat(input);
         }

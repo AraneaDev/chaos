@@ -663,6 +663,14 @@ async fn a_check_of_the_run_after_new_tests_says_what_they_catch() {
 }
 
 const FUNCTIONS: &str = r#"export const less = (a, b) => a < b;
+export const twins = (names, name) => names.filter((each) => each === name).length;
+export function others(names, name) {
+  let count = 0;
+  for (const each of names) {
+    if (each !== name) count += 1;
+  }
+  return count;
+}
 export const lower = (a, b) => a < b;
 export const most = (a, b) => a <= b;
 export const same = (a) => a === "m";
@@ -696,6 +704,8 @@ test("all", () => {
   expect([it.same("m"), it.same("a")]).toEqual([true, false]);
   expect([it.alike("m"), it.alike("z")]).toEqual([true, false]);
   expect(it.named("a")).toBe(false);
+  const names = ["b", "b", "a", "c"];
+  expect([it.twins(names, "b"), it.others(names, "b")]).toEqual([2, 2]);
   expect([it.other("m"), it.other("a")]).toEqual([false, true]);
   expect(it.strange("m")).toBe(false);
   expect([it.both(false, false), it.both(true, false), it.both(false, true)]).toEqual(["no", "no", "no"]);
@@ -712,7 +722,18 @@ test("all", () => {
 });
 "#;
 
-const GAP_LINES: [Line; 17] = [
+const GAP_LINES: [Line; 19] = [
+    // Half of them match, so the count stays the same when the test is turned around.
+    Line {
+        code: "=> each === name",
+        survive: &["each != name", "each !== name", "each == name"],
+        covered: &[],
+    },
+    Line {
+        code: "if (each !==",
+        survive: &["each != name", "each === name", "each == name"],
+        covered: &[],
+    },
     // Two that are equal.
     Line {
         code: "less",

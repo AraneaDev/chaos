@@ -20,7 +20,7 @@ mod testing;
 mod walk;
 
 use super::parse::{Arena, STACK_BYTES, before_opening_tag, parse, span_of};
-use crate::covered::{Harmful, Kind, Side, Test, Values};
+use crate::covered::{Harmful, Kind, Repeated, Side, Test, Values};
 use crate::find::{FindError, FindOptions, Found, LineStarts, line_starts, normalise, numbered};
 use crate::mutant::{Answer, FIRST_SIDE, LAST_SIDE, Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
@@ -41,12 +41,14 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, FindError> {
     let parsed = parse(&arena, source)?;
     let mut finder = Finder::new(source, parsed.comments, options);
     finder.own_functions = functions::own_functions(parsed.program.statements.nodes);
-    finder.harmful = finder.harmful_in(parsed.program);
+    let repeated;
+    (finder.harmful, repeated) = finder.harmful_in(parsed.program);
     finder.statements(parsed.program.statements.nodes);
     Ok(Found {
         mutants: numbered(finder.mutants),
         skipped: finder.skipped,
         tests: finder.tests,
+        repeated,
     })
 }
 

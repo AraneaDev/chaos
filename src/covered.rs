@@ -7,6 +7,7 @@
 
 use crate::find::Found;
 use crate::mutant::{Answer, Mutant, Mutator, Span};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
 /// A comparison, a row of `&&` or `||`, or something else of which only counts whether it is true.
@@ -96,6 +97,30 @@ impl Harmful {
         (self.0[first..].iter())
             .take_while(|it| it.start < range.end)
             .any(|it| it.end <= range.end)
+    }
+}
+
+/// The code that one call can run more than once: what is in a loop, and a function that is written
+/// in another one or given to a call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Repeated(Vec<Span>);
+
+impl Repeated {
+    pub fn new(mut found: Vec<Span>) -> Repeated {
+        found.sort_unstable_by_key(|range| (range.start, Reverse(range.end)));
+        // Of those in each other only the outer one is needed.
+        let mut end = 0;
+        found.retain(|range| {
+            let is_outer = range.end > end;
+            end = end.max(range.end);
+            is_outer
+        });
+        Repeated(found)
+    }
+
+    fn holds(&self, range: Span) -> bool {
+        let after = self.0.partition_point(|it| it.start <= range.start);
+        after > 0 && range.end <= self.0[after - 1].end
     }
 }
 
@@ -219,6 +244,11 @@ pub fn covered(found: &Found, can_cover: &dyn Fn(u32) -> bool) -> BTreeMap<u32, 
     };
     for test in 0..found.tests.len() {
         places.add_candidates(test, &mut covers.candidates);
+        if found.repeated.holds(found.tests[test].span) {
+            for turned in places.turned_around(test) {
+                covers.candidates.remove(&turned);
+            }
+        }
     }
     (found.mutants.iter())
         .filter_map(|m| Some((m.id, covers.of(m.id)?)))
@@ -341,6 +371,18 @@ impl<'a> Places<'a> {
             .map(|m| m.id)
     }
 
+    /// The changes that give the other answer where the code gives the one, and the one where it
+    /// gives the other. Asked twice, two of those can cancel out: of `a` and `b` one is an `a`, and
+    /// one is no `a`.
+    fn turned_around(&self, test: usize) -> impl Iterator<Item = u32> {
+        self.at(self.tests[test].span)
+            .filter(|m| match m.answer {
+                Some(answer) => matches!(answer, Answer::Not | Answer::SidesNot | Answer::Xor),
+                None => m.compared.is_some_and(|(from, to)| is_opposite(from, to)),
+            })
+            .map(|m| m.id)
+    }
+
     /// What covers a test that is turned around: any change of its answer.
     fn around_and_own(&self, test: usize) -> Vec<u32> {
         let own = [false, true].map(|value| self.always_safely(test, value));
@@ -436,6 +478,17 @@ impl<'a> Places<'a> {
             candidates.insert(id, covers);
         }
     }
+}
+
+/// Whether the one says that two values are equal and the other that they are not. `===` and `!=`
+/// only agree on two that are equal and of another type.
+fn is_opposite(from: &str, to: &str) -> bool {
+    let is_equal = |sign: &str| match sign {
+        "==" | "===" | "is" => Some(true),
+        "!=" | "!==" | "is not" => Some(false),
+        _ => None,
+    };
+    is_equal(from).is_some_and(|from| is_equal(to) == Some(!from))
 }
 
 /// The cases in which one more or one less than a whole number beside `operator` surely changes

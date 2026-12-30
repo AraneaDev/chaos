@@ -49,6 +49,9 @@ const METHODS: [&str; 15] = [
 struct Collector<'f, 'a> {
     finder: &'f Finder<'a>,
     found: Vec<Span>,
+    repeated: Vec<Span>,
+    /// How many functions are around this place.
+    functions: usize,
 }
 
 impl<'a> Visitor<'a> for Collector<'_, 'a> {
@@ -62,7 +65,39 @@ impl<'a> Visitor<'a> for Collector<'_, 'a> {
         if is_harmful {
             self.found.push(span_of(expr.range()));
         }
+        if matches!(
+            expr,
+            Expr::Lambda(_)
+                | Expr::ListComp(_)
+                | Expr::SetComp(_)
+                | Expr::DictComp(_)
+                | Expr::Generator(_)
+        ) {
+            self.repeated.push(span_of(expr.range()));
+        }
         visitor::walk_expr(self, expr);
+    }
+
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        let function = usize::from(matches!(stmt, Stmt::FunctionDef(_)));
+        match stmt {
+            Stmt::FunctionDef(_) if self.functions > 0 => {
+                self.repeated.push(span_of(stmt.range()));
+            }
+            Stmt::For(node) => {
+                self.repeated
+                    .extend(node.body.iter().map(|it| span_of(it.range())));
+            }
+            Stmt::While(node) => {
+                self.repeated.push(span_of(node.test.range()));
+                self.repeated
+                    .extend(node.body.iter().map(|it| span_of(it.range())));
+            }
+            _ => {}
+        }
+        self.functions += function;
+        visitor::walk_stmt(self, stmt);
+        self.functions -= function;
     }
 }
 
@@ -84,14 +119,20 @@ fn asks(node: &ast::ExprCompare) -> bool {
 
 impl<'a> Finder<'a> {
     /// The code that does more than give a value. Another operator, a key or a property is not
-    /// in it, though a class can give those an effect.
-    pub(super) fn harmful_in(&self, suite: &'a [Stmt]) -> Harmful {
+    /// in it, though a class can give those an effect. With it comes the code that one call can run
+    /// more than once.
+    pub(super) fn harmful_in(&self, suite: &'a [Stmt]) -> (Harmful, Repeated) {
         let mut collector = Collector {
             finder: self,
             found: Vec::new(),
+            repeated: Vec::new(),
+            functions: 0,
         };
         collector.visit_body(suite);
-        Harmful::new(collector.found)
+        (
+            Harmful::new(collector.found),
+            Repeated::new(collector.repeated),
+        )
     }
 
     fn is_harmless(&self, function: &Expr) -> bool {

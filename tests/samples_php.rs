@@ -364,6 +364,20 @@ final class Gaps
     public static function either($a, $b) { return $a || $b ? 'yes' : 'no'; }
     public static function last($a, $b) { return $a && $b === 'm' ? 'yes' : 'no'; }
     public static function none($a) { return $a === null; }
+    public static function twins($names, $name)
+    {
+        return count(array_filter($names, fn($each) => $each === $name));
+    }
+    public static function others($names, $name)
+    {
+        $count = 0;
+        foreach ($names as $each) {
+            if ($each !== $name) {
+                $count++;
+            }
+        }
+        return $count;
+    }
     public static function marked($store) { return $store->mark(1) ? 'yes' : 'no'; }
     public static function apart($first, $second)
     {
@@ -395,6 +409,8 @@ final class GapsTest extends TestCase
         self::assertSame([true, false], [Gaps::same('m'), Gaps::same('a')]);
         self::assertSame([true, false], [Gaps::alike('m'), Gaps::alike('z')]);
         self::assertSame(false, Gaps::named('a'));
+        $names = ['b', 'b', 'a', 'c'];
+        self::assertSame([2, 2], [Gaps::twins($names, 'b'), Gaps::others($names, 'b')]);
         self::assertSame([false, true], [Gaps::other('m'), Gaps::other('a')]);
         self::assertSame(false, Gaps::strange('m'));
         self::assertSame(['no', 'no', 'no'], [Gaps::both(false, false), Gaps::both(true, false), Gaps::both(false, true)]);
@@ -421,7 +437,18 @@ final class GapsTest extends TestCase
 }
 "#;
 
-const GAP_LINES: [Line; 17] = [
+const GAP_LINES: [Line; 19] = [
+    // Half of them match, so the count stays the same when the test is turned around.
+    Line {
+        code: "=> $each === $name",
+        survive: &["$each != $name", "$each !== $name", "$each == $name"],
+        covered: &[],
+    },
+    Line {
+        code: "if ($each !==",
+        survive: &["$each != $name", "$each === $name", "$each == $name"],
+        covered: &[],
+    },
     // Two that are equal.
     Line {
         code: "less(",

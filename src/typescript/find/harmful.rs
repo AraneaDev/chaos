@@ -48,13 +48,32 @@ const CALLS_BACK: [&str; 6] = ["every", "filter", "find", "findIndex", "map", "s
 /// The code that does more than give a value. A property is not in it, though reading one can raise
 /// or run a getter: a test that only expects that catches "always true" and "always false", and
 /// then what they cover is passed over.
-pub(super) fn harmful_in(program: &Program<'_>) -> Harmful {
-    let mut found = Collector(Vec::new());
+///
+/// The code that one call can run more than once is found on the way.
+pub(super) fn harmful_in(program: &Program<'_>) -> (Harmful, Repeated) {
+    let mut found = Collector::default();
     found.visit_program(program);
-    Harmful::new(found.0)
+    (Harmful::new(found.harmful), Repeated::new(found.repeated))
 }
 
-struct Collector(Vec<Span>);
+#[derive(Default)]
+struct Collector {
+    harmful: Vec<Span>,
+    repeated: Vec<Span>,
+    /// How many functions and arguments of a call are around this place.
+    around: usize,
+}
+
+impl Collector {
+    fn function(&mut self, span: Span, walk: impl FnOnce(&mut Self)) {
+        if self.around > 0 {
+            self.repeated.push(span);
+        }
+        self.around += 1;
+        walk(self);
+        self.around -= 1;
+    }
+}
 
 /// With `g` or `y` it remembers where it was.
 fn is_plain_regex(it: &Expression<'_>) -> bool {
@@ -89,55 +108,104 @@ fn is_harmless(it: &CallExpression<'_>) -> bool {
 impl<'a> Visit<'a> for Collector {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if !is_harmless(it) {
-            self.0.push(span_of(it.span));
+            self.harmful.push(span_of(it.span));
         }
-        walk::walk_call_expression(self, it);
+        self.visit_expression(&it.callee);
+        self.visit_arguments(&it.arguments);
+    }
+
+    fn visit_arguments(&mut self, it: &oxc_allocator::Vec<'a, Argument<'a>>) {
+        self.around += 1;
+        walk::walk_arguments(self, it);
+        self.around -= 1;
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        self.function(span_of(it.span), |this| {
+            walk::walk_function(this, it, flags)
+        });
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        self.function(span_of(it.span), |this| {
+            walk::walk_arrow_function_expression(this, it);
+        });
+    }
+
+    fn visit_while_statement(&mut self, it: &WhileStatement<'a>) {
+        self.repeated.push(span_of(it.span));
+        walk::walk_while_statement(self, it);
+    }
+
+    fn visit_do_while_statement(&mut self, it: &DoWhileStatement<'a>) {
+        self.repeated.push(span_of(it.span));
+        walk::walk_do_while_statement(self, it);
+    }
+
+    fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+        let mut span = span_of(it.span);
+        if let Some(init) = &it.init {
+            span.start = span_of(init.span()).end;
+        }
+        self.repeated.push(span);
+        walk::walk_for_statement(self, it);
+    }
+
+    fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+        self.repeated.push(span_of(it.body.span()));
+        walk::walk_for_in_statement(self, it);
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        self.repeated.push(span_of(it.body.span()));
+        walk::walk_for_of_statement(self, it);
     }
 
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        self.0.push(span_of(it.span));
-        walk::walk_new_expression(self, it);
+        self.harmful.push(span_of(it.span));
+        self.visit_expression(&it.callee);
+        self.visit_arguments(&it.arguments);
     }
 
     fn visit_tagged_template_expression(&mut self, it: &TaggedTemplateExpression<'a>) {
-        self.0.push(span_of(it.span));
+        self.harmful.push(span_of(it.span));
         walk::walk_tagged_template_expression(self, it);
     }
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
-        self.0.push(span_of(it.span));
+        self.harmful.push(span_of(it.span));
         walk::walk_import_expression(self, it);
     }
 
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-        self.0.push(span_of(it.span));
+        self.harmful.push(span_of(it.span));
         walk::walk_assignment_expression(self, it);
     }
 
     fn visit_update_expression(&mut self, it: &UpdateExpression<'a>) {
-        self.0.push(span_of(it.span));
+        self.harmful.push(span_of(it.span));
         walk::walk_update_expression(self, it);
     }
 
     fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
         if it.operator.is_delete() {
-            self.0.push(span_of(it.span));
+            self.harmful.push(span_of(it.span));
         }
         walk::walk_unary_expression(self, it);
     }
 
     fn visit_await_expression(&mut self, it: &AwaitExpression<'a>) {
-        self.0.push(span_of(it.span));
+        self.harmful.push(span_of(it.span));
         walk::walk_await_expression(self, it);
     }
 
     fn visit_yield_expression(&mut self, it: &YieldExpression<'a>) {
-        self.0.push(span_of(it.span));
+        self.harmful.push(span_of(it.span));
         walk::walk_yield_expression(self, it);
     }
 
     fn visit_class(&mut self, it: &Class<'a>) {
-        self.0.push(span_of(it.span));
+        self.harmful.push(span_of(it.span));
         walk::walk_class(self, it);
     }
 }

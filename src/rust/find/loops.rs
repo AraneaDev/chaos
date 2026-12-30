@@ -14,6 +14,7 @@ fn name_of_label(label: Option<&Label>) -> Option<String> {
 
 impl Finder<'_> {
     fn in_a_loop(&mut self, label: Option<&Label>, body: &Block) {
+        self.repeated.push(span_of(body));
         self.around.push(Around {
             label: name_of_label(label),
             is_loop: true,
@@ -25,6 +26,7 @@ impl Finder<'_> {
     }
 
     pub(super) fn r#while(&mut self, it: &Expr, node: &ExprWhile) {
+        self.repeated.push(span_of(&*node.cond));
         self.tested(&node.cond, true, Some(span_of(it)));
         self.in_a_loop(node.label.as_ref(), &node.body);
     }

@@ -1002,3 +1002,113 @@ fn a_pattern_in_rust_covers_nothing() {
     let src = "match a { 1 | 2 if b => c(), Some(1..=3) => d(), _ => e() }";
     assert_eq!(in_rust(src), ["!b | false"]);
 }
+
+/// What each language leaves out of this code, as the text of the change.
+fn left_out(language: &str, src: &str) -> Vec<String> {
+    let options = FindOptions::default();
+    let found = match language {
+        "py" => python::find::find_mutants(src, &options).unwrap(),
+        "ts" => typescript::find::find_mutants(src, Path::new("a.ts"), &options).unwrap(),
+        "php" => php::find::find_mutants(src, Path::new("a.php"), &options).unwrap(),
+        _ => rust::find::find_mutants(src, &options).unwrap(),
+    };
+    let covered = covered(&found, &|_| true);
+    let gone = found.mutants.iter().filter(|m| covered.contains_key(&m.id));
+    gone.map(|m| m.replacement.clone()).collect()
+}
+
+/// Of two values one can match, and one still does when the test is turned around.
+#[test]
+fn what_is_asked_more_than_once_is_also_turned_around() {
+    let turned = ["!=", "is not", "not ", "!"];
+    let has_turned = |language: &str, src: &str| {
+        let gone = left_out(language, src);
+        gone.iter()
+            .any(|text| turned.iter().any(|sign| text.contains(sign)))
+    };
+    for (language, once, more) in [
+        (
+            "py",
+            &[
+                "def f(a, n):\n    if a == n: g()\n",
+                "def f(a, n):\n    if a and n: g()\n",
+                "def f(a, n):\n    for b in a:\n        g(b)\n    else:\n        if a is n: g()\n",
+            ][..],
+            &[
+                "def f(a, n):\n    for b in a:\n        if b == n: g()\n",
+                "def f(a, n):\n    while a:\n        if a and n: g()\n",
+                "def f(a, n):\n    while a is n: g()\n",
+                "def f(a, n):\n    return [b for b in a if b == n]\n",
+                "def f(a, n):\n    return {b: b for b in a if b == n}\n",
+                "def f(a, n):\n    return sum(1 for b in a if b == n)\n",
+                "def f(a, n):\n    return sorted(a, key=lambda b: 1 if b == n else 2)\n",
+                "def f(a, n):\n    def g(b):\n        if b == n: return 1\n    return map(g, a)\n",
+            ][..],
+        ),
+        (
+            "ts",
+            &[
+                "function f(a, n) { if (a === n) g(); }",
+                "const f = (a, n) => { if (a === n) g(); };",
+                "class A { f(a, n) { if (a && n) g(); } }",
+                "for (let i = a === n ? 1 : 2; ; ) { g(); }",
+            ],
+            &[
+                "for (const b of a) { if (b === n) g(); }",
+                "for (const b in a) { if (b && n) g(); }",
+                "for (let i = 0; i === n; i++) { g(); }",
+                "while (a) { if (a == n) g(); }",
+                "do { g(); } while (a === n);",
+                "a.filter((b) => b === n);",
+                "a.map(function (b) { if (b && n) g(); });",
+                "function f(a, n) { const g = (b) => { if (b === n) h(); }; a.forEach(g); }",
+                "new A((b) => { if (b === n) g(); });",
+            ],
+        ),
+        (
+            "php",
+            &[
+                "<?php function f($a, $n) { if ($a === $n) g(); }",
+                "<?php foreach ($a === $n ? [1] : [2] as $b) { g(); }",
+            ],
+            &[
+                "<?php foreach ($a as $b) { if ($b === $n) g(); }",
+                "<?php for ($i = 0; $i == $n; $i++) { g(); }",
+                "<?php while ($a) { if ($a && $n) g(); }",
+                "<?php do { g(); } while ($a === $n);",
+                "<?php array_filter($a, fn($b) => $b === $n);",
+                "<?php array_filter($a, function ($b) use ($n) { return $b === $n; });",
+            ],
+        ),
+        (
+            "rs",
+            &[
+                "fn f() { if a == n { g(); } }",
+                "fn f() { if a && n { g(); } }",
+                "fn f() { for b in g(a == n) { h(); } }",
+            ],
+            &[
+                "fn f() { for b in a { if b == n { g(); } } }",
+                "fn f() { for b in a { match b { b if b == 6 => g(), _ => h() } } }",
+                "fn f() { while a == n { g(); } }",
+                "fn f() { loop { if a && n { g(); } } }",
+                "fn f() { a.iter().filter(|b| **b == n).count(); }",
+                "fn f() { a.iter().filter(|b| b.is_some() && !b.is_empty()).count(); }",
+            ],
+        ),
+    ] {
+        for src in once {
+            assert!(has_turned(language, src), "{src}");
+        }
+        for src in more {
+            assert!(
+                !has_turned(language, src),
+                "{src}: {:?}",
+                left_out(language, src)
+            );
+        }
+    }
+    // The rest is covered there too.
+    let gone = left_out("rs", "fn f() { for b in a { if b < 5 { g(); } } }");
+    assert_eq!(gone, ["true", "(b) == (5)", "(b) > (5)", "(b) >= (5)", "6"]);
+}

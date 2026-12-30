@@ -38,7 +38,7 @@ mod testing;
 mod values;
 
 use super::parse::{STACK_BYTES, Token, TokenKind, place_of, read, span_of, tokens_of};
-use crate::covered::Test;
+use crate::covered::{Repeated, Test};
 use crate::find::{FindError, FindOptions, Found, LineStarts, line_starts, normalise, numbered};
 use crate::mutant::{Answer, Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
@@ -73,6 +73,7 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, FindError> {
         mutants: numbered(finder.mutants),
         skipped: finder.skipped,
         tests: finder.tests,
+        repeated: Repeated::new(finder.repeated),
     })
 }
 
@@ -149,6 +150,8 @@ struct Finder<'t> {
     /// As in `Mutant`, for the next one.
     answer: Option<Answer>,
     tests: Vec<Test>,
+    /// The code that one call can run more than once.
+    repeated: Vec<Span>,
     mutants: Vec<Mutant>,
     skipped: Vec<Skipped>,
 }
@@ -178,6 +181,7 @@ impl<'t> Finder<'t> {
             compared: None,
             answer: None,
             tests: Vec::new(),
+            repeated: Vec::new(),
             mutants: Vec::new(),
             skipped: Vec::new(),
         }

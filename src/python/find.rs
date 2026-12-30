@@ -9,7 +9,7 @@ mod noted;
 use super::brackets::put_in_brackets;
 pub use super::parse::NoStack;
 use super::parse::STACK_BYTES;
-use crate::covered::{Harmful, Test};
+use crate::covered::{Harmful, Repeated, Test};
 pub use crate::find::{FindError, FindOptions, Found, SyntaxFailure};
 use crate::find::{LineStarts, line_starts, normalise, numbered};
 use crate::mutant::{Answer, Mutant, Mutator, Place, RAISES, Skipped, Span};
@@ -60,7 +60,7 @@ fn find_in(
     })?;
     let mut finder = Finder::new(source, parsed.tokens(), options);
     finder.bound = Bindings::of(parsed.suite());
-    finder.harmful = finder.harmful_in(parsed.suite());
+    (finder.harmful, finder.repeated) = finder.harmful_in(parsed.suite());
     finder.visit_body(parsed.suite());
     let mut found = finder.finish();
     let (suite, tokens) = (parsed.suite(), parsed.tokens());
@@ -313,6 +313,7 @@ struct Finder<'a> {
     /// As in `Mutant`, for the next one.
     answer: Option<Answer>,
     harmful: Harmful,
+    repeated: Repeated,
     tests: Vec<Test>,
     mutants: Vec<Mutant>,
     skipped: Vec<Skipped>,
@@ -343,6 +344,7 @@ impl<'a> Finder<'a> {
             compared: None,
             answer: None,
             harmful: Harmful::default(),
+            repeated: Repeated::default(),
             tests: Vec::new(),
             mutants: Vec::new(),
             skipped: Vec::new(),
@@ -356,6 +358,7 @@ impl<'a> Finder<'a> {
             mutants: numbered(self.mutants),
             skipped: self.skipped,
             tests: self.tests,
+            repeated: self.repeated,
         }
     }
 
