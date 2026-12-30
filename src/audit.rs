@@ -367,11 +367,11 @@ fn covered_in(
     language: Language,
     found: &Found,
     split: &Split,
-) -> BTreeMap<u32, u32> {
+) -> Result<BTreeMap<u32, u32>, AuditError> {
     let mut never: HashSet<u32> = split.ignored.iter().map(|(m, _)| m.id).collect();
     let mut all = covered(found, &|id| !never.contains(&id));
     if all.is_empty() {
-        return all;
+        return Ok(all);
     }
     // With fewer switches in the file none is left out that was not left out with all of them.
     let left_out = match language {
@@ -379,8 +379,9 @@ fn covered_in(
         Language::Php => {
             php::instrument::instrument(source, found, "list", Path::new("/")).left_out
         }
-        // Their finders say nothing about tests.
-        Language::Python | Language::Rust => Vec::new(),
+        Language::Python => instrument(source, &found.mutants, "list", Path::new("/"))?.left_out,
+        // Its finder says nothing about tests.
+        Language::Rust => Vec::new(),
     };
     let left_out: HashSet<u32> = left_out.iter().map(|l| l.id).collect();
     if all.values().any(|by| left_out.contains(by)) {
@@ -391,7 +392,7 @@ fn covered_in(
     // for.
     let chosen: HashSet<u32> = split.chosen.iter().map(|m| m.id).collect();
     all.retain(|id, by| !chosen.contains(id) || chosen.contains(by));
-    all
+    Ok(all)
 }
 
 /// Reads the file and finds its mutants, the one way both an audit and a list do it. For
@@ -425,7 +426,7 @@ fn read_and_find(
     // Who asks for changes by their keys wants to know about those and no other.
     let covers = match subset.only {
         Some(_) => BTreeMap::new(),
-        None => covered_in(&source, file, language, &found, &split),
+        None => covered_in(&source, file, language, &found, &split)?,
     };
     let Split { chosen, ignored } = split;
     let (chosen, covered): (Vec<_>, Vec<_>) = (chosen.into_iter())
@@ -1204,7 +1205,7 @@ impl Steps<'_> {
         let deadline = self.deadline;
         let instrumented = blocking({
             let (python, source) = (self.project.python.clone(), self.read.source.clone());
-            let (mutants, token) = (self.read.found.mutants.clone(), self.token.to_string());
+            let (mutants, token) = (self.read.switched().mutants, self.token.to_string());
             let runtime = self.sandbox.runtime_dir().to_path_buf();
             move || {
                 let compiler = Compiler::start(&python, deadline);
@@ -1417,7 +1418,7 @@ mod tests {
                 let read = read.unwrap();
                 let source = match language {
                     Language::Python => {
-                        let mutants = &read.found.mutants;
+                        let mutants = &read.switched().mutants;
                         let folder = Path::new("/");
                         instrument(&read.source, mutants, "t", folder)
                             .unwrap()

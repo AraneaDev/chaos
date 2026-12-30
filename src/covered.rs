@@ -8,7 +8,7 @@
 //! A finder that says nothing about its tests gets no covered changes.
 
 use crate::find::Found;
-use crate::mutant::{Answer, Mutant, Span};
+use crate::mutant::{Answer, Mutant, Mutator, Span};
 use std::collections::{BTreeMap, HashMap};
 
 /// A comparison, a row of `&&` or `||`, or something else of which only counts whether it is true.
@@ -61,10 +61,44 @@ pub enum Values {
     JavaScript,
     /// One of them is a number, a text or a boolean as it is written, so never `undefined`.
     JavaScriptLiteral,
+    /// Any two objects. A class can have `<` and no `<=`, or an order and no `==`.
+    Python,
+    /// One of them is `None`, `True`, `False` or `...`, which are equal to themselves.
+    PythonConstant,
+    /// One of them is a number or a text as it is written, or what `len` gives. What has an order
+    /// with those has all of it.
+    PythonLiteral,
+}
+
+impl Values {
+    fn is_python(self) -> bool {
+        matches!(
+            self,
+            Values::Python | Values::PythonConstant | Values::PythonLiteral
+        )
+    }
+}
+
+/// The code in a file that does more than give a value: leaving it out can be noticed.
+#[derive(Default)]
+pub struct Harmful(Vec<Span>);
+
+impl Harmful {
+    pub fn new(mut found: Vec<Span>) -> Harmful {
+        found.sort_unstable_by_key(|range| range.start);
+        Harmful(found)
+    }
+
+    pub fn is_in(&self, range: Span) -> bool {
+        let first = self.0.partition_point(|it| it.start < range.start);
+        (self.0[first..].iter())
+            .take_while(|it| it.start < range.end)
+            .any(|it| it.end <= range.end)
+    }
 }
 
 /// The cases that two values can be in, one bit each.
-type Cases = u8;
+type Cases = u16;
 const BELOW: Cases = 1;
 const SAME: Cases = 1 << 1;
 const ABOVE: Cases = 1 << 2;
@@ -78,6 +112,9 @@ const LEVEL: Cases = 1 << 5;
 const SAME_APART: Cases = 1 << 6;
 /// Equal and of another type, but without an order: `null` and `undefined`.
 const EQUAL_APART: Cases = 1 << 7;
+/// One object that is not equal to itself: `nan is nan`, in Python.
+const SAME_UNEQUAL: Cases = 1 << 8;
+const ANY: Cases = (1 << 9) - 1;
 
 impl Values {
     fn cases(self) -> Cases {
@@ -85,8 +122,11 @@ impl Values {
             Values::Php | Values::PhpNumber | Values::PhpLiteral => {
                 BELOW | SAME | ABOVE | EQUAL | APART
             }
-            Values::JavaScript => Cases::MAX,
-            Values::JavaScriptLiteral => !(SAME_APART | EQUAL_APART),
+            Values::Python => ANY,
+            Values::JavaScript | Values::PythonConstant => ANY & !SAME_UNEQUAL,
+            Values::JavaScriptLiteral | Values::PythonLiteral => {
+                ANY & !(SAME_APART | EQUAL_APART | SAME_UNEQUAL)
+            }
         }
     }
 }
@@ -104,6 +144,8 @@ fn holds(operator: &str) -> Option<Cases> {
         "!=" => !equal,
         "===" => same,
         "!==" => !same,
+        "is" => same | SAME_UNEQUAL,
+        "is not" => !(same | SAME_UNEQUAL),
         _ => return None,
     })
 }
@@ -113,7 +155,10 @@ fn holds(operator: &str) -> Option<Cases> {
 fn only_drops_the_type(from: &str, to: &str) -> bool {
     matches!(
         (from, to),
-        ("===", "==") | ("==", "===") | ("!==", "!=") | ("!=", "!==")
+        ("===" | "is", "==")
+            | ("==", "===" | "is")
+            | ("!==" | "is not", "!=")
+            | ("!=", "!==" | "is not")
     )
 }
 
@@ -121,20 +166,36 @@ fn only_drops_the_type(from: &str, to: &str) -> bool {
 /// does not look at the answer, so then `to` covers nothing.
 ///
 /// `===` never raises. In JavaScript `==` does for an object without a prototype, and an order for
-/// a symbol as well. In PHP two objects that hold each other end the program, with both.
+/// a symbol as well. In PHP two objects that hold each other end the program, with both. In Python
+/// nearly each operator is a method of its own, so only a constant is sure to work.
 /// No other change has to be asked this. A constant works out less than the code does. And where a
 /// side with another answer has the next one worked out, what it covers does that too.
 fn can_raise_more(from: &str, to: &str, values: Values) -> bool {
     let step = |operator: &str| match operator {
-        "===" | "!==" => 0,
+        "===" | "!==" | "is" | "is not" => 0,
         "==" | "!=" => 1,
         _ => 2,
     };
     match values {
         Values::PhpLiteral => false,
         Values::PhpNumber => step(from) == 0 && step(to) > 0,
-        Values::Php | Values::JavaScript | Values::JavaScriptLiteral => step(to) > step(from),
+        Values::Python | Values::PythonConstant => true,
+        Values::Php | Values::JavaScript | Values::JavaScriptLiteral | Values::PythonLiteral => {
+            step(to) > step(from)
+        }
     }
+}
+
+/// The cases in which `to` gives another answer than `from`, which says yes in `says`.
+fn differs(from: &str, to: &str, says: Cases, values: Values) -> Option<Cases> {
+    let is_order = |operator: &str| matches!(operator, "<" | "<=" | ">" | ">=");
+    // Python raises where another language says that there is no order.
+    let raises = if values.is_python() && is_order(to) && !is_order(from) {
+        SAME_APART | EQUAL_APART
+    } else {
+        0
+    };
+    Some(holds(to)? ^ says | raises)
 }
 
 /// The covered changes of `found`, each with the one that covers it. That one is on the same line,
@@ -332,12 +393,15 @@ impl<'a> Places<'a> {
             let (cases, can_cover) = match (m.answer, m.compared) {
                 (Some(Answer::Always(value)), _) => (always(value), is_harmless),
                 (Some(Answer::Not), _) => (Cases::MAX, false),
-                (None, Some((from, to))) if from == operator => match holds(to) {
-                    Some(cases) if !only_drops_the_type(from, to) => {
-                        (cases ^ says, !can_raise_more(from, to, values))
+                // `a is -b` to `a is not b` is about another value.
+                (None, Some((from, to))) if from == operator && m.mutator != Mutator::Sign => {
+                    match differs(from, to, says, values) {
+                        Some(cases) if !only_drops_the_type(from, to) => {
+                            (cases, !can_raise_more(from, to, values))
+                        }
+                        _ => continue,
                     }
-                    _ => continue,
-                },
+                }
                 _ => continue,
             };
             let cases = cases & values.cases();
@@ -350,7 +414,9 @@ impl<'a> Places<'a> {
         covers.extend(around.map(|(value, id)| (always(value) & values.cases(), id)));
         for (span, is_left) in numbers.into_iter().zip([true, false]) {
             for m in span.into_iter().flat_map(|span| self.at(span)) {
-                let step = m.answer.and_then(|step| beside(operator, is_left, step));
+                let step = m
+                    .answer
+                    .and_then(|step| beside(operator, values, is_left, step));
                 all.extend(step.map(|cases| (cases & values.cases(), m.id)));
             }
         }
@@ -368,7 +434,7 @@ impl<'a> Places<'a> {
 
 /// The cases in which one more or one less than a whole number beside `operator` surely changes
 /// the answer. It does so for the next number too, which no other change here is about.
-fn beside(operator: &str, is_left: bool, step: Answer) -> Option<Cases> {
+fn beside(operator: &str, values: Values, is_left: bool, step: Answer) -> Option<Cases> {
     let less = match step {
         Answer::OneMore => false,
         Answer::OneLess => true,
@@ -376,6 +442,7 @@ fn beside(operator: &str, is_left: bool, step: Answer) -> Option<Cases> {
     };
     match operator {
         "===" | "!==" => Some(SAME),
+        "==" | "!=" if values.is_python() => Some(SAME | EQUAL),
         "<" | ">=" if less == is_left => Some(SAME | EQUAL | LEVEL),
         ">" | "<=" if less != is_left => Some(SAME | EQUAL | LEVEL),
         _ => None,

@@ -4,12 +4,15 @@
 //! before those of its children. A stable sort by start offset then gives the order
 //! "by start position, outer before inner", and ids follow that order.
 
+mod noted;
+
 use super::brackets::put_in_brackets;
 pub use super::parse::NoStack;
 use super::parse::STACK_BYTES;
+use crate::covered::{Harmful, Test};
 pub use crate::find::{FindError, FindOptions, Found, SyntaxFailure};
 use crate::find::{LineStarts, line_starts, normalise, numbered};
-use crate::mutant::{Mutant, Mutator, Place, RAISES, Skipped, Span};
+use crate::mutant::{Answer, Mutant, Mutator, Place, RAISES, Skipped, Span};
 use crate::stack::on_stack;
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
@@ -57,6 +60,7 @@ fn find_in(
     })?;
     let mut finder = Finder::new(source, parsed.tokens(), options);
     finder.bound = Bindings::of(parsed.suite());
+    finder.harmful = finder.harmful_in(parsed.suite());
     finder.visit_body(parsed.suite());
     let mut found = finder.finish();
     let (suite, tokens) = (parsed.suite(), parsed.tokens());
@@ -306,6 +310,10 @@ struct Finder<'a> {
     default_value: bool,
     /// As in `Mutant`, for the comparison at hand.
     compared: Option<(&'static str, &'static str)>,
+    /// As in `Mutant`, for the next one.
+    answer: Option<Answer>,
+    harmful: Harmful,
+    tests: Vec<Test>,
     mutants: Vec<Mutant>,
     skipped: Vec<Skipped>,
     /// Numbers whose truth alone counts, with the changes that matter: see `truth_only`.
@@ -333,6 +341,9 @@ impl<'a> Finder<'a> {
             in_finally: false,
             default_value: false,
             compared: None,
+            answer: None,
+            harmful: Harmful::default(),
+            tests: Vec::new(),
             mutants: Vec::new(),
             skipped: Vec::new(),
             truth_only: HashMap::new(),
@@ -344,7 +355,7 @@ impl<'a> Finder<'a> {
         Found {
             mutants: numbered(self.mutants),
             skipped: self.skipped,
-            tests: Vec::new(),
+            tests: self.tests,
         }
     }
 
@@ -424,6 +435,12 @@ impl<'a> Finder<'a> {
         self.emit_full(mutator, range, original, replacement, Place::Expression);
     }
 
+    /// As `emit`, for a change that does this to a test.
+    fn emit_as(&mut self, answer: Answer, mutator: Mutator, range: TextRange, text: &str) {
+        self.answer = Some(answer);
+        self.emit(mutator, range, text.to_string());
+    }
+
     /// Emits a mutant that is written into the file in another way than it is shown.
     fn emit_written(
         &mut self,
@@ -447,6 +464,7 @@ impl<'a> Finder<'a> {
         replacement: String,
         place: Place,
     ) {
+        let answer = self.answer.take();
         let start = range.start().to_usize();
         let line = self.lines.line_of(start);
         if !self.wanted(mutator) {
@@ -482,7 +500,7 @@ impl<'a> Finder<'a> {
             place,
             default_value: self.default_value,
             compared: self.compared,
-            answer: None,
+            answer,
             written: None,
         });
     }
@@ -581,10 +599,12 @@ impl<'a> Finder<'a> {
             always_false: on,
         };
         self.truth_only(test, made);
+        self.note_tests(test, None);
+        let (range, condition) = (test.range(), Mutator::Condition);
         if !only_false {
-            self.emit(Mutator::Condition, test.range(), "True".to_string());
+            self.emit_as(Answer::Always(true), condition, range, "True");
         }
-        self.emit(Mutator::Condition, test.range(), "False".to_string());
+        self.emit_as(Answer::Always(false), condition, range, "False");
         // Nothing else makes a `while None` or a `while None or a` always run.
         let first = self.first_operand(test);
         let never_runs = only_false && is_constant(first) && !first.is_number_literal_expr();
@@ -609,6 +629,7 @@ impl<'a> Finder<'a> {
             } else {
                 format!("not {text}")
             };
+            self.answer = self.answer_with_not(test);
             self.emit(Mutator::Condition, test.range(), negated);
         }
     }
@@ -929,6 +950,8 @@ impl<'a> Finder<'a> {
         found.sort_by_key(|(mutator, ..)| *mutator);
         for (mutator, compared, replacement, written) in found {
             self.compared = Some(compared);
+            let turns = matches!(compared, ("in", _) | ("not in", _)) && node.ops.len() == 1;
+            self.answer = turns.then_some(Answer::Not);
             self.emit_written(mutator, expr.range(), replacement, written);
             self.compared = None;
         }
@@ -1083,10 +1106,20 @@ impl<'a> Finder<'a> {
             }
         };
         if steps.up {
-            self.emit(Mutator::Number, range, format!("{number} + 1"));
+            self.emit_as(
+                Answer::OneMore,
+                Mutator::Number,
+                range,
+                &format!("{number} + 1"),
+            );
         }
         if steps.down {
-            self.emit(Mutator::Number, range, format!("{number} - 1"));
+            self.emit_as(
+                Answer::OneLess,
+                Mutator::Number,
+                range,
+                &format!("{number} - 1"),
+            );
         }
     }
 
@@ -1246,7 +1279,7 @@ impl<'a> Finder<'a> {
                 if node.op == UnaryOp::Not {
                     self.truth_only(&node.operand, Constants::default());
                     let replacement = self.splice(node.operand.range(), &[]);
-                    self.emit(Mutator::Logic, expr.range(), replacement);
+                    self.emit_as(Answer::Not, Mutator::Logic, expr.range(), &replacement);
                 }
                 if node.op == UnaryOp::Not {
                     visitor::walk_expr(self, expr);

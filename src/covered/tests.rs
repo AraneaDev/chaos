@@ -550,13 +550,251 @@ fn a_change_comes_back_when_nothing_else_covers_it() {
     assert_eq!(last, [] as [&str; 0]);
 }
 
+/// The covered changes of `src` as `change | cover`, by their texts, in the order of the letters.
+fn in_python(src: &str) -> Vec<String> {
+    let found = python::find::find_mutants(src, &FindOptions::default())
+        .unwrap_or_else(|error| panic!("{error}: {src}"));
+    let text = |id: u32| {
+        let m = found.mutants.iter().find(|m| m.id == id).unwrap();
+        m.replacement.clone()
+    };
+    let covered = covered(&found, &|_| true);
+    let mut pairs: Vec<String> = (covered.iter())
+        .map(|(id, by)| format!("{} | {}", text(*id), text(*by)))
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+fn python_covers(test: &str, expected: &[(&str, &str)]) {
+    let mut expected: Vec<String> = (expected.iter())
+        .map(|(change, by)| format!("{change} | {by}"))
+        .collect();
+    expected.sort();
+    assert_eq!(
+        in_python(&format!("if {test}:\n    f()\n")),
+        expected,
+        "{test}"
+    );
+}
+
+/// A class with only `__lt__` can be sorted, and raises on `<=`. One without `__eq__` says that two
+/// that are as large are not equal. So between two names only the constants cover.
 #[test]
-fn python_and_rust_keep_all_changes() {
-    let options = FindOptions::default();
-    let src = "def f(a, b):\n    if a < b and a:\n        return 1\n";
-    let found = python::find::find_mutants(src, &options).unwrap();
-    assert!(!found.mutants.is_empty() && covered(&found, &|_| true).is_empty());
+fn two_names_in_python() {
+    let to_false = |changes: &[&'static str]| -> Vec<(&str, &str)> {
+        changes.iter().map(|change| (*change, "False")).collect()
+    };
+    let less = ["a == b", "a > b", "a >= b", "a is b", "not a < b"];
+    python_covers("a < b", &to_false(&less));
+    python_covers("a <= b", &to_false(&["a > b", "not a <= b"]));
+    python_covers(
+        "a == b",
+        &to_false(&["a != b", "a < b", "a > b", "not a == b"]),
+    );
+    python_covers(
+        "a != b",
+        &[
+            ("a == b", "True"),
+            ("a <= b", "True"),
+            ("a >= b", "True"),
+            ("not a != b", "True"),
+        ],
+    );
+    // `nan is nan` and `nan != nan`: `!=` can live where "always false" does not.
+    python_covers("a is b", &to_false(&["a is not b", "a < b", "a > b"]));
+    python_covers("a is not b", &[("a is b", "True")]);
+}
+
+#[test]
+fn a_written_number_or_text_in_python() {
+    python_covers(
+        "a < 5",
+        &[
+            ("True", "a <= 5"),
+            ("a == 5", "False"),
+            ("a > 5", "False"),
+            ("a >= 5", "False"),
+            ("not a < 5", "False"),
+            ("5 + 1", "a <= 5"),
+        ],
+    );
+    python_covers(
+        "a <= 5",
+        &[
+            ("False", "a == 5"),
+            ("a != 5", "True"),
+            ("a > 5", "a == 5"),
+            ("not a <= 5", "True"),
+            ("5 - 1", "a < 5"),
+        ],
+    );
+    // An order raises where `a` is None and `==` does not, so `<=` never covers "always true".
+    python_covers(
+        "a == 5",
+        &[
+            ("a != 5", "False"),
+            ("a < 5", "False"),
+            ("a > 5", "False"),
+            ("not a == 5", "False"),
+            ("5 + 1", "False"),
+            ("5 - 1", "False"),
+        ],
+    );
+    python_covers(
+        "a != 5",
+        &[
+            ("a == 5", "True"),
+            ("a <= 5", "True"),
+            ("a >= 5", "True"),
+            ("not a != 5", "True"),
+            ("5 + 1", "True"),
+            ("5 - 1", "True"),
+        ],
+    );
+    // `len` gives a number too, unless it is one of the file itself.
+    let has = |src: &str| in_python(src).contains(&"True | len(a) >= b".to_string());
+    assert!(has("if len(a) > b:\n    f()\n"));
+    assert!(!has("from x import len\nif len(a) > b:\n    f()\n"));
+    let covered = in_python("if a > 'x':\n    f()\n");
+    assert!(covered.contains(&"True | a >= 'x'".into()), "{covered:?}");
+}
+
+/// Beside `None` an order always raises, so it covers nothing and nothing covers it.
+#[test]
+fn none_in_python() {
+    let of = python_covers;
+    of(
+        "a is None",
+        &[("a is not None", "False"), ("a != None", "False")],
+    );
+    of(
+        "a is not None",
+        &[("a is None", "True"), ("a == None", "True")],
+    );
+    let all = ["a != None", "a is not None", "not a == None"];
+    of("a == None", &all.map(|change| (change, "True")));
+    of("a < None", &[]);
+    of("None >= a", &[]);
+}
+
+#[test]
+fn other_tests_in_python() {
+    python_covers("a", &[("not a", "False")]);
+    python_covers("not a", &[("a", "False")]);
+    python_covers("a in b", &[("a not in b", "False")]);
+    python_covers("a not in b", &[("a in b", "False")]);
+    // In a chain each operator keeps all its forms.
+    python_covers("a < b < c", &[("not a < b < c", "False")]);
+    python_covers("a in b in c", &[("not a in b in c", "False")]);
+}
+
+#[test]
+fn rows_in_python() {
+    python_covers("a and b", &[("not a and b", "False")]);
+    python_covers("a or b", &[("not a or b", "True")]);
+    python_covers("a and b and c", &[("not a and b and c", "False")]);
+    // This `not` only goes with `a`, which is one of two sides that decide the first half.
+    python_covers("a and b or c", &[]);
+    python_covers("(a or b) and c", &[("not (a or b) and c", "False")]);
+    python_covers("(a and b)", &[("not (a and b)", "False")]);
+    python_covers(
+        "a and not b and c in d",
+        &[
+            ("not a and not b and c in d", "False"),
+            ("b", "False"),
+            ("c not in d", "False"),
+        ],
+    );
+    python_covers(
+        "a or b < 5",
+        &[
+            ("not a or b < 5", "True"),
+            ("5 + 1", "b <= 5"),
+            ("b >= 5", "b > 5"),
+        ],
+    );
+}
+
+/// A comparison outside a test can give any object, such as a query or a table of answers.
+#[test]
+fn a_comparison_that_is_a_value_in_python_keeps_its_forms() {
+    for src in [
+        "x = a < 5\n",
+        "def f(a):\n    return a == 5\n",
+        "q.filter(a.b == 5, a.c != None)\n",
+        "x = [a < 5 for a in b]\n",
+        "x = a and b\n",
+        "x = not a\n",
+        "x = f(a < 5) if b() else c\n",
+    ] {
+        assert_eq!(in_python(src), [""; 0], "{src}");
+    }
+    for src in [
+        "while a < 5:\n    f()\n",
+        "assert a < 5\n",
+        "x = [a for a in b if a < 5]\n",
+        "x = b if a < 5 else c\n",
+        "if d():\n    f()\nelif a < 5:\n    g()\n",
+    ] {
+        let covered = in_python(src);
+        assert!(
+            covered.contains(&"a > 5 | False".into()),
+            "{src} {covered:?}"
+        );
+    }
+    // The value of the call is tested, not the comparison in it.
+    assert_eq!(
+        in_python("if len(a < 5):\n    f()\n"),
+        ["not len(a < 5) | False"]
+    );
+}
+
+#[test]
+fn a_call_with_an_effect_in_python_keeps_what_calls_it() {
+    for test in [
+        "repo.mark(a)",
+        "not repo.mark(a)",
+        "a and repo.mark(b)",
+        "repo.mark(a) or b",
+        "a and (b := c)",
+        "a and Item(b)",
+        "cache.get(a)",
+        "a in b.keys()",
+        "path.exists()",
+        "sum(a)",
+    ] {
+        python_covers(test, &[]);
+    }
+    let mine = "def len(a):\n    return g(a)\nif len(a):\n    f()\n";
+    assert_eq!(in_python(mine), [""; 0]);
+    assert_eq!(
+        in_python("async def f(a):\n    if await a:\n        g()\n"),
+        [""; 0]
+    );
+    assert_eq!(
+        in_python("def f(a):\n    if (yield a):\n        g()\n"),
+        [""; 0]
+    );
+    for test in ["len(a)", "isinstance(a, B)", "a.startswith('b')"] {
+        let covered = in_python(&format!("if {test}:\n    f()\n"));
+        assert_eq!(covered[0], format!("not {test} | False"));
+    }
+    // What still works it out covers the rest.
+    python_covers(
+        "g(a) < 5",
+        &[
+            ("True", "g(a) <= 5"),
+            ("g(a) >= 5", "g(a) > 5"),
+            ("not g(a) < 5", "g(a) > 5"),
+            ("5 + 1", "g(a) <= 5"),
+        ],
+    );
+}
+
+#[test]
+fn rust_keeps_all_changes() {
     let src = "fn f(a: i32, b: i32) -> bool { a < b && a == 5 }";
-    let found = rust::find::find_mutants(src, &options).unwrap();
+    let found = rust::find::find_mutants(src, &FindOptions::default()).unwrap();
     assert!(!found.mutants.is_empty() && covered(&found, &|_| true).is_empty());
 }

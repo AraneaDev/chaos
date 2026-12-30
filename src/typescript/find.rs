@@ -17,7 +17,7 @@ mod regexes;
 mod testing;
 
 use super::parse::{STACK_BYTES, parse};
-use crate::covered::{Kind, Side, Test, Values};
+use crate::covered::{Harmful, Kind, Side, Test, Values};
 use crate::find::{
     FindError, FindOptions, Found, LineStarts, SyntaxFailure, line_starts, normalise, numbered,
 };
@@ -26,7 +26,7 @@ use crate::stack::on_stack;
 use blocks::{Around, gives_values};
 use calls::dot_after;
 use conditions::{Role, Steps, is_signed_number};
-use harmful::Harmful;
+use harmful::harmful_in;
 use literals::{is_named, is_string, looks_up_name};
 use operators::side_role;
 use oxc_allocator::Allocator;
@@ -47,7 +47,7 @@ fn find_in(source: &str, path: &Path, options: &FindOptions) -> Result<Found, Sy
     let allocator = Allocator::default();
     let program = parse(&allocator, source, path)?;
     let mut finder = Finder::new(source, &program, options);
-    finder.harmful = Harmful::of(&program);
+    finder.harmful = harmful_in(&program);
     finder.visit_program(&program);
     Ok(Found {
         mutants: numbered(finder.mutants),

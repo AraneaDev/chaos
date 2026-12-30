@@ -9,6 +9,9 @@
 
 mod common;
 
+use chaos::find::FindOptions;
+use chaos::python::find::find_mutants;
+use common::covered::{Line, check_all, check_program};
 use common::expected::Rows;
 use common::sample::{Audited, Copy, audit, audit_with, list_of, sample_folder, verified};
 
@@ -406,4 +409,113 @@ fn a_check_of_the_run_after_new_tests_says_what_they_catch() {
     // 3 ** 2 is 9.
     assert_eq!(list_of(&json, "amount ** 2"), "now_caught", "{json}");
     assert_eq!(list_of(&json, "a | b"), "still_missed", "{json}");
+}
+
+const GAPS: &str = r#"seen = []
+
+
+def is_many(count):
+    return "yes" if count > 5 else "no"
+
+
+def has_discount(age, member):
+    return "yes" if age < 18 and member else "no"
+
+
+def is_gone(user):
+    return "yes" if user is None else "no"
+
+
+def mark(item):
+    seen.append(item)
+    return True
+
+
+def save(item):
+    return "yes" if mark(item) else "no"
+
+
+def are_same(left, right):
+    return "yes" if left == right else "no"
+
+
+def is_free(price, buyer):
+    return (
+        "yes"
+        if price > 0
+        and buyer is None
+        else "no"
+    )
+"#;
+
+const TEST_GAPS: &str = r#"import gaps
+
+
+def test_the_limit_is_left_out():
+    assert [gaps.is_many(4), gaps.is_many(7)] == ["no", "yes"]
+
+
+def test_it_never_holds():
+    assert [gaps.has_discount(30, True), gaps.has_discount(10, False)] == ["no", "no"]
+    assert gaps.is_gone("tim") == "no"
+    assert [gaps.is_free(0, None), gaps.is_free(1, 2)] == ["no", "no"]
+
+
+def test_only_the_effect():
+    gaps.save(3)
+    assert gaps.seen == [3]
+
+
+def test_values_without_an_order():
+    assert gaps.are_same(None, 1) == "no"
+"#;
+
+const GAP_LINES: [Line; 6] = [
+    Line {
+        code: "if count >",
+        survive: &["count >= 5", "5 + 1"],
+        covered: &["5 - 1"],
+    },
+    Line {
+        code: "if age <",
+        survive: &["False", "age <= 18", "18 - 1"],
+        covered: &["age == 18", "18 + 1"],
+    },
+    Line {
+        code: "if user is",
+        survive: &["False"],
+        covered: &[],
+    },
+    // Without the call `seen` stays empty, so "always false" is caught and covers nothing.
+    Line {
+        code: "if mark(",
+        survive: &["not mark(item)"],
+        covered: &[],
+    },
+    // The orders raise, so they are caught.
+    Line {
+        code: "if left ==",
+        survive: &["False", "left is right"],
+        covered: &[],
+    },
+    Line {
+        code: "if price >",
+        survive: &["False", "price != 0", "0 + 1"],
+        covered: &["price < 0"],
+    },
+];
+
+/// What covers another change is what survives, so no line loses its survivor.
+#[tokio::test]
+async fn a_change_that_covers_others_survives_for_them() {
+    let copy = Copy::of("outcomes");
+    copy.write("gaps.py", GAPS);
+    copy.write("tests/test_gaps.py", TEST_GAPS);
+    let audited = audit(&copy, "gaps.py").await;
+    let found = find_mutants(GAPS, &FindOptions::default()).unwrap();
+    let outcomes: Vec<&str> = (audited.rows.mutant.iter())
+        .map(|row| &*row.outcome)
+        .collect();
+    check_all(&found, &outcomes, GAPS, &GAP_LINES);
+    check_program(&copy, "gaps.py", &found, GAPS, &GAP_LINES);
 }

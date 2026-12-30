@@ -91,26 +91,13 @@ const CALLS_BACK: [(&str, usize); 4] = [
     ("array_map", 0),
 ];
 
-/// The code in a file that does more than give a value, in the order of the text. Reading a property
-/// or a key is not in it, though that can run `__get` or `offsetGet`.
-#[derive(Default)]
-pub(super) struct Harmful(Vec<Span>);
-
-impl Harmful {
-    pub(super) fn is_in(&self, range: Span) -> bool {
-        let first = self.0.partition_point(|it| it.start < range.start);
-        (self.0[first..].iter())
-            .take_while(|it| it.start < range.end)
-            .any(|it| it.end <= range.end)
-    }
-}
-
 impl Finder<'_> {
+    /// The code that does more than give a value. Reading a property or a key is not in it, though
+    /// that can run `__get` or `offsetGet`.
     pub(super) fn harmful_in(&self, program: &Program<'_>) -> Harmful {
         let mut found = Vec::new();
         self.collect_harmful(Node::Program(program), &mut found);
-        found.sort_unstable_by_key(|range| range.start);
-        Harmful(found)
+        Harmful::new(found)
     }
 
     /// Goes into functions as well: what they are given to can call them.

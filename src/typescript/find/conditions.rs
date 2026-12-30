@@ -164,7 +164,7 @@ impl Finder<'_> {
             kind,
             side_of: side,
             is_boolean: is_test || is_boolean(it),
-            is_harmless: !self.harmful.is_in(it.span()),
+            is_harmless: !self.harmful.is_in(span_of(it.span())),
         });
     }
 
