@@ -134,9 +134,10 @@ chaos check [<folder>] [--json]
 
 ```text
 $ chaos audit price.py
-price.py   score 86   38 mutants   2s   run 504a5a
-33 caught, 0 timed out, 5 survived, 0 not reached by any test
+price.py   score 87   32 mutants   2s   run 9390a4
+28 caught, 0 timed out, 4 survived, 0 not reached by any test
 String mutations are off.
+Left out 6 more changes, because another change on the same line covers them.
 Used 1 test file.
 
 Survived, worst first (3 of 3 places):
@@ -146,10 +147,9 @@ Survived, worst first (3 of 3 places):
                                         ->  a ^ b   #12
           No test tells the result of this calculation from the changed one.
  line 6  discount   number       100  ->  100 + 1   #22
-                                      ->  100 - 1   #23
           No test tells this number from the changed one.
 
-After adding tests: verify 504a5a
+After adding tests: verify 9390a4
 ```
 
 - `--lines 10-40` only changes code that starts on those lines. `--lines 12` is one line.
@@ -158,7 +158,7 @@ After adding tests: verify 504a5a
 - `--max-survivors N` shows at most N places with survivors. The rest are counted. For Rust it also shows at most N patterns with values that no test uses. Changes of one kind at one place that survived are one entry.
 - `--time-limit SECONDS` sets the time for the whole audit, from the start.
 - `--fresh` tests every change again, also those that an earlier audit of the same code and tests measured. See below.
-- `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit, and those that `.chaos/ignored.json` sets aside are listed apart with their reason. Nothing is copied and no test runs. It also reads TypeScript, JavaScript, PHP and Rust files, see below. With `--json` each mutant has the bytes of the file it replaces and what is written there. For these languages that text has no brackets around the whole, and an expression can need them once it stands in the file: `b && c` in `a || b && c` becomes `b ?? c`, which is only valid as `(b ?? c)`. Also, the places that were skipped or left out have their reason.
+- `--list` only prints the mutants an audit would test: line, kind of change, the original and what it becomes. Mutants that could not be switched into the file are left out and counted, as in an audit, and those that `.chaos/ignored.json` sets aside are listed apart with their reason. How many were left out because [another change covers them](#changes-that-another-one-covers) stands at the end. Nothing is copied and no test runs. It also reads TypeScript, JavaScript, PHP and Rust files, see below. With `--json` each mutant has the bytes of the file it replaces and what is written there, and each covered change is named with the one that covers it. For these languages that text has no brackets around the whole, and an expression can need them once it stands in the file: `b && c` in `a || b && c` becomes `b ?? c`, which is only valid as `(b ?? c)`. Also, the places that were skipped or left out have their reason.
 - `--json` prints the same numbers as structured output, with the changes of an entry in `replacements` and the number of each in `numbers`. It also lists the mutants that no test reaches (`not_reached_mutants`, with number, line, function, mutator and the change), which the text only counts.
 
 Progress goes to stderr, and only on a terminal. The exit code is 0 when the audit ran and 1 when it could not, for example when the tests fail without any change. Ctrl-C, SIGTERM and SIGHUP stop the audit and delete the copy. When Chaos itself is killed, on Linux the pytest that waits for jobs ends with it; a test that is running at that moment can go on until it ends. On Linux a PHPUnit that is running ends with it too. The processes of vitest and jest end within a few seconds. On Linux a cargo that is building ends too, but a build script that runs at that moment, and what it has started, can go on until it ends. The copy, and the build folder of a Rust project, stay until the next audit.
@@ -186,7 +186,7 @@ The report only claims what was measured. The line under a place says what no te
 
 Chaos leaves out a change when another one on the same line covers it. Take `if a < 5`. Where "always false" gives another answer than your code, so does `a >= 5`, and it is the same answer. A test that asks this once and catches the first catches the second, so testing both tells you nothing new. If no test catches the first, that one is in the report and names the line. On files of my own projects this takes away about 21% of the changes in PHP, 20% in TypeScript, 12% in Python and 8% in Rust. I tested nearly all changes of those files, also the ones that go, and each line that had a survivor still has one.
 
-The report says how many changes were left out, and `--list` names each one with the change that covers it. They are not in the score. The other changes keep their numbers.
+The report and `--list` say how many changes were left out, and `--list --json` names each one with the change that covers it. They are not in the score, so the same tests can get another score than from a Chaos that still counted them: `price.py` went from 86 to 87. The other changes keep their numbers.
 
 These can go:
 
@@ -207,7 +207,7 @@ When I was not sure, the change stays:
 In these cases a survivor can be missed, and then its line may not be in the report:
 
 - **One test asks the comparison more than once and only looks at a total.** Two wrong answers can then cancel out. In a loop Chaos keeps the changes that turn a test around, but not every other pair: count what is under 5 in 3 and 7, and `a > 5` counts 1 as well. It is left out, because "always false" covers it, and that one is caught. In a function that is not written out inside another one or in a call, this goes for every change outside a loop, also `!=` for `==`. It happens when your test calls that function several times and adds up the answers. It also happens when your test calls your code once, and your code calls the function several times: from a loop, by its name as in `filter(is_six)`, or from the function itself.
-- **The only test of a line expects an error** from the comparison itself, or from reading a property in it. That test catches "always true" and "always false" but maybe not what they cover.
+- **The only test of a line expects an error** from working out the test there: a call, a calculation such as a division by zero, a comparison, or reading a property. Take `if int(text):` with only a test that `"x"` raises a `ValueError`. "Always true" and "always false" raise nothing, so that test catches both. `not int(text)` still raises the error and would survive, but it is left out. In Rust a call or a calculation that can panic covers nothing, so this does not happen with those.
 - **Reading a key or a property does more than answer**, such as a `defaultdict` that adds the key, `__get` in PHP, a getter in TypeScript or your own `Deref` in Rust, and a test only looks at that effect. The same goes for a comparison of your own that has an effect.
 - **A method of your own has a name that Chaos trusts**, such as `is_empty` or `len` in Rust, and does more than answer.
 - **A type of your own answers in a way that makes no sense**, such as a Python class or mock, or a Rust type, for which `a < b` and `a == b` are both true, or a class with `>` but no `>=`.
@@ -216,21 +216,22 @@ In these cases a survivor can be missed, and then its line may not be in the rep
 
 An audit uses the results of earlier ones where nothing that could change them has changed: the file, every other file that goes into the copy except `.chaos/ignored.json`, for Rust that of every package of the workspace, the settings apart from `time_limit` and `max_survivors`, the interpreter, Node, PHP or Rust and its version, the runner and its version, the installed packages, Chaos itself, and the environment variables, apart from those that differ from one terminal to the next (`TERM`, `COLUMNS` and the like). A change that was caught is used from any such run. One that survived or that no test reached is used only from a run that did not stop early, ran every test file that could load the file, and used every vitest config above the package that lists it. A run that ran out of time counts as one that stopped early, so a triage, which gives each file a share of its time, and a later audit with more time can use each other's results. A time-out, and whatever said nothing about the tests, is tested again. A run of `--lines` or `--diff-base` helps a later audit of the whole file this way, and ignoring a change costs the others nothing. Only what it [covered](#changes-that-another-one-covers) is tested then. When everything is known, nothing is copied and no test runs. The report says how many results come from an earlier audit, with the run that measured them, and the JSON has the number of each in `reused_from`. What that run said about the tests is said again in the notes, marked as from that run: a test file that broke while collecting, one missing from `tests`, test files left out or not tried, unreliable tests, a test that was still running, and which config ran the tests. When every result is reused, `no_test_loads_file` is what those runs found. The counts `test_files_used`, `test_files_left_out` and `test_files_not_tried`, and `unreliable_tests` and `still_running`, are those of this audit's own tests, so with every result reused they are 0 or empty. `verify` never uses earlier results. A run is used again only when the project was the same before the copy and after the tests: a file that changes during the audit makes it a run that nothing reuses.
 
-With the test of `discount(100)` added and change #22 ignored, as the sections below show, an audit of `price.py` tests the 37 changes that are left. A second audit straight after it, with nothing changed, tests none of them:
+With the test of `discount(100)` added and change #22 ignored, as the sections below show, an audit of `price.py` tests the 31 changes that are left. A second audit straight after it, with nothing changed, tests none of them:
 
 ```text
 $ chaos audit price.py
-price.py   score 94   38 mutants   0s   run 9f5123
-35 caught, 0 timed out, 2 survived, 0 not reached by any test
+price.py   score 93   32 mutants   1s   run 9f4967
+29 caught, 0 timed out, 2 survived, 0 not reached by any test
 1 not scored: 1 ignored. String mutations are off.
-37 of 37 results come from an earlier audit of the same code and tests. From run 66d87d.
+Left out 6 more changes, because another change on the same line covers them.
+31 of 31 results come from an earlier audit of the same code and tests. From run 70ae87.
 
 Survived, worst first (1 of 1 place):
  line 2  total   arithmetic   a + b  ->  a | b   #10
                                      ->  a ^ b   #12
           No test tells the result of this calculation from the changed one.
 
-After adding tests: verify 9f5123
+After adding tests: verify 9f4967
 ```
 
 #### What reuse cannot see
@@ -239,7 +240,7 @@ When there is no reuse for one of the reasons below, or a run is not saved for r
 
 ### `chaos verify`
 
-After you have added tests, `chaos verify 504a5a` tests again every change that survived or was not reached in that run, also those that the report did not show, and nothing else. It finds each change by what the code says, not by its line, so code that moved or was reformatted is still checked. Each change keeps its number and is in one list:
+After you have added tests, `chaos verify 9390a4` tests again every change that survived or was not reached in that run, also those that the report did not show, and nothing else. It finds each change by what the code says, not by its line, so code that moved or was reformatted is still checked. Each change keeps its number and is in one list:
 
 - now caught: a test notices it now;
 - still missed: it was tested again and survived or was not reached, with the same hints as in an audit;
@@ -249,13 +250,12 @@ After you have added tests, `chaos verify 504a5a` tests again every change that 
 After a test of `discount(100)`:
 
 ```text
-$ chaos verify 504a5a
-price.py   run 504a5a checked again   0s
-2 now caught, 3 still missed, 0 gone, 0 unknown
+$ chaos verify 9390a4
+price.py   run 9390a4 checked again   0s
+1 now caught, 3 still missed, 0 gone, 0 unknown
 
 Now caught:
  line 6  discount   boundary   amount > 100  ->  amount >= 100   #17
- line 6  discount   number     100  ->  100 - 1   #23
 
 Still missed, worst first:
  line 2  total      arithmetic   a + b  ->  a | b   #10
@@ -269,11 +269,11 @@ Still missed, worst first:
 
 ### `chaos ignore`
 
-Some changes no test can or should notice, such as a limit that the caller never reaches. `chaos ignore 504a5a 22 --reason "Amounts above 100 come in steps of 10, so 101 never occurs."` sets change #22 of that run aside for good, here the limit of `101` that verify still missed. Only a change that survived or was not reached can be ignored. The reason is one line of at most 500 characters. With a number that the run does not have, or one that was caught, nothing is written. The same change again gets the new reason, and `--remove` brings it back.
+Some changes no test can or should notice, such as a limit that the caller never reaches. `chaos ignore 9390a4 22 --reason "Amounts above 100 come in steps of 10, so 101 never occurs."` sets change #22 of that run aside for good, here the limit of `101` that verify still missed. Only a change that survived or was not reached can be ignored. The reason is one line of at most 500 characters. With a number that the run does not have, or one that was caught, nothing is written. The same change again gets the new reason, and `--remove` brings it back. What the ignored change [covered](#changes-that-another-one-covers) is tested from then on, so the next audit can report a change on that line that it did not show before.
 
 ```text
-$ chaos ignore 504a5a 22 --reason "Amounts above 100 come in steps of 10, so 101 never occurs."
-Ignored, written to .chaos/ignored.json:
+$ chaos ignore 9390a4 22 --reason "Amounts above 100 come in steps of 10, so 101 never occurs."
+Ignored, written to /home/you/shop/.chaos/ignored.json:
  line 6  discount   number   100  ->  100+1   #22
           Amounts above 100 come in steps of 10, so 101 never occurs.
 ```
@@ -305,9 +305,10 @@ Here the condition on line 6 became `amount > 100 and amount < 10000`. An audit 
 
 ```text
 $ chaos audit price.py --diff-base main
-price.py   score 73   19 mutants   2s   run 4725f3
-14 caught, 0 timed out, 5 survived, 0 not reached by any test
+price.py   score 60   10 mutants   1s   run d8f2ac
+6 caught, 0 timed out, 4 survived, 0 not reached by any test
 String mutations are off.
+Left out 9 more changes, because another change on the same line covers them.
 Used 1 test file.
 Only the lines changed since main were audited: 6.
 
@@ -318,11 +319,10 @@ Survived, worst first (3 of 3 places):
           No test notices what happens on one of the two sides of this limit.
  line 6  discount   number     100  ->  100 + 1   #23
           No test tells this number from the changed one.
- line 6  discount   number     10000  ->  10000 + 1   #30
-                                      ->  10000 - 1   #31
+ line 6  discount   number     10000  ->  10000 - 1   #31
           No test tells this number from the changed one.
 
-After adding tests: verify 4725f3
+After adding tests: verify d8f2ac
 ```
 
 ### `chaos triage`
@@ -332,8 +332,8 @@ After adding tests: verify 4725f3
 ```text
 $ chaos triage .
 Triage, weakest first: 2 files audited in 2s
-tax.py     score 0    14 mutants   0 survived   14 not reached   run 2d49f4
-price.py   score 86   38 mutants   5 survived    0 not reached   run 8ba7cb
+tax.py     score 0    14 mutants   0 survived   14 not reached   run 945b64
+price.py   score 87   32 mutants   4 survived    0 not reached   run 9af7c3
            worst: line 6  discount   boundary   amount > 100  ->  amount >= 100
 
 Could not be audited:
@@ -341,7 +341,7 @@ Could not be audited:
 
 Not audited: 1 file skipped as a test, fixture, configuration or generated code. Skipped folders: tests. To audit a skipped fixture, configuration, generated or hidden file anyway, name it or its folder. Tests, packages, environments and what the project leaves out stay out.
 
-Everything about tax.py: chaos audit tax.py. After adding tests: verify 2d49f4
+Everything about tax.py: chaos audit tax.py. After adding tests: verify 945b64
 ```
 
 - A folder gives its source files. It leaves out the tests and what only serves them: test files by their names, anything in a `tests`, `test`, `__tests__`, `__mocks__`, `__fixtures__`, `fixtures` or `migrations` folder, and what `tests` in `chaos.toml` names, but not for Rust, where that names packages. It also leaves out configuration and generated code: `setup.py`, `noxfile.py`, `docs/conf.py`, `*_pb2.py`, `*.config.*`, `*.stories.*`, `*.cy.*`, `*.min.js`, `vitest.setup.*`, `jest.setup.*` and `setupTests.*`, and `.d.ts` files. For PHP also what is in a `Tests`, `Fixtures`, `Migrations` or `stubs` folder, `*.blade.php`, `*.tpl.php`, `_ide_helper*`, `rector.php`, `ecs.php` and `scoper.inc.php`. For Rust also what is in a `benches` or `examples` folder, `build.rs`, `tests.rs`, `*_test.rs`, `*_tests.rs`, a file whose `mod` is behind `#[cfg(test)]`, and packages that `cargo vendor` has put in the project. Links, hidden files and folders, `node_modules`, the `vendor` of Composer, virtual environments, what `exclude` names and what git ignores stay out too. A repository inside the folder, untracked or a submodule, is listed from its own top, so what it ignores, such as its build output, stays out as well, also when the folder is not in git. Every file that is skipped this way is counted in the notes by kind, with the first five skipped folders by name, and a folder that cannot be listed is named there. Name a skipped fixture, configuration, generated or hidden file, or its folder, to audit it anyway; tests, packages, environments and what the project leaves out stay out. Below a folder you name, only the parts below it are judged, and a file you name goes to the audit as it is, which still refuses a test file. Files of more than one project can be in one triage.

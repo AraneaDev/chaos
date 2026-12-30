@@ -93,11 +93,13 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
     out (3 and 7 with `a < 5` and `a > 5`). In an ordinary function any change can, when the test
     calls it several times, or when the code does: from a loop, by name as in `filter(is_six)`, or
     from the function itself;
-  - only expects an error from that line, or only looks at an effect of reading a key or a property;
+  - only expects an error from that line, such as a `ValueError` from `if int(text):`, or only looks
+    at an effect of reading a key or a property;
   - uses a type or method of the project itself that has an effect or contradicts itself, such as an
     `is_empty` that counts its calls, or `a < b` and `a == b` that are both true.
 
-  They come on top of `mutants`.
+  They come on top of `mutants` and are not in the score, so do not compare a score with one from an
+  older Chaos that still counted them.
 - **`notes`**: what you should know about the project and its tests, such as tests that fail
   without any change, or which config of a workspace was used. Read every note. A note can mean
   the score is not what it seems.
@@ -117,7 +119,8 @@ Ignore a change only when no reasonable test can or should notice it, for exampl
 callers never reach, a log message, or two forms of the same result that no caller can tell
 apart. Say why in `reason`, in words that a reviewer can check. "Hard to test" is not a reason.
 Ignored changes are written to `.chaos/ignored.json`, which is meant to be committed, so the
-user sees each one. `remove` set to true brings them back.
+user sees each one. `remove` set to true brings them back. What an ignored change covered is tested
+from then on, so the next audit can report a change on that line that it did not show before.
 
 ## Red Flags: You're Doing It Wrong
 
