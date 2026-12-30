@@ -599,7 +599,7 @@ Values that no test uses (1 of 1 pattern):
  line 12  is_root   "c:/" (#7)
 ```
 
-What is missing there is a test that calls `is_root` with `"c:/"`. An entry names at most five, and `--json` has them all, with the whole pattern. A pattern that no test gets to is only counted. So are the ends of a range of which tests only use the middle, unless the range is in an arm of a `match` without a guard, and an alternative that may take the same value as another one, such as a number beside a constant. A name in capitals only, such as `E::ON`, can be a constant too, unless its `enum` is in the same file. One such as `Kind::Close` is taken for a variant.
+What is missing there is a test that calls `is_root` with `"c:/"`. An entry names at most five, and `--json` has them all, with the whole pattern. A pattern that no test gets to is only counted. So are the ends of a range of which tests only use the middle, unless the range is in an arm of a `match` without a guard, and an alternative that may take the same value as another one, such as a number beside a constant. A name in capitals only, such as `Kind::ON`, or with a small letter in front can be a constant too, unless its `enum` is in the same file and it is written as `Kind::ON` or `Self::ON`. One such as `Kind::Close` is taken for a variant.
 
 An `if let` that never matches still works out the value it looks at in the editions 2018 and 2021, and no longer does in edition 2024. Both are fair changes, but the same code can give another result after a move to edition 2024.
 

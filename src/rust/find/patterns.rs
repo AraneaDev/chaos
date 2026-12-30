@@ -5,7 +5,7 @@
 //! made: where it is one of the alternatives, leaving that out says the same, and where it fills an
 //! arm the arm never matches already.
 
-use super::matches::{is_for_the_rest, parts_of_arm};
+use super::matches::parts_of_arm;
 use super::*;
 use crate::mutant::Gone;
 use quote::ToTokens;
@@ -375,7 +375,7 @@ fn bare_pattern(mut it: &Pat) -> &Pat {
 /// When two different names are taken for two values.
 #[derive(Default, Clone, Copy)]
 enum Apart {
-    /// Unless both can be constants by how they are written.
+    /// Unless one of them can be a constant by how it is written.
     #[default]
     Likely,
     /// Only when they can be nothing else. For what is left out in silence.
@@ -782,8 +782,9 @@ impl Finder<'_> {
                 return false;
             }
             is_taken = true;
-            // Nothing comes behind it, unless it is for another system.
-            if is_for_the_rest(arm) && arm.attrs.is_empty() {
+            // Nothing gets behind a `_`, unless it is for another system. A name can be that of a
+            // constant, so what comes after it counts.
+            if matches!(other, Pat::Wild(_)) && arm.attrs.is_empty() {
                 break;
             }
         }
@@ -1035,8 +1036,12 @@ mod tests {
             ("(c, 1 | 2) => c, c => c", 2),
             ("(c, 1 | 2) => e(\"{c}\"), c => e(\"{c}\")", 2),
             ("(c, 1 | 2) => b(), c => b()", 0),
+            // Nothing gets behind a `_`. A name can be that of a constant, unless it is the last.
+            ("1 | 2 => b(), _ => b(), _ => h()", 0),
+            ("1 | 2 => b(), low => b(), _ => d()", 2),
+            ("1 | 2 => b(), low => b(), _ => b()", 0),
         ] {
-            let src = format!("match a {{ {arms}, _ => h() }}");
+            let src = format!("match a {{ {arms} }}");
             assert_eq!(left_out(&src).len(), count, "{src}");
         }
     }
