@@ -85,11 +85,14 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
   reason; if it points at the setup (a missing package, a test that fails without any change), tell
   the user.
 - **`covered`**: changes that were not tested, because another change on the same line covers them. A
-  test that catches that one mostly catches these too. In a loop or a callback, changes that turn a
-  test around (`!a`, `!=` for `==`, `>=` for `<`) are never left out. A line that is not in the
-  report can still be weak when its test:
+  test that catches that one mostly catches these too. In a loop, and in a function written out
+  inside another one or in a call, changes that turn a test around (`!a`, `!=` for `==`, `>=` for
+  `<`) stay. In any other function they can be left out. A line that is not in the report can still
+  be weak when its test:
   - asks the comparison more than once and only looks at a total. In a loop other changes can cancel
-    out (3 and 7 with `a < 5` and `a > 5`), and with several calls of the function any can;
+    out (3 and 7 with `a < 5` and `a > 5`). In an ordinary function any change can, when the test
+    calls it several times, or when the code does: from a loop, by name as in `filter(is_six)`, or
+    from the function itself;
   - only expects an error from that line, or only looks at an effect of reading a key or a property;
   - uses a type or method of the project itself that has an effect or contradicts itself, such as an
     `is_empty` that counts its calls, or `a < b` and `a == b` that are both true.
