@@ -419,7 +419,7 @@ impl Writer<'_> {
         if !is_alternative(m) {
             // Each row around it is there without the alternative that it is in.
             let around = (shape.rows.iter()).filter(|row| row.case_with(m.span).is_some());
-            let copies = around.count() + 2;
+            let copies = around.count() + 4;
             return Some((key(m.span, false), copies * size(whole) + 2 * SWITCH));
         }
         let row = (shape.rows.iter()).find(|row| row.cases.contains(&m.span))?;
@@ -640,25 +640,30 @@ impl Writer<'_> {
         }
         for range in &pattern.shape.ranges {
             let mut arms = Vec::new();
+            let mut left = Vec::new();
             for m in changes.iter().filter(|m| m.span == range.span) {
-                let end = match m.place {
-                    Place::Pattern {
-                        gone: Gone::First, ..
-                    } => range.first,
-                    Place::Pattern {
-                        gone: Gone::Last, ..
-                    } => range.last,
-                    _ => None,
+                let Place::Pattern { edit, gone, .. } = m.place else {
+                    continue;
                 };
-                if let Some(end) = end {
-                    let end = self.unnamed(pattern, end);
-                    let taken = self.unnamed_with(pattern, range.span, &end);
-                    arms.push(New::of(m.id, format!("{taken} => !{}, ", self.on(m.id))));
-                }
+                let end = match gone {
+                    Gone::First => range.first,
+                    Gone::Last => range.last,
+                    Gone::Alternative => None,
+                };
+                let Some(end) = end else { continue };
+                let end = self.unnamed(pattern, end);
+                let taken = self.unnamed_with(pattern, range.span, &end);
+                arms.push(New::of(m.id, format!("{taken} => !{}, ", self.on(m.id))));
+                // What is left of it, which gives nothing else here. It has the compiler say that a
+                // value is too large, or that no value is left, as it does of the edit.
+                let rest = self.with(range.span, edit, m.code());
+                let rest = self.unnamed_with(pattern, range.span, &rest);
+                left.push(New::of(m.id, format!("{rest} => true, ")));
             }
             if arms.is_empty() {
                 continue;
             }
+            arms.extend(left);
             // What fits without this range stays.
             for row in &pattern.shape.rows {
                 let Some(own) = row.case_with(range.span) else {

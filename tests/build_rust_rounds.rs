@@ -906,3 +906,39 @@ fn t() {
         assert!(compiles_by_hand(&opened, id));
     }
 }
+
+/// The edit by hand does not compile, so a switch says nothing of it.
+#[tokio::test]
+async fn a_range_that_cannot_lose_a_value() {
+    let source = "const A: u8 = 4;
+pub fn high(n: u8) -> bool { matches!(n, 255..) }
+pub fn none(n: u8) -> bool { match n { ..=0 => true, _ => false } }
+pub fn four(n: u8) -> bool { matches!(n, A..=4) }
+pub fn low(n: i8) -> bool { match n { ..=0 => true, _ => false } }
+pub fn most(n: u8) -> bool { matches!(n, A..=9) }
+#[test]
+fn t() {
+    assert!(high(255) && none(0) && four(4) && low(0) && most(9));
+}
+";
+    let repo = Repo::package(&[("src/lib.rs", source)]);
+    let mut opened = repo.open("src/lib.rs", &Settings::default());
+    let is_of_pattern = |m: &Mutant| matches!(m.place, Place::Pattern { .. });
+    opened.found.mutants.retain(is_of_pattern);
+    let folder = repo.folder();
+    let built = opened.build_in(&folder).await.unwrap();
+    let line = |id: u32| {
+        opened
+            .found
+            .mutants
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap()
+            .line
+    };
+    let out: Vec<_> = (left_out(&built).into_iter())
+        .map(|(id, reason)| (line(id), reason))
+        .collect();
+    assert_eq!(out, [2, 3, 4].map(|line| (line, DOES_NOT_COMPILE)));
+    assert!(run(&opened, &built.programs[0], 0).await.passed);
+}

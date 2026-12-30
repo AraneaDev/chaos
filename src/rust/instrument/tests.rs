@@ -294,7 +294,10 @@ fn a_guard_gives_nothing_a_name() {
     for part in [
         format!("(match a {{ {one} => 1, {two} => 2, _ => 0 }}"),
         // The end of the range only goes where nothing else takes it.
-        format!("(match a {{ {two} => true, B(_, (1)) | {two} => !on2, B(_, (5)) | {two} => !on3,"),
+        format!(
+            "(match a {{ {two} => true, B(_, (1)) | {two} => !on2, B(_, (5)) | {two} => !on3, \
+                 B(_, (2..=5)) | {two} => true, B(_, (1..5)) | {two} => true, _ => true"
+        ),
     ] {
         assert!(made.contains(&part), "{part} in {made}");
     }
@@ -319,6 +322,16 @@ fn what_has_no_name_is_held() {
             E2021,
         );
         assert!(!made.contains("chaos_seen"), "{made}");
+    }
+}
+
+#[test]
+fn a_range_that_is_an_alternative_keeps_its_place() {
+    let made = narrowed("fn f() { match a { 0 | 1..=3 => b, _ => c } }", E2021);
+    let test = "(match a { 0 => true, 0 | (1) => !on3, 0 | (3) => !on4, \
+                0 | (2..=3) => true, 0 | (1..3) => true, _ => true })";
+    for text in [test, "match a { 0 => 1, 1..=3 => 2,"] {
+        assert!(made.contains(text), "{made}");
     }
 }
 
