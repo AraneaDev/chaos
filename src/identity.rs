@@ -73,6 +73,17 @@ pub fn keys(
     keys?.ok_or_else(|| AuditError::Internal("the file cannot be read again".to_string()))
 }
 
+/// Each mutant by its key. `mutants` as for `keys`.
+pub(crate) fn by_key<'a>(
+    source: &str,
+    path: &Path,
+    language: Language,
+    mutants: &'a [Mutant],
+) -> Result<HashMap<MutantKey, &'a Mutant>, AuditError> {
+    let made = keys(source, path, language, mutants)?;
+    Ok(made.into_iter().zip(mutants).collect())
+}
+
 /// Which mutants an audit tests. Every other one gets a switch and is not tested. `None` is no
 /// limit, and with both a mutant has to be in both.
 #[derive(Debug, Clone, Default)]

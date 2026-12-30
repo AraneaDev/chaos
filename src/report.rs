@@ -271,6 +271,10 @@ pub fn score(outcomes: &[Outcome]) -> Option<u8> {
             Outcome::NotMeasured { .. } | Outcome::NotRun { .. } => {}
         }
     }
+    score_of(caught, missed)
+}
+
+pub(crate) fn score_of(caught: u64, missed: u64) -> Option<u8> {
     let scored = caught + missed;
     (scored > 0).then(|| u8::try_from(caught * 100 / scored).unwrap_or(100))
 }

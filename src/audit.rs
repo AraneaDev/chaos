@@ -408,7 +408,7 @@ fn covered_in(
 
 /// Reads the file and finds its mutants, the one way both an audit and a list do it. For
 /// `time_is_up` see `find_mutants_until`.
-fn read_and_find(
+pub(crate) fn read_and_find(
     file: &Path,
     language: Language,
     settings: &Settings,

@@ -5,7 +5,7 @@ use crate::audit::{
     AuditError, Job, Reuse, STILL_LOOKING, Tested, blocking, remove_builds, shown_name,
 };
 use crate::config::{UserSettings, load_settings};
-use crate::identity::{MutantKey, Subset, keys};
+use crate::identity::{MutantKey, Subset, by_key, keys};
 use crate::ignored::load_ignored;
 use crate::limits::Machine;
 use crate::mutant::{Mutant, Mutator, Place, Skipped};
@@ -19,7 +19,7 @@ use crate::rust::build::BuildFolders;
 use crate::schedule::{Failure, Progress, Results};
 use schemars::JsonSchema;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -67,6 +67,21 @@ pub struct Change {
     pub hint: Option<String>,
 }
 
+impl Change {
+    /// As the run knows it: the code without layout, on the line it had then.
+    pub(crate) fn as_it_was(saved: &SavedMutant) -> Change {
+        Change {
+            number: saved.number,
+            line: saved.line,
+            function: saved.key.function.clone(),
+            mutator: saved.key.mutator,
+            original: saved.key.original.clone(),
+            replacement: saved.key.replacement.clone(),
+            hint: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct UnknownChange {
     #[serde(flatten)]
@@ -89,6 +104,15 @@ const NOT_REACHED_HINT: &str = "None of the tests that ran reaches this code.";
 const NOT_USED_HINT: &str = "None of the tests that ran uses this value here.";
 /// When another part may take the value as well.
 const NOT_NEEDED_HINT: &str = "None of the tests that ran uses a value here that only this takes.";
+
+pub(crate) fn not_reached_hint(mutant: &Mutant) -> &'static str {
+    match mutant.place {
+        Place::Pattern { overlaps: true, .. } => NOT_NEEDED_HINT,
+        Place::Pattern { .. } => NOT_USED_HINT,
+        _ => NOT_REACHED_HINT,
+    }
+}
+
 const OTHER_COUNT: &str = "this change stands another number of times in its function now, so which one it was is not known";
 
 /// Tests again what survived or was not reached in this run. The time limit is that of
@@ -235,8 +259,7 @@ impl VerifyReport {
         }
         let (source, file) = (&tested.read.source, &tested.project.file);
         let found = &tested.read.found;
-        let made = keys(source, file, language, &found.mutants)?;
-        let made: HashMap<MutantKey, &Mutant> = made.into_iter().zip(&found.mutants).collect();
+        let made = by_key(source, file, language, &found.mutants)?;
         let results = (tested.results.as_ref())
             .map(|results| results_of(&tested.read.chosen, results, &tested.left_out))
             .unwrap_or_default();
@@ -288,15 +311,7 @@ impl VerifyReport {
     }
 
     fn add(&mut self, saved: &SavedMutant, now: Now<'_>, language: Language) {
-        let then = || Change {
-            number: saved.number,
-            line: saved.line,
-            function: saved.key.function.clone(),
-            mutator: saved.key.mutator,
-            original: saved.key.original.clone(),
-            replacement: saved.key.replacement.clone(),
-            hint: None,
-        };
+        let then = || Change::as_it_was(saved);
         let (mutant, result) = match now {
             Now::Made(mutant, result) => (mutant, result),
             Now::NotMade(reason) => {
@@ -329,12 +344,7 @@ impl VerifyReport {
                 return;
             }
             Some(SavedResult::NotReached) => {
-                let hint = match mutant.place {
-                    Place::Pattern { overlaps: true, .. } => NOT_NEEDED_HINT,
-                    Place::Pattern { .. } => NOT_USED_HINT,
-                    _ => NOT_REACHED_HINT,
-                };
-                let hint = Some(hint.to_string());
+                let hint = Some(not_reached_hint(mutant).to_string());
                 self.still_missed.push(Change { hint, ..change });
                 return;
             }
