@@ -330,7 +330,8 @@ pub(crate) struct Read {
 
 impl Read {
     /// The mutants that get a switch: all but those that are covered. A selection only takes the
-    /// tests of some away, so it makes the same file as all of them do.
+    /// tests of some away. One that leaves out what covers a change gives that change a switch, which
+    /// an audit of the whole file does not.
     pub fn switched(&self) -> Found {
         let mut found = self.found.clone();
         found.mutants.retain(|m| !self.not_made.contains(&m.id));
