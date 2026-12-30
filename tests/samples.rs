@@ -435,6 +435,10 @@ def save(item):
     return "yes" if mark(item) else "no"
 
 
+def is_known(name, names):
+    return "yes" if name in names else "no"
+
+
 def are_same(left, right):
     return "yes" if left == right else "no"
 
@@ -448,7 +452,9 @@ def is_free(price, buyer):
     )
 "#;
 
-const TEST_GAPS: &str = r#"import gaps
+const TEST_GAPS: &str = r#"from unittest.mock import MagicMock
+
+import gaps
 
 
 def test_the_limit_is_left_out():
@@ -466,11 +472,20 @@ def test_only_the_effect():
     assert gaps.seen == [3]
 
 
+def test_only_that_it_is_asked():
+    names = MagicMock()
+    gaps.is_known("tim", names)
+    names.__contains__.assert_called_once_with("tim")
+    rest = iter(["ann", "tim", "eve"])
+    gaps.is_known("tim", rest)
+    assert list(rest) == ["eve"]
+
+
 def test_values_without_an_order():
     assert gaps.are_same(None, 1) == "no"
 "#;
 
-const GAP_LINES: [Line; 6] = [
+const GAP_LINES: [Line; 7] = [
     Line {
         code: "if count >",
         survive: &["count >= 5", "5 + 1"],
@@ -490,6 +505,12 @@ const GAP_LINES: [Line; 6] = [
     Line {
         code: "if mark(",
         survive: &["not mark(item)"],
+        covered: &[],
+    },
+    // The same for a question that a mock counts and that uses up an iterator.
+    Line {
+        code: "if name in",
+        survive: &["name not in names"],
         covered: &[],
     },
     // The orders raise, so they are caught.

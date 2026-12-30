@@ -65,8 +65,8 @@ pub enum Values {
     Python,
     /// One of them is `None`, `True`, `False` or `...`, which are equal to themselves.
     PythonConstant,
-    /// One of them is a number or a text as it is written, or what `len` gives. What has an order
-    /// with those has all of it.
+    /// One of them is a number or a text as it is written, or what `len` gives. A class or a
+    /// mock that has `>` with those and no `>=` is too rare to ask for.
     PythonLiteral,
 }
 

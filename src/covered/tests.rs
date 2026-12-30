@@ -682,11 +682,19 @@ fn none_in_python() {
 fn other_tests_in_python() {
     python_covers("a", &[("not a", "False")]);
     python_covers("not a", &[("a", "False")]);
-    python_covers("a in b", &[("a not in b", "False")]);
-    python_covers("a not in b", &[("a in b", "False")]);
+    // `in` can use up an iterator, or be the call that a test looks for.
+    python_covers("a in b", &[]);
+    python_covers("a not in b", &[]);
+    python_covers("a in b and c", &[]);
+    python_covers("a in (b, c)", &[("a not in (b, c)", "False")]);
+    python_covers("a not in [1, b]", &[("a in [1, b]", "False")]);
+    python_covers("a in {b}", &[("a not in {b}", "False")]);
+    python_covers("a in 'xyz'", &[("a not in 'xyz'", "False")]);
+    python_covers("a in (b, next(c))", &[]);
     // In a chain each operator keeps all its forms.
     python_covers("a < b < c", &[("not a < b < c", "False")]);
-    python_covers("a in b in c", &[("not a in b in c", "False")]);
+    python_covers("a in (b,) in c", &[]);
+    python_covers("a in (b,) < c", &[("not a in (b,) < c", "False")]);
 }
 
 #[test]
@@ -699,11 +707,11 @@ fn rows_in_python() {
     python_covers("(a or b) and c", &[("not (a or b) and c", "False")]);
     python_covers("(a and b)", &[("not (a and b)", "False")]);
     python_covers(
-        "a and not b and c in d",
+        "a and not b and c in (d, e)",
         &[
-            ("not a and not b and c in d", "False"),
+            ("not a and not b and c in (d, e)", "False"),
             ("b", "False"),
-            ("c not in d", "False"),
+            ("c not in (d, e)", "False"),
         ],
     );
     python_covers(

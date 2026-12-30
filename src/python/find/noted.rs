@@ -55,6 +55,7 @@ impl<'a> Visitor<'a> for Collector<'_, 'a> {
     fn visit_expr(&mut self, expr: &'a Expr) {
         let is_harmful = match expr {
             Expr::Call(call) => !self.finder.is_harmless(&call.func),
+            Expr::Compare(node) => asks(node),
             Expr::Await(_) | Expr::Yield(_) | Expr::YieldFrom(_) | Expr::Named(_) => true,
             _ => false,
         };
@@ -65,9 +66,25 @@ impl<'a> Visitor<'a> for Collector<'_, 'a> {
     }
 }
 
+/// Whether an `in` can do more than answer: it uses up an iterator, and a mock counts it. Not where
+/// what it looks in is written out.
+fn asks(node: &ast::ExprCompare) -> bool {
+    (node.ops.iter().zip(&node.operands[1..])).any(|(op, right)| {
+        let is_written = matches!(
+            right,
+            Expr::Tuple(_)
+                | Expr::List(_)
+                | Expr::Set(_)
+                | Expr::StringLiteral(_)
+                | Expr::BytesLiteral(_)
+        );
+        matches!(op, CmpOp::In | CmpOp::NotIn) && !is_written
+    })
+}
+
 impl<'a> Finder<'a> {
-    /// The code that does more than give a value. An operator or a property is not in it, though a
-    /// class can give those an effect.
+    /// The code that does more than give a value. Another operator, a key or a property is not
+    /// in it, though a class can give those an effect.
     pub(super) fn harmful_in(&self, suite: &'a [Stmt]) -> Harmful {
         let mut collector = Collector {
             finder: self,
