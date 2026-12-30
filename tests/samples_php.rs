@@ -378,6 +378,17 @@ final class Gaps
         }
         return $count;
     }
+    public static function fives($all)
+    {
+        $kept = new class (new \ArrayIterator($all)) extends \FilterIterator {
+            public function accept(): bool
+            {
+                $found = $this->current();
+                return $found === 5;
+            }
+        };
+        return iterator_count($kept);
+    }
     public static function marked($store) { return $store->mark(1) ? 'yes' : 'no'; }
     public static function apart($first, $second)
     {
@@ -411,6 +422,7 @@ final class GapsTest extends TestCase
         self::assertSame(false, Gaps::named('a'));
         $names = ['b', 'b', 'a', 'c'];
         self::assertSame([2, 2], [Gaps::twins($names, 'b'), Gaps::others($names, 'b')]);
+        self::assertSame(2, Gaps::fives([5, 5, 1, 9]));
         self::assertSame([false, true], [Gaps::other('m'), Gaps::other('a')]);
         self::assertSame(false, Gaps::strange('m'));
         self::assertSame(['no', 'no', 'no'], [Gaps::both(false, false), Gaps::both(true, false), Gaps::both(false, true)]);
@@ -437,7 +449,12 @@ final class GapsTest extends TestCase
 }
 "#;
 
-const GAP_LINES: [Line; 19] = [
+const GAP_LINES: [Line; 20] = [
+    Line {
+        code: "$found === 5",
+        survive: &["$found !== 5"],
+        covered: &[],
+    },
     // Half of them match, so the count stays the same when the test is turned around.
     Line {
         code: "=> $each === $name",

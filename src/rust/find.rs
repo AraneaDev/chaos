@@ -135,6 +135,8 @@ struct Finder<'t> {
     /// What can take the place of a value that is given back here. Nothing when the type is not
     /// known, as in most closures.
     instead: Vec<String>,
+    /// Whether the walk is in the body of a function.
+    in_function: bool,
     /// Whether the walk is in an `impl Default`.
     in_default: bool,
     /// Why nothing can change where the walk is. What would have changed is noted.
@@ -173,6 +175,7 @@ impl<'t> Finder<'t> {
             is_place: false,
             around: Vec::new(),
             instead: Vec::new(),
+            in_function: false,
             in_default: false,
             blocked: None,
             in_initializer: false,

@@ -51,6 +51,9 @@ const METHODS: [&str; 39] = [
     "trim_start",
 ];
 
+/// These also take a function, which they call.
+const TAKE_A_FUNCTION: [&str; 2] = ["ends_with", "starts_with"];
+
 /// These take from an iterator, so it has to be made right there. What they call as well.
 const OF_ITERATORS: [&str; 2] = ["all", "any"];
 const ITERATORS: [&str; 3] = ["bytes", "chars", "iter"];
@@ -120,9 +123,17 @@ fn is_harmless(node: &ExprMethodCall) -> bool {
     if node.method == "contains" {
         return matches!(on, Expr::Array(_) | Expr::Range(_) | Expr::Lit(_));
     }
-    // `starts_with` also takes a function, which a name alone can be.
-    let is_name = |it: &Expr| matches!(without_brackets(it), Expr::Path(_));
-    has(&METHODS, node) && !node.args.iter().any(is_name)
+    has(&METHODS, node) && (!has(&TAKE_A_FUNCTION, node) || node.args.iter().all(is_text))
+}
+
+/// Whether it is certain that this is a text, a character or a list of them, and not a function.
+fn is_text(it: &Expr) -> bool {
+    match without_brackets(it) {
+        Expr::Lit(_) | Expr::Array(_) => true,
+        Expr::Reference(node) => is_text(&node.expr),
+        Expr::MethodCall(node) => node.method == "as_str",
+        _ => false,
+    }
 }
 
 /// A number or a text as it is written, or what `len` gives. All that compares with one has an order

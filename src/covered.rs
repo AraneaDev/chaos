@@ -100,8 +100,8 @@ impl Harmful {
     }
 }
 
-/// The code that one call can run more than once: what is in a loop, and a function that is written
-/// in another one or given to a call.
+/// The code that one call can run more than once, as far as it shows in the code itself: what is in
+/// a loop, and a function that is written out inside another one or in a call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Repeated(Vec<Span>);
 

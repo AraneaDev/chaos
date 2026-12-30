@@ -60,7 +60,7 @@ pub(super) fn harmful_in(program: &Program<'_>) -> (Harmful, Repeated) {
 struct Collector {
     harmful: Vec<Span>,
     repeated: Vec<Span>,
-    /// How many functions and arguments of a call are around this place.
+    /// How many functions, arguments of a call and tagged templates are around this place.
     around: usize,
 }
 
@@ -169,7 +169,10 @@ impl<'a> Visit<'a> for Collector {
 
     fn visit_tagged_template_expression(&mut self, it: &TaggedTemplateExpression<'a>) {
         self.harmful.push(span_of(it.span));
-        walk::walk_tagged_template_expression(self, it);
+        self.visit_expression(&it.tag);
+        self.around += 1;
+        self.visit_template_literal(&it.quasi);
+        self.around -= 1;
     }
 
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {

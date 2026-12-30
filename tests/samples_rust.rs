@@ -502,6 +502,22 @@ pub fn low(all: &[u8]) -> usize {
     all.iter().filter(|each| **each < 5).count()
 }
 
+pub fn nested(all: &[u8]) -> usize {
+    fn is_five(a: u8) -> bool {
+        if a == 5 {
+            return true;
+        }
+        false
+    }
+    let mut found = 0;
+    for each in all {
+        if is_five(*each) {
+            found += 1;
+        }
+    }
+    found
+}
+
 pub fn sixes(all: &[u8]) -> u32 {
     let mut found = 0;
     for each in all {
@@ -521,6 +537,7 @@ mod tests {
     fn only_a_total() {
         assert_eq!(percents(\"a%\"), 1);
         assert_eq!(low(&[4, 4, 5, 7]), 2);
+        assert_eq!(nested(&[5, 5, 1, 9]), 2);
         assert_eq!([others(&[1, 2], 1), sixes(&[6, 9])], [1, 1]);
     }
 
@@ -552,7 +569,12 @@ mod tests {
 }
 ";
 
-const GAP_LINES: [Line; 9] = [
+const GAP_LINES: [Line; 10] = [
+    Line {
+        code: "if a == 5",
+        survive: &["(a) != (5)"],
+        covered: &[],
+    },
     Line {
         code: "all.iter()",
         survive: &["(**each) >= (5)"],

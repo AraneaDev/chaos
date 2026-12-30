@@ -937,6 +937,10 @@ fn a_test_in_rust_that_can_do_more_than_answer() {
         "a.iter().all(Self::note)",
         "a.starts_with(checked)",
         "a.starts_with(HOOK)",
+        "a.starts_with(&note)",
+        "a.starts_with(&*note)",
+        "a.starts_with(self.hook)",
+        "a.starts_with(self.hook())",
         "HOOK(a)",
         "a.abs() == b",
         "a / b == c",
@@ -953,7 +957,9 @@ fn a_test_in_rust_that_can_do_more_than_answer() {
     for test in [
         "a.is_empty()",
         "a.starts_with('b')",
-        "a.starts_with(&b)",
+        "a.starts_with(&['b', 'c'])",
+        "a.starts_with(b.as_str())",
+        "a.eq_ignore_ascii_case(&b)",
         "Kind(a).is_empty()",
         "a.iter().any(|x| x.is_empty())",
         "matches!(a, Some(3))",
@@ -1033,6 +1039,7 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
                 "def f(a, n):\n    if a == n: g()\n",
                 "def f(a, n):\n    if a and n: g()\n",
                 "def f(a, n):\n    for b in a:\n        g(b)\n    else:\n        if a is n: g()\n",
+                "class A:\n    def f(a, n):\n        if a == n: g()\n",
             ][..],
             &[
                 "def f(a, n):\n    for b in a:\n        if b == n: g()\n",
@@ -1043,6 +1050,8 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
                 "def f(a, n):\n    return sum(1 for b in a if b == n)\n",
                 "def f(a, n):\n    return sorted(a, key=lambda b: 1 if b == n else 2)\n",
                 "def f(a, n):\n    def g(b):\n        if b == n: return 1\n    return map(g, a)\n",
+                "def f(n):\n    class A:\n        def g(b):\n            if b == n: h()\n",
+                "class A:\n    def f(n):\n        class B:\n            def g(b):\n                if b == n: h()\n",
             ][..],
         ),
         (
@@ -1051,6 +1060,7 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
                 "function f(a, n) { if (a === n) g(); }",
                 "const f = (a, n) => { if (a === n) g(); };",
                 "class A { f(a, n) { if (a && n) g(); } }",
+                "const A = { f(a, n) { if (a === n) g(); } };",
                 "for (let i = a === n ? 1 : 2; ; ) { g(); }",
             ],
             &[
@@ -1063,6 +1073,12 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
                 "a.map(function (b) { if (b && n) g(); });",
                 "function f(a, n) { const g = (b) => { if (b === n) h(); }; a.forEach(g); }",
                 "new A((b) => { if (b === n) g(); });",
+                "function f(n) { function g(b) { if (b === n) h(); } }",
+                "function f(n) { class A { g(b) { if (b === n) h(); } } }",
+                "function f(n) { return class { get g() { return this.b === n; } }; }",
+                "function f(n) { return { g(b) { if (b === n) h(); } }; }",
+                "class A { f(n) { return { g(b) { if (b === n) h(); } }; } }",
+                "const a = css`x ${(b) => (b === n ? 1 : 2)}`;",
             ],
         ),
         (
@@ -1070,6 +1086,7 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
             &[
                 "<?php function f($a, $n) { if ($a === $n) g(); }",
                 "<?php foreach ($a === $n ? [1] : [2] as $b) { g(); }",
+                "<?php class A { function f($a, $n) { if ($a === $n) g(); } }",
             ],
             &[
                 "<?php foreach ($a as $b) { if ($b === $n) g(); }",
@@ -1078,6 +1095,10 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
                 "<?php do { g(); } while ($a === $n);",
                 "<?php array_filter($a, fn($b) => $b === $n);",
                 "<?php array_filter($a, function ($b) use ($n) { return $b === $n; });",
+                "<?php function f() { function g($b, $n) { if ($b === $n) h(); } }",
+                "<?php function f() { class A { function g($b, $n) { if ($b === $n) h(); } } }",
+                "<?php class A { function f() { return new class { function g($b, $n) { if ($b === $n) h(); } }; } }",
+                "<?php f(new class { function g($b, $n) { if ($b === $n) h(); } });",
             ],
         ),
         (
@@ -1086,6 +1107,8 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
                 "fn f() { if a == n { g(); } }",
                 "fn f() { if a && n { g(); } }",
                 "fn f() { for b in g(a == n) { h(); } }",
+                "impl A { fn f(a: u8) { if a == n { g(); } } }",
+                "mod a { fn f() {} fn g() { if a == n { h(); } } }",
             ],
             &[
                 "fn f() { for b in a { if b == n { g(); } } }",
@@ -1094,6 +1117,9 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
                 "fn f() { loop { if a && n { g(); } } }",
                 "fn f() { a.iter().filter(|b| **b == n).count(); }",
                 "fn f() { a.iter().filter(|b| b.is_some() && !b.is_empty()).count(); }",
+                "fn f() { fn g(b: u8) { if b == n { h(); } } }",
+                "fn f() { impl A { fn g(b: u8) { if b == n { h(); } } } }",
+                "impl A { fn f() { trait B { fn g(b: u8) { if b == n { h(); } } } } }",
             ],
         ),
     ] {

@@ -41,6 +41,10 @@ impl Finder<'_> {
         let blocked = std::mem::replace(&mut self.blocked, is_unsafe.then_some(UNSAFE));
         let operators = std::mem::take(&mut self.operators);
         let in_default = std::mem::take(&mut self.in_default);
+        let in_function = std::mem::replace(&mut self.in_function, true);
+        if in_function {
+            self.repeated.push(span_of(body));
+        }
         self.scope.push(signature.ident.to_string());
 
         // Without a value to begin with, `Default` often calls `new`, or it is this function.
@@ -75,6 +79,7 @@ impl Finder<'_> {
         });
 
         self.scope.pop();
+        self.in_function = in_function;
         self.in_default = in_default;
         self.operators = operators;
         self.blocked = blocked;

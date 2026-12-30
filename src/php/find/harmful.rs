@@ -97,12 +97,19 @@ impl Finder<'_> {
     /// once.
     pub(super) fn harmful_in(&self, program: &Program<'_>) -> (Harmful, Repeated) {
         let (mut found, mut repeated) = (Vec::new(), Vec::new());
-        self.collect_harmful(Node::Program(program), &mut found, &mut repeated);
+        self.collect_harmful(Node::Program(program), false, &mut found, &mut repeated);
         (Harmful::new(found), Repeated::new(repeated))
     }
 
-    /// Goes into functions as well: what they are given to can call them.
-    fn collect_harmful(&self, node: Node<'_, '_>, found: &mut Vec<Span>, repeated: &mut Vec<Span>) {
+    /// Goes into functions as well: what they are given to can call them. `is_inside` says whether a
+    /// function or a class without a name is around this place.
+    fn collect_harmful(
+        &self,
+        node: Node<'_, '_>,
+        is_inside: bool,
+        found: &mut Vec<Span>,
+        repeated: &mut Vec<Span>,
+    ) {
         // The one inside says which call it is.
         let is_harmful = match node {
             Node::Call(Call::Function(call)) => !self.is_harmless(call),
@@ -116,6 +123,7 @@ impl Finder<'_> {
             Node::Closure(_) | Node::ArrowFunction(_) | Node::While(_) | Node::DoWhile(_) => {
                 Some(span_of(&node))
             }
+            Node::Function(_) | Node::Method(_) if is_inside => Some(span_of(&node)),
             Node::For(it) => Some(Span {
                 start: span_of(&it.initializations_semicolon).end,
                 ..span_of(&node)
@@ -123,8 +131,13 @@ impl Finder<'_> {
             Node::Foreach(it) => Some(span_of(&it.body)),
             _ => None,
         });
+        let is_inside = is_inside
+            || matches!(
+                node,
+                Node::Function(_) | Node::Method(_) | Node::AnonymousClass(_)
+            );
         for child in node.children() {
-            self.collect_harmful(child, found, repeated);
+            self.collect_harmful(child, is_inside, found, repeated);
         }
     }
 
