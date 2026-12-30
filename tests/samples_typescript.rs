@@ -16,6 +16,7 @@ use chaos::typescript::find::find_mutants;
 use chaos::typescript::instrument::instrument;
 use chaos::typescript::runner::find_runner;
 use chaos::typescript::schedule::{Context, test_mutants};
+use common::covered::{Line, check_all, check_program};
 use common::expected::{Rows, rows_of};
 use common::sample::{Audited, Copy, copy_folder, list_of, verified};
 use std::fs;
@@ -659,4 +660,163 @@ async fn a_check_of_the_run_after_new_tests_says_what_they_catch() {
         assert_eq!(list_of(&json, "amount / 2"), "now_caught", "{json}");
         assert_eq!(list_of(&json, "a - b"), "none", "caught by the audit");
     }
+}
+
+const FUNCTIONS: &str = r#"export const less = (a, b) => a < b;
+export const lower = (a, b) => a < b;
+export const most = (a, b) => a <= b;
+export const same = (a) => a === "m";
+export const alike = (a) => a === "m";
+export const named = (a) => a === "m";
+export const other = (a) => a !== "m";
+export const strange = (a) => a !== "m";
+export function both(a, b) { return a && b ? "yes" : "no"; }
+export function either(a, b) { return a || b ? "yes" : "no"; }
+export function last(a, b) { return a && b === "m" ? "yes" : "no"; }
+export const none = (a) => a === null;
+export const marked = (store) => store.mark(1) ? "yes" : "no";
+export function apart(first, second) {
+  return first
+    && second === "m" ? "yes" : "no";
+}
+export const many = (a) => a > 5;
+"#;
+
+/// Each leaves out one case: two that are equal, one that is larger, and so on.
+const GAPS: &str = r#"import { expect, test } from "vitest";
+import * as it from "../src/gaps";
+
+test("all", () => {
+  expect([it.less(1, 2), it.less(3, 1)]).toEqual([true, false]);
+  expect([it.lower(1, 2), it.lower(1, 1)]).toEqual([true, false]);
+  expect([it.most(1, 2), it.most(2, 1)]).toEqual([true, false]);
+  expect([it.same("m"), it.same("a")]).toEqual([true, false]);
+  expect([it.alike("m"), it.alike("z")]).toEqual([true, false]);
+  expect(it.named("a")).toBe(false);
+  expect([it.other("m"), it.other("a")]).toEqual([false, true]);
+  expect(it.strange("m")).toBe(false);
+  expect([it.both(false, false), it.both(true, false), it.both(false, true)]).toEqual(["no", "no", "no"]);
+  expect([it.either(true, true), it.either(true, false), it.either(false, true)]).toEqual(["yes", "yes", "yes"]);
+  expect([it.last(true, "m"), it.last(false, "m"), it.last(false, "a")]).toEqual(["yes", "no", "no"]);
+  expect(it.none(null)).toBe(true);
+  const marks = [];
+  it.marked({ mark: (id) => marks.push(id) > 0 });
+  expect(marks).toEqual([1]);
+  expect(it.apart(true, "m")).toBe("yes");
+  expect([it.many(7), it.many(3)]).toEqual([true, false]);
+});
+"#;
+
+const GAP_LINES: [Line; 16] = [
+    // Two that are equal.
+    Line {
+        code: "less",
+        survive: &["a <= b"],
+        covered: &[],
+    },
+    // One that is larger.
+    Line {
+        code: "lower",
+        survive: &["a != b"],
+        covered: &["a !== b"],
+    },
+    Line {
+        code: "most",
+        survive: &["a < b"],
+        covered: &[],
+    },
+    Line {
+        code: "same",
+        survive: &["a >= \"m\""],
+        covered: &[],
+    },
+    Line {
+        code: "alike",
+        survive: &["a <= \"m\""],
+        covered: &[],
+    },
+    // The text itself.
+    Line {
+        code: "named",
+        survive: &["false", "a >= \"m\""],
+        covered: &["a > \"m\""],
+    },
+    // One that is larger, with the smaller one there: `<` says yes for it, as the code does.
+    Line {
+        code: "other",
+        survive: &["a < \"m\""],
+        covered: &[],
+    },
+    Line {
+        code: "strange",
+        survive: &["a < \"m\"", "a > \"m\""],
+        covered: &["false"],
+    },
+    Line {
+        code: "both",
+        survive: &["false"],
+        covered: &[],
+    },
+    Line {
+        code: "either",
+        survive: &["true"],
+        covered: &[],
+    },
+    // Another text while the first side is true.
+    Line {
+        code: "last",
+        survive: &["b >= \"m\"", "b <= \"m\"", "a ?? b === \"m\""],
+        covered: &["true"],
+    },
+    Line {
+        code: "none",
+        survive: &["a == null", "true"],
+        covered: &[],
+    },
+    // The test only sees the call, which a constant leaves out. So the constants are caught, and
+    // may not cover what still calls it.
+    Line {
+        code: "marked",
+        survive: &["!store.mark(1)"],
+        covered: &[],
+    },
+    // Anything else than two that are true. On one line the change of the last side would cover
+    // those of the row. Over two lines each line keeps its own.
+    Line {
+        code: "return first",
+        survive: &[
+            "true",
+            "first\n    || second === \"m\"",
+            "first\n    ?? second === \"m\"",
+        ],
+        covered: &[],
+    },
+    Line {
+        code: "&& second",
+        survive: &["second >= \"m\"", "second <= \"m\""],
+        covered: &["true"],
+    },
+    // The number itself, and those beside it.
+    Line {
+        code: "many",
+        survive: &["a >= 5", "5 + 1"],
+        covered: &["5 - 1"],
+    },
+];
+
+/// What covers another change is what survives, so no line loses its survivor.
+#[tokio::test]
+async fn a_change_that_covers_others_survives_for_them() {
+    let copy = copy_of("outcomes", 4);
+    copy.write("src/gaps.ts", FUNCTIONS);
+    copy.write("tests/gaps.test.ts", GAPS);
+    let (audited, _) = audit(&copy, "src/gaps.ts").await;
+    let path = copy.repo.join("src/gaps.ts");
+    let found = find_mutants(FUNCTIONS, &path, &FindOptions::default()).unwrap();
+    let outcomes: Vec<&str> = (audited.rows.mutant.iter())
+        .map(|row| &*row.outcome)
+        .collect();
+    check_all(&found, &outcomes, FUNCTIONS, &GAP_LINES);
+    let _turn = AUDITS.acquire().await.unwrap();
+    check_program(&copy, "src/gaps.ts", &found, FUNCTIONS, &GAP_LINES);
 }

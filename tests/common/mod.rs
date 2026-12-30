@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 
 #[allow(dead_code)]
+pub mod covered;
+#[allow(dead_code)]
 pub mod expected;
 #[allow(dead_code)]
 pub mod php;

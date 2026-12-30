@@ -17,6 +17,7 @@ use chaos::php::schedule::{Context, test_mutants};
 use chaos::php::select::select_tests;
 use chaos::php::session::runtime_path;
 use chaos::sandbox::Sandbox;
+use common::covered::{Line, check_all, check_program};
 use common::expected::{Rows, rows_of};
 use common::php;
 use common::sample::{Audited, Copy, copy_folder};
@@ -341,4 +342,182 @@ async fn a_project_below_the_root_of_the_repository() {
     let file = "service/src/Fare.php";
     let expected = expected("outcomes", "src/Fare.php").renamed(file);
     audit_as(&copy, file, &expected).await;
+}
+
+const FUNCTIONS: &str = r#"<?php
+
+declare(strict_types=1);
+
+namespace App;
+
+final class Gaps
+{
+    public static function less($a, $b) { return $a < $b; }
+    public static function lower($a, $b) { return $a < $b; }
+    public static function most($a, $b) { return $a <= $b; }
+    public static function same($a) { return $a === 'm'; }
+    public static function alike($a) { return $a === 'm'; }
+    public static function named($a) { return $a === 'm'; }
+    public static function other($a) { return $a !== 'm'; }
+    public static function strange($a) { return $a !== 'm'; }
+    public static function both($a, $b) { return $a && $b ? 'yes' : 'no'; }
+    public static function either($a, $b) { return $a || $b ? 'yes' : 'no'; }
+    public static function last($a, $b) { return $a && $b === 'm' ? 'yes' : 'no'; }
+    public static function none($a) { return $a === null; }
+    public static function marked($store) { return $store->mark(1) ? 'yes' : 'no'; }
+    public static function apart($first, $second)
+    {
+        return $first
+            && $second === 'm' ? 'yes' : 'no';
+    }
+    public static function many($a) { return $a > 5; }
+}
+"#;
+
+/// Each leaves out one case: two that are equal, one that is larger, and so on.
+const GAPS: &str = r#"<?php
+
+declare(strict_types=1);
+
+namespace Tests;
+
+use App\Gaps;
+use PHPUnit\Framework\TestCase;
+
+final class GapsTest extends TestCase
+{
+    public function testAll(): void
+    {
+        self::assertSame([true, false], [Gaps::less(1, 2), Gaps::less(3, 1)]);
+        self::assertSame([true, false], [Gaps::lower(1, 2), Gaps::lower(1, 1)]);
+        self::assertSame([true, false], [Gaps::most(1, 2), Gaps::most(2, 1)]);
+        self::assertSame([true, false], [Gaps::same('m'), Gaps::same('a')]);
+        self::assertSame([true, false], [Gaps::alike('m'), Gaps::alike('z')]);
+        self::assertSame(false, Gaps::named('a'));
+        self::assertSame([false, true], [Gaps::other('m'), Gaps::other('a')]);
+        self::assertSame(false, Gaps::strange('m'));
+        self::assertSame(['no', 'no', 'no'], [Gaps::both(false, false), Gaps::both(true, false), Gaps::both(false, true)]);
+        self::assertSame(['yes', 'yes', 'yes'], [Gaps::either(true, true), Gaps::either(true, false), Gaps::either(false, true)]);
+        self::assertSame(['yes', 'no', 'no'], [Gaps::last(true, 'm'), Gaps::last(false, 'm'), Gaps::last(false, 'a')]);
+        self::assertSame(true, Gaps::none(null));
+        $store = new class () {
+            public array $marks = [];
+            public function mark(int $id): bool { $this->marks[] = $id; return true; }
+        };
+        Gaps::marked($store);
+        self::assertSame([1], $store->marks);
+        self::assertSame('yes', Gaps::apart(true, 'm'));
+        self::assertSame([true, false], [Gaps::many(7), Gaps::many(3)]);
+    }
+}
+"#;
+
+const GAP_LINES: [Line; 16] = [
+    // Two that are equal.
+    Line {
+        code: "less(",
+        survive: &["$a <= $b"],
+        covered: &[],
+    },
+    // One that is larger.
+    Line {
+        code: "lower(",
+        survive: &["$a != $b"],
+        covered: &["$a !== $b"],
+    },
+    Line {
+        code: "most(",
+        survive: &["$a < $b"],
+        covered: &[],
+    },
+    Line {
+        code: "same(",
+        survive: &["$a >= 'm'"],
+        covered: &[],
+    },
+    Line {
+        code: "alike(",
+        survive: &["$a <= 'm'"],
+        covered: &[],
+    },
+    // The text itself.
+    Line {
+        code: "named(",
+        survive: &["false", "$a >= 'm'"],
+        covered: &["$a > 'm'"],
+    },
+    // One that is larger, with the smaller one there: `<` says yes for it, as the code does.
+    Line {
+        code: "other(",
+        survive: &["$a < 'm'"],
+        covered: &[],
+    },
+    Line {
+        code: "strange(",
+        survive: &["$a < 'm'", "$a > 'm'"],
+        covered: &["false"],
+    },
+    Line {
+        code: "both(",
+        survive: &["false"],
+        covered: &[],
+    },
+    // Two sides that are both false. `xor` is about two that are both true.
+    Line {
+        code: "either(",
+        survive: &["true"],
+        covered: &[],
+    },
+    // Another text while the first side is true.
+    Line {
+        code: "last(",
+        survive: &["$b >= 'm'", "$b <= 'm'"],
+        covered: &["true"],
+    },
+    Line {
+        code: "none(",
+        survive: &["$a == null", "true"],
+        covered: &[],
+    },
+    // The test only sees the call, so none of these may cover another.
+    Line {
+        code: "marked(",
+        survive: &["!$store->mark(1)", "true", "false"],
+        covered: &[],
+    },
+    // Anything else than two that are true. On one line the change of the last side would cover
+    // those of the row. Over two lines each line keeps its own.
+    Line {
+        code: "return $first",
+        survive: &["true", "$first\n            || $second === 'm'"],
+        covered: &[],
+    },
+    Line {
+        code: "&& $second",
+        survive: &["$second >= 'm'", "$second <= 'm'"],
+        covered: &["true"],
+    },
+    // The number itself, and those beside it.
+    Line {
+        code: "many(",
+        survive: &["$a >= 5", "5 + 1", "5 - 1"],
+        covered: &[],
+    },
+];
+
+/// What covers another change is what survives, so no line loses its survivor.
+#[tokio::test]
+async fn a_change_that_covers_others_survives_for_them() {
+    let copy = copy_of("outcomes");
+    copy.write("src/Gaps.php", FUNCTIONS);
+    copy.write("tests/GapsTest.php", GAPS);
+    let (audited, _) = audit(&copy, "src/Gaps.php").await;
+    let path = copy.repo.join("src/Gaps.php");
+    let found = find_mutants(FUNCTIONS, &path, &FindOptions::default()).unwrap();
+    let outcomes: Vec<&str> = (audited.rows.mutant.iter())
+        .map(|row| &*row.outcome)
+        .collect();
+    check_all(&found, &outcomes, FUNCTIONS, &GAP_LINES);
+    let _turn = AUDITS.acquire().await.unwrap();
+    check_program(&copy, "src/Gaps.php", &found, FUNCTIONS, &GAP_LINES);
 }
