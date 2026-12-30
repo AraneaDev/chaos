@@ -184,7 +184,7 @@ The report only claims what was measured. The line under a place says what no te
 
 #### Changes that another one covers
 
-Chaos leaves out a change when another one on the same line covers it. Take `if a < 5`. Where "always false" gives another answer than your code, so does `a >= 5`, and it is the same answer. A test that catches the first catches the second, so testing both tells you nothing new. If no test catches the first, that one is in the report and names the line. On files of my own projects this takes away about 28% of the changes in PHP, 23% in TypeScript, 15% in Rust and 14% in Python. I tested nearly all changes of those files, also the ones that go, and each line that had a survivor still has one.
+Chaos leaves out a change when another one on the same line covers it. Take `if a < 5`. Where "always false" gives another answer than your code, so does `a >= 5`, and it is the same answer. A test that asks this once and catches the first catches the second, so testing both tells you nothing new. If no test catches the first, that one is in the report and names the line. On files of my own projects this takes away about 28% of the changes in PHP, 23% in TypeScript, 15% in Rust and 14% in Python. I tested nearly all changes of those files, also the ones that go, and each line that had a survivor still has one.
 
 The report says how many changes were left out, and `--list` names each one with the change that covers it. They are not in the score. The other changes keep their numbers.
 
@@ -201,9 +201,15 @@ When I was not sure, the change stays:
 - A comparison that can raise an error where your code does not covers nothing. In Python an order (`<`, `<=`, `>`, `>=`) only covers something next to a number, a text or `len()`, and next to `None` it covers nothing.
 - In Python a comparison outside a test keeps all its forms, because a class can return anything there, as the columns of SQLAlchemy do. A test is an `if`, a `while`, an `assert`, a conditional expression or the `if` of a comprehension.
 - A change that you ignored, switched off with `mutations_off`, or that cannot be switched covers nothing. What it covered is then tested again.
-- In Rust what can panic counts as doing more than answer: `v[i]`, `unwrap()` and a calculation that can overflow. So do `?`, a macro other than `matches!`, and `contains`, unless what it looks in is written out there. Changes in a pattern cover nothing and are never covered. When a change does not compile, what it covered is tested in the same audit.
+- In Rust what can panic counts as doing more than answer: `v[i]`, `unwrap()` and a calculation that can overflow. So do `?`, a macro other than `matches!`, a function that is given by name, as in `any(check)`, and `contains`, unless what it looks in is written out there. `starts_with(prefix)` could be such a function, so it counts too, and `starts_with(&prefix)` does not. Changes in a pattern cover nothing and are never covered. When a change does not compile, what it covered is tested in the same audit.
 
-There are three cases where a survivor can be missed. When the only test of a line expects an error from the comparison itself, or from reading a property in it, that test catches "always true" and "always false" but maybe not what they cover. When reading a key or a property does more than answer, such as a `defaultdict` that adds the key, `__get` in PHP or a getter in TypeScript, a test that only looks at that effect does the same. And a Python class or mock can answer in a way that makes no sense, such as `a < b` and `a == b` both being true, or have `>` but no `>=`.
+In these cases a survivor can be missed, and then its line may not be in the report:
+
+- **One test asks the comparison more than once**, in a loop or a callback, or by calling the function several times, and only looks at a total. With "a%", `==` in `text.bytes().filter(|c| *c == b'%').count()` can become `!=` and the count is still 1. "Always true" and "always false" are both caught there, so `!=` is left out.
+- **The only test of a line expects an error** from the comparison itself, or from reading a property in it. That test catches "always true" and "always false" but maybe not what they cover.
+- **Reading a key or a property does more than answer**, such as a `defaultdict` that adds the key, `__get` in PHP, a getter in TypeScript or your own `Deref` in Rust, and a test only looks at that effect. The same goes for a comparison of your own that has an effect.
+- **A method of your own has a name that Chaos trusts**, such as `is_empty` or `len` in Rust, and does more than answer.
+- **A type of your own answers in a way that makes no sense**, such as a Python class or mock, or a Rust type, for which `a < b` and `a == b` are both true, or a class with `>` but no `>=`.
 
 ### Reusing earlier results
 
