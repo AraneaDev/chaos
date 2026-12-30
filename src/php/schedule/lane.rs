@@ -58,6 +58,12 @@ impl<'a> Lane<'a> {
         })
     }
 
+    /// Whether a run of `tests` in which only `suspects` have run so far was the same as one of
+    /// `suspects` alone.
+    pub fn starts_the_same(&self, tests: &Tests, suspects: &Tests) -> bool {
+        (self.session).loads_the_same(&tests.job(None), &suspects.job(None))
+    }
+
     /// Takes over what a run without a mutant has told of the tests in it.
     pub fn know(&mut self, end: &JobEnd) {
         self.session.know(end);

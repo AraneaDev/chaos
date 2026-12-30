@@ -6,7 +6,10 @@
 //!   tests of that run.
 //! - What notices a mutant is confirmed. It has to do so alone, and pass alone without the mutant.
 //!   When it does not, it depends on other tests, and the next ones can still notice it. When none
-//!   of these does, the tests that ran together count, if they pass without the mutant.
+//!   of these does, the tests that ran together count, if they pass without the mutant. A test that
+//!   was the first to run, with no other test file loaded, was alone already. It does not run again,
+//!   unless this is the first mutant that it notices: that run shows whether it fails only now and
+//!   then.
 //! - It has survived only when every test that has to run with it has given an answer, in a run that
 //!   PHPUnit accepts. Each data set is a test. In that run it was not skipped or incomplete, unless
 //!   it always is, it reached the mutant itself if it did so in the first run, and it made as many
@@ -49,6 +52,7 @@ use crate::limits::Machine;
 use crate::mutant::{Mutant, Outcome};
 use crate::php::instrument::Instrumented;
 use crate::php::runner::Runner;
+use crate::php::session::JobEnd;
 use crate::process::Signal;
 use crate::project::Project;
 use crate::sandbox::Sandbox;
@@ -377,6 +381,8 @@ struct Round<'a, P> {
     checks: Mutex<HashMap<Tests, Without>>,
     /// The tests that have noticed a mutant.
     kills: Mutex<Vec<(Tests, Task)>>,
+    /// Whether tests that failed with a mutant always did so again when they ran alone with it.
+    repeats: Mutex<HashMap<Tests, bool>>,
     /// Tests that fail alone, with a mutant and without it.
     unreliable: Mutex<BTreeSet<String>>,
     /// The tests of each run that PHPUnit has accepted, for the mutants that have survived.
@@ -392,6 +398,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             tally,
             checks: Mutex::default(),
             kills: Mutex::default(),
+            repeats: Mutex::default(),
             unreliable: Mutex::default(),
             survived: Mutex::default(),
         }
@@ -548,11 +555,16 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             };
             let suspects = self.known.suspects(&tests, &defect);
             let mut found = Some((defect.clone(), run.reached));
-            if suspects != tests {
+            let was_alone = !fresh && self.was_alone(lane, &tests, &suspects, &run.ran.end);
+            if suspects != tests && !was_alone {
                 let alone = match self.run(lane, task, &suspects).await? {
                     Ok(run) => run,
                     Err(reason) => return Ok(Some(Tested::Unsure(reason))),
                 };
+                let repeats = matches!(alone.said, Said::Defect(_));
+                let mut all = self.repeats.lock().unwrap();
+                *all.entry(suspects.clone()).or_insert(true) &= repeats;
+                drop(all);
                 found = match alone.said {
                     Said::Defect(defect) => Some((defect, alone.reached)),
                     Said::Clean => None,
@@ -618,6 +630,34 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
             sum.no_answer.get_or_insert(NoAnswer::DoesLess);
         }
         Ok(None)
+    }
+
+    /// Whether nothing but `suspects`, one test method, has run in this process, so that the run was
+    /// already what a run of it alone would be. That is not so when PHPUnit has loaded another test
+    /// file, which can do something when it is loaded, or when something has failed outside of a
+    /// test. The first time that a test notices a mutant it does run alone, and always when it once
+    /// did not fail again then: that is one that fails now and then.
+    fn was_alone(&self, lane: &Lane<'a>, tests: &Tests, suspects: &Tests, end: &JobEnd) -> bool {
+        let Some([method]) = suspects.methods.as_deref() else {
+            return false;
+        };
+        let is_it = |id: Option<&String>| {
+            let name = id.map(|id| id.split_once('#').map_or(&**id, |(name, _)| name));
+            name == Some(method)
+        };
+        let running = end.unfinished.as_ref();
+        let repeats = self.repeats.lock().unwrap().get(suspects) == Some(&true);
+        repeats
+            && end.problems.is_empty()
+            && !end.lost_process
+            && end.signal().is_none()
+            && (running.is_some() || !end.tests.is_empty())
+            && running.is_none_or(|test| is_it(test.id.as_ref()))
+            && end
+                .tests
+                .iter()
+                .all(|test| test.method.as_ref() == Some(method))
+            && lane.starts_the_same(tests, suspects)
     }
 
     /// Tests that say something about the mutant only when they pass without it.

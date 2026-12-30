@@ -2141,6 +2141,137 @@ async fn an_audit_can_be_cancelled() {
     assert!(began.elapsed() < Duration::from_secs(12));
 }
 
+// A test that notices a change runs once more alone, unless it was alone already.
+
+/// Leaves the number of the mutant for each process of PHPUnit, and whether there is compiled code of
+/// this file.
+const COUNTS: &str = r#"
+$folder = ini_get('opcache.enable_cli') === '1' ? (string) ini_get('opcache.file_cache') : '';
+$has = $folder !== '' && glob($folder . '/*' . __FILE__ . '.bin') !== [];
+file_put_contents('OUTSIDE/runs', getenv('CHAOS_MUTANT') . ($has ? ' with' : ' without') . "\n", FILE_APPEND);
+"#;
+
+impl World {
+    async fn counted(files: &[(&str, &str)]) -> World {
+        let bootstrap = format!("{}{COUNTS}", php::BOOTSTRAP);
+        World::new(&[&[("bootstrap.php", &*bootstrap)], files].concat()).await
+    }
+
+    /// For each run that was counted the mutant, 0 for none, and whether it had compiled code.
+    fn runs(&self) -> Vec<(u32, bool)> {
+        let text = fs::read_to_string(self.base().join("runs")).unwrap();
+        let lines = text.lines().map(|line| line.split_once(' ').unwrap());
+        lines
+            .map(|(mutant, how)| (mutant.parse().unwrap(), how == "with"))
+            .collect()
+    }
+
+    /// How many runs each mutant had, in the order in which they were tested.
+    fn runs_of_each(&self, results: &Results) -> Vec<usize> {
+        let runs = self.runs();
+        let of = |id: &u32| runs.iter().filter(|(mutant, _)| mutant == id).count();
+        results.outcomes.keys().map(of).collect()
+    }
+}
+
+const IS_TWO: &str = "public function testB(): void { self::assertSame(2, Price::net(3)); }";
+/// It reaches the mutants too, so there is something to leave out.
+const LATER: &str = "public function testC(): void { self::assertIsInt(Price::net(3)); }";
+
+#[tokio::test]
+async fn a_test_that_ran_first_does_not_run_alone_again() {
+    let died = "public function testB(): void { if (Price::net(3) !== 2) { exit(7); } self::assertTrue(true); }";
+    let rows = "public static function rows(): array { return [[4], [3]]; }
+        #[DataProvider('rows')]
+        public function testB(int $n): void { self::assertSame($n === 4 ? 3 : 2, $n === 4 ? 3 : Price::net(3)); }";
+    for test in [IS_TWO, died, rows] {
+        let body = class("ATest", &format!("{test}\n{LATER}"));
+        let mut world = World::counted(&[("tests/ATest.php", &*body)]).await;
+        world.lines = vec![NET];
+        let results = world.audit().await;
+        assert_eq!(world.letters(&results, NET), "K", "{results:#?}");
+        let runs = world.runs_of_each(&results);
+        assert!(runs.len() > 2, "{runs:?}");
+        // The first time shows that it fails again.
+        assert_eq!(runs[0], 2, "{test}: {runs:?}");
+        assert!(runs[1..].iter().all(|runs| *runs == 1), "{test}: {runs:?}");
+    }
+}
+
+/// Each has something that a run alone would not have, or that it would have to show.
+#[tokio::test]
+async fn a_test_that_was_not_alone_runs_alone() {
+    let before = "public function testA(): void { self::assertIsInt(Price::net(3)); }";
+    let depends = "public function testA(): int { self::assertIsInt(Price::net(3)); return 1; }
+        #[Depends('testA')]
+        public function testB(int $one): void { self::assertSame(2, Price::net(3)); }";
+    let fixture = "public static function setUpBeforeClass(): void { if (Price::net(3) !== 2) { throw new \\Exception('no'); } }
+        public function testB(): void { self::assertIsInt(Price::net(3)); }";
+    let other = class("BTest", LATER);
+    let cases = [
+        (format!("{before}\n{IS_TWO}\n{LATER}"), None),
+        (format!("{depends}\n{LATER}"), None),
+        (fixture.to_string(), Some(&*other)),
+        (IS_TWO.to_string(), Some(&*other)),
+    ];
+    for (body, other) in cases {
+        let test = class("ATest", &body);
+        let mut files = vec![("tests/ATest.php", &*test)];
+        files.extend(other.map(|other| ("tests/BTest.php", other)));
+        let mut world = World::counted(&files).await;
+        world.lines = vec![NET];
+        let results = world.audit().await;
+        assert_eq!(world.letters(&results, NET), "K", "{results:#?}");
+        let runs = world.runs_of_each(&results);
+        assert!(
+            runs.len() > 2 && runs.iter().all(|runs| *runs >= 2),
+            "{body}: {runs:?}"
+        );
+    }
+}
+
+/// `testB` never notices anything by itself: loading the other file makes it fail.
+#[tokio::test]
+async fn a_test_that_fails_by_another_file_is_not_named() {
+    let first = class(
+        "ATest",
+        "public function testB(): void { Price::net(3); self::assertArrayNotHasKey('broken', $GLOBALS); }",
+    );
+    let other = class("BTest", IS_TWO).replace(
+        "final class",
+        "if (Price::net(3) !== 2) { $GLOBALS['broken'] = true; }\nfinal class",
+    );
+    let files = [("tests/ATest.php", &*first), ("tests/BTest.php", &*other)];
+    let mut world = World::new(&files).await.on(&[NET]);
+    let results = world.audit().await;
+    assert!(results.outcomes.len() > 2);
+    for outcome in results.outcomes.values() {
+        killed_by(outcome, "Tests\\BTest::testB");
+    }
+}
+
+/// It fails with the first change and with the next one, and never twice in a row.
+#[tokio::test]
+async fn a_test_that_fails_now_and_then_is_not_trusted_after_its_first_time() {
+    let body = "
+    public function testB(): void {
+        $net = Price::net(3);
+        if ($net !== 2) {
+            file_put_contents('OUTSIDE/count', '.', FILE_APPEND);
+            clearstatcache();
+            self::assertNotContains(filesize('OUTSIDE/count'), [1, 4]);
+        }
+        self::assertTrue(true);
+    }
+    public function testC(): void { self::assertIsInt(Price::net(3)); }";
+    let mut world = World::with(body, &[]).await.on(&[NET]);
+    let results = world.audit().await;
+    assert!(results.outcomes.len() > 2);
+    for outcome in results.outcomes.values() {
+        assert_ne!(letter(outcome), 'K', "{results:#?}");
+    }
+}
+
 // The copy of the project between two runs.
 
 /// Every run finds the copy as it was, with the changed file in it.

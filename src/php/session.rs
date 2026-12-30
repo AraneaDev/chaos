@@ -305,6 +305,15 @@ impl Session {
         }
     }
 
+    /// Whether PHPUnit loads the same test files for both, so that one that runs first does so in the
+    /// same process, and nothing but `methods` runs for the second.
+    pub fn loads_the_same(&self, job: &Job, methods: &Job) -> bool {
+        let of = |job: &Job| self.known.choose(&self.whole(job)).ok();
+        of(job).zip(of(methods)).is_some_and(|(all, chosen)| {
+            all.files == chosen.files && chosen.methods == methods.methods
+        })
+    }
+
     /// Takes over what a run of another session, without a mutant, has told: which tests there
     /// are, what they need, how long they take, and what makes a run fail in this project. A
     /// session remembers this from its own runs. Only after this the deprecations and notices of
