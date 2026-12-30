@@ -569,7 +569,7 @@ fn list_prints_the_mutants_and_runs_no_test() {
     let (code, out, err) = run(&project, &["audit", "price.py", "--list"]);
     assert_eq!(code, 0, "{err}");
     assert!(
-        out.starts_with("price.py   38 mutants, no test run\n"),
+        out.starts_with("price.py   32 mutants, no test run\n"),
         "{out}"
     );
     let others = |line: u32, a: &str, op: &str, b: &str| -> Vec<String> {
@@ -587,16 +587,10 @@ fn list_prints_the_mutants_and_runs_no_test() {
         others(2, "a", "+", "b"),
         rows(&[
             "line 6 block if amount > 100: return amount - 10 ... -> return None",
-            "line 6 condition amount > 100 -> True",
             "line 6 condition amount > 100 -> False",
-            "line 6 condition amount > 100 -> not amount > 100",
             "line 6 boundary amount > 100 -> amount >= 100",
             "line 6 boundary amount > 100 -> amount != 100",
-            "line 6 boundary amount > 100 -> amount == 100",
-            "line 6 boundary amount > 100 -> amount < 100",
-            "line 6 boundary amount > 100 -> amount <= 100",
             "line 6 number 100 -> 100 + 1",
-            "line 6 number 100 -> 100 - 1",
             "line 7 return amount - 10 -> None",
         ]),
         others(7, "amount", "-", "10"),
@@ -604,6 +598,7 @@ fn list_prints_the_mutants_and_runs_no_test() {
             "line 7 number 10 -> (10 + 1)",
             "line 7 number 10 -> (10 - 1)",
             "line 8 return amount -> None",
+            "Left out 6 more changes, because another change on the same line covers them.",
         ]),
     ];
     assert_eq!(listed(&out), expected.concat());
@@ -623,13 +618,13 @@ fn list_follows_the_lines_and_the_project_settings() {
     let (code, out, err) = run(&project, &["audit", "price.py", "--list", "--lines", "6"]);
     assert_eq!(code, 0, "{err}");
     assert!(
-        out.starts_with("price.py   9 mutants, no test run\n"),
+        out.starts_with("price.py   4 mutants, no test run\n"),
         "{out}"
     );
-    assert!(
-        listed(&out).iter().all(|row| row.starts_with("line 6 ")),
-        "{out}"
-    );
+    let rows = listed(&out);
+    let (covered, rows) = rows.split_last().unwrap();
+    assert!(covered.starts_with("Left out 5 more changes"), "{out}");
+    assert!(rows.iter().all(|row| row.starts_with("line 6 ")), "{out}");
     assert!(!out.contains("number"), "{out}");
 }
 
@@ -1355,7 +1350,7 @@ fn settings_that_changed_since_the_run_make_nothing_look_gone() {
     let project = Project::priced();
     project.write(
         "price.py",
-        "def name(a):\n    if a is None:\n        return 'none'\n    return a\n",
+        "def name(a):\n    if same(a) is None:\n        return 'none'\n    return a\n\n\ndef same(a):\n    return a\n",
     );
     let tests = "from price import name\n\n\ndef test_name():\n    name(None)\n    name('a')\n";
     project.write("tests/test_price.py", tests);
@@ -1368,7 +1363,8 @@ fn settings_that_changed_since_the_run_make_nothing_look_gone() {
     assert!(numbers_in(&json, "still_missed").len() > 5);
     assert!(numbers_in(&json, "gone").is_empty(), "{json}");
 
-    // Only made while `equality` is off, because that makes the same change.
+    // Only made while `equality` is off, because that makes the same change. The call could do more
+    // than answer, so nothing covers it.
     with("mutations_off = [\"equality\"]\n");
     let report = audited(&project, &["price.py"]);
     let none = "\n\ndef test_none():\n    assert name(None) == 'none'\n";
@@ -1381,7 +1377,7 @@ fn settings_that_changed_since_the_run_make_nothing_look_gone() {
         with(now);
         let json = verified(&project, &report, &[]);
         assert_eq!(
-            found(&json, "not a is None").0,
+            found(&json, "not same(a) is None").0,
             "now_caught",
             "{now}: {json}"
         );
@@ -2150,10 +2146,13 @@ fn list_shows_ignored_changes_as_ignored() {
     let (code, out, err) = run(&project, &["audit", "price.py", "--list"]);
     assert_eq!(code, 0, "{err}");
     assert!(
-        out.starts_with("price.py   37 mutants, no test run\n"),
+        out.starts_with("price.py   32 mutants, no test run\n"),
         "{out}"
     );
     let rows = listed(&out);
+    // It covered this one, which is there again.
+    let covered = "line 6 number 100 -> 100 - 1";
+    assert!(rows.iter().any(|r| r == covered), "{out}");
     let row = "line 6 boundary amount > 100 -> amount >= 100";
     assert!(!rows.iter().any(|r| r == row), "not as one to test: {out}");
     let at = rows
@@ -2167,7 +2166,7 @@ fn list_shows_ignored_changes_as_ignored() {
     let (code, json, err) = run(&project, &["audit", "price.py", "--list", "--json"]);
     assert_eq!(code, 0, "{err}");
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(json["mutants"].as_array().unwrap().len(), 37, "{json}");
+    assert_eq!(json["mutants"].as_array().unwrap().len(), 32, "{json}");
     let ignored = json["ignored"].as_array().unwrap();
     assert_eq!(ignored.len(), 1, "{json}");
     assert_eq!(ignored[0]["replacement"], "amount >= 100");
@@ -2786,10 +2785,8 @@ fn an_ignored_change_does_not_cost_the_rest() {
     let project = counted();
     let first = reusing(&project, &["price.py"], &[]);
     let all = reused(&reusing(&project, &["price.py"], &[]));
-    let number = first["survivors"][0]["numbers"][0]
-        .as_u64()
-        .unwrap()
-        .to_string();
+    // One that covers no other change, which would have to be tested now.
+    let number = survivor(&first, "a | b").to_string();
     let (code, _, err) = ignore(&project, &first, &[&number, "--reason", REASON]);
     assert_eq!(code, 0, "{err}");
     let ran = tests_ran(&project);
