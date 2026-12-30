@@ -85,12 +85,16 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
   reason; if it points at the setup (a missing package, a test that fails without any change), tell
   the user.
 - **`covered`**: changes that were not tested, because another change on the same line covers them. A
-  test that catches that one mostly catches these too. Not always: when one test asks the comparison
-  more than once (a loop, a callback, several calls) and only looks at a total, when it only expects
-  an error from that line, when it only looks at what reading a key or a property there does, or when
-  a type or method of the project itself has an effect or gives answers that contradict each other,
-  such as `is_empty` that counts its calls, or `a < b` and `a == b` both true. So a line that is not
-  in the report can still be weak there. They come on top of `mutants`.
+  test that catches that one mostly catches these too. In a loop or a callback, changes that turn a
+  test around (`!a`, `!=` for `==`) are never left out. A line that is not in the report can still be
+  weak when its test:
+  - asks the comparison more than once and only looks at a total. In a loop other changes can cancel
+    out (3 and 7 with `a < 5` and `a > 5`), and with several calls of the function any can;
+  - only expects an error from that line, or only looks at an effect of reading a key or a property;
+  - uses a type or method of the project itself that has an effect or contradicts itself, such as an
+    `is_empty` that counts its calls, or `a < b` and `a == b` that are both true.
+
+  They come on top of `mutants`.
 - **`notes`**: what you should know about the project and its tests, such as tests that fail
   without any change, or which config of a workspace was used. Read every note. A note can mean
   the score is not what it seems.
