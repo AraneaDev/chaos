@@ -448,6 +448,9 @@ pub struct Survivor {
     /// Whether the changes leave out a part of a pattern, which can be a long list.
     #[serde(skip)]
     pub(crate) in_pattern: bool,
+    /// Only shown when two entries for patterns look the same.
+    #[serde(skip)]
+    pub(crate) column: u32,
 }
 
 impl Survivor {
@@ -457,6 +460,14 @@ impl Survivor {
             short(&self.original)
         } else {
             self.original.clone()
+        }
+    }
+
+    pub(crate) fn shown_change(&self, replacement: &str) -> String {
+        if self.in_pattern {
+            short(replacement)
+        } else {
+            replacement.to_string()
         }
     }
 }
@@ -958,11 +969,8 @@ impl Report {
             out,
             "\nSurvived, worst first ({shown} of {places} {word}):\n"
         );
-        let lines: Vec<String> = self
-            .survivors
-            .iter()
-            .map(|s| format!("line {}", s.line))
-            .collect();
+        let look = |s: &Survivor| s.in_pattern.then(|| (s.function.clone(), s.shown()));
+        let lines = patterns::lines_of(&self.survivors, |s| (s.line, s.column), look);
         let width = |f: fn(&Survivor) -> usize| self.survivors.iter().map(f).max().unwrap_or(0);
         let (w_line, w_fn) = (
             lines.iter().map(String::len).max().unwrap_or(0),
@@ -982,6 +990,7 @@ impl Report {
             let changes = s.replacements.iter().zip(&s.numbers).take(most);
             for (index, (replacement, number)) in changes.enumerate() {
                 let before = if index == 0 { &start } else { &below };
+                let replacement = s.shown_change(replacement);
                 let _ = write!(out, "{before}  ->  {replacement}");
                 // Without a run there is nothing to use the number for.
                 if self.run.is_some() {
@@ -1081,7 +1090,7 @@ fn entries(
         let Span { start, end } = patterns::place_of(m);
         (
             rank(m.mutator),
-            patterns::line_of(m, facts.source),
+            patterns::position_of(m, facts.source).0,
             start,
             end,
         )
@@ -1101,8 +1110,10 @@ fn entries(
             let unused_values = patterns::values_of(&unused.flatten().unwrap_or_default());
             let in_pattern = !unused_values.is_empty()
                 || (here.iter()).any(|m| matches!(m.place, Place::Pattern { .. }));
+            let (line, column) = patterns::position_of(here[0], facts.source);
             Survivor {
-                line: patterns::line_of(here[0], facts.source),
+                line,
+                column,
                 function: here[0].function.clone(),
                 mutator: here[0].mutator,
                 original: patterns::original_of(here[0], facts.source),
@@ -1303,6 +1314,7 @@ pub(crate) mod tests {
             hints: vec![hint(mutator).into()],
             unused_values: Vec::new(),
             in_pattern: false,
+            column: 1,
         }
     }
 

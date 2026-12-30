@@ -1,8 +1,8 @@
 //! What the report says of a pattern in Rust: all changes in it are one entry, and what no test
 //! uses of a pattern that a test does get to is named.
 
-use crate::find::normalise;
 use crate::mutant::{Gone, Mutant, Outcome, Place, Span};
+use crate::rust::find::on_one_line;
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +19,7 @@ const SHOW_MORE: &str = "For the others raise `max_survivors` in chaos.toml, `--
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct UnusedInPattern {
     pub line: u32,
+    pub column: u32,
     pub function: String,
     /// The whole pattern.
     pub original: String,
@@ -41,20 +42,31 @@ pub(super) fn place_of(mutant: &Mutant) -> Span {
     }
 }
 
-pub(super) fn line_of(mutant: &Mutant, source: &str) -> u32 {
+/// The line and the column where the code of an entry starts.
+pub(super) fn position_of(mutant: &Mutant, source: &str) -> (u32, u32) {
     match mutant.place {
         Place::Pattern { whole, .. } => {
-            let before = source[..whole.start].matches('\n').count();
-            u32::try_from(before).map_or(u32::MAX, |before| before + 1)
+            let before = &source[..whole.start];
+            let line = before.rfind('\n').map_or(0, |at| at + 1);
+            let after = |count: usize| u32::try_from(count).map_or(u32::MAX, |count| count + 1);
+            (
+                after(before.matches('\n').count()),
+                after(
+                    before[line..]
+                        .trim_start_matches('\u{feff}')
+                        .chars()
+                        .count(),
+                ),
+            )
         }
-        _ => mutant.line,
+        _ => (mutant.line, mutant.column),
     }
 }
 
 /// The code of an entry, as `Mutant::original` has it.
 pub(super) fn original_of(mutant: &Mutant, source: &str) -> String {
     match mutant.place {
-        Place::Pattern { whole, .. } => normalise(&source[whole.start..whole.end]),
+        Place::Pattern { whole, .. } => on_one_line(&source[whole.start..whole.end]),
         _ => mutant.original.clone(),
     }
 }
@@ -86,6 +98,8 @@ pub(super) fn unused<'a>(
     }
     unused.retain(|start, _| reached.contains(start));
     for all in unused.values_mut() {
+        // A test can use the value of one that overlaps, and nothing here tells.
+        all.retain(|m| !matches!(m.place, Place::Pattern { overlaps: true, .. }));
         // Without the whole alternative its parts say nothing more.
         let whole: Vec<(u32, Span)> = (all.iter())
             .filter(|m| is_alternative(m))
@@ -98,6 +112,7 @@ pub(super) fn unused<'a>(
         });
         all.sort_by_key(|m| (m.span.start, m.id));
     }
+    unused.retain(|_, all| !all.is_empty());
     unused
 }
 
@@ -130,11 +145,15 @@ pub(super) fn entries(
     source: &str,
 ) -> Vec<UnusedInPattern> {
     (unused.values())
-        .map(|all| UnusedInPattern {
-            line: line_of(all[0], source),
-            function: all[0].function.clone(),
-            original: original_of(all[0], source),
-            unused_values: values_of(all),
+        .map(|all| {
+            let (line, column) = position_of(all[0], source);
+            UnusedInPattern {
+                line,
+                column,
+                function: all[0].function.clone(),
+                original: original_of(all[0], source),
+                unused_values: values_of(all),
+            }
         })
         .collect()
 }
@@ -185,16 +204,20 @@ pub(super) fn lines(shown: &[UnusedInPattern], hidden: usize, has_run: bool, out
         "\nValues that no test uses ({} of {patterns} {word}):",
         shown.len()
     );
-    let w_line = (shown.iter().map(|it| it.line.to_string().len()).max()).unwrap_or(0);
+    let values = |it: &UnusedInPattern| {
+        let (named, more) = named(&it.unused_values, false);
+        Some((it.function.clone(), named, more))
+    };
+    let places = lines_of(shown, |it| (it.line, it.column), values);
+    let w_line = places.iter().map(String::len).max().unwrap_or(0);
     let w_function = shown.iter().map(|it| it.function.chars().count()).max();
     let w_function = w_function.unwrap_or(0);
-    for it in shown {
+    for (it, place) in shown.iter().zip(&places) {
         let (named, more) = named(&it.unused_values, has_run);
         let more = more.map_or_else(String::new, |more| format!(" and {more}"));
         let _ = writeln!(
             out,
-            " line {:<w_line$}  {:<w_function$}   {}{more}",
-            it.line,
+            " {place:<w_line$}  {:<w_function$}   {}{more}",
             it.function,
             named.join(", ")
         );
@@ -204,16 +227,77 @@ pub(super) fn lines(shown: &[UnusedInPattern], hidden: usize, has_run: bool, out
     }
 }
 
-/// A long pattern up to the last alternative that fits.
-pub(super) fn short(pattern: &str) -> String {
-    let Some((end, _)) = pattern.char_indices().nth(SHOWN) else {
-        return pattern.to_string();
+/// `line 3` for each entry, and `line 3:9` for those on one line that look the same. `look` is
+/// `None` for one that never needs it.
+pub(super) fn lines_of<T, L: PartialEq>(
+    entries: &[T],
+    place: impl Fn(&T) -> (u32, u32),
+    look: impl Fn(&T) -> Option<L>,
+) -> Vec<String> {
+    let looks: Vec<(u32, Option<L>)> = entries.iter().map(|it| (place(it).0, look(it))).collect();
+    (entries.iter().zip(&looks))
+        .map(|(it, own)| {
+            let (line, column) = place(it);
+            if own.1.is_some() && looks.iter().filter(|look| *look == own).count() > 1 {
+                format!("line {line}:{column}")
+            } else {
+                format!("line {line}")
+            }
+        })
+        .collect()
+}
+
+/// Long code up to the last alternative that fits. A text that is cut keeps its end.
+pub(super) fn short(code: &str) -> String {
+    let Some((end, _)) = code.char_indices().nth(SHOWN) else {
+        return code.to_string();
     };
-    let start = &pattern[..end];
-    match start.rfind(" | ") {
-        Some(at) => format!("{} | ...", &start[..at]),
-        None => format!("{start}..."),
+    let (mut signs, mut cut_text) = (Vec::new(), None);
+    let mut at = 0;
+    while let Some(sign) = code[at..].chars().next() {
+        let (length, close) = text_at(code, at).unwrap_or_else(|| (sign.len_utf8(), String::new()));
+        if at < end && end < at + length {
+            cut_text = Some(close);
+        }
+        if code[at..].starts_with(" | ") {
+            signs.push(at);
+        }
+        at += length;
     }
+    if let Some(sign) = signs.iter().rfind(|sign| **sign + 3 <= end) {
+        return format!("{} | ...", &code[..*sign]);
+    }
+    let more = if signs.is_empty() { "" } else { " | ..." };
+    match cut_text {
+        Some(close) => format!("{}...{close}{more}", &code[..end]),
+        None => format!("{}...", &code[..end]),
+    }
+}
+
+/// How long the text or the character is that starts here, and what closes it.
+fn text_at(code: &str, at: usize) -> Option<(usize, String)> {
+    let inside = code[at..].strip_prefix(['"', '\''])?;
+    let close = &code[at..=at];
+    let before = code[..at].trim_end_matches('#');
+    let hashes = &code[before.len()..at];
+    let is_raw = close == "\"" && before.ends_with('r');
+    if is_raw {
+        let close = format!("\"{hashes}");
+        let length = inside.find(&close)? + 1 + close.len();
+        return Some((length, close));
+    }
+    // Without an end so near it is the name of a lifetime.
+    let is_character = inside.starts_with('\\') || inside.chars().nth(1) == Some('\'');
+    if close == "'" && !is_character {
+        return None;
+    }
+    let mut is_escaped = false;
+    let end = inside.find(|c: char| {
+        let is_end = !is_escaped && close.starts_with(c);
+        is_escaped = !is_escaped && c == '\\';
+        is_end
+    })?;
+    Some((end + 2, close.to_string()))
 }
 
 #[cfg(test)]
@@ -275,7 +359,7 @@ mod tests {
     const LIST: &str = "fn f(a: &str) -> u8 {
     match a {
         \"/\"
-        | \"c:\"
+        | \"c:\" // A drive.
         | \"d:\"
         | \"e:\" => g(),
         _ => h(),
@@ -429,11 +513,70 @@ Values that no test uses (1 of 2 patterns):
     }
 
     #[test]
+    fn what_can_be_another_alternative_too_is_not_named() {
+        let source = "fn f(a: u8) -> bool { matches!(a, 1..=5 | 3..=9) }";
+        let report = report(source, &[], &["without 1..=5", "without 1"], 20);
+        assert_eq!(report.not_reached, 2);
+        let text = entries_of(&report);
+        assert!(text.contains(" f   1\n"), "{text}");
+        // A constant can be 3.
+        let source = "fn f(a: u8) -> bool { matches!(a, X | 3 | 4) }";
+        let report = self::report(source, &[], &["without 3"], 20);
+        assert_eq!(entries_of(&report), "");
+    }
+
+    #[test]
+    fn a_long_change_is_cut_too() {
+        let long = format!("\"{}\"", "a".repeat(300));
+        let source = format!("fn f(a: &str) -> bool {{ matches!(a, \"b\" | {long}) }}");
+        let report = report(&source, &[&format!("without {long}")], &[], 20);
+        assert_eq!(
+            report.survivors[0].replacements,
+            [format!("without {long}")]
+        );
+        let text = entries_of(&report);
+        assert!(text.contains("aaa...\"\n"), "{text}");
+        assert!(text.lines().all(|line| line.len() < 130), "{text}");
+    }
+
+    #[test]
+    fn two_that_look_the_same_have_their_column() {
+        let source = "fn f(a: u8, b: u8) -> bool { matches!(a, 1 | 2) && matches!(b, 1 | 2) }
+fn g(a: u8) -> bool { matches!(a, 1 | 2) }
+";
+        let report = report(source, &[], &["without 2"], 20);
+        let text = entries_of(&report);
+        assert!(
+            text.ends_with(":\n line 1:42  f   2\n line 1:64  f   2\n line 2     g   2\n"),
+            "{text}"
+        );
+        let report = self::report(source, &["without 2"], &[], 20);
+        let text = entries_of(&report);
+        for line in [
+            " line 1:42  f   match   1 | 2  ->  without 2\n",
+            " line 1:64  f   match   1 | 2  ->  without 2\n",
+            " line 2     g   match   1 | 2  ->  without 2\n",
+        ] {
+            assert!(text.contains(line), "{text}");
+        }
+    }
+
+    #[test]
     fn a_pattern_is_cut_between_two_alternatives() {
         assert_eq!(short("1 | 2"), "1 | 2");
         let long = "é".repeat(SHOWN);
         assert_eq!(short(&long), long);
         assert_eq!(short(&format!("{long}é")), format!("{long}..."));
         assert_eq!(short(&format!("a | {long}")), "a | ...");
+        // Not in a text, and that has an end.
+        let bar = format!("\"a | {long}\"");
+        let cut = format!("\"a | {}...\"", "é".repeat(SHOWN - 5));
+        assert_eq!(short(&bar), cut);
+        assert_eq!(short(&format!("{bar} | 1")), format!("{cut} | ..."));
+        assert_eq!(short(&format!("'|' | '\\'' | {bar}")), "'|' | '\\'' | ...");
+        assert_eq!(
+            short(&format!("r#\"\" | {long}\"#")),
+            format!("r#\"\" | {}...\"#", "é".repeat(SHOWN - 7))
+        );
     }
 }

@@ -226,7 +226,8 @@ impl TriageReport {
             }
             out.push('\n');
             if let Some(worst) = &row.worst {
-                let first = worst.replacements.first().map_or("", String::as_str);
+                let first = worst.replacements.first();
+                let first = first.map_or_else(String::new, |first| worst.shown_change(first));
                 let _ = writeln!(
                     out,
                     "{:w_file$}   worst: line {}  {}   {}   {}  ->  {first}",
