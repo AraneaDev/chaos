@@ -86,8 +86,8 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
   the user.
 - **`covered`**: changes that were not tested, because another change on the same line covers them. A
   test that catches that one mostly catches these too. In a loop or a callback, changes that turn a
-  test around (`!a`, `!=` for `==`) are never left out. A line that is not in the report can still be
-  weak when its test:
+  test around (`!a`, `!=` for `==`, `>=` for `<`) are never left out. A line that is not in the
+  report can still be weak when its test:
   - asks the comparison more than once and only looks at a total. In a loop other changes can cancel
     out (3 and 7 with `a < 5` and `a > 5`), and with several calls of the function any can;
   - only expects an error from that line, or only looks at an effect of reading a key or a property;

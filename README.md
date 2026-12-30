@@ -184,7 +184,7 @@ The report only claims what was measured. The line under a place says what no te
 
 #### Changes that another one covers
 
-Chaos leaves out a change when another one on the same line covers it. Take `if a < 5`. Where "always false" gives another answer than your code, so does `a >= 5`, and it is the same answer. A test that asks this once and catches the first catches the second, so testing both tells you nothing new. If no test catches the first, that one is in the report and names the line. On files of my own projects this takes away about 22% of the changes in PHP, 21% in TypeScript, 12% in Python and 9% in Rust. I tested nearly all changes of those files, also the ones that go, and each line that had a survivor still has one.
+Chaos leaves out a change when another one on the same line covers it. Take `if a < 5`. Where "always false" gives another answer than your code, so does `a >= 5`, and it is the same answer. A test that asks this once and catches the first catches the second, so testing both tells you nothing new. If no test catches the first, that one is in the report and names the line. On files of my own projects this takes away about 21% of the changes in PHP, 20% in TypeScript, 12% in Python and 8% in Rust. I tested nearly all changes of those files, also the ones that go, and each line that had a survivor still has one.
 
 The report says how many changes were left out, and `--list` names each one with the change that covers it. They are not in the score. The other changes keep their numbers.
 
@@ -196,7 +196,7 @@ These can go:
 
 When I was not sure, the change stays:
 
-- In a loop, and in a function that is written in another one or given to a call, a change that turns the test around is never left out: `!a`, `xor`, and `!=` for `==`. With "a%", `==` in `text.bytes().filter(|c| *c == b'%').count()` can become `!=` and the count is still 1, while "always true" and "always false" are both caught.
+- In a loop, and in a function that is written in another one or given to a call, a change that turns the test around is never left out: `!a`, `xor`, `!=` for `==`, and `>=` for `<`. With "a%", `==` in `text.bytes().filter(|c| *c == b'%').count()` can become `!=` and the count is still 1, while "always true" and "always false" are both caught.
 - `===` and `==` never cover each other, and neither do `is` and `==` in Python. Only a value of another type or another object tells those apart, so they often survive good tests.
 - "Always true" and "always false" cover nothing when the test calls something that may do more than answer. Chaos knows a short list of functions that only answer, such as `len`, `count` and `Array.isArray`. An assignment, `await` or `yield` counts as doing more, and so does `in` in Python, unless what it looks in is written out there.
 - A comparison that can raise an error where your code does not covers nothing. In Python an order (`<`, `<=`, `>`, `>=`) only covers something next to a number, a text or `len()`, and next to `None` it covers nothing.
