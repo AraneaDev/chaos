@@ -804,6 +804,32 @@ impl Skipped {
     }
 }
 
+/// What a triage of a folder would look at, with nothing counted, copied or run.
+#[derive(Debug, Default)]
+pub struct FilesBelow {
+    /// Real paths.
+    pub files: Vec<PathBuf>,
+    /// Those that cannot be audited, with the reason.
+    pub failed: Vec<(PathBuf, String)>,
+    /// What was skipped, and what could not be listed.
+    pub notes: Vec<String>,
+}
+
+/// The files that a triage of `folder` would choose from.
+pub fn files_in(
+    folder: &Path,
+    user: &UserSettings,
+    stop: &CancellationToken,
+) -> Result<FilesBelow, AuditError> {
+    let found = sources(&[folder.to_path_buf()], None, user, stop)?;
+    let failed = found.failed.into_iter();
+    Ok(FilesBelow {
+        files: found.planned.into_iter().map(|p| p.file).collect(),
+        failed: failed.map(|(e, file)| (file, reason_of(&e))).collect(),
+        notes: found.notes,
+    })
+}
+
 /// The source files below `paths`, or the changed ones with `diff_base`. A file that is named
 /// is taken as it is. A folder gives its source files, not the tests, `.d.ts` files, hidden
 /// folders, `node_modules`, environments, what `exclude` names or what git ignores, also in a

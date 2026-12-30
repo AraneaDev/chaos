@@ -234,14 +234,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     Command::SelfUpdate(args) => return run_self_update(args),
                     _ => {}
                 }
-                let mut user = match user_settings() {
+                let user = match user_with_host() {
                     Ok(user) => user,
                     Err(error) => return fail(&error),
-                };
-                // Every start, and never kept: what was installed since is found.
-                user.host = match Env::of_this_process() {
-                    Ok(env) => check(&user, &env),
-                    Err(error) => return fail(&error.to_string()),
                 };
                 match cli.command {
                     Command::Audit(args) => run_audit(args, &user).await,
@@ -273,6 +268,15 @@ fn user_settings() -> Result<UserSettings, String> {
     let working_dir = std::env::current_dir()
         .map_err(|error| format!("cannot find the current folder: {error}"))?;
     load_user_settings(&working_dir).map_err(|error| error.to_string())
+}
+
+/// The user's settings with what this machine can run. Asked at every start, and never kept: what
+/// was installed since is found.
+pub(crate) fn user_with_host() -> Result<UserSettings, String> {
+    let mut user = user_settings()?;
+    let env = Env::of_this_process().map_err(|error| error.to_string())?;
+    user.host = check(&user, &env);
+    Ok(user)
 }
 
 /// A language that is off is no failure here: saying so is what the check is for.
@@ -367,11 +371,7 @@ fn run_setup(args: &SetupArgs) -> ExitCode {
     };
     let mut out = std::io::stdout();
     // What this machine can run, as every start checks it.
-    let host = user_settings().and_then(|mut user| {
-        let env = Env::of_this_process().map_err(|error| error.to_string())?;
-        user.host = check(&user, &env);
-        Ok(user.host.text())
-    });
+    let host = user_with_host().map(|user| user.host.text());
     let _ = match host {
         Ok(text) => writeln!(out, "This machine:\n{text}"),
         Err(error) => writeln!(out, "The language check is skipped: {error}\n"),

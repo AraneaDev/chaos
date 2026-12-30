@@ -248,21 +248,89 @@ pub fn earlier(root: &Path, file: &Path, fingerprint: &str) -> Vec<SavedRun> {
     )
 }
 
-fn earlier_in(cache: &Path, root: &Path, file: &Path, fingerprint: &str) -> Vec<SavedRun> {
-    // Reading makes no folder.
-    if fingerprint.is_empty() || !cache.join("chaos").join(RUNS_DIR).exists() {
-        return Vec::new();
+/// The first part of a saved run, without its mutants.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Head {
+    /// Another one than `VERSION` when another version of Chaos saved it. Then `load` refuses it.
+    pub version: u32,
+    pub id: RunId,
+    pub saved_at: u64,
+    pub file: PathBuf,
+    #[serde(default)]
+    limit: Limit,
+}
+
+impl Head {
+    /// Whether it is a run of the whole file. The time can have been up before its end.
+    pub fn is_whole(&self) -> bool {
+        self.limit == Limit::default()
     }
-    let Ok(folder) = folder_in(cache) else {
+}
+
+/// The saved runs of files below `folder`, the newest first. One that cannot be read is left out.
+pub fn below(folder: &Path) -> Vec<Head> {
+    cache().map_or_else(|_| Vec::new(), |cache| below_in(&cache, folder))
+}
+
+fn below_in(cache: &Path, below: &Path) -> Vec<Head> {
+    let Some(folder) = folder_if_there(cache) else {
         return Vec::new();
     };
-    let Ok(entries) = fs::read_dir(&folder) else {
-        return Vec::new();
-    };
-    let ids = entries.flatten().filter_map(|entry| {
+    let heads = ids_in(&folder).filter_map(|id| {
+        let head = head_of(&path_in(&folder, &id))?;
+        (head.id == id && head.file.starts_with(below)).then_some(head)
+    });
+    let mut heads: Vec<Head> = heads.collect();
+    heads.sort_by(|a, b| (b.saved_at, &b.id.0).cmp(&(a.saved_at, &a.id.0)));
+    heads
+}
+
+/// Where the mutants begin. In a string of the JSON a quote has a backslash before it, so this
+/// stands nowhere else.
+const MUTANTS: &[u8] = br#","mutants":["#;
+/// The notes and the fingerprint are before the mutants, and take far less than this.
+const HEAD_BYTES: u64 = 256 * 1024;
+
+/// Reads no more of the file than its first part, because the mutants can take megabytes.
+fn head_of(path: &Path) -> Option<Head> {
+    let mut start = Vec::new();
+    let file = open(path).ok()?;
+    (&file).take(HEAD_BYTES).read_to_end(&mut start).ok()?;
+    match start
+        .windows(MUTANTS.len())
+        .position(|part| part == MUTANTS)
+    {
+        Some(at) => {
+            start.truncate(at);
+            start.push(b'}');
+        }
+        // Another version can have it elsewhere.
+        None => start = read(path).ok()?,
+    }
+    serde_json::from_slice(&start).ok()
+}
+
+/// Reading makes no folder.
+fn folder_if_there(cache: &Path) -> Option<PathBuf> {
+    let is_there = cache.join("chaos").join(RUNS_DIR).exists();
+    is_there.then(|| folder_in(cache).ok()).flatten()
+}
+
+fn ids_in(folder: &Path) -> impl Iterator<Item = RunId> + use<> {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.filter_map(|entry| {
         let name = entry.file_name();
         name.to_str()?.strip_suffix(".json")?.parse::<RunId>().ok()
-    });
+    })
+}
+
+fn earlier_in(cache: &Path, root: &Path, file: &Path, fingerprint: &str) -> Vec<SavedRun> {
+    if fingerprint.is_empty() {
+        return Vec::new();
+    }
+    let Some(folder) = folder_if_there(cache) else {
+        return Vec::new();
+    };
     // Most runs are of other files or saw another project. The fingerprint stands before the
     // mutants, so the start of the file tells without reading or parsing all of it.
     let mentions = |id: &RunId| {
@@ -276,7 +344,7 @@ fn earlier_in(cache: &Path, root: &Path, file: &Path, fingerprint: &str) -> Vec<
         let has = |what: &[u8]| start.windows(what.len()).any(|part| part == what);
         has(fingerprint.as_bytes()) || !has(br#""mutants":"#)
     };
-    let mut runs: Vec<SavedRun> = ids
+    let mut runs: Vec<SavedRun> = ids_in(&folder)
         .filter(mentions)
         .filter_map(|id| load_in(cache, &id).ok())
         .filter(|run| {
@@ -423,7 +491,13 @@ fn load_in(cache: &Path, id: &RunId) -> Result<SavedRun, RunError> {
 }
 
 fn read(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = fs::OpenOptions::new()
+    let mut text = Vec::new();
+    open(path)?.read_to_end(&mut text)?;
+    Ok(text)
+}
+
+fn open(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
         .read(true)
         // Not through a link, and without waiting for whoever is at the other end of a pipe.
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -431,9 +505,7 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("it is not a regular file"));
     }
-    let mut text = Vec::new();
-    file.read_to_end(&mut text)?;
-    Ok(text)
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -523,6 +595,52 @@ mod tests {
         let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
         assert_eq!(mode(&folder), 0o700);
         assert_eq!(mode(&folder.join("7f3a2c.json")), 0o600);
+    }
+
+    #[test]
+    fn the_runs_below_a_folder_are_told_by_their_first_part() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(below_in(tmp.path(), Path::new("/p")), []);
+        assert!(
+            !tmp.path().join("chaos").exists(),
+            "reading makes no folder"
+        );
+        let whole = SavedRun {
+            limit: Limit::default(),
+            saved_at: 20,
+            // What looks like the mutants, in a string.
+            notes: vec![r#"","mutants":["#.into()],
+            ..run("aaaaaa")
+        };
+        let part = SavedRun {
+            saved_at: 30,
+            ..run("bbbbbb")
+        };
+        let other = SavedRun {
+            file: "/pq/a.py".into(),
+            ..run("cccccc")
+        };
+        for run in [&whole, &part, &other] {
+            save_in(tmp.path(), run.clone()).unwrap();
+        }
+        let folder = tmp.path().join("chaos/runs");
+        let old = r#"{"version":3,"id":"dddddd","saved_at":10,"root":"/p","file":"/p/b.py"}"#;
+        fs::write(folder.join("dddddd.json"), old).unwrap();
+        fs::write(folder.join("eeeeee.json"), "{").unwrap();
+
+        let heads = below_in(tmp.path(), Path::new("/p"));
+        let told: Vec<_> = (heads.iter())
+            .map(|h| (h.id.0.as_str(), h.version, h.is_whole()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("bbbbbb", VERSION, false),
+                ("aaaaaa", VERSION, true),
+                ("dddddd", 3, true)
+            ]
+        );
+        assert_eq!(heads[2].file, Path::new("/p/b.py"));
     }
 
     #[test]

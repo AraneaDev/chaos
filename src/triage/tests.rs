@@ -98,6 +98,25 @@ fn the_weakest_file_comes_first() {
 }
 
 #[test]
+fn the_files_of_a_folder_are_told_without_an_audit() {
+    let folder = Folder::new();
+    folder.write("src/price.py", "a = 1\n");
+    folder.write("src/tax.py", "a = (\n");
+    folder.write("tests/test_price.py", "");
+    let stop = CancellationToken::new();
+    let below = files_in(&folder.root, &folder.user(), &stop).unwrap();
+    // One that cannot be read as code is found too: only an audit reads it.
+    let src = folder.root.join("src");
+    assert_eq!(below.files, [src.join("price.py"), src.join("tax.py")]);
+    assert_eq!(below.failed, []);
+    assert!(
+        below.notes[0].contains("Skipped folders: tests"),
+        "{:?}",
+        below.notes
+    );
+}
+
+#[test]
 fn the_source_files_of_a_php_project_are_audited() {
     let folder = Folder::new();
     folder.write("composer.json", "{}");
