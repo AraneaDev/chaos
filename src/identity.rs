@@ -377,7 +377,13 @@ fn statements_around(
 }
 
 fn replacement_of(mutant: &Mutant, pieces_of: &dyn Fn(&str) -> Vec<Piece>) -> String {
-    let text = &mutant.replacement;
+    let mut text = mutant.replacement.as_str();
+    // The word is not code, and with the space the key can be read.
+    let word = match mutant.place {
+        Place::Pattern { .. } => "without ",
+        _ => "",
+    };
+    text = text.strip_prefix(word).unwrap_or(text);
     let mut pieces = pieces_of(text);
     sort(&mut pieces);
     let all = Span {
@@ -389,7 +395,7 @@ fn replacement_of(mutant: &Mutant, pieces_of: &dyn Fn(&str) -> Vec<Piece>) -> St
     if out.is_empty() {
         return text.trim().to_string();
     }
-    out
+    format!("{word}{out}")
 }
 
 /// The tokens in `span`, so that code which is read as other tokens or has another structure has

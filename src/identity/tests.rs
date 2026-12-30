@@ -1081,3 +1081,13 @@ fn brackets_around_the_value_of_a_typescript_statement_are_layout() {
         assert_eq!(typescript(before), typescript(after), "{before}");
     }
 }
+
+#[test]
+fn a_part_of_a_rust_pattern_is_set_apart_from_the_word_before_it() {
+    let source = "fn f(a: A) -> u8 { match a { \"b\" | (1,  2) | 3 => 1, _ => 2 } }";
+    let keys = keys_of(source, Rust).into_iter();
+    let keys: Vec<String> = (keys.filter(|key| key.replacement.starts_with("without")))
+        .map(|key| key.replacement)
+        .collect();
+    assert_eq!(keys, ["without \"b\"", "without (1,2)", "without 3"]);
+}
