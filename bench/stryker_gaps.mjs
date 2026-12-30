@@ -227,6 +227,7 @@ class File {
       end: statement.end,
       made: new Map(),
       leftOut: new Map(),
+      covered: new Set(),
       unchanged: program(source.slice(statement.start, statement.end), name),
     }))
   }
@@ -428,12 +429,14 @@ async function compare({ name, source, listing }) {
     throw new Error(`the printer gives another program for line ${misprinted.statement.loc.start.line}`)
   }
   const place = offsets(source)
-  for (const kind of ['mutants', 'left_out', 'skipped']) {
-    for (const each of listing[kind]) {
-      each.start = place(each.start)
-      each.end = place(each.end)
-    }
+  const covers = listing.covered.map((each) => each.covered_by)
+  for (const each of [...listing.mutants, ...listing.left_out, ...listing.skipped, ...listing.covered, ...covers]) {
+    each.start = place(each.start)
+    each.end = place(each.end)
   }
+  // Only a change that is made itself, on the same line, can cover another one.
+  const hasCover = ({ line, covered_by: cover }) => cover.line === line
+    && listing.mutants.some((each) => Object.keys(cover).every((key) => each[key] === cover[key]))
   const gaps = []
   const counts = {}
   const count = (what) => (counts[what] = (counts[what] ?? 0) + 1)
@@ -443,12 +446,15 @@ async function compare({ name, source, listing }) {
       line: each.line, kind: `${each.mutator} of Chaos ${fault}`,
       original: short(each.original), replacement: short(each.written), chaos: [],
     })
-  for (const each of [...listing.mutants, ...listing.left_out]) {
+  for (const each of [...listing.mutants, ...listing.left_out, ...listing.covered]) {
     const part = file.partAt(each.start, each.end)
     const tree = part && file.typed(part, each)
     if (each.reason === BREAKS_FILE || !tree) broken(each, 'does not compile')
     else if (tree === part.unchanged) count('of Chaos that change nothing')
     else if (each.reason) part.leftOut.set(tree, each.reason)
+    else if (each.covered_by) {
+      if (hasCover(each)) part.covered.add(tree)
+    }
     else part.made.set(tree, each)
   }
 
@@ -462,6 +468,7 @@ async function compare({ name, source, listing }) {
     if (tree === null) count('does not compile')
     else if (tree === part.unchanged) count('changes nothing')
     else if (part.made.has(tree)) count('made by Chaos')
+    else if (part.covered.has(tree)) count('covered by another change on the same line')
     else if ((reason = exception(file, part, mutant, node))) count(`exception: ${reason}`)
     else if ((reason = notMade(part, tree, node, listing))) count(`reported as skipped: ${reason}`)
     else {

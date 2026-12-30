@@ -35,7 +35,7 @@ class Gaps(unittest.TestCase):
         cls.helper.close()
         cls.folder.cleanup()
 
-    def compare(self, source, *made, left_out=(), skipped=()):
+    def compare(self, source, *made, left_out=(), skipped=(), covered=()):
         """Infection changes nothing outside of methods, so that is where it goes,
         unless it is a whole file."""
         source = whole(source)
@@ -45,7 +45,8 @@ class Gaps(unittest.TestCase):
         with open(path, "w", encoding="utf-8", newline="") as opened:
             opened.write(source)
         changes = [change(source, *each) if isinstance(each, tuple) else each for each in made]
-        answer = self.helper.compare(path, source, {"mutants": changes, "left_out": list(left_out), "skipped": list(skipped)})
+        listing = {"mutants": changes, "left_out": list(left_out), "skipped": list(skipped), "covered": list(covered)}
+        answer = self.helper.compare(path, source, listing)
         self.assertNotIn("error", answer, source)
         return answer
 
@@ -56,6 +57,17 @@ class Gaps(unittest.TestCase):
     def excused(self, source, *made):
         answer = self.compare(source, *made)
         return [name.split(": ")[1] for name in answer["counts"] if name.startswith("exception: ")]
+
+    def test_a_covered_change_is_no_gap_when_its_cover_is_made_on_the_same_line(self):
+        source = whole("return $a && $b;")
+        cover = change(source, "$a && $b", "false", "condition")
+        left = change(source, "$a && $b", "!($a && $b)", "logic", covered_by=cover)
+        gone = lambda *made, covered: "LogicalAndNegation" in self.missing(source, *made, covered=covered)
+        self.assertFalse(gone(cover, covered=[left]))
+        # What says so has to be there.
+        self.assertTrue(gone(covered=[left]))
+        away = {**cover, "line": 2}
+        self.assertTrue(gone(away, covered=[{**left, "covered_by": away}]))
 
     def test_a_change_that_chaos_lacks_is_a_gap(self):
         answer = self.compare("$x = $a + $b;", ("$a + $b", "$a * $b", "arithmetic"))

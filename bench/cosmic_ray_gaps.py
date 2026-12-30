@@ -7,8 +7,8 @@ list their changes. Each changed file is read as a syntax tree, and two changes 
 when their trees are, after `simplified` has taken away differences that no program can
 notice. A change of cosmic-ray that Chaos does not make is printed, unless it changes
 nothing, does not compile, or is one of the exceptions that the README names: those are
-counted by their reason. No change stands for another one: a class can give any operator a
-meaning of its own. A change of Chaos is read as it is written into the file, which can differ
+counted by their reason. So is one that Chaos leaves out because another change on the same line
+covers it, but only when that other change is made. A change of Chaos is read as it is written into the file, which can differ
 from how it is shown, and one that does not compile there is printed too. The exit code is 1
 when anything is printed.
 
@@ -483,7 +483,7 @@ def broken(source, listing):
     """The changes of Chaos that do not work in the file, as `compare` gives them. Where
     nothing is written between two words they can also become one, a name the file lacks."""
     known = known_names(source)
-    for each in listing["mutants"] + listing["left_out"]:
+    for each in listing["mutants"] + listing["left_out"] + listing["covered"]:
         text = chaos_source(source, each)
         if each.get("reason") == NOT_VALID or text and simplified(text) is None:
             fault = "does not compile"
@@ -537,6 +537,7 @@ def compare(source, listing, changes):
     unchanged = simplified(source)
     known = known_names(source)
     made = {simplified(text) for m in listing["mutants"] if (text := chaos_source(source, m))}
+    covered = {simplified(chaos_source(source, c)) for c in listing["covered"] if has_cover(listing, c)}
     counts = collections.Counter()
     gaps = list(broken(source, listing))
     for operator, start, changed in changes:
@@ -549,6 +550,8 @@ def compare(source, listing, changes):
             counts["changes nothing"] += 1
         elif tree in made:
             counts["made by Chaos"] += 1
+        elif tree in covered:
+            counts["covered by another change on the same line"] += 1
         elif not names(changed) <= known:
             # cosmic-ray types `is not` over the operator of `a==b`, which gives `a is notb`.
             counts["two words that cosmic-ray ran together"] += 1
@@ -561,6 +564,12 @@ def compare(source, listing, changes):
             text = "".join(changed.splitlines()[line - 1 : line])
             gaps.append((line, operator, text.strip()))
     return gaps, counts
+
+
+def has_cover(listing, change):
+    """Whether what covers this change is made, on the same line."""
+    cover = change["covered_by"]
+    return cover["line"] == change["line"] and any(cover.items() <= m.items() for m in listing["mutants"])
 
 
 def not_made(source, listing, operator, at):
@@ -590,8 +599,12 @@ def in_source(data, listing):
         before = data[:at]
         return at - before.count(b"\r\n") - (len(MARK) if before.startswith(MARK) else 0)
 
+    def place(each):
+        cover = {"covered_by": place(each["covered_by"])} if "covered_by" in each else {}
+        return {**each, "start": moved(each["start"]), "end": moved(each["end"]), **cover}
+
     return {
-        kind: [{**each, "start": moved(each["start"]), "end": moved(each["end"])} for each in some]
+        kind: [place(each) for each in some]
         for kind, some in listing.items()
         if isinstance(some, list)
     }

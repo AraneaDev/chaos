@@ -471,6 +471,9 @@ final class Part
     public array $made = [];
     /** @var array<string, string> What it leaves out, with the reason. */
     public array $leftOut = [];
+
+    /** @var array<string, true> */
+    public array $covered = [];
     public readonly string $unchanged;
 
     /** @param list<Node> $nodes */
@@ -1089,7 +1092,10 @@ function compare_file(string $path, ?array $listing): array
     $count = static function (string $what) use (&$counts): void {
         $counts[$what] = ($counts[$what] ?? 0) + 1;
     };
-    foreach ([...$listing['mutants'], ...$listing['left_out']] as $each) {
+    // Only a change that is made itself, on the same line, can cover another one.
+    $has_cover = static fn (array $each): bool => $each['covered_by']['line'] === $each['line']
+        && array_filter($listing['mutants'], static fn (array $made): bool => array_diff_assoc($each['covered_by'], $made) === []) !== [];
+    foreach ([...$listing['mutants'], ...$listing['left_out'], ...$listing['covered']] as $each) {
         $part = $file->partAt($each['start'], $each['end']);
         $program = $file->typed($part, $each);
         $reason = $each['reason'] ?? null;
@@ -1102,6 +1108,10 @@ function compare_file(string $path, ?array $listing): array
             $count('of Chaos that change nothing');
         } elseif ($reason !== null) {
             $part->leftOut[$program] = $reason;
+        } elseif (isset($each['covered_by'])) {
+            if ($has_cover($each)) {
+                $part->covered[$program] = true;
+            }
         } else {
             $part->made[$program] = $each;
         }
@@ -1122,6 +1132,8 @@ function compare_file(string $path, ?array $listing): array
             $count('changes nothing');
         } elseif (isset($part->made[$program])) {
             $count('made by Chaos');
+        } elseif (isset($part->covered[$program])) {
+            $count('covered by another change on the same line');
         } elseif ($reason = not_made($part, $program, $mutation, $node, $listing)) {
             $count("reported as skipped: {$reason}");
         } elseif ($reason = exception($file, $part, $mutation, $node, $listing)) {

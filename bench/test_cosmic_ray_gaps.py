@@ -23,8 +23,13 @@ def mutant(source, mutator, original, replacement, written=None):
     }
 
 
-def listing(*mutants, skipped=(), left_out=()):
-    return {"mutants": list(mutants), "skipped": list(skipped), "left_out": list(left_out)}
+def listing(*mutants, skipped=(), left_out=(), covered=()):
+    return {
+        "mutants": list(mutants),
+        "skipped": list(skipped),
+        "left_out": list(left_out),
+        "covered": list(covered),
+    }
 
 
 def changed(source, operator, old, new):
@@ -274,13 +279,31 @@ class Comparing(unittest.TestCase):
         out = listing(left_out=[{**bad, "reason": gaps.NOT_VALID}])
         self.assertEqual(gaps.compare(source, out, [])[0], [line])
 
+    def test_a_covered_change_is_no_gap_when_its_cover_is_made_on_the_same_line(self):
+        source = "def f(a):\n    if a < 5:\n        g()\n"
+        change = changed(source, "ReplaceComparisonOperator_Lt_Eq", "<", "==")
+        cover = mutant(source, "condition", "a < 5", "False")
+        left = {**mutant(source, "boundary", "a < 5", "a == 5"), "covered_by": cover}
+        made = listing(cover, covered=[left])
+        found, counts = gaps.compare(source, made, [change])
+        self.assertEqual(found, [])
+        self.assertEqual(counts, {"covered by another change on the same line": 1})
+        # What says so has to be there.
+        other = mutant(source, "condition", "a < 5", "True")
+        self.assertEqual(len(gaps.compare(source, listing(other, covered=[left]), [change])[0]), 1)
+        away = {**cover, "line": 1}
+        left = {**left, "covered_by": away}
+        self.assertEqual(len(gaps.compare(source, listing(away, covered=[left]), [change])[0]), 1)
+
     def test_line_endings_and_a_byte_order_mark_do_not_move_a_place(self):
         data = b"\xef\xbb\xbfdef f(a, b):\r\n    return a - b\r\n"
         source = gaps.read(data)
         self.assertEqual(source, "def f(a, b):\n    return a - b\n")
         at = data.index(b"a - b")
         each = {"start": at, "end": at + 5}
-        listed = {"mutants": [each], "left_out": [], "skipped": [dict(each)]}
+        listed = listing(each, skipped=[dict(each)], covered=[{**each, "covered_by": each}])
+        place = gaps.in_source(data, listed)["covered"][0]
+        self.assertEqual(place["covered_by"]["start"], place["start"])
         for kind in ("mutants", "skipped"):
             place = gaps.in_source(data, listed)[kind][0]
             self.assertEqual(source.encode()[place["start"] : place["end"]], b"a - b")

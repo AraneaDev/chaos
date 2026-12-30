@@ -43,9 +43,9 @@ class Gaps(unittest.TestCase):
     def tearDownClass(cls):
         cls.helper.close()
 
-    def compare(self, source, *made, name="a.ts", left_out=(), skipped=()):
+    def compare(self, source, *made, name="a.ts", left_out=(), skipped=(), covered=()):
         changes = [change(source, *each) if isinstance(each, tuple) else each for each in made]
-        listing = {"mutants": changes, "left_out": list(left_out), "skipped": list(skipped)}
+        listing = {"mutants": changes, "left_out": list(left_out), "skipped": list(skipped), "covered": list(covered)}
         return self.helper.compare(name, source, listing)
 
     def missing(self, source, *made, **more):
@@ -53,6 +53,19 @@ class Gaps(unittest.TestCase):
         answer = self.compare(source, *made, **more)
         self.assertNotIn("error", answer, source)
         return [gap["replacement"] for gap in answer["gaps"]]
+
+    def test_a_covered_change_is_no_gap_when_its_cover_is_made_on_the_same_line(self):
+        source = "/* é */ if (a < 5) f();"
+        others = [("a < 5", text) for text in ("true", "a <= 5")] + [("f()", ";")]
+        cover = change(source, "a < 5", "false")
+        left = change(source, "a < 5", "a >= 5", covered_by=cover)
+        counts = self.compare(source, *others, cover, covered=[left])["counts"]
+        self.assertEqual(counts["covered by another change on the same line"], 1)
+        self.assertEqual(self.missing(source, *others, cover, covered=[left]), [])
+        # What says so has to be there.
+        self.assertIn("a >= 5", self.missing(source, *others, covered=[left]))
+        away = {**cover, "line": 2}
+        self.assertIn("a >= 5", self.missing(source, *others, away, covered=[{**left, "covered_by": away}]))
 
     def test_a_change_that_chaos_lacks_is_a_gap(self):
         answer = self.compare("x = a + b;", ("a + b", "a * b"))
