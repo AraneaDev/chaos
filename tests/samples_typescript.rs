@@ -664,7 +664,7 @@ async fn a_check_of_the_run_after_new_tests_says_what_they_catch() {
 
 const FUNCTIONS: &str = r#"export const less = (a, b) => a < b;
 export const twins = (names, name) => names.filter((each) => each === name).length;
-export function others(names, name) {
+export function unlike(names, name) {
   let count = 0;
   for (const each of names) {
     if (each !== name) count += 1;
@@ -705,7 +705,7 @@ test("all", () => {
   expect([it.alike("m"), it.alike("z")]).toEqual([true, false]);
   expect(it.named("a")).toBe(false);
   const names = ["b", "b", "a", "c"];
-  expect([it.twins(names, "b"), it.others(names, "b")]).toEqual([2, 2]);
+  expect([it.twins(names, "b"), it.unlike(names, "b")]).toEqual([2, 2]);
   expect([it.other("m"), it.other("a")]).toEqual([false, true]);
   expect(it.strange("m")).toBe(false);
   expect([it.both(false, false), it.both(true, false), it.both(false, true)]).toEqual(["no", "no", "no"]);
