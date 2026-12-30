@@ -8,6 +8,7 @@
 use super::matches::{is_for_the_rest, parts_of_arm};
 use super::*;
 use crate::mutant::Gone;
+use quote::ToTokens;
 use std::collections::BTreeSet;
 
 /// Where the alternatives and the ranges of a pattern are, for whoever writes the switches.
@@ -417,6 +418,97 @@ impl Out<'_> {
         known.into_iter().any(|(a, b)| self.is_apart(a, b))
     }
 
+    /// Whether it is certain that all of `narrow` that goes fits `wide`.
+    fn covers(&self, wide: &Pat, narrow: &Pat) -> bool {
+        let (wide, narrow) = (bare_pattern(wide), bare_pattern(narrow));
+        if takes_all(wide) {
+            return true;
+        }
+        match (wide, narrow) {
+            (_, Pat::Or(row)) => {
+                let mut path = self.path.iter();
+                return match path.find(|(it, _)| std::ptr::eq(*it, row)) {
+                    Some((_, case)) => self.covers(wide, case),
+                    None => row.cases.iter().all(|case| self.covers(wide, case)),
+                };
+            }
+            (Pat::Or(row), _) => return row.cases.iter().any(|case| self.covers(case, narrow)),
+            (Pat::Reference(a), Pat::Reference(b)) => return self.covers(&a.pat, &b.pat),
+            (Pat::Tuple(a), Pat::Tuple(b)) => return self.all_covered(&a.elems, &b.elems),
+            (Pat::Slice(a), Pat::Slice(b)) => return self.all_covered(&a.elems, &b.elems),
+            (Pat::TupleStruct(a), Pat::TupleStruct(b)) => {
+                return is_same_text(&a.path, &b.path) && self.all_covered(&a.elems, &b.elems);
+            }
+            (Pat::Struct(a), Pat::Struct(b)) => {
+                return is_same_text(&a.path, &b.path)
+                    && a.fields.iter().all(|a| {
+                        let mut same = b.fields.iter().filter(|b| a.member == b.member);
+                        match same.next() {
+                            Some(b) => self.covers(&a.pat, &b.pat),
+                            None => takes_all(&a.pat),
+                        }
+                    });
+            }
+            (Pat::Path(_), Pat::Path(_)) | (Pat::Ident(_), Pat::Ident(_)) => {
+                return is_same_text(wide, narrow);
+            }
+            (Pat::Lit(a), Pat::Lit(b)) => match (&a.lit, &b.lit) {
+                (Lit::Str(a), Lit::Str(b)) => return a.value() == b.value(),
+                (Lit::ByteStr(a), Lit::ByteStr(b)) => return a.value() == b.value(),
+                (Lit::Bool(a), Lit::Bool(b)) => return a.value == b.value,
+                _ => {}
+            },
+            _ => {}
+        }
+        let numbers = (self.numbers(wide), self.numbers(narrow));
+        matches!(numbers, (Some(a), Some(b)) if a.0 <= b.0 && b.1 <= a.1)
+    }
+
+    /// The same for what stands beside each other. A `..` is only known when it is the last one.
+    fn all_covered(
+        &self,
+        wide: &punctuated::Punctuated<Pat, Token![,]>,
+        narrow: &punctuated::Punctuated<Pat, Token![,]>,
+    ) -> bool {
+        let mut narrow = narrow.iter();
+        for (index, one) in wide.iter().enumerate() {
+            if is_rest(one) {
+                return index + 1 == wide.len();
+            }
+            let fits = |other: &Pat| !is_rest(other) && self.covers(one, other);
+            if !narrow.next().is_some_and(fits) {
+                return false;
+            }
+        }
+        narrow.next().is_none()
+    }
+
+    /// Several of them can take the numbers together.
+    fn is_covered_by_ranges<'a>(&self, it: &Pat, others: impl Iterator<Item = &'a Pat>) -> bool {
+        let Some((mut first, last)) = self.numbers(bare_pattern(it)) else {
+            return false;
+        };
+        let mut ranges = Vec::new();
+        let mut left: Vec<&Pat> = others.collect();
+        while let Some(other) = left.pop() {
+            match bare_pattern(other) {
+                Pat::Or(row) => left.extend(&row.cases),
+                other => ranges.extend(self.numbers(other)),
+            }
+        }
+        ranges.sort_unstable();
+        for (from, to) in ranges {
+            if from > first {
+                return false;
+            }
+            if to >= last {
+                return true;
+            }
+            first = first.max(to.saturating_add(1));
+        }
+        false
+    }
+
     fn numbers(&self, it: &Pat) -> Option<(i128, i128)> {
         match it {
             Pat::Lit(node) => {
@@ -476,6 +568,8 @@ impl Finder<'_> {
         for mut change in self.narrowed(&walk) {
             if let Some(reason) = cannot {
                 self.skip(Mutator::Match, change.span, reason);
+            } else if is_covered(&change.out) && !gives_another(&walk, &change.out) {
+                // Nothing changes when it goes.
             } else if self.does_the_same(pattern, &change.out, around.arms) {
                 change.out.is_careful = true;
                 if !self.does_the_same(pattern, &change.out, around.arms) {
@@ -490,10 +584,12 @@ impl Finder<'_> {
                     whole: span_of(pattern),
                     edit: change.edit,
                     gone: change.gone,
+                    overlaps: overlaps(&change.out),
                 };
                 let text = format!("without {}", self.splice(change.text, &[]));
                 let count = self.mutants.len();
-                self.emit_at(Mutator::Match, change.span, text, place);
+                let original = self.splice(change.span, &[]);
+                self.emit_full(Mutator::Match, change.span, original, text, place);
                 if let Some(made) = self.mutants.get_mut(count) {
                     made.written = Some(change.code);
                 }
@@ -569,6 +665,9 @@ impl Finder<'_> {
                     None => self.skip(Mutator::Match, span, NO_NEXT),
                 }
             }
+            if let (Some(_), RangeLimits::HalfOpen(_)) = (&range.end, &range.limits) {
+                self.skip(Mutator::Match, span, NO_LAST);
+            }
             if let (Some(last), RangeLimits::Closed(sign)) = (&range.end, &range.limits) {
                 let signs = sign.spans.map(place_of);
                 all.push(Narrowed {
@@ -633,15 +732,46 @@ impl Finder<'_> {
     }
 }
 
-/// Whether a value that goes can fit another alternative as well, where a name gets another part of
-/// it. A switch lets such a value through, with the names as they were.
+/// The other alternatives beside this one.
+fn others<'p>(row: &'p PatOr, case: &'p Pat) -> impl Iterator<Item = &'p Pat> {
+    row.cases.iter().filter(move |it| !std::ptr::eq(*it, case))
+}
+
+/// Whether a value that goes can fit another alternative as well.
+fn overlaps(out: &Out<'_>) -> bool {
+    let mut path = out.path.iter();
+    path.any(|(row, case)| others(row, case).any(|other| !out.is_apart(case, other)))
+}
+
+/// The same where a name gets another part of it. A switch lets such a value through, with the names
+/// as they were.
 fn gives_another(walk: &Walk<'_>, out: &Out<'_>) -> bool {
     out.path.iter().any(|(row, case)| {
         let span = span_of(*case);
         let has_names = walk.names.iter().any(|(name, _)| holds(span, *name));
-        let mut others = row.cases.iter().filter(|it| !std::ptr::eq(*it, *case));
-        has_names && others.any(|other| !out.is_apart(case, other))
+        has_names && others(row, case).any(|other| !out.is_apart(case, other))
     })
+}
+
+/// Whether it is certain that other alternatives take all that goes.
+fn is_covered(out: &Out<'_>) -> bool {
+    out.path.iter().any(|(row, case)| {
+        others(row, case).any(|other| out.covers(other, case))
+            || out.is_covered_by_ranges(case, others(row, case))
+    })
+}
+
+/// Whether every value fits.
+fn takes_all(it: &Pat) -> bool {
+    match bare_pattern(it) {
+        Pat::Wild(_) => true,
+        Pat::Ident(name) => !is_name_of_constant(name),
+        _ => false,
+    }
+}
+
+fn is_same_text(a: &impl ToTokens, b: &impl ToTokens) -> bool {
+    a.to_token_stream().to_string() == b.to_token_stream().to_string()
 }
 
 #[cfg(test)]
@@ -839,6 +969,82 @@ mod tests {
     }
 
     #[test]
+    fn what_another_alternative_takes_for_certain_stays() {
+        for (pattern, expected) in [
+            ("1..=5 | 3..=9", vec!["1..=5", "1", "3..=9", "9"]),
+            ("3 | 1..=5", vec!["1..=5", "1", "5"]),
+            ("1 | 1..=4", vec!["1..=4", "4"]),
+            // Two of them take it together.
+            ("1..=6 | 1..=3 | 4..=9", vec!["4..=9", "9"]),
+            ("'b' | 'a'..='c'", vec!["'a'..='c'", "'a'", "'c'"]),
+            ("\"b\" | \"b\"", vec![]),
+            ("Some(1) | Some(_)", vec!["Some(_)"]),
+            (
+                "Some(1 | 2) | Some(2) | None",
+                vec!["Some(1 | 2)", "1", "None"],
+            ),
+            ("(1, 2) | (1, ..)", vec!["(1, ..)"]),
+            ("[1, 2] | [1, ..]", vec!["[1, ..]"]),
+            ("[1, ..] | [1, 2]", vec!["[1, ..]"]),
+            ("[1, .., 2] | [1, 2]", vec!["[1, .., 2]", "[1, 2]"]),
+            ("(1..=5, 2) | (5, _)", vec!["(1..=5, 2)", "1", "(5, _)"]),
+            ("B { c: 1, d: 2 } | B { c: 1, .. }", vec!["B { c: 1, .. }"]),
+            ("B { c: 1, .. } | B { c: 1, d: 2 }", vec!["B { c: 1, .. }"]),
+            // Not certain.
+            ("1..=X | 3", vec!["1..=X", "1", "X", "3"]),
+            ("X | 3", vec!["X", "3"]),
+            ("B(1) | C(_)", vec!["B(1)", "C(_)"]),
+        ] {
+            let src = format!("match a {{ {pattern} => b(), _ => h() }}");
+            let expected: Vec<String> = expected.iter().map(|it| format!("without {it}")).collect();
+            let made = left_out(&src);
+            let made: Vec<&str> = made
+                .iter()
+                .map(|it| it.split_once(" -> ").unwrap().1)
+                .collect();
+            assert_eq!(made, expected, "{pattern}");
+            assert_eq!(reasons(&src), [], "{pattern}");
+        }
+    }
+
+    #[test]
+    fn two_that_can_fit_with_a_name_are_skipped_and_counted() {
+        let src = "match a { (low, 1) | (3, low) => b(low), _ => h() }";
+        assert!(left_out(src).is_empty());
+        let noted = ["(low, 1)", "(3, low)"].map(|it| (it.to_string(), TWO_FIT));
+        assert_eq!(reasons(src), noted);
+    }
+
+    #[test]
+    fn the_end_that_a_range_does_not_name_is_counted() {
+        for (range, count) in [
+            ("1..9", 1),
+            ("..9", 1),
+            ("1..=9", 0),
+            ("1..", 0),
+            ("1..2", 0),
+        ] {
+            let src = format!("match a {{ {range} => b, _ => c }}");
+            let noted = vec![(range.to_string(), NO_LAST); count];
+            assert_eq!(reasons(&src), noted, "{src}");
+        }
+    }
+
+    #[test]
+    fn the_original_is_code_on_one_line() {
+        let src = "match a { \"b\" // B.\n | \"c\nd\" /* C. */ | (1, // D.\n 2) => b, _ => c }";
+        assert_eq!(
+            made(src, Match),
+            [
+                "1:11 \"b\" | \"c\\nd\" | (1, 2) -> never matches",
+                "1:11 \"b\" -> without \"b\"",
+                "2:4 \"c\\nd\" -> without \"c\\nd\"",
+                "3:15 (1, 2) -> without (1, 2)"
+            ]
+        );
+    }
+
+    #[test]
     fn two_names_can_be_of_one_type() {
         for (arms, count) in [
             ("P { a: 1 | 2 } => b(), Q { a: 1 } => c(), _ => b()", 1),
@@ -866,7 +1072,8 @@ mod tests {
             ("(c, 1) | (2, c)", 0),
             ("(1, c) | (2, c)", 2),
             ("(_, 1) | (2, _)", 2),
-            ("c @ (1 | 1..=2)", 4),
+            // The 1 is in both, so only the other two make a difference.
+            ("c @ (1 | 1..=2)", 2),
             ("(c, 1 | X)", 2),
             ("(c, 1 | 2) | (3, c)", 0),
         ] {

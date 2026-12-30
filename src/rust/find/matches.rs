@@ -43,7 +43,9 @@ impl Finder<'_> {
                     guard: guard.map(span_of),
                     colon: place_of(arm.fat_arrow_token.spans[0]).start,
                 };
-                self.emit_at(Mutator::Match, range, "never matches".to_string(), place);
+                let original = self.splice(range, &[]);
+                let never = "never matches".to_string();
+                self.emit_full(Mutator::Match, range, original, never, place);
             }
             let around = Around {
                 value: &node.expr,

@@ -87,6 +87,8 @@ enum Now<'a> {
 const NOT_REACHED_HINT: &str = "None of the tests that ran reaches this code.";
 /// For a part of a pattern. A test can get to the rest of it.
 const NOT_USED_HINT: &str = "None of the tests that ran uses this value here.";
+/// When another part may take the value as well.
+const NOT_NEEDED_HINT: &str = "None of the tests that ran uses a value here that only this takes.";
 const OTHER_COUNT: &str = "this change stands another number of times in its function now, so which one it was is not known";
 
 /// Tests again what survived or was not reached in this run. The time limit is that of
@@ -328,6 +330,7 @@ impl VerifyReport {
             }
             Some(SavedResult::NotReached) => {
                 let hint = match mutant.place {
+                    Place::Pattern { overlaps: true, .. } => NOT_NEEDED_HINT,
                     Place::Pattern { .. } => NOT_USED_HINT,
                     _ => NOT_REACHED_HINT,
                 };
@@ -610,6 +613,29 @@ mod tests {
         assert_eq!(hints(&report.now_caught), [None, None]);
         assert_eq!(hints(&report.gone), [None]);
         assert!(report.unknown.iter().all(|u| u.change.hint.is_none()));
+    }
+
+    #[test]
+    fn a_part_of_a_pattern_says_what_no_test_uses() {
+        let mut report = empty(vec![]);
+        for overlaps in [false, true] {
+            let mut now = mutant(1, "without 1");
+            let span = Span { start: 0, end: 1 };
+            now.place = Place::Pattern {
+                whole: span,
+                edit: span,
+                gone: crate::mutant::Gone::Alternative,
+                overlaps,
+            };
+            let now = Now::Made(&now, Some(&SavedResult::NotReached));
+            report.add(&saved(1, "without 1"), now, Language::Rust);
+        }
+        let hints: Vec<_> = report
+            .still_missed
+            .iter()
+            .map(|c| c.hint.as_deref())
+            .collect();
+        assert_eq!(hints, [Some(NOT_USED_HINT), Some(NOT_NEEDED_HINT)]);
     }
 
     #[test]

@@ -82,7 +82,14 @@ pub enum Place {
     /// Rust only: a pattern that takes less. The span is the alternative or the range that changes.
     /// `whole` is the pattern of the arm or the `let`, without its guard, and the same for all
     /// changes in it. Somebody who makes the change puts `Mutant::code` in the place of `edit`.
-    Pattern { whole: Span, edit: Span, gone: Gone },
+    /// `overlaps` is for when another alternative may take some of what goes: then a test can use
+    /// such a value without getting to this change.
+    Pattern {
+        whole: Span,
+        edit: Span,
+        gone: Gone,
+        overlaps: bool,
+    },
 }
 
 /// What a pattern no longer takes.

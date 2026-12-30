@@ -384,22 +384,8 @@ outcome = "killed"
 file = "src/lib.rs"
 line = 194
 mutator = "match"
-replacement = "without 3"
-outcome = "not_reached"
-
-[[mutant]]
-file = "src/lib.rs"
-line = 194
-mutator = "match"
 replacement = "without 3..=9"
 outcome = "killed"
-
-[[mutant]]
-file = "src/lib.rs"
-line = 194
-mutator = "match"
-replacement = "without 5"
-outcome = "not_reached"
 
 [[mutant]]
 file = "src/lib.rs"

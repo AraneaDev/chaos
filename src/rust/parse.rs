@@ -178,7 +178,7 @@ enum Last {
 
 /// All tokens in one list, or where the source is nested too deep. Goes down without calling
 /// itself.
-fn tokens_of(stream: TokenStream, source: &str) -> Result<Vec<Token>, usize> {
+pub(super) fn tokens_of(stream: TokenStream, source: &str) -> Result<Vec<Token>, usize> {
     let level = |stream: TokenStream, close| Level {
         rest: stream.into_iter(),
         close,

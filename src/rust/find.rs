@@ -36,7 +36,7 @@ mod patterns;
 mod testing;
 mod values;
 
-use super::parse::{STACK_BYTES, Token, TokenKind, place_of, read, span_of};
+use super::parse::{STACK_BYTES, Token, TokenKind, place_of, read, span_of, tokens_of};
 use crate::find::{FindError, FindOptions, Found, LineStarts, line_starts, normalise, numbered};
 use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
@@ -80,6 +80,7 @@ const LENT_MUT: &str = "a switch cannot read what the pattern borrows as `&mut`"
 const TWO_FIT: &str = "a value can fit two of these, and a name in them is another part of it then";
 const SAME_TYPE: &str = "a later arm does the same, unless two names here are of one type";
 const NO_NEXT: &str = "the value after the first one of this range is not known";
+const NO_LAST: &str = "a range with `..` does not name its last value";
 const UNSAFE: &str = "code that is marked unsafe as a whole";
 const DECLARATION: &str = "a declaration cannot hold a switch";
 const LET: &str = "a `let` cannot be a side of `||`";
@@ -361,6 +362,16 @@ pub(super) fn splice(
         end = span.end;
     }
     out
+}
+
+/// A part of a file as `splice` writes it.
+pub(crate) fn on_one_line(code: &str) -> String {
+    let tokens = (code.parse().ok()).and_then(|stream| tokens_of(stream, code).ok());
+    let end = code.len();
+    tokens.map_or_else(
+        || normalise(code),
+        |tokens| splice(code, &tokens, Span { start: 0, end }, &[]),
+    )
 }
 
 /// The last name of a path, without the types behind it.
