@@ -56,6 +56,22 @@ class Gaps(unittest.TestCase):
         listing["left_out"] = [{**ours(source, *each), "reason": why} for *each, why in left_out]
         return gaps.compare(source.encode(), [theirs(source, *change)], listing)
 
+    def test_a_covered_change_is_no_gap_when_its_cover_is_made_on_the_same_line(self):
+        source = "fn a(b: u8) -> bool { b < 5 }"
+        change = theirs(source, BINARY, "<", "==")
+        cover = ours(source, "condition", "b < 5", "false")
+        left = {**ours(source, "boundary", "b < 5", "(b) == (5)"), "covered_by": cover}
+
+        def compare(made, covered):
+            listing = {"mutants": made, "skipped": [], "left_out": [], "covered": [covered]}
+            return gaps.compare(source.encode(), [change], listing)
+
+        answer = compare([cover], left)
+        self.assertEqual(answer, {"counts": {"covered by another change on the same line": 1}, "gaps": []})
+        self.assertEqual(len(compare([], left)["gaps"]), 1)
+        away = {**cover, "line": 2}
+        self.assertEqual(len(compare([away], {**left, "covered_by": away})["gaps"]), 1)
+
     def assert_same(self, source, change, *made):
         answer = self.compare(source, change, *made)
         self.assertEqual((answer["counts"], answer["gaps"]), ({"the same": 1}, []), (source, made))

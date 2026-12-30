@@ -338,6 +338,9 @@ class File:
         found = self.match(theirs, edit, self.listing["mutants"])
         if found:
             return f"exception: {found[0]}" if found[0] else "the same"
+        covered = [m for m in self.listing.get("covered", []) if has_cover(self.listing, m)]
+        if self.match(theirs, edit, covered):
+            return "covered by another change on the same line"
         for name, changes in (("left out", self.listing["left_out"]), ("ignored", self.listing.get("ignored", []))):
             if found := self.match(theirs, edit, changes):
                 return f"{name}: {found[1]['reason']}"
@@ -363,6 +366,12 @@ class File:
             "replacement": shown(self.with_edit(piece, edit)),
             "chaos": [f"{m['original']} -> {m['replacement']}"[:200] for m in there[:8]],
         }
+
+
+def has_cover(listing, change):
+    """Whether what covers this change is made, on the same line."""
+    cover = change["covered_by"]
+    return cover["line"] == change["line"] and any(cover.items() <= m.items() for m in listing["mutants"])
 
 
 def compare(source, mutants, listing):
