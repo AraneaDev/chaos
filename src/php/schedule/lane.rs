@@ -4,9 +4,9 @@
 use super::Work;
 use super::known::Tests;
 use crate::php::instrument::instrument;
-use crate::php::session::{End, JobEnd, Session, runtime_path};
+use crate::php::session::{End, Job, JobEnd, Session, runtime_path};
 use crate::process::Signal;
-use crate::sandbox::{CopyStates, Sandbox};
+use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use crate::schedule::Failure;
 use crate::schedule::bounds::Halt;
 use crate::schedule::signals::{Judge, Verdict};
@@ -23,6 +23,8 @@ pub struct Lane<'a> {
     session: Session,
     /// The audited file with the switches, for this copy.
     changed: String,
+    /// The loaded state of the copy is the one with that file in it.
+    has_noted: bool,
 }
 
 pub struct Ran {
@@ -52,6 +54,7 @@ impl<'a> Lane<'a> {
             sandbox,
             session: Session::new(ctx.runner, sandbox),
             changed: instrument(ctx.source, ctx.found, ctx.token, &runtime).source,
+            has_noted: false,
         })
     }
 
@@ -70,6 +73,10 @@ impl<'a> Lane<'a> {
         self.session.millis(&tests.job(None)).ok()
     }
 
+    pub fn half_of_the_time(&self) -> Duration {
+        self.work.bounds.left() / 2
+    }
+
     /// Runs tests that ran before without a mutant, up to the first defect. `reruns` is how often
     /// all runs of the mutant together can still be done again after a signal.
     pub async fn run_known(
@@ -79,8 +86,7 @@ impl<'a> Lane<'a> {
     ) -> Result<Ran, Halt> {
         let id = mutant.map(|(id, _)| id);
         // Too long a limit costs time, and too short a one would count as a mutant that hangs.
-        let half = || self.work.bounds.left() / 2;
-        let limit = self.millis(tests).map_or_else(half, limit);
+        let limit = (self.millis(tests)).map_or_else(|| self.half_of_the_time(), limit);
         let mut job = tests.job(id);
         job.stop_on_defect = true;
         let mut judge = match mutant {
@@ -142,7 +148,7 @@ impl<'a> Lane<'a> {
 
     async fn run_once(
         &mut self,
-        job: &crate::php::session::Job,
+        job: &Job,
         source: Source,
         limit: Duration,
     ) -> Result<JobEnd, Halt> {
@@ -166,20 +172,37 @@ impl<'a> Lane<'a> {
         Ok(run.result)
     }
 
-    async fn prepare(&self, source: Source) -> Result<(), Halt> {
-        let states: CopyStates = self.sandbox.states();
-        match tokio::task::spawn_blocking(move || states.put_back_copied()).await {
-            Ok(result) => result.map_err(|error| Halt::Failed(error.into()))?,
-            Err(error) => std::panic::resume_unwind(error.into_panic()),
+    /// Puts the copy back, with the changed file in it unless the original is asked for. Once that
+    /// file is there it belongs to the state that the copy goes back to, so it is only written again
+    /// when something has happened to it.
+    async fn prepare(&mut self, source: Source) -> Result<(), Halt> {
+        let is_changed = matches!(source, Source::Changed(_));
+        if is_changed && self.has_noted {
+            return self.copy_states(CopyStates::put_back_loaded).await;
         }
-        if let Source::Changed(_) = source {
+        self.has_noted = false;
+        self.copy_states(CopyStates::put_back_copied).await?;
+        if is_changed {
             let file = &self.work.ctx.project.file;
             (self.sandbox.replace_file(file, &self.changed)).map_err(|error| {
                 Halt::Failed(Failure::CannotPutBack {
                     text: error.to_string(),
                 })
             })?;
+            self.copy_states(CopyStates::note_loaded).await?;
+            self.has_noted = true;
         }
         Ok(())
+    }
+
+    async fn copy_states(
+        &self,
+        change: fn(&CopyStates) -> Result<(), PutBackError>,
+    ) -> Result<(), Halt> {
+        let states = self.sandbox.states();
+        match tokio::task::spawn_blocking(move || change(&states)).await {
+            Ok(result) => result.map_err(|error| Halt::Failed(error.into())),
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        }
     }
 }

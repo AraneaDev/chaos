@@ -2140,3 +2140,33 @@ async fn an_audit_can_be_cancelled() {
     assert_eq!(world.try_audit(&stop).await, Err(Failure::Cancelled));
     assert!(began.elapsed() < Duration::from_secs(12));
 }
+
+// The copy of the project between two runs.
+
+/// Every run finds the copy as it was, with the changed file in it.
+#[tokio::test]
+async fn what_a_test_does_to_the_copy_is_gone_in_the_next_run() {
+    let source = "dirname(__DIR__) . '/src/Price.php'";
+    let does = [
+        format!("unlink({source});"),
+        format!("file_put_contents({source}, '<?php exit(9);');"),
+        format!("chmod({source}, 0);"),
+        format!("rename(dirname({source}), dirname(__DIR__) . '/gone');"),
+        format!("unlink({source}); mkdir({source});"),
+    ];
+    for does in does {
+        let body = format!(
+            "
+    public function testB(): void {{
+        self::assertFileDoesNotExist(__DIR__ . '/left');
+        self::assertSame(2, Price::net(3));
+    }}
+    public static function tearDownAfterClass(): void {{ touch(__DIR__ . '/left'); {does} }}"
+        );
+        let mut world = World::with(&body, &[]).await.on(&[NET, UNUSED]);
+        let results = world.audit().await;
+        let letters = [NET, UNUSED].map(|line| world.letters(&results, line));
+        assert_eq!(letters, ["K", "N"], "{does}: {results:#?}");
+        assert_eq!(world.notes, [] as [&str; 0], "{does}");
+    }
+}
