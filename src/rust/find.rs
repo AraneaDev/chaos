@@ -78,6 +78,7 @@ const NO_REST: &str = "no arm takes all other values, so each of these is needed
 const LET_ELSE: &str = "a `let` with an `else` cannot hold a switch";
 const LENT_MUT: &str = "a switch cannot read what the pattern borrows as `&mut`";
 const TWO_FIT: &str = "a value can fit two of these, and a name in them is another part of it then";
+const SAME_TYPE: &str = "a later arm does the same, unless two names here are of one type";
 const NO_NEXT: &str = "the value after the first one of this range is not known";
 const UNSAFE: &str = "code that is marked unsafe as a whole";
 const DECLARATION: &str = "a declaration cannot hold a switch";

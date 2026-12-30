@@ -292,14 +292,35 @@ fn ends_of(range: &PatRange) -> Option<(i128, i128)> {
     Some((end(&range.start, i128::MIN)?, last))
 }
 
-/// The path of a constant or a variant, and whether it has brackets behind it, as only a variant or
-/// a `struct` has.
-fn named(it: &Pat) -> Option<(String, bool)> {
+/// What a pattern says by a name.
+struct Named {
+    name: String,
+    /// Whether it has brackets behind it, as only a variant or a `struct` has.
+    has_brackets: bool,
+    /// Whether it cannot be another word for the same `struct`, as after `type A = B;`.
+    is_variant: bool,
+}
+
+fn named(it: &Pat) -> Option<Named> {
+    let of_path =
+        |path: &syn::Path, has_brackets| {
+            let name = name_of(path);
+            let known = ["Some", "None", "Ok", "Err"].contains(&&*name);
+            let in_a_type =
+                path.segments.iter().rev().nth(1).is_some_and(|segment| {
+                    segment.ident.to_string().starts_with(char::is_uppercase)
+                });
+            Some(Named {
+                name,
+                has_brackets,
+                is_variant: known || in_a_type,
+            })
+        };
     match it {
-        Pat::Path(node) => Some((name_of(&node.path), false)),
-        Pat::Ident(node) if is_name_of_constant(node) => Some((node.ident.to_string(), false)),
-        Pat::TupleStruct(node) => Some((name_of(&node.path), true)),
-        Pat::Struct(node) => Some((name_of(&node.path), true)),
+        Pat::Path(node) => of_path(&node.path, false),
+        Pat::Ident(node) if is_name_of_constant(node) => of_path(&node.ident.clone().into(), false),
+        Pat::TupleStruct(node) => of_path(&node.path, true),
+        Pat::Struct(node) => of_path(&node.path, true),
         _ => None,
     }
 }
@@ -325,6 +346,8 @@ struct Out<'p> {
     path: Vec<(&'p PatOr, &'p Pat)>,
     /// The end of this range, `None` when its number is not known.
     end: Option<(&'p PatRange, Option<i128>)>,
+    /// Whether two names count as one where they can be of the same `struct`.
+    is_careful: bool,
 }
 
 impl Out<'_> {
@@ -358,13 +381,18 @@ impl Out<'_> {
         if let (Some(a), Some(b)) = (self.numbers(a), self.numbers(b)) {
             return a.1 < b.0 || b.1 < a.0;
         }
-        let (Some((one, has_brackets)), Some((other, too))) = (named(a), named(b)) else {
+        let (Some(one), Some(other)) = (named(a), named(b)) else {
             return false;
         };
-        if one != other {
+        if one.name != other.name {
             // Two constants can have the same value, and that of a variant.
-            let is_variant = |name: &str| name.contains(char::is_lowercase);
-            return (has_brackets || is_variant(&one)) && (too || is_variant(&other));
+            let is_apart = |it: &Named| {
+                (it.has_brackets || it.name.contains(char::is_lowercase))
+                    && (it.is_variant || !self.is_careful)
+            };
+            if is_apart(&one) && is_apart(&other) {
+                return true;
+            }
         }
         match (a, b) {
             (Pat::TupleStruct(a), Pat::TupleStruct(b)) => self.some_apart(&a.elems, &b.elems),
@@ -445,10 +473,15 @@ impl Finder<'_> {
                 lends.then_some(LENT_MUT)
             }
         });
-        for change in self.narrowed(&walk) {
+        for mut change in self.narrowed(&walk) {
             if let Some(reason) = cannot {
                 self.skip(Mutator::Match, change.span, reason);
-            } else if !self.does_the_same(pattern, &change.out, around.arms) {
+            } else if self.does_the_same(pattern, &change.out, around.arms) {
+                change.out.is_careful = true;
+                if !self.does_the_same(pattern, &change.out, around.arms) {
+                    self.skip(Mutator::Match, change.span, SAME_TYPE);
+                }
+            } else {
                 if gives_another(&walk, &change.out) {
                     self.skip(Mutator::Match, change.span, TWO_FIT);
                     continue;
@@ -505,7 +538,7 @@ impl Finder<'_> {
                     code: String::new(),
                     out: Out {
                         path: path_to(span),
-                        end: None,
+                        ..Out::default()
                     },
                 });
             }
@@ -520,6 +553,7 @@ impl Finder<'_> {
             let out = |value| Out {
                 path: path_to(span),
                 end: Some((*range, value)),
+                is_careful: false,
             };
             if let Some(first) = &range.start {
                 let text = span_of(&**first);
@@ -801,6 +835,27 @@ mod tests {
         ] {
             let src = format!("match a {{ {arms}, _ => h() }}");
             assert_eq!(left_out(&src).len(), count, "{src}");
+        }
+    }
+
+    #[test]
+    fn two_names_can_be_of_one_type() {
+        for (arms, count) in [
+            ("P { a: 1 | 2 } => b(), Q { a: 1 } => c(), _ => b()", 1),
+            ("P { a: 1 | 2 } => b(), Self { a: 1 } => c(), _ => b()", 1),
+            ("P(1 | 2) => b(), m::Q(2) => c(), _ => b()", 1),
+            ("P { a: 1 | 2 } => b(), Q { a: 1 } => b(), _ => b()", 0),
+            ("E::P(1 | 2) => b(), E::Q(1) => c(), _ => b()", 0),
+            ("Some(1 | 2) => b(), None => c(), _ => b()", 0),
+        ] {
+            let src = format!("match a {{ {arms} }}");
+            assert_eq!(left_out(&src), [""; 0], "{src}");
+            let reasons = reasons(&src).into_iter();
+            assert_eq!(
+                reasons.filter(|it| it.1 == SAME_TYPE).count(),
+                count,
+                "{src}"
+            );
         }
     }
 
