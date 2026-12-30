@@ -128,7 +128,7 @@ fn joins_text(node: &BinaryExpression<'_>) -> bool {
 
 /// A value of a primitive type as it is written, so that a comparison with and without a
 /// change of type mostly say the same.
-fn is_primitive(expr: &Expression<'_>) -> bool {
+pub(super) fn is_primitive(expr: &Expression<'_>) -> bool {
     match expr.without_parentheses() {
         Expression::UnaryExpression(node) => {
             matches!(
@@ -297,6 +297,7 @@ impl Finder<'_> {
             let sides = [node.left.span(), node.right.span()];
             let (op, new) = (node.operator.as_str(), new.as_str());
             if let Some(text) = self.typed(node.span, sides, op, new, loose) {
+                self.answer = (![op, new].contains(&"??")).then_some(Answer::OtherRow);
                 self.emit(Mutator::Logic, node.span, text);
             }
         }
@@ -341,7 +342,7 @@ impl Finder<'_> {
         // With one of them it is that side alone.
         if edits.len() > 1 && self.operators <= MAX_OPERATORS {
             let text = self.splice(node.span, &edits);
-            self.emit(Mutator::Condition, node.span, text);
+            self.emit_as(Answer::SidesNot, Mutator::Condition, node.span, text);
         }
     }
 
@@ -450,7 +451,7 @@ impl Finder<'_> {
         }
         let bare = self.splice(node.argument.without_parentheses().span(), &[]);
         if mutator == Mutator::Logic {
-            self.emit(mutator, node.span, bare);
+            self.emit_as(Answer::Not, mutator, node.span, bare);
             return;
         }
         let Expression::NumericLiteral(number) = node.argument.without_parentheses() else {

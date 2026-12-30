@@ -4,6 +4,7 @@
 
 use crate::changed::{ChangedError, ChangedLines, changed_lines, checked_base};
 use crate::config::{Settings, UserSettings, load_settings};
+use crate::covered::covered;
 use crate::find::{FindError, FindOptions, Found};
 use crate::fingerprint::{
     Earlier, fingerprint, fingerprint_php, fingerprint_rust, reason, reusable,
@@ -28,7 +29,7 @@ use crate::schedule::{Context, Failure, OfRust, Progress, Results, test_mutants}
 use crate::switches::LeftOut;
 use crate::typescript::runner::{Runner, find_runner};
 use crate::{php, python, rust, typescript};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -211,6 +212,8 @@ pub struct Listing {
     pub left_out: Vec<(Mutant, &'static str)>,
     /// Set aside in `.chaos/ignored.json`, so an audit would not test them, with the reason.
     pub ignored: Vec<(Mutant, String)>,
+    /// Not tested, because another change on the same line covers them, with that change.
+    pub covered: Vec<(Mutant, Mutant)>,
 }
 
 /// What `chaos audit --list` shows. Settings come from `chaos.toml` like for an audit, but
@@ -233,12 +236,19 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     let of_file = ignored.of_file(&file);
     let mut subset = chosen.subset();
     subset.ignored = of_file.keys().cloned().collect();
+    let read = read_and_find(&location.file, language, &settings, &subset, &|| false)?;
+    let found = read.switched();
     let Read {
         source,
-        found,
         chosen,
         ignored,
-    } = read_and_find(&location.file, language, &settings, &subset, &|| false)?;
+        covered,
+        ..
+    } = read;
+    let covers: HashMap<u32, Mutant> = (found.mutants.iter()).map(|m| (m.id, m.clone())).collect();
+    let covered = (covered.into_iter())
+        .map(|(mutant, by)| (mutant, covers[&by].clone()))
+        .collect();
     let ignored = (ignored.into_iter())
         .map(|(mutant, key)| (mutant, of_file[&key].reason.clone()))
         .collect();
@@ -271,6 +281,7 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
         skipped: found.skipped,
         left_out,
         ignored,
+        covered,
     })
 }
 
@@ -304,13 +315,79 @@ pub(crate) fn shown_name(file: &Path, root: &Path) -> String {
 /// The file to audit and what can be changed in it.
 pub(crate) struct Read {
     pub source: String,
-    /// Every mutant, as each gets a switch: so a part of them never makes another file than all
-    /// of them do. Skipped is only what the selection has.
+    /// Every mutant there can be, also those that are covered. Skipped is only what the
+    /// selection has.
     pub found: Found,
     /// The mutants to test.
     pub chosen: Vec<Mutant>,
     /// Those that would be tested, but are ignored, with their keys.
     pub ignored: Vec<(Mutant, MutantKey)>,
+    /// Those that would be tested, but are covered, each with the number of the one that covers it.
+    pub covered: Vec<(Mutant, u32)>,
+    /// All that are covered, also outside the selection.
+    not_made: BTreeSet<u32>,
+}
+
+impl Read {
+    /// The mutants that get a switch: all but those that are covered. A selection only takes the
+    /// tests of some away, so it makes the same file as all of them do.
+    pub fn switched(&self) -> Found {
+        let mut found = self.found.clone();
+        found.mutants.retain(|m| !self.not_made.contains(&m.id));
+        found
+    }
+
+    /// Nothing is known of a covered change when what covers it got no answer from the tests. Then
+    /// it has the same outcome, so that the report counts it.
+    fn put_back(&mut self, outcomes: &mut BTreeMap<u32, Outcome>) {
+        let covered = std::mem::take(&mut self.covered);
+        for (mutant, by) in covered {
+            match outcomes.get(&by) {
+                Some(none @ (Outcome::NotMeasured { .. } | Outcome::NotRun { .. })) => {
+                    let none = none.clone();
+                    outcomes.insert(mutant.id, none);
+                    self.chosen.push(mutant);
+                }
+                _ => self.covered.push((mutant, by)),
+            }
+        }
+        self.chosen.sort_by_key(|m| m.id);
+    }
+}
+
+/// The covered changes among all that were found, each with the one that covers it. What covers
+/// another one has to be tested itself.
+fn covered_in(
+    source: &str,
+    file: &Path,
+    language: Language,
+    found: &Found,
+    split: &Split,
+) -> BTreeMap<u32, u32> {
+    let mut never: HashSet<u32> = split.ignored.iter().map(|(m, _)| m.id).collect();
+    let mut all = covered(found, &|id| !never.contains(&id));
+    if all.is_empty() {
+        return all;
+    }
+    // With fewer switches in the file none is left out that was not left out with all of them.
+    let left_out = match language {
+        Language::TypeScript => switch_in(source, file, found, "list").left_out,
+        Language::Php => {
+            php::instrument::instrument(source, found, "list", Path::new("/")).left_out
+        }
+        // Their finders say nothing about tests.
+        Language::Python | Language::Rust => Vec::new(),
+    };
+    let left_out: HashSet<u32> = left_out.iter().map(|l| l.id).collect();
+    if all.values().any(|by| left_out.contains(by)) {
+        never.extend(left_out);
+        all = covered(found, &|id| !never.contains(&id));
+    }
+    // Of a change over more lines than the one that covers it, only the other lines can be asked
+    // for.
+    let chosen: HashSet<u32> = split.chosen.iter().map(|m| m.id).collect();
+    all.retain(|id, by| !chosen.contains(id) || chosen.contains(by));
+    all
 }
 
 /// Reads the file and finds its mutants, the one way both an audit and a list do it. For
@@ -340,12 +417,25 @@ fn read_and_find(
     found
         .skipped
         .retain(|skipped| subset.has_place(&source, skipped.line, &skipped.span));
-    let Split { chosen, ignored } = subset.split(&source, file, language, &found.mutants)?;
+    let split = subset.split(&source, file, language, &found.mutants)?;
+    // Who asks for changes by their keys wants to know about those and no other.
+    let covers = match subset.only {
+        Some(_) => BTreeMap::new(),
+        None => covered_in(&source, file, language, &found, &split),
+    };
+    let Split { chosen, ignored } = split;
+    let (chosen, covered): (Vec<_>, Vec<_>) = (chosen.into_iter())
+        .map(|mutant| (covers.get(&mutant.id).copied(), mutant))
+        .partition(|(by, _)| by.is_none());
     Ok(Read {
         source,
         found,
-        chosen,
+        chosen: chosen.into_iter().map(|(_, mutant)| mutant).collect(),
         ignored,
+        covered: (covered.into_iter())
+            .filter_map(|(by, mutant)| Some((mutant, by?)))
+            .collect(),
+        not_made: covers.into_keys().collect(),
     })
 }
 
@@ -497,6 +587,7 @@ async fn audit_located(
             skipped: &[],
             left_out: &[],
             ignored: Vec::new(),
+            covered: 0,
             results: None,
         });
         report.notes = notes.clone();
@@ -527,15 +618,18 @@ async fn audit_located(
     let language = location.language;
     let Tested {
         project,
-        read,
+        mut read,
         all_looked_at,
-        results,
+        mut results,
         left_out,
         left_behind,
         fingerprint,
         reused,
         mut notes_of_file,
     } = job.run(location, stop, progress, notes).await?;
+    if let Some(results) = &mut results {
+        read.put_back(&mut results.outcomes);
+    }
 
     let ignored_mutants: Vec<IgnoredChange> = (read.ignored.iter())
         .map(|(mutant, key)| IgnoredChange {
@@ -563,6 +657,7 @@ async fn audit_located(
         skipped: &read.found.skipped,
         left_out: &left_out,
         ignored: ignored_mutants,
+        covered: read.covered.len(),
         results: results.as_ref(),
     });
     report.sandbox_left_behind = left_behind.map(|folder| folder.display().to_string());
@@ -1146,7 +1241,7 @@ impl Steps<'_> {
     ) -> Result<(Results, Vec<LeftOut>), AuditError> {
         let instrumented = blocking({
             let (source, file) = (self.read.source.clone(), self.project.file.clone());
-            let (found, token) = (self.read.found.clone(), self.token.to_string());
+            let (found, token) = (self.read.switched(), self.token.to_string());
             move || switch_in(&source, &file, &found, &token)
         })
         .await?;
@@ -1177,8 +1272,9 @@ impl Steps<'_> {
     ) -> Result<(Results, Vec<LeftOut>), AuditError> {
         let runtime = php::session::runtime_path(self.sandbox)
             .map_err(|error| AuditError::Internal(error.to_string()))?;
+        let found = self.read.switched();
         let instrumented = blocking({
-            let (source, found) = (self.read.source.clone(), self.read.found.clone());
+            let (source, found) = (self.read.source.clone(), found.clone());
             let token = self.token.to_string();
             move || php::instrument::instrument(&source, &found, &token, &runtime)
         })
@@ -1195,7 +1291,7 @@ impl Steps<'_> {
             runner,
             sandbox: self.sandbox,
             source: &self.read.source,
-            found: &self.read.found,
+            found: &found,
             instrumented: &instrumented,
             token: self.token,
             mutants: self.to_test,
@@ -1323,10 +1419,13 @@ mod tests {
                             .unwrap()
                             .source
                     }
-                    Language::TypeScript => switch_in(&read.source, &file, &read.found, "t").source,
+                    Language::TypeScript => {
+                        switch_in(&read.source, &file, &read.switched(), "t").source
+                    }
                     Language::Php => {
                         let runtime = Path::new("/");
-                        php::instrument::instrument(&read.source, &read.found, "t", runtime).source
+                        php::instrument::instrument(&read.source, &read.switched(), "t", runtime)
+                            .source
                     }
                     Language::Rust => unreachable!("not in the list above"),
                 };
@@ -1338,6 +1437,101 @@ mod tests {
             assert!(!chosen.is_empty() && chosen.len() < all.len());
             let of_line: Vec<Mutant> = all.into_iter().filter(|m| m.line == 3).collect();
             assert_eq!(chosen, of_line, "also with the same ids");
+        }
+    }
+
+    /// The changes of `a.ts` with this text, chosen by `subset`.
+    fn read_of(text: &str, subset: &Subset) -> Read {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.ts");
+        std::fs::write(&file, text).unwrap();
+        let settings = Settings::default();
+        read_and_find(&file, Language::TypeScript, &settings, subset, &|| false).unwrap()
+    }
+
+    fn shown(mutants: &[Mutant]) -> Vec<&str> {
+        mutants.iter().map(|m| m.replacement.as_str()).collect()
+    }
+
+    #[test]
+    fn a_covered_change_gets_no_switch_and_keeps_the_numbers_of_the_others() {
+        let mut read = read_of("if (a) f();\n", &Subset::default());
+        assert_eq!(shown(&read.found.mutants), ["true", "false", "!a", ";"]);
+        assert_eq!(shown(&read.chosen), ["true", "false", ";"]);
+        assert_eq!(read.chosen, read.switched().mutants);
+        assert_eq!(read.chosen.last().unwrap().id, 4);
+        let (turned, by) = read.covered[0].clone();
+        assert_eq!((turned.replacement.as_str(), by), ("!a", 2));
+
+        // With an answer for what covers it, it stays out.
+        let killed = Outcome::Killed { test: "t".into() };
+        let mut outcomes =
+            BTreeMap::from([(1, killed.clone()), (2, killed), (4, Outcome::NotReached)]);
+        let before = outcomes.clone();
+        read.put_back(&mut outcomes);
+        assert_eq!((read.covered.len(), &outcomes), (1, &before));
+        // Without one it has none either, and that is said.
+        for none in [
+            Outcome::NotRun { reason: "no time" },
+            Outcome::NotMeasured { reason: "why" },
+        ] {
+            let mut read = read_of("if (a) f();\n", &Subset::default());
+            outcomes.remove(&3);
+            outcomes.insert(2, none.clone());
+            read.put_back(&mut outcomes);
+            assert_eq!(outcomes[&3], none);
+            assert!(read.covered.is_empty());
+            assert_eq!(shown(&read.chosen), ["true", "false", "!a", ";"]);
+        }
+    }
+
+    #[test]
+    fn a_cover_that_is_not_tested_covers_nothing() {
+        let text = "if (a) f();\n";
+        let all = read_of(text, &Subset::default());
+        let path = Path::new("a.ts");
+        let made = keys(text, path, Language::TypeScript, &all.found.mutants).unwrap();
+        let ignoring = |ids: &[usize]| Subset {
+            ignored: ids.iter().map(|id| made[id - 1].clone()).collect(),
+            ..Default::default()
+        };
+        let read = read_of(text, &ignoring(&[1, 2]));
+        assert_eq!(shown(&read.chosen), ["!a", ";"]);
+        assert!(read.covered.is_empty());
+        // One that is ignored itself is that, and not covered as well.
+        let read = read_of(text, &ignoring(&[3]));
+        assert_eq!((read.ignored.len(), read.covered.len()), (1, 0));
+        // Who asks for a change by its key gets it.
+        let only = Subset {
+            only: Some([made[1].clone(), made[2].clone()].into()),
+            ..Default::default()
+        };
+        assert_eq!(shown(&read_of(text, &only).chosen), ["false", "!a"]);
+    }
+
+    /// Of the row over two lines only the second one changed, and the side on the first line that
+    /// would cover it is not tested then.
+    #[test]
+    fn a_change_over_more_lines_than_its_cover_is_tested_when_only_those_changed() {
+        let text =
+            "if ((a && b > c\n) && d) f();\nif ((e\n) > c) g();\nif (h && i > (\n  2)) j();\n";
+        let whole = read_of(text, &Subset::default());
+        let is_covered = |read: &Read, change: &str| {
+            read.covered
+                .iter()
+                .any(|(m, _)| m.replacement.contains(change))
+        };
+        assert!(is_covered(&whole, "||"));
+        let changed = |line| Subset {
+            changed: Some(std::iter::once(line..=line).collect()),
+            ..Default::default()
+        };
+        for line in 1..=6 {
+            let read = read_of(text, &changed(line));
+            let tested: HashSet<u32> = read.chosen.iter().map(|m| m.id).collect();
+            assert!(read.covered.iter().all(|(_, by)| tested.contains(by)));
+            let switched = read.switched();
+            assert!(read.chosen.iter().all(|m| switched.mutants.contains(m)));
         }
     }
 

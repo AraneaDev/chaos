@@ -9,6 +9,7 @@
 mod blocks;
 mod calls;
 mod conditions;
+mod harmful;
 mod literals;
 mod operators;
 mod regexes;
@@ -16,14 +17,16 @@ mod regexes;
 mod testing;
 
 use super::parse::{STACK_BYTES, parse};
+use crate::covered::{Kind, Side, Test, Values};
 use crate::find::{
     FindError, FindOptions, Found, LineStarts, SyntaxFailure, line_starts, normalise, numbered,
 };
-use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
+use crate::mutant::{Answer, Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
 use blocks::{Around, gives_values};
 use calls::dot_after;
 use conditions::{Role, Steps, is_signed_number};
+use harmful::Harmful;
 use literals::{is_named, is_string, looks_up_name};
 use operators::side_role;
 use oxc_allocator::Allocator;
@@ -44,10 +47,12 @@ fn find_in(source: &str, path: &Path, options: &FindOptions) -> Result<Found, Sy
     let allocator = Allocator::default();
     let program = parse(&allocator, source, path)?;
     let mut finder = Finder::new(source, &program, options);
+    finder.harmful = Harmful::of(&program);
     finder.visit_program(&program);
     Ok(Found {
         mutants: numbered(finder.mutants),
         skipped: finder.skipped,
+        tests: finder.tests,
     })
 }
 
@@ -94,6 +99,12 @@ struct Finder<'s> {
     default_value: bool,
     /// As in `Mutant`, for the comparison at hand.
     compared: Option<(&'static str, &'static str)>,
+    /// As in `Mutant`, for the next one.
+    answer: Option<Answer>,
+    /// The row whose sides come next, or the one that the next expression is a side of.
+    side: Option<Side>,
+    harmful: Harmful,
+    tests: Vec<Test>,
     mutants: Vec<Mutant>,
     skipped: Vec<Skipped>,
 }
@@ -118,6 +129,10 @@ impl<'s> Finder<'s> {
             truth_only: HashMap::new(),
             default_value: false,
             compared: None,
+            answer: None,
+            side: None,
+            harmful: Harmful::default(),
+            tests: Vec::new(),
             mutants: Vec::new(),
             skipped: Vec::new(),
         }
@@ -234,6 +249,12 @@ impl<'s> Finder<'s> {
         self.emit_full(mutator, range, original, replacement, Place::Expression);
     }
 
+    /// As `emit`, for a change that does this to a test.
+    fn emit_as(&mut self, answer: Answer, mutator: Mutator, range: Range, replacement: String) {
+        self.answer = Some(answer);
+        self.emit(mutator, range, replacement);
+    }
+
     fn emit_full(
         &mut self,
         mutator: Mutator,
@@ -242,6 +263,7 @@ impl<'s> Finder<'s> {
         replacement: String,
         place: Place,
     ) {
+        let answer = self.answer.take();
         let start = range.start as usize;
         let line = self.lines.line_of(start);
         if !self.wanted(mutator) || replacement == self.text(range) {
@@ -264,6 +286,7 @@ impl<'s> Finder<'s> {
             place,
             default_value: self.default_value,
             compared: self.compared,
+            answer,
             written: None,
         });
     }
@@ -344,10 +367,13 @@ impl<'a> Visit<'a> for Finder<'_> {
         let role = std::mem::take(&mut self.role);
         let unused = std::mem::take(&mut self.unused);
         let is_value = role == Role::Value && !unused;
+        let side = self.side.take();
+        self.note_test(it, role, side);
         match it {
             // Brackets change nothing about what an expression is for.
             Expression::ParenthesizedExpression(_) => {
                 self.role = role;
+                self.side = side;
                 self.unused = unused;
             }
             Expression::LogicalExpression(node) => {
@@ -381,10 +407,14 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
         let unused = std::mem::take(&mut self.unused);
+        // Just noted, unless it is a `??`.
+        let row = self.tests.len().wrapping_sub(1);
+        let is_row = !it.operator.is_coalesce();
         self.logical(it);
-        for (side, unused) in [(&it.left, false), (&it.right, unused)] {
+        for (side, is_last) in [(&it.left, false), (&it.right, true)] {
             self.role = side_role(it.operator);
-            self.unused = unused;
+            self.unused = unused && is_last;
+            self.side = is_row.then_some(Side { row, is_last });
             self.operand(|this| this.visit_expression(side));
         }
     }

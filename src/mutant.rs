@@ -108,6 +108,21 @@ pub const RAISES: &str = "raises";
 pub const FIRST_SIDE: &str = "the first side";
 pub const LAST_SIDE: &str = "the last side";
 
+/// What a change does to a test, or to a number beside a comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Always(bool),
+    /// A `!` goes in front of it, or goes away.
+    Not,
+    /// A `!` for each side of a row.
+    SidesNot,
+    /// A row of `&&` gets one `||`, or the other way around.
+    OtherRow,
+    Xor,
+    OneMore,
+    OneLess,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mutant {
     pub id: u32,
@@ -132,6 +147,8 @@ pub struct Mutant {
     /// operators of its own takes it. In PHP also a row or a `?:` of which one side is left:
     /// `FIRST_SIDE` or `LAST_SIDE`.
     pub compared: Option<(&'static str, &'static str)>,
+    /// For `covered`, from the finders that say it.
+    pub answer: Option<Answer>,
     /// What goes into the file when that is not `replacement` as it is shown.
     pub written: Option<String>,
 }

@@ -70,6 +70,7 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, FindError> {
     Ok(Found {
         mutants: numbered(finder.mutants),
         skipped: finder.skipped,
+        tests: Vec::new(),
     })
 }
 
@@ -284,6 +285,7 @@ impl<'t> Finder<'t> {
             place,
             default_value: false,
             compared: self.compared,
+            answer: None,
             written: None,
         });
     }

@@ -1,5 +1,6 @@
 //! Tests and values: `condition`, `boolean` and `number`.
 
+use super::operators::is_primitive;
 use super::*;
 use std::collections::hash_map::Entry;
 
@@ -63,6 +64,24 @@ pub(super) fn is_constant(expr: &Expression<'_>) -> bool {
     }
 }
 
+/// Whether this only gives true or false, as far as the text shows, also without a `!` in front.
+fn is_boolean(expr: &Expression<'_>) -> bool {
+    match expr.without_parentheses() {
+        Expression::BooleanLiteral(_) | Expression::PrivateInExpression(_) => true,
+        Expression::UnaryExpression(node) => match node.operator {
+            UnaryOperator::LogicalNot => is_boolean(&node.argument),
+            operator => operator.is_delete(),
+        },
+        Expression::BinaryExpression(node) => {
+            node.operator.is_compare()
+                || node.operator.is_equality()
+                || node.operator.is_relational()
+        }
+        Expression::LogicalExpression(node) => is_boolean(&node.left) && is_boolean(&node.right),
+        _ => false,
+    }
+}
+
 impl Finder<'_> {
     /// Walks the test of a statement or of `?:`, which becomes true and false. A loop that
     /// never ends says nothing, so its test only becomes false.
@@ -77,9 +96,9 @@ impl Finder<'_> {
         self.truth_only(test, made);
         let range = test.without_parentheses().span();
         if !loops {
-            self.emit(Mutator::Condition, range, "true".to_string());
+            self.always(range, true);
         }
-        self.emit(Mutator::Condition, range, "false".to_string());
+        self.always(range, false);
         // A `!` that was not made is only reported as skipped where one was due.
         if self.needs_not(test) && !self.too_long(Mutator::Condition, range) {
             self.turned_around(test);
@@ -94,8 +113,59 @@ impl Finder<'_> {
         if self.operators <= MAX_OPERATORS && self.needs_not(it) {
             let it = it.without_parentheses();
             let text = self.negation(it);
-            self.emit(Mutator::Condition, it.span(), text);
+            self.emit_as(Answer::Not, Mutator::Condition, it.span(), text);
         }
+    }
+
+    fn always(&mut self, range: Range, value: bool) {
+        let answer = Answer::Always(value);
+        self.emit_as(answer, Mutator::Condition, range, value.to_string());
+    }
+
+    /// Notes a comparison, a row and what is only true or false for the code around it.
+    pub(super) fn note_test(&mut self, it: &Expression<'_>, role: Role, side: Option<Side>) {
+        let kind = match it {
+            Expression::ParenthesizedExpression(_) => return,
+            Expression::LogicalExpression(node) => match node.operator {
+                LogicalOperator::And => Kind::And,
+                LogicalOperator::Or => Kind::Or,
+                LogicalOperator::Coalesce => Kind::Other,
+            },
+            Expression::BinaryExpression(node)
+                if node.operator.is_compare() || node.operator.is_equality() =>
+            {
+                let sides = [&node.left, &node.right].map(|side| side.without_parentheses());
+                Kind::Comparison {
+                    operator: node.operator.as_str(),
+                    values: if sides.iter().any(|side| is_primitive(side)) {
+                        Values::JavaScriptLiteral
+                    } else {
+                        Values::JavaScript
+                    },
+                    numbers: sides.map(|side| match side {
+                        Expression::NumericLiteral(number) if number.value.fract() == 0.0 => {
+                            Some(span_of(number.span))
+                        }
+                        _ => None,
+                    }),
+                }
+            }
+            _ => Kind::Other,
+        };
+        if kind == Kind::Other && role == Role::Value && !is_boolean(it) {
+            return;
+        }
+        let is_test = match side {
+            Some(side) => self.tests[side.row].is_boolean,
+            None => matches!(role, Role::Test | Role::Negated),
+        };
+        self.tests.push(Test {
+            span: span_of(it.span()),
+            kind,
+            side_of: side,
+            is_boolean: is_test || is_boolean(it),
+            is_harmless: !self.harmful.is_in(it.span()),
+        });
     }
 
     /// Whether a `!` changes something in a way that nothing else does, as in `python::find`. It
@@ -150,10 +220,10 @@ impl Finder<'_> {
             return;
         }
         if role != Role::OrSide {
-            self.emit(Mutator::Condition, range, "true".to_string());
+            self.always(range, true);
         }
         if role != Role::AndSide {
-            self.emit(Mutator::Condition, range, "false".to_string());
+            self.always(range, false);
         }
     }
 
@@ -212,10 +282,12 @@ impl Finder<'_> {
     fn one_more_and_less(&mut self, range: Range, value: f64, steps: Steps) {
         let number = self.text(range);
         if steps.up && value + 1.0 != value {
-            self.emit(Mutator::Number, range, format!("{number} + 1"));
+            let text = format!("{number} + 1");
+            self.emit_as(Answer::OneMore, Mutator::Number, range, text);
         }
         if steps.down && value - 1.0 != value {
-            self.emit(Mutator::Number, range, format!("{number} - 1"));
+            let text = format!("{number} - 1");
+            self.emit_as(Answer::OneLess, Mutator::Number, range, text);
         }
     }
 

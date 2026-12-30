@@ -147,7 +147,7 @@ fn on_numbers(name: &str) -> Option<&'static str> {
 }
 
 /// The arguments up to the first one with a name or with dots.
-fn in_order<'b, 'a>(list: &'b ArgumentList<'a>) -> Vec<&'b Expression<'a>> {
+pub(super) fn in_order<'b, 'a>(list: &'b ArgumentList<'a>) -> Vec<&'b Expression<'a>> {
     (list.arguments.iter())
         .map_while(|argument| match argument {
             Argument::Positional(argument) if argument.ellipsis.is_none() => Some(argument.value),

@@ -317,6 +317,7 @@ fn mutants_of_another_file_are_all_left_out() {
         &Found {
             mutants: other.mutants[..3].to_vec(),
             skipped: vec![],
+            tests: Vec::new(),
         },
     );
     assert!(made.left_out.iter().all(|l| l.reason == NOT_FOUND));

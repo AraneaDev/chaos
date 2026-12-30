@@ -1,5 +1,6 @@
 //! Tests and values: `condition`, `boolean` and `number`.
 
+use super::operators::{is_order, known_comparison};
 use super::*;
 use std::collections::hash_map::Entry;
 
@@ -52,8 +53,13 @@ pub(super) fn acts(it: &Expression<'_>) -> bool {
 }
 
 fn node_acts(node: Node<'_, '_>) -> bool {
+    !matches!(node, Node::Closure(_) | Node::ArrowFunction(_))
+        && (is_act(node) || node.children().into_iter().any(node_acts))
+}
+
+/// The same for this node alone.
+pub(super) fn is_act(node: Node<'_, '_>) -> bool {
     match node {
-        Node::Closure(_) | Node::ArrowFunction(_) => false,
         Node::Call(_)
         | Node::Pipe(_)
         | Node::Instantiation(_)
@@ -63,16 +69,14 @@ fn node_acts(node: Node<'_, '_>) -> bool {
         | Node::Yield(_)
         | Node::Throw(_)
         | Node::ShellExecuteString(_) => true,
-        Node::UnaryPrefix(UnaryPrefix {
-            operator: UnaryPrefixOperator::PreIncrement(_) | UnaryPrefixOperator::PreDecrement(_),
-            ..
-        }) => true,
-        Node::Construct(construct)
-            if !matches!(construct, Construct::Isset(_) | Construct::Empty(_)) =>
-        {
-            true
+        Node::UnaryPrefix(node) => matches!(
+            node.operator,
+            UnaryPrefixOperator::PreIncrement(_) | UnaryPrefixOperator::PreDecrement(_)
+        ),
+        Node::Construct(construct) => {
+            !matches!(construct, Construct::Isset(_) | Construct::Empty(_))
         }
-        _ => node.children().into_iter().any(node_acts),
+        _ => false,
     }
 }
 
@@ -90,6 +94,25 @@ pub(super) fn number_of(literal: &Literal<'_>) -> Option<f64> {
         Literal::Float(number) => Some(number.value.0),
         _ => None,
     }
+}
+
+fn comparison(node: &Binary<'_>) -> Option<Kind> {
+    let operator = known_comparison(node)?;
+    let is_order = is_order(operator);
+    // `null` counts as 0 there, but it is not more than -1: both are booleans then, and false.
+    let number = |side: &Expression<'_>| match side.unparenthesized() {
+        Expression::Literal(literal @ Literal::Integer(number))
+            if !(is_order && number.value == Some(0)) =>
+        {
+            Some(span_of(literal))
+        }
+        _ => None,
+    };
+    Some(Kind::Comparison {
+        operator,
+        values: Values::Php,
+        numbers: [number(node.lhs), number(node.rhs)],
+    })
 }
 
 impl<'t> Finder<'t> {
@@ -129,6 +152,7 @@ impl<'t> Finder<'t> {
     fn always(&mut self, range: Span, value: &str, still_runs: bool) {
         let written = still_runs.then(|| self.kept(range, value));
         let original = normalise(self.text(self.behind_void(range)));
+        self.answer = Some(Answer::Always(value == "true"));
         let value = value.to_string();
         let place = Place::Expression;
         self.emit_full(Mutator::Condition, range, original, value, written, place);
@@ -143,6 +167,36 @@ impl<'t> Finder<'t> {
             format!("[({first}), {value}][1]")
         } else {
             format!("[{first}, {value}][1]")
+        }
+    }
+
+    /// Notes a comparison, a row and what is only true or false for the code around it. A row gives
+    /// a boolean here, whatever its sides are.
+    pub(super) fn note_test(&mut self, it: &Expression<'_>, role: Role, side: Option<Side>) {
+        let kind = match it {
+            Expression::Binary(node) => match node.operator {
+                BinaryOperator::And(_) | BinaryOperator::LowAnd(_) => Kind::And,
+                BinaryOperator::Or(_) | BinaryOperator::LowOr(_) => Kind::Or,
+                _ => comparison(node).unwrap_or(Kind::Other),
+            },
+            _ => Kind::Other,
+        };
+        let is_test = matches!(
+            role,
+            Role::Test | Role::Negated | Role::OrSide | Role::AndSide
+        );
+        let is_boolean = kind != Kind::Other
+            || matches!(it, Expression::Binary(node)
+                if matches!(node.operator, BinaryOperator::Instanceof(_)));
+        if is_test || is_boolean {
+            let span = span_of(it);
+            self.tests.push(Test {
+                span,
+                kind,
+                side_of: side,
+                is_boolean: true,
+                is_harmless: !self.harmful.is_in(span),
+            });
         }
     }
 
@@ -170,7 +224,7 @@ impl<'t> Finder<'t> {
         // Where this is too long, the other changes of the same place are too and say so.
         if self.operators <= MAX_OPERATORS && self.needs_not(it) {
             let text = self.negation(it);
-            self.emit(Mutator::Condition, span_of(it), text);
+            self.emit_as(Answer::Not, Mutator::Condition, span_of(it), text);
         }
     }
 
@@ -335,7 +389,7 @@ impl<'t> Finder<'t> {
             } else {
                 format!("{number} + 1")
             };
-            self.emit(Mutator::Number, range, text);
+            self.emit_as(Answer::OneMore, Mutator::Number, range, text);
         }
         if steps.down && (value - 1.0 != value || is_largest) {
             let text = if is_float && value == 1.0 {
@@ -343,7 +397,7 @@ impl<'t> Finder<'t> {
             } else {
                 format!("{number} - 1")
             };
-            self.emit(Mutator::Number, range, text);
+            self.emit_as(Answer::OneLess, Mutator::Number, range, text);
         }
     }
 

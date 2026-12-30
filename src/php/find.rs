@@ -10,6 +10,7 @@ mod blocks;
 mod calls;
 mod conditions;
 mod functions;
+mod harmful;
 mod literals;
 mod operators;
 mod regexes;
@@ -19,11 +20,13 @@ mod testing;
 mod walk;
 
 use super::parse::{Arena, STACK_BYTES, before_opening_tag, parse, span_of};
+use crate::covered::{Kind, Side, Test, Values};
 use crate::find::{FindError, FindOptions, Found, LineStarts, line_starts, normalise, numbered};
-use crate::mutant::{FIRST_SIDE, LAST_SIDE, Mutant, Mutator, Place, Skipped, Span};
+use crate::mutant::{Answer, FIRST_SIDE, LAST_SIDE, Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
 use blocks::Around;
 use conditions::{Role, Steps};
+use harmful::Harmful;
 use mago_syntax::cst::*;
 use returns::Running;
 use std::collections::{HashMap, HashSet};
@@ -39,10 +42,12 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, FindError> {
     let parsed = parse(&arena, source)?;
     let mut finder = Finder::new(source, parsed.comments, options);
     finder.own_functions = functions::own_functions(parsed.program.statements.nodes);
+    finder.harmful = finder.harmful_in(parsed.program);
     finder.statements(parsed.program.statements.nodes);
     Ok(Found {
         mutants: numbered(finder.mutants),
         skipped: finder.skipped,
+        tests: finder.tests,
     })
 }
 
@@ -107,6 +112,12 @@ struct Finder<'t> {
     truth_only: HashMap<usize, Steps>,
     /// As in `Mutant`, for the comparison at hand.
     compared: Option<(&'static str, &'static str)>,
+    /// As in `Mutant`, for the next one.
+    answer: Option<Answer>,
+    /// Set just before the walk goes to a side of a row.
+    side: Option<Side>,
+    harmful: Harmful,
+    tests: Vec<Test>,
     mutants: Vec<Mutant>,
     skipped: Vec<Skipped>,
 }
@@ -131,6 +142,10 @@ impl<'t> Finder<'t> {
             chain: None,
             truth_only: HashMap::new(),
             compared: None,
+            answer: None,
+            side: None,
+            harmful: Harmful::default(),
+            tests: Vec::new(),
             mutants: Vec::new(),
             skipped: Vec::new(),
         }
@@ -280,6 +295,12 @@ impl<'t> Finder<'t> {
         self.emit_at(mutator, range, replacement, Place::Expression);
     }
 
+    /// As `emit`, for a change that does this to a test.
+    fn emit_as(&mut self, answer: Answer, mutator: Mutator, range: Span, replacement: String) {
+        self.answer = Some(answer);
+        self.emit(mutator, range, replacement);
+    }
+
     fn emit_at(&mut self, mutator: Mutator, range: Span, replacement: String, place: Place) {
         let range = match place {
             Place::Expression => self.behind_void(range),
@@ -304,6 +325,7 @@ impl<'t> Finder<'t> {
             Place::Expression => self.behind_void(range),
             _ => range,
         };
+        let answer = self.answer.take();
         if !self.wanted(mutator) || replacement == self.text(range) {
             return;
         }
@@ -331,6 +353,7 @@ impl<'t> Finder<'t> {
             place,
             default_value: false,
             compared: self.compared,
+            answer,
             written,
         });
     }

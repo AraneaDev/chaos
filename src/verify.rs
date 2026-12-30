@@ -390,6 +390,7 @@ fn skipped_places(source: &str, skipped: &[Skipped]) -> Vec<Mutant> {
         place: Place::Expression,
         default_value: false,
         compared: None,
+        answer: None,
         written: None,
     };
     skipped.iter().zip(1..).map(place).collect()
@@ -505,6 +506,7 @@ mod tests {
             place: Place::Expression,
             default_value: false,
             compared: None,
+            answer: None,
             written: None,
         }
     }

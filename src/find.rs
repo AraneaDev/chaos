@@ -1,5 +1,6 @@
 //! What finding mutants has in common for every language.
 
+use crate::covered::Test;
 use crate::mutant::{Mutant, Mutator, Skipped};
 use crate::stack::NoStack;
 use std::cmp::Reverse;
@@ -72,6 +73,8 @@ impl std::error::Error for FindError {}
 pub struct Found {
     pub mutants: Vec<Mutant>,
     pub skipped: Vec<Skipped>,
+    /// For `covered`: each after the row that it is a side of.
+    pub tests: Vec<Test>,
 }
 
 pub(crate) struct LineStarts(Vec<usize>);

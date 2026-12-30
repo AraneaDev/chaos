@@ -200,8 +200,20 @@ pub(super) fn is_array(expr: &Expression<'_>) -> bool {
     )
 }
 
-fn is_order(op: &str) -> bool {
+pub(super) fn is_order(op: &str) -> bool {
     matches!(op, "<" | "<=" | ">" | ">=")
+}
+
+/// The operator of a comparison. The names that the report compares by are those of the other
+/// languages, so `<>` is `!=`.
+pub(super) fn known_comparison(node: &Binary<'_>) -> Option<&'static str> {
+    let op = match operator_of(node) {
+        "<>" => "!=",
+        op => op,
+    };
+    ["<", "<=", ">", ">=", "==", "!=", "===", "!=="]
+        .into_iter()
+        .find(|known| *known == op)
 }
 
 /// What takes the place of `op`, the changes that tell most first, as in `typescript::find`.
@@ -270,6 +282,7 @@ impl<'t> Finder<'t> {
     pub(super) fn binary(&mut self, it: &'t Expression<'t>, node: &'t Binary<'t>, role: Role) {
         let range = span_of(node);
         let op = operator_of(node);
+        let row = self.tests.len().wrapping_sub(1);
         let mut sides = [Role::Value; 2];
         let still_runs = || acts(node.lhs) || acts(node.rhs);
         match op {
@@ -324,11 +337,16 @@ impl<'t> Finder<'t> {
             }
         }
         let [left, right] = sides;
+        let side_of = |is_last: bool| {
+            let is_row = matches!(op, "&&" | "and" | "||" | "or");
+            is_row.then_some(Side { row, is_last })
+        };
         self.operand(|this| {
             if op == "??" {
                 this.variable(node.lhs, Spot::Quiet);
             } else {
                 this.role = left;
+                this.side = side_of(false);
                 this.expression(node.lhs);
             }
         });
@@ -337,6 +355,7 @@ impl<'t> Finder<'t> {
                 this.variable(node.rhs, Spot::Fixed);
             } else {
                 this.role = right;
+                this.side = side_of(true);
                 this.expression(node.rhs);
             }
         });
@@ -374,17 +393,12 @@ impl<'t> Finder<'t> {
         if self.too_long(mutator, range) {
             return;
         }
-        // The names that the report compares by are those of the other languages.
-        let named = ["<", "<=", ">", ">=", "==", "!=", "===", "!=="]
-            .into_iter()
-            .find(|known| *known == op)
-            .unwrap_or("!=");
         for swap in swaps {
             // None of them can stand next to another one that binds as tightly.
             let new = binds(swap);
             let loose = [node.lhs, node.rhs].map(|side| expr_binds(side) <= new);
             let text = self.typed(node, swap, loose);
-            self.compared = Some((named, swap));
+            self.compared = known_comparison(node).map(|named| (named, swap));
             self.emit(mutator, range, text);
             self.compared = None;
         }
@@ -414,6 +428,11 @@ impl<'t> Finder<'t> {
             let least = binds(new);
             let loose = [expr_binds(node.lhs) < least, expr_binds(node.rhs) <= least];
             let text = self.typed(node, new, loose);
+            self.answer = match (op, new) {
+                ("xor", _) => None,
+                (_, "xor") => Some(Answer::Xor),
+                _ => Some(Answer::OtherRow),
+            };
             self.emit(Mutator::Logic, range, text);
         }
     }
@@ -454,7 +473,7 @@ impl<'t> Finder<'t> {
         // With one of them it is that side alone.
         if edits.len() > 1 && self.operators <= MAX_OPERATORS {
             let text = self.splice(span_of(node), &edits);
-            self.emit(Mutator::Condition, span_of(node), text);
+            self.emit_as(Answer::SidesNot, Mutator::Condition, span_of(node), text);
         }
     }
 
@@ -625,7 +644,11 @@ impl<'t> Finder<'t> {
         let sign = match node.operator {
             UnaryPrefixOperator::Not(_) => {
                 self.not(node);
-                return self.without(Mutator::Logic, range, node.operand);
+                self.answer = Some(Answer::Not);
+                self.without(Mutator::Logic, range, node.operand);
+                // Where the row is too long there was no change to take it.
+                self.answer = None;
+                return;
             }
             UnaryPrefixOperator::Plus(_) => "+",
             UnaryPrefixOperator::Negation(_) => "-",

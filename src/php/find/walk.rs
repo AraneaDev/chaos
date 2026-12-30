@@ -232,10 +232,15 @@ impl<'t> Finder<'t> {
         let role = std::mem::take(&mut self.role);
         let around = self.chain.take();
         let range = span_of(it);
+        let side = self.side.take();
+        if !matches!(it, Expression::Parenthesized(_)) {
+            self.note_test(it, role, side);
+        }
         match it {
             Expression::Parenthesized(node) => {
                 // Brackets change nothing about what an expression is for.
                 self.role = role;
+                self.side = side;
                 self.expression(node.expression);
             }
             Expression::Binary(node) => self.binary(it, node, role),

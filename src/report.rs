@@ -284,8 +284,11 @@ pub struct Report {
     pub file: String,
     /// Absent when nothing could be scored.
     pub score: Option<u8>,
-    /// Every mutant that was found, scored or not.
+    /// Every mutant that was found, scored or not. Those in `covered` come on top of it.
     pub mutants: usize,
+    /// Changes that were not made, because another one on the same line that was tested shows
+    /// the same weak spot.
+    pub covered: usize,
     /// The whole audit, from the start.
     pub seconds: u64,
     /// Changes with which a test fails, or the tests do not load or run to their end.
@@ -548,6 +551,8 @@ pub struct Facts<'a> {
     pub left_out: &'a [LeftOut],
     /// Not tested, because they are set aside.
     pub ignored: Vec<IgnoredChange>,
+    /// How many were not made, because another change covers them.
+    pub covered: usize,
     /// `None` when there was nothing to test, so no test ran.
     pub results: Option<&'a Results>,
 }
@@ -614,7 +619,7 @@ impl Report {
             reasons,
         };
         let mut unused = patterns::unused(facts.mutants, outcomes);
-        let mut survivors = entries(missed, facts, &mut unused);
+        let mut survivors = entries(missed, facts.source, language_of(&facts.file), &mut unused);
         let survivors_hidden = survivors.len().saturating_sub(facts.max_survivors);
         survivors.truncate(facts.max_survivors);
         // Only those without a survivor are left.
@@ -641,6 +646,7 @@ impl Report {
             file: facts.file.clone(),
             score: score(&all),
             mutants: outcomes.len() + facts.skipped.len() + facts.ignored.len(),
+            covered: facts.covered,
             seconds: facts.seconds,
             killed,
             timed_out,
@@ -714,6 +720,9 @@ impl Report {
             self.killed, self.timed_out, self.survived, self.not_reached
         );
         self.not_scored_lines(&mut out);
+        if self.covered > 0 {
+            let _ = writeln!(out, "{}", covered_line(self.covered));
+        }
         let outdated = self.outdated_ignored.len();
         if outdated > 0 {
             let (entries, match_, stay) = if outdated == 1 {
@@ -1018,6 +1027,16 @@ impl Report {
     }
 }
 
+/// Changes that another one on the same line covers.
+fn covered_line(n: usize) -> String {
+    let (changes, them) = if n == 1 {
+        ("change", "it")
+    } else {
+        ("changes", "them")
+    };
+    format!("Left out {n} more {changes}, because another change on the same line covers {them}.")
+}
+
 /// `line 3`, `lines 3-5` or `lines 2, 7`, for the lines that were asked for.
 fn lines_named(lines: &[LineRange]) -> String {
     let text: Vec<String> = lines.iter().map(LineRange::short).collect();
@@ -1078,19 +1097,45 @@ pub(crate) fn unreliable(tests: &[String]) -> String {
     format!("Left out {n} unreliable {word}: {names}")
 }
 
+/// A change of `==` or `!=`, strict or not, into one of these.
+fn is_one_of(mutant: &Mutant, pair: &[&str; 2]) -> bool {
+    mutant.compared.is_some_and(|(_, to)| pair.contains(&to))
+}
+
+/// What it says when the changes at one place give both a smaller and a larger value the other
+/// answer. PHP and TypeScript have no other change left that says it, see `covered`.
+fn pair_hint(here: &[&Mutant], language: Language) -> Option<(&'static str, [&'static str; 2])> {
+    if !matches!(language, Language::Php | Language::TypeScript) {
+        return None;
+    }
+    let (hint, pair) = match here.iter().find_map(|m| m.compared)?.0 {
+        "==" | "===" => (
+            "No test notices when this comparison is always true, for a smaller value as well as a larger one.",
+            ["<=", ">="],
+        ),
+        "!=" | "!==" => (
+            "No test notices when this comparison is always false, for a smaller value as well as a larger one.",
+            ["<", ">"],
+        ),
+        _ => return None,
+    };
+    let survived = |to| here.iter().any(|m| is_one_of(m, &[to; 2]));
+    pair.into_iter().all(survived).then_some((hint, pair))
+}
+
 /// The survivors as entries, worst first: one for each place and mutator. Takes what no test uses
 /// of the patterns among them out of `unused`.
 fn entries(
     mut missed: Vec<&Mutant>,
-    facts: &Facts<'_>,
+    source: &str,
+    language: Language,
     unused: &mut BTreeMap<usize, Vec<&Mutant>>,
 ) -> Vec<Survivor> {
-    let language = language_of(&facts.file);
     let place = |m: &Mutant| {
         let Span { start, end } = patterns::place_of(m);
         (
             rank(m.mutator),
-            patterns::position_of(m, facts.source).0,
+            patterns::position_of(m, source).0,
             start,
             end,
         )
@@ -1099,8 +1144,12 @@ fn entries(
     missed
         .chunk_by(|a, b| place(a) == place(b))
         .map(|here| {
+            let pair = pair_hint(here, language);
             let mut hints: Vec<String> = Vec::new();
-            for hint in here.iter().map(|m| hint_in(m, language)) {
+            for hint in (here.iter()).map(|m| match pair {
+                Some((hint, pair)) if is_one_of(m, &pair) => hint,
+                _ => hint_in(m, language),
+            }) {
                 if !hints.iter().any(|h| h == hint) {
                     hints.push(hint.to_string());
                 }
@@ -1110,13 +1159,13 @@ fn entries(
             let unused_values = patterns::values_of(&unused.flatten().unwrap_or_default());
             let in_pattern = !unused_values.is_empty()
                 || (here.iter()).any(|m| matches!(m.place, Place::Pattern { .. }));
-            let (line, column) = patterns::position_of(here[0], facts.source);
+            let (line, column) = patterns::position_of(here[0], source);
             Survivor {
                 line,
                 column,
                 function: here[0].function.clone(),
                 mutator: here[0].mutator,
-                original: patterns::original_of(here[0], facts.source),
+                original: patterns::original_of(here[0], source),
                 replacements: here.iter().map(|m| m.replacement.clone()).collect(),
                 numbers: here.iter().map(|m| m.id).collect(),
                 hints,
@@ -1135,6 +1184,7 @@ pub fn list_text(listing: &Listing) -> String {
         skipped,
         left_out,
         ignored,
+        covered,
     } = listing;
     let word = if mutants.len() == 1 {
         "mutant"
@@ -1191,6 +1241,9 @@ pub fn list_text(listing: &Listing) -> String {
             left_out.len()
         );
     }
+    if !covered.is_empty() {
+        let _ = writeln!(out, "{}", covered_line(covered.len()));
+    }
     for fault in [NOT_VALID, BREAKS_FILE] {
         match (left_out.iter())
             .filter(|(_, reason)| *reason == fault)
@@ -1222,6 +1275,14 @@ struct Listed<'a> {
     /// Why an audit would not test it.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ListedCovered<'a> {
+    #[serde(flatten)]
+    change: Listed<'a>,
+    /// The change on the same line that an audit tests instead.
+    covered_by: Listed<'a>,
 }
 
 #[derive(Serialize)]
@@ -1266,6 +1327,9 @@ pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
         "skipped": listing.skipped.iter().map(skipped).collect::<Vec<_>>(),
         "ignored": (listing.ignored.iter())
             .map(|(m, reason)| listed(m, Some(reason)))
+            .collect::<Vec<_>>(),
+        "covered": (listing.covered.iter())
+            .map(|(m, by)| ListedCovered { change: listed(m, None), covered_by: listed(by, None) })
             .collect::<Vec<_>>(),
     })))
 }
@@ -1478,6 +1542,7 @@ pub(crate) mod tests {
             mutants: &mutants,
             skipped: &[],
             ignored: Vec::new(),
+            covered: 0,
             left_out: &left_out,
             results: None,
         });
@@ -1495,6 +1560,7 @@ pub(crate) mod tests {
             skipped: Vec::new(),
             left_out: vec![(mutants[0].clone(), reason)],
             ignored: Vec::new(),
+            covered: Vec::new(),
         };
         let first = "Left out 1 that could not be switched.\n";
         assert!(list_text(&listing(NOT_VALID)).ends_with(&format!(
@@ -1591,6 +1657,7 @@ pub(crate) mod tests {
             file: "src/pricing.py".into(),
             score: Some(78),
             mutants: 62,
+            covered: 0,
             seconds: 21,
             killed: 41,
             timed_out: 2,
@@ -2018,6 +2085,7 @@ Survived, worst first (10 of 10 places):
             place: Place::Expression,
             default_value: false,
             compared: None,
+            answer: None,
             written: None,
         }
     }
@@ -2081,6 +2149,7 @@ Survived, worst first (10 of 10 places):
             mutants: &mutants,
             skipped: &skipped,
             ignored: Vec::new(),
+            covered: 0,
             left_out: &left_out,
             results: Some(&results),
         });
@@ -2113,6 +2182,7 @@ Survived, worst first (10 of 10 places):
             mutants: &found.mutants,
             skipped: &found.skipped,
             ignored: Vec::new(),
+            covered: 0,
             left_out: &[],
             results: Some(&Results {
                 outcomes,
@@ -2183,6 +2253,85 @@ Survived, worst first (10 of 10 places):
     }
 
     #[test]
+    fn changes_that_another_one_covers_are_counted_once() {
+        let mut report = all_survived("x = a == b\n", 5);
+        assert!(!report.text().contains("Left out"));
+        let mutants = report.mutants;
+        for (n, line) in [
+            (
+                1,
+                "Left out 1 more change, because another change on the same line covers it.\n",
+            ),
+            (
+                3,
+                "Left out 3 more changes, because another change on the same line covers them.\n",
+            ),
+        ] {
+            report.covered = n;
+            assert_eq!(report.text().matches(line).count(), 1);
+            let json = serde_json::to_value(&report).unwrap();
+            assert_eq!(
+                (&json["covered"], &json["mutants"]),
+                (&n.into(), &mutants.into())
+            );
+        }
+
+        let listing = Listing {
+            file: "a.ts".into(),
+            mutants: vec![mutant(1, Mutator::Condition, 4)],
+            skipped: Vec::new(),
+            left_out: Vec::new(),
+            ignored: Vec::new(),
+            covered: vec![(
+                mutant(2, Mutator::Condition, 4),
+                mutant(1, Mutator::Condition, 4),
+            )],
+        };
+        assert!(list_text(&listing).contains("Left out 1 more change, "));
+        let json: serde_json::Value = serde_json::from_str(&list_json(&listing).unwrap()).unwrap();
+        let covered = &json["covered"][0];
+        assert_eq!(
+            (&covered["number"], &covered["covered_by"]["number"]),
+            (&2.into(), &1.into())
+        );
+    }
+
+    #[test]
+    fn both_limits_that_survive_say_that_no_test_notices_always_true() {
+        let hints_of = |from, to: &[&'static str], language| {
+            let changes: Vec<Mutant> = (1..)
+                .zip(to)
+                .map(|(id, to)| Mutant {
+                    compared: Some((from, *to)),
+                    ..mutant(id, Mutator::Equality, 1)
+                })
+                .collect();
+            let missed = changes.iter().collect();
+            entries(missed, "", language, &mut BTreeMap::new())[0]
+                .hints
+                .clone()
+        };
+        for language in [Language::Php, Language::TypeScript] {
+            for (from, pair, always) in [
+                ("===", ["<=", ">="], "always true"),
+                ("==", ["<=", ">="], "always true"),
+                ("!==", ["<", ">"], "always false"),
+                ("!=", ["<", ">"], "always false"),
+            ] {
+                let both = hints_of(from, &pair, language);
+                assert!(both.len() == 1 && both[0].contains(always), "{both:?}");
+                for one in pair {
+                    assert!(!hints_of(from, &[one], language)[0].contains(always));
+                }
+            }
+            // Another change at the place keeps its own hint.
+            assert_eq!(hints_of("===", &["<=", ">=", "=="], language).len(), 2);
+        }
+        let python = hints_of("==", &["<=", ">="], Language::Python);
+        assert!(!python.iter().any(|hint| hint.contains("always true")));
+    }
+
+    #[test]
     fn a_list_for_a_program_says_what_is_written_and_where_something_is_skipped() {
         let source = "x = a == 'b'\ny = f'{c + d=}'\n";
         let found = find_mutants(source, &FindOptions::default()).unwrap();
@@ -2192,6 +2341,7 @@ Survived, worst first (10 of 10 places):
             skipped: found.skipped,
             left_out: Vec::new(),
             ignored: Vec::new(),
+            covered: Vec::new(),
         };
         let json: serde_json::Value = serde_json::from_str(&list_json(&listing).unwrap()).unwrap();
         let listed = json["mutants"].as_array().unwrap();
@@ -2263,6 +2413,7 @@ Survived, worst first (10 of 10 places):
             mutants: &mutants,
             skipped: &[],
             ignored: Vec::new(),
+            covered: 0,
             left_out: &[],
             results: Some(&results),
         });
@@ -2405,6 +2556,7 @@ Survived, worst first (10 of 10 places):
             mutants: &found.mutants,
             skipped: &[],
             ignored: Vec::new(),
+            covered: 0,
             left_out: &[],
             results: Some(&results),
         });

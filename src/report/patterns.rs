@@ -341,6 +341,7 @@ mod tests {
             mutants: &found.mutants,
             skipped: &[],
             ignored: Vec::new(),
+            covered: 0,
             left_out: &[],
             results: Some(&Results {
                 outcomes,

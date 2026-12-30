@@ -219,6 +219,7 @@ fn the_helper_is_loaded_before_anything_runs() {
         let none = Found {
             mutants: Vec::new(),
             skipped: Vec::new(),
+            tests: Vec::new(),
         };
         let made = instrument(source, &none, "tok", Path::new("/r.php"));
         let after = source.strip_prefix(before).unwrap();

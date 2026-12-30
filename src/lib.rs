@@ -2,6 +2,7 @@ pub mod audit;
 pub mod changed;
 pub mod cli;
 pub mod config;
+pub mod covered;
 pub mod find;
 pub mod fingerprint;
 pub mod host;

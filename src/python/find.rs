@@ -344,6 +344,7 @@ impl<'a> Finder<'a> {
         Found {
             mutants: numbered(self.mutants),
             skipped: self.skipped,
+            tests: Vec::new(),
         }
     }
 
@@ -481,6 +482,7 @@ impl<'a> Finder<'a> {
             place,
             default_value: self.default_value,
             compared: self.compared,
+            answer: None,
             written: None,
         });
     }
