@@ -931,26 +931,7 @@ impl Job<'_> {
             _ => (HashMap::new(), Vec::new()),
         };
         let (earlier, earlier_runs) = earlier;
-        let mut carried = Carried::default();
-        let mut to_test: Vec<Mutant> = (read.chosen.iter())
-            .filter(|mutant| {
-                !earlier
-                    .get(&mutant.id)
-                    .is_some_and(|e| carried.add(mutant.id, e))
-            })
-            .cloned()
-            .collect();
-        // An earlier build could not hold what covers one of these, so it is tested itself.
-        for (mutant, by) in &read.covered {
-            let by = carried.outcomes.get(by);
-            if matches!(by, Some(Outcome::NotMeasured { .. })) {
-                let earlier = earlier.get(&mutant.id);
-                if !earlier.is_some_and(|e| carried.add(mutant.id, e)) {
-                    to_test.push(mutant.clone());
-                }
-            }
-        }
-        to_test.sort_by_key(|m| m.id);
+        let (carried, to_test) = Carried::of(&read, &earlier);
         check(&stop)?;
         // The runs the results come from, newest first, as their notes are repeated.
         let mut carriers: Vec<RunId> = Vec::new();
@@ -1526,6 +1507,43 @@ mod tests {
             assert!(read.covered.is_empty());
             assert_eq!(shown(&read.chosen), ["true", "false", "!a", ";"]);
         }
+    }
+
+    /// As after an audit of a part of a row in a `const fn` that a constant uses: that one has what
+    /// covers the other part, and says nothing about that part itself.
+    #[test]
+    fn a_covered_change_is_tested_when_an_earlier_build_did_not_hold_its_cover() {
+        let read = read_of("if (a) f();\n", &Subset::default());
+        assert_eq!((read.covered[0].0.id, read.covered[0].1), (3, 2));
+        let of = |result: SavedResult| {
+            let run: RunId = "abcdef".parse().unwrap();
+            let carrier = run.clone();
+            Earlier {
+                result,
+                run,
+                carrier,
+            }
+        };
+        let ids = |mutants: &[Mutant]| Vec::from_iter(mutants.iter().map(|m| m.id));
+        let reason = crate::rust::build::DOES_NOT_COMPILE.to_string();
+        let mut earlier = HashMap::from([(2, of(SavedResult::NotMeasured { reason }))]);
+        let (carried, to_test) = Carried::of(&read, &earlier);
+        assert_eq!(ids(&to_test), [1, 3, 4]);
+        assert_eq!(Vec::from_iter(carried.outcomes.keys()), [&2]);
+
+        // With a result of its own it keeps that.
+        earlier.insert(3, of(SavedResult::Survived { tests_run: 1 }));
+        let (carried, to_test) = Carried::of(&read, &earlier);
+        assert_eq!(ids(&to_test), [1, 4]);
+        assert_eq!(carried.outcomes[&3], Outcome::Survived { tests_run: 1 });
+
+        // It stays out as long as the tests said something about its cover, or will.
+        earlier.insert(2, of(SavedResult::Killed { test: "t".into() }));
+        let (carried, to_test) = Carried::of(&read, &earlier);
+        assert_eq!(ids(&to_test), [1, 4]);
+        assert!(!carried.outcomes.contains_key(&3));
+        let (_, to_test) = Carried::of(&read, &HashMap::new());
+        assert_eq!(ids(&to_test), [1, 2, 4]);
     }
 
     #[test]

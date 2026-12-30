@@ -138,6 +138,28 @@ pub(super) struct Carried {
 }
 
 impl Carried {
+    /// What is known already, and the changes that still have to be tested.
+    pub(super) fn of(read: &Read, earlier: &HashMap<u32, Earlier>) -> (Carried, Vec<Mutant>) {
+        let mut carried = Carried::default();
+        let is_known = |mutant: &Mutant, carried: &mut Carried| {
+            (earlier.get(&mutant.id)).is_some_and(|result| carried.add(mutant.id, result))
+        };
+        let chosen = read.chosen.iter();
+        let mut to_test: Vec<Mutant> = chosen
+            .filter(|mutant| !is_known(mutant, &mut carried))
+            .cloned()
+            .collect();
+        // An earlier build could not hold what covers one of these, so it is tested itself.
+        for (mutant, by) in &read.covered {
+            let is_gone = matches!(carried.outcomes.get(by), Some(Outcome::NotMeasured { .. }));
+            if is_gone && !is_known(mutant, &mut carried) {
+                to_test.push(mutant.clone());
+            }
+        }
+        to_test.sort_by_key(|m| m.id);
+        (carried, to_test)
+    }
+
     /// False when the result has to be tested again after all.
     pub(super) fn add(&mut self, id: u32, earlier: &Earlier) -> bool {
         let outcome = match &earlier.result {

@@ -933,6 +933,12 @@ fn a_test_in_rust_that_can_do_more_than_answer() {
         "set.contains(&a)",
         "it.any(|x| x)",
         "a.iter().any(|x| g(x))",
+        "a.iter().any(note)",
+        "a.iter().all(Self::note)",
+        "a.starts_with(checked)",
+        "a.starts_with(HOOK)",
+        "HOOK(a)",
+        "a.abs() == b",
         "a / b == c",
         "a - b == c",
         "a << b == c",
@@ -946,7 +952,9 @@ fn a_test_in_rust_that_can_do_more_than_answer() {
     }
     for test in [
         "a.is_empty()",
-        "a.starts_with(b)",
+        "a.starts_with('b')",
+        "a.starts_with(&b)",
+        "Kind(a).is_empty()",
         "a.iter().any(|x| x.is_empty())",
         "matches!(a, Some(3))",
         "[1, 2].contains(&a)",

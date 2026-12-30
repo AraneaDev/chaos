@@ -7,9 +7,9 @@ use crate::covered::{Kind, Side, Test, Values};
 use crate::mutant::Answer;
 
 /// Methods that only give an answer, whatever they are called on. A name that a project would also
-/// give to something with an effect is not here, such as `get`, `contains` or `exists`.
-const METHODS: [&str; 40] = [
-    "abs",
+/// give to something with an effect is not here, such as `get`, `contains` or `exists`. Neither is
+/// one that can panic on some value, such as `abs` in a debug build.
+const METHODS: [&str; 39] = [
     "as_bytes",
     "as_deref",
     "as_path",
@@ -51,7 +51,7 @@ const METHODS: [&str; 40] = [
     "trim_start",
 ];
 
-/// These take from an iterator, so it has to be made right there.
+/// These take from an iterator, so it has to be made right there. What they call as well.
 const OF_ITERATORS: [&str; 2] = ["all", "any"];
 const ITERATORS: [&str; 3] = ["bytes", "chars", "iter"];
 
@@ -79,9 +79,9 @@ impl<'ast> Visit<'ast> for Harm {
                 !is_answer && !matches!(sign, "&&" | "||" | "&" | "|" | "^")
             }
             Expr::Unary(node) if matches!(node.op, UnOp::Neg(_)) => !is_known(it),
-            // `Some(a)` or a type of the project.
-            Expr::Call(node) => !matches!(&*node.func, Expr::Path(path)
-                if name_of(&path.path).starts_with(|c: char| c.is_uppercase())),
+            Expr::Call(node) => {
+                !matches!(&*node.func, Expr::Path(path) if is_type(&name_of(&path.path)))
+            }
             Expr::MethodCall(node) => !is_harmless(node),
             _ => false,
         };
@@ -105,16 +105,24 @@ impl<'ast> Visit<'ast> for Harm {
     }
 }
 
+/// `Some` or a type of the project. A name in capitals alone can be a function in a constant.
+fn is_type(name: &str) -> bool {
+    name.starts_with(char::is_uppercase) && name.contains(char::is_lowercase)
+}
+
 fn is_harmless(node: &ExprMethodCall) -> bool {
     let has = |names: &[&str], call: &ExprMethodCall| names.iter().any(|name| call.method == name);
     let on = without_brackets(&node.receiver);
     if has(&OF_ITERATORS, node) {
-        return matches!(on, Expr::MethodCall(made) if has(&ITERATORS, made));
+        let is_written = matches!(node.args.first(), Some(Expr::Closure(_)));
+        return is_written && matches!(on, Expr::MethodCall(made) if has(&ITERATORS, made));
     }
     if node.method == "contains" {
         return matches!(on, Expr::Array(_) | Expr::Range(_) | Expr::Lit(_));
     }
-    has(&METHODS, node)
+    // `starts_with` also takes a function, which a name alone can be.
+    let is_name = |it: &Expr| matches!(without_brackets(it), Expr::Path(_));
+    has(&METHODS, node) && !node.args.iter().any(is_name)
 }
 
 /// A number or a text as it is written, or what `len` gives. All that compares with one has an order
