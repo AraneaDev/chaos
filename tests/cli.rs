@@ -1664,7 +1664,11 @@ fn an_ignored_change_is_not_run_and_is_counted() {
         project.write(catching.0, &catching.1);
         let again = audited(project, &[file]);
         assert!(!survives(&again, "amount >= 100"), "{again}");
-        assert_eq!(again["mutants"], report["mutants"]);
+        // What it covered is tested now, so that moves from the one to the other.
+        let all = |report: &serde_json::Value| {
+            report["mutants"].as_u64().unwrap() + report["covered"].as_u64().unwrap()
+        };
+        assert_eq!(all(&again), all(&report));
         assert_eq!(again["not_scored"]["ignored"], 1, "{again}");
         let listed = again["ignored_mutants"].as_array().unwrap();
         assert_eq!(listed.len(), 1, "{again}");
