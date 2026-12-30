@@ -491,6 +491,14 @@ impl<P: Fn(Progress)> Tally<P> {
         }
     }
 
+    /// More has to be done than was known before.
+    pub fn grow(&mut self, total: usize) {
+        if total != self.total {
+            self.total = total;
+            self.tell();
+        }
+    }
+
     pub fn get(&self, id: u32) -> Option<&Outcome> {
         self.outcomes.get(&id)
     }

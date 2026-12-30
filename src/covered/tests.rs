@@ -800,9 +800,197 @@ fn a_call_with_an_effect_in_python_keeps_what_calls_it() {
     );
 }
 
+fn in_rust(body: &str) -> Vec<String> {
+    let src = format!("fn t() {{ {body} }}");
+    let found = rust::find::find_mutants(&src, &FindOptions::default())
+        .unwrap_or_else(|error| panic!("{error}: {src}"));
+    let text = |id: u32| {
+        let m = found.mutants.iter().find(|m| m.id == id).unwrap();
+        m.replacement.clone()
+    };
+    let mut pairs: Vec<String> = (covered(&found, &|_| true).iter())
+        .map(|(id, by)| format!("{} | {}", text(*id), text(*by)))
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+fn rust_covers(test: &str, expected: &[(&str, &str)]) {
+    let mut expected: Vec<String> = (expected.iter())
+        .map(|(change, by)| format!("{change} | {by}"))
+        .collect();
+    expected.sort();
+    assert_eq!(in_rust(&format!("if {test} {{ f() }}")), expected, "{test}");
+}
+
+/// An order comes from one trait and `==` from another. A task in a heap often has the same place as
+/// another one that it is not equal to.
 #[test]
-fn rust_keeps_all_changes() {
-    let src = "fn f(a: i32, b: i32) -> bool { a < b && a == 5 }";
+fn two_values_in_rust() {
+    rust_covers(
+        "a < b",
+        &[
+            ("true", "(a) <= (b)"),
+            ("(a) == (b)", "false"),
+            ("(a) > (b)", "false"),
+            ("(a) >= (b)", "false"),
+        ],
+    );
+    rust_covers(
+        "a <= b",
+        &[("false", "(a) < (b)"), ("(a) > (b)", "(a) < (b)")],
+    );
+    rust_covers("a == b", &[("(a) != (b)", "false")]);
+    rust_covers("a != b", &[("(a) == (b)", "true")]);
+    // Also where it is a value.
+    assert_eq!(in_rust("let x = a == b;"), ["(a) != (b) | false"]);
+    assert_eq!(in_rust("g(a == b)"), ["(a) != (b) | false"]);
+}
+
+#[test]
+fn a_written_number_in_rust() {
+    rust_covers(
+        "a < 5",
+        &[
+            ("true", "(a) <= (5)"),
+            ("(a) == (5)", "false"),
+            ("(a) > (5)", "false"),
+            ("(a) >= (5)", "false"),
+            ("6", "(a) <= (5)"),
+        ],
+    );
+    rust_covers(
+        "a <= 5",
+        &[
+            ("false", "(a) < (5)"),
+            ("(a) > (5)", "(a) < (5)"),
+            ("(a) >= (5)", "(a) == (5)"),
+            ("4", "(a) < (5)"),
+        ],
+    );
+    rust_covers(
+        "a == 5",
+        &[("(a) != (5)", "false"), ("6", "false"), ("4", "false")],
+    );
+    let of_len = in_rust("if a <= b.len() { f() }");
+    let expected = "(a) >= (b.len()) | (a) == (b.len())".to_string();
+    assert!(of_len.contains(&expected), "{of_len:?}");
+}
+
+#[test]
+fn rows_in_rust() {
+    rust_covers(
+        "a && b",
+        &[
+            ("!(a && b)", "false"),
+            ("!a && !b", "false"),
+            ("!a", "false"),
+            ("!b", "false"),
+        ],
+    );
+    rust_covers("!a", &[("a", "false")]);
+    rust_covers("a.is_some()", &[("a.is_none()", "false")]);
+    rust_covers(
+        "a && b < 5",
+        &[
+            ("true", "(b) <= (5)"),
+            ("true", "(b) <= (5)"),
+            ("(a) || (b < 5)", "(b) <= (5)"),
+            ("!(a && b < 5)", "false"),
+            ("!a && !(b < 5)", "false"),
+            ("!a", "false"),
+            ("(b) == (5)", "false"),
+            ("(b) > (5)", "false"),
+            ("(b) >= (5)", "false"),
+            ("6", "(b) <= (5)"),
+        ],
+    );
+    // Nothing makes this row true or false, so its sides only have their own changes.
+    rust_covers(
+        "let Some(x) = a && x < 5",
+        &[
+            ("true", "(x) <= (5)"),
+            ("(x) == (5)", "(x) <= (5)"),
+            ("(x) >= (5)", "(x) <= (5)"),
+            ("6", "(x) <= (5)"),
+        ],
+    );
+}
+
+#[test]
+fn a_test_in_rust_that_can_do_more_than_answer() {
+    for test in [
+        "queue.pop()",
+        "!it.next()",
+        "seen.insert(a)",
+        "flag.load(Relaxed)",
+        "a.unwrap()",
+        "v[i]",
+        "a && v[i]",
+        "check(a)",
+        "read!(a)",
+        "matches!(it.next(), Some(3))",
+        "set.contains(&a)",
+        "it.any(|x| x)",
+        "a.iter().any(|x| g(x))",
+        "a / b == c",
+        "a - b == c",
+        "a << b == c",
+        "-a == b",
+        "{ a = b; c }",
+        "a?",
+        "a.await",
+        "a && { return; }",
+    ] {
+        assert_eq!(in_rust(&format!("if {test} {{}}")), [""; 0], "{test}");
+    }
+    for test in [
+        "a.is_empty()",
+        "a.starts_with(b)",
+        "a.iter().any(|x| x.is_empty())",
+        "matches!(a, Some(3))",
+        "[1, 2].contains(&a)",
+        "(1..5).contains(&a)",
+        "a.b.c",
+        "*a",
+    ] {
+        let covered = in_rust(&format!("if {test} {{}}"));
+        assert!(
+            covered.contains(&format!("!{test} | false")),
+            "{test} {covered:?}"
+        );
+    }
+    rust_covers(
+        "a & b == -1",
+        &[
+            ("(a & b) != (-1)", "false"),
+            ("-2", "false"),
+            ("0", "false"),
+        ],
+    );
+    // What still works it out covers the rest.
+    rust_covers(
+        "g(a) < 5",
+        &[
+            ("true", "(g(a)) <= (5)"),
+            ("(g(a)) == (5)", "(g(a)) <= (5)"),
+            ("(g(a)) >= (5)", "(g(a)) <= (5)"),
+            ("6", "(g(a)) <= (5)"),
+        ],
+    );
+}
+
+/// The last value of a function becomes false as well, which is the same change.
+#[test]
+fn the_value_of_a_function_in_rust() {
+    let src = "fn t(a: u8) -> bool { a == 5 }";
     let found = rust::find::find_mutants(src, &FindOptions::default()).unwrap();
-    assert!(!found.mutants.is_empty() && covered(&found, &|_| true).is_empty());
+    assert_eq!(covered(&found, &|_| true).len(), 3);
+}
+
+/// Changes of a pattern stand beside those of a test, and cover nothing.
+#[test]
+fn a_pattern_in_rust_covers_nothing() {
+    let src = "match a { 1 | 2 if b => c(), Some(1..=3) => d(), _ => e() }";
+    assert_eq!(in_rust(src), ["!b | false"]);
 }

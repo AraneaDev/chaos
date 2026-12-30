@@ -1,6 +1,7 @@
 //! Values as they are written: `boolean`, `number`, `string` and `collection`.
 
 use super::*;
+use crate::mutant::Answer::{self, OneLess, OneMore};
 
 /// What fills an empty text, the same as in `values`.
 const TEXT: &str = "xyzzy";
@@ -70,7 +71,7 @@ fn largest(suffix: &str) -> u128 {
 
 /// One more and one less than a whole number, as they are written: with the same base, width and
 /// type. Below 0 only from a number that has a sign, since nothing here says what the type is.
-fn around_int(number: &LitInt, negative: bool) -> Vec<String> {
+fn around_int(number: &LitInt, negative: bool) -> Vec<(Answer, String)> {
     let Ok(value) = number
         .base10_digits()
         .trim_start_matches('-')
@@ -100,7 +101,9 @@ fn around_int(number: &LitInt, negative: bool) -> Vec<String> {
     let less = value.checked_sub(1).map(written);
     if !negative {
         let more = value.checked_add(1).filter(|more| *more <= largest);
-        return more.map(written).into_iter().chain(less).collect();
+        let more = more.map(|more| (OneMore, written(more)));
+        let less = less.map(|less| (OneLess, less));
+        return more.into_iter().chain(less).collect();
     }
     let more = match less {
         None => written(1),
@@ -109,13 +112,13 @@ fn around_int(number: &LitInt, negative: bool) -> Vec<String> {
     };
     let less = (value.checked_add(1))
         .filter(|less| suffix.is_empty() || *less <= largest.saturating_add(1));
-    let less = less.map(|less| format!("-{}", written(less)));
-    std::iter::once(more).chain(less).collect()
+    let less = less.map(|less| (OneLess, format!("-{}", written(less))));
+    std::iter::once((OneMore, more)).chain(less).collect()
 }
 
 /// The same for a number with a point. One so large that one more is rounded away stays the same,
 /// so that is not a change.
-fn around_float(number: &LitFloat, negative: bool) -> Vec<String> {
+fn around_float(number: &LitFloat, negative: bool) -> Vec<(Answer, String)> {
     let digits = number.base10_digits().trim_start_matches('-');
     let Ok(value) = digits.parse::<f64>() else {
         return Vec::new();
@@ -138,11 +141,11 @@ fn around_float(number: &LitFloat, negative: bool) -> Vec<String> {
         };
         (!is_same).then(|| format!("{text}{suffix}"))
     };
-    let less = (value - 1.0, value != 0.0 || negative);
-    [(value + 1.0, true), less]
+    let less = (value != 0.0 || negative).then_some((OneLess, value - 1.0));
+    [Some((OneMore, value + 1.0)), less]
         .into_iter()
-        .filter(|(_, wanted)| *wanted)
-        .filter_map(|(new, _)| written(new))
+        .flatten()
+        .filter_map(|(answer, new)| Some((answer, written(new)?)))
         .collect()
 }
 
@@ -178,8 +181,8 @@ impl Finder<'_> {
             Lit::Float(number) => around_float(number, negative),
             _ => Vec::new(),
         };
-        for text in around {
-            self.emit(Mutator::Number, range, text);
+        for (answer, text) in around {
+            self.emit_as(answer, Mutator::Number, range, text);
         }
     }
 

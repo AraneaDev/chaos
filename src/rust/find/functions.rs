@@ -206,7 +206,14 @@ impl Finder<'_> {
                 let text = self.bare(value);
                 let other = (self.instead.iter()).find(|other| !is_same(other, &text));
                 if let Some(other) = other.cloned() {
+                    // The same change as that of a test in its place.
+                    self.answer = match other.as_str() {
+                        "true" => Some(Answer::Always(true)),
+                        "false" => Some(Answer::Always(false)),
+                        _ => None,
+                    };
                     self.emit(Mutator::Return, range, other);
+                    self.answer = None;
                 }
             }
         }

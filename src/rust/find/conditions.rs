@@ -2,6 +2,7 @@
 
 use super::operators::{is_equality, is_order, sign_of};
 use super::*;
+use crate::mutant::Answer;
 
 /// What an expression is for, as far as that decides which constants take its place.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -59,6 +60,7 @@ impl Finder<'_> {
     /// The test of an `if` or a `while`, which is `statement`, or a guard. It becomes true, false
     /// and turned around. A loop that never ends says nothing, so its test never becomes true.
     pub(super) fn tested(&mut self, test: &Expr, loops: bool, statement: Option<Span>) {
+        self.note_tests(test);
         if has_let(test) {
             let kind = if loops {
                 Mutator::Loop
@@ -82,12 +84,12 @@ impl Finder<'_> {
         } else {
             let range = span_of(without_brackets(test));
             if !loops {
-                self.emit(Mutator::Condition, range, "true".to_string());
+                self.always(true, Mutator::Condition, range);
             }
-            self.emit(Mutator::Condition, range, "false".to_string());
+            self.always(false, Mutator::Condition, range);
             if loops {
                 // The same change, for when the other kind is off.
-                self.emit(Mutator::Loop, range, "false".to_string());
+                self.always(false, Mutator::Loop, range);
             }
             self.turned_around(test);
         }
@@ -101,7 +103,7 @@ impl Finder<'_> {
         // Where this is too long, the other changes of the same place are too and say so.
         if !self.is_long() && self.needs_not(it) {
             let text = self.negation(it);
-            self.emit(Mutator::Condition, span_of(it), text);
+            self.emit_as(Answer::Not, Mutator::Condition, span_of(it), text);
         }
     }
 
@@ -146,16 +148,20 @@ impl Finder<'_> {
         }
     }
 
+    fn always(&mut self, value: bool, kind: Mutator, range: Span) {
+        self.emit_as(Answer::Always(value), kind, range, value.to_string());
+    }
+
     /// A comparison, `&&` or `||` becomes true and false.
     pub(super) fn constants(&mut self, range: Span, role: Role) {
         if role == Role::Test {
             return;
         }
         if role != Role::OrSide {
-            self.emit(Mutator::Condition, range, "true".to_string());
+            self.always(true, Mutator::Condition, range);
         }
         if role != Role::AndSide {
-            self.emit(Mutator::Condition, range, "false".to_string());
+            self.always(false, Mutator::Condition, range);
         }
     }
 

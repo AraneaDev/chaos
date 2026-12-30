@@ -101,6 +101,9 @@ pub struct Context<'a> {
     pub found: &'a Found,
     /// The changes to test. Nothing is said about the others.
     pub mutants: &'a [Mutant],
+    /// Changes that need no test as long as the build can hold another one, by the number of that
+    /// one. They have a switch already, so that testing them after all costs no build.
+    pub covered: &'a [(u32, u32)],
     pub settings: &'a Settings,
     /// When the whole audit must be over.
     pub deadline: Instant,
@@ -116,6 +119,8 @@ struct Work<'a> {
     ctx: &'a Context<'a>,
     bounds: Bounds<'a>,
     helper: OnceLock<PathBuf>,
+    /// The changes to test, which are known after the build.
+    to_test: OnceLock<BTreeSet<u32>>,
     /// Of the file with the changes in it, after the build.
     programs: OnceLock<Vec<Program>>,
     /// The doc tests, each a program. Their numbers go on where those of `programs` end.
@@ -132,6 +137,10 @@ struct Work<'a> {
 }
 
 impl Work<'_> {
+    fn to_test(&self) -> impl Iterator<Item = u32> {
+        self.to_test.get().into_iter().flatten().copied()
+    }
+
     fn programs(&self) -> &[Program] {
         self.programs.get().map_or(&[], Vec::as_slice)
     }
@@ -275,6 +284,7 @@ pub async fn test_mutants(
         ctx,
         bounds: Bounds::new(ctx.deadline, ctx.machine, stop),
         helper: OnceLock::new(),
+        to_test: OnceLock::new(),
         programs: OnceLock::new(),
         doc_tests: OnceLock::new(),
         changed: OnceLock::new(),
@@ -335,8 +345,14 @@ async fn audit<'a, P: Fn(Progress)>(
         ..OfRust::default()
     };
 
+    let left_out = || built.left_out.iter().chain(&built.instrumented.left_out);
+    let gone: BTreeSet<u32> = left_out().map(|l| l.id).collect();
     let mut open: BTreeSet<u32> = ctx.mutants.iter().map(|m| m.id).collect();
-    for left_out in built.left_out.iter().chain(&built.instrumented.left_out) {
+    let covered = ctx.covered.iter().filter(|(_, by)| gone.contains(by));
+    open.extend(covered.map(|(id, _)| id));
+    tally.lock().unwrap().grow(open.len());
+    let _ = work.to_test.set(open.clone());
+    for left_out in left_out() {
         if open.remove(&left_out.id) {
             let reason = left_out.reason;
             set(left_out.id, Outcome::NotMeasured { reason });
@@ -523,8 +539,7 @@ fn say_less<P: Fn(Progress)>(work: &Work<'_>, seen: &Seen, round: &Judge<'_, P>)
         let mut known = tests.iter().filter_map(|test| seen.known.get(test));
         known.any(|known| known.reached.contains(&id))
     };
-    for mutant in work.ctx.mutants {
-        let id = mutant.id;
+    for id in work.to_test() {
         let outcome = round.tally.lock().unwrap().get(id).cloned();
         let has_survived = matches!(outcome, Some(Outcome::Survived { .. }));
         if !has_survived && outcome != Some(Outcome::NotReached) {

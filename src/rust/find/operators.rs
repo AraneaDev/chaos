@@ -2,6 +2,7 @@
 
 use super::conditions::has_let;
 use super::*;
+use crate::mutant::Answer;
 use syn::spanned::Spanned;
 
 /// Each of these can take the place of the others of its group.
@@ -104,14 +105,18 @@ impl Finder<'_> {
     pub(super) fn binary(&mut self, it: &Expr, node: &ExprBinary, role: Role) {
         let sign = sign_of(&node.op);
         let is_logical = matches!(sign, "&&" | "||");
+        let is_comparison = is_order(sign) || is_equality(sign);
+        // Anywhere else it is a part of what is noted already.
+        if (is_logical || is_comparison) && matches!(role, Role::Value | Role::Negated) {
+            self.note_tests(it);
+        }
         if is_logical {
             self.logical(it, node, sign, role);
-        } else if is_order(sign) || is_equality(sign) {
+        } else if is_comparison {
             self.comparison(it, node, sign, role);
         } else {
             self.calculation(it, node, sign);
         }
-        let is_comparison = is_order(sign) || is_equality(sign);
         // What a comparison gives holds on to nothing.
         let whole = (is_comparison && !self.is_long()).then(|| span_of(it));
         self.operators += 1;
@@ -200,7 +205,7 @@ impl Finder<'_> {
         } else {
             let range = span_of(it);
             let text = self.typed(node, new);
-            self.emit(Mutator::Logic, range, text);
+            self.emit_as(Answer::OtherRow, Mutator::Logic, range, text);
             if role != side_role {
                 let mut row = Vec::new();
                 row_of(it, side_role, &mut row);
@@ -208,7 +213,8 @@ impl Finder<'_> {
                     .map(|side| format!("({})", self.bare(side)))
                     .collect();
                 // With two of them this is the change above.
-                self.emit(Mutator::Logic, range, sides.join(&format!(" {new} ")));
+                let text = sides.join(&format!(" {new} "));
+                self.emit_as(Answer::OtherRow, Mutator::Logic, range, text);
             }
             self.constants(range, role);
             self.sides_turned_around(it, range, role, side_role);
@@ -237,7 +243,7 @@ impl Finder<'_> {
         // With one of them it is that side alone.
         if edits.len() > 1 {
             let text = self.splice(range, &edits);
-            self.emit(Mutator::Condition, range, text);
+            self.emit_as(Answer::SidesNot, Mutator::Condition, range, text);
         }
     }
 
@@ -269,7 +275,9 @@ impl Finder<'_> {
         let is_zero = number.is_some_and(literals::is_whole_zero);
         if !is_zero && !self.too_long(kind, at) {
             let text = self.bare(&node.expr);
+            self.answer = (kind == Mutator::Logic).then_some(Answer::Not);
             self.emit(kind, span_of(it), text);
+            self.answer = None;
         }
         if let Some(number) = number {
             // The sign and the number are one number.

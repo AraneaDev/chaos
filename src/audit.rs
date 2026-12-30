@@ -338,10 +338,15 @@ impl Read {
     }
 
     /// Nothing is known of a covered change when what covers it got no answer from the tests. Then
-    /// it has the same outcome, so that the report counts it.
+    /// it has the same outcome, so that the report counts it. One that was tested after all, or was
+    /// before, has its own.
     fn put_back(&mut self, outcomes: &mut BTreeMap<u32, Outcome>) {
         let covered = std::mem::take(&mut self.covered);
         for (mutant, by) in covered {
+            if outcomes.contains_key(&mutant.id) {
+                self.chosen.push(mutant);
+                continue;
+            }
             let none = match outcomes.get(&by) {
                 Some(none @ (Outcome::NotMeasured { .. } | Outcome::NotRun { .. })) => none.clone(),
                 Some(_) => {
@@ -380,8 +385,13 @@ fn covered_in(
             php::instrument::instrument(source, found, "list", Path::new("/")).left_out
         }
         Language::Python => instrument(source, &found.mutants, "list", Path::new("/"))?.left_out,
-        // Its finder says nothing about tests.
-        Language::Rust => Vec::new(),
+        // Only a pattern in a `while let` asks for the edition, and that covers nothing. What does
+        // not compile is known after the build.
+        Language::Rust => {
+            let without = rust::instrument::Without::default();
+            let edition = rust::cargo::Edition::E2021;
+            rust::instrument::instrument(source, found, &without, 1, edition).left_out
+        }
     };
     let left_out: HashSet<u32> = left_out.iter().map(|l| l.id).collect();
     if all.values().any(|by| left_out.contains(by)) {
@@ -922,7 +932,7 @@ impl Job<'_> {
         };
         let (earlier, earlier_runs) = earlier;
         let mut carried = Carried::default();
-        let to_test: Vec<Mutant> = (read.chosen.iter())
+        let mut to_test: Vec<Mutant> = (read.chosen.iter())
             .filter(|mutant| {
                 !earlier
                     .get(&mutant.id)
@@ -930,6 +940,17 @@ impl Job<'_> {
             })
             .cloned()
             .collect();
+        // An earlier build could not hold what covers one of these, so it is tested itself.
+        for (mutant, by) in &read.covered {
+            let by = carried.outcomes.get(by);
+            if matches!(by, Some(Outcome::NotMeasured { .. })) {
+                let earlier = earlier.get(&mutant.id);
+                if !earlier.is_some_and(|e| carried.add(mutant.id, e)) {
+                    to_test.push(mutant.clone());
+                }
+            }
+        }
+        to_test.sort_by_key(|m| m.id);
         check(&stop)?;
         // The runs the results come from, newest first, as their notes are repeated.
         let mut carriers: Vec<RunId> = Vec::new();
@@ -1003,7 +1024,8 @@ impl Job<'_> {
         let left_behind = blocking(move || sandbox.delete()).await?;
         match (outcome, left_behind) {
             (Ok((mut results, mut left_out)), left_behind) => {
-                let ids: HashSet<u32> = to_test.iter().map(|m| m.id).collect();
+                let covered = read.covered.iter().map(|(m, _)| m.id);
+                let ids: HashSet<u32> = to_test.iter().map(|m| m.id).chain(covered).collect();
                 left_out.retain(|l| ids.contains(&l.id));
                 left_out.extend(carried.left_out);
                 let mut notes_of_file = std::mem::take(&mut results.notes_of_file);
@@ -1326,6 +1348,10 @@ impl Steps<'_> {
             text: format!("Chaos could not make a folder to build in: {error}"),
         })?;
         let locked = Lock::of_copy(self.sandbox, workspace);
+        let covered = self.read.covered.iter().map(|(m, by)| (m.id, *by));
+        let covered: Vec<(u32, u32)> = covered
+            .filter(|(_, by)| self.to_test.iter().any(|m| m.id == *by))
+            .collect();
         let context = rust::schedule::Context {
             project: self.project,
             workspace,
@@ -1333,6 +1359,7 @@ impl Steps<'_> {
             source: &self.read.source,
             found: &self.read.found,
             mutants: self.to_test,
+            covered: &covered,
             settings: self.settings,
             deadline: self.deadline,
             machine: self.machine,
@@ -1475,6 +1502,12 @@ mod tests {
         let before = outcomes.clone();
         read.put_back(&mut outcomes);
         assert_eq!((read.covered.len(), &outcomes), (1, &before));
+        // One that was tested after all has its own outcome.
+        let mut read = read_of("if (a) f();\n", &Subset::default());
+        outcomes.insert(3, Outcome::TimedOut);
+        read.put_back(&mut outcomes);
+        assert_eq!((read.covered.len(), &outcomes[&3]), (0, &Outcome::TimedOut));
+        assert_eq!(shown(&read.chosen), ["true", "false", "!a", ";"]);
         // Without one it has none either, and that is said.
         let mut nothing = BTreeMap::new();
         let mut read = read_of("if (a) f();\n", &Subset::default());

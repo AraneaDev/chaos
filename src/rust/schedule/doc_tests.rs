@@ -111,7 +111,7 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
             None | Some(Outcome::Killed { .. } | Outcome::TimedOut)
         )
     };
-    let all = work.ctx.mutants.iter().map(|m| m.id).filter(is_open);
+    let all = work.to_test().filter(is_open);
     let mut open: BTreeSet<u32> = all
         .filter(|id| built.switched.binary_search(id).is_ok())
         .collect();

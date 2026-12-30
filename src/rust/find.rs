@@ -30,6 +30,7 @@ mod loggers;
 mod loops;
 mod macros;
 mod matches;
+mod noted;
 mod operators;
 mod patterns;
 #[cfg(test)]
@@ -37,8 +38,9 @@ mod testing;
 mod values;
 
 use super::parse::{STACK_BYTES, Token, TokenKind, place_of, read, span_of, tokens_of};
+use crate::covered::Test;
 use crate::find::{FindError, FindOptions, Found, LineStarts, line_starts, normalise, numbered};
-use crate::mutant::{Mutant, Mutator, Place, Skipped, Span};
+use crate::mutant::{Answer, Mutant, Mutator, Place, Skipped, Span};
 use crate::stack::on_stack;
 pub(super) use calls::{gives_a_part_of_a_temporary, holds_a_closure};
 use conditions::Role;
@@ -70,7 +72,7 @@ fn find_in(source: &str, options: &FindOptions) -> Result<Found, FindError> {
     Ok(Found {
         mutants: numbered(finder.mutants),
         skipped: finder.skipped,
-        tests: Vec::new(),
+        tests: finder.tests,
     })
 }
 
@@ -144,6 +146,9 @@ struct Finder<'t> {
     unit_blocks: HashSet<usize>,
     /// As in `Mutant`, for the comparison at hand.
     compared: Option<(&'static str, &'static str)>,
+    /// As in `Mutant`, for the next one.
+    answer: Option<Answer>,
+    tests: Vec<Test>,
     mutants: Vec<Mutant>,
     skipped: Vec<Skipped>,
 }
@@ -171,6 +176,8 @@ impl<'t> Finder<'t> {
             noted: HashSet::new(),
             unit_blocks: HashSet::new(),
             compared: None,
+            answer: None,
+            tests: Vec::new(),
             mutants: Vec::new(),
             skipped: Vec::new(),
         }
@@ -285,7 +292,7 @@ impl<'t> Finder<'t> {
             place,
             default_value: false,
             compared: self.compared,
-            answer: None,
+            answer: self.answer,
             written: None,
         });
     }

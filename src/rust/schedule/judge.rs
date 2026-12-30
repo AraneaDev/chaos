@@ -209,8 +209,7 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
     pub fn survivors(&self) -> Vec<u32> {
         let tally = self.tally.lock().unwrap();
         let has_survived = |id: &u32| matches!(tally.get(*id), Some(Outcome::Survived { .. }));
-        let all = self.work.ctx.mutants.iter().map(|m| m.id);
-        all.filter(has_survived).collect()
+        self.work.to_test().filter(has_survived).collect()
     }
 
     pub fn tests_of_survivors(&self) -> BTreeSet<usize> {

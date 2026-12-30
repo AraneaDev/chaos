@@ -425,22 +425,28 @@ impl Finder<'_> {
             } else {
                 format!("({receiver}).to_owned()")
             };
-            changes.push((Mutator::Unwrap, text));
+            changes.push((Mutator::Unwrap, text, None));
         }
         if let Some((kind, other)) = swap {
             let text = self.splice(span_of(it), &[(at, other.to_string())]);
-            changes.push((kind, text));
+            let turns = OPPOSITES.iter().flatten().any(|name| *name == other);
+            changes.push((kind, text, turns.then_some(Answer::Not)));
         }
         if is_empty {
-            changes.push((Mutator::Logic, format!("!{}", self.bare(it))));
+            let text = format!("!{}", self.bare(it));
+            changes.push((Mutator::Logic, text, Some(Answer::Not)));
         }
-        for (kind, text) in changes {
+        for (kind, text, answer) in changes {
             match around {
                 Some(around) => {
                     let text = self.splice(around, &[(span_of(it), format!("({text})"))]);
                     self.emit(kind, around, text);
                 }
-                None => self.emit(kind, span_of(it), text),
+                None => {
+                    self.answer = answer;
+                    self.emit(kind, span_of(it), text);
+                    self.answer = None;
+                }
             }
         }
         if count == 1 {
@@ -459,7 +465,10 @@ impl Finder<'_> {
         };
         if !self.too_long(Mutator::Unwrap, at) {
             let range = span_of(without_brackets(it));
+            // As a test in its place becomes.
+            self.answer = text.parse().ok().map(Answer::Always);
             self.emit(Mutator::Unwrap, range, text.to_string());
+            self.answer = None;
         }
     }
 }

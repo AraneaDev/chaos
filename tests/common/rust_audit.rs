@@ -106,6 +106,7 @@ impl World {
             source: &opened.source,
             found: &opened.found,
             mutants: &opened.found.mutants,
+            covered: &[],
             settings: &self.settings,
             deadline: Instant::now() + self.settings.time_limit,
             // A test makes the machine short of memory for a moment with this file.

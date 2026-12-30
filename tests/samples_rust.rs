@@ -14,15 +14,18 @@ use chaos::config::{UserSettings, load_settings};
 use chaos::find::FindOptions;
 use chaos::host::HostCheck;
 use chaos::limits::Machine;
+use chaos::mutant::{Mutant, Outcome};
 use chaos::project::{locate, open_project};
 use chaos::rust::build::BuildFolder;
 use chaos::rust::cargo::find_workspace;
 use chaos::rust::find::find_mutants;
 use chaos::rust::schedule::{Context, test_mutants};
 use chaos::sandbox::Sandbox;
+use common::covered::{Line, check_all, check_program};
 use common::expected::{Rows, rows_of};
-use common::sample::{Copy, copy_folder};
-use std::collections::BTreeSet;
+use common::sample::{Copy, chaos, copy_folder};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -69,6 +72,15 @@ struct Audited {
 /// Audits `file` with the settings of the project, by the steps of `chaos::audit::audit`, which
 /// does not list the outcomes itself.
 async fn audit(copy: &Copy, file: &str) -> Audited {
+    audit_without(copy, file, |_| Vec::new()).await.0
+}
+
+/// Without the changes that `covered` names, each with the one that covers it.
+async fn audit_without(
+    copy: &Copy,
+    file: &str,
+    covered: impl Fn(&[Mutant]) -> Vec<(u32, u32)>,
+) -> (Audited, BTreeMap<u32, Outcome>) {
     let _turn = AUDITS.acquire().await.unwrap();
     let mut settings = load_settings(&copy.repo).unwrap();
     settings.workers = Some(2);
@@ -93,6 +105,9 @@ async fn audit(copy: &Copy, file: &str) -> Audited {
         ..FindOptions::default()
     };
     let found = find_mutants(&source, &options).unwrap();
+    let covered = covered(&found.mutants);
+    let is_covered = |m: &Mutant| covered.iter().any(|(id, _)| *id == m.id);
+    let (_, to_test): (Vec<_>, Vec<_>) = found.mutants.iter().cloned().partition(is_covered);
     let sandbox = Sandbox::create_in(&project, &settings.exclude, &copy.cache()).unwrap();
     let folder = BuildFolder::create(sandbox.cache()).unwrap();
     let context = Context {
@@ -101,7 +116,8 @@ async fn audit(copy: &Copy, file: &str) -> Audited {
         sandbox: &sandbox,
         source: &source,
         found: &found,
-        mutants: &found.mutants,
+        mutants: &to_test,
+        covered: &covered,
         settings: &settings,
         deadline: Instant::now() + settings.time_limit,
         // One lane less than cores is used, and a container can have a single one.
@@ -117,14 +133,17 @@ async fn audit(copy: &Copy, file: &str) -> Audited {
         .await
         .unwrap_or_else(|failure| panic!("the audit of {file} failed: {failure}, {notes:?}"));
     notes.extend(results.notes_of_file.iter().cloned());
-    Audited {
-        rows: rows_of(file, &found.mutants, &results.outcomes, &found.skipped),
+    let known = |m: &&Mutant| results.outcomes.contains_key(&m.id);
+    let known: Vec<Mutant> = found.mutants.iter().filter(known).cloned().collect();
+    let audited = Audited {
+        rows: rows_of(file, &known, &results.outcomes, &found.skipped),
         notes,
         unreliable: results.unreliable_tests,
         no_test_loads_file: results.no_test_loads_file,
         partial: results.partial,
         dependents: workspace.dependents,
-    }
+    };
+    (audited, results.outcomes)
 }
 
 /// Audits `file` and compares with `expected`. Afterwards the project has to be as it was, with
@@ -425,4 +444,218 @@ async fn an_arm_that_borrows_what_is_matched() {
 #[tokio::test]
 async fn functions_that_give_an_iterator_back() {
     check_quiet("given_iterators", "src/lib.rs").await;
+}
+
+const GAPS: &str = "\
+pub fn cost(total: u32) -> &'static str {
+    if total >= 50 {
+        return \"free\";
+    }
+    \"paid\"
+}
+
+pub fn size(total: u32) -> &'static str {
+    if total > 60 {
+        return \"large\";
+    }
+    \"small\"
+}
+
+pub fn older(left: u32, right: u32) -> u8 {
+    let is_left = left < right;
+    u8::from(is_left)
+}
+
+pub fn both(warm: bool, wind: u32) -> &'static str {
+    if warm && wind < 5 {
+        return \"out\";
+    }
+    \"in\"
+}
+
+fn twice(count: u32) -> u32 {
+    count + count
+}
+
+pub fn many(count: u32) -> &'static str {
+    if twice(count) > 70 {
+        return \"many\";
+    }
+    \"few\"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_above() {
+        assert_eq!([cost(20), cost(50)], [\"paid\", \"free\"]);
+    }
+
+    #[test]
+    fn never_the_same() {
+        assert_eq!([size(20), size(80)], [\"small\", \"large\"]);
+    }
+
+    #[test]
+    fn never_the_left_one() {
+        assert_eq!(older(9, 4), 0);
+    }
+
+    #[test]
+    fn never_one_of_both() {
+        assert_eq!([both(true, 3), both(false, 9)], [\"out\", \"in\"]);
+    }
+
+    #[test]
+    fn never_seventy() {
+        assert_eq!(twice(3), 6);
+        assert_eq!([many(20), many(80)], [\"few\", \"many\"]);
+    }
+}
+";
+
+const GAP_LINES: [Line; 5] = [
+    Line {
+        code: "if total >= 50",
+        survive: &["(total) == (50)", "49"],
+        covered: &[],
+    },
+    Line {
+        code: "if total > 60",
+        survive: &["(total) >= (60)", "61"],
+        covered: &["59"],
+    },
+    Line {
+        code: "left < right",
+        survive: &["(left) <= (right)", "false"],
+        covered: &["(left) == (right)"],
+    },
+    Line {
+        code: "if warm && wind < 5",
+        survive: &["(wind) <= (5)", "4"],
+        covered: &["(warm) || (wind < 5)", "6", "true"],
+    },
+    // The call can do more than answer, so `false` covers nothing here.
+    Line {
+        code: "if twice(count) > 70",
+        survive: &["(twice(count)) >= (70)", "71"],
+        covered: &["69"],
+    },
+];
+
+/// What covers another change is what survives, so no line loses its survivor.
+#[tokio::test]
+async fn a_change_that_covers_others_survives_for_them() {
+    let copy = Copy::empty_named("repo");
+    copy.write("Cargo.toml", MANIFEST);
+    copy.write("src/lib.rs", GAPS);
+    let audited = audit(&copy, "src/lib.rs").await;
+    let found = find_mutants(GAPS, &FindOptions::default()).unwrap();
+    assert_eq!(audited.rows.mutant.len(), found.mutants.len());
+    let outcomes: Vec<&str> = (audited.rows.mutant.iter())
+        .map(|row| &*row.outcome)
+        .collect();
+    check_all(&found, &outcomes, GAPS, &GAP_LINES);
+    let _turn = AUDITS.acquire().await.unwrap();
+    check_program(&copy, "src/lib.rs", &found, GAPS, &GAP_LINES);
+}
+
+/// Nothing that covers another change is known not to compile, so this says of one that it does.
+#[tokio::test]
+async fn a_covered_change_is_tested_when_what_covers_it_does_not_compile() {
+    let copy = Copy::empty_named("repo");
+    copy.write("Cargo.toml", MANIFEST);
+    let source = "\
+use std::ops::Add;
+
+#[derive(Debug, PartialEq)]
+pub struct Metres(pub u32);
+
+impl Add for Metres {
+    type Output = Metres;
+
+    fn add(self, other: Metres) -> Metres {
+        Metres(self.0 + other.0)
+    }
+}
+
+pub fn far(a: Metres, b: Metres) -> Metres {
+    a + b
+}
+
+pub fn is_near(a: u32) -> u8 {
+    let is_near = a < 5;
+    u8::from(is_near)
+}
+
+#[test]
+fn near() {
+    assert_eq!(is_near(3), 1);
+    assert_eq!(far(Metres(1), Metres(2)), Metres(3));
+}
+";
+    copy.write("src/lib.rs", source);
+    let found = find_mutants(source, &FindOptions::default()).unwrap();
+    let id = |original: &str, replacement: &str| {
+        let is_it = |m: &&Mutant| m.original == original && m.replacement == replacement;
+        found.mutants.iter().find(is_it).unwrap().id
+    };
+    let [back, gone, bad] = [
+        id("a < 5", "true"),
+        id("a < 5", "false"),
+        id("a + b", "(a) - (b)"),
+    ];
+    let good = id("a < 5", "(a) <= (5)");
+    let covered = [(back, bad), (gone, good)];
+    let (_, outcomes) = audit_without(&copy, "src/lib.rs", |_| covered.to_vec()).await;
+    assert!(matches!(outcomes[&bad], Outcome::NotMeasured { .. }));
+    assert!(
+        matches!(outcomes[&back], Outcome::Survived { .. }),
+        "{outcomes:?}"
+    );
+    assert!(!outcomes.contains_key(&gone));
+}
+
+/// Nothing in a function that a constant uses can be switched. That is known after the build, and
+/// what was covered until then is counted with the others. So it is when nothing is built again.
+#[tokio::test]
+async fn covered_changes_that_cannot_be_switched_are_counted() {
+    let _turn = AUDITS.acquire().await.unwrap();
+    let copy = Copy::empty_named("repo");
+    copy.write("Cargo.toml", MANIFEST);
+    let source = "\
+const fn size(rows: usize) -> usize {
+    if rows > 5 { 1 } else { 2 }
+}
+
+pub static BOARD: [u8; size(2)] = [0; size(2)];
+
+pub fn is_large(rows: usize) -> bool {
+    rows > 5
+}
+
+#[test]
+fn sizes() {
+    assert_eq!((BOARD.len(), size(9), is_large(9)), (2, 1, true));
+}
+";
+    copy.write("src/lib.rs", source);
+    let json = |args: &[&str]| -> Value {
+        let (code, out, err) = chaos(&copy, args);
+        assert_eq!(code, 0, "{err}");
+        serde_json::from_str(&out).unwrap()
+    };
+    let list = json(&["audit", "src/lib.rs", "--list", "--json"]);
+    let all = list["covered"].as_array().unwrap();
+    let outside = all.iter().filter(|change| change["line"] == 8).count();
+    assert!(0 < outside && outside < all.len(), "{list}");
+    let total = find_mutants(source, &FindOptions::default()).unwrap();
+    let total = total.mutants.len() + total.skipped.len();
+    for _ in 0..2 {
+        let report = json(&["audit", "src/lib.rs", "--json"]);
+        assert_eq!(report["covered"], outside, "{report}");
+        assert_eq!(report["mutants"], total - outside, "{report}");
+    }
 }

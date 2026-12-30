@@ -4,8 +4,6 @@
 //! in all of those. What the tests let live of the first they mostly let live of the second too,
 //! so the second alone says that the line has a weak spot. This is decided for each place, with
 //! the changes that are really made there, never for a kind of change.
-//!
-//! A finder that says nothing about its tests gets no covered changes.
 
 use crate::find::Found;
 use crate::mutant::{Answer, Mutant, Mutator, Span};
@@ -68,6 +66,10 @@ pub enum Values {
     /// One of them is a number or a text as it is written, or what `len` gives. A class or a
     /// mock that has `>` with those and no `>=` is too rare to ask for.
     PythonLiteral,
+    /// Any two values. What an order calls the same place does not have to be equal.
+    Rust,
+    /// One of them is written out, or what `len` gives.
+    RustLiteral,
 }
 
 impl Values {
@@ -122,6 +124,8 @@ impl Values {
             Values::Php | Values::PhpNumber | Values::PhpLiteral => {
                 BELOW | SAME | ABOVE | EQUAL | APART
             }
+            Values::Rust => BELOW | SAME | ABOVE | APART | LEVEL,
+            Values::RustLiteral => BELOW | SAME | ABOVE | APART,
             Values::Python => ANY,
             Values::JavaScript | Values::PythonConstant => ANY & !SAME_UNEQUAL,
             Values::JavaScriptLiteral | Values::PythonLiteral => {
@@ -177,7 +181,9 @@ fn can_raise_more(from: &str, to: &str, values: Values) -> bool {
         _ => 2,
     };
     match values {
-        Values::PhpLiteral => false,
+        Values::PhpLiteral | Values::RustLiteral => false,
+        // All orders are one trait, and `==` is another one.
+        Values::Rust => step(from) == 2 && step(to) == 1,
         Values::PhpNumber => step(from) == 0 && step(to) > 0,
         Values::Python | Values::PythonConstant => true,
         Values::Php | Values::JavaScript | Values::JavaScriptLiteral | Values::PythonLiteral => {
@@ -442,7 +448,7 @@ fn beside(operator: &str, values: Values, is_left: bool, step: Answer) -> Option
     };
     match operator {
         "===" | "!==" => Some(SAME),
-        "==" | "!=" if values.is_python() => Some(SAME | EQUAL),
+        "==" | "!=" if values.is_python() || values == Values::RustLiteral => Some(SAME | EQUAL),
         "<" | ">=" if less == is_left => Some(SAME | EQUAL | LEVEL),
         ">" | "<=" if less != is_left => Some(SAME | EQUAL | LEVEL),
         _ => None,

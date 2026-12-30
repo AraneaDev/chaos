@@ -3561,9 +3561,10 @@ fn list_of_a_rust_file_as_json_has_the_place_of_each_mutant_and_why_others_are_n
     );
 }
 
-/// The numbers are counted by hand. All 7 changes of `total` are noticed, and 16 of the 19 of
-/// `reduced`: not that of `>` in `>=`, and not those of 100 in 99 and 101. No test calls `unused`,
-/// which has 7. The word `const` cannot go in front of the 3 functions.
+/// The numbers are counted by hand. All 7 changes of `total` are noticed, and 12 of the 14 of
+/// `reduced`: not that of `>` in `>=`, and not that of 100 in 101. No test calls `unused`, which has
+/// 4. Covered are `true`, `<`, `<=`, `==` and 99 in `reduced`, and `!=`, 4 and 2 in `unused`. The
+/// word `const` cannot go in front of the 3 functions.
 #[test]
 fn an_audit_of_a_rust_file() {
     let project = Project::priced_rust();
@@ -3571,13 +3572,14 @@ fn an_audit_of_a_rust_file() {
     assert_eq!(code, 0, "{err}");
     let first = out.lines().next().unwrap();
     assert!(
-        first.starts_with("src/lib.rs   score 69   36 mutants   "),
+        first.starts_with("src/lib.rs   score 76   28 mutants   "),
         "{out}"
     );
     let mut lines = out.lines().skip(1);
     for expected in [
-        "23 caught, 0 timed out, 3 survived, 7 not reached by the tests that ran",
+        "19 caught, 0 timed out, 2 survived, 4 not reached by the tests that ran",
         "3 not scored: 3 could not be switched. String mutations are off.",
+        "Left out 8 more changes, because another change on the same line covers them.",
         "Ran 2 tests in 1 program: price.",
         "",
         "Survived, worst first (2 of 2 places):",
@@ -3593,12 +3595,13 @@ fn an_audit_of_a_rust_file() {
     assert_eq!(code, 0, "{err}");
     let report: serde_json::Value = serde_json::from_str(&out).unwrap();
     for (key, count) in [
-        ("score", 69),
-        ("mutants", 36),
-        ("killed", 23),
+        ("score", 76),
+        ("mutants", 28),
+        ("covered", 8),
+        ("killed", 19),
         ("timed_out", 0),
-        ("survived", 3),
-        ("not_reached", 7),
+        ("survived", 2),
+        ("not_reached", 4),
         ("tests_run", 2),
         ("test_files_used", 1),
         ("workers", 1),
