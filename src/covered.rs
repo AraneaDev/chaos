@@ -480,15 +480,18 @@ impl<'a> Places<'a> {
     }
 }
 
-/// Whether the one says that two values are equal and the other that they are not. `===` and `!=`
-/// only agree on two that are equal and of another type.
+/// Whether the one is `not` the other, apart from what has no order and from what is equal and of
+/// another type: `===` and `!=` agree on the last.
 fn is_opposite(from: &str, to: &str) -> bool {
-    let is_equal = |sign: &str| match sign {
-        "==" | "===" | "is" => Some(true),
-        "!=" | "!==" | "is not" => Some(false),
-        _ => None,
-    };
-    is_equal(from).is_some_and(|from| is_equal(to) == Some(!from))
+    match from {
+        "==" | "===" | "is" => ["!=", "!==", "is not"].contains(&to),
+        "!=" | "!==" | "is not" => ["==", "===", "is"].contains(&to),
+        "<" => to == ">=",
+        ">=" => to == "<",
+        ">" => to == "<=",
+        "<=" => to == ">",
+        _ => false,
+    }
 }
 
 /// The cases in which one more or one less than a whole number beside `operator` surely changes

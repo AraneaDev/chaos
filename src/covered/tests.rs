@@ -1108,7 +1108,40 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
             );
         }
     }
-    // The rest is covered there too.
+    // So is an order, and the rest is covered there too.
+    for (from, opposite) in [("<", ">="), (">=", "<"), (">", "<="), ("<=", ">")] {
+        for (language, once, more) in [
+            (
+                "py",
+                "if b SIGN 5: g()\n",
+                "for b in a:\n    if b SIGN 5: g()\n",
+            ),
+            (
+                "ts",
+                "if (b SIGN 5) g();",
+                "for (const b of a) { if (b SIGN 5) g(); }",
+            ),
+            (
+                "php",
+                "<?php if ($b SIGN 5) g();",
+                "<?php foreach ($a as $b) { if ($b SIGN 5) g(); }",
+            ),
+            (
+                "rs",
+                "fn f() { if b SIGN 5 { g(); } }",
+                "fn f() { for b in a { if b SIGN 5 { g(); } } }",
+            ),
+        ] {
+            let has = |src: &str, sign: &str| {
+                let gone = left_out(language, &src.replace("SIGN", from));
+                gone.iter().any(|text| text.contains(&format!(" {sign} ")))
+            };
+            assert!(has(once, opposite), "{language} {from}");
+            assert!(!has(more, opposite), "{language} {from}");
+            let rest = left_out(language, &more.replace("SIGN", from));
+            assert!(!rest.is_empty(), "{language} {from}");
+        }
+    }
     let gone = left_out("rs", "fn f() { for b in a { if b < 5 { g(); } } }");
-    assert_eq!(gone, ["true", "(b) == (5)", "(b) > (5)", "(b) >= (5)", "6"]);
+    assert_eq!(gone, ["true", "(b) == (5)", "(b) > (5)", "6"]);
 }
