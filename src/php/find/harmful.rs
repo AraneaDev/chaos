@@ -123,7 +123,9 @@ impl Finder<'_> {
             Node::Closure(_) | Node::ArrowFunction(_) | Node::While(_) | Node::DoWhile(_) => {
                 Some(span_of(&node))
             }
-            Node::Function(_) | Node::Method(_) if is_inside => Some(span_of(&node)),
+            Node::Function(_) | Node::Method(_) | Node::PropertyHook(_) if is_inside => {
+                Some(span_of(&node))
+            }
             Node::For(it) => Some(Span {
                 start: span_of(&it.initializations_semicolon).end,
                 ..span_of(&node)
@@ -134,7 +136,10 @@ impl Finder<'_> {
         let is_inside = is_inside
             || matches!(
                 node,
-                Node::Function(_) | Node::Method(_) | Node::AnonymousClass(_)
+                Node::Function(_)
+                    | Node::Method(_)
+                    | Node::PropertyHook(_)
+                    | Node::AnonymousClass(_)
             );
         for child in node.children() {
             self.collect_harmful(child, is_inside, found, repeated);

@@ -1119,6 +1119,7 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
                 "<?php function f($a, $n) { if ($a === $n) g(); }",
                 "<?php foreach ($a === $n ? [1] : [2] as $b) { g(); }",
                 "<?php class A { function f($a, $n) { if ($a === $n) g(); } }",
+                "<?php class A { public $b { get => $this->a === 2; } }",
             ],
             &[
                 "<?php foreach ($a as $b) { if ($b === $n) g(); }",
@@ -1131,6 +1132,8 @@ fn what_is_asked_more_than_once_is_also_turned_around() {
                 "<?php function f() { class A { function g($b, $n) { if ($b === $n) h(); } } }",
                 "<?php class A { function f() { return new class { function g($b, $n) { if ($b === $n) h(); } }; } }",
                 "<?php f(new class { function g($b, $n) { if ($b === $n) h(); } });",
+                "<?php function f() { return new class { public $b { get => $this->a === 2; } }; }",
+                "<?php function f() { class A { public $b { set { if ($value === 2) h(); } } } }",
             ],
         ),
         (
