@@ -82,6 +82,17 @@ pub struct Memory {
     heads: HashMap<RunId, Option<Head>>,
     /// The files of the last list with the project of each, and the run that it showed.
     told: HashMap<PathBuf, (PathBuf, Option<RunId>)>,
+    /// The size and the time of what is ignored in each project, when it was last read.
+    ignored: HashMap<PathBuf, Stamp>,
+}
+
+/// Nothing without the file.
+type Stamp = Option<(u64, SystemTime)>;
+
+/// Of what is ignored in the project.
+fn stamp(root: &Path) -> Stamp {
+    let about = root.join(crate::ignored::FILE).metadata().ok()?;
+    Some((about.len(), about.modified().ok()?))
 }
 
 /// Reads the files of the folder and what their runs say. The first time `events` gets the files
@@ -108,6 +119,12 @@ pub fn read_listing(
             ..listing_of(folder, &below, Vec::new(), |_| None)
         });
     }
+    // Before they are read: what is written in between is then seen by the next look.
+    let roots = below.files.iter().map(|(_, root)| root);
+    let roots: HashSet<&PathBuf> = roots.collect();
+    memory.ignored = (roots.into_iter())
+        .map(|root| (root.clone(), stamp(root)))
+        .collect();
     let heads = runs::below(folder, &mut memory.heads);
     let listing = listing_of(folder, &below, heads, |id| runs::load(id).ok());
     let run_of = |row: &Row| row.known.as_ref().map(|known| known.run.clone());
@@ -135,23 +152,31 @@ pub fn read_fresh(folder: &Path, files: Option<&[PathBuf]>, memory: &mut Memory)
     let before: HashSet<RunId> = memory.heads.keys().cloned().collect();
     let heads = runs::below(folder, &mut memory.heads);
     let mut runs = Runs::of(&heads, |id| runs::load(id).ok());
-    let files: Vec<PathBuf> = match files {
-        Some(files) => files.to_vec(),
-        None => {
-            let is_of_no_row = |head: &Head| {
-                !before.contains(&head.id)
-                    && !memory.told.contains_key(&head.file)
-                    && head.file.exists()
-            };
-            if heads.iter().any(is_of_no_row) {
-                return None;
-            }
-            let told = memory.told.iter();
-            told.filter(|(file, (_, run))| runs.newest(file).map(|head| &head.id) != run.as_ref())
-                .map(|(file, _)| file.clone())
-                .collect()
+    if files.is_none() {
+        let is_of_no_row = |head: &Head| {
+            !before.contains(&head.id)
+                && !memory.told.contains_key(&head.file)
+                && head.file.exists()
+        };
+        if heads.iter().any(is_of_no_row) {
+            return None;
         }
+    }
+    let mut others = HashSet::new();
+    for (root, then) in &mut memory.ignored {
+        let now = stamp(root);
+        if now != std::mem::replace(then, now) {
+            others.insert(root.clone());
+        }
+    }
+    // What is ignored in a project counts for all its files.
+    let is_new = |(file, (root, run)): &(&PathBuf, &(PathBuf, Option<RunId>))| {
+        let is_other = || runs.newest(file).map(|head| &head.id) != run.as_ref();
+        files.map_or_else(is_other, |files| files.contains(file))
+            || run.is_some() && others.contains(root)
     };
+    let told = memory.told.iter().filter(is_new);
+    let files: Vec<PathBuf> = told.map(|(file, _)| file.clone()).collect();
     let mut fresh = Fresh::default();
     for file in files {
         let (known, is_older) = runs.known(&file);
@@ -231,6 +256,12 @@ impl Bare {
 }
 
 impl Memory {
+    /// Whether something else has changed what is ignored since it was read.
+    pub fn has_other_ignored(&self) -> bool {
+        let mut ignored = self.ignored.iter();
+        ignored.any(|(root, then)| stamp(root) != *then)
+    }
+
     /// The files that no run says anything of, with their projects.
     pub fn without_a_run(&self) -> Vec<(PathBuf, PathBuf)> {
         let told = self.told.iter().filter(|(_, (_, run))| run.is_none());

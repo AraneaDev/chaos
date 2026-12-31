@@ -148,6 +148,9 @@ pub enum IgnoredError {
     Reason(&'static str),
     #[error("give the number of at least one change")]
     NoNumber,
+    /// With the number of each change and the reason that is there. Only for who asks first.
+    #[error("these changes are ignored for another reason already, so nothing is written")]
+    OtherReasons(Vec<(u32, String)>),
     #[error("run {run} has no change #{number}, so nothing is written")]
     Unknown { run: RunId, number: u32 },
     #[error(
@@ -481,6 +484,18 @@ pub fn ignore(
     reason: Option<&str>,
     user: &UserSettings,
 ) -> Result<IgnoreReport, AuditError> {
+    ignore_seen(id, numbers, reason, &|_| true, user)
+}
+
+/// The same, but writes nothing when it would take away a reason that nobody has seen. That is
+/// decided while no other `ignore` can write.
+pub(crate) fn ignore_seen(
+    id: &RunId,
+    numbers: &[u32],
+    reason: Option<&str>,
+    is_seen: &dyn Fn(&str) -> bool,
+    user: &UserSettings,
+) -> Result<IgnoreReport, AuditError> {
     let reason = reason.map(checked_reason).transpose()?;
     if numbers.is_empty() {
         return Err(IgnoredError::NoNumber.into());
@@ -507,6 +522,10 @@ pub fn ignore(
     let file = shown_name(&location.file, &location.root);
     let cache = cache_folder().map_err(IgnoredError::Lock)?;
     let (path, changes) = update_in(&cache, &location.root, |ignored| {
+        let unseen = other_reasons(&run, &file, numbers, reason, ignored, is_seen);
+        if !unseen.is_empty() {
+            return Err(IgnoredError::OtherReasons(unseen).into());
+        }
         apply(id, &run, &file, numbers, reason, ignored)
     })?;
     let mut notes = location.notes;
@@ -549,6 +568,26 @@ fn not_in_the_file_now(
             gone.join(", ")
         )
     })
+}
+
+/// The reasons that would be gone after this, and that nobody has seen.
+fn other_reasons(
+    run: &SavedRun,
+    file: &str,
+    numbers: &[u32],
+    reason: Option<&str>,
+    ignored: &Ignored,
+    is_seen: &dyn Fn(&str) -> bool,
+) -> Vec<(u32, String)> {
+    let mutants = run.mutants.iter().filter(|m| numbers.contains(&m.number));
+    let entries = mutants.filter_map(|m| {
+        let mut entries = ignored.entries().iter();
+        let entry = entries.find(|entry| entry.is_for(file, &m.key))?;
+        Some((m.number, entry.reason.clone()))
+    });
+    entries
+        .filter(|(_, there)| Some(there.as_str()) != reason && !is_seen(there))
+        .collect()
 }
 
 /// Makes the change in `ignored`, and says what it did.

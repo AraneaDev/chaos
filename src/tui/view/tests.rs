@@ -574,3 +574,16 @@ fn setup_is_on_the_screen() {
     }
     same_as_saved("connect-asks", &connecting()[1], SIZES[0]);
 }
+
+#[test]
+fn an_audit_that_cannot_be_counted_is_not_a_missing_one() {
+    let mut state = with_files();
+    let mut listing = listing();
+    listing.rows.truncate(1);
+    let known = listing.rows[0].known.as_mut().unwrap();
+    known.problem = Some("/shop/.chaos/ignored.json: not JSON.".into());
+    state.update(Event::Listed(listing));
+    let text = rows(&drawn(&state, (120, 36))).join("\n");
+    assert!(!text.contains("comes with the first audit"), "{text}");
+    assert!(!text.contains("press A for all"), "{text}");
+}

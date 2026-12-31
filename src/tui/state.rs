@@ -55,6 +55,8 @@ pub enum Event {
     /// What was asked with `Order::Ignore`: what to say of it and what to know besides, or why it
     /// did not work.
     Ignored(Result<(Shown, Vec<Shown>), Shown>),
+    /// Nothing was written: these changes have reasons that were not on the screen.
+    OtherReasons(Vec<(u32, Shown)>),
     /// The job has ended, and its copy of the project is gone.
     Ended(Ended),
 }
@@ -210,6 +212,8 @@ pub struct Asking {
     pub reason: Field,
     /// The reasons they are ignored for.
     pub reasons: Vec<Shown>,
+    /// The reasons that something else has written for some of them, by number.
+    pub others: BTreeMap<u32, Shown>,
     /// Why it did not work.
     pub error: Option<Shown>,
     /// The file is being written.
@@ -441,6 +445,9 @@ impl State {
                     return Vec::new();
                 }
                 self.is_reading = false;
+                if (self.said.as_ref()).is_some_and(|said| said.text.as_str() == READING) {
+                    self.said = None;
+                }
                 match std::mem::take(&mut self.reads_again) {
                     true => self.read_again(),
                     false => Vec::new(),
@@ -511,6 +518,10 @@ impl State {
                 Vec::new()
             }
             Event::Ignored(result) => self.ignored(result),
+            Event::OtherReasons(others) => {
+                self.has_other_reasons(others);
+                Vec::new()
+            }
         }
     }
 
@@ -752,7 +763,16 @@ impl State {
         open.run = run;
         let count = open.picked.len();
         open.picked.clear();
-        if count > 0 {
+        let still = match &self.dialog {
+            Some(Dialog::Ignore(_)) => Some("enter still ignores"),
+            Some(Dialog::BringBack(_)) => Some("y still brings back"),
+            _ => None,
+        };
+        if let Some(still) = still {
+            self.say_wrong(super::text::shown(format!(
+                "This file has a new run. {still} what the question names. Nothing else is chosen."
+            )));
+        } else if count > 0 {
             let changes = super::text::many(count, "change");
             self.say_wrong(super::text::shown(format!(
                 "This file has a new run. The {changes} you chose are not chosen any more."
@@ -814,6 +834,10 @@ impl State {
             }
         });
         if let Some(listing) = &mut self.listing {
+            // One that no file has any more is solved.
+            let known = listing.rows.iter().filter_map(|row| row.known.as_ref());
+            let still: Vec<&Shown> = known.filter_map(|known| known.problem.as_ref()).collect();
+            listing.problems.retain(|problem| still.contains(&problem));
             for problem in problems {
                 if !listing.problems.contains(&problem) {
                     listing.problems.push(problem);
@@ -927,7 +951,7 @@ impl State {
             KeyCode::Char('?') => self.help = Some(0),
             KeyCode::Char('t') => self.look = self.look.other_mode(),
             KeyCode::Char('r') => {
-                self.say("Reading the files and their runs again.");
+                self.say(READING);
                 // The code or the tests can be others since those checks.
                 self.checked.clear();
                 return self.read_again();
@@ -1154,6 +1178,7 @@ impl State {
             changes,
             reason: Field::default(),
             reasons,
+            others: BTreeMap::new(),
             error: None,
             is_sent: false,
             scrolled: 0,
@@ -1243,6 +1268,25 @@ impl State {
                 }
                 Vec::new()
             }
+        }
+    }
+
+    /// A reason that somebody wrote is shown before it goes.
+    fn has_other_reasons(&mut self, others: Vec<(u32, Shown)>) {
+        let text = match &self.dialog {
+            Some(Dialog::BringBack(_)) => {
+                "Another reason was written by now, see above. y brings it back and takes that reason away, n keeps it."
+            }
+            _ => {
+                "This is ignored already, for the reason above. enter puts yours in its place, esc keeps that one."
+            }
+        };
+        if let Some(Dialog::Ignore(asking) | Dialog::BringBack(asking)) = &mut self.dialog {
+            asking.is_sent = false;
+            asking.error = Some(text.into());
+            asking.others.extend(others);
+            let has_other = |change: &ChangeRow| asking.others.contains_key(&change.number);
+            asking.scrolled = asking.changes.iter().position(has_other).unwrap_or(0);
         }
     }
 
@@ -1419,7 +1463,10 @@ impl State {
 impl Asking {
     fn scroll(&mut self, code: KeyCode) {
         let by = moved(code).unwrap_or(0);
-        self.scrolled = stepped(self.scrolled, by, self.changes.len());
+        // The reasons take rows too. How many is known where they are drawn.
+        let rows = self.others.values().map(|reason| 1 + reason.width() / 20);
+        let rows = self.changes.len() + usize::from(rows.sum::<u16>());
+        self.scrolled = stepped(self.scrolled, by, rows);
     }
 
     fn send(&mut self, reason: Option<String>) -> Action {
@@ -1429,6 +1476,9 @@ impl Asking {
             run: self.run.clone(),
             numbers: self.changes.iter().map(|change| change.number).collect(),
             reason,
+            seen: (self.reasons.iter().chain(self.others.values()))
+                .cloned()
+                .collect(),
         })
     }
 }
@@ -1464,6 +1514,7 @@ fn moved(code: KeyCode) -> Option<isize> {
 const FAR: isize = 1 << 40;
 /// How many runs are kept as they were read.
 const KEPT: usize = 16;
+const READING: &str = "Reading the files and their runs again.";
 
 #[cfg(test)]
 mod tests;

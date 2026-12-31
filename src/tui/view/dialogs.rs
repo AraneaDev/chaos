@@ -1,6 +1,7 @@
 //! Questions on top of the screen.
 
 use super::super::canvas::{BOLD, Canvas, Ink, KEY, LOOK, QUIET, TEXT, WRONG, quiet};
+use super::super::data::ChangeRow;
 use super::super::input::Field;
 use super::super::look::{Ground, Role};
 use super::super::options::{Options, ROWS};
@@ -108,10 +109,19 @@ const ANSWER: u16 = 3;
 /// A box with every change that this is about, and `rows` below them. They move when there are more
 /// than fit.
 fn changes(c: &mut Canvas, asking: &Asking, what: &str, rows: u16) -> Rect {
-    let count = asking.changes.len();
+    let width = 76.min(c.area().width - 4) - 6;
+    // The change, and below it the reason that something else has written for it.
+    let mut lines: Vec<(Option<&ChangeRow>, Shown)> = Vec::new();
+    for change in &asking.changes {
+        lines.push((Some(change), Shown::default()));
+        if let Some(reason) = asking.others.get(&change.number) {
+            lines.extend(reason.wrap(width).into_iter().map(|line| (None, line)));
+        }
+    }
+    let count = lines.len();
     let title = match asking.changes.first() {
-        Some(change) if count == 1 => format!("{what} CHANGE #{}", change.number),
-        _ => format!("{what} {count} CHANGES"),
+        Some(change) if asking.changes.len() == 1 => format!("{what} CHANGE #{}", change.number),
+        _ => format!("{what} {} CHANGES", asking.changes.len()),
     };
     let room = usize::from(c.area().height.saturating_sub(rows + 8)).clamp(1, MOST);
     let is_long = count > room;
@@ -119,8 +129,12 @@ fn changes(c: &mut Canvas, asking: &Asking, what: &str, rows: u16) -> Rect {
     let height = listed as u16 + u16::from(is_long) + rows + 4;
     let at = dialog(c, 76, height, shown(title), "");
     let from = asking.scrolled.min(count - listed);
-    let shows = asking.changes.iter().skip(from).take(listed);
-    for (y, change) in (at.y..).zip(shows) {
+    let shows = lines.into_iter().skip(from).take(listed);
+    for (y, (change, reason)) in (at.y..).zip(shows) {
+        let Some(change) = change else {
+            c.put(at.x, y, at.right(), reason, LOOK);
+            continue;
+        };
         let number = shown(format!("#{}", change.number));
         let x = c.put(at.x, y, at.right(), number, QUIET) + 2;
         c.put(x, y, at.right(), change_text(change, at.right() - x), BOLD);

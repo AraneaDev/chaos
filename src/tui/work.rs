@@ -10,7 +10,7 @@ use crate::audit::{AuditError, AuditRequest, audit};
 use crate::cli::user_with_host;
 use crate::config::UserSettings;
 use crate::config::edit::{Draft, Scope};
-use crate::ignored::{IgnoreReport, ignore};
+use crate::ignored::{IgnoreReport, IgnoredError, ignore_seen};
 use crate::mcp::panic_message;
 use crate::report::{Report, name};
 use crate::runs::{self, RunId};
@@ -46,6 +46,8 @@ pub enum Order {
         run: RunId,
         numbers: Vec<u32>,
         reason: Option<String>,
+        /// The reasons that were on the screen. Another one is not taken away.
+        seen: Vec<Shown>,
     },
     ReadSettings,
     Write(Box<Draft>),
@@ -324,9 +326,8 @@ impl Shop {
                     }
                     was_gone = is_gone;
                     let now = runs::changed_at();
-                    if now != std::mem::replace(&mut seen, now) {
-                        self.refresh(None);
-                    }
+                    let is_new = now != std::mem::replace(&mut seen, now);
+                    self.look(is_new);
                     continue;
                 }
             };
@@ -336,15 +337,21 @@ impl Shop {
                     run,
                     numbers,
                     reason,
+                    seen,
                 }) => {
                     let lost =
                         Err("This stopped unexpectedly. Press r to see what was written.".into());
                     self.read(Event::Ignored(lost), move |user| {
-                        let report = ignore(&run, &numbers, reason.as_deref(), user);
-                        Event::Ignored(match report {
-                            Ok(report) => Ok(ignored(&report)),
-                            Err(error) => Err(shown(error.to_string())),
-                        })
+                        let is_seen = |reason: &str| seen.contains(&shown(reason));
+                        match ignore_seen(&run, &numbers, reason.as_deref(), &is_seen, user) {
+                            Ok(report) => Event::Ignored(Ok(ignored(&report))),
+                            Err(AuditError::Ignored(IgnoredError::OtherReasons(others))) => {
+                                let others = others.iter();
+                                let others = others.map(|(at, reason)| (*at, shown(reason)));
+                                Event::OtherReasons(others.collect())
+                            }
+                            Err(error) => Event::Ignored(Err(shown(error.to_string()))),
+                        }
                     });
                 }
                 Some(Order::ReadSettings) => {
@@ -560,10 +567,28 @@ impl Shop {
 
     /// Reads the runs of these files again, or without files those of every file that has a new one.
     fn refresh(&self, files: Option<Vec<PathBuf>>) {
+        self.read_fresh_if(files, |_| true);
+    }
+
+    /// Reads what something else has saved or ignored since the last look.
+    fn look(&self, has_new_runs: bool) {
+        self.read_fresh_if(None, move |memory| {
+            has_new_runs || memory.has_other_ignored()
+        });
+    }
+
+    fn read_fresh_if(
+        &self,
+        files: Option<Vec<PathBuf>>,
+        is_wanted: impl FnOnce(&Memory) -> bool + Send + 'static,
+    ) {
         let folder = self.folder.clone();
         let (memory, events) = (Arc::clone(&self.memory), self.events.clone());
         tokio::task::spawn_blocking(move || {
             let mut memory = hold(&memory);
+            if !is_wanted(&memory) {
+                return;
+            }
             let event = match read_fresh(&folder, files.as_deref(), &mut memory) {
                 Some(fresh) if fresh.rows.is_empty() => return,
                 Some(fresh) => Event::Fresh(fresh),

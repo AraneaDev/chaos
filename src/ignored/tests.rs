@@ -291,3 +291,22 @@ fn an_error_with_the_temporary_file_names_it() {
     assert!(error.contains(".chaos/.ignored.json.new"), "{error}");
     assert!(!root.join(".chaos/ignored.json").exists());
 }
+
+#[test]
+fn a_reason_that_nobody_has_seen_is_told_before_it_goes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = crate::reopen::tests::run_of(tmp.path(), &"abc123".parse().unwrap());
+    let there = &run.mutants[0];
+    let mut ignored = Ignored::default();
+    ignored.set(Entry::new("a.py", &there.key, "Theirs."));
+    let numbers: Vec<u32> = run.mutants.iter().map(|m| m.number).collect();
+    let others = |reason, is_seen| {
+        let is_seen = |_: &str| is_seen;
+        other_reasons(&run, "a.py", &numbers, reason, &ignored, &is_seen)
+    };
+    let theirs = vec![(there.number, "Theirs.".to_string())];
+    assert_eq!(others(Some("Mine."), false), theirs);
+    assert_eq!(others(None, false), theirs);
+    assert_eq!(others(Some("Theirs."), false), []);
+    assert_eq!(others(Some("Mine."), true), []);
+}

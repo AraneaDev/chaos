@@ -191,11 +191,13 @@ struct Sum {
     count: Count,
     with: usize,
     without: usize,
+    /// With an audit that cannot be counted.
+    unread: usize,
 }
 
 fn sum(state: &State) -> Sum {
     let rows = state.listing.iter().flat_map(|listing| &listing.rows);
-    let (mut count, mut with, mut without) = (Count::default(), 0, 0);
+    let (mut count, mut with, mut without, mut unread) = (Count::default(), 0, 0, 0);
     for row in rows {
         match row.whole() {
             Some(known) => {
@@ -203,6 +205,9 @@ fn sum(state: &State) -> Sum {
                 with += 1;
             }
             None if row.is_bare || row.off.is_some() => {}
+            None if (row.known.as_ref()).is_some_and(|known| known.problem.is_some()) => {
+                unread += 1;
+            }
             None => without += 1,
         }
     }
@@ -210,6 +215,7 @@ fn sum(state: &State) -> Sum {
         count,
         with,
         without,
+        unread,
     }
 }
 
@@ -218,6 +224,7 @@ fn tiles(state: &State, c: &mut Canvas) {
         count,
         with,
         without,
+        unread,
     } = sum(state);
     let width = c.area().width;
     let score = count.score();
@@ -252,6 +259,7 @@ fn tiles(state: &State, c: &mut Canvas) {
             GOOD,
             match none {
                 true if is_early => "reading the runs".into(),
+                true if unread > 0 => "cannot be read, n says why".into(),
                 true => "comes with the first audit".into(),
                 false => shown(format!(
                     "{} in {}",
@@ -303,6 +311,7 @@ fn line(state: &State, c: &mut Canvas) {
         count,
         with,
         without,
+        unread: _,
     } = sum(state);
     let mut parts = Vec::new();
     let mut add = |number: String, ink: Ink, what: &'static str| {

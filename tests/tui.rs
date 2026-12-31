@@ -327,6 +327,52 @@ fn an_audit_that_cannot_be_saved_says_so() {
     assert_eq!(app.end().0.code(), Some(0));
 }
 
+/// The reason of a colleague, or of another window, is not taken away without a word.
+#[test]
+fn a_reason_from_elsewhere_is_shown_before_it_is_replaced() {
+    let project = Project::priced();
+    let mut app = App::start(&project, &[]);
+    app.wait_for(0, "no audit yet");
+    app.press("a");
+    app.wait_for(0, "WHAT THE TESTS MISS");
+    app.press("i");
+    app.wait_for(0, "IGNORE CHANGE");
+    app.press("Mine.\r");
+    app.wait_for(0, "Ignored 1 change");
+    let file = project.repo.join(".chaos/ignored.json");
+    let mine = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, "{\"version\": 1, \"ignored\": []}").unwrap();
+    let seen = app.output().len();
+    app.press("r");
+    app.wait_for(seen, "WHAT THE TESTS MISS");
+    // The question is open when the other one is written.
+    let seen = app.output().len();
+    // The cursor went on, and the same change is the first again.
+    app.press("\x1b[H");
+    app.press("i");
+    app.wait_for(seen, ".chaos/ignored.json");
+    std::fs::write(&file, mine.replace("Mine.", "Theirs.")).unwrap();
+    app.press("Mine.\r");
+    app.wait_for(seen, "Theirs.");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("Theirs."));
+    // Now it is known, so another enter replaces it.
+    let seen = app.output().len();
+    app.press("\r");
+    app.wait_for(seen, "Ignored");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("Mine."));
+    // And what is written elsewhere shows without a key. Below the ignored one is a note.
+    let seen = app.wait_for(seen, "READING THE RUN");
+    let seen = app.wait_for(seen, "WHAT THE TESTS MISS");
+    app.press("\x1b[F");
+    app.press("\x1b[A");
+    app.wait_for(seen, "Mine.");
+    let seen = app.output().len();
+    std::fs::write(&file, mine.replace("Mine.", "Somebody else.")).unwrap();
+    app.wait_for(seen, "Somebody else.");
+    app.press("q");
+    assert_eq!(app.end().0.code(), Some(0));
+}
+
 /// The round of a day: audit, look at a place, quit.
 #[test]
 fn an_audit_runs_and_its_places_open() {

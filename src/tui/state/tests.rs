@@ -370,6 +370,7 @@ fn a_change_is_ignored_with_a_reason() {
             run: run_of(2),
             numbers: vec![17],
             reason: Some(reason.into()),
+            seen: Vec::new(),
         })
     };
     assert_eq!(press(&mut state, KeyCode::Enter), [order("quit? no")]);
@@ -427,6 +428,7 @@ fn only_what_is_ignored_comes_back() {
         run: run_of(2),
         numbers: vec![25],
         reason: None,
+        seen: vec!["The price list is only read by people.".into()],
     };
     assert_eq!(
         press(&mut state, KeyCode::Char('y')),
@@ -653,6 +655,7 @@ fn what_is_asked_stays_with_the_run_it_was_shown_for() {
         run: before,
         numbers: vec![17],
         reason: Some("No".into()),
+        seen: Vec::new(),
     };
     assert_eq!(press(&mut state, KeyCode::Enter), [Action::Order(order)]);
 }
@@ -827,4 +830,58 @@ fn setup_asks_here_and_only_y_is_a_yes() {
     );
     press(&mut state, KeyCode::Esc);
     assert!(state.connect.is_none());
+}
+
+#[test]
+fn a_run_that_comes_in_during_a_question_does_not_deny_what_enter_does() {
+    let mut state = with_open("src/Cart/Discount.php");
+    press(&mut state, KeyCode::Char(' '));
+    press(&mut state, KeyCode::Char('i'));
+    let (after, _, _) = another_run();
+    state.update(Event::Listed(after));
+    let said = said(&state);
+    assert!(
+        !said.contains("not chosen any more") && said.contains("enter still ignores"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_repaired_file_is_not_broken_any_more_and_reading_ends() {
+    let mut state = with_files();
+    let mut broken = listing();
+    let problem: Shown = "/shop/.chaos/ignored.json: not JSON.".into();
+    broken.rows[0].known.as_mut().unwrap().problem = Some(problem.clone());
+    broken.problems = vec![problem];
+    let file = broken.rows[0].file.clone();
+    press(&mut state, KeyCode::Char('r'));
+    assert!(said(&state).starts_with("Reading"));
+    state.update(Event::Listed(broken));
+    assert_eq!(said(&state), "");
+    let fresh = Fresh {
+        rows: vec![(file, listing().rows[0].known.clone(), false)],
+        problems: Vec::new(),
+    };
+    state.update(Event::Fresh(fresh));
+    assert_eq!(state.listing.as_ref().unwrap().problems, []);
+}
+
+#[test]
+fn a_reason_that_was_not_on_the_screen_is_asked_about_first() {
+    let mut state = with_open("src/Cart/Discount.php");
+    press(&mut state, KeyCode::Char('i'));
+    type_in(&mut state, "Mine");
+    press(&mut state, KeyCode::Enter);
+    let number = asked(&state)[0];
+    state.update(Event::OtherReasons(vec![(number, "Theirs".into())]));
+    let Some(Dialog::Ignore(asking)) = &state.dialog else {
+        panic!();
+    };
+    assert!(!asking.is_sent && asking.error.is_some());
+    let actions = press(&mut state, KeyCode::Enter);
+    let [Action::Order(Order::Ignore { seen, reason, .. })] = &actions[..] else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(reason.as_deref(), Some("Mine"));
+    assert_eq!(seen[..], ["Theirs".into()]);
 }
