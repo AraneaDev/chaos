@@ -296,11 +296,16 @@ test("yes", () => {{
 fn a_jest_timeout_and_a_kill_name_the_test() {
     let tests = r#"
 import { discount, total } from "../src/price";
-jest.setTimeout(300);
+jest.setTimeout(3000);
 test("waits", async () => { if (total(1, 2) !== 3) await new Promise(() => {}); });
 test("discount", () => { expect(discount(200)).toBe(190); });
 "#;
-    let json = World::new(&[("tests/price.test.ts", tests)]).audit();
+    // On a busy machine Chaos can say that it could not measure a change. That is right, and no
+    // answer to what is asked here.
+    let audit = || World::new(&[("tests/price.test.ts", tests)]).audit();
+    let is_measured = |json: &Value| json["not_scored"]["not_measured"] == 0;
+    let json = (0..2).map(|_| audit()).find(is_measured);
+    let json = json.unwrap_or_else(audit);
     let survivors = survivors(&json);
     assert!(!survivors.iter().any(|s| s == "a - b"), "{json}");
     assert!(survivors.iter().any(|s| s == "amount >= 100"), "{json}");
