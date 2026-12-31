@@ -1,14 +1,11 @@
 
-   乱 chaos  ›  shop                                   0 files · no audit yet
+   乱 chaos  ›  shop
 
+      No files
 
-     No files
-
-     There is no Python, TypeScript, JavaScript, PHP or Rust file here that
-     can be audited.
-     Skipped folders: tests, vendor.
-
-
+      There is no Python, TypeScript, JavaScript, PHP or Rust file here
+      that can be audited.
+      Skipped folders: tests, vendor.
 
 
 
@@ -21,4 +18,7 @@
 
 
 
-     enter see what the tests miss     a audit   / search          ? all keys
+
+
+
+     r read again     s settings   q quit                          ? all keys

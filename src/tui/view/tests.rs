@@ -79,7 +79,7 @@ fn a_small_terminal_says_what_it_needs() {
 }
 
 #[test]
-fn the_files_are_listed_with_the_worst_place_of_one() {
+fn the_files_are_listed_weakest_first() {
     let mut state = with_files();
     press(&mut state, KeyCode::Down);
     press(&mut state, KeyCode::Down);
@@ -276,26 +276,135 @@ fn nothing_leaves_its_place_at_any_size() {
 #[test]
 fn numbers_end_on_the_same_cell() {
     for width in [76, 80, 110, 120, 200] {
-        let text = rows(&drawn(&with_files(), (width, 36)));
-        let head = text
-            .iter()
-            .position(|row| row.contains("SURVIVED") && row.contains("AGE"));
-        let head = head.unwrap();
-        let cells = |row: &str, what: &str| {
-            let at = row.find(what).unwrap() + what.len();
+        let text = rows(&drawn(&with_files(), (width, 38)));
+        let ends = |row: &str, what: &str| {
+            let at = row
+                .rfind(what)
+                .unwrap_or_else(|| panic!("{what} in {row:?}"))
+                + what.len();
             shown(&row[..at]).width()
         };
-        let end = cells(&text[head], "SURVIVED");
-        let row = text.iter().find(|row| row.contains("Round.php")).unwrap();
-        let cut: String = row
-            .chars()
-            .scan(0, |at, c| {
-                *at += shown(c.to_string()).width();
-                (*at <= end).then_some(c)
-            })
-            .collect();
-        assert!(cut.ends_with(" 17"), "{width}: {cut:?}");
+        let head = text.iter().find(|row| row.contains("NOT RUN")).unwrap();
+        let row = text.iter().find(|row| row.contains("Round.php ")).unwrap();
+        // The bar and the mark are no numbers.
+        assert_eq!(ends(head, "SCORE"), ends(row, " 44"), "{width}");
+        assert_eq!(ends(head, "MISSED"), ends(row, " 17"), "{width}");
+        assert_eq!(ends(head, "NOT RUN"), ends(row, " 4"), "{width}");
     }
+}
+
+/// The list with only these rows of the sample.
+fn with_rows(at: &[usize], change: impl Fn(&mut Listing)) -> State {
+    let mut state = with_files();
+    let mut listing = listing();
+    listing.rows = at.iter().map(|at| listing.rows[*at].clone()).collect();
+    change(&mut listing);
+    state.update(Event::Listed(listing));
+    state
+}
+
+#[test]
+fn the_next_step_fits_the_file_that_is_selected() {
+    let known = |listing: &mut Listing, change: fn(&mut super::super::data::Known)| {
+        change(listing.rows[0].known.as_mut().unwrap());
+    };
+    let cases: [(State, &str, &str); 11] = [
+        (
+            with_files(),
+            "Coupon.php is the weakest file: only 0 of 14 mistakes are caught.",
+            "enter see what the tests miss",
+        ),
+        (
+            with_rows(&[9], |_| ()),
+            "Level.php is the weakest file: 30 of 33 mistakes are caught.",
+            "enter see what the tests miss",
+        ),
+        (
+            with_rows(&[5], |_| ()),
+            "Total.php has changed since its audit, so its result is old.",
+            "a audit it again",
+        ),
+        (
+            with_rows(&[10], |_| ()),
+            "Your tests catch every mistake that has a result.",
+            "enter see its result",
+        ),
+        (
+            with_rows(&[10, 12], |_| ()),
+            "check.ts is fine: all 21 mistakes are caught.",
+            "A audit all files",
+        ),
+        (
+            with_rows(&[12, 13], |_| ()),
+            "index.php has no audit yet.",
+            "a audit this file",
+        ),
+        (
+            with_rows(&[11], |_| ()),
+            "Send.php was audited by another version of Chaos.",
+            "a audit this file",
+        ),
+        (
+            with_rows(&[14], |_| ()),
+            "label.py cannot be audited: Python cannot be tested here",
+            "m see what this machine can run",
+        ),
+        (
+            with_rows(&[2], |listing| known(listing, |known| known.is_part = true)),
+            "Discount.php is audited for a part: 34 of 43 mistakes are caught there.",
+            "enter see its result",
+        ),
+        (
+            with_rows(&[2], |listing| {
+                known(listing, |known| {
+                    known.problem = Some("ignored.json: not JSON.".into())
+                })
+            }),
+            "Discount.php ignored.json: not JSON.",
+            "r read it again",
+        ),
+        (
+            jobs().remove(1),
+            "An audit of src/Cart/Coupon.php runs: 29 of 48 mistakes tried.",
+            "p see how far the audit is",
+        ),
+    ];
+    for (mut state, says, key) in cases {
+        state.shows_job = false;
+        for size in SIZES {
+            let text = rows(&drawn(&state, size)).join("\n");
+            let (name, what) = says.split_once(' ').unwrap();
+            assert!(text.contains(name) && text.contains(what), "{says}\n{text}");
+            assert!(text.contains(&format!("  {key}  ")), "{key}\n{text}");
+        }
+    }
+}
+
+#[test]
+fn files_without_code_and_files_left_out_are_a_line_each() {
+    let mut state = with_rows(&[1, 2, 12, 13], |listing| {
+        listing.rows[2].is_bare = true;
+        listing.rows[3].is_bare = true;
+        listing.notes = vec!["Not audited: 2 files skipped as tests.".into()];
+        listing.left_out = 2;
+    });
+    for size in SIZES {
+        let text = rows(&drawn(&state, size)).join("\n");
+        for part in [
+            "2 more files have no code to test",
+            "2 files are left out",
+            "  n why",
+        ] {
+            assert!(text.contains(part), "{part}:\n{text}");
+        }
+        assert!(!text.contains("index.php"), "{text}");
+    }
+    press(&mut state, KeyCode::Char('n'));
+    let text = rows(&drawn(&state, SIZES[1])).join("\n");
+    assert!(
+        text.contains("Not audited: 2 files skipped as tests."),
+        "{text}"
+    );
 }
 
 #[test]
@@ -698,8 +807,11 @@ fn an_audit_that_cannot_be_counted_is_not_a_missing_one() {
     known.problem = Some("/shop/.chaos/ignored.json: not JSON.".into());
     state.update(Event::Listed(listing));
     let text = rows(&drawn(&state, (120, 36))).join("\n");
-    assert!(!text.contains("comes with the first audit"), "{text}");
-    assert!(!text.contains("press A for all"), "{text}");
+    assert!(
+        text.contains("The results of the audits cannot be read."),
+        "{text}"
+    );
+    assert!(!text.contains("no audit yet"), "{text}");
 }
 
 #[test]

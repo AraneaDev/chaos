@@ -27,6 +27,8 @@ pub struct Listing {
     /// Why files have no score.
     pub problems: Vec<Shown>,
     pub notes: Vec<Shown>,
+    /// How many files are left out of it, such as tests. The notes say why.
+    pub left_out: usize,
     /// The runs have not been counted yet, so no row says anything of an audit.
     pub is_early: bool,
     /// Why there is no list.
@@ -374,6 +376,7 @@ fn listing_of(
         rows,
         problems: runs.problems,
         notes: below.notes.iter().map(shown).collect(),
+        left_out: below.left_out,
         ..Listing::default()
     }
 }
@@ -662,6 +665,7 @@ mod tests {
             files: files.map(|file| (file, folder.clone())).to_vec(),
             failed: vec![(folder.join("off.php"), "PHP is off".into())],
             notes: vec!["A note.".into()],
+            left_out: 0,
         };
         let listing = listing_of(&folder, &below, heads, load);
         let row = |name: &str| {
@@ -752,6 +756,7 @@ mod tests {
             files: vec![(file.clone(), folder.clone())],
             failed: Vec::new(),
             notes: Vec::new(),
+            left_out: 0,
         };
         let heads = vec![head("aaaaa1", &file, 9, VERSION, false)];
         let load = |id: &RunId| Some(crate::reopen::tests::run_of(&folder, id));

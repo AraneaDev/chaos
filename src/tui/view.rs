@@ -6,7 +6,9 @@ mod dialogs;
 mod file;
 mod files;
 mod help;
+mod next;
 mod progress;
+mod score;
 mod settings;
 
 use super::canvas::{ACCENT, BOLD, Canvas, Ink, KEY, QUIET, TEXT, TITLE, WRONG};
@@ -65,8 +67,6 @@ fn screen(state: &State, c: &mut Canvas) {
             said.text.clone(),
             wrong_if(said.is_wrong),
         );
-    } else if state.shows_files() {
-        files::notes(state, c);
     }
     if let Some(dialog) = &state.dialog {
         let hints = dialogs::draw(dialog, c);

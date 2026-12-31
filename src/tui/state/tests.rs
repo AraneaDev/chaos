@@ -115,11 +115,21 @@ fn searching_and_folders_leave_fewer_files() {
     assert_eq!(state.rows().len(), listing().rows.len());
 
     press(&mut state, KeyCode::Tab);
-    press(&mut state, KeyCode::Down);
+    press(&mut state, KeyCode::Tab);
     press(&mut state, KeyCode::Down);
     let folder = state.files.folder.as_ref().unwrap();
     assert_eq!(folder.as_str(), "src/Cart");
     assert_eq!(state.rows().len(), 3);
+    assert_eq!(selected(&state), "src/Cart/Discount.php");
+    for _ in 0..2 {
+        press(&mut state, KeyCode::BackTab);
+    }
+    assert_eq!(state.files.folder, None);
+    // Before all of them stands the last one.
+    press(&mut state, KeyCode::BackTab);
+    assert!(state.files.folder.is_some());
+    press(&mut state, KeyCode::Tab);
+    assert_eq!(state.files.folder, None);
     // A folder that has no files any more.
     let mut other = listing();
     other.rows.truncate(1);
@@ -670,15 +680,15 @@ fn a_wish_to_read_during_reading_is_kept() {
 }
 
 #[test]
-fn a_file_that_had_nothing_to_change_can_be_audited_again() {
+fn a_file_without_code_to_test_is_only_counted() {
     let mut state = with_files();
     let mut listing = listing();
     let at = listing.rows.iter().position(|row| row.known.is_none());
     listing.rows[at.unwrap()].is_bare = true;
+    let name = listing.rows[at.unwrap()].name.clone();
     state.update(Event::Listed(listing));
-    state.files.row = at.unwrap();
-    let actions = press(&mut state, KeyCode::Char('a'));
-    assert!(matches!(&actions[..], [Action::Order(Order::Audit(..))]));
+    assert_eq!(state.bare(), 1);
+    assert!(state.rows().iter().all(|row| row.name != name));
 }
 
 #[test]

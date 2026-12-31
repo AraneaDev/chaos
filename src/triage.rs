@@ -411,6 +411,7 @@ async fn triage_with(
         failed,
         whole,
         notes: found_notes,
+        left_out: _,
         stopped: found_stopped,
         not_reached,
     } = found;
@@ -793,6 +794,8 @@ struct Found {
     whole: BTreeSet<PathBuf>,
     /// What was skipped, and what could not be listed.
     notes: Vec<String>,
+    /// How many files were skipped, without those in folders that were not entered.
+    left_out: usize,
     /// The search was stopped: these files were found and not looked at.
     stopped: bool,
     not_reached: Vec<PathBuf>,
@@ -816,6 +819,10 @@ struct Skipped {
 }
 
 impl Skipped {
+    fn files(&self) -> usize {
+        self.by_name + self.links + self.hidden + self.by_project
+    }
+
     /// `folders` are those that were searched, so that a skipped one is named below them.
     fn notes(&self, folders: &[PathBuf]) -> Vec<String> {
         let count = |n: usize, one: &str, more: &str| match n {
@@ -877,6 +884,8 @@ pub struct FilesBelow {
     pub failed: Vec<(PathBuf, String)>,
     /// What was skipped, and what could not be listed.
     pub notes: Vec<String>,
+    /// How many files were skipped, which the notes tell more of.
+    pub left_out: usize,
 }
 
 /// The files that a triage of `folder` would choose from.
@@ -895,6 +904,7 @@ pub fn files_in(
             .collect(),
         failed: failed.map(|(e, file)| (file, reason_of(&e))).collect(),
         notes: found.notes,
+        left_out: found.left_out,
     })
 }
 
@@ -957,6 +967,7 @@ fn sources(
         failed: Vec::new(),
         whole: BTreeSet::new(),
         notes: Vec::new(),
+        left_out: 0,
         stopped: false,
         not_reached: Vec::new(),
     };
@@ -1001,6 +1012,7 @@ fn sources(
         });
     }
     found.notes = skipped.notes(&folders);
+    found.left_out = skipped.files();
     if stop.is_cancelled() {
         found.stopped = true;
         found.notes.push(

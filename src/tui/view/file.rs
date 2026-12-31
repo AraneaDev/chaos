@@ -8,7 +8,7 @@ use super::super::job::Checked;
 use super::super::look::Ground;
 use super::super::state::{FilePanel, FileView, State};
 use super::super::text::{Shown, ago, many, shown};
-use super::{Hints, code, files, scroll, top};
+use super::{Hints, code, score, scroll, top};
 use ratatui::layout::Rect;
 
 pub fn draw(state: &State, view: &FileView, c: &mut Canvas) -> Hints {
@@ -112,7 +112,7 @@ fn summary(c: &mut Canvas, detail: &Detail, y: u16, is_big: bool) {
     let mut x = 0;
     match detail.score {
         Some(score) => {
-            let (sign, ink) = files::sign(score);
+            let (sign, ink) = score::sign(score);
             x = c.put(x, y, end, sign, ink) + 1;
             x = c.put(x, y, end, shown(format!("score {score}")), BOLD) + 2;
             if is_big {

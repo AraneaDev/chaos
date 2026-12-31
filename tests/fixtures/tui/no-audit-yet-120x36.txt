@@ -1,36 +1,36 @@
 
    乱 chaos  ›  shop                                                                          15 files · no audit yet
 
-   ▌                           ▌                            ▌                            ▌
-   ▌ SCORE OF ALL FILES        ▌ SURVIVED                   ▌ WITHOUT AN AUDIT           ▌ IGNORED
-   ▌ -                         ▌ -                          ▌ 14                         ▌ -
-   ▌ comes with the first au…  ▌ nothing is known yet       ▌ press A for all of them    ▌ changes, each with a rea…
-   ▌                           ▌                            ▌                            ▌
 
-
-     FOLDERS                FILE                                SCORE        SURVIVED  NOT REACHED  SCORED      AGE
-
-   ▌ all             15   ▌ src/Cart/Coupon.php                          no audit yet                             -
-     src              1     src/Invoice/Round.php                        no audit yet                             -
-     src/Cart         3     src/Cart/Discount.php                        no audit yet                             -
-     src/Invoice      2     src/Stock/Reserve.php                        no audit yet                             -
-     src/Mail         1     web/table/sort.ts                            no audit yet                             -
-     src/Stock        2     src/Invoice/Total.php                        no audit yet                             -
-     src/Tax          1     web/forms/address.ts                         no audit yet                             -
-     tools            1
-     web/forms        2
-     web/table        1     NO AUDIT YET
-     web/table/ve…/on 1
-                            Press a to change this file in small ways and see whether the tests notice.
+   How well do your tests notice mistakes?
+   Chaos makes small ones in a copy of your code, and looks whether a test fails.
 
 
 
+   ▌
+   ▌  NEXT       src/Cart/Coupon.php has no audit yet.
+   ▌             Press a to find out what its tests miss, or A to do that for all files.
+   ▌
 
 
+      WEAKEST FILES FIRST                                    SCORE                    MISSED           NOT RUN
+
+   ▌  src/Cart/Coupon.php                                                       no audit yet
+      src/Invoice/Round.php                                                     no audit yet
+      src/Cart/Discount.php                                                     no audit yet
+      src/Stock/Reserve.php                                                     no audit yet
+      web/table/sort.ts                                                         no audit yet
+      src/Invoice/Total.php                                                     no audit yet
+      web/forms/address.ts                                                      no audit yet
+      src/Tax/Rates.php                                                         no audit yet
+      src/Cart/Basket.php                                                       no audit yet
+      src/Stock/Level.php                                                       no audit yet
+      web/forms/check.ts                                                        no audit yet
+      src/Mail/Send.php                                                         no audit yet
+      src/index.php                                                             no audit yet
+      web/table/very/long/path/to/a/folder/t…/columns.ts                        no audit yet
+      tools/label.py                                                       cannot be audited
 
 
-
-
-
-     enter see what the tests miss     a audit   / search   q quit                                         ? all keys
+     a audit this file     / search   q quit                                                               ? all keys
 

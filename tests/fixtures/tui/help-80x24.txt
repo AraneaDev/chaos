@@ -1,8 +1,8 @@
 
    乱 chaos ▌
             ▌  KEYS                      the same on every screen
-            ▌
-     Lookin ▌  MOVE
+      Looki ▌
+            ▌  MOVE
             ▌  ↑ ↓  j k   one row
             ▌  pgup pgdn  one page
             ▌  home end   first and last

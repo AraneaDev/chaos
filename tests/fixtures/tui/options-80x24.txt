@@ -1,8 +1,8 @@
 
-   乱 chaos  ›  shop                             15 files · last audit 2h ago
-     77 score of all files   79 survived   27 not reached   3 without an aud…
+   乱 chaos  ›  shop                          11 of 15 files audited · 2h ago
 
-     FILE                         SCORE      SURVIVED  NOT REACHED      AGE
+   ▲ 77  Your tests notice 357 of 463 small mistakes in this project
+         357 caught    79 missed    27 in code that no test runs    1 ignored
    ▌
    ▌  AUDIT WITH OPTIONS
    ▌
@@ -17,8 +17,8 @@
    ▌  A commit, branch or tag. The rest of the file is left out.
    ▌
    ▌
-     25           }
-
-     No test notices what happens exactly on this limit.
+      src/Stock/Level.php              ●  90  ━━━━━━━━━        3         -
+      web/forms/check.ts               ● 100  ━━━━━━━━━        -         -
+      src/Mail/Send.php                              older audit
 
      enter start this audit     ↑↓ move   esc cancel

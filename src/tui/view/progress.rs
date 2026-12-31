@@ -7,7 +7,7 @@ use super::super::job::{Job, Part, Phase, Task, Worst};
 use super::super::look::{Ground, Role};
 use super::super::state::State;
 use super::super::text::{Shown, many, shown, took};
-use super::{Hints, files, scroll, top};
+use super::{Hints, score, scroll, top};
 use ratatui::layout::Rect;
 
 pub fn draw(state: &State, c: &mut Canvas) -> Hints {
@@ -301,7 +301,7 @@ fn parts(state: &State, job: &Job, c: &mut Canvas) {
                 job.done.saturating_sub(*before).min(part.total),
             ),
             Part::Done { score, .. } => {
-                let (sign, ink) = score.map_or(("·", quiet), files::sign);
+                let (sign, ink) = score.map_or(("·", quiet), score::sign);
                 (sign, ink, part.total)
             }
             Part::Failed(_) => ("✕", WRONG, 0),

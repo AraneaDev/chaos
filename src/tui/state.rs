@@ -76,12 +76,6 @@ pub struct Said {
     pub is_wrong: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FilesPanel {
-    Folders,
-    Table,
-}
-
 /// Where the reader is in the list of files.
 #[derive(Debug)]
 pub struct FilesView {
@@ -89,7 +83,6 @@ pub struct FilesView {
     pub folder: Option<Shown>,
     /// In the rows that show.
     pub row: usize,
-    pub focus: FilesPanel,
     pub search: Field,
     pub is_searching: bool,
 }
@@ -276,7 +269,6 @@ impl State {
             files: FilesView {
                 folder: None,
                 row: 0,
-                focus: FilesPanel::Table,
                 search: Field::default(),
                 is_searching: false,
             },
@@ -320,15 +312,24 @@ impl State {
         self.checked.get(&run.to_string())?.get(&number)
     }
 
-    /// The files that show: those of the chosen folder with the searched text in their name.
+    /// The files that show: those of the chosen folder with the searched text in their name. The
+    /// ones without code to test are only counted.
     pub fn rows(&self) -> Vec<&Row> {
+        self.asked_for().filter(|row| !row.is_bare).collect()
+    }
+
+    /// How many files would show if there were code to test in them.
+    pub fn bare(&self) -> usize {
+        self.asked_for().filter(|row| row.is_bare).count()
+    }
+
+    fn asked_for(&self) -> impl Iterator<Item = &Row> {
         let search = self.files.search.text().to_lowercase();
         let rows = self.listing.iter().flat_map(|listing| &listing.rows);
-        rows.filter(|row| {
+        rows.filter(move |row| {
             let is_here = (self.files.folder.as_ref()).is_none_or(|folder| *folder == row.folder);
             is_here && row.name.as_str().to_lowercase().contains(&search)
         })
-        .collect()
     }
 
     /// The selected file.
@@ -346,7 +347,7 @@ impl State {
         let mut folders: BTreeMap<&str, (&Shown, usize)> = BTreeMap::new();
         let rows = self.listing.iter().flat_map(|listing| &listing.rows);
         let mut all = 0;
-        for row in rows {
+        for row in rows.filter(|row| !row.is_bare) {
             folders
                 .entry(row.folder.as_str())
                 .or_insert((&row.folder, 0))
@@ -661,10 +662,6 @@ impl State {
             return Vec::new();
         };
         let Some(known) = &row.known else {
-            if row.is_bare {
-                self.say("This file has no code to test.");
-                return Vec::new();
-            }
             self.say("This file has no audit yet, so there is nothing to try again. Press a.");
             return Vec::new();
         };
@@ -1343,12 +1340,13 @@ impl State {
         self.files.row = stepped(self.files.row, by, self.rows().len());
     }
 
-    fn move_folder(&mut self, by: isize) {
+    /// Shows only the files of the next folder, and after the last one all of them.
+    fn next_folder(&mut self, by: isize) {
         let folders = self.folders();
         let at = folders
             .iter()
             .position(|(folder, _)| *folder == self.files.folder);
-        let to = stepped(at.unwrap_or(0), by, folders.len());
+        let to = (at.unwrap_or(0) + folders.len()).saturating_add_signed(by) % folders.len();
         if let Some((folder, _)) = folders.into_iter().nth(to) {
             self.files.folder = folder;
             self.files.row = 0;
@@ -1357,10 +1355,7 @@ impl State {
 
     fn files_key(&mut self, key: KeyEvent) {
         if let Some(by) = moved(key.code) {
-            return match self.files.focus {
-                FilesPanel::Folders => self.move_folder(by),
-                FilesPanel::Table => self.move_file(by),
-            };
+            return self.move_file(by);
         }
         match key.code {
             KeyCode::Char('n') => {
@@ -1374,21 +1369,13 @@ impl State {
             }
             KeyCode::Char('/') => {
                 self.files.is_searching = true;
-                self.files.focus = FilesPanel::Table;
             }
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.files.focus = match self.files.focus {
-                    FilesPanel::Folders => FilesPanel::Table,
-                    FilesPanel::Table => FilesPanel::Folders,
-                };
-            }
+            KeyCode::Tab => self.next_folder(1),
+            KeyCode::BackTab => self.next_folder(-1),
             KeyCode::Esc => {
                 self.files.search = Field::default();
                 self.files.folder = None;
                 self.files.row = 0;
-            }
-            KeyCode::Enter if self.files.focus == FilesPanel::Folders => {
-                self.files.focus = FilesPanel::Table;
             }
             KeyCode::Enter => {
                 self.open = self.row().map(|row| FileView::new(row.file.clone()));
