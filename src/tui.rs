@@ -10,6 +10,7 @@ mod job;
 mod kit;
 mod look;
 mod options;
+mod paint;
 #[cfg(test)]
 mod samples;
 mod settings;

@@ -3,9 +3,11 @@
 //! depth first, and work on a tree runs on a thread with a large stack.
 
 use crate::find::SyntaxFailure;
+use crate::mutant::Span;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::Program;
-use oxc_parser::Parser;
+use oxc_parser::config::{NoTokensParserConfig, ParserConfig, TokensParserConfig};
+use oxc_parser::{Kind, Parser, ParserReturn};
 use oxc_span::SourceType;
 use std::path::Path;
 
@@ -67,40 +69,91 @@ pub fn parse<'a>(
     source: &'a str,
     path: &Path,
 ) -> Result<Program<'a>, SyntaxFailure> {
-    let mut kind = SourceType::from_path(path).map_err(|error| SyntaxFailure {
+    parse_all(allocator, source, path, NoTokensParserConfig).map(|parsed| parsed.program)
+}
+
+/// The same, with each token and where it stands.
+pub(crate) fn parse_with_tokens<'a>(
+    allocator: &'a Allocator,
+    source: &'a str,
+    path: &Path,
+) -> Result<(Program<'a>, Vec<(Kind, Span)>), SyntaxFailure> {
+    parse_all(allocator, source, path, TokensParserConfig).map(with_tokens)
+}
+
+/// Of a piece of a file, that does not have to be valid on its own.
+pub(crate) fn tokens_of_part<'a>(
+    allocator: &'a Allocator,
+    code: &'a str,
+    path: &Path,
+) -> (Program<'a>, Vec<(Kind, Span)>) {
+    let kind = kind_of(path).unwrap_or_default();
+    let parser = Parser::new(allocator, code, kind).with_config(TokensParserConfig);
+    with_tokens(parser.parse())
+}
+
+fn with_tokens(parsed: ParserReturn<'_>) -> (Program<'_>, Vec<(Kind, Span)>) {
+    let tokens = parsed.tokens.iter().map(|token| {
+        let (start, end) = (token.start() as usize, token.end() as usize);
+        (token.kind(), Span { start, end })
+    });
+    let tokens = tokens.collect();
+    (parsed.program, tokens)
+}
+
+fn kind_of(path: &Path) -> Result<SourceType, SyntaxFailure> {
+    let kind = SourceType::from_path(path).map_err(|error| SyntaxFailure {
         line: 1,
         message: error.to_string(),
     })?;
     // Plenty of projects have JSX in their `.js` files.
-    if !kind.is_typescript() {
-        kind = kind.with_jsx(true);
-    }
+    Ok(match kind.is_typescript() {
+        true => kind,
+        false => kind.with_jsx(true),
+    })
+}
+
+fn parse_all<'a, C: ParserConfig + Copy>(
+    allocator: &'a Allocator,
+    source: &'a str,
+    path: &Path,
+    config: C,
+) -> Result<ParserReturn<'a>, SyntaxFailure> {
+    let kind = kind_of(path)?;
     check_depth(source, kind.is_jsx(), kind.is_typescript())?;
-    let failure = match parse_as(allocator, source, kind) {
-        Ok(program) => return Ok(program),
+    let failure = match parse_as(allocator, source, kind, config) {
+        Ok(parsed) => return Ok(parsed),
         Err(failure) => failure,
     };
     // Some code is only allowed outside a module, such as a `return` at the top.
-    parse_as(allocator, source, kind.with_commonjs(true)).map_err(|_| failure)
+    parse_as(allocator, source, kind.with_commonjs(true), config).map_err(|_| failure)
 }
 
-fn parse_as<'a>(
+fn parse_as<'a, C: ParserConfig>(
     allocator: &'a Allocator,
     source: &'a str,
     kind: SourceType,
-) -> Result<Program<'a>, SyntaxFailure> {
-    let parsed = Parser::new(allocator, source, kind).parse();
-    match parsed.diagnostics.errors().next() {
-        Some(error) => Err(SyntaxFailure {
+    config: C,
+) -> Result<ParserReturn<'a>, SyntaxFailure> {
+    let parsed = Parser::new(allocator, source, kind)
+        .with_config(config)
+        .parse();
+    let error = parsed
+        .diagnostics
+        .errors()
+        .next()
+        .map(|error| SyntaxFailure {
             line: (error.labels.first())
                 .map_or(1, |label| line_of(source, label.offset() as usize)),
             message: error.message.to_string(),
-        }),
+        });
+    match error {
+        Some(error) => Err(error),
         None if parsed.fatal_error => Err(SyntaxFailure {
             line: 1,
             message: "the file cannot be read as code".to_string(),
         }),
-        None => Ok(parsed.program),
+        None => Ok(parsed),
     }
 }
 

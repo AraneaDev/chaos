@@ -96,6 +96,11 @@ impl Shown {
         Shown(format!("{head}…/{}", tail.0))
     }
 
+    /// What stands from this cell on.
+    pub fn after(&self, cell: u16) -> Shown {
+        Shown(self.split(cell).1)
+    }
+
     /// How many cells are the same at the start of both.
     pub fn same_start(&self, other: &Shown) -> u16 {
         let both = self.0.chars().zip(other.0.chars());
