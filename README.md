@@ -186,7 +186,7 @@ The report only claims what was measured. The line under a place says what no te
 
 Chaos leaves out a change when another one on the same line covers it. Take `if a < 5`. Where "always false" gives another answer than your code, so does `a >= 5`, and it is the same answer. A test that asks this once and catches the first catches the second, so testing both tells you nothing new. If no test catches the first, that one is in the report and names the line. On files of my own projects this takes away about 21% of the changes in PHP, 20% in TypeScript, 12% in Python and 8% in Rust. I tested nearly all changes of those files, also the ones that go, and each line that had a survivor still has one.
 
-The report and `--list` say how many changes were left out, and `--list --json` names each one with the change that covers it. They are not in the score, so the same tests can get another score than from a Chaos that still counted them: `price.py` went from 86 to 87. The other changes keep their numbers.
+The report and `--list` say how many changes were left out, and `--list --json` names each one with the change that covers it. They are not in the score, so the same tests can get another score than from a Chaos that still counted them. Mostly it is a little lower: in eight real files it stayed the same or fell by 1 to 3 points. `price.py` went from 86 to 87. The other changes keep their numbers.
 
 These can go:
 
