@@ -45,6 +45,21 @@ pub(crate) fn print(text: &str) -> io::Result<()> {
     write(&safe(text))
 }
 
+/// Stdout, for what is printed piece by piece. Each piece is a text of its own, as `write!` has it.
+pub(crate) struct Printer;
+
+impl Write for Printer {
+    fn write(&mut self, piece: &[u8]) -> io::Result<usize> {
+        print(&String::from_utf8_lossy(piece))?;
+        Ok(piece.len())
+    }
+
+    /// `print` holds nothing back.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The result as JSON. JSON itself only escapes a part of what a terminal acts on. The rest is
 /// written as an escape as well, which a reader takes for the same character.
 pub(crate) fn print_json(json: &str) -> io::Result<()> {

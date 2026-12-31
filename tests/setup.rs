@@ -259,6 +259,26 @@ fn without_a_terminal_and_without_yes_nothing_changes() {
     assert!(machine.binary().exists(), "{text}");
 }
 
+/// The name of a folder can hold what a terminal acts on.
+#[test]
+fn setup_and_uninstall_print_nothing_that_steers_the_terminal() {
+    let machine = Machine::new();
+    let folder = machine.root.join("code\u{1b}[2Jé");
+    fs::create_dir(&folder).unwrap();
+    let folder = folder.to_str().unwrap();
+    for args in [
+        &["setup", "--code-folder", folder][..],
+        &["setup", "--yes", "--code-folder", folder],
+        &["uninstall"],
+        &["uninstall", "--yes"],
+    ] {
+        let (status, text) = machine.run(args);
+        assert_eq!(status, 0, "{text}");
+        assert!(text.contains("code·[2Jé"), "{args:?}: {text:?}");
+        assert!(!text.contains('\u{1b}'), "{args:?}: {text:?}");
+    }
+}
+
 #[test]
 fn a_rerun_of_setup_adds_no_second_entry() {
     let machine = Machine::new();

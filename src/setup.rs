@@ -144,8 +144,7 @@ impl Ask for Terminal {
     }
 
     fn line(&mut self, prompt: &str) -> Option<String> {
-        let mut out = std::io::stdout();
-        let _ = out.write_all(prompt.as_bytes()).and_then(|()| out.flush());
+        let _ = crate::out::print(prompt);
         let mut line = String::new();
         match std::io::stdin().lock().read_line(&mut line) {
             Ok(0) | Err(_) => None,

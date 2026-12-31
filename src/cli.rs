@@ -5,7 +5,7 @@ use crate::audit::{AuditError, AuditRequest, audit, line_range, list, time_limit
 use crate::config::{UserSettings, load_user_settings};
 use crate::host::{Env, check, report};
 use crate::ignored::ignore;
-use crate::out::{print, print_json, say, say_below, show_progress};
+use crate::out::{Printer, print, print_json, say, say_below, show_progress};
 use crate::release::{asset_name, release_key};
 use crate::report::{ProgressText, Shown, list_json, list_text};
 use crate::runs::RunId;
@@ -17,7 +17,7 @@ use crate::update::{DEFAULT_RELEASE_URL, Outcome, Request as UpdateRequest, self
 use crate::verify::verify;
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -392,19 +392,18 @@ fn run_setup(args: &SetupArgs) -> ExitCode {
         Ok(ctx) => ctx,
         Err(error) => return fail(&error),
     };
-    let mut out = std::io::stdout();
     // What this machine can run, as every start checks it.
     let host = user_with_host().map(|user| user.host.text());
     let _ = match host {
-        Ok(text) => writeln!(out, "This machine:\n{text}"),
-        Err(error) => writeln!(out, "The language check is skipped: {error}\n"),
+        Ok(text) => print(&format!("This machine:\n{text}\n")),
+        Err(error) => print(&format!("The language check is skipped: {error}\n\n")),
     };
     let mut terminal = Terminal;
     let mut answers = answers_for(args.yes, &mut terminal);
     let options = SetupOptions {
         code_folder: args.code_folder.clone(),
     };
-    match setup(&ctx, &options, &mut answers, &mut out) {
+    match setup(&ctx, &options, &mut answers, &mut Printer) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&error),
     }
@@ -417,7 +416,7 @@ fn run_uninstall(args: &UninstallArgs) -> ExitCode {
     };
     let mut terminal = Terminal;
     let mut answers = answers_for(args.yes, &mut terminal);
-    match uninstall(&ctx, &mut answers, &mut std::io::stdout()) {
+    match uninstall(&ctx, &mut answers, &mut Printer) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&error),
     }
