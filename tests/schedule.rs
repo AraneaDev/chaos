@@ -2418,7 +2418,9 @@ fn fills(megabytes: usize, seconds: &str) -> String {
     )
 }
 
-/// A machine with 250 MB more than must stay free, less what `fills` has taken.
+/// A machine with 200 MB more than must stay free, less what `fills` has taken. That is far less
+/// than it takes: memory that a job shares with other programs does not count in full, and how
+/// much that is depends on what else runs.
 fn small_machine(sample: &Sample) -> impl Fn() -> Machine + Sync + use<> {
     let taken = sample.tmp.path().join("taken");
     fs::create_dir(&taken).unwrap();
@@ -2439,7 +2441,7 @@ fn small_machine(sample: &Sample) -> impl Fn() -> Machine + Sync + use<> {
         Machine {
             cores: 8,
             total: 8 << 30,
-            available: (512 + 250_u64).saturating_sub(megabytes.sum()) << 20,
+            available: (512 + 200_u64).saturating_sub(megabytes.sum()) << 20,
         }
     }
 }
