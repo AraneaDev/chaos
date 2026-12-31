@@ -425,7 +425,10 @@ def _why_skipped(report):
     """The reason, without the word that pytest puts before it."""
     place = report.longrepr
     text = place[2] if isinstance(place, tuple) and len(place) == 3 else report.longreprtext
-    return _clean(str(text).removeprefix("Skipped: "))[:_MESSAGE_LIMIT]
+    # Without a reason there is only that word.
+    text = str(text)
+    text = "" if text == "Skipped" else text.removeprefix("Skipped: ")
+    return _clean(text)[:_MESSAGE_LIMIT]
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -825,8 +828,19 @@ def _skip_of(item):
     why, is_expected = _Run.skip
     # `skipif` looks at the machine, and so does a test that skips itself. `skip` does not, and
     # neither does `xfail(run=False)`.
-    always = is_expected or item.get_closest_marker("skip") is not None
-    return {"why": why, "always": always}
+    return {"why": why, "always": is_expected or _is_off(item)}
+
+
+def _is_off(item):
+    """Whether `skip` stands in the test file. A hook of the project that adds it while pytest
+    collects can have looked at the machine first, and that mark is only on the item."""
+    marks = list(getattr(getattr(item, "callspec", None), "marks", ()))
+    for node in item.listchain():
+        thing = getattr(node, "obj", None)
+        for place in getattr(thing, "__mro__", (thing,)):
+            found = getattr(place, "pytestmark", ())
+            marks += found if isinstance(found, (list, tuple)) else [found]
+    return any(getattr(mark, "name", None) == "skip" for mark in marks)
 
 
 def _tear_down_all(session):
@@ -846,6 +860,9 @@ def pytest_runtest_logreport(report):
         # Expected failures are reported as skipped too.
         _Run.skipped = True
         expected = getattr(report, "wasxfail", None)
+        if report.when == "teardown":
+            # The test itself did run.
+            return
         if expected is None:
             _Run.skip = _why_skipped(report), False
         elif "[NOTRUN]" in expected:
