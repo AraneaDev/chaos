@@ -240,6 +240,9 @@ impl TriageReport {
                     name(worst.mutator),
                     worst.shown()
                 );
+                if let Some(unused) = worst.unused_line(row.run.is_some()) {
+                    let _ = writeln!(out, "{:w_file$}          {unused}", "");
+                }
             }
         }
     }

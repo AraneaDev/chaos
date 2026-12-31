@@ -16,7 +16,8 @@ use crate::schedule::{Progress, Results, STOPPED_BY_SETTING, reason};
 use crate::skips::SkippedTests;
 use crate::switches::{LeftOut, NOT_VALID};
 use crate::typescript::instrument::BREAKS_FILE;
-use patterns::{NAMED, UnusedInPattern, UnusedValue, short};
+pub(crate) use patterns::UnusedValue;
+use patterns::{NAMED, UnusedInPattern, short};
 use rust::RustReport;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -469,6 +470,12 @@ pub struct Survivor {
 }
 
 impl Survivor {
+    /// Says which values of its pattern no test uses, when there are any.
+    pub(crate) fn unused_line(&self, has_run: bool) -> Option<String> {
+        (!self.unused_values.is_empty())
+            .then(|| patterns::unused_line(&self.unused_values, has_run))
+    }
+
     /// The code as the text shows it.
     pub(crate) fn shown(&self) -> String {
         if self.in_pattern {
@@ -1032,8 +1039,7 @@ impl Report {
             for hint in &s.hints {
                 let _ = writeln!(out, "          {hint}");
             }
-            if !s.unused_values.is_empty() {
-                let unused = patterns::unused_line(&s.unused_values, self.run.is_some());
+            if let Some(unused) = s.unused_line(self.run.is_some()) {
                 let _ = writeln!(out, "          {unused}");
             }
         }

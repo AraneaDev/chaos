@@ -223,6 +223,57 @@ fn what_tests_names_is_audited_in_a_rust_project() {
     }
 }
 
+/// They are among those not reached, and nothing else in the table tells which those are.
+#[test]
+fn the_unused_values_of_the_worst_pattern_are_named() {
+    let mut worst = Survivor {
+        line: 7,
+        column: 9,
+        function: "is_vowel".into(),
+        mutator: crate::mutant::Mutator::Match,
+        original: "'a' | 'e' | 'i'".into(),
+        replacements: vec!["without 'a'".into()],
+        numbers: vec![3],
+        hints: vec![],
+        unused_values: vec![],
+        in_pattern: true,
+    };
+    let text = |worst: &Survivor| {
+        let mut row = row("a.rs", Some(50), 1, 2);
+        row.run = Some("abcdef".into());
+        row.worst = Some(worst.clone());
+        let mut out = String::new();
+        TriageReport {
+            files: vec![row],
+            failed: vec![],
+            not_run: vec![],
+            left_out: vec![],
+            max_files: 25,
+            nothing_to_change: 0,
+            seconds: 1,
+            partial: false,
+            diff_base: None,
+            not_run_reason: None,
+            error: None,
+            notes: vec![],
+        }
+        .table(&mut out);
+        out
+    };
+    assert_eq!(text(&worst).lines().count(), 2);
+    worst.unused_values = [(4, "'e'"), (5, "'i'")]
+        .map(|(number, value)| crate::report::UnusedValue {
+            number,
+            value: value.into(),
+        })
+        .to_vec();
+    let text = text(&worst);
+    assert!(
+        text.ends_with("\n              No test uses 'e' (#4) or 'i' (#5) here.\n"),
+        "{text}"
+    );
+}
+
 #[test]
 fn what_is_not_measured_stands_in_the_table() {
     let mut measured = row("a.py", Some(50), 2, 0);
