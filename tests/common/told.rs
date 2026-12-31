@@ -3,7 +3,7 @@
 use chaos::listen::Listen;
 use chaos::mutant::Outcome;
 use chaos::schedule::{Failure, Progress, Results};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Told<F> {
@@ -12,6 +12,10 @@ pub struct Told<F> {
     tries: RefCell<BTreeMap<u32, usize>>,
     /// What no test gets to, as far as that was told before the tests started on one.
     early: RefCell<BTreeSet<u32>>,
+    /// The one that the tests started on last.
+    last: Cell<Option<u32>>,
+    /// Those that got an answer while another one was told to be tried.
+    behind: RefCell<Vec<u32>>,
     on_progress: F,
 }
 
@@ -21,6 +25,8 @@ impl<F: Fn(Progress)> Told<F> {
             outcomes: RefCell::default(),
             tries: RefCell::default(),
             early: RefCell::default(),
+            last: Cell::default(),
+            behind: RefCell::default(),
             on_progress,
         }
     }
@@ -30,6 +36,11 @@ impl<F: Fn(Progress)> Told<F> {
             return;
         };
         assert_eq!(*self.outcomes.borrow(), results.outcomes);
+        let behind = self.behind.borrow();
+        assert!(
+            behind.is_empty(),
+            "not told to be tried by then: {behind:?}"
+        );
         let tries = self.tries.borrow();
         for (id, outcome) in &results.outcomes {
             if matches!(outcome, Outcome::Survived { .. }) {
@@ -52,10 +63,21 @@ impl<F: Fn(Progress)> Listen for &Told<F> {
         self.outcomes.borrow_mut().clear();
         self.tries.borrow_mut().clear();
         self.early.borrow_mut().clear();
+        self.last.set(None);
+        self.behind.borrow_mut().clear();
     }
 
     fn outcome(&self, id: u32, outcome: &Outcome) {
-        self.outcomes.borrow_mut().insert(id, outcome.clone());
+        let before = self.outcomes.borrow_mut().insert(id, outcome.clone());
+        // One that survived can get that outcome back, without another run.
+        let is_answer = match outcome {
+            Outcome::Killed { .. } | Outcome::TimedOut => before.as_ref() != Some(outcome),
+            Outcome::Survived { .. } => before.is_none(),
+            _ => false,
+        };
+        if is_answer && self.last.get() != Some(id) {
+            self.behind.borrow_mut().push(id);
+        }
         if *outcome == Outcome::NotReached {
             self.unreached(&[id]);
         }
@@ -68,6 +90,7 @@ impl<F: Fn(Progress)> Listen for &Told<F> {
     }
 
     fn trying(&self, id: u32) {
+        self.last.set(Some(id));
         *self.tries.borrow_mut().entry(id).or_default() += 1;
     }
 }

@@ -185,6 +185,9 @@ impl<'a, P: Listen> Round<'a, P> {
             if tried.contains(&tests) || is_done(&tests) {
                 continue;
             }
+            if tried.is_empty() {
+                self.tally.lock().unwrap().trying(task.id);
+            }
             let of_each = tests.files.iter().map(by_itself);
             match self.noticed_each_time(lane, task, &tests).await? {
                 Whole::Tested(Tested::Killed { outcome, .. }) if whole.is_unsteady(&outcome) => {

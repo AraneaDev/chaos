@@ -125,12 +125,15 @@ pub fn fill(a: i32, b: i32) { KEPT.set(a + b); }
 pub fn kept() -> Option<i32> { Some(KEPT.get()).filter(|kept| *kept != 0) }";
     let tests = "
     #[test] fn a() { fill(1, 2); }
+    #[test] fn c() { assert_eq!(times(2, 3), 6); }
     #[test] fn b() { if let Some(kept) = kept() { assert_eq!(kept, 3); } }";
     // The runner gives each test a thread of its own, also with one at a time. So no `cargo test`
     // ever notices the second one.
     for (code, is_seen) in [(once, true), (local, false)] {
-        let mut world = World::with(code, tests).await.workers(2);
-        let audit = world.audit(&[MINUS]).await;
+        // By then another change was the last one to be tried.
+        let code = format!("{code}\n{TIMES}");
+        let mut world = World::with(&code, tests).await.workers(2);
+        let audit = world.audit(&[MINUS, DIVIDED]).await;
         if is_seen {
             audit.is_killed_by(MINUS, "tests::b");
         } else {

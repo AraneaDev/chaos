@@ -191,10 +191,14 @@ impl<'a, P: Listen> Judge<'a, P> {
         for id in self.survivors() {
             let task = Task::new(id);
             let mut is_late = false;
+            let mut is_told = false;
             for program in self.programs_of(self.seen.reaching(id)) {
                 is_late |= late.contains(&program);
                 if !wholes.contains_key(&program) || !self.is_survivor(id) {
                     continue;
+                }
+                if !std::mem::replace(&mut is_told, true) {
+                    self.tally.lock().unwrap().trying(id);
                 }
                 let mut answer = self.ask_whole(lane, &task, program, &wholes).await;
                 if matches!(answer, Err(Halt::Memory)) {

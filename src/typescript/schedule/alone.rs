@@ -17,6 +17,7 @@ impl<'a, P: Listen> Round<'a, P> {
         lane: &mut Lane<'a>,
         task: &Task,
     ) -> Result<Outcome, Failure> {
+        self.tally.lock().unwrap().trying(task.id);
         let reason = match self.test_alone(lane, task).await {
             Ok(outcome) => return Ok(outcome),
             Err(Halt::Memory) => reason::NO_MEMORY,
