@@ -212,10 +212,21 @@ pub enum RunError {
     Read { path: PathBuf, source: io::Error },
     #[error("the saved run {} is broken: {reason}", .path.display())]
     Broken { path: PathBuf, reason: String },
-    #[error("{} was saved by another version of Chaos, in a format ({version}) that this one does not know", .path.display())]
-    Version { path: PathBuf, version: u32 },
+    #[error("{} was saved by another version of Chaos, and this one cannot use it. {}", .path.display(), audit_again(.file.as_deref()))]
+    Version {
+        path: PathBuf,
+        /// The audited one, when it can be read in that format.
+        file: Option<PathBuf>,
+    },
     #[error("{0}")]
     Keys(#[from] Box<AuditError>),
+}
+
+fn audit_again(file: Option<&Path>) -> String {
+    match file {
+        Some(file) => format!("Run `chaos audit` again on {}.", file.display()),
+        None => "Run `chaos audit` again on the file that it was about.".into(),
+    }
 }
 
 /// What the report says about each of `mutants`, by their number.
@@ -514,7 +525,8 @@ fn load_in(cache: &Path, id: &RunId) -> Result<SavedRun, RunError> {
     }
     let Version { version } = serde_json::from_slice(&text).map_err(|e| broken(e.to_string()))?;
     if version != VERSION {
-        return Err(RunError::Version { path, version });
+        let file = head_of(&path).map(|head| head.file);
+        return Err(RunError::Version { path, file });
     }
     let run: SavedRun = serde_json::from_slice(&text).map_err(|e| broken(e.to_string()))?;
     if run.id != *id {
@@ -919,6 +931,17 @@ mod tests {
             let text = error();
             assert!(text.contains("7f3a2c.json"), "{text}");
             assert!(text.contains("another version of Chaos"), "{text}");
+            assert!(
+                text.contains("Run `chaos audit` again on the file"),
+                "{text}"
+            );
+            // One that looks as it does now tells which file.
+            let of_now = format!(r#""version":{VERSION}"#);
+            let other = whole.replacen(&of_now, &format!(r#""version":{version}"#), 1);
+            fs::write(&path, other).unwrap();
+            let text = error();
+            let again = "Run `chaos audit` again on /p/src/a.py.";
+            assert!(text.ends_with(again), "{text}");
         }
         // A link is not followed.
         fs::write(tmp.path().join("elsewhere"), &whole).unwrap();

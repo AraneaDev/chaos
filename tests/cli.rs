@@ -1029,6 +1029,30 @@ fn a_project_without_a_test_file_gets_a_message_and_no_report() {
     assert_eq!(json["not_reached"], json["mutants"], "{json}");
 }
 
+/// Only the audit of a Rust file reads `memory_limit`.
+#[test]
+fn a_memory_limit_that_does_nothing_is_told_once() {
+    let project = Project::priced();
+    let said = "`memory_limit` in chaos.toml does nothing for Python";
+    let told = |args: &[&str]| {
+        let (code, out, err) = run_reusing(&project, args);
+        assert_eq!(code, 0, "{err}");
+        out.matches(said).count()
+    };
+    assert_eq!(told(&["audit", "price.py"]), 0);
+    let settings = fs::read_to_string(project.repo.join("chaos.toml")).unwrap();
+    project.write("chaos.toml", &format!("{settings}memory_limit = 2000\n"));
+    assert_eq!(told(&["audit", "price.py"]), 1);
+    // Also when that run is used again, and for all files of a triage together.
+    assert_eq!(told(&["audit", "price.py"]), 1);
+    project.write("rate.py", "def rate(n):\n    return n + 1\n");
+    project.write(
+        "tests/test_rate.py",
+        "from rate import rate\n\n\ndef test_rate():\n    assert rate(1) == 2\n",
+    );
+    assert_eq!(told(&["triage", "."]), 1);
+}
+
 /// The notes that explain a narrower copy matter most when the audit then fails.
 #[test]
 fn copy_notes_are_printed_when_the_audit_fails() {

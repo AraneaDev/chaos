@@ -893,6 +893,7 @@ impl Job<'_> {
         })
         .await??;
         notes.clone_from(&project.notes);
+        notes.extend(idle_memory_limit_note(&settings, language));
         // For Rust this looks at much more than the runner, and at whether the file can be audited at
         // all. That is said before anything about its text.
         let mut runner = None;
@@ -1131,6 +1132,16 @@ impl Job<'_> {
 
 fn not_saved(why: &dyn std::fmt::Display) -> String {
     format!("This audit is not saved as a run: {why}")
+}
+
+/// Only for Rust does Chaos hold its workers to `memory_limit`.
+fn idle_memory_limit_note(settings: &Settings, language: Language) -> Option<String> {
+    (settings.memory_limit_mb.is_some() && language != Language::Rust).then(|| {
+        format!(
+            "`memory_limit` in chaos.toml does nothing for {}, only for Rust.",
+            language.name()
+        )
+    })
 }
 
 /// Tells of a `chaos.toml` at the top of the workspace, when the package has none.
