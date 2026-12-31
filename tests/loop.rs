@@ -562,10 +562,7 @@ fn a_new_test_in_the_same_rust_file() {
         has_change(&verify["now_caught"], "(price) >= (100)"),
         "{verify}"
     );
-    assert!(
-        has_change(&verify["still_missed"], "true"),
-        "{verify}"
-    );
+    assert!(has_change(&verify["still_missed"], "true"), "{verify}");
     assert_eq!(verify["gone"], json!([]), "{verify}");
     assert_eq!(verify["ignored"], 1, "{verify}");
 
