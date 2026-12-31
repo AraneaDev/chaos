@@ -350,6 +350,24 @@ impl Session<'_, '_> {
         }
     }
 
+    /// Whether `file` still is what the question was about. Another program can write it while
+    /// the question is open, and what it wrote is not lost to an old copy.
+    fn is_as_shown(&mut self, file: &Path, shown: Option<&[u8]>, done: &str, again: &str) -> bool {
+        let is_same = match (fs::read(file), shown) {
+            (Ok(now), Some(shown)) => now == shown,
+            (Err(error), None) => error.kind() == std::io::ErrorKind::NotFound,
+            _ => false,
+        };
+        if !is_same {
+            self.say(&format!(
+                "{} has changed while this question was open, so nothing was {done}. Run `chaos \
+                 {again}` again to be asked about the file as it is now.",
+                file.display()
+            ));
+        }
+        is_same
+    }
+
     fn claude_add_line(&self) -> String {
         format!(
             "claude mcp add --scope user {SERVER} -- {} mcp",
@@ -730,6 +748,10 @@ impl Session<'_, '_> {
             self.say("");
             return Ok(());
         }
+        if !self.is_as_shown(file, text.as_deref().map(str::as_bytes), "written", "setup") {
+            self.say("");
+            return Ok(());
+        }
         if let Some(text) = &text {
             backup(file, text.as_bytes())?;
         }
@@ -846,6 +868,9 @@ impl Session<'_, '_> {
             file.display()
         ));
         if !self.confirm("Add it?") {
+            return Ok(());
+        }
+        if !self.is_as_shown(&file, bytes.as_deref(), "written", "setup") {
             return Ok(());
         }
         if let Some(parent) = file.parent() {
@@ -1094,6 +1119,9 @@ impl Session<'_, '_> {
         if !self.confirm("Remove it?") {
             return Ok(Undone::Kept);
         }
+        if !self.is_as_shown(file, Some(text.as_bytes()), "removed", "uninstall") {
+            return Ok(Undone::Kept);
+        }
         if delete {
             fs::remove_file(file)
                 .map_err(|error| format!("cannot remove {}: {error}", file.display()))?;
@@ -1111,7 +1139,7 @@ impl Session<'_, '_> {
         created_key: bool,
         created_file: bool,
     ) -> Result<Undone, String> {
-        let mut doc = match read_settings(file) {
+        let (mut doc, bytes) = match read_settings(file) {
             SettingsFile::Missing => {
                 self.say(&format!(
                     "{} is not there anymore. Nothing to do.",
@@ -1127,7 +1155,7 @@ impl Session<'_, '_> {
                 ));
                 return Ok(Undone::Gone);
             }
-            SettingsFile::Document { doc, .. } => doc,
+            SettingsFile::Document { doc, bytes } => (doc, bytes),
         };
         if !remove_allowed(&mut doc, value, created_key) {
             self.say(&format!(
@@ -1149,6 +1177,9 @@ impl Session<'_, '_> {
             file.display()
         ));
         if !self.confirm("Remove it?") {
+            return Ok(Undone::Kept);
+        }
+        if !self.is_as_shown(file, Some(&bytes), "removed", "uninstall") {
             return Ok(Undone::Kept);
         }
         if delete {

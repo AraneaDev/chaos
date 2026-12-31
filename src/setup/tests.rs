@@ -1390,3 +1390,129 @@ fn without_claude_on_the_path_its_steps_stay_in_the_record() {
         assert!(machine.ctx.binary.exists(), "{text}");
     }
 }
+
+// Another program writes while a question is open
+
+/// Says yes to everything. While `question` is open, `file` gets `text`, or goes.
+struct Meanwhile {
+    question: &'static str,
+    file: PathBuf,
+    text: Option<&'static str>,
+    folder: String,
+}
+
+impl Ask for Meanwhile {
+    fn yes(&mut self, question: &str) -> bool {
+        if question.starts_with(self.question) {
+            match self.text {
+                Some(text) => fs::write(&self.file, text).unwrap(),
+                None => fs::remove_file(&self.file).unwrap(),
+            }
+        }
+        true
+    }
+
+    fn line(&mut self, _: &str) -> Option<String> {
+        Some(self.folder.clone())
+    }
+}
+
+/// A home with only Cursor in it.
+fn only_cursor() -> Machine {
+    let machine = Machine::empty();
+    fs::create_dir_all(machine.ctx.home.join(".cursor")).unwrap();
+    machine
+}
+
+fn meanwhile(question: &'static str, file: PathBuf, text: Option<&'static str>) -> Meanwhile {
+    Meanwhile {
+        question,
+        file,
+        text,
+        folder: String::new(),
+    }
+}
+
+const ANOTHER_SERVER: &str = r#"{"mcpServers": {"new": {"command": "new"}}}"#;
+
+#[test]
+fn a_client_file_that_changed_while_setup_asked_is_left_as_it_is() {
+    for before in [Some(r#"{"mcpServers": {}}"#), None] {
+        let machine = only_cursor();
+        if let Some(text) = before {
+            fs::write(machine.cursor(), text).unwrap();
+        }
+        let mut ask = meanwhile("Add it?", machine.cursor(), Some(ANOTHER_SERVER));
+        let text = machine.setup(&mut Answers::Ask(&mut ask), None);
+        assert_eq!(
+            fs::read_to_string(machine.cursor()).unwrap(),
+            ANOTHER_SERVER
+        );
+        assert!(text.contains("has changed while"), "{text}");
+        assert!(text.contains("nothing was written"), "{text}");
+        assert!(!text.contains("Added."), "{text}");
+        assert!(!backup_path(&machine.cursor()).exists());
+        assert!(machine.record().is_none());
+        // Asked again, it is about the file as it is now.
+        machine.setup(&mut Answers::All, None);
+        let now = fs::read_to_string(machine.cursor()).unwrap();
+        assert!(
+            now.contains("\"new\"") && now.contains("\"chaos\""),
+            "{now}"
+        );
+    }
+}
+
+#[test]
+fn a_client_file_that_went_while_setup_asked_is_not_made_again() {
+    let machine = only_cursor();
+    fs::write(machine.cursor(), "{}").unwrap();
+    let mut ask = meanwhile("Add it?", machine.cursor(), None);
+    let text = machine.setup(&mut Answers::Ask(&mut ask), None);
+    assert!(text.contains("nothing was written"), "{text}");
+    assert!(!machine.cursor().exists());
+}
+
+#[test]
+fn settings_that_changed_while_setup_asked_are_left_as_they_are() {
+    let theirs = "node = \"/opt/node\"\n";
+    for before in [Some("php = \"/opt/php\"\n"), None] {
+        let machine = Machine::empty();
+        fs::create_dir_all(machine.settings().parent().unwrap()).unwrap();
+        if let Some(text) = before {
+            fs::write(machine.settings(), text).unwrap();
+        }
+        let mut ask = meanwhile("Add it?", machine.settings(), Some(theirs));
+        ask.folder = machine.code().display().to_string();
+        let text = machine.setup(&mut Answers::Ask(&mut ask), None);
+        assert_eq!(fs::read_to_string(machine.settings()).unwrap(), theirs);
+        assert!(text.contains("nothing was written"), "{text}");
+        assert!(!backup_path(&machine.settings()).exists());
+        assert!(machine.record().is_none());
+    }
+}
+
+#[test]
+fn files_that_changed_while_uninstall_asked_are_left_and_stay_in_the_record() {
+    // Setup made each file, so uninstall would delete it.
+    let machine = only_cursor();
+    machine.setup(&mut Answers::All, None);
+    let written = fs::read_to_string(machine.cursor()).unwrap();
+    let changed = written.replacen('{', "{\"theirs\": 1, ", 1);
+    let changed: &'static str = changed.leak();
+    let mut ask = meanwhile("Remove it?", machine.cursor(), Some(changed));
+    let text = machine.uninstall(&mut Answers::Ask(&mut ask));
+    assert!(text.contains("nothing was removed"), "{text}");
+    assert_eq!(fs::read_to_string(machine.cursor()).unwrap(), changed);
+    assert_eq!(machine.record().unwrap().steps.len(), 1);
+
+    let machine = Machine::empty();
+    machine.setup(&mut Answers::All, Some(machine.code()));
+    let written = fs::read_to_string(machine.settings()).unwrap();
+    let changed: &'static str = format!("{written}node = \"/opt/node\"\n").leak();
+    let mut ask = meanwhile("Remove it?", machine.settings(), Some(changed));
+    let text = machine.uninstall(&mut Answers::Ask(&mut ask));
+    assert!(text.contains("nothing was removed"), "{text}");
+    assert_eq!(fs::read_to_string(machine.settings()).unwrap(), changed);
+    assert_eq!(machine.record().unwrap().steps.len(), 1);
+}
