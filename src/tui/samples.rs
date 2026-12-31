@@ -2,6 +2,7 @@
 
 use super::data::{ChangeRow, Detail, Edit, Kind, Known, Listing, Place, Row};
 use super::look::{Depth, Look, Mode};
+use super::paint::Tones;
 use super::state::{Event, State};
 use super::text::shown;
 use crate::reopen::Count;
@@ -175,109 +176,102 @@ fn edit_in(source: &str, line: usize, from: &str, to: &str) -> Edit {
         to: line,
         span: start..start + from.len(),
         replacement: to.into(),
+        tones: Tones::default(),
     }
 }
 
 fn place(
     kind: Kind,
     line: u32,
-    mutator: &'static str,
     function: &'static str,
+    says: &'static str,
     changes: &[(u32, &'static str, &'static str)],
-    words: &[&'static str],
+    // The test that is missing, or why it is ignored.
+    words: &'static str,
 ) -> Place {
+    let is_missed = kind <= Kind::NotReached;
     let changes = changes.iter().map(|(number, from, to)| ChangeRow {
         number: *number,
         original: (*from).into(),
         replacement: (*to).into(),
         tests_run: (kind == Kind::Survived).then_some(4),
         edit: (kind != Kind::Gone).then(|| edit_in(CODE, line as usize, from, to)),
+        test: if is_missed { words.into() } else { "".into() },
     });
     Place {
         kind,
         line,
-        mutator: mutator.into(),
         function: function.into(),
+        says: says.into(),
         changes: changes.collect(),
-        words: words.iter().map(|word| (*word).into()).collect(),
+        words: (!is_missed).then(|| words.into()).into_iter().collect(),
     }
 }
 
 pub fn detail() -> Detail {
     use Kind::{Gone, Ignored, NotReached, Survived};
-    let limit = "No test notices what happens exactly on this limit.";
-    let not_reached = "None of the tests that ran reaches this code.";
+    let uncalled = "no test calls this function";
+    let user = "$user->since() && $user->active()";
     let places = vec![
         place(
             Survived,
             23,
-            "boundary",
             "Discount.discount",
+            "exactly 65 is not tested",
             &[(17, "$age > 65", "$age >= 65")],
-            &[limit],
+            "Call discount() so that $age is exactly 65, and check what it returns.",
         ),
         place(
             Survived,
             24,
-            "arithmetic",
             "Discount.discount",
-            &[
-                (21, "$sum * 0.9", "$sum / 0.9"),
-                (22, "$sum * 0.9", "$sum + 0.9"),
-            ],
-            &["No test notices when this calculation is done differently."],
+            "0.9 can be another number",
+            &[(21, "0.9", "1.9"), (22, "0.9", "0")],
+            "Write a test of discount() that fails when 0.9 is another number.",
         ),
         place(
             Survived,
             38,
-            "logic",
             "Discount.isMember",
-            &[
-                (
-                    30,
-                    "$user->since() && $user->active()",
-                    "$user->since() || $user->active()",
-                ),
-                (31, "$user->since() && $user->active()", "$user->since()"),
-                (32, "$user->since() && $user->active()", "$user->active()"),
-            ],
-            &[
-                "No test notices when both sides are not needed.",
-                "The first side.",
-                "The last side.",
-            ],
+            "&& can be ||",
+            &[(30, user, "$user->since() || $user->active()")],
+            "Write a test of isMember() that fails when && is ||.",
+        ),
+        place(
+            Survived,
+            38,
+            "Discount.isMember",
+            "&& $user->active() can be left out",
+            &[(31, user, "$user->since()")],
+            "Write a test of isMember() that fails when && $user->active() is left out.",
         ),
         place(
             NotReached,
             43,
-            "arithmetic",
             "Discount.refund",
-            &[(40, "$sum - 5", "$sum + 5"), (41, "$sum - 5", "$sum * 5")],
-            &[not_reached],
-        ),
-        place(
-            NotReached,
-            43,
-            "number",
-            "Discount.refund",
-            &[(42, "5", "6")],
-            &[not_reached],
+            uncalled,
+            &[
+                (40, "$sum - 5", "$sum + 5"),
+                (41, "$sum - 5", "$sum * 5"),
+                (42, "5", "6"),
+            ],
+            "Write a test that calls refund(), and check what it does. No test runs it now.",
         ),
         place(
             Ignored,
             33,
-            "number",
             "Discount.steps",
+            "100 can be another number",
             &[(25, "100", "101")],
-            &["The price list is only read by people."],
+            "The price list is only read by people.",
         ),
         place(
             Gone,
             12,
-            "number",
             "Discount.old",
+            "12 can be 13",
             &[(9, "12", "13")],
-            &["This code is gone or written otherwise since the audit."],
+            "This code is gone or written otherwise since the audit.",
         ),
         place_of_note("The folder `var` is not copied, because git ignores it."),
     ];
@@ -288,22 +282,23 @@ pub fn detail() -> Detail {
         ignored: 1,
         ..Count::default()
     };
-    Detail {
+    let mut detail = Detail {
         count,
         score: count.score(),
         places,
-        code: CODE.lines().map(shown).collect(),
         source: CODE.into(),
-        limit: None,
-    }
+        ..Detail::default()
+    };
+    detail.paint(Path::new("a.php"));
+    detail
 }
 
 fn place_of_note(text: &'static str) -> Place {
     Place {
         kind: Kind::Note,
         line: 0,
-        mutator: "".into(),
         function: "".into(),
+        says: "".into(),
         changes: Vec::new(),
         words: vec![text.into()],
     }
@@ -333,9 +328,9 @@ impl Detail {
         let mut lines: Vec<&str> = self.source.lines().collect();
         lines[line - 1] = text;
         self.source = lines.join("\n");
-        self.code = self.source.lines().map(shown).collect();
         let places = self.places.iter_mut();
         let place = { places }.find(|place| place.line as usize == line);
         place.unwrap().changes[0].edit = Some(edit_in(&self.source, line, from, to));
+        self.paint(Path::new("a.php"));
     }
 }

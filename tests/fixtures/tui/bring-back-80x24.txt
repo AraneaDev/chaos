@@ -1,10 +1,10 @@
 
-   乱 chaos  ›  shop  ›  src/Cart/Discount.php            run 4f2a02 · 2h ago
-   ▲ score 79   43 scored   34 caught   6 survived   3 not reached
+   乱 chaos  ›  shop  ›  src/Cart/Discount.php                 audited 2h ago
 
-     IGNORED                                                              1
-       43  number      refund()                                           1
+   ▲ 79  The tests of this file notice 34 of 43 small mistakes
+         34 caught    6 missed    3 in code that no test runs    1 ignored
 
+      WHAT THE TESTS MISS
    ▌
    ▌  BRING BACK MISTAKE #25
    ▌
@@ -15,10 +15,10 @@
    ▌  waits for the next audit.   y  yes     n  no
    ▌
    ▌
-        +         return range(0, 101, 10);
-     34       }
-     35
+      GONE SINCE THE AUDIT                                               1
+      ·   12  12 can be 13
+      NOTES                                                              1
+      The folder `var` is not copied, because git ignores it.
 
-     The price list is only read by people.
 
      y yes, bring it back     n no

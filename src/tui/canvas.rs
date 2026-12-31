@@ -6,7 +6,7 @@ use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Offset, Positions, Rect};
 
 /// How a text looks.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ink(pub Role, pub bool);
 
 pub const TEXT: Ink = Ink(Role::Text, false);
@@ -44,7 +44,7 @@ const WIDEST: u16 = 160;
 const MARGIN: u16 = 3;
 
 /// The page in a terminal of this size: not against its edges when there is room.
-fn page(all: Rect) -> Rect {
+pub fn page(all: Rect) -> Rect {
     let width = (all.width.saturating_sub(2 * MARGIN)).clamp(1, WIDEST);
     let above = u16::from(all.height >= 20);
     let below = u16::from(is_high(all.height));

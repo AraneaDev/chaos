@@ -13,6 +13,7 @@ mod options;
 mod paint;
 #[cfg(test)]
 mod samples;
+mod says;
 mod settings;
 mod state;
 mod term;

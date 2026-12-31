@@ -1,0 +1,24 @@
+
+   乱 chaos  ›  shop  ›  src/Cart/Discount.php                 audited 2h ago
+
+   ▲ 79  The tests of this file notice 34 of 43 small mistakes
+         34 caught    6 missed    3 in code that no test runs    1 ignored
+
+      THE MISTAKE                          line 24, in Discount.discount()
+      20       /** Lower price for older customers. */
+      21       public function discount(int $age, float $sum): float
+      22       {
+      23           if ($age > 65) {
+      24 -             return $sum * 0.9;                        your code
+         +             return $sum * 0;                        the mistake
+      25           }
+      26
+      27           return $sum;
+      28       }
+      29
+      30       /** Steps of ten, for the price list. */
+      31       public function steps(): array
+      Mistake 2 of 2 here. ← → shows the others.
+      With this mistake, 4 tests ran here and still passed.
+
+     tab what to test     i ignore   esc back                      ? all keys

@@ -101,24 +101,6 @@ impl Shown {
         Shown(self.split(cell).1)
     }
 
-    /// How many cells are the same at the start of both.
-    pub fn same_start(&self, other: &Shown) -> u16 {
-        let both = self.0.chars().zip(other.0.chars());
-        let same: usize = both
-            .take_while(|(a, b)| a == b)
-            .map(|(a, _)| cells(a))
-            .sum();
-        u16::try_from(same).unwrap_or(u16::MAX)
-    }
-
-    /// Without what stands before this cell, and with a sign for it.
-    pub fn without_start(&self, cell: u16) -> Shown {
-        match cell {
-            0 => self.clone(),
-            _ => Shown(format!("…{}", self.split(cell).1)),
-        }
-    }
-
     /// The part that fits in `room` cells, and the rest.
     fn split(&self, room: u16) -> (String, String) {
         let mut used = 0;

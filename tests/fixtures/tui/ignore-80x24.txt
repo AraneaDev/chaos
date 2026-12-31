@@ -1,9 +1,9 @@
 
-   乱 chaos  ›  shop  ›  src/Cart/Discount.php            run 4f2a02 · 2h ago
-   ▲ score 79   43 scored   34 caught   6 survived   3 not reached
+   乱 chaos  ›  shop  ›  src/Cart/Discount.php                 audited 2h ago
 
-     SURVIVED                                                             6
-   ▌   23  boundary    discount()                                         1
+   ▲ 79  The tests of this file notice 34 of 43 small mistakes
+         34 caught    6 missed    3 in code that no test runs    1 ignored
+
    ▌
    ▌  IGNORE MISTAKE #17
    ▌
@@ -15,10 +15,10 @@
    ▌
    ▌
    ▌
-        +         if ($age >= 65) {
-     24               return $sum * 0.9;
-     25           }
+      GONE SINCE THE AUDIT                                               1
+      ·   12  12 can be 13
+      NOTES                                                              1
+      The folder `var` is not copied, because git ignores it.
 
-     No test notices what happens exactly on this limit.
 
      enter ignore for this reason     esc cancel

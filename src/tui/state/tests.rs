@@ -146,15 +146,19 @@ fn an_open_file_moves_by_its_panels() {
         (open.place, open.change, open.scrolled)
     };
     press(&mut state, KeyCode::Down);
-    press(&mut state, KeyCode::Tab);
-    press(&mut state, KeyCode::End);
-    assert_eq!(at(&state), (1, 1, 0));
+    press(&mut state, KeyCode::Right);
+    press(&mut state, KeyCode::Right);
+    assert_eq!(at(&state), (1, Some(1), 0));
+    press(&mut state, KeyCode::Left);
+    assert_eq!(at(&state), (1, Some(0), 0));
     press(&mut state, KeyCode::Tab);
     press(&mut state, KeyCode::Down);
-    assert_eq!(at(&state), (1, 1, 1));
+    assert_eq!(at(&state), (1, Some(0), 1));
     press(&mut state, KeyCode::Tab);
     press(&mut state, KeyCode::End);
-    assert_eq!(at(&state), (7, 0, 0));
+    assert_eq!(at(&state), (7, None, 0));
+    press(&mut state, KeyCode::Right);
+    assert!(said(&state).contains("only one"));
     press(&mut state, KeyCode::Esc);
     assert!(state.open.is_none());
     assert_eq!(selected(&state), "src/Cart/Discount.php");
@@ -399,14 +403,14 @@ fn several_changes_go_at_once() {
     let mut state = with_open("src/Cart/Discount.php");
     press(&mut state, KeyCode::Char(' '));
     press(&mut state, KeyCode::Down);
-    press(&mut state, KeyCode::Tab);
-    press(&mut state, KeyCode::Down);
-    // In the list of changes it is one, in the list of places all of the place.
+    press(&mut state, KeyCode::Right);
+    // Who went to one of them means that one, and otherwise it is the whole row.
     press(&mut state, KeyCode::Char(' '));
     press(&mut state, KeyCode::Char('i'));
     assert_eq!(asked(&state), [17, 22]);
     press(&mut state, KeyCode::Esc);
-    press(&mut state, KeyCode::BackTab);
+    press(&mut state, KeyCode::Up);
+    press(&mut state, KeyCode::Down);
     press(&mut state, KeyCode::Char(' '));
     press(&mut state, KeyCode::Char('i'));
     assert_eq!(asked(&state), [17, 21, 22]);
@@ -769,16 +773,27 @@ fn the_first_list_is_by_name_and_the_next_starts_at_the_weakest() {
 }
 
 #[test]
-fn a_small_screen_has_no_panel_of_changes_to_go_to() {
+fn the_panels_of_a_small_screen_take_turns() {
     let mut state = with_open("src/Cart/Discount.php");
-    press(&mut state, KeyCode::Tab);
-    assert_eq!(state.panel(), FilePanel::Changes);
+    let to = |state: &mut State, key| {
+        press(state, key);
+        state.panel()
+    };
+    assert_eq!(to(&mut state, KeyCode::Tab), FilePanel::Code);
+    assert_eq!(to(&mut state, KeyCode::Tab), FilePanel::Places);
     state.size = (80, 24);
+    for panel in [FilePanel::Code, FilePanel::Test, FilePanel::Places] {
+        assert_eq!(to(&mut state, KeyCode::Tab), panel);
+    }
+    assert_eq!(to(&mut state, KeyCode::BackTab), FilePanel::Test);
+    // In a terminal that grows, the test shows always.
+    state.size = (120, 38);
     assert_eq!(state.panel(), FilePanel::Places);
-    press(&mut state, KeyCode::Tab);
-    assert_eq!(state.panel(), FilePanel::Code);
-    press(&mut state, KeyCode::BackTab);
-    assert_eq!(state.panel(), FilePanel::Places);
+    state.size = (80, 24);
+    assert_eq!(to(&mut state, KeyCode::Esc), FilePanel::Places);
+    assert!(state.open.is_some());
+    press(&mut state, KeyCode::Esc);
+    assert!(state.open.is_none());
 }
 
 fn run_of_row(state: &State) -> RunId {

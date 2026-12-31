@@ -90,8 +90,9 @@ pub struct FilesView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilePanel {
     Places,
-    Changes,
     Code,
+    /// Only in a small terminal, where the panels take turns.
+    Test,
 }
 
 /// An open file, and where the reader is in it.
@@ -99,8 +100,8 @@ pub enum FilePanel {
 pub struct FileView {
     pub file: PathBuf,
     pub place: usize,
-    /// In the changes of that place.
-    pub change: usize,
+    /// In the changes of that place, when the keys are about one of them and not about all.
+    pub change: Option<usize>,
     pub panel: FilePanel,
     /// How many lines the code is moved from where the place is.
     pub scrolled: isize,
@@ -118,7 +119,7 @@ pub struct FileView {
 struct Goal {
     kind: Kind,
     line: u32,
-    mutator: Shown,
+    says: Shown,
     function: Shown,
     original: Shown,
     replacement: Shown,
@@ -129,7 +130,7 @@ impl Goal {
         Goal {
             kind: place.kind,
             line: place.line,
-            mutator: place.mutator.clone(),
+            says: place.says.clone(),
             function: place.function.clone(),
             original: change.original.clone(),
             replacement: change.replacement.clone(),
@@ -145,12 +146,12 @@ impl Goal {
         });
         let same = changes.filter(|(_, _, goal)| {
             (
-                &goal.mutator,
+                &goal.says,
                 &goal.function,
                 &goal.original,
                 &goal.replacement,
             ) == (
-                &self.mutator,
+                &self.says,
                 &self.function,
                 &self.original,
                 &self.replacement,
@@ -166,7 +167,7 @@ impl FileView {
         FileView {
             file,
             place: 0,
-            change: 0,
+            change: None,
             panel: FilePanel::Places,
             scrolled: 0,
             picked: BTreeSet::new(),
@@ -747,7 +748,8 @@ impl State {
     /// The runs that the list shows are about to change.
     fn before_new_runs(&mut self) {
         let goal = self.place().and_then(|place| {
-            let change = place.changes.get(self.open.as_ref()?.change)?;
+            let at = self.open.as_ref()?.change.unwrap_or(0);
+            let change = place.changes.get(at)?;
             Some(Goal::of(place, change))
         });
         let run = self.open_run();
@@ -796,7 +798,9 @@ impl State {
         if let (true, Some(open), Ok(detail)) = (is_open, &mut self.open, &detail)
             && let Some(goal) = open.goal.take()
         {
-            (open.place, open.change) = goal.find(&detail.places).unwrap_or_default();
+            let (place, change) = goal.find(&detail.places).unwrap_or_default();
+            open.place = place;
+            open.change = (change > 0).then_some(change);
             open.scrolled = 0;
         }
         // The code of each is kept, so not of all runs that were ever looked at.
@@ -1170,7 +1174,7 @@ impl State {
             .filter(|(_, p)| is_wanted(p.kind))
         {
             for (index, change) in place.changes.iter().enumerate() {
-                let is_one = index == open.change || self.panel() != FilePanel::Changes;
+                let is_one = open.change.is_none_or(|change| change == index);
                 let is_here = at == open.place && is_one;
                 let is_chosen = match open.picked.is_empty() {
                     true => is_here,
@@ -1202,26 +1206,21 @@ impl State {
         self.open.is_none() && !self.shows_job && !has_other
     }
 
-    /// The part of an open file that the keys are for. A small terminal has no list of changes.
+    /// The part of an open file that the keys are for. In a large terminal the test always shows.
     pub fn panel(&self) -> FilePanel {
-        let panel = self
-            .open
-            .as_ref()
-            .map_or(FilePanel::Places, |open| open.panel);
-        match panel == FilePanel::Changes && !super::view::has_changes_list(self.size) {
+        let panel = (self.open.as_ref()).map_or(FilePanel::Places, |open| open.panel);
+        match panel == FilePanel::Test && super::view::has_room(self.size) {
             true => FilePanel::Places,
             false => panel,
         }
     }
 
     fn pick(&mut self) {
-        let panel = self.panel();
         let run = self.open_run();
         let numbers: Vec<u32> = match (self.place(), &self.open) {
             (Some(place), Some(open)) if place.kind <= Kind::Ignored => {
                 let changes = place.changes.iter().enumerate();
-                let here =
-                    changes.filter(|(at, _)| panel != FilePanel::Changes || *at == open.change);
+                let here = changes.filter(|(at, _)| open.change.is_none_or(|change| change == *at));
                 here.map(|(_, change)| change.number).collect()
             }
             _ => return self.say("This cannot be chosen: there is no mistake here."),
@@ -1307,8 +1306,11 @@ impl State {
         let open = self.open.as_ref()?;
         let places = &self.open_detail()?.places;
         let goes = |change: &ChangeRow| asking.changes.iter().any(|c| c.number == change.number);
-        let kind = places.get(open.place)?.kind;
-        let stays = |place: &&Place| place.kind == kind && !place.changes.iter().all(goes);
+        let is_missed = |place: &Place| place.kind <= Kind::NotReached;
+        let here = places.get(open.place)?;
+        let is_like =
+            |place: &Place| place.kind == here.kind || is_missed(place) && is_missed(here);
+        let stays = |place: &&Place| is_like(place) && !place.changes.iter().all(goes);
         let after = places[open.place..].iter().find(stays);
         let before = || places[..open.place].iter().rev().find(stays);
         let other = || {
@@ -1388,7 +1390,7 @@ impl State {
         let places = self.open_detail().map_or(0, |detail| detail.places.len());
         let changes = self.place().map_or(0, |place| place.changes.len());
         let panel = self.panel();
-        let has_changes_list = super::view::has_changes_list(self.size);
+        let has_room = super::view::has_room(self.size);
         let Some(open) = &mut self.open else {
             return;
         };
@@ -1398,24 +1400,29 @@ impl State {
             match panel {
                 FilePanel::Places => {
                     open.place = stepped(open.place, by, places);
-                    open.change = 0;
+                    open.change = None;
                     open.scrolled = 0;
                 }
-                FilePanel::Changes => {
-                    open.change = stepped(open.change, by, changes);
-                    open.scrolled = 0;
-                }
-                FilePanel::Code => {
+                FilePanel::Code | FilePanel::Test => {
                     open.scrolled = open.scrolled.saturating_add(by).clamp(-FAR, FAR)
                 }
             }
             return;
         }
         match key.code {
+            KeyCode::Left | KeyCode::Right if changes > 1 => {
+                let by = if key.code == KeyCode::Left { -1 } else { 1 };
+                open.goal = None;
+                open.change = Some(stepped(open.change.unwrap_or(0), by, changes));
+                open.scrolled = 0;
+            }
+            KeyCode::Left | KeyCode::Right => self.say("There is only one mistake here."),
             KeyCode::Esc if !open.picked.is_empty() => {
                 open.picked.clear();
                 self.say("No mistake is chosen.");
             }
+            KeyCode::Esc if open.change.is_some() => open.change = None,
+            KeyCode::Esc if panel != FilePanel::Places => open.panel = FilePanel::Places,
             KeyCode::Esc => self.open = None,
             KeyCode::Char(' ') => self.pick(),
             KeyCode::Char('i') => match self.chosen(|kind| kind <= Kind::NotReached) {
@@ -1426,20 +1433,16 @@ impl State {
                 Some(asking) => self.dialog = Some(Dialog::BringBack(asking)),
                 None => self.say("This is not ignored, so there is nothing to bring back."),
             },
-            KeyCode::Tab | KeyCode::Enter => {
-                open.panel = match panel {
-                    FilePanel::Places if !has_changes_list => FilePanel::Code,
-                    FilePanel::Places => FilePanel::Changes,
-                    FilePanel::Changes => FilePanel::Code,
-                    FilePanel::Code => FilePanel::Places,
-                };
-            }
-            KeyCode::BackTab => {
-                open.panel = match panel {
-                    FilePanel::Code if !has_changes_list => FilePanel::Places,
-                    FilePanel::Places => FilePanel::Code,
-                    FilePanel::Changes => FilePanel::Places,
-                    FilePanel::Code => FilePanel::Changes,
+            KeyCode::Tab | KeyCode::Enter | KeyCode::BackTab => {
+                let is_back = key.code == KeyCode::BackTab;
+                open.scrolled = 0;
+                open.panel = match (panel, is_back) {
+                    (FilePanel::Places, false) | (FilePanel::Test, true) => FilePanel::Code,
+                    (FilePanel::Places, true) | (FilePanel::Code, false) if !has_room => {
+                        FilePanel::Test
+                    }
+                    (FilePanel::Places, true) => FilePanel::Code,
+                    _ => FilePanel::Places,
                 };
             }
             _ => self.say_nothing_here(key),

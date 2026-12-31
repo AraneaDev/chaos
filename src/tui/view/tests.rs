@@ -2,6 +2,7 @@ use super::super::connect::Setup;
 use super::super::data::{Detail, Kind, Listing};
 use super::super::job::{Ended, News, Worst};
 use super::super::look::{Depth, Look, Mode};
+use super::super::paint::Tones;
 use super::super::samples::{
     LOOK, detail, listing, press, state, with_files, with_open, with_settings,
 };
@@ -94,12 +95,18 @@ fn a_file_shows_its_places_and_the_code() {
     for size in SIZES {
         same_as_saved("file", &state, size);
     }
-    for _ in 0..2 {
-        press(&mut state, KeyCode::Down);
-    }
-    press(&mut state, KeyCode::Tab);
     press(&mut state, KeyCode::Down);
-    same_as_saved("changes", &state, SIZES[0]);
+    press(&mut state, KeyCode::Right);
+    same_as_saved("file-second", &state, SIZES[0]);
+    press(&mut state, KeyCode::Tab);
+    same_as_saved("file-code", &state, SIZES[1]);
+    press(&mut state, KeyCode::Tab);
+    same_as_saved("file-test", &state, SIZES[1]);
+    let mut ignored = with_open("src/Cart/Discount.php");
+    for _ in 0..5 {
+        press(&mut ignored, KeyCode::Down);
+    }
+    same_as_saved("file-ignored", &ignored, SIZES[0]);
 }
 
 #[test]
@@ -148,6 +155,17 @@ fn states() -> Vec<State> {
             press(&mut state, KeyCode::Down);
         }
         all.push(state);
+        // The other panels, that a small terminal shows one at a time.
+        for tabs in 1..=2 {
+            let mut state = with_open("src/Cart/Discount.php");
+            for _ in 0..place {
+                press(&mut state, KeyCode::Down);
+            }
+            for _ in 0..tabs {
+                press(&mut state, KeyCode::Tab);
+            }
+            all.push(state);
+        }
     }
     for name in ["src/index.php", "src/Mail/Send.php"] {
         all.push(with_open(name));
@@ -205,13 +223,15 @@ fn states() -> Vec<State> {
     for place in &mut strange.places {
         place.function = shown(&long);
         place.words = vec![shown(&long), shown("word ".repeat(300))];
+        place.says = shown(&long);
         for change in &mut place.changes {
             change.number = 1_234_567;
             change.original = shown(&long);
+            change.test = shown("word ".repeat(300) + &long);
             change.replacement = shown(&long);
         }
     }
-    strange.code = vec![shown(&long); 12_000];
+    strange.code = vec![Tones::default().lines(&long).remove(0); 12_000];
     odd.update(Event::Opened(run, Ok(strange)));
     all.push(odd);
     all
@@ -626,7 +646,7 @@ fn every_chosen_change_can_be_seen_before_it_is_ignored() {
         seen += &rows(&drawn(&state, (80, 24))).join("\n");
         press(&mut state, KeyCode::Down);
     }
-    for number in [17, 21, 22, 30, 31, 32, 40, 41, 42] {
+    for number in [17, 21, 22, 30, 31, 40, 41, 42] {
         assert!(seen.contains(&format!("#{number}  ")), "{number}: {seen}");
     }
 }
@@ -657,7 +677,11 @@ fn a_change_far_on_a_long_line_is_on_the_screen() {
     let mut detail = detail();
     detail.set_line(23, &line, "a > b", "a >= b");
     state.update(Event::Opened(run, Ok(detail)));
-    for size in SIZES {
+    // In a small terminal the code is a step further.
+    for size in [SIZES[0], SIZES[2], SIZES[1]] {
+        if size == SIZES[1] {
+            press(&mut state, KeyCode::Enter);
+        }
         let text = rows(&drawn(&state, size));
         let has = |what: &str| text.iter().any(|row| row.contains(what));
         assert!(has("a > b, 'x')") && has("a >= b, 'x')"), "{text:#?}");

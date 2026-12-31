@@ -1,0 +1,24 @@
+
+   乱 chaos  ›  shop  ›  src/Cart/Discount.php                 audited 2h ago
+
+   ▲ 79  The tests of this file notice 34 of 43 small mistakes
+         34 caught    6 missed    3 in code that no test runs    1 ignored
+
+      WHAT THE TESTS MISS
+      Discount.discount()                                                3
+      ×   23  exactly 65 is not tested
+   ▌  ×   24  0.9 can be another number
+      Discount.isMember()                                                2
+      ×   38  && can be ||
+      ×   38  && $user->active() can be left out
+      Discount.refund()                                                  3
+      ○   43  no test calls this function
+      IGNORED                                                            1
+      ·   33  100 can be another number
+      GONE SINCE THE AUDIT                                               1
+      ·   12  12 can be 13
+      NOTES                                                              1
+      The folder `var` is not copied, because git ignores it.
+
+
+     enter see the mistake     v verify with a new test            ? all keys

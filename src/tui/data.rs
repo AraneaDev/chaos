@@ -1,19 +1,21 @@
 //! What the screens show, read from the project and the saved runs. This runs beside the screen,
 //! and everything that comes from outside becomes `Shown` here.
 
+use super::paint::{Line, Tones, paint};
+use super::says;
 use super::text::{Shown, many, shown};
 use crate::audit::has_changes;
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::fingerprint::{of_bytes, of_text};
 use crate::ignored::{Ignored, load_ignored};
-use crate::mutant::Mutant;
+use crate::mutant::{self as code, Mutant};
 use crate::project::Language;
 use crate::python::instrument::decode_source;
 use crate::reopen::{Count, Reopened, reopen};
-use crate::report::{covered_line, name};
+use crate::report::{covered_line, language_of, rank};
 use crate::runs::{self, Head, RunId, SavedRun, VERSION};
 use crate::triage::{FilesBelow, files_in};
-use crate::verify::not_reached_hint;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -389,7 +391,7 @@ pub fn weakest_first(rows: &mut [Row]) {
             row.is_bare,
             row.score().is_none(),
             row.score(),
-            std::cmp::Reverse(missed),
+            Reverse(missed),
             row.name.as_str().to_string(),
         )
     });
@@ -405,11 +407,13 @@ fn edited_at(file: &Path) -> Option<u64> {
 pub struct Detail {
     pub count: Count,
     pub score: Option<u8>,
-    /// Worst first within each kind, and the kinds in the order of `Kind`.
+    /// What was missed comes first, by function: see `by_function`. The others follow in the
+    /// order of `Kind`.
     pub places: Vec<Place>,
     /// The code of now, and its lines as they are drawn.
     pub source: String,
-    pub code: Vec<Shown>,
+    pub tones: Tones,
+    pub code: Vec<Line>,
     /// Which lines the run is about, when it is not the whole file.
     pub limit: Option<Shown>,
 }
@@ -425,16 +429,18 @@ pub enum Kind {
     Note,
 }
 
-/// One place in the code with every change there that came out the same, or a note of the run.
+/// What is wrong on one line without a test that notices it, with every change that does it, or a
+/// note of the run.
 #[derive(Debug, Clone)]
 pub struct Place {
     pub kind: Kind,
     /// 0 for a note.
     pub line: u32,
-    pub mutator: Shown,
     pub function: Shown,
+    /// What the changes do, in plain words.
+    pub says: Shown,
     pub changes: Vec<ChangeRow>,
-    /// What the tests miss, why it is ignored, or the note.
+    /// Why it is ignored or has no result, or the note.
     pub words: Vec<Shown>,
 }
 
@@ -446,6 +452,8 @@ pub struct ChangeRow {
     /// How many tests ran with it.
     pub tests_run: Option<usize>,
     pub edit: Option<Edit>,
+    /// The test that is missing.
+    pub test: Shown,
 }
 
 /// What a change does to the lines of the file.
@@ -456,21 +464,29 @@ pub struct Edit {
     pub to: usize,
     pub span: Range<usize>,
     pub replacement: String,
+    pub tones: Tones,
+}
+
+impl Detail {
+    /// Gives the code and every change in it their colours.
+    pub fn paint(&mut self, file: &Path) {
+        let changes = self.places.iter_mut().flat_map(|place| &mut place.changes);
+        let mut edits: Vec<_> = changes.filter_map(|change| change.edit.as_mut()).collect();
+        let pieces: Vec<&str> = edits.iter().map(|edit| edit.replacement.as_str()).collect();
+        let (tones, of_pieces) = paint(file, &self.source, &pieces);
+        for (edit, of_piece) in edits.iter_mut().zip(of_pieces) {
+            edit.tones = of_piece;
+        }
+        self.code = tones.lines(&self.source);
+        self.tones = tones;
+    }
 }
 
 impl Edit {
     /// The lines as they are with the change. Made when they are drawn: kept for each change
     /// they would take the square of a long line.
-    pub fn after(&self, source: &str) -> Vec<Shown> {
-        let Range { start, end } = self.span;
-        let line_start = source[..start].rfind('\n').map_or(0, |at| at + 1);
-        let line_end = source[end..].find('\n').map_or(source.len(), |at| end + at);
-        let parts = [
-            &source[line_start..start],
-            &self.replacement,
-            &source[end..line_end],
-        ];
-        parts.concat().lines().map(shown).collect()
+    pub fn after(&self, source: &str, tones: &Tones) -> Vec<Line> {
+        tones.lines_with(source, &self.span, &self.replacement, &self.tones)
     }
 }
 
@@ -482,7 +498,8 @@ pub fn read_detail(id: &RunId, user: &UserSettings) -> Result<Detail, Shown> {
 
 pub fn detail_of(again: &Reopened) -> Detail {
     let report = &again.report;
-    let change = |number: u32, original: &str, replacement: &str| {
+    let language = language_of(&report.file);
+    let row = |number: u32, original: &str, replacement: &str| {
         let mutant = again.mutants.get(&number);
         ChangeRow {
             number,
@@ -490,74 +507,54 @@ pub fn detail_of(again: &Reopened) -> Detail {
             replacement: one_line(replacement),
             tests_run: again.tests_run.get(&number).copied(),
             edit: mutant.map(|mutant| edit_of(&again.source, mutant)),
+            test: Shown::default(),
         }
     };
-    let mut places: Vec<Place> = Vec::new();
-    for s in &report.survivors {
-        let changes = s.numbers.iter().zip(&s.replacements);
-        places.push(Place {
-            kind: Kind::Survived,
-            line: s.line,
-            mutator: name(s.mutator).into(),
-            function: shown(&s.function),
-            changes: changes.map(|(n, to)| change(*n, &s.original, to)).collect(),
-            words: s.hints.iter().map(shown).collect(),
-        });
-    }
-    // One entry per place, as the survivors have it.
-    let mut add = |kind, line, mutator, function: &str, row: ChangeRow, words: Shown| {
-        let mutator: Shown = name(mutator).into();
-        let function = shown(function);
+    let mut places = by_function(again, language);
+    let mut add = |place: Place| {
         let same = places.last_mut().filter(|p| {
-            (p.kind, p.line, &p.mutator, &p.function) == (kind, line, &mutator, &function)
-                && p.changes[0].original == row.original
-                && p.words[0] == words
+            let what = |p: &Place| (p.kind, p.line, p.function.clone(), p.words.clone());
+            p.says == place.says && what(p) == what(&place)
         });
         match same {
-            Some(place) => place.changes.push(row),
-            None => places.push(Place {
-                kind,
-                line,
-                mutator,
-                function,
-                changes: vec![row],
-                words: vec![words],
-            }),
+            Some(same) => same.changes.extend(place.changes),
+            None => places.push(place),
         }
     };
-    for u in &report.not_reached_mutants {
-        let hint = again.mutants.get(&u.number).map_or("", not_reached_hint);
-        let row = change(u.number, &u.original, &u.replacement);
-        add(
-            Kind::NotReached,
-            u.line,
-            u.mutator,
-            &u.function,
-            row,
-            hint.into(),
-        );
-    }
     for i in &report.ignored_mutants {
-        let row = change(i.number, &i.original, &i.replacement);
-        add(
-            Kind::Ignored,
-            i.line,
-            i.mutator,
-            &i.function,
-            row,
-            shown(&i.reason),
-        );
+        let mutant = again.mutants.get(&i.number);
+        let change = row(i.number, &i.original, &i.replacement);
+        let says = mutant.map(|mutant| shown(says::mistake(mutant, language)));
+        add(Place {
+            kind: Kind::Ignored,
+            line: i.line,
+            function: shown(&i.function),
+            says: says.unwrap_or_else(|| plainly(&change)),
+            changes: vec![change],
+            words: vec![shown(&i.reason)],
+        });
     }
     for u in &again.unknown {
-        let row = change(u.change.number, &u.change.original, &u.change.replacement);
-        let words = one_line(&format!("{}.", u.reason));
-        let (line, mutator) = (u.change.line, u.change.mutator);
-        add(Kind::Unknown, line, mutator, &u.change.function, row, words);
+        let change = row(u.change.number, &u.change.original, &u.change.replacement);
+        add(Place {
+            kind: Kind::Unknown,
+            line: u.change.line,
+            function: shown(&u.change.function),
+            says: plainly(&change),
+            changes: vec![change],
+            words: vec![one_line(&format!("{}.", u.reason))],
+        });
     }
     for g in &again.gone {
-        let row = change(g.number, &g.original, &g.replacement);
-        let words = "This code is gone or written otherwise since the audit.".into();
-        add(Kind::Gone, g.line, g.mutator, &g.function, row, words);
+        let change = row(g.number, &g.original, &g.replacement);
+        add(Place {
+            kind: Kind::Gone,
+            line: g.line,
+            function: shown(&g.function),
+            says: plainly(&change),
+            changes: vec![change],
+            words: vec!["This code is gone or written otherwise since the audit.".into()],
+        });
     }
     let not_scored = report.not_scored.reasons.iter();
     let not_scored =
@@ -570,8 +567,8 @@ pub fn detail_of(again: &Reopened) -> Detail {
         places.push(Place {
             kind: Kind::Note,
             line: 0,
-            mutator: Shown::default(),
             function: Shown::default(),
+            says: Shown::default(),
             changes: Vec::new(),
             words: vec![one_line(&note)],
         });
@@ -589,7 +586,7 @@ pub fn detail_of(again: &Reopened) -> Detail {
             false => format!("only lines {}", lines.join(", ")),
         })
     });
-    Detail {
+    let mut detail = Detail {
         count: Count {
             caught: report.killed,
             timed_out: report.timed_out,
@@ -600,10 +597,130 @@ pub fn detail_of(again: &Reopened) -> Detail {
         },
         score: report.score,
         places,
-        code: again.source.lines().map(shown).collect(),
         source: again.source.clone(),
         limit,
+        ..Detail::default()
+    };
+    detail.paint(Path::new(&report.file));
+    detail
+}
+
+/// For a change that is not made any more: only its code is known.
+fn plainly(change: &ChangeRow) -> Shown {
+    let text = |code: &Shown| code.cut(30).as_str().to_string();
+    shown(match change.replacement.is_empty() {
+        true => format!("{} can be left out", text(&change.original)),
+        false => format!(
+            "{} can be {}",
+            text(&change.original),
+            text(&change.replacement)
+        ),
+    })
+}
+
+/// What was missed: a function with tests before the top of the file, and those last that no test
+/// gets to. The one with the most comes first, and in it the line with the worst.
+fn by_function(again: &Reopened, language: Language) -> Vec<Place> {
+    let report = &again.report;
+    let missed: HashSet<u32> = (report.survivors.iter())
+        .flat_map(|survivor| survivor.numbers.iter().copied())
+        .collect();
+    let not_run: HashSet<u32> = report
+        .not_reached_mutants
+        .iter()
+        .map(|u| u.number)
+        .collect();
+    let ignored: HashSet<u32> = report.ignored_mutants.iter().map(|i| i.number).collect();
+    let mut functions: HashMap<&str, Vec<&Mutant>> = HashMap::new();
+    // The ones with a test that noticed something in them.
+    let mut has_tests: HashSet<&str> = HashSet::new();
+    for (number, mutant) in &again.mutants {
+        if missed.contains(number) || not_run.contains(number) {
+            functions.entry(&mutant.function).or_default().push(mutant);
+        }
+        if !not_run.contains(number) && !ignored.contains(number) {
+            has_tests.insert(&mutant.function);
+        }
     }
+    let mut functions: Vec<(&str, Vec<&Mutant>)> = functions.into_iter().collect();
+    functions.sort_by_cached_key(|(name, mutants)| {
+        let count = mutants.iter().filter(|m| missed.contains(&m.id)).count();
+        let part = match has_tests.contains(name) {
+            true => usize::from(says::called(name).is_none()),
+            false => 2,
+        };
+        let first = mutants.iter().map(|m| m.line).min();
+        (
+            part,
+            Reverse((count, mutants.len())),
+            first,
+            name.to_string(),
+        )
+    });
+    let places = functions.into_iter().flat_map(|(name, mut mutants)| {
+        let is_missed = |mutant: &Mutant| missed.contains(&mutant.id);
+        let mut worst: HashMap<u32, usize> = HashMap::new();
+        for mutant in mutants.iter().filter(|m| is_missed(m)) {
+            let rank = rank(mutant.mutator);
+            let worst = worst.entry(mutant.line).or_insert(rank);
+            *worst = rank.min(*worst);
+        }
+        mutants.sort_by_key(|m| {
+            let of_line = is_missed(m).then(|| (worst[&m.line], m.line, rank(m.mutator)));
+            (!is_missed(m), of_line, m.line, m.column, m.id)
+        });
+        let is_whole = !has_tests.contains(name);
+        // Only a body that no test runs says that nothing calls it.
+        let is_uncalled = is_whole
+            && (mutants.iter()).any(|m| matches!(m.place, code::Place::FunctionBody { .. }));
+        let mut places: Vec<Place> = Vec::new();
+        for mutant in mutants {
+            let around = says::Around {
+                source: &again.source,
+                language,
+            };
+            let (kind, says, test) = match is_missed(mutant) {
+                true => (
+                    Kind::Survived,
+                    shown(says::mistake(mutant, language)),
+                    says::test(mutant, around),
+                ),
+                false => {
+                    let says = match is_uncalled {
+                        true => "no test calls this function",
+                        false => "no test gets here",
+                    };
+                    let test = says::first_test(name, mutant.line, is_uncalled);
+                    (Kind::NotReached, says.into(), test)
+                }
+            };
+            let change = ChangeRow {
+                number: mutant.id,
+                original: one_line(&mutant.original),
+                replacement: one_line(&mutant.replacement),
+                tests_run: again.tests_run.get(&mutant.id).copied(),
+                edit: Some(edit_of(&again.source, mutant)),
+                test: shown(test),
+            };
+            let same = places.iter_mut().find(|place| {
+                let is_near = place.line == mutant.line || is_whole;
+                place.kind == kind && is_near && place.says == says
+            });
+            match same {
+                Some(place) => place.changes.push(change),
+                None => places.push(Place {
+                    kind,
+                    line: mutant.line,
+                    function: shown(name),
+                    says,
+                    changes: vec![change],
+                    words: Vec::new(),
+                }),
+            }
+        }
+        places
+    });
+    places.collect()
 }
 
 /// Text that can have line ends, on one line.
@@ -619,6 +736,7 @@ fn edit_of(source: &str, mutant: &Mutant) -> Edit {
         to: first + source[start..end].matches('\n').count(),
         span: start..end,
         replacement: mutant.replacement.clone(),
+        tones: Tones::default(),
     }
 }
 
@@ -739,9 +857,19 @@ mod tests {
         };
         let edit = edit_of(source, &mutant("a >\n    2", "a >= 2"));
         assert_eq!((edit.from, edit.to), (2, 3));
-        assert_eq!(edit.after(source), ["if (a >= 2):".into()]);
+        assert_eq!(
+            edit.after(source, &Tones::default())[0].text(),
+            "if (a >= 2):"
+        );
         let edit = edit_of(source, &mutant("1", "2\n+ 3"));
-        assert_eq!((edit.from, edit.to, edit.after(source).len()), (1, 1, 2));
+        assert_eq!(
+            (
+                edit.from,
+                edit.to,
+                edit.after(source, &Tones::default()).len()
+            ),
+            (1, 1, 2)
+        );
     }
 
     #[test]

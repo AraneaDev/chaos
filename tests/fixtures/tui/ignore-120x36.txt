@@ -1,35 +1,35 @@
 
-   乱 chaos  ›  shop  ›  src/Cart/Discount.php                                                    run 4f2a02 · 2h ago
+   乱 chaos  ›  shop  ›  src/Cart/Discount.php                                                         audited 2h ago
 
-   ▲ score 79  ━━━━━━━━━━━━━━━━━━━━   43 scored   34 caught   6 survived   3 not reached   1 ignored
+   ▀▀█ █▀█   The tests of this file notice 34 of 43 small mistakes
+     █ ▀▀█   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+     ▀ ▀▀▀   34 caught    6 missed by the tests    3 in code that no test runs    1 ignored
 
 
-     SURVIVED                       6     CODE                             line 23 · boundary · Discount.discount()
 
-   ▌   23  boundary    discount()   1     19
-       24  arithmetic  discount()   2     20       /** Lower price for older customers. */
-       38  logic       isMember()   3     21       public function discount(int $age, float $sum): float
-                                          22       {
-     NOT REACHED BY A ▌
-                      ▌  IGNORE MISTAKE #17
-       43  arithmetic ▌
-       43  number     ▌  #17  $age > 65  ->  $age >= 65
-                      ▌  Why does no test need to notice this?
-     IGNORED          ▌  Nobody is exactly 65▌
+      WHAT THE TESTS MISS                              THE MISTAKE                 line 23, in Discount.discount()
+
+      Discount.discount()                     3        21       public function discount(int $age, float $sum): f…
+   ▌  ×   23  exactly ▌
+      ×   24  0.9 can ▌  IGNORE MISTAKE #17                                                              your code
+                      ▌                                                                                the mistake
+      Discount.isMemb ▌  #17  $age > 65  ->  $age >= 65
+      ×   38  && can  ▌  Why does no test need to notice this?
+      ×   38  && $use ▌  Nobody is exactly 65▌
                       ▌
-       33  number     ▌  This goes into .chaos/ignored.json of the project.
+      Discount.refund ▌  This goes into .chaos/ignored.json of the project.                        l passed.
+      ○   43  no test ▌
                       ▌
-     GONE SINCE THE A ▌
-                      ▌
-       12  number      old()        1   ▌
-                                        ▌ WHAT THE TESTS MISS                    CHANGES HERE                     1
-     NOTES                          1   ▌
-                                        ▌ No test notices what happens           #17  $age > 65  ->  $age >= 65
-     The folder `var` is not copied,…   ▌ exactly on this limit.
-                                        ▌
-                                        ▌ Add a test, then press v to            4 tests ran with this change, and
-                                        ▌ verify.                                all passed.
-                                        ▌
+      IGNORED         ▌
+      ·   33  100 can be another number             ▌  WRITE THIS TEST
+                                                    ▌
+      GONE SINCE THE AUDIT                    1     ▌  1  Call discount() so that $age is exactly 65, and check
+      ·   12  12 can be 13                          ▌     what it returns.
+                                                    ▌
+      NOTES                                   1     ▌  2  Press v here. Only the 9 mistakes that got through are
+      The folder `var` is not copied, because …     ▌     tried again.
+                                                    ▌
+                                                    ▌
 
 
      enter ignore for this reason     esc cancel

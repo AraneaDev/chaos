@@ -39,9 +39,9 @@ pub fn draw(state: &State, frame: &mut Frame) {
     screen(state, &mut Canvas::with_edges(buffer, state.look));
 }
 
-/// Whether an open file has its changes in a panel of their own.
-pub fn has_changes_list((width, height): (u16, u16)) -> bool {
-    width >= 100 && height >= 28
+/// Whether the panels of a file stand next to one another in a terminal of this size.
+pub fn has_room((width, height): (u16, u16)) -> bool {
+    is_big(super::canvas::page(Rect::new(0, 0, width, height)))
 }
 
 /// Whether there is room for more than one panel, on a page of this size.

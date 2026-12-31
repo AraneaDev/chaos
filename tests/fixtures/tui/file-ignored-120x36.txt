@@ -1,0 +1,36 @@
+
+   乱 chaos  ›  shop  ›  src/Cart/Discount.php                                                         audited 2h ago
+
+   ▀▀█ █▀█   The tests of this file notice 34 of 43 small mistakes
+     █ ▀▀█   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+     ▀ ▀▀▀   34 caught    6 missed by the tests    3 in code that no test runs    1 ignored
+
+
+
+      WHAT THE TESTS MISS                              THE MISTAKE                    line 33, in Discount.steps()
+
+      Discount.discount()                     3        31       public function steps(): array
+      ×   23  exactly 65 is not tested                 32       {
+      ×   24  0.9 can be another number                33 -         return range(0, 100, 10);            your code
+                                                          +         return range(0, 101, 10);          the mistake
+      Discount.isMember()                     2        34       }
+      ×   38  && can be ||                             35
+      ×   38  && $user->active() can be left o…        36       public function isMember(User $user): bool
+                                                       37       {
+      Discount.refund()                       3
+      ○   43  no test calls this function
+
+      IGNORED                                 1     ▌
+   ▌  ·   33  100 can be another number             ▌  WHY IT IS IGNORED
+                                                    ▌
+      GONE SINCE THE AUDIT                    1     ▌  The price list is only read by people.
+      ·   12  12 can be 13                          ▌
+                                                    ▌  Press u to bring it back.
+      NOTES                                   1     ▌
+      The folder `var` is not copied, because …     ▌
+                                                    ▌
+                                                    ▌
+
+
+     u bring it back     a audit again   esc back                                                          ? all keys
+
