@@ -43,6 +43,7 @@ fn run(id: &str, results: Vec<SavedResult>) -> SavedRun {
     SavedRun {
         version: VERSION,
         source: None,
+        covered: 0,
         id: id.parse().unwrap(),
         saved_at: 0,
         root: "/p".into(),

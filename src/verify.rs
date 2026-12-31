@@ -563,6 +563,7 @@ mod tests {
         let run = SavedRun {
             version: runs::VERSION,
             source: None,
+            covered: 0,
             id: "7f3a2c".parse().unwrap(),
             saved_at: 0,
             root: "/p".into(),

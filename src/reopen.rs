@@ -169,6 +169,7 @@ pub fn reopen(run: &SavedRun, user: &UserSettings) -> Result<Reopened, AuditErro
         mutants: &mutants,
         skipped: &found.skipped,
         left_out: &[],
+        covered: run.covered,
         ignored: now_ignored,
         results: Some(&results),
     });
@@ -359,6 +360,7 @@ pub(crate) mod tests {
             workers_allowed: None,
             mutants: &found.mutants,
             skipped: &found.skipped,
+            covered: 2,
             left_out: &[],
             ignored: Vec::new(),
             results: Some(&results),
@@ -380,6 +382,7 @@ pub(crate) mod tests {
         let run = SavedRun {
             version: VERSION,
             source: None,
+            covered: report.covered,
             id: "7f3a2c".parse().unwrap(),
             saved_at: 1,
             mutants: mutants.collect(),

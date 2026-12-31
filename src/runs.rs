@@ -35,6 +35,10 @@ const MOST_BYTES: u64 = MOST_MEGABYTES * 1_000_000;
 const ABANDONED: Duration = Duration::from_secs(60 * 60);
 const UNFINISHED: &str = ".new-";
 
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
 /// 6 to 12 hex digits. It is part of a path, so nothing else can be one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
@@ -87,6 +91,9 @@ pub struct SavedRun {
     /// The hash of the audited code. Not there in a run of before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// How many changes were not tested because another one covers them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub covered: usize,
     /// The audit stopped before every result was in.
     pub partial: bool,
     /// A test file that could load the file was not run to its end, or a test was left out as
@@ -568,6 +575,7 @@ mod tests {
         SavedRun {
             version: VERSION,
             source: None,
+            covered: 0,
             id: id(name),
             saved_at: 1_766_240_000,
             root: "/p".into(),

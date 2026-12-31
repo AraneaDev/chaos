@@ -1032,7 +1032,7 @@ impl Report {
 }
 
 /// Changes that another one on the same line covers.
-fn covered_line(n: usize) -> String {
+pub(crate) fn covered_line(n: usize) -> String {
     let (changes, them) = if n == 1 {
         ("change", "it")
     } else {

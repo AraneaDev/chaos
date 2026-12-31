@@ -10,7 +10,7 @@ use crate::mutant::Mutant;
 use crate::project::Language;
 use crate::python::instrument::decode_source;
 use crate::reopen::{Count, Reopened, reopen};
-use crate::report::name;
+use crate::report::{covered_line, name};
 use crate::runs::{self, Head, RunId, SavedRun, VERSION};
 use crate::triage::{FilesBelow, files_in};
 use crate::verify::not_reached_hint;
@@ -526,7 +526,11 @@ pub fn detail_of(again: &Reopened) -> Detail {
     let not_scored = report.not_scored.reasons.iter();
     let not_scored =
         not_scored.map(|r| format!("{} {}: {}", many(r.count, "change"), r.kind, r.reason));
-    for note in not_scored.chain(report.notes.iter().cloned()) {
+    let covered = (report.covered > 0).then(|| covered_line(report.covered));
+    for note in not_scored
+        .chain(covered)
+        .chain(report.notes.iter().cloned())
+    {
         places.push(Place {
             kind: Kind::Note,
             line: 0,
@@ -690,6 +694,7 @@ mod tests {
                     end: start + original.len(),
                 },
                 place: crate::mutant::Place::Expression,
+                answer: None,
                 default_value: false,
                 compared: None,
                 written: None,

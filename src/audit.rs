@@ -1153,6 +1153,7 @@ impl NewRun {
             version: runs::VERSION,
             id: runs::free_id()?,
             source: Some(crate::fingerprint::of_text(source)),
+            covered: self.read.covered.len(),
             saved_at: runs::now(),
             mutants: mutants.collect(),
             root: self.root,
@@ -1646,6 +1647,7 @@ mod tests {
         let run = |id: &str, notes: &[&str], left_out, not_tried| SavedRun {
             version: runs::VERSION,
             source: None,
+            covered: 0,
             id: id.parse().unwrap(),
             saved_at: 0,
             root: "/p".into(),

@@ -362,7 +362,10 @@ fn a_change_is_ignored_and_comes_back() {
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("Nobody orders for exactly 100."), "{text}");
     app.wait_for(seen, "IGNORED");
-    app.press("\x1b[Fu");
+    // Below the ignored one is a note about the changes that were left out.
+    app.press("\x1b[F");
+    app.press("\x1b[A");
+    app.press("u");
     app.wait_for(seen, "BRING BACK");
     app.press("y");
     app.wait_for(seen, "Brought back 1 change");
