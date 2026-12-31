@@ -110,7 +110,7 @@ const TYPES: [&str; 14] = [
 
 /// What a handler catches once its type is taken away: a class of the runtime that nothing
 /// raises. The instrumented file imports the runtime under this name.
-const NEVER_RAISED: &str = "_chaos_rt.NeverRaised";
+pub(crate) const NEVER_RAISED: &str = "_chaos_rt.NeverRaised";
 
 /// The built-in types that are an `Exception`. `KeyboardInterrupt` and the like are not.
 const COMMON_EXCEPTIONS: [&str; 51] = [

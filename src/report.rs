@@ -6,7 +6,7 @@ mod patterns;
 mod rust;
 
 use crate::audit::Listing;
-use crate::by_hand::{self, Edit};
+use crate::by_hand::{Edit, Written};
 use crate::ignored::{Entry, FILE, IgnoredChange};
 use crate::mutant::{
     FIRST_SIDE, LAST_SIDE, Mutant, Mutator, Outcome, Place, RAISES, Skipped, Span,
@@ -1318,8 +1318,8 @@ struct ListedSkip {
 
 /// The same list for a program, with the place of each mutant in the file.
 pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
-    fn listed<'a>(of: &Listing, m: &'a Mutant, reason: Option<&'a str>) -> Listed<'a> {
-        let Edit { span, text } = by_hand::edit(&of.source, of.language, m);
+    fn listed<'a>(of: &Written<'_>, m: &'a Mutant, reason: Option<&'a str>) -> Listed<'a> {
+        let Edit { span, text } = of.edit(m);
         Listed {
             line: m.line,
             column: m.column,
@@ -1333,6 +1333,8 @@ pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
             reason,
         }
     }
+    let path = std::path::Path::new(&listing.file);
+    let file = Written::new(&listing.source, listing.language, path);
     let skipped = |s: &Skipped| ListedSkip {
         line: s.line,
         start: s.span.start,
@@ -1342,16 +1344,16 @@ pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
     };
     serde_json::to_string_pretty(&in_order(serde_json::json!({
         "file": listing.file,
-        "mutants": listing.mutants.iter().map(|m| listed(listing, m, None)).collect::<Vec<_>>(),
+        "mutants": listing.mutants.iter().map(|m| listed(&file, m, None)).collect::<Vec<_>>(),
         "left_out": (listing.left_out.iter())
-            .map(|(m, reason)| listed(listing, m, Some(reason)))
+            .map(|(m, reason)| listed(&file, m, Some(reason)))
             .collect::<Vec<_>>(),
         "skipped": listing.skipped.iter().map(skipped).collect::<Vec<_>>(),
         "ignored": (listing.ignored.iter())
-            .map(|(m, reason)| listed(listing, m, Some(reason)))
+            .map(|(m, reason)| listed(&file, m, Some(reason)))
             .collect::<Vec<_>>(),
         "covered": (listing.covered.iter())
-            .map(|(m, by)| ListedCovered { change: listed(listing, m, None), covered_by: listed(listing, by, None) })
+            .map(|(m, by)| ListedCovered { change: listed(&file, m, None), covered_by: listed(&file, by, None) })
             .collect::<Vec<_>>(),
     })))
 }
