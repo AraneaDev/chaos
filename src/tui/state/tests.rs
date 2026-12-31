@@ -885,3 +885,18 @@ fn a_reason_that_was_not_on_the_screen_is_asked_about_first() {
     assert_eq!(reason.as_deref(), Some("Mine"));
     assert_eq!(seen[..], ["Theirs".into()]);
 }
+
+#[test]
+fn who_has_not_moved_stays_at_the_top_when_empty_files_go_down() {
+    let mut state = with_files();
+    let mut all = listing();
+    for row in &mut all.rows {
+        row.known = None;
+    }
+    state.update(Event::Listed(all.clone()));
+    state.files.row = 0;
+    let first = state.row().unwrap().file.clone();
+    state.update(Event::Bare(vec![first.clone()]));
+    assert_eq!(state.files.row, 0);
+    assert_ne!(state.row().unwrap().file, first);
+}

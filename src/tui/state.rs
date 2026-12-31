@@ -454,12 +454,17 @@ impl State {
                 }
             }
             Event::Bare(files) => {
+                // The app has just started, and the first file is where to begin.
+                let is_at_top = self.files.row == 0 && self.open.is_none();
                 self.sorted_after(|rows| {
                     let files: BTreeSet<&PathBuf> = files.iter().collect();
                     for row in rows {
                         row.is_bare = row.known.is_none() && files.contains(&row.file);
                     }
                 });
+                if is_at_top {
+                    self.files.row = 0;
+                }
                 Vec::new()
             }
             Event::Fresh(fresh) => {

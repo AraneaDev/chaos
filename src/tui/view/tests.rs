@@ -678,3 +678,14 @@ fn an_audit_that_cannot_be_counted_is_not_a_missing_one() {
     assert!(!text.contains("comes with the first audit"), "{text}");
     assert!(!text.contains("press A for all"), "{text}");
 }
+
+#[test]
+fn several_files_that_fail_together_say_why() {
+    let mut state = several();
+    let why = vec!["The folder for its files is too long.".into()];
+    state.update(Event::Ended(Ended::Failed(why)));
+    for size in SIZES {
+        let text = rows(&drawn(&state, size)).join("\n");
+        assert!(text.contains("folder for its files"), "{text}");
+    }
+}

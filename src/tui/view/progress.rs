@@ -225,6 +225,11 @@ fn parts(state: &State, job: &Job, c: &mut Canvas) {
     let selected = &job.parts[job.row.min(job.parts.len() - 1)];
     let (title, about): (&'static str, Vec<Shown>) = match &selected.part {
         Part::Failed(reason) => ("WHY IT FAILED", vec![reason.clone()]),
+        // Before any file, so none of them has a reason of its own.
+        _ if matches!(job.phase, Phase::Failed(_)) => match &job.phase {
+            Phase::Failed(lines) => ("WHY IT FAILED", lines.clone()),
+            _ => return,
+        },
         _ if job.phase == Phase::Stopped => (
             "WHAT IS LEFT OF IT",
             vec!["Files that were done keep their result. The rest has none of this audit.".into()],
