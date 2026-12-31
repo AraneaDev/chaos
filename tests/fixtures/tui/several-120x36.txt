@@ -23,7 +23,7 @@
      WORST SO FAR                                                           YOU CAN GO ON
 
      web/table/sort.ts         88   a mistake here is missed                Press esc to look at other files. The
-     src/Tax/Rates.php          6   exactly 65 is not tested                audit goes on, and the first row shows
+     src/Tax/Rates.php          6   exactly 65 goes unnoticed               audit goes on, and the first row shows
                                                                             how far it is.
                                                                             Press x to stop. Files that are done
                                                                             keep their result.

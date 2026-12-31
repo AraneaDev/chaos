@@ -3,14 +3,14 @@
 
    ▀▀█ █▀█   The tests of this file notice 34 of 43 small mistakes
      █ ▀▀█   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-     ▀ ▀▀▀   34 caught    6 missed by the tests    3 in code that no test runs    1 ignored
+     ▀ ▀▀▀   34 caught    6 missed by the tests    3 in code that no test runs    1 ignored    1 gone
 
 
 
       WHAT THE TESTS MISS                              THE MISTAKE                 line 23, in Discount.discount()
 
       Discount.discount()                     3        20        /** Lower price for older customers. */
-   ▌  ×   23  exactly 65 is not tested                 21        public function discount(int $age, float $sum): …
+   ▌  ×   23  exactly 65 goes unnoticed                21        public function discount(int $age, float $sum): …
       ×   24  0.9 can be another number                22        {
                                                        23  -         if ($age > 65) {                    your code
       Discount.isMember()                     2            +         if ($age >= 65) {                 the mistake
@@ -26,8 +26,8 @@
       GONE SINCE THE AUDIT                    1     ▌  1  Call discount() so that $age is exactly 65, and check
       ·   12  12 can be 13                          ▌     what it returns.
                                                     ▌
-      NOTES                                   1     ▌  2  Press v here. Only the 9 mistakes that got through are
-      The folder `var` is not copied, because …     ▌     tried again.
+      NOTES                                   1     ▌  2  Press v here. Only the 9 mistakes that are not caught
+      The folder `var` is not copied, because …     ▌     are tried again.
                                                     ▌
                                                     ▌
 

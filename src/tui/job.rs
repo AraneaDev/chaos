@@ -145,8 +145,11 @@ impl Job {
                 return live.hear(&heard);
             }
             (heard, Some(live)) => {
-                let at = live.found().into_iter().nth(self.row);
+                let at = live.found().get(self.row).cloned();
                 live.hear(&heard);
+                if live.is_as_found() {
+                    return;
+                }
                 (live, at)
             }
         };
@@ -255,16 +258,26 @@ impl Job {
         self.ended = Some(now);
     }
 
+    /// How many changes were tried, and how many are still to go. What takes no time is not
+    /// counted as tried, as it says nothing about the speed.
+    fn tried(&self) -> (usize, usize) {
+        match &self.live {
+            Some(live) if self.parts.is_empty() => (live.tried(), live.to_go()),
+            _ => (self.done, self.total.saturating_sub(self.done)),
+        }
+    }
+
     /// How many seconds it will still take at the speed so far.
     pub fn left(&self, now: u64) -> Option<u64> {
         let Phase::Testing(since) = self.phase else {
             return None;
         };
         let spent = now.saturating_sub(since);
-        if self.done < LEAST_CHANGES || spent < LEAST_SECONDS || self.done >= self.total {
+        let (done, to_go) = self.tried();
+        if done < LEAST_CHANGES || spent < LEAST_SECONDS || to_go == 0 {
             return None;
         }
-        Some(spent * (self.total - self.done) as u64 / self.done as u64)
+        Some(spent * to_go as u64 / done as u64)
     }
 }
 
@@ -330,6 +343,7 @@ pub fn verified(report: &VerifyReport) -> Shown {
 
 #[cfg(test)]
 mod tests {
+    use super::super::live::Seen;
     use super::*;
 
     #[test]
@@ -349,5 +363,23 @@ mod tests {
         assert_eq!((job.left(170), job.is_busy()), (None, true));
         job.end(Phase::Stopped, 180);
         assert!(!job.is_busy());
+    }
+
+    #[test]
+    fn what_no_test_gets_to_does_not_count_for_the_speed() {
+        let begun = super::super::samples::begun();
+        let ids: Vec<u32> = begun.mutants.iter().map(|m| m.id).collect();
+        let (run, rest) = ids.split_at(10);
+        let (never, to_go) = rest.split_at(rest.len() - 5);
+        let mut job = Job::new(Task::Audit, "/a.php".into(), "a.php".into(), 100);
+        job.live = Some(Live::new(begun));
+        job.progress(1, ids.len(), 100);
+        let live = job.live.as_mut().unwrap();
+        live.hear(&Heard::Unreached(never.to_vec()));
+        for id in run {
+            live.hear(&Heard::Outcome(*id, Seen::Caught));
+        }
+        assert_eq!(live.to_go(), to_go.len());
+        assert_eq!(job.left(140), Some(20), "ten in 40 seconds, and five to go");
     }
 }

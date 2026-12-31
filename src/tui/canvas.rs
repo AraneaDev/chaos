@@ -139,16 +139,26 @@ impl<'a> Canvas<'a> {
 
     /// The name of a file, with its folder less bright.
     pub fn path(&mut self, x: u16, y: u16, end: u16, path: &Shown, is_selected: bool) {
+        let inks = (quiet(is_selected), bold_if(is_selected));
+        self.path_with(x, y, end, path, inks);
+    }
+
+    /// With the inks of the folder and of the name. Returns the cell after it.
+    pub fn path_with(
+        &mut self,
+        x: u16,
+        y: u16,
+        end: u16,
+        path: &Shown,
+        (folder_ink, name_ink): (Ink, Ink),
+    ) -> u16 {
         let path = path.cut_path(end.saturating_sub(x));
         let (folder, name) = match path.as_str().rfind('/') {
             Some(at) => path.as_str().split_at(at + 1),
             None => ("", path.as_str()),
         };
-        let parts = [
-            (shown(folder), quiet(is_selected)),
-            (shown(name), bold_if(is_selected)),
-        ];
-        self.parts(x, y, end, &parts);
+        let parts = [(shown(folder), folder_ink), (shown(name), name_ink)];
+        self.parts(x, y, end, &parts)
     }
 
     pub fn number(&mut self, y: u16, end: u16, number: usize, ink: Ink) {

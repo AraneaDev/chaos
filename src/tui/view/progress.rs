@@ -3,7 +3,7 @@
 use super::super::canvas::{
     ACCENT, BOLD, Canvas, GOOD, LOOK, QUIET, TEXT, TITLE, WRONG, bold_if, quiet,
 };
-use super::super::job::{Job, Part, Phase, Task, Worst};
+use super::super::job::{FilePart, Job, Part, Phase, Task, Worst};
 use super::super::look::Ground;
 use super::super::state::State;
 use super::super::text::{Shown, many, shown, took};
@@ -147,7 +147,7 @@ fn text(
     let lines: Vec<Shown> = lines.collect();
     let height = match is_full {
         true => area.height,
-        false => area.height.min(lines.len() as u16 + 4),
+        false => (lines.len() + 4).min(area.height.into()) as u16,
     };
     let area = Rect::new(area.x, area.y, area.width, height);
     c.panel(area, Ground::Panel, None);
@@ -185,20 +185,36 @@ fn worst(job: &Job, c: &mut Canvas, area: Rect) {
         }
     }
     done.sort_by_key(|(score, ..)| *score);
+    let so_far = missed_now(job);
     let title = match job.is_busy() {
         true => "WORST SO FAR",
         false => "WORST PLACES",
     };
     c.put(x, area.y + 1, end, title, TITLE);
-    if done.is_empty() {
+    let mut rows: Vec<(&Shown, &Worst)> = Vec::new();
+    rows.extend(so_far.as_ref().map(|(name, worst)| (*name, worst)));
+    rows.extend(done.into_iter().map(|(_, name, worst)| (name, worst)));
+    if rows.is_empty() {
         c.put(x, area.y + 3, end, "Nothing was missed yet.", QUIET);
     }
     let name_end = x + (end - x) / 3;
-    for (y, (_, name, worst)) in (area.y + 3..area.bottom() - 1).zip(done) {
+    for (y, (name, worst)) in (area.y + 3..area.bottom() - 1).zip(rows) {
         c.path(x, y, name_end, name, false);
         c.number(y, name_end + 6, worst.line as usize, QUIET);
         c.put(name_end + 9, y, end, worst.says.clone(), TEXT);
     }
+}
+
+/// What the tests missed last in the file that they are at.
+fn missed_now(job: &Job) -> Option<(&Shown, Worst)> {
+    let runs = |part: &&FilePart| matches!(part.part, Part::Runs { .. });
+    let name = &job.parts.iter().find(runs)?.name;
+    let first = job.live.as_ref()?.found().first()?;
+    let worst = Worst {
+        line: first.line,
+        says: first.says.clone(),
+    };
+    Some((name, worst))
 }
 
 /// Several files, each with how far it is.

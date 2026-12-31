@@ -124,7 +124,7 @@ fn found(job: &Job, live: &Live, c: &mut Canvas, area: Rect) {
         return;
     }
     let room = bottom.saturating_sub(first);
-    let step = if all.len() as u16 * 2 <= room + 1 {
+    let step = if all.len() * 2 <= usize::from(room) + 1 {
         2
     } else {
         1

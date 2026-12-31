@@ -343,6 +343,7 @@ pub enum TriageEvent<'a> {
     Begun(&'a Begun<'a>),
     StartsOver,
     Outcome(u32, &'a Outcome),
+    Unreached(&'a [u32]),
     Trying(u32),
     Audited(&'a TriageRow),
     NothingToChange(&'a str),
@@ -1420,6 +1421,10 @@ impl<T: Fn(TriageEvent<'_>) + Sync> Listen for OneFile<'_, T> {
 
     fn outcome(&self, id: u32, outcome: &Outcome) {
         (self.tell)(TriageEvent::Outcome(id, outcome));
+    }
+
+    fn unreached(&self, ids: &[u32]) {
+        (self.tell)(TriageEvent::Unreached(ids));
     }
 
     fn trying(&self, id: u32) {

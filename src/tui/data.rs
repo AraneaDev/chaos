@@ -499,6 +499,10 @@ pub fn read_detail(id: &RunId, user: &UserSettings) -> Result<Detail, Shown> {
 pub fn detail_of(again: &Reopened) -> Detail {
     let report = &again.report;
     let language = language_of(&report.file);
+    let around = says::Around {
+        source: &again.source,
+        language,
+    };
     let row = |number: u32, original: &str, replacement: &str| {
         let mutant = again.mutants.get(&number);
         ChangeRow {
@@ -524,7 +528,7 @@ pub fn detail_of(again: &Reopened) -> Detail {
     for i in &report.ignored_mutants {
         let mutant = again.mutants.get(&i.number);
         let change = row(i.number, &i.original, &i.replacement);
-        let says = mutant.map(|mutant| shown(says::mistake(mutant, language)));
+        let says = mutant.map(|mutant| shown(says::mistake(mutant, around)));
         add(Place {
             kind: Kind::Ignored,
             line: i.line,
@@ -622,6 +626,10 @@ fn plainly(change: &ChangeRow) -> Shown {
 /// gets to. The one with the most comes first, and in it the line with the worst.
 fn by_function(again: &Reopened, language: Language) -> Vec<Place> {
     let report = &again.report;
+    let around = says::Around {
+        source: &again.source,
+        language,
+    };
     let missed: HashSet<u32> = (report.survivors.iter())
         .flat_map(|survivor| survivor.numbers.iter().copied())
         .collect();
@@ -672,17 +680,15 @@ fn by_function(again: &Reopened, language: Language) -> Vec<Place> {
         let is_whole = !has_tests.contains(name);
         // Only a body that no test runs says that nothing calls it.
         let is_uncalled = is_whole
-            && (mutants.iter()).any(|m| matches!(m.place, code::Place::FunctionBody { .. }));
+            && (mutants.iter()).any(|m| {
+                matches!(m.place, code::Place::FunctionBody { .. }) && says::is_own_body(m, around)
+            });
         let mut places: Vec<Place> = Vec::new();
         for mutant in mutants {
-            let around = says::Around {
-                source: &again.source,
-                language,
-            };
             let (kind, says, test) = match is_missed(mutant) {
                 true => (
                     Kind::Survived,
-                    shown(says::mistake(mutant, language)),
+                    shown(says::mistake(mutant, around)),
                     says::test(mutant, around),
                 ),
                 false => {
@@ -690,7 +696,7 @@ fn by_function(again: &Reopened, language: Language) -> Vec<Place> {
                         true => "no test calls this function",
                         false => "no test gets here",
                     };
-                    let test = says::first_test(name, mutant.line, is_uncalled);
+                    let test = says::first_test(mutant, is_uncalled, around);
                     (Kind::NotReached, says.into(), test)
                 }
             };

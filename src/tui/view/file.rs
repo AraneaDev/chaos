@@ -173,9 +173,12 @@ fn summary(c: &mut Canvas, detail: &Detail, is_big: bool) {
         0 => vec![("No mistake in this file has a result".into(), TEXT)],
         _ => score::sentence("The tests of this file notice ", count, " small mistakes"),
     };
+    // They are not in the numbers any more.
+    let gone = detail.places.iter().filter(|p| p.kind == Kind::Gone);
     let more = [
         (count.ignored, "ignored", QUIET),
         (count.no_result, "without a result", QUIET),
+        (gone.count(), "gone", QUIET),
     ];
     score::summary(c, 2, is_big, count, &sentence, &more);
 }
@@ -488,8 +491,8 @@ fn the_test<'a>(
     }
     let missed = detail.count.missed();
     let after = match missed {
-        1 => " here. Only the mistake that got through is tried again.".to_string(),
-        _ => format!(" here. Only the {missed} mistakes that got through are tried again."),
+        1 => " here. Only the mistake that is not caught is tried again.".to_string(),
+        _ => format!(" here. Only the {missed} mistakes that are not caught are tried again."),
     };
     let mut second = press("v", "");
     second.push((shown(after), TEXT));

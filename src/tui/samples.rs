@@ -238,6 +238,7 @@ final class Discount
     let file = std::path::Path::new("Discount.php");
     let found = crate::php::find::find_mutants(code, file, &Default::default());
     Begun {
+        source: code.to_string(),
         language: crate::project::Language::Php,
         mutants: found.unwrap().mutants,
         known: Vec::new(),
@@ -280,7 +281,7 @@ pub fn detail() -> Detail {
             Survived,
             23,
             "Discount.discount",
-            "exactly 65 is not tested",
+            "exactly 65 goes unnoticed",
             &[(17, "$age > 65", "$age >= 65")],
             "Call discount() so that $age is exactly 65, and check what it returns.",
         ),

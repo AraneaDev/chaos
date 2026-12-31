@@ -3,7 +3,7 @@
 
    ▀▀█ █▀█   The tests of this file notice 34 of 43 small mistakes
      █ ▀▀█   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-     ▀ ▀▀▀   34 caught    6 missed by the tests    3 in code that no test runs    1 ignored
+     ▀ ▀▀▀   34 caught    6 missed by the tests    3 in code that no test runs    1 ignored    1 gone
 
 
 
@@ -26,8 +26,8 @@
       GONE SINCE THE AUDIT                    1     ▌  1  Call discount() so that $age is exactly 65, and check
       ·   12  12 can be 13                          ▌     what it returns.
                                                     ▌
-      NOTES                                   1     ▌  2  Press v here. Only the 9 mistakes that got through are
-      The folder `var` is not copied, because …     ▌     tried again.
+      NOTES                                   1     ▌  2  Press v here. Only the 9 mistakes that are not caught
+      The folder `var` is not copied, because …     ▌     are tried again.
                                                     ▌
                                                     ▌
 

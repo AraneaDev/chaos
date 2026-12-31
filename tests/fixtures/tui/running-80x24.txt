@@ -2,7 +2,7 @@
    乱 chaos  ›  shop  ›  audit of src/Cart/Coupon.php         running for 44s
 
    ▌
-   ▌ Trying mistakes   44 of 56                              about 12s left
+   ▌ Trying mistakes   44 of 56                              about 24s left
    ▌
    ▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    ▌
@@ -13,10 +13,10 @@
      FOUND SO FAR                                    score so far 31, was 0
 
    ▌ ×    14   isMember()    $years >= 3 && $user->active() can be true
-     ×     9   discount()    it can return something else
-     ×     7   discount()    it can return something else
+     ×     9   discount()    this can return 0.0
+     ×     7   discount()    this can return 0.0
      ×     7   discount()    * can be /
-     ×     7   discount()    it can return nothing
+     ×     7   discount()    this can return nothing
      ×     6   discount()    > can be ===
 
      now line 14, isMember()   $years >= 3 && $user->active() -> true

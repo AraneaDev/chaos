@@ -10,7 +10,7 @@ use super::super::samples::{
 use super::super::state::Event;
 use super::super::text::shown;
 use super::*;
-use crate::mutant::Mutator;
+use crate::mutant::{Mutant, Mutator};
 use crossterm::event::KeyCode;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -607,6 +607,51 @@ fn several() -> State {
 }
 
 #[test]
+fn the_file_that_runs_shows_what_it_misses_before_it_is_done() {
+    let mut state = with_files();
+    press(&mut state, KeyCode::Char('A'));
+    press(&mut state, KeyCode::Char('y'));
+    let name = shown("src/Cart/Discount.php");
+    state.update(Event::News(News::Chosen(vec![(name.clone(), 48)])));
+    state.update(Event::News(News::Started(name)));
+    let begun = begun();
+    let first = begun.mutants[0].id;
+    state.update(Event::Heard(Heard::Begins(Box::new(begun))));
+    let has = |state: &State, words: &str| {
+        let rows = rows(&drawn(state, SIZES[0]));
+        rows.iter().any(|row| row.contains(words))
+    };
+    assert!(has(&state, "Nothing was missed yet."));
+    state.update(Event::Heard(Heard::Outcome(first, Seen::Missed)));
+    assert!(!has(&state, "Nothing was missed yet."));
+    let job = state.job.as_ref().unwrap();
+    let says = job.live.as_ref().unwrap().found()[0].says.clone();
+    assert!(has(&state, says.as_str()));
+}
+
+#[test]
+fn more_rows_than_a_terminal_can_count_are_drawn() {
+    let mut state = running();
+    let mut begun = begun();
+    let one = begun.mutants[0].clone();
+    begun.mutants = (0..40_000)
+        .map(|id| Mutant {
+            id,
+            line: id,
+            ..one.clone()
+        })
+        .collect();
+    state.update(Event::Heard(Heard::Begins(Box::new(begun))));
+    for id in 0..40_000 {
+        state.update(Event::Heard(Heard::Outcome(id, Seen::Missed)));
+    }
+    for size in SIZES {
+        let rows = rows(&drawn(&state, size));
+        assert!(rows.iter().any(|row| row.contains("39999")), "{rows:#?}");
+    }
+}
+
+#[test]
 fn several_files_show_each_how_far_it_is() {
     let mut state = several();
     for size in SIZES {
@@ -1017,8 +1062,8 @@ fn a_long_sentence_keeps_its_end() {
     assert_eq!(says(long, 60), long);
     assert_eq!(says(long, 33), "item.tags?.join(', '… can be true");
     assert_eq!(
-        says("exactly MEMBER_YEARS is not tested", 33),
-        "exactly MEMBER_YEA… is not tested"
+        says("exactly MEMBER_YEARS goes unnoticed", 33),
+        "exactly MEMBER_YE… goes unnoticed"
     );
     assert_eq!(says(long, 14), "item.tags?.jo…");
 }

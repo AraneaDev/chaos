@@ -1,8 +1,6 @@
 //! The files of the folder, the weakest first.
 
-use super::super::canvas::{
-    BOLD, Canvas, Ink, KEY, LOOK, QUIET, TEXT, TITLE, WRONG, bold_if, quiet,
-};
+use super::super::canvas::{BOLD, Canvas, Ink, KEY, LOOK, QUIET, TEXT, TITLE, WRONG, quiet};
 use super::super::data::Row;
 use super::super::look::Role;
 use super::super::state::State;
@@ -345,7 +343,7 @@ fn file(state: &State, c: &mut Canvas, row: &Row, y: u16, at: &Columns, is_selec
         0 => at.name,
         wide => at.name - wide - 2,
     };
-    let x = path(c, 3, y, room, &row.name, is_selected);
+    let x = c.path_with(3, y, room, &row.name, (quiet(is_selected), BOLD));
     c.put(x + 2, y, at.name, fact, LOOK);
     let Some(known) = row.whole() else {
         let what = match row {
@@ -377,17 +375,4 @@ fn file(state: &State, c: &mut Canvas, row: &Row, y: u16, at: &Columns, is_selec
     }
     number(c, at.missed, known.count.survived, WRONG.0);
     number(c, at.not_run, known.count.not_reached, LOOK.0);
-}
-
-/// The name of a file, with its folder less bright. Returns the cell after it.
-fn path(c: &mut Canvas, x: u16, y: u16, end: u16, path: &Shown, is_selected: bool) -> u16 {
-    let path = path.cut_path(end.saturating_sub(x));
-    let (folder, name) = path
-        .as_str()
-        .split_at(path.as_str().rfind('/').map_or(0, |at| at + 1));
-    let parts = [
-        (shown(folder), quiet(is_selected)),
-        (shown(name), bold_if(true)),
-    ];
-    c.parts(x, y, end, &parts)
 }

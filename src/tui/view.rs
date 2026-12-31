@@ -213,7 +213,7 @@ fn short_says(says: &Shown, room: u16) -> Shown {
         return says.clone();
     }
     let text = says.as_str();
-    let end = [" can be ", " can ", " is not tested"];
+    let end = [" can be ", " can ", " goes unnoticed"];
     let at = end.iter().find_map(|end| text.rfind(end));
     let Some((code, end)) = at.map(|at| text.split_at(at)) else {
         return says.cut(room);

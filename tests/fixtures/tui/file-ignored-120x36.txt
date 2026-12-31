@@ -3,14 +3,14 @@
 
    ▀▀█ █▀█   The tests of this file notice 34 of 43 small mistakes
      █ ▀▀█   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-     ▀ ▀▀▀   34 caught    6 missed by the tests    3 in code that no test runs    1 ignored
+     ▀ ▀▀▀   34 caught    6 missed by the tests    3 in code that no test runs    1 ignored    1 gone
 
 
 
       WHAT THE TESTS MISS                              THE MISTAKE                    line 33, in Discount.steps()
 
       Discount.discount()                     3        31        public function steps(): array
-      ×   23  exactly 65 is not tested                 32        {
+      ×   23  exactly 65 goes unnoticed                32        {
       ×   24  0.9 can be another number                33  -         return range(0, 100, 10);           your code
                                                            +         return range(0, 101, 10);         the mistake
       Discount.isMember()                     2        34        }

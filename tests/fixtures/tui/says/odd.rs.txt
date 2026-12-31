@@ -1,0 +1,756 @@
+Arithmetic 4 age
+    x + 1 -> x - 1
+    + can be -
+    Write a test of age() that fails when + becomes -.
+Arithmetic 29 age::inner
+    x + 1 -> x - 1
+    + can be -
+    Write a test of age() that fails when + becomes -.
+Arithmetic 30 age
+    inner(total) * 2 -> inner(total) + 2
+    * can be +
+    Write a test of age() that fails when * becomes +.
+Arithmetic 33 half
+    x / 2 -> x + 2
+    / can be +
+    Write a test of half() that fails when / becomes +.
+Arithmetic 55 Cart::total
+    a + b -> a - b
+    + can be -
+    Write a test of Cart::total() that fails when + becomes -.
+Arithmetic 55 Cart::total
+    a - b -> a + b
+    - can be +
+    Write a test of Cart::total() that fails when - becomes +.
+Arithmetic 55 Cart::total
+    a * b -> a + b
+    * can be +
+    Write a test of Cart::total() that fails when * becomes +.
+Arithmetic 55 Cart::total
+    a / b -> a + b
+    / can be +
+    Write a test of Cart::total() that fails when / becomes +.
+Arithmetic 55 Cart::total
+    a % b -> a + b
+    % can be +
+    Write a test of Cart::total() that fails when % becomes +.
+Arithmetic 55 Cart::total
+    a & b -> a | b
+    & can be |
+    Write a test of Cart::total() that fails when & becomes |.
+Arithmetic 55 Cart::total
+    a | b -> a & b
+    | can be &
+    Write a test of Cart::total() that fails when | becomes &.
+Arithmetic 55 Cart::total
+    a ^ b -> a & b
+    ^ can be &
+    Write a test of Cart::total() that fails when ^ becomes &.
+Arithmetic 55 Cart::total
+    a << b -> a >> b
+    << can be >>
+    Write a test of Cart::total() that fails when << becomes >>.
+Arithmetic 55 Cart::total
+    a >> b -> a << b
+    >> can be <<
+    Write a test of Cart::total() that fails when >> becomes <<.
+Assignment 14 age
+    left -= 1 -> left += 1
+    -= can be +=
+    Write a test of age() that fails when -= becomes +=.
+Assignment 18 age
+    i += 1 -> i -= 1
+    += can be -=
+    Write a test of age() that fails when += becomes -=.
+Assignment 50 Cart::total
+    self.count += 1 -> self.count -= 1
+    += can be -=
+    Write a test of Cart::total() that fails when += becomes -=.
+Assignment 51 Cart::total
+    self.size = a; -> ;
+    self.size = a can be left out
+    Write a test of Cart::total() that fails when self.size = a is left out.
+Assignment 61 Cart::total
+    last *= 2 -> last += 2
+    *= can be +=
+    Write a test of Cart::total() that fails when *= becomes +=.
+Assignment 62 Cart::total
+    last /= b -> last += b
+    /= can be +=
+    Write a test of Cart::total() that fails when /= becomes +=.
+Block 3 age
+    { let each: Vec<i32> = items.iter().map(|x| { x + 1 }).collect(); ... } -> { None }
+    it can always return None
+    Write a test of age() that fails when it always returns None.
+Block 3 age
+    { let each: Vec<i32> = items.iter().map(|x| { x + 1 }).collect(); ... } -> { Some(0) }
+    it can always return Some(0)
+    Write a test of age() that fails when it always returns Some(0).
+Block 3 age
+    { let each: Vec<i32> = items.iter().map(|x| { x + 1 }).collect(); ... } -> { Some(1) }
+    it can always return Some(1)
+    Write a test of age() that fails when it always returns Some(1).
+Block 3 age
+    { let each: Vec<i32> = items.iter().map(|x| { x + 1 }).collect(); ... } -> { Some(-1) }
+    it can always return Some(-1)
+    Write a test of age() that fails when it always returns Some(-1).
+Block 29 age::inner
+    { x + 1 } -> { 0 }
+    it can always return 0
+    Write a test of age() that fails when it always returns 0.
+Block 29 age::inner
+    { x + 1 } -> { 1 }
+    it can always return 1
+    Write a test of age() that fails when it always returns 1.
+Block 29 age::inner
+    { x + 1 } -> { -1 }
+    it can always return -1
+    Write a test of age() that fails when it always returns -1.
+Block 33 half
+    { x / 2 } -> { 0 }
+    it can always return 0
+    Write a test of half() that fails when it always returns 0.
+Block 33 half
+    { x / 2 } -> { 1 }
+    it can always return 1
+    Write a test of half() that fails when it always returns 1.
+Block 33 half
+    { x / 2 } -> { -1 }
+    it can always return -1
+    Write a test of half() that fails when it always returns -1.
+Block 34 is_big
+    { x >= LIMIT } -> { false }
+    it can always return false
+    Write a test of is_big() that fails when it always returns false.
+Block 34 is_big
+    { x >= LIMIT } -> { true }
+    it can always return true
+    Write a test of is_big() that fails when it always returns true.
+Block 35 name
+    { String::from("x") } -> { String::new() }
+    it can always return String::new()
+    Write a test of name() that fails when it always returns String::new().
+Block 35 name
+    { String::from("x") } -> { "xyzzy".to_string() }
+    it can always return "xyzzy".to_string()
+    Write a test of name() that fails when it always returns "xyzzy".to_string().
+Block 36 run
+    { x.push(1); } -> {}
+    the whole body can be left out
+    Write a test of run() that fails when the whole body is left out.
+Block 39 Cart::kind
+    { match x { 1 | 2 => "few", 3..=9 => "some", 10..20 => "many", y if y > 30 => "lots", _ =>
+    it can always return ""
+    Write a test of Cart::kind() that fails when it always returns "".
+Block 39 Cart::kind
+    { match x { 1 | 2 => "few", 3..=9 => "some", 10..20 => "many", y if y > 30 => "lots", _ =>
+    it can always return "xyzzy"
+    Write a test of Cart::kind() that fails when it always returns "xyzzy".
+Block 49 Cart::total
+    { self.count += 1; ... } -> { Ok(0) }
+    it can always return Ok(0)
+    Write a test of Cart::total() that fails when it always returns Ok(0).
+Block 49 Cart::total
+    { self.count += 1; ... } -> { Ok(1) }
+    it can always return Ok(1)
+    Write a test of Cart::total() that fails when it always returns Ok(1).
+Block 49 Cart::total
+    { self.count += 1; ... } -> { Ok(-1) }
+    it can always return Ok(-1)
+    Write a test of Cart::total() that fails when it always returns Ok(-1).
+Boolean 56 Cart::total
+    true -> false
+    true can be false
+    Write a test of Cart::total() that fails when true becomes false.
+Boolean 56 Cart::total
+    false -> true
+    false can be true
+    Write a test of Cart::total() that fails when false becomes true.
+Boundary 5 age
+    **x > 1 -> **x >= 1
+    exactly 1 goes unnoticed
+    Call age() so that **x is exactly 1, and check something that the mistake changes.
+Boundary 5 age
+    **x > 1 -> **x == 1
+    > can be ==
+    Write a test of age() that fails when > becomes ==.
+Boundary 6 age
+    total > 3 -> total >= 3
+    exactly 3 goes unnoticed
+    Call age() so that total is exactly 3, and check what it returns. The mistake has to change that.
+Boundary 9 age
+    total > LIMIT -> total >= LIMIT
+    exactly LIMIT goes unnoticed
+    Call age() so that total is exactly LIMIT, and check what it returns. The mistake has to change that.
+Boundary 17 age
+    i < items.len() -> i <= items.len()
+    < can be <=
+    Write a test of age() that fails when < becomes <=.
+Boundary 25 age
+    *x > 2 -> *x >= 2
+    exactly 2 goes unnoticed
+    Call age() so that *x is exactly 2, and check something that the mistake changes.
+Boundary 34 is_big
+    x >= LIMIT -> x > LIMIT
+    exactly LIMIT goes unnoticed
+    Call is_big() so that x is exactly LIMIT, and check something that the mistake changes.
+Boundary 34 is_big
+    x >= LIMIT -> x == LIMIT
+    >= can be ==
+    Write a test of is_big() that fails when >= becomes ==.
+Boundary 44 Cart::kind
+    y > 30 -> y >= 30
+    exactly 30 goes unnoticed
+    Call Cart::kind() so that y is exactly 30, and check something that the mistake changes.
+Boundary 44 Cart::kind
+    y > 30 -> y == 30
+    > can be ==
+    Write a test of Cart::kind() that fails when > becomes ==.
+Boundary 57 Cart::total
+    a > 1 -> a >= 1
+    exactly 1 goes unnoticed
+    Call Cart::total() so that a is exactly 1, and check something that the mistake changes.
+Boundary 57 Cart::total
+    a > 1 -> a == 1
+    > can be ==
+    Write a test of Cart::total() that fails when > becomes ==.
+Boundary 57 Cart::total
+    b < 2 -> b <= 2
+    exactly 2 goes unnoticed
+    Call Cart::total() so that b is exactly 2, and check something that the mistake changes.
+Boundary 57 Cart::total
+    b < 2 -> b == 2
+    < can be ==
+    Write a test of Cart::total() that fails when < becomes ==.
+Boundary 57 Cart::total
+    a <= 1 -> a == 1
+    <= can be ==
+    Write a test of Cart::total() that fails when <= becomes ==.
+Boundary 57 Cart::total
+    b >= 2 -> b == 2
+    >= can be ==
+    Write a test of Cart::total() that fails when >= becomes ==.
+Boundary 65 Cart::total
+    a > 3 -> a >= 3
+    exactly 3 goes unnoticed
+    Call Cart::total() so that a is exactly 3, and check something that the mistake changes.
+Call 21 age
+    log(items[i]); -> ;
+    log() can be left out
+    Write a test of age() that fails when log() is left out.
+Call 36 run
+    x.push(1); -> ;
+    x.push() can be left out
+    Write a test of run() that fails when x.push() is left out.
+Call 52 Cart::total
+    self.push(a).then(3); -> ;
+    self.push().then() can be left out
+    Write a test of Cart::total() that fails when self.push().then() is left out.
+Call 53 Cart::total
+    self.load()?; -> ;
+    self.load()? can be left out
+    Write a test of Cart::total() that fails when self.load()? is left out.
+Call 54 Cart::total
+    self.close(); -> ;
+    self.close() can be left out
+    Write a test of Cart::total() that fails when self.close() is left out.
+Call 54 Cart::total
+    self.open(); -> ;
+    self.open() can be left out
+    Write a test of Cart::total() that fails when self.open() is left out.
+Collection 59 Cart::total
+    vec![1, 2] -> Vec::new()
+    vec![1, 2] can be empty
+    Write a test of Cart::total() that fails when vec![1, 2] becomes empty.
+Collection 59 Cart::total
+    vec![0; 3] -> Vec::new()
+    vec![0; 3] can be empty
+    Write a test of Cart::total() that fails when vec![0; 3] becomes empty.
+Condition 5 age
+    **x > 1 -> false
+    **x > 1 can be false
+    Call age() so that **x > 1 is true, and check something that the mistake changes.
+Condition 6 age
+    !(total > 3) || items.is_empty() -> true
+    !(total > 3) || items.is_empty() can be true
+    Call age() so that !(total > 3) || items.is_empty() is false, and check what it returns. The mistake has to change that.
+Condition 6 age
+    !(total > 3) || items.is_empty() -> false
+    !(total > 3) || items.is_empty() can be false
+    Call age() so that !(total > 3) || items.is_empty() is true, and check what it returns. The mistake has to change that.
+Condition 6 age
+    !(total > 3) || items.is_empty() -> !(!(total > 3) || items.is_empty())
+    !(total > 3) || items.is_empty() can be the opposite
+    Write a test of age() that fails when !(total > 3) || items.is_empty() becomes the opposite.
+Condition 6 age
+    !(total > 3) || items.is_empty() -> (total > 3) || !items.is_empty()
+    each side of !(total > 3) || items.is_empty() can be the opposite
+    Write a test of age() that fails when each side of !(total > 3) || items.is_empty() becomes the opposite.
+Condition 6 age
+    total > 3 -> true
+    total > 3 can be true
+    Call age() so that total > 3 is false, and check what it returns. The mistake has to change that.
+Condition 6 age
+    total > 3 -> false
+    total > 3 can be false
+    Call age() so that total > 3 is true, and check what it returns. The mistake has to change that.
+Condition 6 age
+    items.is_empty() -> !items.is_empty()
+    items.is_empty() can be the opposite
+    Write a test of age() that fails when items.is_empty() becomes the opposite.
+Condition 9 age
+    total == 0 || total > LIMIT && n != 2 -> true
+    total == 0 || total > LIMIT && n != 2 can be true
+    Call age() so that total == 0 || total > LIMIT && n != 2 is false, and check what it returns. The mistake has to change that.
+Condition 9 age
+    total == 0 || total > LIMIT && n != 2 -> false
+    total == 0 || total > LIMIT && n != 2 can be false
+    Call age() so that total == 0 || total > LIMIT && n != 2 is true, and check what it returns. The mistake has to change that.
+Condition 9 age
+    total == 0 || total > LIMIT && n != 2 -> !(total == 0 || total > LIMIT && n != 2)
+    total == 0 || total > LIMIT && n != 2 can be the opposite
+    Write a test of age() that fails when total == 0 || total > LIMIT && n != 2 becomes the opposite.
+Condition 9 age
+    total == 0 || total > LIMIT && n != 2 -> !(total == 0) || !(total > LIMIT && n != 2)
+    each side of total == 0 || total > LIMIT && n != 2 can be the opposite
+    Write a test of age() that fails when each side of total == 0 || total > LIMIT && n != 2 becomes the opposite.
+Condition 9 age
+    total == 0 -> false
+    total == 0 can be false
+    Call age() so that total == 0 is true, and check what it returns. The mistake has to change that.
+Condition 9 age
+    total > LIMIT && n != 2 -> !(total > LIMIT && n != 2)
+    total > LIMIT && n != 2 can be the opposite
+    Write a test of age() that fails when total > LIMIT && n != 2 becomes the opposite.
+Condition 9 age
+    total > LIMIT && n != 2 -> false
+    total > LIMIT && n != 2 can be false
+    Call age() so that total > LIMIT && n != 2 is true, and check what it returns. The mistake has to change that.
+Condition 9 age
+    total > LIMIT && n != 2 -> !(total > LIMIT) && !(n != 2)
+    each side of total > LIMIT && n != 2 can be the opposite
+    Write a test of age() that fails when each side of total > LIMIT && n != 2 becomes the opposite.
+Condition 9 age
+    total > LIMIT -> true
+    total > LIMIT can be true
+    Call age() so that total > LIMIT is false, and check what it returns. The mistake has to change that.
+Condition 9 age
+    n != 2 -> true
+    n != 2 can be true
+    Call age() so that n != 2 is false, and check what it returns. The mistake has to change that.
+Condition 13 age
+    left > 0 -> false
+    left > 0 can be false
+    Call age() so that left > 0 is true, and check something that the mistake changes.
+Condition 17 age
+    i < items.len() -> false
+    i < items.len() can be false
+    Call age() so that i < items.len() is true, and check something that the mistake changes.
+Condition 19 age
+    items[i] == 3 -> true
+    items[i] == 3 can be true
+    Call age() so that items[i] == 3 is false, and check something that the mistake changes.
+Condition 19 age
+    items[i] == 3 -> false
+    items[i] == 3 can be false
+    Call age() so that items[i] == 3 is true, and check something that the mistake changes.
+Condition 20 age
+    items[i] != 4 -> true
+    items[i] != 4 can be true
+    Call age() so that items[i] != 4 is false, and check something that the mistake changes.
+Condition 20 age
+    items[i] != 4 -> false
+    items[i] != 4 can be false
+    Call age() so that items[i] != 4 is true, and check something that the mistake changes.
+Condition 25 age
+    *x > 2 -> true
+    *x > 2 can be true
+    Call age() so that *x > 2 is false, and check something that the mistake changes.
+Condition 25 age
+    *x > 2 -> false
+    *x > 2 can be false
+    Call age() so that *x > 2 is true, and check something that the mistake changes.
+Condition 34 is_big
+    x >= LIMIT -> true
+    x >= LIMIT can be true
+    Call is_big() so that x >= LIMIT is false, and check something that the mistake changes.
+Condition 34 is_big
+    x >= LIMIT -> false
+    x >= LIMIT can be false
+    Call is_big() so that x >= LIMIT is true, and check something that the mistake changes.
+Condition 44 Cart::kind
+    y > 30 -> true
+    y > 30 can be true
+    Call Cart::kind() so that y > 30 is false, and check something that the mistake changes.
+Condition 44 Cart::kind
+    y > 30 -> false
+    y > 30 can be false
+    Call Cart::kind() so that y > 30 is true, and check something that the mistake changes.
+Condition 54 Cart::total
+    let Some(1 | 2) = self.get(a) -> false
+    let Some(1 | 2) = self.get(a) can be false
+    Write a test of Cart::total() that fails when let Some(1 | 2) = self.get(a) becomes false.
+Condition 57 Cart::total
+    a > 1 && b < 2 -> true
+    a > 1 && b < 2 can be true
+    Call Cart::total() so that a > 1 && b < 2 is false, and check something that the mistake changes.
+Condition 57 Cart::total
+    a > 1 && b < 2 -> false
+    a > 1 && b < 2 can be false
+    Call Cart::total() so that a > 1 && b < 2 is true, and check something that the mistake changes.
+Condition 57 Cart::total
+    a > 1 && b < 2 -> !(a > 1 && b < 2)
+    a > 1 && b < 2 can be the opposite
+    Write a test of Cart::total() that fails when a > 1 && b < 2 becomes the opposite.
+Condition 57 Cart::total
+    a > 1 && b < 2 -> !(a > 1) && !(b < 2)
+    each side of a > 1 && b < 2 can be the opposite
+    Write a test of Cart::total() that fails when each side of a > 1 && b < 2 becomes the opposite.
+Condition 57 Cart::total
+    a > 1 -> true
+    a > 1 can be true
+    Call Cart::total() so that a > 1 is false, and check something that the mistake changes.
+Condition 57 Cart::total
+    b < 2 -> true
+    b < 2 can be true
+    Call Cart::total() so that b < 2 is false, and check something that the mistake changes.
+Condition 57 Cart::total
+    a <= 1 || b >= 2 -> true
+    a <= 1 || b >= 2 can be true
+    Call Cart::total() so that a <= 1 || b >= 2 is false, and check something that the mistake changes.
+Condition 57 Cart::total
+    a <= 1 || b >= 2 -> false
+    a <= 1 || b >= 2 can be false
+    Call Cart::total() so that a <= 1 || b >= 2 is true, and check something that the mistake changes.
+Condition 57 Cart::total
+    a <= 1 || b >= 2 -> !(a <= 1 || b >= 2)
+    a <= 1 || b >= 2 can be the opposite
+    Write a test of Cart::total() that fails when a <= 1 || b >= 2 becomes the opposite.
+Condition 57 Cart::total
+    a <= 1 || b >= 2 -> !(a <= 1) || !(b >= 2)
+    each side of a <= 1 || b >= 2 can be the opposite
+    Write a test of Cart::total() that fails when each side of a <= 1 || b >= 2 becomes the opposite.
+Condition 57 Cart::total
+    a <= 1 -> false
+    a <= 1 can be false
+    Call Cart::total() so that a <= 1 is true, and check something that the mistake changes.
+Condition 57 Cart::total
+    b >= 2 -> false
+    b >= 2 can be false
+    Call Cart::total() so that b >= 2 is true, and check something that the mistake changes.
+Condition 57 Cart::total
+    a == 1 && b == 2 -> true
+    a == 1 && b == 2 can be true
+    Call Cart::total() so that a == 1 && b == 2 is false, and check something that the mistake changes.
+Condition 57 Cart::total
+    a == 1 && b == 2 -> false
+    a == 1 && b == 2 can be false
+    Call Cart::total() so that a == 1 && b == 2 is true, and check something that the mistake changes.
+Condition 57 Cart::total
+    a == 1 && b == 2 -> !(a == 1) && !(b == 2)
+    each side of a == 1 && b == 2 can be the opposite
+    Write a test of Cart::total() that fails when each side of a == 1 && b == 2 becomes the opposite.
+Condition 57 Cart::total
+    a == 1 -> true
+    a == 1 can be true
+    Call Cart::total() so that a == 1 is false, and check something that the mistake changes.
+Condition 57 Cart::total
+    b == 2 -> true
+    b == 2 can be true
+    Call Cart::total() so that b == 2 is false, and check something that the mistake changes.
+Condition 58 Cart::total
+    *x > 1 -> true
+    *x > 1 can be true
+    Call Cart::total() so that *x > 1 is false, and check something that the mistake changes.
+Condition 58 Cart::total
+    *x > 1 -> false
+    *x > 1 can be false
+    Call Cart::total() so that *x > 1 is true, and check something that the mistake changes.
+Condition 64 Cart::total
+    a > 1 -> false
+    a > 1 can be false
+    Call Cart::total() so that a > 1 is true, and check something that the mistake changes.
+Condition 65 Cart::total
+    self.very_long_name_of_a_thing == self.another_long_name && a > 3 -> true
+    this condition can be true
+    Call Cart::total() so that this condition is false, and check something that the mistake changes.
+Condition 65 Cart::total
+    self.very_long_name_of_a_thing == self.another_long_name && a > 3 -> false
+    this condition can be false
+    Call Cart::total() so that this condition is true, and check something that the mistake changes.
+Condition 65 Cart::total
+    self.very_long_name_of_a_thing == self.another_long_name && a > 3 -> !(self.very_long_name
+    this condition can be the opposite
+    Write a test of Cart::total() that fails when this condition becomes the opposite.
+Condition 65 Cart::total
+    self.very_long_name_of_a_thing == self.another_long_name && a > 3 -> !(self.very_long_name
+    each side of this condition can be the opposite
+    Write a test of Cart::total() that fails when each side of this condition becomes the opposite.
+Condition 65 Cart::total
+    a > 3 -> true
+    a > 3 can be true
+    Call Cart::total() so that a > 3 is false, and check something that the mistake changes.
+Equality 9 age
+    total == 0 -> total != 0
+    == can be !=
+    Write a test of age() that fails when == becomes !=.
+Equality 9 age
+    n != 2 -> n == 2
+    != can be ==
+    Write a test of age() that fails when != becomes ==.
+Equality 57 Cart::total
+    a == 1 -> a != 1
+    == can be !=
+    Write a test of Cart::total() that fails when == becomes !=.
+Logic 6 age
+    !(total > 3) || items.is_empty() -> !(total > 3) && items.is_empty()
+    || can be &&
+    Write a test of age() that fails when || becomes &&.
+Logic 6 age
+    !(total > 3) -> total > 3
+    total > 3 can be the opposite
+    Write a test of age() that fails when total > 3 becomes the opposite.
+Logic 9 age
+    total > LIMIT && n != 2 -> total > LIMIT || n != 2
+    && can be ||
+    Write a test of age() that fails when && becomes ||.
+Logic 56 Cart::total
+    !a -> a
+    a can be the opposite
+    Write a test of Cart::total() that fails when a becomes the opposite.
+Logic 56 Cart::total
+    !self.ok -> self.ok
+    self.ok can be the opposite
+    Write a test of Cart::total() that fails when self.ok becomes the opposite.
+Logic 57 Cart::total
+    a > 1 && b < 2 -> a > 1 || b < 2
+    && can be ||
+    Write a test of Cart::total() that fails when && becomes ||.
+Logic 57 Cart::total
+    a <= 1 || b >= 2 -> a <= 1 && b >= 2
+    || can be &&
+    Write a test of Cart::total() that fails when || becomes &&.
+Logic 57 Cart::total
+    !(a == 1 && b == 2) -> a == 1 && b == 2
+    a == 1 && b == 2 can be the opposite
+    Write a test of Cart::total() that fails when a == 1 && b == 2 becomes the opposite.
+Logic 58 Cart::total
+    self.v.iter().any(|x| *x > 1) -> self.v.iter().all(|x| *x > 1)
+    any can be all
+    Write a test of Cart::total() that fails when any becomes all.
+Logic 58 Cart::total
+    self.v.iter().all(ok) -> self.v.iter().any(ok)
+    all can be any
+    Write a test of Cart::total() that fails when all becomes any.
+Logic 58 Cart::total
+    self.v.iter().min() -> self.v.iter().max()
+    min can be max
+    Write a test of Cart::total() that fails when min becomes max.
+Logic 58 Cart::total
+    a.max(b) -> a.min(b)
+    max can be min
+    Write a test of Cart::total() that fails when max becomes min.
+Logic 58 Cart::total
+    a.is_some() -> a.is_none()
+    is_some can be is_none
+    Write a test of Cart::total() that fails when is_some becomes is_none.
+Logic 58 Cart::total
+    a.is_none() -> a.is_some()
+    is_none can be is_some
+    Write a test of Cart::total() that fails when is_none becomes is_some.
+Loop 19 age
+    continue -> break
+    this loop can stop here
+    Write a test of age() that fails when this loop stops here.
+Loop 20 age
+    break -> continue
+    this loop can go on here
+    Write a test of age() that fails when this loop goes on here.
+Loop 23 age
+    items -> []
+    this loop can be skipped
+    Write a test of age() that fails when this loop is skipped.
+Loop 25 age
+    continue 'outer -> break 'outer
+    continue can be break
+    Write a test of age() that fails when continue becomes break.
+Loop 26 age
+    break 'outer -> continue 'outer
+    break can be continue
+    Write a test of age() that fails when break becomes continue.
+Match 41 Cart::kind
+    1 | 2 -> never matches
+    this case can never match
+    Write a test of Cart::kind() that fails when this case never matches.
+Match 41 Cart::kind
+    1 -> without 1
+    1 can be left out
+    Write a test of Cart::kind() that fails when 1 is left out.
+Match 41 Cart::kind
+    2 -> without 2
+    2 can be left out
+    Write a test of Cart::kind() that fails when 2 is left out.
+Match 42 Cart::kind
+    3..=9 -> without 3
+    3 can be left out of 3..=9
+    Write a test of Cart::kind() that fails when 3 is left out of 3..=9.
+Match 42 Cart::kind
+    3..=9 -> without 9
+    9 can be left out of 3..=9
+    Write a test of Cart::kind() that fails when 9 is left out of 3..=9.
+Match 43 Cart::kind
+    10..20 -> without 10
+    10 can be left out of 10..20
+    Write a test of Cart::kind() that fails when 10 is left out of 10..20.
+Match 54 Cart::total
+    1 -> without 1
+    1 can be left out
+    Write a test of Cart::total() that fails when 1 is left out.
+Match 54 Cart::total
+    2 -> without 2
+    2 can be left out
+    Write a test of Cart::total() that fails when 2 is left out.
+Number 4 age
+    1 -> 2
+    1 can be another number
+    Write a test of age() that fails when 1 becomes 2.
+Number 6 age
+    3 -> 4
+    3 can be another number
+    Write a test of age() that fails when 3 becomes 4.
+Number 9 age
+    0 -> 1
+    0 can be another number
+    Write a test of age() that fails when 0 becomes 1.
+Number 9 age
+    2 -> 3
+    2 can be another number
+    Write a test of age() that fails when 2 becomes 3.
+Number 20 age
+    4 -> 5
+    4 can be another number
+    Write a test of age() that fails when 4 becomes 5.
+Number 29 age::inner
+    1 -> 2
+    1 can be another number
+    Write a test of age() that fails when 1 becomes 2.
+Number 33 half
+    2 -> 3
+    2 can be another number
+    Write a test of half() that fails when 2 becomes 3.
+Number 36 run
+    1 -> 2
+    1 can be another number
+    Write a test of run() that fails when 1 becomes 2.
+Number 44 Cart::kind
+    30 -> 31
+    30 can be another number
+    Write a test of Cart::kind() that fails when 30 becomes 31.
+Number 50 Cart::total
+    1 -> 2
+    1 can be another number
+    Write a test of Cart::total() that fails when 1 becomes 2.
+Number 52 Cart::total
+    3 -> 4
+    3 can be another number
+    Write a test of Cart::total() that fails when 3 becomes 4.
+Number 56 Cart::total
+    -1 -> 0
+    -1 can be another number
+    Write a test of Cart::total() that fails when -1 becomes 0.
+Number 56 Cart::total
+    1.5 -> 2.5
+    1.5 can be another number
+    Write a test of Cart::total() that fails when 1.5 becomes 2.5.
+Number 57 Cart::total
+    2 -> 3
+    2 can be another number
+    Write a test of Cart::total() that fails when 2 becomes 3.
+Number 59 Cart::total
+    0 -> 1
+    0 can be another number
+    Write a test of Cart::total() that fails when 0 becomes 1.
+Return 7 age
+    None -> Some(0)
+    this can return Some(0)
+    Write a test of age() that fails when this returns Some(0).
+Return 10 age
+    Some(-total) -> None
+    this can return None
+    Write a test of age() that fails when this returns None.
+Return 41 Cart::kind
+    "few" -> ""
+    this can return an empty text
+    Write a test of Cart::kind() that fails when this returns an empty text.
+Return 45 Cart::kind
+    "" -> "xyzzy"
+    this can return "xyzzy"
+    Write a test of Cart::kind() that fails when this returns "xyzzy".
+Return 65 Cart::total
+    Err("x".into()) -> Ok(0)
+    this can return Ok(0)
+    Write a test of Cart::total() that fails when this returns Ok(0).
+Sign 10 age
+    -total -> total
+    -total can be total
+    Write a test of age() that fails when -total becomes total.
+Sign 56 Cart::total
+    -a -> a
+    -a can be a
+    Write a test of Cart::total() that fails when -a becomes a.
+Sign 56 Cart::total
+    -1 -> 1
+    -1 can be 1
+    Write a test of Cart::total() that fails when -1 becomes 1.
+String 35 name
+    "x" -> ""
+    "x" can be another text
+    Write a test of name() that fails when "x" becomes an empty text.
+String 58 Cart::total
+    "a" -> ""
+    "a" can be another text
+    Write a test of Cart::total() that fails when "a" becomes an empty text.
+String 59 Cart::total
+    "" -> "xyzzy"
+    "" can be another text
+    Write a test of Cart::total() that fails when "" becomes "xyzzy".
+String 59 Cart::total
+    "x" -> ""
+    "x" can be another text
+    Write a test of Cart::total() that fails when "x" becomes an empty text.
+String 59 Cart::total
+    "^a+$" -> ""
+    "^a+$" can be another text
+    Write a test of Cart::total() that fails when "^a+$" becomes an empty text.
+Unwrap 5 age
+    **x > 1 -> true
+    **x > 1 can be true
+    Call age() so that **x > 1 is false, and check something that the mistake changes.
+Unwrap 58 Cart::total
+    self.v.first() -> self.v.last()
+    first can be last
+    Write a test of Cart::total() that fails when first becomes last.
+Unwrap 58 Cart::total
+    self.v.last() -> self.v.first()
+    last can be first
+    Write a test of Cart::total() that fails when last becomes first.
+Unwrap 58 Cart::total
+    3 -> usize::MAX
+    3 can be usize::MAX
+    Write a test of Cart::total() that fails when 3 becomes usize::MAX.
+Unwrap 58 Cart::total
+    1 -> 0
+    1 can be 0
+    Write a test of Cart::total() that fails when 1 becomes 0.
+Unwrap 58 Cart::total
+    self.name.trim() -> &(self.name)[..]
+    self.name.trim() can be &(self.name)[..]
+    Write a test of Cart::total() that fails when self.name.trim() becomes &(self.name)[..].
+Unwrap 58 Cart::total
+    self.name.to_lowercase() -> self.name.to_owned()
+    to_lowercase can be to_owned
+    Write a test of Cart::total() that fails when to_lowercase becomes to_owned.
+Unwrap 58 Cart::total
+    self.name.starts_with("a") -> self.name.ends_with("a")
+    starts_with can be ends_with
+    Write a test of Cart::total() that fails when starts_with becomes ends_with.

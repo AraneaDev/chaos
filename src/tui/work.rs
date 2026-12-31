@@ -128,6 +128,10 @@ impl Listen for Teller {
         self.heard(Heard::Outcome(id, outcome.into()));
     }
 
+    fn unreached(&self, ids: &[u32]) {
+        self.heard(Heard::Unreached(ids.to_vec()));
+    }
+
     fn trying(&self, id: u32) {
         self.heard(Heard::Trying(id));
     }
@@ -257,6 +261,7 @@ fn tell_of_several(teller: &Teller, event: &TriageEvent<'_>) {
         TriageEvent::Begun(begun) => return teller.begin(begun),
         TriageEvent::StartsOver => return teller.start_over(),
         TriageEvent::Outcome(id, outcome) => return teller.outcome(*id, outcome),
+        TriageEvent::Unreached(ids) => return teller.unreached(ids),
         TriageEvent::Trying(id) => return teller.trying(*id),
         TriageEvent::Chosen(files) => News::Chosen(
             files

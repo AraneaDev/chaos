@@ -2,13 +2,13 @@
    乱 chaos  ›  shop  ›  src/Cart/Discount.php                 audited 2h ago
 
    ▲ 79  The tests of this file notice 34 of 43 small mistakes
-         34 caught    6 missed    3 in code that no test runs    1 ignored
+         34 caught    6 missed    3 not run    1 ignored    1 gone
 
    ▌  WRITE THIS TEST
    ▌  1  Write a test of discount() that fails when 0.9 is another
    ▌     number.
-   ▌  2  Press v here. Only the 9 mistakes that got through are tried
-   ▌     again.
+   ▌  2  Press v here. Only the 9 mistakes that are not caught are
+   ▌     tried again.
    ▌
    ▌
    ▌

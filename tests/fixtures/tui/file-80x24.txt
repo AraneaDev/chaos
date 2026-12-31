@@ -2,11 +2,11 @@
    乱 chaos  ›  shop  ›  src/Cart/Discount.php                 audited 2h ago
 
    ▲ 79  The tests of this file notice 34 of 43 small mistakes
-         34 caught    6 missed    3 in code that no test runs    1 ignored
+         34 caught    6 missed    3 not run    1 ignored    1 gone
 
       WHAT THE TESTS MISS
       Discount.discount()                                                3
-   ▌  ×   23  exactly 65 is not tested
+   ▌  ×   23  exactly 65 goes unnoticed
       ×   24  0.9 can be another number
       Discount.isMember()                                                2
       ×   38  && can be ||

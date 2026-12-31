@@ -383,10 +383,10 @@ fn a_running_audit_shows_what_it_finds() {
     app.press("a");
     app.wait_for(0, "FOUND SO FAR");
     app.wait_for(0, "to go");
+    // The sign of a missed one. Only the letters that change are drawn, so a sentence can be in parts.
+    app.wait_for(0, "×");
+    assert!(!app.output().contains("Audited: score"));
     app.wait_for(0, "Audited: score");
-    let output = app.output();
-    let first = |text: &str| output.find(text).unwrap_or(usize::MAX);
-    assert!(first("is not tested") < first("Audited: score"));
     app.press("q");
     assert_eq!(app.end().0.code(), Some(0));
 }
@@ -401,7 +401,7 @@ fn an_audit_runs_and_its_places_open() {
     app.press("a");
     app.wait_for(0, "Starting");
     app.wait_for(0, "WHAT THE TESTS MISS");
-    let seen = app.wait_for(0, "is not tested");
+    let seen = app.wait_for(0, "goes unnoticed");
     app.press("\x1b");
     app.wait_for(seen, "mistakes in this project");
     app.press("q");
