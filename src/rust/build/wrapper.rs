@@ -639,8 +639,22 @@ impl Round {
 // What cargo is given.
 
 /// `rustc` for the packages of the workspace. The path of the real one is the first argument.
+///
+/// What cargo only asks goes on as it is: where a kind of library cannot be made, as on musl, cargo
+/// reads that in a warning. A build has `--emit` too, and can have a `--print` of the user.
 fn wrapper(helper: &Path, has_own_levels: bool) -> Vec<u8> {
-    let mut text = b"#!/bin/sh\nexec \"$@\"".to_vec();
+    let mut text = br#"#!/bin/sh
+asks=
+for word do
+    case $word in
+        -vV) asks=1; break ;;
+        --print | --print=*) asks=1 ;;
+        --emit | --emit=*) asks=; break ;;
+    esac
+done
+[ -n "$asks" ] && exec "$@"
+exec "$@""#
+        .to_vec();
     text.extend(with_helper(helper));
     // The project can forbid warnings. The switches ask something deprecated, so the compiler names
     // each one that it has compiled.
@@ -1057,6 +1071,47 @@ mod tests {
             text.contains("-L dependency='/a b/it'\\''s' --cap"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn what_cargo_asks_the_compiler_is_passed_on_as_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("wrapper.sh");
+        let helper = Path::new("/h/libchaos_rt.rlib");
+        let given = |has_own_levels: bool, args: &str| {
+            fs::write(&script, wrapper(helper, has_own_levels)).unwrap();
+            let args = args.split(' ').map(OsStr::new);
+            let started = std::process::Command::new("sh")
+                .arg(&script)
+                .args(["printf", "%s\n"])
+                .args(args)
+                .output()
+                .unwrap();
+            let said = String::from_utf8(started.stdout).unwrap();
+            said.lines().collect::<Vec<_>>().join(" ")
+        };
+        for has_own_levels in [false, true] {
+            let given = |args: &str| given(has_own_levels, args);
+            // On musl the answer is partly in a warning.
+            for question in [
+                "-vV",
+                "- --crate-name ___ --print=file-names --crate-type dylib",
+                "--print cfg",
+            ] {
+                assert_eq!(given(question), question);
+            }
+            // The user can ask for something to be printed in `RUSTFLAGS`, and that is a build.
+            for build in [
+                "--crate-name a --emit=link a.rs",
+                "--print=native-static-libs --crate-name a --emit=link a.rs",
+                "--print native-static-libs --crate-name a --emit link a.rs",
+            ] {
+                let given = given(build);
+                assert!(given.starts_with(build), "{given}");
+                assert!(given.contains("--extern chaos_rt=/h/libchaos_rt.rlib"));
+                assert!(given.contains("-A warnings"), "{given}");
+            }
+        }
     }
 
     #[test]
