@@ -268,7 +268,18 @@ fn next_value(it: &Expr) -> Option<String> {
             }
             Lit::Int(value) => {
                 let next = value.base10_parse::<i128>().ok()?.checked_add(1)?;
-                Some(format!("{next}{}", value.suffix()))
+                let is_in_type = match value.suffix() {
+                    "i8" => i8::try_from(next).is_ok(),
+                    "i16" => i16::try_from(next).is_ok(),
+                    "i32" => i32::try_from(next).is_ok(),
+                    "i64" | "isize" => i64::try_from(next).is_ok(),
+                    "u8" => u8::try_from(next).is_ok(),
+                    "u16" => u16::try_from(next).is_ok(),
+                    "u32" => u32::try_from(next).is_ok(),
+                    "u64" | "usize" => u64::try_from(next).is_ok(),
+                    _ => true,
+                };
+                is_in_type.then(|| format!("{next}{}", value.suffix()))
             }
             _ => None,
         },
@@ -281,6 +292,11 @@ fn next_value(it: &Expr) -> Option<String> {
         },
         _ => None,
     }
+}
+
+/// Whether both ends are written the same way, as in `i128::MAX..=i128::MAX`.
+fn is_one_value(range: &PatRange) -> bool {
+    matches!((&range.start, &range.end), (Some(a), Some(b)) if is_same_text(a, b))
 }
 
 /// The first and the last value.
@@ -722,7 +738,7 @@ impl Finder<'_> {
             let span = span_of(*range);
             let ends = ends_of(range);
             // Without its only value it would take nothing.
-            if ends.is_some_and(|(first, last)| first >= last) {
+            if ends.is_some_and(|(first, last)| first >= last) || is_one_value(range) {
                 continue;
             }
             let out = |value| Out {
@@ -929,6 +945,23 @@ mod tests {
             ("1..5", vec!["2..5"]),
             ("..5", vec![]),
             ("5..=5", vec![]),
+            // A single value too, whatever it is.
+            ("i128::MAX..=i128::MAX", vec![]),
+            (
+                "170141183460469231731687303715884105727..=170141183460469231731687303715884105727",
+                vec![],
+            ),
+            ("A..=A", vec![]),
+            // At the edge of a type there is no next value.
+            ("255u8..", vec![]),
+            ("254u8..", vec!["255u8.."]),
+            ("127i8..=B", vec!["127i8..B"]),
+            ("18446744073709551615u64..", vec![]),
+            ("170141183460469231731687303715884105727..", vec![]),
+            (
+                "-170141183460469231731687303715884105728..",
+                vec!["-170141183460469231731687303715884105727.."],
+            ),
             ("5..6", vec![]),
         ] {
             let src = format!("match a {{ {range} => b, _ => c }}");
