@@ -525,7 +525,7 @@ pub async fn audit(
     request: AuditRequest,
     user: &UserSettings,
     stop: CancellationToken,
-    progress: impl Fn(Progress),
+    progress: impl Fn(Progress) + Send + Sync,
 ) -> Result<Report, AuditError> {
     audit_on(request, user, stop, progress, &Machine::now).await
 }
@@ -535,7 +535,7 @@ pub async fn audit_on(
     request: AuditRequest,
     user: &UserSettings,
     stop: CancellationToken,
-    progress: impl Fn(Progress),
+    progress: impl Fn(Progress) + Send + Sync,
     machine: &(dyn Fn() -> Machine + Sync),
 ) -> Result<Report, AuditError> {
     let builds = Arc::new(BuildFolders::default());
@@ -554,7 +554,7 @@ pub(crate) async fn audit_with(
     request: AuditRequest,
     user: &UserSettings,
     stop: CancellationToken,
-    progress: impl Fn(Progress),
+    progress: impl Fn(Progress) + Send + Sync,
     builds: &Arc<BuildFolders>,
     machine: &(dyn Fn() -> Machine + Sync),
 ) -> Result<Report, AuditError> {
@@ -587,7 +587,7 @@ async fn audit_located(
     request: AuditRequest,
     user: &UserSettings,
     stop: CancellationToken,
-    progress: impl Fn(Progress),
+    progress: impl Fn(Progress) + Send + Sync,
     located: Located<'_>,
     notes: &mut Vec<String>,
 ) -> Result<Report, AuditError> {
@@ -667,7 +667,7 @@ async fn audit_located(
         fingerprint,
         reused,
         mut notes_of_file,
-    } = job.run(location, stop, progress, notes).await?;
+    } = job.run(location, stop, any(&progress), notes).await?;
     if let Some(results) = &mut results {
         read.put_back(&mut results.outcomes);
     }
@@ -1394,6 +1394,13 @@ fn check(stop: &CancellationToken) -> Result<(), AuditError> {
         return Err(Failure::Cancelled.into());
     }
     Ok(())
+}
+
+/// As one type for everyone who audits. Otherwise the whole engine is in the binary once for each.
+pub(crate) fn any(
+    progress: &(impl Fn(Progress) + Send + Sync),
+) -> &(dyn Fn(Progress) + Send + Sync) {
+    progress
 }
 
 /// Runs `work` where it may block. It is always waited for, so what it makes is dropped

@@ -2,7 +2,7 @@
 //! those of an audit, with fewer mutants.
 
 use crate::audit::{
-    AuditError, Job, Reuse, STILL_LOOKING, Tested, blocking, remove_builds, shown_name,
+    AuditError, Job, Reuse, STILL_LOOKING, Tested, any, blocking, remove_builds, shown_name,
 };
 use crate::config::{UserSettings, load_settings};
 use crate::find::Found;
@@ -160,7 +160,7 @@ pub async fn verify(
     time_limit: Option<Duration>,
     user: &UserSettings,
     stop: CancellationToken,
-    progress: impl Fn(Progress),
+    progress: impl Fn(Progress) + Send + Sync,
 ) -> Result<VerifyReport, AuditError> {
     let began = Instant::now();
     let run = blocking({
@@ -224,7 +224,7 @@ pub async fn verify(
         };
         let language = location.language;
         let tested = job
-            .run(location, stop.clone(), progress, &mut notes)
+            .run(location, stop.clone(), any(&progress), &mut notes)
             .await?;
         let compare = move || {
             let mut report = report;
