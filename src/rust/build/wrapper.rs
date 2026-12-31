@@ -132,8 +132,8 @@ pub(super) struct Cargo<'a> {
     /// The number of jobs comes from the user.
     has_jobs: bool,
     one_job: bool,
-    /// Cargo has refused a chosen test program, because it needs a feature that is off.
-    is_refused: bool,
+    /// The test programs that cargo has refused, because they need a feature that is off.
+    refused: Refused,
     end: Instant,
     /// For cargo itself, on top of what it always gets.
     env: Vec<(OsString, OsString)>,
@@ -166,7 +166,7 @@ impl<'a> Cargo<'a> {
             configs: configs_for_copy(ctx)?,
             has_jobs,
             one_job: false,
-            is_refused: false,
+            refused: Refused::default(),
             end,
             env: vec![],
             after: vec![],
@@ -239,9 +239,8 @@ impl<'a> Cargo<'a> {
         args.push("--bins".into());
         let [usual, by_name] = self.picked();
         let mut round = self.run(&[&args[..], &usual].concat()).await?;
-        // It says so before it builds anything.
-        if !round.is_built && !self.is_refused && round.text.contains("requires the features") {
-            self.is_refused = true;
+        // It says so before it builds anything, of one at a time.
+        while !round.is_built && self.refused.is_new(&round.text) {
             let [usual, _] = self.picked();
             round = self.run(&[&args[..], &usual].concat()).await?;
         }
@@ -270,12 +269,14 @@ impl<'a> Cargo<'a> {
     /// `cargo test` only runs when it is asked for them by name.
     ///
     /// The first ones can pick more than was chosen. A name is an error when it needs a feature that
-    /// is off, in any of the packages. `--tests` passes over such a target, as `cargo test` does, but
-    /// it also builds the test files that were not chosen, so it is only for when cargo has refused.
+    /// is off, in any of the packages, so one that cargo has refused is left out. `--tests` passes over
+    /// such a target, as `cargo test` does, but it also builds the test files that were not chosen, so
+    /// it is only for when a name that was refused in one package is chosen in another one.
     fn picked(&self) -> [Vec<OsString>; 2] {
         let run = self.ctx.workspace.chosen.iter().filter(|t| t.test);
-        let (by_name, usual): (Vec<&Target>, Vec<&Target>) = run.partition(|t| t.passed_over);
-        let needs_all = |t: &&Target| t.kind != TargetKind::Test || self.is_refused;
+        let (by_name, mut usual): (Vec<&Target>, Vec<&Target>) = run.partition(|t| t.passed_over);
+        usual.retain(|t| !self.refused.has(t));
+        let needs_all = |t: &&Target| t.kind != TargetKind::Test || self.refused.has_name(&t.name);
         let is_chosen = self.ctx.settings.tests.is_some();
         let usual = if usual.iter().any(needs_all) || (!is_chosen && !usual.is_empty()) {
             vec!["--tests".into()]
@@ -720,6 +721,43 @@ fn relative(from: &Path, to: &Path) -> PathBuf {
     let shared = shared.take_while(|(one, other)| one == other).count();
     let up = from.components().skip(shared).map(|_| Component::ParentDir);
     up.chain(to.components().skip(shared)).collect()
+}
+
+/// What cargo does not build by its name, because it needs a feature that is off.
+#[derive(Default)]
+struct Refused {
+    /// By package and name.
+    targets: BTreeSet<(String, String)>,
+    /// Cargo did not say which one in a way that is known here.
+    can_be_any: bool,
+}
+
+impl Refused {
+    /// Whether cargo refuses one in this text that is not known yet.
+    fn is_new(&mut self, text: &str) -> bool {
+        // error: target `name` in package `package` requires the features: `feature`
+        let Some(line) = (text.lines()).find(|line| line.contains("requires the features")) else {
+            return false;
+        };
+        let quoted: Vec<&str> = line.split('`').skip(1).step_by(2).collect();
+        if let [name, package, _, ..] = quoted[..]
+            && (self.targets).insert((package.to_string(), name.to_string()))
+        {
+            return true;
+        }
+        !std::mem::replace(&mut self.can_be_any, true)
+    }
+
+    /// All that are chosen by name are test programs.
+    fn has(&self, target: &Target) -> bool {
+        let is_it =
+            |(package, name): &(String, String)| *package == target.package && *name == target.name;
+        target.kind == TargetKind::Test && self.targets.iter().any(is_it)
+    }
+
+    fn has_name(&self, wanted: &str) -> bool {
+        self.can_be_any || self.targets.iter().any(|(_, name)| name == wanted)
+    }
 }
 
 /// What picks these targets alone in `cargo test`. Two packages can have one of the same name.

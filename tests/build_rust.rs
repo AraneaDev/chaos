@@ -934,3 +934,47 @@ async fn a_test_that_is_not_chosen_does_not_have_to_compile() {
     assert_eq!(programs.collect::<Vec<_>>(), ["good"]);
     assert_eq!(built.not_built, [""; 0]);
 }
+
+/// Cargo stops at the name of one whose feature is off. That is no reason to build the others.
+#[tokio::test]
+async fn a_chosen_test_whose_feature_is_off_does_not_bring_in_the_others() {
+    let more = "[features]\ncli = []\nweb = []\n\
+                [[test]]\nname = \"cli\"\nrequired-features = [\"cli\"]\n\
+                [[test]]\nname = \"web\"\nrequired-features = [\"web\", \"cli\"]\n";
+    let good = "#[test]\nfn good() { assert_eq!(a::two(), 2); }\n";
+    let repo = Repo::new(&[
+        ("Cargo.toml", &manifest("a", more)),
+        ("src/lib.rs", TWO),
+        ("tests/good.rs", good),
+        ("tests/cli.rs", good),
+        ("tests/web.rs", good),
+        ("tests/bad.rs", "#[test]\nfn bad() { a::three(); }\n"),
+    ]);
+    for (tests, expected) in [
+        (
+            vec!["tests/web.rs", "tests/good.rs", "tests/cli.rs"],
+            vec!["good"],
+        ),
+        (vec!["tests/cli.rs"], vec![]),
+    ] {
+        let mut off = tests.clone();
+        off.retain(|name| *name != "tests/good.rs");
+        let settings = Settings {
+            tests: Some(tests.iter().map(|name| name.to_string()).collect()),
+            ..Settings::default()
+        };
+        let opened = repo.open("src/lib.rs", &settings);
+        let folder = repo.folder();
+        let built = opened.build_in(&folder).await.unwrap();
+        let programs = built.programs.iter().map(|p| p.target.as_str());
+        assert_eq!(programs.collect::<Vec<_>>(), expected);
+        let mut not_built = built.not_built.clone();
+        not_built.sort();
+        off.sort();
+        let named: Vec<_> = not_built
+            .iter()
+            .map(|name| format!("tests/{name}.rs"))
+            .collect();
+        assert_eq!(named, off);
+    }
+}
