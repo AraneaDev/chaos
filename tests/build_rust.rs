@@ -940,7 +940,8 @@ async fn a_test_that_is_not_chosen_does_not_have_to_compile() {
 async fn a_chosen_test_whose_feature_is_off_does_not_bring_in_the_others() {
     let more = "[features]\ncli = []\nweb = []\n\
                 [[test]]\nname = \"cli\"\nrequired-features = [\"cli\"]\n\
-                [[test]]\nname = \"web\"\nrequired-features = [\"web\", \"cli\"]\n";
+                [[test]]\nname = \"web\"\ntest = false\nrequired-features = [\"web\", \"cli\"]\n\
+                [[test]]\nname = \"slow\"\ntest = false\n";
     let good = "#[test]\nfn good() { assert_eq!(a::two(), 2); }\n";
     let repo = Repo::new(&[
         ("Cargo.toml", &manifest("a", more)),
@@ -948,6 +949,7 @@ async fn a_chosen_test_whose_feature_is_off_does_not_bring_in_the_others() {
         ("tests/good.rs", good),
         ("tests/cli.rs", good),
         ("tests/web.rs", good),
+        ("tests/slow.rs", good),
         ("tests/bad.rs", "#[test]\nfn bad() { a::three(); }\n"),
     ]);
     for (tests, expected) in [
@@ -956,9 +958,11 @@ async fn a_chosen_test_whose_feature_is_off_does_not_bring_in_the_others() {
             vec!["good"],
         ),
         (vec!["tests/cli.rs"], vec![]),
+        (vec!["tests/web.rs"], vec![]),
+        (vec!["tests/web.rs", "tests/slow.rs"], vec!["slow"]),
     ] {
         let mut off = tests.clone();
-        off.retain(|name| *name != "tests/good.rs");
+        off.retain(|name| !["tests/good.rs", "tests/slow.rs"].contains(name));
         let settings = Settings {
             tests: Some(tests.iter().map(|name| name.to_string()).collect()),
             ..Settings::default()

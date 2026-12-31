@@ -237,7 +237,7 @@ impl<'a> Cargo<'a> {
             args.push("--lib".into());
         }
         args.push("--bins".into());
-        let [usual, by_name] = self.picked();
+        let [usual, mut by_name] = self.picked();
         let mut round = self.run(&[&args[..], &usual].concat()).await?;
         // It says so before it builds anything, of one at a time.
         while !round.is_built && self.refused.is_new(&round.text) {
@@ -245,16 +245,24 @@ impl<'a> Cargo<'a> {
             round = self.run(&[&args[..], &usual].concat()).await?;
         }
         // `cargo build` passes over what has `test = false`.
-        if round.is_built && !by_name.is_empty() {
+        while round.is_built && !by_name.is_empty() {
             let mut args = self.common("test");
             args.extend(["--no-run", "--message-format", "json"].map(OsString::from));
-            args.extend(by_name);
+            args.extend(by_name.iter().cloned());
             let more = self.run(&args).await?;
+            if !more.is_built && self.refused.is_new(&more.text) {
+                let [_, left] = self.picked();
+                if left != by_name {
+                    by_name = left;
+                    continue;
+                }
+            }
             round.is_built = more.is_built;
             round.said.extend(more.said);
             round.artifacts.extend(more.artifacts);
             round.unread += more.unread;
             round.text = more.text;
+            break;
         }
         if !round.is_built
             && let Some(said) = missing_crate(&round.text)
@@ -274,8 +282,8 @@ impl<'a> Cargo<'a> {
     /// it is only for when a name that was refused in one package is chosen in another one.
     fn picked(&self) -> [Vec<OsString>; 2] {
         let run = self.ctx.workspace.chosen.iter().filter(|t| t.test);
-        let (by_name, mut usual): (Vec<&Target>, Vec<&Target>) = run.partition(|t| t.passed_over);
-        usual.retain(|t| !self.refused.has(t));
+        let run = run.filter(|t| !self.refused.has(t));
+        let (by_name, usual): (Vec<&Target>, Vec<&Target>) = run.partition(|t| t.passed_over);
         let needs_all = |t: &&Target| t.kind != TargetKind::Test || self.refused.has_name(&t.name);
         let is_chosen = self.ctx.settings.tests.is_some();
         let usual = if usual.iter().any(needs_all) || (!is_chosen && !usual.is_empty()) {
@@ -748,7 +756,7 @@ impl Refused {
         !std::mem::replace(&mut self.can_be_any, true)
     }
 
-    /// All that are chosen by name are test programs.
+    /// Only for test programs, since a name can be that of an example too.
     fn has(&self, target: &Target) -> bool {
         let is_it =
             |(package, name): &(String, String)| *package == target.package && *name == target.name;
