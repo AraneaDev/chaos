@@ -1392,6 +1392,12 @@ fn stop_what_starts(
                 {
                     continue;
                 }
+                // Until it starts its own program, a new process looks like the one that made it.
+                let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+                let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"));
+                if parent.is_none_or(|id| has(id.trim().parse().unwrap(), "cmdline", what)) {
+                    continue;
+                }
                 seen.insert(pid);
                 if let Some(signal) = signal(seen.len()) {
                     unsafe { libc::kill(pid, signal) };
