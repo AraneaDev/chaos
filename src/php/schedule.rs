@@ -222,6 +222,9 @@ async fn audit<'a, P: Listen>(
     let tests_used = known.count();
     let round = Round::new(work, known, tally);
     let reached = round.known.reached();
+    let not_reached = written.difference(&reached).copied();
+    let not_reached = not_reached.filter(|&id| seen.unreached(id) == Outcome::NotReached);
+    tally.lock().unwrap().unreached(not_reached);
     let tasks = written.intersection(&reached).map(|&id| Task::new(id));
     compiled::try_compiled(lane, &seen.runs, tasks.clone().count()).await?;
     let mut checked = round.test_all(lane, tasks.collect()).await?;

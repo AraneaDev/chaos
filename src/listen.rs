@@ -19,6 +19,10 @@ pub trait Listen {
     /// Replaces an earlier outcome of the same mutant, as it can prove wrong.
     fn outcome(&self, _id: u32, _outcome: &Outcome) {}
 
+    /// The first run of the tests is over, and none got to these. Their outcome comes later, and
+    /// another file with tests can still get to them.
+    fn unreached(&self, _ids: &[u32]) {}
+
     /// The tests start on this mutant. With more workers there can be several at a time.
     fn trying(&self, _id: u32) {}
 }
@@ -59,6 +63,10 @@ impl<L: Listen + ?Sized> Listen for Lent<'_, L> {
         self.0.outcome(id, outcome);
     }
 
+    fn unreached(&self, ids: &[u32]) {
+        self.0.unreached(ids);
+    }
+
     fn trying(&self, id: u32) {
         self.0.trying(id);
     }
@@ -91,11 +99,17 @@ mod tests {
         fn outcome(&self, id: u32, outcome: &Outcome) {
             self.add(format!("{id} {outcome:?}"));
         }
+
+        fn unreached(&self, ids: &[u32]) {
+            self.add(format!("not yet {ids:?}"));
+        }
     }
 
     fn audit(listen: impl Listen) {
         let missed = Outcome::Survived { tests_run: 1 };
         let mut tally = Tally::new(2, listen);
+        tally.unreached([2, 4]);
+        tally.unreached([]);
         tally.set_for_now(1, missed.clone());
         tally.set(2, Outcome::NotReached);
         tally.set(1, Outcome::TimedOut);
@@ -111,6 +125,7 @@ mod tests {
         let once = [
             "start over",
             "0 of 2",
+            "not yet [2, 4]",
             "1 Survived { tests_run: 1 }",
             "0 of 2",
             "2 NotReached",

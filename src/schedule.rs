@@ -382,6 +382,8 @@ async fn audit<P: Listen>(
     }
 
     let reached = seen.reached();
+    let not_reached = written.difference(&reached).copied();
+    board.unreached(not_reached.filter(|&id| seen.unreached(id) == Outcome::NotReached));
     let tasks: Vec<Task> = written
         .intersection(&reached)
         .map(|&id| Task {
@@ -516,6 +518,14 @@ impl<P: Listen> Tally<P> {
         self.listen.trying(id);
     }
 
+    /// The first run got to none of these. That is only for who listens.
+    pub fn unreached(&self, ids: impl IntoIterator<Item = u32>) {
+        let ids: Vec<u32> = ids.into_iter().collect();
+        if !ids.is_empty() {
+            self.listen.unreached(&ids);
+        }
+    }
+
     pub fn set(&mut self, id: u32, outcome: Outcome) {
         self.listen.outcome(id, &outcome);
         self.outcomes.insert(id, outcome);
@@ -566,6 +576,10 @@ impl<P: Listen> Board<P> {
                 running: None,
             }),
         }
+    }
+
+    fn unreached(&self, ids: impl IntoIterator<Item = u32>) {
+        self.state.lock().unwrap().tally.unreached(ids);
     }
 
     fn outcome(&self, id: u32) -> Option<Outcome> {
