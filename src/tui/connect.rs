@@ -126,7 +126,13 @@ impl ConnectView {
     }
 
     fn is_done(&self, answer: &Answered) -> bool {
-        let mut lines = self.lines.iter().skip(answer.lines).map(Shown::as_str);
+        // Up to the next answer or the next step: what comes then is not about this one.
+        let after = self.answers.iter().map(|next| next.lines);
+        let end = after.filter(|lines| *lines > answer.lines).min();
+        let lines = &self.lines[answer.lines..end.unwrap_or(self.lines.len())];
+        let is_other = |line: &&str| STEPS.iter().any(|(_, start)| line.starts_with(start));
+        let lines = lines.iter().map(Shown::as_str);
+        let mut lines = lines.take_while(|line| !is_other(line));
         lines.any(|line| {
             DONE.iter().any(|done| line.starts_with(done)) || line.ends_with(NOTHING_TO_DO)
         })

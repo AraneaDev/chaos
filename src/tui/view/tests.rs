@@ -775,3 +775,52 @@ fn setup_that_has_said_nothing_yet_says_what_it_does() {
         assert!(text.contains("Looks which clients are here"), "{text}");
     }
 }
+
+#[test]
+fn a_later_step_of_setup_does_not_make_an_earlier_one_green() {
+    // What the first step says after the yes, how the next one starts, and its answer and end.
+    let changed = "/home/sam/claude_desktop_config.json has changed while this question was open, so nothing was written.\n\n";
+    let failed = "`claude mcp add` failed, so nothing was recorded for it. What it printed:\n    no access\n\n";
+    let cursor = "Cursor: add the MCP server `chaos` to /home/sam/.cursor/mcp.json:\n";
+    let there =
+        "Cursor: /home/sam/.cursor/mcp.json already has this entry `chaos`. Nothing to do.\n";
+    let mut wrong = Vec::new();
+    for (step, says) in [("Claude Desktop", changed), ("Claude Code", failed)] {
+        for (next, is_asked) in [(cursor, true), (there, false)] {
+            let mut state = connecting().swap_remove(0);
+            press(&mut state, KeyCode::Enter);
+            let says_it = |state: &mut State, text: &str| {
+                state.update(Event::Setup(Setup::Says(text.into())));
+            };
+            says_it(
+                &mut state,
+                &format!("{step}: add the MCP server `chaos`.\n"),
+            );
+            state.update(Event::Setup(Setup::AsksYes("Add it? [y/N] ".into())));
+            press(&mut state, KeyCode::Char('y'));
+            says_it(&mut state, says);
+            says_it(&mut state, next);
+            if is_asked {
+                state.update(Event::Setup(Setup::AsksYes("Add it? [y/N] ".into())));
+                press(&mut state, KeyCode::Char('y'));
+                says_it(&mut state, "Added.\n");
+            }
+            state.update(Event::Setup(Setup::Ended(Ok(()))));
+            let rows = rows(&drawn(&state, SIZES[0]));
+            let row = |name: &str| {
+                let name = format!("{name}  ");
+                rows.iter().find(|row| row.contains(&name)).unwrap()
+            };
+            if !row(step).contains("not done") {
+                wrong.push((step, is_asked));
+            }
+            let after = if is_asked {
+                "you said yes"
+            } else {
+                "nothing to ask"
+            };
+            assert!(row("Cursor").contains(after), "{rows:#?}");
+        }
+    }
+    assert_eq!(wrong, []);
+}
