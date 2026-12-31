@@ -2,7 +2,7 @@
 
 Chaos is a mutation testing tool for Python, TypeScript, JavaScript, PHP and Rust, written in Rust. It changes one source file in small ways, for example `>` to `>=`, and runs your tests against each change. A change that no test notices is a place where your tests are weak.
 
-It audits one file at a time, also when `chaos triage` goes through several, and runs the tests in a copy. The only file it writes in your project is `.chaos/ignored.json`, through a temporary file beside it, and only through `chaos ignore`.
+It audits one file at a time, also when `chaos triage` goes through several, and runs the tests in a copy. The only files it writes in your project are `.chaos/ignored.json`, through `chaos ignore` or the same key in `chaos tui`, and `chaos.toml`, when you change your settings in `chaos tui` and say yes. Each goes through a temporary file beside it.
 
 ## Install
 
@@ -126,7 +126,22 @@ chaos ignore <run> <number>... --reason TEXT
 chaos ignore <run> <number>... --remove
 chaos triage [<path>...] [--diff-base COMMIT] [--max-files N] [--time-limit SECONDS] [--strings | --no-strings] [--fresh] [--json]
 chaos check [<folder>] [--json]
+chaos tui [<folder>] [--light] [--ascii]
 ```
+
+### `chaos tui`
+
+`chaos tui` does all of this in one screen, in a terminal of at least 60 by 16. It opens on the files of the project, those whose tests miss the most first.
+
+![The files of a project in chaos tui](docs/tui.png)
+
+- `enter` opens a file: the changes its tests miss, each with the code around it. `i` ignores one with a reason, and `v` checks a run again after you added a test.
+- `a` audits the file you are at, `o` does it with options, and `A` audits all files in the list, one after another. You can go on in the app while it runs. `x` stops it, and nothing of a stopped file is saved.
+- `s` shows the settings of the project and your own. A change is written only after you have seen the lines that change and pressed `y`. Your comments and the order of the file stay as they are, and a file that changed in the meantime is not overwritten.
+- `m` shows what this machine can run and starts `chaos setup`, which shows each file and what it adds before it asks.
+- `n` shows the notes about the files, `?` lists all keys, and `q` quits.
+
+It uses the same runs, the same `.chaos/ignored.json` and the same settings as the commands, so you can switch between them at any time. `--light` is for a light background, `--ascii` for a terminal without the special signs. `NO_COLOR` turns the colours off.
 
 ### `chaos audit`
 
@@ -278,7 +293,7 @@ Ignored, written to /home/you/shop/.chaos/ignored.json:
           Amounts above 100 come in steps of 10, so 101 never occurs.
 ```
 
-The changes are written to `.chaos/ignored.json` in the project folder, the one with `chaos.toml`. It is meant to be committed, and it is the only file in your project that Chaos writes, and only through `ignore`. An entry names the file, the function, the statement without its layout, the kind of change, the change itself, which of equal changes in that function it is, and the reason:
+The changes are written to `.chaos/ignored.json` in the project folder, the one with `chaos.toml`. It is meant to be committed, and Chaos writes it only through `ignore`, on the command line, over MCP or in [`chaos tui`](#chaos-tui). An entry names the file, the function, the statement without its layout, the kind of change, the change itself, which of equal changes in that function it is, and the reason:
 
 ```json
 {
@@ -406,9 +421,9 @@ The skill teaches an agent the loop of the tools: `triage` to find the weakest f
 
 | Where | What | Written by |
 |---|---|---|
-| `.chaos/ignored.json` in the project folder | The changes set aside, with their reasons. Meant to be committed. | `chaos ignore` only |
-| `chaos.toml` in the project root | The settings of the project, see below | you |
-| `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml` | Your own settings: the allowed folders, project commands, Node, PHP and cargo, see [What is copied](#what-is-copied) | you |
+| `.chaos/ignored.json` in the project folder | The changes set aside, with their reasons. Meant to be committed. | `chaos ignore`, `chaos tui` |
+| `chaos.toml` in the project root | The settings of the project, see below | you, or `chaos tui` after you say yes |
+| `$XDG_CONFIG_HOME/chaos/config.toml`, else `~/.config/chaos/config.toml` | Your own settings: the allowed folders, project commands, Node, PHP and cargo, see [What is copied](#what-is-copied) | you, `chaos setup`, or `chaos tui` after you say yes |
 | `chaos/runs` in `$XDG_CACHE_HOME`, else `~/.cache` | One file per run, readable only by you: the changes with their numbers and results, and the fingerprint that reuse compares. `verify` and `ignore` read them. The last 200, or fewer when they take more than 500 MB together. | every audit, unless its report says why it has no run |
 | `chaos/sandboxes` in the same cache folder | The copies of the project in which the tests run, deleted at the end of each audit, or at the next audit after one was killed | every audit and `verify` |
 | `chaos/builds` in the same cache folder | For Rust, what cargo builds: one folder for each command and workspace, readable only by you, deleted at the end of the command, or by the next audit after one was killed | every audit, `verify` and triage of a Rust file that builds |
