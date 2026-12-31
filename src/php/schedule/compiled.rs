@@ -67,7 +67,8 @@ async fn try_with(lane: &mut Lane<'_>, whole: &[&Usable], files: &[PathBuf]) -> 
             .millis(&tests)
             .map_or_else(|| lane.half_of_the_time(), limit);
         let (ran, _) = lane.run_all(&tests, Source::Changed(None), limit).await?;
-        if ran.stopped_by.is_some() || !ran.end.is_same(&run.end) {
+        // Without it the run was no trial.
+        if ran.stopped_by.is_some() || !lane.used_compiled() || !ran.end.is_same(&run.end) {
             return Ok(false);
         }
     }

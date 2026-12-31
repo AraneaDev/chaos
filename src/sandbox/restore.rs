@@ -41,7 +41,7 @@ type Time = (i64, i64);
 /// What `stat` says about an entry. Two equal stamps mean that nothing was changed between,
 /// once the clock of the file system has moved on from `changed`. See `States::settle`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Stamp {
+pub(crate) struct Stamp {
     device: u64,
     inode: u64,
     /// Kind and permissions.
@@ -70,7 +70,7 @@ impl Stamp {
     }
 
     /// Of the entry itself when it is a link.
-    pub(super) fn of_path(path: &Path) -> io::Result<Stamp> {
+    pub(crate) fn of_path(path: &Path) -> io::Result<Stamp> {
         let name = c_string(path.as_os_str());
         Ok(Stamp::of(&stat_at(libc::AT_FDCWD, &name)?))
     }

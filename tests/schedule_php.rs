@@ -2394,6 +2394,95 @@ async fn a_change_that_exchanges_a_compiled_file_is_noticed() {
     }
 }
 
+/// Two folders with a file of the same name and date, and tests that load the one in `conf/now`.
+/// `does` is done before that, and `undoes` after it.
+async fn two_folders(does: &str, undoes: &str) -> World {
+    let code = "    public static function swaps(): bool { return false; }";
+    let body = format!(
+        "public function testLoads(): void {{
+        $conf = dirname(__DIR__) . '/conf';
+        {does}
+        $got = [require $conf . '/now/cfg.php', require $conf . '/next/cfg.php'];
+        {undoes}
+        self::assertSame('old', $got[0]);
+    }}"
+    );
+    let files = [
+        ("conf/now/cfg.php", "<?php return 'old';"),
+        ("conf/next/cfg.php", "<?php return 'new';"),
+    ];
+    let world = many(&body, code, &files).await;
+    let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+    for (name, _) in files {
+        let path = world.repo.join(name);
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(hour_ago).unwrap();
+    }
+    world
+}
+
+/// Afterwards every file is what it was. With the code from before, no test would notice the change.
+#[tokio::test]
+async fn a_change_that_swaps_two_folders_and_swaps_them_back_is_noticed() {
+    let swap = |from: &str, to: &str| {
+        format!(
+            "if (Price::swaps()) {{
+            rename(\"$conf/{from}\", \"$conf/tmp\");
+            rename(\"$conf/{to}\", \"$conf/{from}\");
+            rename(\"$conf/tmp\", \"$conf/{to}\");
+        }}"
+        )
+    };
+    let mut world = two_folders(&swap("now", "next"), &swap("now", "next")).await;
+    let results = world.audit().await;
+    assert!(
+        results.outcomes.values().all(|o| letter(o) == 'K'),
+        "{results:#?}"
+    );
+    if has_opcache() {
+        let swaps = world.mutants.iter().find(|m| m.line == 5).unwrap().id;
+        let runs = world.runs();
+        // Its first run says nothing, and the changes after it go on with the compiled code.
+        let at = runs.iter().position(|run| *run == (swaps, true)).unwrap();
+        assert_eq!(runs[at + 1], (swaps, false), "{runs:?}");
+        assert!(runs.last().unwrap().1, "{runs:?}");
+    }
+}
+
+/// Nothing is moved, so nothing is done again, although the folder is another one after each run.
+#[tokio::test]
+async fn tests_that_write_in_a_source_folder_keep_the_compiled_code() {
+    let writes = "file_put_contents($conf . '/now/made.txt', 'x');
+        file_put_contents(dirname(__DIR__) . '/src/made.php', '<?php return ' . getmypid() . ';');
+        self::assertSame(getmypid(), require dirname(__DIR__) . '/src/made.php');";
+    let mut world = two_folders(writes, "").await;
+    let results = world.audit().await;
+    let row = |m: &&Mutant| m.line > 5;
+    let rows: Vec<char> = (world.mutants.iter().filter(row))
+        .filter_map(|m| results.outcomes.get(&m.id).map(letter))
+        .collect();
+    assert!(rows.iter().all(|letter| *letter == 'K'), "{results:#?}");
+    let runs = world.runs();
+    let has = has_opcache();
+    assert!(runs[1..].iter().all(|(_, with)| *with == has), "{runs:?}");
+}
+
+/// This looks the same as moving `conf/now`, so the trial ends it, after one run.
+#[tokio::test]
+async fn tests_that_write_in_a_folder_and_in_the_one_above_do_without() {
+    let writes = "file_put_contents($conf . '/now/made.txt', 'x');
+        file_put_contents($conf . '/made.txt', 'x');";
+    let mut world = two_folders(writes, "").await;
+    let results = world.audit().await;
+    let row = |m: &&Mutant| m.line > 5;
+    let rows: Vec<char> = (world.mutants.iter().filter(row))
+        .filter_map(|m| results.outcomes.get(&m.id).map(letter))
+        .collect();
+    assert!(rows.iter().all(|letter| *letter == 'K'), "{results:#?}");
+    let with = world.runs().iter().filter(|(_, with)| *with).count();
+    assert_eq!(with, usize::from(has_opcache()));
+}
+
 /// `try_audit` looks for what stays behind.
 #[tokio::test]
 async fn nothing_of_the_compiled_code_stays_after_a_stop() {

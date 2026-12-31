@@ -18,6 +18,9 @@ use std::time::Duration;
 /// A session has a limit of its own, so this only keeps the sums finite.
 const NO_LIMIT: Duration = Duration::from_secs(2 * 86_400);
 
+/// Compiling takes a second or two. It only saves time, so it is not worth a long wait.
+const COMPILE_LIMIT: Duration = Duration::from_secs(60);
+
 pub struct Lane<'a> {
     work: &'a Work<'a>,
     sandbox: &'a Sandbox,
@@ -68,7 +71,7 @@ impl<'a> Lane<'a> {
     pub async fn compile(&mut self, files: &[PathBuf], tests: &[PathBuf]) -> Result<bool, Halt> {
         self.prepare(Source::Changed(None)).await?;
         let audited = self.sandbox.path_of(&self.work.ctx.project.file);
-        let limit = self.half_of_the_time();
+        let limit = self.half_of_the_time().min(COMPILE_LIMIT);
         let session = &mut self.session;
         let run = (self.work.bounds)
             .limited(NO_LIMIT, None, async |token, slot| {
@@ -77,6 +80,11 @@ impl<'a> Lane<'a> {
             })
             .await?;
         run.halt.map_or(Ok(run.result), Err)
+    }
+
+    /// Whether the last run had compiled code, and did not have to be done again without.
+    pub fn used_compiled(&self) -> bool {
+        self.session.used_compiled()
     }
 
     /// From now on every run compiles all it needs.
@@ -184,8 +192,8 @@ impl<'a> Lane<'a> {
         if !self.session.may_be_stale() {
             return Ok(end);
         }
-        // A test, or the mutant, changes files that were compiled before.
-        self.stop_compiled();
+        // A test, or the mutant, changes files that were compiled before, or moves their folder.
+        self.session.distrust_compiled();
         self.run_as_it_is(job, source, limit).await
     }
 

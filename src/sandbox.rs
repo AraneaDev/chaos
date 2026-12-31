@@ -28,7 +28,8 @@ use remove::{
 };
 pub(crate) use remove::{remove_tree, remove_unused, report};
 pub use restore::PutBackError;
-use restore::{Contents, Holds, Node, Stamp, States};
+pub(crate) use restore::Stamp;
+use restore::{Contents, Holds, Node, States};
 pub use session_folder::{Runtime, SessionFolder};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};

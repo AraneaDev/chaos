@@ -318,6 +318,8 @@ pub struct Session {
     compiled: Option<Compiled>,
     /// The last run had what is in `compiled`.
     used_compiled: bool,
+    /// The next run goes without it.
+    skips_compiled: bool,
 }
 
 impl Session {
@@ -345,6 +347,7 @@ impl Session {
             can_compile: runner.has_extension(compiled::EXTENSION),
             compiled: None,
             used_compiled: false,
+            skips_compiled: false,
         }
     }
 
@@ -433,7 +436,25 @@ impl Session {
 
     /// The last run may have used what a file was before, so it says nothing. See `Compiled`.
     pub fn may_be_stale(&self) -> bool {
-        self.used_compiled && self.compiled.as_ref().is_some_and(|all| !all.is_whole())
+        let is_stale = |all: &Compiled| !all.is_whole() || all.may_have_moved();
+        self.used_compiled && self.compiled.as_ref().is_some_and(is_stale)
+    }
+
+    /// The last run had compiled code.
+    pub fn used_compiled(&self) -> bool {
+        self.used_compiled
+    }
+
+    /// After a run that may be stale: the next one compiles all it needs. So do all others when the
+    /// files are not what they were, or when this happens too often to win time.
+    pub fn distrust_compiled(&mut self) {
+        self.skips_compiled = true;
+        if let Some(compiled) = &mut self.compiled {
+            compiled.note_in_vain();
+            if !compiled.is_whole() || !compiled.pays() {
+                self.compiled = None;
+            }
+        }
     }
 
     /// Takes over what a run of another session, without a mutant, has told: which tests there
@@ -566,9 +587,13 @@ impl Session {
     fn start(&mut self, job: &Job) -> Result<(Started, PathBuf), String> {
         let prepare = |error: io::Error| format!("Cannot prepare the run of the tests: {error}");
         let chosen = self.chosen(job)?;
-        let compiled = self.compiled.as_ref();
-        let compiled = compiled.filter(|compiled| compiled.is_for(&chosen.files));
-        let settings = compiled.map(|compiled| compiled::on(compiled.folder(), false));
+        let skips = std::mem::take(&mut self.skips_compiled);
+        let compiled = self.compiled.as_mut();
+        let compiled = compiled.filter(|compiled| !skips && compiled.is_for(&chosen.files));
+        let settings = compiled.map(|compiled| {
+            compiled.note_run();
+            compiled::on(compiled.folder(), false)
+        });
         self.used_compiled = settings.is_some();
         let settings = settings.unwrap_or_else(compiled::off);
         let (name, made) = self.next_run().map_err(prepare)?;

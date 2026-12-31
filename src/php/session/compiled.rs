@@ -11,12 +11,19 @@
 //! - The audited file is never in it.
 //! - After each run every one of these files has to be as it was. A date can be set by hand and moves
 //!   along with a file that gets another name, but the inode and `ctime` tell. See `is_whole`.
+//! - No folder above them may have been moved in that run. Moved away and back it leaves no trace on
+//!   the files in it, and in the meantime opcache takes a file of the same date for another. See
+//!   `may_have_moved`.
+//!
+//! A run without mutants shows whether the tests do the same with it, see `schedule::compiled`. What
+//! PHP works out while compiling, such as `'a' . 1.5`, it works out with the settings of the start.
+//! Of those that a script can set only `precision` counts there.
 
-use std::collections::BTreeSet;
+use crate::sandbox::Stamp;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -62,6 +69,11 @@ const KEEP: &str = "opcache.file_update_protection=1";
 /// Beyond the second itself, since the clock of the file system is a few milliseconds behind.
 const MARGIN: Duration = Duration::from_millis(20);
 
+/// How many shorter runs make up for one that is done again.
+const PER_RUN_AGAIN: u32 = 4;
+/// So many done again say nothing yet about the changes after it.
+const FREE: u32 = 2;
+
 /// How long to wait until the second is over in which the newest of these files was made: at most
 /// one. A file of a later date is never kept.
 pub fn wait_to_compile(files: &[PathBuf]) -> Duration {
@@ -90,29 +102,15 @@ pub(super) fn on(folder: &Path, keeps: bool) -> Vec<OsString> {
         .collect()
 }
 
-/// Everything about a file that changes when something else comes in its place.
-#[derive(Debug, PartialEq, Eq)]
-struct Stamp([i64; 7]);
-
-impl Stamp {
-    fn of(path: &Path) -> io::Result<Stamp> {
-        let meta = fs::symlink_metadata(path)?;
-        Ok(Stamp([
-            meta.dev() as i64,
-            meta.ino() as i64,
-            meta.len() as i64,
-            meta.mtime(),
-            meta.mtime_nsec(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-        ]))
-    }
-}
-
 #[derive(Debug)]
 pub(super) struct Compiled {
     folder: PathBuf,
     files: Vec<(PathBuf, Stamp)>,
+    /// Every folder above these files, as it was before the last run.
+    above: BTreeMap<PathBuf, Option<Stamp>>,
+    /// The runs that had it, and those of them that had to be done again although it was whole.
+    runs: u32,
+    in_vain: u32,
     /// The test files that may run with it.
     tests: BTreeSet<PathBuf>,
 }
@@ -122,12 +120,17 @@ impl Compiled {
     /// a test has made, are left out.
     pub fn new(folder: PathBuf, files: Vec<PathBuf>, tests: BTreeSet<PathBuf>) -> Compiled {
         let files = files.into_iter().filter_map(|path| {
-            let stamp = Stamp::of(&path).ok()?;
+            let stamp = Stamp::of_path(&path).ok()?;
             Some((path, stamp))
         });
+        let files: Vec<(PathBuf, Stamp)> = files.collect();
+        let above = files.iter().flat_map(|(path, _)| path.ancestors().skip(1));
         Compiled {
             folder,
-            files: files.collect(),
+            above: above.map(|path| (path.to_path_buf(), None)).collect(),
+            files,
+            runs: 0,
+            in_vain: 0,
             tests,
         }
     }
@@ -149,10 +152,95 @@ impl Compiled {
             && fs::symlink_metadata(&self.folder).is_ok_and(is_open)
     }
 
+    /// Before each run that has it. Putting the copy back changes folders too, so how they were
+    /// earlier says nothing.
+    pub fn note_run(&mut self) {
+        self.runs += 1;
+        for (path, stamp) in &mut self.above {
+            *stamp = Stamp::of_path(path).ok();
+        }
+    }
+
+    /// Whether one of the folders can have had another name for a while in the last run. That changes
+    /// the `ctime` of the folder and that of the one it is in. A test that only makes or removes a
+    /// file changes one folder, which is common and does no harm.
+    pub fn may_have_moved(&self) -> bool {
+        let is_changed =
+            |(path, stamp): &(&PathBuf, &Option<Stamp>)| Stamp::of_path(path).ok() != **stamp;
+        let changed: BTreeSet<&Path> = (self.above.iter().filter(is_changed))
+            .map(|(path, _)| &**path)
+            .collect();
+        let mut parents = changed.iter().filter_map(|path| path.parent());
+        parents.any(|parent| changed.contains(parent))
+    }
+
+    /// The last run is done again without it.
+    pub fn note_in_vain(&mut self) {
+        self.in_vain += 1;
+    }
+
+    /// Whether the runs that it shortens make up for those that are done again.
+    pub fn pays(&self) -> bool {
+        self.in_vain.saturating_sub(FREE) * PER_RUN_AGAIN <= self.runs
+    }
+
     /// Whether nothing has happened to these files. When something has, a test can have got what one
     /// of them was before.
     pub fn is_whole(&self) -> bool {
         let mut files = self.files.iter();
-        files.all(|(path, stamp)| Stamp::of(path).is_ok_and(|now| now == *stamp))
+        files.all(|(path, stamp)| Stamp::of_path(path).is_ok_and(|now| now == *stamp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Longer than the clock of a file system takes for a step.
+    fn wait() {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_folder_that_was_moved_away_and_back_is_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let at = |name: &str| root.join(name);
+        fs::create_dir_all(at("a/b/c")).unwrap();
+        fs::write(at("a/b/c/d.php"), "").unwrap();
+        let files = vec![at("a/b/c/d.php"), at("a/gone.php")];
+        let mut compiled = Compiled::new(at("cache"), files, BTreeSet::new());
+        for moved in ["a", "a/b", "a/b/c"] {
+            wait();
+            compiled.note_run();
+            assert!(!compiled.may_have_moved(), "{moved}");
+            wait();
+            fs::rename(at(moved), at("x")).unwrap();
+            fs::rename(at("x"), at(moved)).unwrap();
+            assert!(compiled.may_have_moved(), "{moved}");
+            assert!(compiled.is_whole(), "{moved}");
+        }
+        for written in ["a", "a/b", "a/b/c"] {
+            wait();
+            compiled.note_run();
+            wait();
+            fs::write(at(written).join("new"), "").unwrap();
+            assert!(!compiled.may_have_moved(), "{written}");
+        }
+    }
+
+    #[test]
+    fn it_has_to_pay() {
+        let mut compiled = Compiled::new(PathBuf::new(), Vec::new(), BTreeSet::new());
+        for _ in 0..FREE {
+            compiled.note_run();
+            compiled.note_in_vain();
+            assert!(compiled.pays());
+        }
+        compiled.note_run();
+        compiled.note_in_vain();
+        assert!(!compiled.pays());
+        compiled.note_run();
+        assert!(compiled.pays());
     }
 }
