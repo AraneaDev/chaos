@@ -7,9 +7,11 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 
 /// The text with a dot for each character that a terminal would act on or not show. Line ends and
-/// tabs stay.
+/// tabs stay, and so do the marks that join letters and emoji. Those only change how a character
+/// looks.
 pub(crate) fn safe(text: &str) -> Cow<'_, str> {
-    let is_kept = |c: char| matches!(c, '\n' | '\t') || !is_hidden(c);
+    let is_kept =
+        |c: char| matches!(c, '\n' | '\t' | '\u{200c}' | '\u{200d}' | '\u{fe0f}') || !is_hidden(c);
     if text.chars().all(is_kept) {
         return Cow::Borrowed(text);
     }
@@ -75,7 +77,7 @@ mod tests {
 
     #[test]
     fn text_keeps_its_lines_and_tabs_and_nothing_else_that_is_hidden() {
-        let clean = "a\n\tb é 乱 ─\n";
+        let clean = "a\n\tb é 乱 ─ ✔\u{fe0f} 👩\u{200d}🔬 \u{645}\u{6cc}\u{200c}\u{631}\n";
         assert!(matches!(safe(clean), Cow::Borrowed(text) if text == clean));
         assert_eq!(
             safe("a\r\n\tb\rc\u{1b}[2J\u{7}\u{9b}\u{202e}\u{200b}\n"),
