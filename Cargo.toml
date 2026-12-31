@@ -18,7 +18,7 @@ oxc_parser = { version = "=0.163.0", default-features = false }
 oxc_regular_expression = "=0.163.0"
 oxc_semantic = "=0.163.0"
 oxc_span = "=0.163.0"
-oxc_syntax = "=0.163.0"
+oxc_syntax = "=0.165.1"
 mago-allocator = "=1.69.1"
 mago-database = "=1.69.1"
 mago-span = "=1.69.1"
