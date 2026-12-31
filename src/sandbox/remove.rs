@@ -3,6 +3,7 @@
 //! temporary folders. Nothing here follows a link or enters another mount, and a folder that
 //! is not a sandbox of Chaos is never touched.
 
+use crate::out::safe;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs;
 use std::io::{self, Write};
@@ -24,7 +25,7 @@ pub(crate) fn report(what: &str, path: &Path, error: &io::Error) {
     let _ = writeln!(
         io::stderr(),
         "chaos: cannot delete {what} {}: {error}",
-        path.display()
+        safe(&path.display().to_string())
     );
 }
 

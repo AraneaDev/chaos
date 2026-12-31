@@ -9,6 +9,7 @@ use crate::audit::{AuditError, AuditRequest, audit, blocking, line_range, time_l
 use crate::config::UserSettings;
 use crate::host::{CheckReport, report};
 use crate::ignored::{IgnoreReport, ignore};
+use crate::out::say;
 use crate::report::{ProgressText, Report, Shown, in_order};
 use crate::runs::RunId;
 use crate::schedule::Progress;
@@ -690,7 +691,7 @@ pub async fn serve(user: UserSettings) -> Result<(), ServeError> {
     let output = take_stdout().map_err(ServeError::Stdio)?;
     // The check ran once at the start, and every audit of this server goes by it.
     for line in user.host.text().lines() {
-        eprintln!("chaos: {line}");
+        say(line);
     }
     let mut signals = Signals {
         interrupt: signal(SignalKind::interrupt()).map_err(ServeError::Signals)?,
@@ -740,7 +741,7 @@ pub async fn serve(user: UserSettings) -> Result<(), ServeError> {
     loop {
         tokio::select! {
             () = &mut cleanup => return Ok(()),
-            () = signals.next() => eprintln!("chaos: still cleaning up, please wait"),
+            () = signals.next() => say("still cleaning up, please wait"),
         }
     }
 }

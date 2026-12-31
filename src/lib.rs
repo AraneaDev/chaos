@@ -1,3 +1,6 @@
+// What is printed goes through `out`, which makes it safe for a terminal.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 pub mod audit;
 pub mod changed;
 pub mod cli;
@@ -11,6 +14,7 @@ pub mod ignored;
 pub mod limits;
 pub mod mcp;
 pub mod mutant;
+mod out;
 pub mod php;
 pub mod process;
 pub mod project;

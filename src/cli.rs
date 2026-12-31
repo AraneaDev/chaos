@@ -5,6 +5,7 @@ use crate::audit::{AuditError, AuditRequest, audit, line_range, list, time_limit
 use crate::config::{UserSettings, load_user_settings};
 use crate::host::{Env, check, report};
 use crate::ignored::ignore;
+use crate::out::{print, print_json, say, say_below, show_progress};
 use crate::release::{asset_name, release_key};
 use crate::report::{ProgressText, Shown, list_json, list_text};
 use crate::runs::RunId;
@@ -283,7 +284,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 }
 
 pub(crate) fn fail(message: &str) -> ExitCode {
-    eprintln!("chaos: {message}");
+    say(message);
     ExitCode::from(1)
 }
 
@@ -309,16 +310,15 @@ fn run_check(args: &CheckArgs, user: &UserSettings) -> ExitCode {
         Ok(report) => report,
         Err(error) => return fail(&error),
     };
-    let text = if args.json {
+    let printed = if args.json {
         match serde_json::to_string_pretty(&report) {
-            Ok(json) => json + "\n",
+            Ok(json) => print_json(&(json + "\n")),
             Err(error) => return fail(&format!("cannot write the result as JSON: {error}")),
         }
     } else {
-        report.text()
+        print(&report.text())
     };
-    let mut out = std::io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+    match printed {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&format!("cannot write the result: {error}")),
     }
@@ -370,8 +370,7 @@ fn run_self_update(args: &SelfUpdateArgs) -> ExitCode {
         ),
         Err(error) => return fail(&error.to_string()),
     };
-    let mut out = std::io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+    match print(&text) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&format!("cannot write the result: {error}")),
     }
@@ -499,9 +498,9 @@ async fn run_and_print<R: Shown, P: ProgressText>(
                 _ = hangup.recv() => {}
             }
             if on_signal.is_cancelled() {
-                eprintln!("chaos: still cleaning up, please wait");
+                say("still cleaning up, please wait");
             } else {
-                eprintln!("\nchaos: stopping, cleaning up");
+                say_below("stopping, cleaning up");
             }
             on_signal.cancel();
         }
@@ -510,31 +509,29 @@ async fn run_and_print<R: Shown, P: ProgressText>(
     let show = std::io::stderr().is_terminal();
     let result = work(stop, &|progress: P| {
         if show {
-            eprint!("\r{}\x1b[K", progress.text());
-            let _ = std::io::stderr().flush();
+            show_progress(&progress.text());
         }
     })
     .await;
     if show {
-        eprint!("\r\x1b[K");
+        show_progress("");
     }
     match result {
         Ok(report) => {
             for note in report.notes() {
-                eprintln!("chaos: {note}");
+                say(note);
             }
-            let text = if json {
+            let printed = if json {
                 match serde_json::to_string_pretty(&report) {
-                    Ok(json) => json + "\n",
+                    Ok(json) => print_json(&(json + "\n")),
                     Err(error) => {
                         return fail(&format!("cannot write the report as JSON: {error}"));
                     }
                 }
             } else {
-                report.text()
+                print(&report.text())
             };
-            let mut out = std::io::stdout().lock();
-            match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+            match printed {
                 Ok(()) => match report.error() {
                     Some(error) => fail(error),
                     None => ExitCode::SUCCESS,
@@ -544,7 +541,7 @@ async fn run_and_print<R: Shown, P: ProgressText>(
         }
         Err(AuditError::Noted { error, notes }) => {
             for note in &notes {
-                eprintln!("chaos: {note}");
+                say(note);
             }
             fail(&error.to_string())
         }
@@ -578,16 +575,15 @@ fn run_list(args: AuditArgs, user: &UserSettings) -> ExitCode {
         Ok(listing) => listing,
         Err(error) => return fail(&error.to_string()),
     };
-    let text = if json {
+    let printed = if json {
         match list_json(&listing) {
-            Ok(json) => json + "\n",
+            Ok(json) => print_json(&(json + "\n")),
             Err(error) => return fail(&format!("cannot write the list as JSON: {error}")),
         }
     } else {
-        list_text(&listing)
+        print(&list_text(&listing))
     };
-    let mut out = std::io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+    match printed {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&format!("cannot write the list: {error}")),
     }
