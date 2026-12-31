@@ -248,7 +248,7 @@ fn tiles(state: &State, c: &mut Canvas) {
             LOOK,
             match without {
                 0 => "none is left to audit".into(),
-                _ => "press a to audit a file".into(),
+                _ => "press A for all of them".into(),
             },
         ),
         (title, number, Ink(super::Role::Second, false), below),

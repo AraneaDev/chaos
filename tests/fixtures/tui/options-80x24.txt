@@ -1,0 +1,24 @@
+乱 chaos   ▸ / to search                                         shop · 15 files
+  77 score of all files   79 survived   27 not reached   4 without an audit
+
+  FILE                               SCORE      SURVIVED  NOT REACHED      AGE
+▌ src/Cart/Coupon.php           ✕   0 ━━━━━━━━         0           14       2h
+  ▌
+  ▌  AUDIT WITH OPTIONS
+  ▌
+  ▌  src/Cart/Coupon.php
+  ▌
+  ▌ ▌ only changed since commit    ▌
+  ▌   text in quotes               as the settings say
+  ▌   time limit in seconds        as the settings say
+  ▌   earlier results              use what is still true
+  ▌
+  ▌  A commit, branch or tag. The rest of the file is left out.
+  ▌
+     +         if ($age >= 65) {
+  24               return $sum * 0.9;
+  25           }
+
+  No test notices what happens exactly on this limit.
+
+enter start   ↑↓ move   esc cancel

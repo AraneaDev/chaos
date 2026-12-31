@@ -53,6 +53,7 @@ fn screen(state: &State, c: &mut Canvas) {
                     ("↑↓", "move"),
                     ("enter", "open"),
                     ("a", "audit"),
+                    ("A", "audit all"),
                     ("v", "verify"),
                     ("/", "search"),
                     ("tab", "folders"),

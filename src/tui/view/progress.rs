@@ -1,11 +1,13 @@
 //! What runs, how far it is, and how it ended.
 
-use super::super::canvas::{ACCENT, BOLD, Canvas, GOOD, LOOK, QUIET, TEXT, TITLE, WRONG};
-use super::super::job::{Job, Phase, Task};
-use super::super::look::Ground;
+use super::super::canvas::{
+    ACCENT, BOLD, Canvas, GOOD, Ink, LOOK, QUIET, TEXT, TITLE, WRONG, bold_if, quiet,
+};
+use super::super::job::{Job, Part, Phase, Task, Worst};
+use super::super::look::{Ground, Role};
 use super::super::state::State;
 use super::super::text::{Shown, shown, took};
-use super::{Hint, top};
+use super::{Hint, files, scroll, top};
 use ratatui::layout::Rect;
 
 pub fn draw(state: &State, c: &mut Canvas) -> &'static [Hint] {
@@ -15,6 +17,7 @@ pub fn draw(state: &State, c: &mut Canvas) -> &'static [Hint] {
     let what = match job.task {
         Task::Audit => "audit of ",
         Task::Verify => "verify ",
+        Task::Several => "audit of ",
     };
     let time = job.ended.unwrap_or(state.now).saturating_sub(job.began);
     let time = shown(match job.ended {
@@ -31,6 +34,7 @@ pub fn draw(state: &State, c: &mut Canvas) -> &'static [Hint] {
     match job.is_busy() {
         true if state.leaving.is_some() => &[],
         true => &[("esc", "back, it goes on"), ("x", "stop")],
+        false if !job.parts.is_empty() => &[("↑↓", "move"), ("enter", "open"), ("esc", "back")],
         false => &[("esc", "back"), ("a", "audit again")],
     }
 }
@@ -58,7 +62,18 @@ fn bar(state: &State, job: &Job, c: &mut Canvas) {
         );
     }
     c.bar(x, 5, end - x, job.done, job.total, ink);
+    let runs = job
+        .parts
+        .iter()
+        .position(|p| matches!(p.part, Part::Runs { .. }));
+    let file = runs.filter(|_| job.phase != Phase::Stopping).map(|at| {
+        let name = job.parts[at].name.as_str();
+        shown(format!("file {} of {} · {name}", at + 1, job.parts.len()))
+    });
     let (left, right): (Shown, Shown) = match &job.phase {
+        Phase::Starting if job.task == Task::Several && job.parts.is_empty() => {
+            ("Counts the changes in each file.".into(), Shown::default())
+        }
         Phase::Starting => (
             "Copies the project and runs the tests once without a change.".into(),
             Shown::default(),
@@ -81,6 +96,7 @@ fn bar(state: &State, job: &Job, c: &mut Canvas) {
         ),
         Phase::Done(says) => (says.clone(), Shown::default()),
     };
+    let left = file.unwrap_or(left);
     let from = end - right.width();
     c.put(x, 7, from.saturating_sub(2), left, QUIET);
     c.put(from, 7, end, right, QUIET);
@@ -89,6 +105,9 @@ fn bar(state: &State, job: &Job, c: &mut Canvas) {
 fn below(state: &State, job: &Job, c: &mut Canvas) {
     let end = c.area().width - 2;
     let bottom = c.area().height - 2;
+    if !job.parts.is_empty() {
+        return parts(state, job, c);
+    }
     let (title, lines): (&'static str, Vec<Shown>) = match &job.phase {
         Phase::Failed(lines) => ("WHY", lines.clone()),
         Phase::Stopped => (
@@ -110,9 +129,180 @@ fn below(state: &State, job: &Job, c: &mut Canvas) {
             ],
         ),
     };
-    c.put(2, 11, end, title, TITLE);
-    let lines = lines.iter().flat_map(|line| line.wrap((end - 2).min(100)));
-    for (y, line) in (13..bottom).zip(lines) {
-        c.put(2, y, end, line, TEXT);
+    text(c, Rect::new(0, 10, end + 2, bottom - 10), title, &lines);
+}
+
+/// A panel with a title and lines, at most as high as `area`.
+fn text(c: &mut Canvas, area: Rect, title: &'static str, lines: &[Shown]) {
+    let (x, end) = (area.x + 2, area.right() - 2);
+    let lines = lines.iter().flat_map(|line| line.wrap((end - x).min(100)));
+    let lines: Vec<Shown> = lines.collect();
+    let height = area.height.min(lines.len() as u16 + 4);
+    let area = Rect::new(area.x, area.y, area.width, height);
+    c.panel(area, Ground::Panel, None);
+    c.put(x, area.y + 1, end, title, TITLE);
+    for (y, line) in (area.y + 3..area.bottom().saturating_sub(1)).zip(lines) {
+        c.put(x, y, end, line, TEXT);
+    }
+}
+
+/// The files that are done with their worst places, the weakest first.
+fn worst(job: &Job, c: &mut Canvas, area: Rect) {
+    c.panel(area, Ground::Panel, None);
+    let (x, end) = (area.x + 2, area.right() - 2);
+    let mut done: Vec<(u8, &Shown, &Worst)> = Vec::new();
+    for part in &job.parts {
+        if let Part::Done {
+            score: Some(score),
+            worst: Some(worst),
+            ..
+        } = &part.part
+        {
+            done.push((*score, &part.name, worst));
+        }
+    }
+    done.sort_by_key(|(score, ..)| *score);
+    let title = match job.is_busy() {
+        true => "WORST SO FAR",
+        false => "WORST PLACES",
+    };
+    c.put(x, area.y + 1, end, title, TITLE);
+    if done.is_empty() {
+        c.put(x, area.y + 3, end, "Nothing was missed yet.", QUIET);
+    }
+    let name_end = x + (end - x) / 3;
+    for (y, (_, name, worst)) in (area.y + 3..area.bottom() - 1).zip(done) {
+        c.path(x, y, name_end, name, false);
+        c.number(y, name_end + 6, worst.line as usize, QUIET);
+        c.put(
+            name_end + 8,
+            y,
+            name_end + 19,
+            worst.mutator.clone(),
+            Ink(Role::Second, false),
+        );
+        c.put(name_end + 20, y, end, worst.change.clone(), TEXT);
+    }
+}
+
+/// Several files, each with how far it is.
+fn parts(state: &State, job: &Job, c: &mut Canvas) {
+    let width = c.area().width;
+    let (end, bottom) = (width - 2, c.area().height - 2);
+    let (time, missed, count) = (end, end - 9, end - 20);
+    let bar = (width / 5).clamp(8, 40);
+    let name = count - 10 - bar;
+    let selected = &job.parts[job.row.min(job.parts.len() - 1)];
+    let (title, about): (&'static str, Vec<Shown>) = match &selected.part {
+        Part::Failed(reason) => ("WHY IT FAILED", vec![reason.clone()]),
+        _ if job.phase == Phase::Stopped => (
+            "WHAT IS LEFT OF IT",
+            vec!["Files that were done keep their result. The rest has none of this audit.".into()],
+        ),
+        _ if state.leaving.is_some() => {
+            ("LEAVING", vec!["The app closes as soon as this is done.".into()])
+        }
+        _ if job.is_busy() => (
+            "YOU CAN GO ON",
+            vec![
+                "Press esc to look at other files. The audit goes on, and the first row shows how far it is.".into(),
+                "Press x to stop. Files that are done keep their result.".into(),
+            ],
+        ),
+        _ => ("GO ON", vec!["Press enter on a file to see its places.".into()]),
+    };
+    let is_big = width >= 100 && c.area().height >= 32;
+    let end_of_list = if is_big {
+        let height = (c.area().height / 3).clamp(11, 16);
+        let below = Rect::new(0, bottom - height, width, height);
+        let left = width * 5 / 8;
+        worst(job, c, Rect::new(0, below.y, left - 1, height));
+        let right = Rect::new(left, below.y, width - left, height);
+        // As high as the one beside it.
+        c.panel(right, Ground::Panel, None);
+        text(c, right, title, &about);
+        below.y - 1
+    } else {
+        let has_news = !matches!(title, "YOU CAN GO ON" | "GO ON");
+        let about = about.iter().filter(|_| has_news);
+        let about: Vec<Shown> = about.flat_map(|line| line.wrap(end - 2)).take(3).collect();
+        let first = bottom - about.len() as u16;
+        for (y, line) in (first..).zip(&about) {
+            c.put(2, y, end, line.clone(), TEXT);
+        }
+        first - u16::from(!about.is_empty())
+    };
+    c.put(4, 10, name, "FILE", TITLE);
+    if bar >= 16 {
+        c.put(name, 10, count - 6, "TESTED", TITLE);
+    }
+    c.right(4, 10, count, "DONE", TITLE);
+    c.right(4, 10, missed, "MISSED", TITLE);
+    c.right(4, 10, time, "TIME", TITLE);
+    let room = usize::from(end_of_list.saturating_sub(12));
+    let from = scroll(job.row, job.parts.len(), room);
+    for (index, part) in job.parts.iter().enumerate().skip(from).take(room) {
+        let y = 12 + (index - from) as u16;
+        let is_selected = index == job.row;
+        if is_selected {
+            c.select(Rect::new(0, y, width, 1), true);
+        } else if (index - from) % 2 == 1 {
+            c.fill(Rect::new(0, y, width, 1), Ground::Stripe);
+        }
+        let quiet = quiet(is_selected);
+        let is_waiting = matches!(part.part, Part::Waits | Part::Nothing);
+        match is_waiting {
+            true => _ = c.put(4, y, name - 1, part.name.cut_path(name - 5), quiet),
+            false => c.path(4, y, name - 1, &part.name, is_selected),
+        }
+        let (sign, ink, done) = match &part.part {
+            Part::Waits => ("·", quiet, 0),
+            Part::Nothing => ("·", quiet, part.total),
+            Part::Runs { before, .. } => (
+                "▸",
+                ACCENT,
+                job.done.saturating_sub(*before).min(part.total),
+            ),
+            Part::Done { score, .. } => {
+                let (sign, ink) = score.map_or(("·", quiet), files::sign);
+                (sign, ink, part.total)
+            }
+            Part::Failed(_) => ("✕", WRONG, 0),
+        };
+        c.put(2, y, 4, sign, ink);
+        match &part.part {
+            Part::Failed(_) => c.right(name, y, missed, "failed", WRONG),
+            Part::Nothing => c.right(name, y, missed, "nothing to change", quiet),
+            _ => {
+                c.bar(name, y, bar, done, part.total, ink);
+                c.right(
+                    name + bar,
+                    y,
+                    count,
+                    shown(format!("{done}/{}", part.total)),
+                    quiet,
+                );
+            }
+        }
+        match &part.part {
+            Part::Done {
+                missed: number,
+                seconds,
+                ..
+            } => {
+                c.number(y, missed, *number, bold_if(is_selected));
+                c.right(missed, y, time, shown(took(*seconds)), quiet);
+            }
+            Part::Runs { since, .. } if job.is_busy() => {
+                c.right(
+                    missed,
+                    y,
+                    time,
+                    shown(took(state.now.saturating_sub(*since))),
+                    quiet,
+                );
+            }
+            _ => {}
+        }
     }
 }

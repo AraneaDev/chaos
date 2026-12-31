@@ -3,7 +3,7 @@
 ▌                                                 ▌                                                 ▌                                                 ▌
 ▌ SCORE OF ALL FILES                              ▌ SURVIVED                                        ▌ WITHOUT AN AUDIT                                ▌ IGNORED
 ▌ 77  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━   ▌ 79                                              ▌ 4                                               ▌ 1
-▌ 463 changes in 11 files                         ▌ and 27 not reached                              ▌ press a to audit a file                         ▌ changes, each with a reason
+▌ 463 changes in 11 files                         ▌ and 27 not reached                              ▌ press A for all of them                         ▌ changes, each with a reason
 ▌                                                 ▌                                                 ▌                                                 ▌
 
 
@@ -47,4 +47,4 @@
                                    No test notices what happens exactly on this limit.
 
 
-↑↓ move   enter open   a audit   v verify   / search   tab folders                                                                                                                       ? help   q quit
+↑↓ move   enter open   a audit   A audit all   v verify   / search   tab folders                                                                                                         ? help   q quit

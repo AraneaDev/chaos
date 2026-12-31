@@ -436,3 +436,89 @@ fn only_what_is_ignored_comes_back() {
     press(&mut state, KeyCode::Char(' '));
     assert!(said(&state).starts_with("This cannot be chosen"));
 }
+
+#[test]
+fn all_files_in_the_list_go_after_a_yes() {
+    let mut state = with_files();
+    press(&mut state, KeyCode::Char('/'));
+    type_in(&mut state, "web/");
+    press(&mut state, KeyCode::Enter);
+    press(&mut state, KeyCode::Char('A'));
+    assert!(matches!(&state.dialog, Some(Dialog::AuditAll(files, 0)) if files.len() == 4));
+    assert_eq!(press(&mut state, KeyCode::Enter), []);
+    let actions = press(&mut state, KeyCode::Char('y'));
+    let [Action::Order(Order::AuditAll(files))] = &actions[..] else {
+        panic!("{actions:?}");
+    };
+    // The one without an audit goes first.
+    assert!(files[0].ends_with("columns.ts"), "{files:?}");
+    let (sort, check) = (
+        Shown::from("web/table/sort.ts"),
+        Shown::from("web/forms/check.ts"),
+    );
+    let chosen = vec![(sort.clone(), 30), (check.clone(), 10)];
+    state.update(Event::News(News::Chosen(chosen)));
+    state.update(Event::News(News::Started(sort.clone())));
+    state.update(Event::Progress {
+        done: 30,
+        total: 40,
+    });
+    press(&mut state, KeyCode::Enter);
+    assert!(state.shows_job, "it has no result yet");
+    let row = News::Audited {
+        name: sort,
+        score: Some(60),
+        missed: 12,
+        worst: None,
+    };
+    state.update(Event::News(row));
+    state.update(Event::News(News::Started(check.clone())));
+    let job = state.job.as_ref().unwrap();
+    assert_eq!((job.row, job.total), (1, 40), "the reader goes along");
+    assert_eq!(
+        job.parts[1].part,
+        Part::Runs {
+            since: state.now,
+            before: 30
+        }
+    );
+    press(&mut state, KeyCode::Up);
+    state.update(Event::News(News::Failed(check, "No test.".into())));
+    press(&mut state, KeyCode::Enter);
+    assert_eq!(state.open.as_ref().unwrap().file, file("web/table/sort.ts"));
+}
+
+#[test]
+fn no_more_files_go_at_once_than_a_triage_takes() {
+    let mut state = with_files();
+    let mut many = listing();
+    let one = many.rows[0].clone();
+    for at in 0..40 {
+        let mut row = one.clone();
+        row.file = file(&format!("{at}.php"));
+        many.rows.push(row);
+    }
+    let left = many.rows.iter().filter(|row| row.off.is_none()).count() - MAX_FILES;
+    state.update(Event::Listed(many));
+    press(&mut state, KeyCode::Char('A'));
+    let Some(Dialog::AuditAll(files, left_out)) = &state.dialog else {
+        panic!("no question");
+    };
+    assert_eq!((files.len(), *left_out), (MAX_FILES, left));
+}
+
+#[test]
+fn an_audit_can_have_options() {
+    let mut state = with_files();
+    press(&mut state, KeyCode::Char('o'));
+    type_in(&mut state, "main");
+    let wishes = Wishes {
+        diff_base: Some("main".into()),
+        ..Wishes::default()
+    };
+    let order = Order::Audit(file("src/Cart/Coupon.php"), wishes);
+    assert_eq!(press(&mut state, KeyCode::Enter), [Action::Order(order)]);
+    let mut state = auditing();
+    press(&mut state, KeyCode::Char('o'));
+    assert!(state.dialog.is_none() && said(&state).contains("runs already"));
+}

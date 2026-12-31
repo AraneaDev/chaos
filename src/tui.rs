@@ -8,6 +8,7 @@ mod input;
 mod job;
 mod kit;
 mod look;
+mod options;
 #[cfg(test)]
 mod samples;
 mod state;

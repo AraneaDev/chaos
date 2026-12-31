@@ -1,9 +1,11 @@
 //! Questions on top of the screen.
 
-use super::super::canvas::{BOLD, Canvas, QUIET, TEXT, WRONG};
+use super::super::canvas::{BOLD, Canvas, Ink, KEY, QUIET, TEXT, WRONG, quiet};
+use super::super::input::Field;
 use super::super::look::Ground;
+use super::super::options::{Options, ROWS};
 use super::super::state::{Asking, Dialog};
-use super::super::text::{Shown, shown};
+use super::super::text::{Shown, many, shown};
 use super::file::change_text;
 use super::{Hint, dialog};
 use ratatui::layout::Rect;
@@ -13,12 +15,26 @@ pub fn draw(asked: &Dialog, c: &mut Canvas) -> &'static [Hint] {
     match asked {
         Dialog::StopAndQuit => question(
             c,
-            "STOP THE AUDIT AND QUIT?",
+            "STOP THE AUDIT AND QUIT?".into(),
             &[
                 shown("An audit is running. Nothing of it is saved when it stops now."),
                 shown("Files that were done before keep their result."),
             ],
         ),
+        Dialog::AuditAll(files, left_out) => {
+            let mut lines = vec![shown(
+                "They run one after another, those with the most changes first. This can take a while, and an hour at most.",
+            )];
+            if *left_out > 0 {
+                lines.push(shown(format!(
+                    "{} more in the list. Search, or choose a folder, to audit those.",
+                    many(*left_out, "file")
+                )));
+            }
+            let title = format!("AUDIT {}?", many(files.len(), "file").to_uppercase());
+            question(c, shown(title), &lines)
+        }
+        Dialog::Options(name, options) => options_box(c, name, options),
         Dialog::Ignore(asking) => {
             let at = changes(c, asking, "IGNORE", 5);
             c.put(
@@ -99,10 +115,73 @@ fn answer(c: &mut Canvas, asking: &Asking, below: Shown, x: u16, y: u16, end: u1
     }
 }
 
-fn question(c: &mut Canvas, title: &'static str, lines: &[Shown]) -> &'static [Hint] {
+/// The parts of a value, and whether it is typed.
+type Value = (Vec<(Shown, Ink)>, bool);
+
+fn options_box(c: &mut Canvas, name: &Shown, options: &Options) -> &'static [Hint] {
+    let at = dialog(c, 76, ROWS as u16 + 8, "AUDIT WITH OPTIONS".into(), "");
+    c.put(at.x, at.y, at.right(), name.cut_path(at.width), BOLD);
+    let choice = |text: &'static str| (vec![(Shown::from(text), TEXT)], false);
+    let field = |field: &Field, at: usize, none: &'static str| {
+        let is_here = options.row == at;
+        match field.is_empty() && !is_here {
+            true => (vec![(Shown::from(none), QUIET)], true),
+            false if is_here => (field.parts_in(30), true),
+            false => (field.parts(false), true),
+        }
+    };
+    let rows: [(&'static str, Value); ROWS] = [
+        (
+            "only changed since commit",
+            field(&options.since, 0, "audit every line"),
+        ),
+        (
+            "text in quotes",
+            choice(["as the settings say", "change it too", "leave it out"][options.strings]),
+        ),
+        (
+            "time limit in seconds",
+            field(&options.time_limit, 2, "as the settings say"),
+        ),
+        (
+            "earlier results",
+            choice(if options.fresh {
+                "test everything again"
+            } else {
+                "use what is still true"
+            }),
+        ),
+    ];
+    for (index, (what, (parts, is_field))) in rows.into_iter().enumerate() {
+        let y = at.y + 2 + index as u16;
+        let is_here = index == options.row;
+        if is_here {
+            c.select(Rect::new(at.x - 1, y, at.width + 2, 1), true);
+        }
+        c.put(at.x + 1, y, at.x + 29, what, quiet(is_here));
+        let x = c.parts(at.x + 30, y, at.right() - 8, &parts);
+        if is_here && !is_field {
+            c.put(x + 2, y, at.right(), "space", KEY);
+        }
+    }
+    let below: Shown = match options.row {
+        0 => "A commit, branch or tag. The rest of the file is left out.".into(),
+        _ => Shown::default(),
+    };
+    let (text, ink) = match &options.error {
+        Some(error) => (error.clone(), WRONG),
+        None => (below, QUIET),
+    };
+    for (y, line) in (at.y + 3 + ROWS as u16..at.bottom()).zip(text.wrap(at.width)) {
+        c.put(at.x, y, at.right(), line, ink);
+    }
+    &[("enter", "start"), ("↑↓", "move"), ("esc", "cancel")]
+}
+
+fn question(c: &mut Canvas, title: Shown, lines: &[Shown]) -> &'static [Hint] {
     let width = 64;
     let lines: Vec<Shown> = lines.iter().flat_map(|line| line.wrap(width - 6)).collect();
-    let at = dialog(c, width, lines.len() as u16 + 6, title.into(), "");
+    let at = dialog(c, width, lines.len() as u16 + 6, title, "");
     for (y, line) in (at.y..).zip(&lines) {
         c.put(at.x, y, at.right(), line.clone(), TEXT);
     }

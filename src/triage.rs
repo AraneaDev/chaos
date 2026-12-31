@@ -326,14 +326,39 @@ pub fn max_files(count: usize) -> Result<usize, String> {
     Ok(count)
 }
 
+/// What a triage tells while it runs, next to its progress. Files are named as in the report.
+#[derive(Debug)]
+pub enum TriageEvent<'a> {
+    /// The files that will be audited, in this order, each with its number of mutants.
+    Chosen(&'a [(String, usize)]),
+    Started(&'a str),
+    Audited(&'a TriageRow),
+    NothingToChange(&'a str),
+    Failed {
+        file: &'a str,
+        reason: &'a str,
+    },
+}
+
 pub async fn triage(
     request: TriageRequest,
     user: &UserSettings,
     stop: CancellationToken,
     progress: impl Fn(TriageProgress) + Sync,
 ) -> Result<TriageReport, AuditError> {
+    triage_told(request, user, stop, progress, |_| {}).await
+}
+
+/// `triage` for who wants to know of each file when it is done.
+pub async fn triage_told(
+    request: TriageRequest,
+    user: &UserSettings,
+    stop: CancellationToken,
+    progress: impl Fn(TriageProgress) + Sync,
+    tell: impl Fn(TriageEvent<'_>) + Sync,
+) -> Result<TriageReport, AuditError> {
     let builds = Arc::new(BuildFolders::default());
-    let report = triage_with(request, user, stop, progress, &builds).await;
+    let report = triage_with(request, user, stop, progress, tell, &builds).await;
     remove_builds(builds).await?;
     report
 }
@@ -343,6 +368,7 @@ async fn triage_with(
     user: &UserSettings,
     stop: CancellationToken,
     progress: impl Fn(TriageProgress) + Sync,
+    tell: impl Fn(TriageEvent<'_>) + Sync,
     builds: &Arc<BuildFolders>,
 ) -> Result<TriageReport, AuditError> {
     let began = Instant::now();
@@ -412,6 +438,18 @@ async fn triage_with(
     let counts: HashMap<String, usize> = counted.iter().cloned().collect();
     let (chosen, left_out) = most_mutants_first(counted, request.max_files);
     let planned_counts: Vec<usize> = chosen.iter().map(|name| counts[name]).collect();
+    let with_counts: Vec<(String, usize)> = chosen
+        .iter()
+        .cloned()
+        .zip(planned_counts.iter().copied())
+        .collect();
+    tell(TriageEvent::Chosen(&with_counts));
+    let tell_failed = |file: &str, error: &AuditError| {
+        tell(TriageEvent::Failed {
+            file,
+            reason: &reason_of(error),
+        });
+    };
     let tracker = Tracker::new(&planned_counts, &progress);
 
     // One at a time: one copy of a project and its tests at once is what the machine carries.
@@ -432,6 +470,7 @@ async fn triage_with(
             // Another file of it would only wait for the same errors.
             tracker.start(index);
             failures.push(Failed::new(fault, name.clone(), None));
+            tell_failed(name, fault);
             continue;
         }
         let left = request.time_limit.saturating_sub(began.elapsed());
@@ -451,13 +490,19 @@ async fn triage_with(
         }
         let limit = limit.unwrap_or(left);
         tracker.start(index);
+        tell(TriageEvent::Started(name));
         let ask = file_request(&request, &planned.file, Some(limit));
         let on = |done| tracker.audit(done);
         match audit_with(ask, user, stop.clone(), on, builds, &Machine::now).await {
-            Ok(report) if report.mutants == 0 => nothing_to_change += 1,
+            Ok(report) if report.mutants == 0 => {
+                nothing_to_change += 1;
+                tell(TriageEvent::NothingToChange(name));
+            }
             Ok(report) => {
                 take_notes(&mut notes, &mut repeated, &report, name);
-                rows.push(row_of(name, &report));
+                let row = row_of(name, &report);
+                tell(TriageEvent::Audited(&row));
+                rows.push(row);
             }
             Err(error) if stop.is_cancelled() => {
                 if let Some(folder) = copy_left(&error) {
@@ -477,6 +522,7 @@ async fn triage_with(
                 break;
             }
             Err(fault) => {
+                tell_failed(name, &fault);
                 failures.push(Failed::new(&fault, name.clone(), package.as_deref()));
                 if does_not_build(&fault)
                     && let Some(package) = package

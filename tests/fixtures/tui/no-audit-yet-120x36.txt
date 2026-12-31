@@ -3,7 +3,7 @@
 ▌                             ▌                             ▌                             ▌
 ▌ SCORE OF ALL FILES          ▌ SURVIVED                    ▌ WITHOUT AN AUDIT            ▌ IGNORED
 ▌ -                           ▌ -                           ▌ 15                          ▌ -
-▌ comes with the first audit  ▌ nothing is known yet        ▌ press a to audit a file     ▌ changes, each with a reason
+▌ comes with the first audit  ▌ nothing is known yet        ▌ press A for all of them     ▌ changes, each with a reason
 ▌                             ▌                             ▌                             ▌
 
 
@@ -33,4 +33,4 @@
 
 
 
-↑↓ move   enter open   a audit   v verify   / search   tab folders                                       ? help   q quit
+↑↓ move   enter open   a audit   A audit all   v verify   / search   tab folders                         ? help   q quit

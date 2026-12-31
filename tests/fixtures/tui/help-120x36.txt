@@ -8,15 +8,15 @@
               ▌
               ▌  MOVE                                       TEST
               ▌  ↑ ↓  j k   one row                         a          audit this file
-              ▌  pgup pgdn  one page                        v          verify what was missed
-              ▌  home end   first and last                  x          stop what runs
-              ▌  tab        next part of the screen
-              ▌  enter      open                            IGNORE
-              ▌  esc        back, or close                  i          ignore, with a reason
-              ▌  /          search                          u          bring it back
-              ▌                                             space      choose more than one
-              ▌  APP
-              ▌  p          progress of the audit
+              ▌  pgup pgdn  one page                        A          audit all files in the list
+              ▌  home end   first and last                  o          audit with options
+              ▌  tab        next part of the screen         v          verify what was missed
+              ▌  enter      open                            x          stop what runs
+              ▌  esc        back, or close
+              ▌  /          search                          IGNORE
+              ▌                                             i          ignore, with a reason
+              ▌  APP                                        u          bring it back
+              ▌  p          progress of the audit           space      choose more than one
               ▌  r          read the results again
               ▌  t          dark or light
               ▌  ?          this help

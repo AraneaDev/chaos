@@ -1,5 +1,5 @@
 use super::super::data::{Detail, Kind, Listing};
-use super::super::job::Ended;
+use super::super::job::{Ended, News, Worst};
 use super::super::look::{Depth, Mode};
 use super::super::samples::{LOOK, detail, listing, press, state, with_files, with_open};
 use super::super::state::Event;
@@ -150,6 +150,13 @@ fn states() -> Vec<State> {
         all.push(with_open(name));
     }
     all.extend(jobs());
+    all.push(several());
+    for key in ['A', 'o'] {
+        let mut state = with_files();
+        press(&mut state, KeyCode::Char(key));
+        super::super::samples::type_in(&mut state, &"HEAD".repeat(20));
+        all.push(state);
+    }
     for keys in [" i", "    i", " u"] {
         let mut state = with_open("src/Cart/Discount.php");
         for key in keys.chars() {
@@ -336,4 +343,88 @@ fn ignoring_asks_why_and_bringing_back_says_why() {
     }
     press(&mut state, KeyCode::Char('u'));
     same_as_saved("bring-back", &state, SIZES[1]);
+}
+
+fn worst(line: u32, mutator: &'static str, change: &'static str) -> Worst {
+    Worst {
+        line,
+        mutator: mutator.into(),
+        change: change.into(),
+    }
+}
+
+/// An audit of several files with one in each state.
+fn several() -> State {
+    let mut state = with_files();
+    press(&mut state, KeyCode::Char('A'));
+    press(&mut state, KeyCode::Char('y'));
+    let names = [
+        "web/table/sort.ts",
+        "src/Tax/Rates.php",
+        "src/Mail/Send.php",
+        "src/index.php",
+        "src/Cart/Discount.php",
+        "src/Cart/Coupon.php",
+    ];
+    let totals = [57, 27, 20, 9, 48, 14];
+    let chosen = names
+        .iter()
+        .zip(totals)
+        .map(|(name, total)| (shown(name), total));
+    state.update(Event::News(News::Chosen(chosen.collect())));
+    let mut done = 0;
+    for (at, name) in names.iter().enumerate().take(5) {
+        let name = shown(name);
+        state.update(Event::News(News::Started(name.clone())));
+        state.update(Event::Progress {
+            done: done + 5,
+            total: 175,
+        });
+        state.tick(state.now + 41);
+        let news = match at {
+            0 => News::Audited {
+                name,
+                score: Some(78),
+                missed: 12,
+                worst: Some(worst(88, "condition", "$left < 0  ->  false")),
+            },
+            1 => News::Audited {
+                name,
+                score: Some(85),
+                missed: 4,
+                worst: Some(worst(14, "boundary", "$rate > 21  ->  $rate >= 21")),
+            },
+            2 => News::Failed(name, "No test loads this file.".into()),
+            3 => News::Nothing(name),
+            _ => break,
+        };
+        state.update(Event::News(news));
+        done += totals[at];
+        state.update(Event::Progress { done, total: 175 });
+    }
+    state.update(Event::Progress {
+        done: done + 29,
+        total: 175,
+    });
+    state
+}
+
+#[test]
+fn several_files_show_each_how_far_it_is() {
+    let mut state = several();
+    for size in SIZES {
+        same_as_saved("several", &state, size);
+    }
+    press(&mut state, KeyCode::Char('x'));
+    state.update(Event::Ended(Ended::Stopped));
+    same_as_saved("several-stopped", &state, SIZES[1]);
+}
+
+#[test]
+fn the_other_questions() {
+    for (key, name) in [('A', "audit-all"), ('o', "options")] {
+        let mut state = with_files();
+        press(&mut state, KeyCode::Char(key));
+        same_as_saved(name, &state, SIZES[1]);
+    }
 }

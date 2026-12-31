@@ -3,11 +3,13 @@
 
 use super::data::{ChangeRow, Detail, Kind, Listing, Place, Row};
 use super::input::Field;
-use super::job::{Checked, Ended, Job, Phase, Task, Wishes, checked, verified};
+use super::job::{Checked, Ended, Job, News, Part, Phase, Task, Wishes, checked, verified};
 use super::look::Look;
+use super::options::Options;
 use super::text::Shown;
 use super::work::Order;
 use crate::runs::RunId;
+use crate::triage::MAX_FILES;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -32,6 +34,8 @@ pub enum Event {
         done: usize,
         total: usize,
     },
+    /// Of one of several files.
+    News(News),
     /// What was asked with `Order::Ignore`: what to say of it, or why it did not work.
     Ignored(Result<Shown, Shown>),
     /// The job has ended, and its copy of the project is gone.
@@ -111,6 +115,10 @@ pub enum Dialog {
     StopAndQuit,
     Ignore(Asking),
     BringBack(Asking),
+    /// Audit these, and leave this many out because there are too many at once.
+    AuditAll(Vec<PathBuf>, usize),
+    /// How to audit this file.
+    Options(Shown, Options),
 }
 
 /// The changes of a run that are about to be ignored or brought back.
@@ -300,6 +308,9 @@ impl State {
                 if let Some(Dialog::Ignore(asking)) = &mut self.dialog {
                     asking.reason.insert(&text);
                 }
+                if let Some(Dialog::Options(_, options)) = &mut self.dialog {
+                    options.insert(&text);
+                }
                 let is_open = self.open.is_some() || self.shows_job || self.help.is_some();
                 if self.files.is_searching && !is_open && self.dialog.is_none() {
                     self.files.search.insert(&text);
@@ -328,6 +339,13 @@ impl State {
                 Vec::new()
             }
             Event::Ended(ended) => self.ended(ended),
+            Event::News(news) => {
+                let now = self.now;
+                if let Some(job) = &mut self.job {
+                    job.hear(news, now);
+                }
+                Vec::new()
+            }
             Event::Ignored(result) => self.ignored(result),
         }
     }
@@ -374,7 +392,7 @@ impl State {
             return None;
         }
         let row = match (&self.job, self.shows_job, &self.open) {
-            (Some(job), true, _) => self.row_of(&job.file),
+            (Some(job), true, _) if job.task != Task::Several => self.row_of(&job.file),
             (_, _, Some(open)) => self.row_of(&open.file),
             _ => self.row(),
         };
@@ -397,6 +415,54 @@ impl State {
         self.job = Some(Job::new(Task::Audit, row.file.clone(), row.name, self.now));
         self.shows_job = true;
         vec![Action::Order(Order::Audit(row.file, wishes))]
+    }
+
+    /// All files that show, as many as fit in one go.
+    fn ask_for_all(&mut self) {
+        if self.is_busy() {
+            return self.say("An audit runs already. Press p to see it, or x to stop it.");
+        }
+        let rows = self.rows();
+        let rows = rows.iter().filter(|row| row.off.is_none() && !row.is_bare);
+        let mut files: Vec<PathBuf> = rows.map(|row| row.file.clone()).collect();
+        let left_out = files.len().saturating_sub(MAX_FILES);
+        // Those without an audit are last in the list, and are what is known least of.
+        let without = |file: &PathBuf| self.row_of(file).is_some_and(|row| row.whole().is_some());
+        files.sort_by_key(without);
+        files.truncate(MAX_FILES);
+        match files.is_empty() {
+            true => self.say("There is no file in the list that can be audited."),
+            false => self.dialog = Some(Dialog::AuditAll(files, left_out)),
+        }
+    }
+
+    /// Moves in the files of a job and opens one of them. Says whether the key did something.
+    fn job_key(&mut self, code: KeyCode) -> bool {
+        let Some(job) = self.job.as_mut().filter(|job| !job.parts.is_empty()) else {
+            return false;
+        };
+        if let Some(by) = moved(code) {
+            job.row = stepped(job.row, by, job.parts.len());
+            return true;
+        }
+        if code != KeyCode::Enter {
+            return false;
+        }
+        let part = &job.parts[job.row];
+        if !matches!(part.part, Part::Done { .. }) {
+            self.say("This file has no result of this audit yet.");
+            return true;
+        }
+        let name = part.name.clone();
+        let mut rows = self.listing.iter().flat_map(|listing| &listing.rows);
+        if let Some(file) = rows
+            .find(|row| row.name == name)
+            .map(|row| row.file.clone())
+        {
+            self.open = Some(FileView::new(file));
+            self.shows_job = false;
+        }
+        true
     }
 
     fn verify(&mut self) -> Vec<Action> {
@@ -435,6 +501,7 @@ impl State {
                 opens = run.is_some();
                 job.end(Phase::Done(says), now);
             }
+            Ended::Triaged(says) => job.end(Phase::Done(says), now),
             Ended::Verified(report) => {
                 opens = true;
                 job.end(Phase::Done(verified(&report)), now);
@@ -516,6 +583,12 @@ impl State {
             KeyCode::Char('q') => return vec![Action::Leave(0)],
             KeyCode::Char('a') => return self.audit(Wishes::default()),
             KeyCode::Char('v') => return self.verify(),
+            KeyCode::Char('A') => self.ask_for_all(),
+            KeyCode::Char('o') => {
+                if let Some(row) = self.target() {
+                    self.dialog = Some(Dialog::Options(row.name, Options::default()));
+                }
+            }
             KeyCode::Char('x') => return self.stop(),
             KeyCode::Char('p') if self.job.is_some() => self.shows_job = !self.shows_job,
             KeyCode::Char('p') => self.say("Nothing has run yet. Press a to audit a file."),
@@ -525,6 +598,7 @@ impl State {
                 self.say("Reading the files and their runs again.");
                 return self.read_again();
             }
+            _ if self.shows_job && self.job_key(key.code) => {}
             KeyCode::Esc | KeyCode::Enter if self.shows_job => self.shows_job = false,
             _ if self.shows_job => self.say_nothing_here(key),
             _ if self.open.is_some() => self.file_key(key),
@@ -560,9 +634,34 @@ impl State {
                     Vec::new()
                 }
             },
+            Dialog::Options(_, options) => match key.code {
+                KeyCode::Esc => {
+                    self.dialog = None;
+                    Vec::new()
+                }
+                KeyCode::Enter => match options.wishes() {
+                    Some(wishes) => {
+                        self.dialog = None;
+                        self.audit(wishes)
+                    }
+                    None => Vec::new(),
+                },
+                _ => {
+                    options.key(key);
+                    Vec::new()
+                }
+            },
             _ if is_control => Vec::new(),
             Dialog::BringBack(asking) if key.code == KeyCode::Char('y') => vec![asking.send(None)],
             Dialog::StopAndQuit if key.code == KeyCode::Char('y') => self.leave(0),
+            Dialog::AuditAll(files, _) if key.code == KeyCode::Char('y') => {
+                let files = std::mem::take(files);
+                self.dialog = None;
+                let name = super::text::shown(super::text::many(files.len(), "file"));
+                self.job = Some(Job::new(Task::Several, PathBuf::new(), name, self.now));
+                self.shows_job = true;
+                vec![Action::Order(Order::AuditAll(files))]
+            }
             _ => {
                 if matches!(key.code, KeyCode::Char('n' | 'q') | KeyCode::Esc) {
                     self.dialog = None;

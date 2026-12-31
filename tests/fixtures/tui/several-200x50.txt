@@ -1,0 +1,50 @@
+乱 chaos   ▸ audit of 6 files                                                                                                                                                         running for 3m 25s
+
+▌
+▌ TESTING CHANGES                                                                                                                                                                           142 of 175
+▌
+▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+▌
+▌ file 5 of 6 · src/Cart/Discount.php                                                                                                                                                   about 47s left
+▌
+
+    FILE                                                                                                                        TESTED                                        DONE     MISSED     TIME
+
+  ▲ web/table/sort.ts                                                                                                           ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━     57/57         12      41s
+  ● src/Tax/Rates.php                                                                                                           ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━     27/27          4      41s
+  ✕ src/Mail/Send.php                                                                                                                                                                  failed
+  · src/index.php                                                                                                                                                           nothing to change
+▌ ▸ src/Cart/Discount.php                                                                                                       ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━     29/48                 41s
+  · src/Cart/Coupon.php                                                                                                         ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━      0/14
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  WORST SO FAR                                                                                                                 YOU CAN GO ON
+
+  web/table/sort.ts                           88  condition   $left < 0  ->  false                                             Press esc to look at other files. The audit goes on, and the first row
+  src/Tax/Rates.php                           14  boundary    $rate > 21  ->  $rate >= 21                                      shows how far it is.
+                                                                                                                               Press x to stop. Files that are done keep their result.
+
+
+
+
+
+
+
+
+
+
+
+esc back, it goes on   x stop                                                                                                                                                            ? help   q quit

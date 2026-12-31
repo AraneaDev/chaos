@@ -21,4 +21,4 @@
 
   No test notices what happens exactly on this limit.
 
-↑↓ move   enter open   a audit   v verify   / search             ? help   q quit
+↑↓ move   enter open   a audit   A audit all   v verify          ? help   q quit

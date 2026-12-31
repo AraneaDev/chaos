@@ -2,16 +2,19 @@
 //! on Linux the tests end with the thread that started them.
 
 use super::data::{Listing, read_detail, read_listing};
-use super::job::{Ended, Wishes};
+use super::job::{Ended, News, Wishes, Worst};
 use super::state::Event;
 use super::text::{Shown, many, shown};
 use crate::audit::{AuditError, AuditRequest, audit};
 use crate::config::UserSettings;
 use crate::ignored::{IgnoreReport, ignore};
 use crate::mcp::panic_message;
-use crate::report::Report;
+use crate::report::{Report, name};
 use crate::runs::{self, RunId};
 use crate::schedule::{Failure, Progress};
+use crate::triage::{
+    MAX_FILES, TIME_LIMIT, TriageEvent, TriageProgress, TriageReport, TriageRequest, triage_told,
+};
 use crate::verify::verify;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,6 +32,7 @@ pub enum Order {
     Read,
     Open(RunId),
     Audit(PathBuf, Wishes),
+    AuditAll(Vec<PathBuf>),
     Verify(RunId),
     /// Ignores changes of a run for this reason. Without one it brings them back.
     Ignore {
@@ -98,6 +102,53 @@ fn audited(report: &Report) -> Ended {
         run: report.run.as_ref().and_then(|run| run.parse().ok()),
         says: shown(says),
     }
+}
+
+fn news(event: &TriageEvent<'_>) -> News {
+    match event {
+        TriageEvent::Chosen(files) => News::Chosen(
+            files
+                .iter()
+                .map(|(name, count)| (shown(name), *count))
+                .collect(),
+        ),
+        TriageEvent::Started(name) => News::Started(shown(name)),
+        TriageEvent::Audited(row) => News::Audited {
+            name: shown(&row.file),
+            score: row.score,
+            missed: row.survived + row.not_reached,
+            worst: row.worst.as_ref().map(|worst| {
+                let to = worst.replacements.first();
+                let to = to.map_or_else(String::new, |to| worst.shown_change(to));
+                Worst {
+                    line: worst.line,
+                    mutator: name(worst.mutator).into(),
+                    change: shown(format!("{}  ->  {to}", worst.shown())),
+                }
+            }),
+        },
+        TriageEvent::NothingToChange(name) => News::Nothing(shown(name)),
+        TriageEvent::Failed { file, reason } => News::Failed(shown(file), shown(reason)),
+    }
+}
+
+fn triaged(report: &TriageReport) -> Shown {
+    let mut says = format!("Audited {}.", many(report.files.len(), "file"));
+    let failed: usize = report.failed.iter().map(|failed| failed.files.len()).sum();
+    if failed > 0 {
+        says += &format!(" {} could not be audited.", many(failed, "file"));
+    }
+    if !report.not_run.is_empty() {
+        let why = report
+            .not_run_reason
+            .as_deref()
+            .unwrap_or("it stopped early");
+        says += &format!(" {} not run: {why}.", many(report.not_run.len(), "file"));
+    }
+    if let Some(error) = &report.error {
+        says += &format!(" {error}");
+    }
+    shown(says)
 }
 
 fn ignored(report: &IgnoreReport) -> Shown {
@@ -217,6 +268,32 @@ impl Shop {
                         audit(request, &user, stop, progress)
                             .await
                             .map(|report| audited(&report))
+                    });
+                }
+                Some(Order::AuditAll(files)) => {
+                    let request = TriageRequest {
+                        paths: files,
+                        diff_base: None,
+                        max_files: MAX_FILES,
+                        time_limit: TIME_LIMIT,
+                        strings: None,
+                        fresh: false,
+                    };
+                    let events = self.events.clone();
+                    self.work(&mut job, |user, stop, progress| async move {
+                        let progress = |at: TriageProgress| {
+                            let (done, total) = (at.done, at.total);
+                            progress(Progress { done, total });
+                        };
+                        let tell = |event: TriageEvent<'_>| {
+                            let _ = events.send(Event::News(news(&event)));
+                        };
+                        let cancelled = stop.clone();
+                        let report = triage_told(request, &user, stop, progress, tell).await?;
+                        Ok(match cancelled.is_cancelled() {
+                            true => Ended::Stopped,
+                            false => Ended::Triaged(triaged(&report)),
+                        })
                     });
                 }
                 Some(Order::Verify(run)) => {

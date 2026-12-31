@@ -36,6 +36,8 @@ const RIGHT: &[(&str, &[Hint])] = &[
         "TEST",
         &[
             ("a", "audit this file"),
+            ("A", "audit all files in the list"),
+            ("o", "audit with options"),
             ("v", "verify what was missed"),
             ("x", "stop what runs"),
         ],

@@ -1,6 +1,6 @@
 //! The one audit or check that can run, as the screen sees it.
 
-use super::text::{Shown, shown};
+use super::text::{Shown, many, shown};
 use crate::runs::RunId;
 use crate::verify::VerifyReport;
 use std::collections::BTreeMap;
@@ -20,6 +20,58 @@ pub struct Wishes {
 pub enum Task {
     Audit,
     Verify,
+    /// An audit of several files, one after another.
+    Several,
+}
+
+/// How far one of several files is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    Waits,
+    /// Since when, and how many changes were done before it.
+    Runs {
+        since: u64,
+        before: usize,
+    },
+    Done {
+        score: Option<u8>,
+        missed: usize,
+        seconds: u64,
+        worst: Option<Worst>,
+    },
+    Failed(Shown),
+    /// There is nothing in it to change.
+    Nothing,
+}
+
+#[derive(Debug, Clone)]
+pub struct FilePart {
+    pub name: Shown,
+    pub total: usize,
+    pub part: Part,
+}
+
+/// The worst place of a file, on one row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worst {
+    pub line: u32,
+    pub mutator: Shown,
+    pub change: Shown,
+}
+
+/// What a file of several has to tell.
+#[derive(Debug)]
+pub enum News {
+    Chosen(Vec<(Shown, usize)>),
+    Started(Shown),
+    Audited {
+        name: Shown,
+        score: Option<u8>,
+        missed: usize,
+        worst: Option<Worst>,
+    },
+    Nothing(Shown),
+    Failed(Shown, Shown),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +96,10 @@ pub struct Job {
     pub done: usize,
     pub total: usize,
     pub phase: Phase,
+    /// With several files each of them, in the order they are audited.
+    pub parts: Vec<FilePart>,
+    /// The part the reader is at.
+    pub row: usize,
 }
 
 /// Too few changes or too little time say nothing about the speed.
@@ -61,6 +117,66 @@ impl Job {
             done: 0,
             total: 0,
             phase: Phase::Starting,
+            parts: Vec::new(),
+            row: 0,
+        }
+    }
+
+    pub fn hear(&mut self, news: News, now: u64) {
+        let done = self.done;
+        let (name, part) = match news {
+            News::Chosen(files) => {
+                self.total = files.iter().map(|(_, total)| total).sum();
+                self.name = shown(many(files.len(), "file"));
+                self.parts = (files.into_iter())
+                    .map(|(name, total)| FilePart {
+                        name,
+                        total,
+                        part: Part::Waits,
+                    })
+                    .collect();
+                return;
+            }
+            News::Started(name) => (
+                name,
+                Part::Runs {
+                    since: now,
+                    before: done,
+                },
+            ),
+            News::Audited {
+                name,
+                score,
+                missed,
+                worst,
+            } => {
+                let since = self.parts.iter().find(|p| p.name == name).map(|p| &p.part);
+                let since = match since {
+                    Some(Part::Runs { since, .. }) => *since,
+                    _ => now,
+                };
+                let seconds = now.saturating_sub(since);
+                (
+                    name,
+                    Part::Done {
+                        score,
+                        missed,
+                        seconds,
+                        worst,
+                    },
+                )
+            }
+            News::Nothing(name) => (name, Part::Nothing),
+            News::Failed(name, reason) => (name, Part::Failed(reason)),
+        };
+        let at = self.parts.iter().position(|p| p.name == name);
+        if let Some(at) = at {
+            // The reader goes along with what runs, until they look at another one.
+            let is_along = at == 0 || self.row + 1 == at;
+            if matches!(part, Part::Runs { .. }) && is_along {
+                self.row = at;
+            }
+            self.parts[at].part = part;
         }
     }
 
@@ -105,6 +221,7 @@ pub enum Ended {
         says: Shown,
     },
     Verified(Box<VerifyReport>),
+    Triaged(Shown),
     Stopped,
     Failed(Vec<Shown>),
 }
