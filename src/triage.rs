@@ -7,7 +7,7 @@ use crate::changed::{ChangedError, changed_files, checked_base};
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::ignored::{FILE, load_ignored};
 use crate::limits::Machine;
-use crate::project::{Language, SetupError, allowed_folder, git, language_off, locate};
+use crate::project::{Language, Locator, SetupError, allowed_folder, git, language_off};
 use crate::report::{ProgressText, Report, Shown, Survivor, copy_is_left, name};
 use crate::rust::build::BuildFolders;
 use crate::rust::is_never_audited;
@@ -763,6 +763,7 @@ fn reason_of(error: &AuditError) -> String {
 /// A file to audit, with what its project says about it.
 struct Planned {
     file: PathBuf,
+    root: PathBuf,
     /// The longest one audit of this project may take.
     limit: Duration,
 }
@@ -853,8 +854,8 @@ impl Skipped {
 /// What a triage of a folder would look at, with nothing counted, copied or run.
 #[derive(Debug, Default)]
 pub struct FilesBelow {
-    /// Real paths.
-    pub files: Vec<PathBuf>,
+    /// Real paths, each with that of its project.
+    pub files: Vec<(PathBuf, PathBuf)>,
     /// Those that cannot be audited, with the reason.
     pub failed: Vec<(PathBuf, String)>,
     /// What was skipped, and what could not be listed.
@@ -870,7 +871,11 @@ pub fn files_in(
     let found = sources(&[folder.to_path_buf()], None, user, stop)?;
     let failed = found.failed.into_iter();
     Ok(FilesBelow {
-        files: found.planned.into_iter().map(|p| p.file).collect(),
+        files: found
+            .planned
+            .into_iter()
+            .map(|p| (p.file, p.root))
+            .collect(),
         failed: failed.map(|(e, file)| (file, reason_of(&e))).collect(),
         notes: found.notes,
     })
@@ -939,12 +944,13 @@ fn sources(
         not_reached: Vec::new(),
     };
     let mut settings: BTreeMap<PathBuf, Settings> = BTreeMap::new();
+    let mut locator = Locator::new();
     for file in named.iter().chain(walked.difference(&named)) {
         if stop.is_cancelled() {
             found.not_reached.push(file.clone());
             continue;
         }
-        let location = match locate(file, user) {
+        let location = match locator.locate(file, user) {
             Ok(location) => location,
             Err(error) => {
                 let error = AuditError::Setup(error);
@@ -973,6 +979,7 @@ fn sources(
         }
         found.planned.push(Planned {
             file: file.clone(),
+            root: location.root.clone(),
             limit: of_project.time_limit,
         });
     }

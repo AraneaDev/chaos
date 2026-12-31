@@ -14,13 +14,13 @@
     43  arithmetic  r ▌  IGNORE CHANGE #17
     43  number      r ▌
                       ▌  #17  $age > 65  ->  $age >= 65
-  IGNORED             ▌
-                      ▌  Why does no test need to notice this?
-    33  number      s ▌  Nobody is exactly 65▌
+  IGNORED             ▌  Why does no test need to notice this?
+                      ▌  Nobody is exactly 65▌
+    33  number      s ▌
+                      ▌  This goes into .chaos/ignored.json of the project.
+  GONE SINCE THE AUDI ▌
                       ▌
-  GONE SINCE THE AUDI ▌  This goes into .chaos/ignored.json of the project.
-                      ▌
-    12  number      old()          1
+    12  number      o ▌
 
   NOTES                            1   ▌
                                        ▌ WHAT THE TESTS MISS                      CHANGES HERE                       1

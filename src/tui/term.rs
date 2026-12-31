@@ -84,24 +84,48 @@ impl Guard {
         }
     }
 
-    /// Stops the process as ctrl+z does, and takes the terminal again when it goes on.
-    pub fn sleep(&mut self) -> io::Result<()> {
+    /// Stops the process as ctrl+z does, and takes the terminal again when it goes on. Says
+    /// whether it did: without a shell nothing could wake it.
+    pub fn sleep(&mut self) -> io::Result<bool> {
+        if !can_be_woken() {
+            return Ok(false);
+        }
         give_back();
-        // SAFETY: raise has no conditions. SIGSTOP and not SIGTSTP, which has a handler here.
-        // The whole group stops, or a shell that started a wrapper would keep waiting.
-        unsafe { libc::kill(0, libc::SIGSTOP) };
+        // SAFETY: the actions are valid, and the old one is put back. For a moment the signal does
+        // what it does by itself: it stops the process, unless the kernel sees that nothing can
+        // wake it. The whole group gets it, or a shell that started a wrapper would keep waiting.
+        unsafe {
+            let mut before = std::mem::zeroed::<libc::sigaction>();
+            let mut plain = std::mem::zeroed::<libc::sigaction>();
+            plain.sa_sigaction = libc::SIG_DFL;
+            libc::sigaction(libc::SIGTSTP, &raw const plain, &raw mut before);
+            libc::kill(0, libc::SIGTSTP);
+            // Another thread can be the one that gets it, a moment later.
+            std::thread::sleep(Duration::from_millis(50));
+            libc::sigaction(libc::SIGTSTP, &raw const before, std::ptr::null_mut());
+        }
         take()?;
         // A new one draws every cell again. `clear` of the old one would ask the terminal where its
         // cursor is, and fail when that gives no answer.
         execute!(stdout(), Clear(ClearType::All))?;
         self.screen = ManuallyDrop::new(Terminal::new(CrosstermBackend::new(stdout()))?);
-        Ok(())
+        Ok(true)
     }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
         give_back();
+    }
+}
+
+/// Whether there is a shell that sees it stop: one in the same session, and not the app itself, as
+/// when a terminal window or `ssh -t` starts it.
+fn can_be_woken() -> bool {
+    // SAFETY: these only ask, and give -1 when there is no answer.
+    unsafe {
+        let session = libc::getsid(0);
+        session != libc::getpid() && session == libc::getsid(libc::getppid())
     }
 }
 

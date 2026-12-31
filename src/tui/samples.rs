@@ -131,6 +131,7 @@ pub fn listing() -> Listing {
             },
             is_part: false,
             is_edited: at == 5,
+            problem: None,
         };
         listing.rows.push(row(name, Some(known)));
     }
@@ -161,6 +162,22 @@ pub fn row(name: &str, known: Option<Known>) -> Row {
     }
 }
 
+/// The first `from` on that line becomes `to`.
+fn edit_in(source: &str, line: usize, from: &str, to: &str) -> Edit {
+    let before: usize = source
+        .split_inclusive('\n')
+        .take(line - 1)
+        .map(str::len)
+        .sum();
+    let start = before + source[before..].find(from).unwrap();
+    Edit {
+        from: line,
+        to: line,
+        span: start..start + from.len(),
+        replacement: to.into(),
+    }
+}
+
 fn place(
     kind: Kind,
     line: u32,
@@ -169,18 +186,12 @@ fn place(
     changes: &[(u32, &'static str, &'static str)],
     words: &[&'static str],
 ) -> Place {
-    let code: Vec<&str> = CODE.lines().collect();
-    let was = code[line as usize - 1];
     let changes = changes.iter().map(|(number, from, to)| ChangeRow {
         number: *number,
         original: (*from).into(),
         replacement: (*to).into(),
         tests_run: (kind == Kind::Survived).then_some(4),
-        edit: (kind != Kind::Gone).then(|| Edit {
-            from: line as usize,
-            to: line as usize,
-            after: vec![shown(was.replace(from, to))],
-        }),
+        edit: (kind != Kind::Gone).then(|| edit_in(CODE, line as usize, from, to)),
     });
     Place {
         kind,
@@ -282,6 +293,7 @@ pub fn detail() -> Detail {
         score: count.score(),
         places,
         code: CODE.lines().map(shown).collect(),
+        source: CODE.into(),
         limit: None,
     }
 }
@@ -313,4 +325,17 @@ pub fn with_settings() -> (tempfile::TempDir, State) {
     press(&mut state, KeyCode::Char('s'));
     state.update(Event::Settings(Box::new(files)));
     (tmp, state)
+}
+
+impl Detail {
+    /// Puts another line there, with one change in it.
+    pub fn set_line(&mut self, line: usize, text: &str, from: &str, to: &str) {
+        let mut lines: Vec<&str> = self.source.lines().collect();
+        lines[line - 1] = text;
+        self.source = lines.join("\n");
+        self.code = self.source.lines().map(shown).collect();
+        let places = self.places.iter_mut();
+        let place = { places }.find(|place| place.line as usize == line);
+        place.unwrap().changes[0].edit = Some(edit_in(&self.source, line, from, to));
+    }
 }

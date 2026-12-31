@@ -12,7 +12,7 @@ use crate::report::{
 };
 use crate::runs::{SavedResult, SavedRun};
 use crate::schedule::{Results, reason};
-use crate::verify::Change;
+use crate::verify::{Change, UnknownChange, why_not_made};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -25,6 +25,9 @@ pub struct Reopened {
     pub report: Report,
     /// Missed changes of code that is not there any more or is written otherwise, by number.
     pub gone: Vec<Change>,
+    /// Missed changes that are not made any more though their code is still there, as `verify`
+    /// tells them.
+    pub unknown: Vec<UnknownChange>,
     /// The changes with a result, or that are ignored, by number. They are still in the code.
     pub mutants: BTreeMap<u32, Mutant>,
     /// How many tests ran with each change that survived, by its number.
@@ -66,13 +69,13 @@ pub fn reopen(run: &SavedRun, user: &UserSettings) -> Result<Reopened, AuditErro
     let mut now_ignored = Vec::new();
     let mut now_ignored_mutants = Vec::new();
     let mut without: BTreeMap<(&'static str, String), usize> = BTreeMap::new();
-    let mut gone = Vec::new();
+    let mut absent = Vec::new();
     let mut tests_run = BTreeMap::new();
     let mut reused_from = Vec::new();
     for saved in &run.mutants {
         let Some(mutant) = made.get(&saved.key) else {
             if is_missed(&saved.result) {
-                gone.push(Change::as_it_was(saved));
+                absent.push(saved);
             }
             continue;
         };
@@ -131,6 +134,16 @@ pub fn reopen(run: &SavedRun, user: &UserSettings) -> Result<Reopened, AuditErro
         outcomes.insert(saved.number, outcome);
         mutants.push(mutant);
     }
+    let keys: Vec<&MutantKey> = absent.iter().map(|saved| &saved.key).collect();
+    let reasons = why_not_made(&keys, &source, &location.file, language, &found, &made)?;
+    let (mut gone, mut unknown) = (Vec::new(), Vec::new());
+    for (saved, reason) in absent.into_iter().zip(reasons) {
+        let change = Change::as_it_was(saved);
+        match reason {
+            Some(reason) => unknown.push(UnknownChange { change, reason }),
+            None => gone.push(change),
+        }
+    }
     let results = Results {
         outcomes,
         files_left_out: run.test_files_left_out,
@@ -171,6 +184,7 @@ pub fn reopen(run: &SavedRun, user: &UserSettings) -> Result<Reopened, AuditErro
         mutants: mutants.into_iter().map(|m| (m.id, m)).collect(),
         report,
         gone,
+        unknown,
         tests_run,
         source,
         root: location.root,
@@ -365,6 +379,7 @@ pub(crate) mod tests {
             });
         let run = SavedRun {
             version: VERSION,
+            source: None,
             id: "7f3a2c".parse().unwrap(),
             saved_at: 1,
             mutants: mutants.collect(),
@@ -452,6 +467,18 @@ pub(crate) mod tests {
         assert_eq!(boundary(report), (line + 2, numbers));
         assert!(again.source.starts_with("# new"));
         drop(sample.tmp);
+    }
+
+    #[test]
+    fn code_that_is_there_twice_by_now_is_not_gone() {
+        let sample = python();
+        let line = "    if amount > 100 and amount < 900:\n";
+        assert!(PYTHON.contains(line));
+        let twice = format!("{line}        pass\n{line}");
+        sample.write(&PYTHON.replacen(line, &twice, 1));
+        let detail = crate::tui::detail_for_tests(&sample.reopen());
+        let words = format!("{:?}", detail.places);
+        assert!(words.contains("another number of times"), "{words}");
     }
 
     #[test]

@@ -84,6 +84,9 @@ pub struct SavedRun {
     /// only made with them, such as a `not` in front of `a is None` while `equality` is off.
     /// Required: a run without it cannot say what was off.
     pub mutations_off: Vec<Mutator>,
+    /// The hash of the audited code. Not there in a run of before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// The audit stopped before every result was in.
     pub partial: bool,
     /// A test file that could load the file was not run to its end, or a test was left out as
@@ -257,6 +260,8 @@ pub struct Head {
     pub saved_at: u64,
     pub file: PathBuf,
     #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
     limit: Limit,
 }
 
@@ -274,18 +279,24 @@ pub fn changed_at() -> Option<SystemTime> {
 }
 
 /// The saved runs of files below `folder`, the newest first. One that cannot be read is left out.
-pub fn below(folder: &Path) -> Vec<Head> {
-    cache().map_or_else(|_| Vec::new(), |cache| below_in(&cache, folder))
+/// `read` holds those that were read before, because a run never changes.
+pub fn below(folder: &Path, read: &mut HashMap<RunId, Option<Head>>) -> Vec<Head> {
+    cache().map_or_else(|_| Vec::new(), |cache| below_in(&cache, folder, read))
 }
 
-fn below_in(cache: &Path, below: &Path) -> Vec<Head> {
+fn below_in(cache: &Path, below: &Path, read: &mut HashMap<RunId, Option<Head>>) -> Vec<Head> {
     let Some(folder) = folder_if_there(cache) else {
         return Vec::new();
     };
-    let heads = ids_in(&folder).filter_map(|id| {
-        let head = head_of(&path_in(&folder, &id))?;
-        (head.id == id && head.file.starts_with(below)).then_some(head)
-    });
+    let mut before = std::mem::take(read);
+    for id in ids_in(&folder) {
+        let head = before
+            .remove(&id)
+            .unwrap_or_else(|| head_of(&path_in(&folder, &id)).filter(|head| head.id == id));
+        read.insert(id, head);
+    }
+    let heads = read.values().flatten();
+    let heads = heads.filter(|head| head.file.starts_with(below)).cloned();
     let mut heads: Vec<Head> = heads.collect();
     heads.sort_by(|a, b| (b.saved_at, &b.id.0).cmp(&(a.saved_at, &a.id.0)));
     heads
@@ -556,6 +567,7 @@ mod tests {
         });
         SavedRun {
             version: VERSION,
+            source: None,
             id: id(name),
             saved_at: 1_766_240_000,
             root: "/p".into(),
@@ -606,7 +618,10 @@ mod tests {
     #[test]
     fn the_runs_below_a_folder_are_told_by_their_first_part() {
         let tmp = tempfile::tempdir().unwrap();
-        assert_eq!(below_in(tmp.path(), Path::new("/p")), []);
+        assert_eq!(
+            below_in(tmp.path(), Path::new("/p"), &mut HashMap::new()),
+            []
+        );
         assert!(
             !tmp.path().join("chaos").exists(),
             "reading makes no folder"
@@ -634,7 +649,7 @@ mod tests {
         fs::write(folder.join("dddddd.json"), old).unwrap();
         fs::write(folder.join("eeeeee.json"), "{").unwrap();
 
-        let heads = below_in(tmp.path(), Path::new("/p"));
+        let heads = below_in(tmp.path(), Path::new("/p"), &mut HashMap::new());
         let told: Vec<_> = (heads.iter())
             .map(|h| (h.id.0.as_str(), h.version, h.is_whole()))
             .collect();

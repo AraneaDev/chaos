@@ -2,7 +2,7 @@
 
 ▌                             ▌                             ▌                             ▌
 ▌ SCORE OF ALL FILES          ▌ SURVIVED                    ▌ WITHOUT AN AUDIT            ▌ IGNORED
-▌ 77  ━━━━━━━━━━━━━━━━━━━━━   ▌ 79                          ▌ 4                           ▌ 1
+▌ 77  ━━━━━━━━━━━━━━━━━━━━━   ▌ 79                          ▌ 3                           ▌ 1
 ▌ 463 changes in 11 files     ▌ and 27 not reached          ▌ press A for all of them     ▌ changes, each with a reason
 ▌                             ▌                             ▌                             ▌
 

@@ -44,15 +44,15 @@ fn selected(state: &State) -> &str {
 fn the_app_starts_with_reading_and_does_not_read_twice_at_once() {
     let mut state = state();
     assert_eq!(state.start(), [Action::Order(Order::Read)]);
+    // What was saved since it began is not in it, so it is read once more after that.
     assert_eq!(state.update(Event::NewRuns), []);
     let first = listing().rows[0].known.clone().unwrap().run;
     assert_eq!(
         state.update(Event::Listed(listing())),
-        [Action::Order(Order::Open(first))]
-    );
-    assert_eq!(
-        press(&mut state, KeyCode::Char('r')),
-        [Action::Order(Order::Read)]
+        [
+            Action::Order(Order::Read),
+            Action::Order(Order::Open(first))
+        ]
     );
 }
 
@@ -189,6 +189,7 @@ fn done() -> Event {
     Event::Ended(Ended::Audited {
         run: Some("abcdef".parse().unwrap()),
         says: "Audited: score 90.".into(),
+        notes: Vec::new(),
     })
 }
 
@@ -202,8 +203,9 @@ fn an_audit_shows_its_result_when_it_is_done() {
     state.update(Event::Progress { done: 3, total: 9 });
     let job = state.job.as_ref().unwrap();
     assert_eq!((job.done, job.total), (3, 9));
-    // The files are read again, because the run is new.
-    assert_eq!(state.update(done()), [Action::Order(Order::Read)]);
+    // The file is read again, because the run is new.
+    let files = vec![file("src/Cart/Coupon.php")];
+    assert_eq!(state.update(done()), [Action::Order(Order::Refresh(files))]);
     assert!(!state.shows_job && !state.is_busy());
     assert_eq!(
         state.open.as_ref().unwrap().file,
@@ -375,8 +377,9 @@ fn a_change_is_ignored_with_a_reason() {
     state.update(Event::Ignored(Err("The file is read-only.".into())));
     assert!(matches!(&state.dialog, Some(Dialog::Ignore(a)) if a.error.is_some()));
     assert_eq!(press(&mut state, KeyCode::Enter), [order("quit? no")]);
-    let read = state.update(Event::Ignored(Ok("Ignored 1 change.".into())));
-    assert_eq!(read, [Action::Order(Order::Read)]);
+    let read = state.update(Event::Ignored(Ok(("Ignored 1 change.".into(), Vec::new()))));
+    let files = vec![file("src/Cart/Discount.php")];
+    assert_eq!(read, [Action::Order(Order::Refresh(files))]);
     assert!(state.dialog.is_none());
 }
 
@@ -430,7 +433,7 @@ fn only_what_is_ignored_comes_back() {
         [Action::Order(order)]
     );
     // What is gone or a note cannot be chosen.
-    state.update(Event::Ignored(Ok("Done.".into())));
+    state.update(Event::Ignored(Ok(("Done.".into(), Vec::new()))));
     let mut state = with_open("src/Cart/Discount.php");
     press(&mut state, KeyCode::End);
     press(&mut state, KeyCode::Char(' '));
@@ -587,4 +590,184 @@ fn what_may_run_asks_once_more_and_is_read_again() {
     );
     let done = Event::Written(Scope::User, Ok((draft.clone(), None)));
     assert_eq!(state.update(done), [Action::Order(Order::Reload)]);
+}
+
+/// The list and the run of Discount.php after another audit: the numbers are others, and a new
+/// place stands before the rest.
+fn another_run() -> (Listing, RunId, Detail) {
+    let mut after = listing();
+    let row = after.rows.iter_mut();
+    let row = { row }.find(|row| row.name.as_str() == "src/Cart/Discount.php");
+    let known = row.unwrap().known.as_mut().unwrap();
+    known.run = "bbbb01".parse().unwrap();
+    let run = known.run.clone();
+    let mut detail = super::super::samples::detail();
+    for place in &mut detail.places {
+        place.line += u32::from(place.line > 0) * 3;
+        for change in &mut place.changes {
+            change.number += 1;
+        }
+    }
+    let mut first = detail.places[0].clone();
+    first.line = 3;
+    first.changes[0].number = 17;
+    first.changes[0].original = "$new > 1".into();
+    detail.places.insert(0, first);
+    (after, run, detail)
+}
+
+#[test]
+fn chosen_changes_belong_to_one_run() {
+    let mut state = with_open("src/Cart/Discount.php");
+    press(&mut state, KeyCode::Down);
+    press(&mut state, KeyCode::Char(' '));
+    let (after, run, detail) = another_run();
+    state.update(Event::Listed(after));
+    assert!(state.open.as_ref().unwrap().picked.is_empty());
+    assert!(
+        said(&state).contains("not chosen any more"),
+        "{}",
+        said(&state)
+    );
+    state.update(Event::Opened(run.clone(), Ok(detail)));
+    // The cursor is on the same change, which has another number now.
+    assert_eq!(state.open.as_ref().unwrap().place, 2);
+    press(&mut state, KeyCode::Char('i'));
+    assert_eq!(asked(&state), [22, 23]);
+    let Some(Dialog::Ignore(asking)) = &state.dialog else {
+        panic!();
+    };
+    assert_eq!(asking.run, run);
+}
+
+#[test]
+fn what_is_asked_stays_with_the_run_it_was_shown_for() {
+    let mut state = with_open("src/Cart/Discount.php");
+    let before = run_of(2);
+    press(&mut state, KeyCode::Char('i'));
+    type_in(&mut state, "No");
+    let (after, run, detail) = another_run();
+    state.update(Event::Listed(after));
+    state.update(Event::Opened(run, Ok(detail)));
+    let order = Order::Ignore {
+        run: before,
+        numbers: vec![17],
+        reason: Some("No".into()),
+    };
+    assert_eq!(press(&mut state, KeyCode::Enter), [Action::Order(order)]);
+}
+
+#[test]
+fn a_wish_to_read_during_reading_is_kept() {
+    let mut state = state();
+    state.start();
+    press(&mut state, KeyCode::Char('r'));
+    let actions = state.update(Event::Listed(listing()));
+    assert!(actions.contains(&Action::Order(Order::Read)), "{actions:?}");
+}
+
+#[test]
+fn a_file_that_had_nothing_to_change_can_be_audited_again() {
+    let mut state = with_files();
+    let mut listing = listing();
+    let at = listing.rows.iter().position(|row| row.known.is_none());
+    listing.rows[at.unwrap()].is_bare = true;
+    state.update(Event::Listed(listing));
+    state.files.row = at.unwrap();
+    let actions = press(&mut state, KeyCode::Char('a'));
+    assert!(matches!(&actions[..], [Action::Order(Order::Audit(..))]));
+}
+
+#[test]
+fn the_cursor_goes_on_after_an_ignore() {
+    let mut state = with_open("src/Cart/Discount.php");
+    let goes = asked_numbers(&mut state);
+    state.update(Event::Ignored(Ok(("Done.".into(), Vec::new()))));
+    // In the new list the change is among the ignored ones, and the next one took its place.
+    let mut detail = super::super::samples::detail();
+    let mut gone = detail.places.remove(0);
+    assert_eq!(gone.changes[0].number, goes[0]);
+    let next = detail.places[0].changes[0].number;
+    gone.kind = Kind::Ignored;
+    let end = detail.places.len();
+    detail.places.insert(end - 1, gone);
+    let row = state.row().unwrap().clone();
+    let fresh = Fresh {
+        rows: vec![(row.file, row.known, false)],
+        problems: Vec::new(),
+    };
+    let read = state.update(Event::Fresh(fresh));
+    assert_eq!(read, [Action::Order(Order::Open(run_of(2)))]);
+    state.update(Event::Opened(run_of(2), Ok(detail)));
+    assert_eq!(asked_numbers(&mut state)[0], next);
+}
+
+/// What `i` is about, without doing it.
+fn asked_numbers(state: &mut State) -> Vec<u32> {
+    press(state, KeyCode::Char('i'));
+    asked(state)
+}
+
+#[test]
+fn an_answer_that_was_read_before_a_change_is_not_kept() {
+    let mut state = with_open("src/Cart/Discount.php");
+    let run = run_of_row(&state);
+    let open = Action::Order(Order::Open(run.clone()));
+    let row = state.row().unwrap().clone();
+    let fresh = || {
+        Event::Fresh(Fresh {
+            rows: vec![(row.file.clone(), row.known.clone(), false)],
+            problems: Vec::new(),
+        })
+    };
+    assert_eq!(state.update(fresh()), std::slice::from_ref(&open));
+    // While that is read, something else is ignored or saved.
+    assert_eq!(state.update(fresh()), []);
+    let old = super::super::samples::detail();
+    let again = state.update(Event::Opened(run.clone(), Ok(old)));
+    assert_eq!(again, [open]);
+    assert!(state.detail(&run).is_none());
+}
+
+#[test]
+fn the_first_list_is_by_name_and_the_next_starts_at_the_weakest() {
+    let mut state = state();
+    state.start();
+    let mut early = listing();
+    early.is_early = true;
+    for row in &mut early.rows {
+        row.known = None;
+    }
+    early
+        .rows
+        .sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+    let first = early.rows[0].name.clone();
+    state.update(Event::Listed(early.clone()));
+    assert_eq!(selected(&state), first.as_str());
+    state.update(Event::Listed(listing()));
+    assert_eq!(selected(&state), listing().rows[0].name.as_str());
+    // Who moved already stays where they are.
+    state.update(Event::Listed(early));
+    press(&mut state, KeyCode::Down);
+    press(&mut state, KeyCode::Down);
+    let file = selected(&state).to_string();
+    state.update(Event::Listed(listing()));
+    assert_eq!(selected(&state), file);
+}
+
+#[test]
+fn a_small_screen_has_no_panel_of_changes_to_go_to() {
+    let mut state = with_open("src/Cart/Discount.php");
+    press(&mut state, KeyCode::Tab);
+    assert_eq!(state.panel(), FilePanel::Changes);
+    state.size = (80, 24);
+    assert_eq!(state.panel(), FilePanel::Places);
+    press(&mut state, KeyCode::Tab);
+    assert_eq!(state.panel(), FilePanel::Code);
+    press(&mut state, KeyCode::BackTab);
+    assert_eq!(state.panel(), FilePanel::Places);
+}
+
+fn run_of_row(state: &State) -> RunId {
+    state.row().unwrap().known.as_ref().unwrap().run.clone()
 }

@@ -43,8 +43,21 @@ pub fn draw(asked: &Dialog, c: &mut Canvas) -> &'static [Hint] {
         ),
         Dialog::Write(draft) => write_box(c, draft),
         Dialog::Options(name, options) => options_box(c, name, options),
+        Dialog::Notes(title, lines, scrolled) => {
+            let width = 76.min(c.area().width - 4);
+            let lines = lines.iter().flat_map(|line| line.wrap(width - 6));
+            let lines: Vec<Shown> = lines.collect();
+            let room = usize::from(c.area().height.saturating_sub(8)).max(1);
+            let listed = lines.len().min(room);
+            let at = dialog(c, width, listed as u16 + 4, (*title).into(), "");
+            let from = (*scrolled).min(lines.len() - listed);
+            for (y, line) in (at.y..).zip(lines.into_iter().skip(from).take(listed)) {
+                c.put(at.x, y, at.right(), line, TEXT);
+            }
+            &[("↑↓", "move"), ("esc", "close")]
+        }
         Dialog::Ignore(asking) => {
-            let at = changes(c, asking, "IGNORE", 5);
+            let at = changes(c, asking, "IGNORE", 3 + ANSWER);
             c.put(
                 at.x,
                 at.y,
@@ -68,7 +81,7 @@ pub fn draw(asked: &Dialog, c: &mut Canvas) -> &'static [Hint] {
             }
         }
         Dialog::BringBack(asking) => {
-            let at = changes(c, asking, "BRING BACK", 5);
+            let at = changes(c, asking, "BRING BACK", 3 + ANSWER);
             let reasons = asking
                 .reasons
                 .iter()
@@ -77,7 +90,7 @@ pub fn draw(asked: &Dialog, c: &mut Canvas) -> &'static [Hint] {
                 c.put(at.x, y, at.right(), line, TEXT);
             }
             let below: Shown =
-                "It counts as missed again. Bring it back?   y  yes     n  no".into();
+                "Bring it back? It counts again. Without a result in this run it waits for the next audit.   y  yes     n  no".into();
             answer(c, asking, below, at.x, at.y + 3, at.right());
             match asking.is_sent {
                 true => &[],
@@ -88,27 +101,39 @@ pub fn draw(asked: &Dialog, c: &mut Canvas) -> &'static [Hint] {
 }
 
 /// How many of the chosen changes are written out.
-const MOST: usize = 5;
+const MOST: usize = 10;
+/// The rows for what waits for an answer, or why it did not work.
+const ANSWER: u16 = 3;
 
-/// The box with the changes it is about, and below them `rows` for the rest.
+/// A box with every change that this is about, and `rows` below them. They move when there are more
+/// than fit.
 fn changes(c: &mut Canvas, asking: &Asking, what: &str, rows: u16) -> Rect {
     let count = asking.changes.len();
     let title = match asking.changes.first() {
         Some(change) if count == 1 => format!("{what} CHANGE #{}", change.number),
         _ => format!("{what} {count} CHANGES"),
     };
-    let listed = count.min(MOST) as u16 + u16::from(count > MOST);
-    let at = dialog(c, 76, listed + rows + 4, shown(title), "");
-    for (y, change) in (at.y..).zip(asking.changes.iter().take(MOST)) {
+    let room = usize::from(c.area().height.saturating_sub(rows + 8)).clamp(1, MOST);
+    let is_long = count > room;
+    let listed = count.min(room);
+    let height = listed as u16 + u16::from(is_long) + rows + 4;
+    let at = dialog(c, 76, height, shown(title), "");
+    let from = asking.scrolled.min(count - listed);
+    let shows = asking.changes.iter().skip(from).take(listed);
+    for (y, change) in (at.y..).zip(shows) {
         let number = shown(format!("#{}", change.number));
         let x = c.put(at.x, y, at.right(), number, QUIET) + 2;
         c.put(x, y, at.right(), change_text(change, at.right() - x), BOLD);
     }
-    if count > MOST {
-        let more = shown(format!("and {} more", count - MOST));
-        c.put(at.x, at.y + listed - 1, at.right(), more, QUIET);
+    if is_long {
+        let more = format!(
+            "{} to {} of {count}   ↑↓ shows the rest",
+            from + 1,
+            from + listed
+        );
+        c.put(at.x, at.y + listed as u16, at.right(), shown(more), LOOK);
     }
-    Rect::new(at.x, at.y + listed + 1, at.width, rows)
+    Rect::new(at.x, at.bottom() - rows, at.width, rows)
 }
 
 /// What went wrong, or else what will happen.
@@ -118,7 +143,7 @@ fn answer(c: &mut Canvas, asking: &Asking, below: Shown, x: u16, y: u16, end: u1
         Some(error) => (error.clone(), WRONG),
         None => (below, QUIET),
     };
-    for (y, line) in (y..y + 2).zip(text.wrap(end - x)) {
+    for (y, line) in (y..y + ANSWER).zip(text.wrap(end - x)) {
         c.put(x, y, end, line, ink);
     }
 }

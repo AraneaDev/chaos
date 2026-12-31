@@ -1,9 +1,11 @@
 //! What the app knows, and what a key or a message changes. Nothing here touches the terminal or a
 //! file: what has to happen outside comes back as an `Action`.
 
-use super::data::{ChangeRow, Detail, Kind, Listing, Place, Row};
+use super::data::{ChangeRow, Detail, Fresh, Kind, Listing, Place, Row, weakest_first};
 use super::input::Field;
-use super::job::{Checked, Ended, Job, News, Part, Phase, Task, Wishes, checked, verified};
+use super::job::{
+    Checked, Ended, FilePart, Job, News, Part, Phase, Task, Wishes, checked, verified,
+};
 use super::look::Look;
 use super::options::Options;
 use super::settings::{Asks, Read, SettingsView};
@@ -28,9 +30,13 @@ pub enum Event {
     Sleep,
     /// The files of the folder have been read.
     Listed(Listing),
+    /// The files that have nothing to change.
+    Bare(Vec<PathBuf>),
+    /// Some files have been read again.
+    Fresh(Fresh),
     /// A run has been read.
     Opened(RunId, Result<Detail, Shown>),
-    /// Something has saved a run since the last look.
+    /// Something has saved a run of a file that is not in the list.
     NewRuns,
     Progress {
         done: usize,
@@ -42,8 +48,9 @@ pub enum Event {
     Written(Scope, Result<(Box<Draft>, Option<PathBuf>), Shown>),
     /// Of one of several files.
     News(News),
-    /// What was asked with `Order::Ignore`: what to say of it, or why it did not work.
-    Ignored(Result<Shown, Shown>),
+    /// What was asked with `Order::Ignore`: what to say of it and what to know besides, or why it
+    /// did not work.
+    Ignored(Result<(Shown, Vec<Shown>), Shown>),
     /// The job has ended, and its copy of the project is gone.
     Ended(Ended),
 }
@@ -98,8 +105,61 @@ pub struct FileView {
     pub panel: FilePanel,
     /// How many lines the code is moved from where the place is.
     pub scrolled: isize,
-    /// The numbers of the changes that `i` and `u` are about, when more than the one here.
+    /// The numbers of the changes that `i` and `u` are about, when more than the one here. They
+    /// are those of `run`.
     pub picked: BTreeSet<u32>,
+    /// The run that was read last.
+    run: Option<RunId>,
+    /// The change to go to when the run has been read again.
+    goal: Option<Goal>,
+}
+
+/// A change by what it is, because its number and its place in the list belong to one run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Goal {
+    kind: Kind,
+    line: u32,
+    mutator: Shown,
+    function: Shown,
+    original: Shown,
+    replacement: Shown,
+}
+
+impl Goal {
+    fn of(place: &Place, change: &ChangeRow) -> Goal {
+        Goal {
+            kind: place.kind,
+            line: place.line,
+            mutator: place.mutator.clone(),
+            function: place.function.clone(),
+            original: change.original.clone(),
+            replacement: change.replacement.clone(),
+        }
+    }
+
+    /// The place and the change in it that are this one, or as near to it as there is.
+    fn find(&self, places: &[Place]) -> Option<(usize, usize)> {
+        let places = places.iter().enumerate();
+        let changes = places.flat_map(|(at, place)| {
+            let changes = place.changes.iter().enumerate();
+            changes.map(move |(index, change)| (at, index, Goal::of(place, change)))
+        });
+        let same = changes.filter(|(_, _, goal)| {
+            (
+                &goal.mutator,
+                &goal.function,
+                &goal.original,
+                &goal.replacement,
+            ) == (
+                &self.mutator,
+                &self.function,
+                &self.original,
+                &self.replacement,
+            )
+        });
+        same.min_by_key(|(_, _, goal)| (goal.line.abs_diff(self.line), goal.kind != self.kind))
+            .map(|(at, index, _)| (at, index))
+    }
 }
 
 impl FileView {
@@ -111,6 +171,8 @@ impl FileView {
             panel: FilePanel::Places,
             scrolled: 0,
             picked: BTreeSet::new(),
+            run: None,
+            goal: None,
         }
     }
 }
@@ -118,6 +180,8 @@ impl FileView {
 /// What waits for an answer, on top of everything else.
 #[derive(Debug)]
 pub enum Dialog {
+    /// Text to read, moved up by so many lines.
+    Notes(&'static str, Vec<Shown>, usize),
     StopAndQuit,
     Ignore(Asking),
     BringBack(Asking),
@@ -146,11 +210,15 @@ pub struct Asking {
     pub error: Option<Shown>,
     /// The file is being written.
     pub is_sent: bool,
+    /// How many of the changes are above the first one that shows.
+    pub scrolled: usize,
 }
 
 #[derive(Debug)]
 pub struct State {
     pub look: Look,
+    /// How wide and high the terminal is.
+    pub size: (u16, u16),
     /// The folder of the app.
     pub place: Shown,
     /// In seconds since 1970.
@@ -177,14 +245,19 @@ pub struct State {
     details: BTreeMap<String, Result<Detail, Shown>>,
     /// The run that is being read. One at a time, so that moving fast skips the ones between.
     asked: Option<RunId>,
-    /// Whether to select the first row that shows, and not the same file, in the next list.
+    /// What is being read then is older than what is known by now.
+    is_stale: bool,
+    /// The list is being read.
     is_reading: bool,
+    /// It has to be read once more after that.
+    reads_again: bool,
 }
 
 impl State {
     pub fn new(look: Look, place: Shown, now: u64) -> State {
         State {
             look,
+            size: (120, 36),
             place,
             now,
             said: None,
@@ -206,12 +279,20 @@ impl State {
             checked: BTreeMap::new(),
             details: BTreeMap::new(),
             asked: None,
+            is_stale: false,
             is_reading: false,
+            reads_again: false,
         }
     }
 
     pub fn is_busy(&self) -> bool {
         self.job.as_ref().is_some_and(Job::is_busy)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn is_testing(&self) -> bool {
+        let phase = self.job.as_ref().map(|job| &job.phase);
+        matches!(phase, Some(Phase::Testing(_)))
     }
 
     /// What the last check said about a change of a run.
@@ -280,6 +361,7 @@ impl State {
 
     fn read_again(&mut self) -> Vec<Action> {
         if self.is_reading {
+            self.reads_again = true;
             return Vec::new();
         }
         self.is_reading = true;
@@ -342,12 +424,35 @@ impl State {
             Event::Redraw => Vec::new(),
             Event::NewRuns => self.read_again(),
             Event::Listed(listing) => {
+                let is_early = listing.is_early;
                 self.take(listing);
+                if is_early {
+                    return Vec::new();
+                }
+                self.is_reading = false;
+                match std::mem::take(&mut self.reads_again) {
+                    true => self.read_again(),
+                    false => Vec::new(),
+                }
+            }
+            Event::Bare(files) => {
+                self.sorted_after(|rows| {
+                    let files: BTreeSet<&PathBuf> = files.iter().collect();
+                    for row in rows {
+                        row.is_bare = row.known.is_none() && files.contains(&row.file);
+                    }
+                });
+                Vec::new()
+            }
+            Event::Fresh(fresh) => {
+                self.freshen(fresh);
                 Vec::new()
             }
             Event::Opened(run, detail) => {
                 self.asked = None;
-                self.details.insert(run.to_string(), detail);
+                if !std::mem::take(&mut self.is_stale) {
+                    self.opened(&run, detail);
+                }
                 Vec::new()
             }
             Event::Leave => self.leave(1),
@@ -436,10 +541,6 @@ impl State {
         let Some(row) = self.target() else {
             return Vec::new();
         };
-        if row.is_bare {
-            self.say("There is nothing in this file to change.");
-            return Vec::new();
-        }
         self.job = Some(Job::new(Task::Audit, row.file.clone(), row.name, self.now));
         self.shows_job = true;
         vec![Action::Order(Order::Audit(row.file, wishes))]
@@ -466,9 +567,15 @@ impl State {
 
     /// Moves in the files of a job and opens one of them. Says whether the key did something.
     fn job_key(&mut self, code: KeyCode) -> bool {
-        let Some(job) = self.job.as_mut().filter(|job| !job.parts.is_empty()) else {
+        let Some(job) = &mut self.job else {
             return false;
         };
+        if job.parts.is_empty() {
+            // How far it can go is known where it is drawn.
+            let by = moved(code).filter(|_| !job.is_busy());
+            job.row = job.row.saturating_add_signed(by.unwrap_or(0));
+            return by.is_some();
+        }
         if let Some(by) = moved(code) {
             job.row = stepped(job.row, by, job.parts.len());
             return true;
@@ -521,17 +628,26 @@ impl State {
             return Vec::new();
         };
         let file = job.file.clone();
+        let files = match job.parts.is_empty() {
+            true => vec![file.clone()],
+            false => self.files_named(self.job.iter().flat_map(|job| &job.parts)),
+        };
+        let Some(job) = &mut self.job else {
+            return Vec::new();
+        };
         let mut opens = false;
         match ended {
             Ended::Stopped => job.end(Phase::Stopped, now),
             Ended::Failed(lines) => job.end(Phase::Failed(lines), now),
-            Ended::Audited { run, says } => {
+            Ended::Audited { run, says, notes } => {
                 opens = run.is_some();
+                job.notes = notes;
                 job.end(Phase::Done(says), now);
             }
             Ended::Triaged(says) => job.end(Phase::Done(says), now),
             Ended::Verified(report) => {
                 opens = true;
+                job.notes = report.notes.iter().map(super::text::shown).collect();
                 job.end(Phase::Done(verified(&report)), now);
                 self.checked.insert(report.run.clone(), checked(&report));
             }
@@ -548,7 +664,15 @@ impl State {
             }
         }
         let said = match self.job.as_ref().map(|job| (&job.phase, job.name.as_str())) {
-            Some((Phase::Done(says), _)) => Some((says.clone(), false)),
+            Some((Phase::Done(says), _)) => {
+                let notes = self.job.as_ref().map_or(0, |job| job.notes.len());
+                let more = match notes {
+                    _ if self.shows_job => String::new(),
+                    0 => String::new(),
+                    _ => format!(" p shows {}.", super::text::many(notes, "note")),
+                };
+                Some((super::text::shown(says.as_str().to_string() + &more), false))
+            }
             Some((Phase::Failed(_), name)) if !self.shows_job => {
                 let text = format!("The audit of {name} failed. Press p to see why.");
                 Some((super::text::shown(text), true))
@@ -556,16 +680,131 @@ impl State {
             _ => None,
         };
         self.said = said.map(|(text, is_wrong)| Said { text, is_wrong });
-        self.read_again()
+        vec![Action::Order(Order::Refresh(files))]
+    }
+
+    fn files_named<'a>(&self, parts: impl Iterator<Item = &'a FilePart>) -> Vec<PathBuf> {
+        let rows = self.listing.iter().flat_map(|listing| &listing.rows);
+        let by_name: BTreeMap<&str, &PathBuf> =
+            rows.map(|row| (row.name.as_str(), &row.file)).collect();
+        let files = parts.filter_map(|part| by_name.get(part.name.as_str()));
+        files.map(|file| (*file).clone()).collect()
+    }
+
+    /// The runs that the list shows are about to change.
+    fn before_new_runs(&mut self) {
+        let goal = self.place().and_then(|place| {
+            let change = place.changes.get(self.open.as_ref()?.change)?;
+            Some(Goal::of(place, change))
+        });
+        let run = self.open_run();
+        if let Some(open) = &mut self.open {
+            open.goal = open.goal.take().or(goal);
+            open.run = run.or(open.run.take());
+        }
+    }
+
+    fn open_run(&self) -> Option<RunId> {
+        let known = self.row_of(&self.open.as_ref()?.file)?.known.as_ref()?;
+        Some(known.run.clone())
+    }
+
+    /// The numbers that were chosen mean something else in another run.
+    fn after_new_runs(&mut self) {
+        let run = self.open_run();
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if run.is_none() || open.run == run {
+            return;
+        }
+        open.run = run;
+        let count = open.picked.len();
+        open.picked.clear();
+        if count > 0 {
+            let changes = super::text::many(count, "change");
+            self.say_wrong(super::text::shown(format!(
+                "This file has a new run. The {changes} you chose are not chosen any more."
+            )));
+        }
+    }
+
+    fn opened(&mut self, run: &RunId, detail: Result<Detail, Shown>) {
+        let is_open = self.open_run().as_ref() == Some(run);
+        if let (true, Some(open), Ok(detail)) = (is_open, &mut self.open, &detail)
+            && let Some(goal) = open.goal.take()
+        {
+            (open.place, open.change) = goal.find(&detail.places).unwrap_or_default();
+            open.scrolled = 0;
+        }
+        // The code of each is kept, so not of all runs that were ever looked at.
+        if self.details.len() >= KEPT {
+            self.details.clear();
+        }
+        self.details.insert(run.to_string(), detail);
+    }
+
+    fn forget_details(&mut self) {
+        self.is_stale = self.asked.is_some();
+        self.details.clear();
+    }
+
+    /// Changes the rows, puts them in order, and stays on the same file.
+    fn sorted_after(&mut self, change: impl FnOnce(&mut Vec<Row>)) {
+        let file = self.row().map(|row| row.file.clone());
+        if let Some(listing) = &mut self.listing {
+            change(&mut listing.rows);
+            weakest_first(&mut listing.rows);
+        }
+        self.select(file.as_deref());
+    }
+
+    fn select(&mut self, file: Option<&Path>) {
+        let rows = self.rows();
+        let same = file.and_then(|file| rows.iter().position(|row| row.file == file));
+        self.files.row = same
+            .unwrap_or(self.files.row)
+            .min(rows.len().saturating_sub(1));
+    }
+
+    fn freshen(&mut self, fresh: Fresh) {
+        self.before_new_runs();
+        self.forget_details();
+        let Fresh { rows, problems } = fresh;
+        let mut rows: BTreeMap<PathBuf, _> = (rows.into_iter())
+            .map(|(file, known, is_older)| (file, (known, is_older)))
+            .collect();
+        self.sorted_after(|old| {
+            for row in old {
+                if let Some((known, is_older)) = rows.remove(&row.file) {
+                    row.is_bare &= known.is_none();
+                    (row.known, row.is_older) = (known, is_older);
+                }
+            }
+        });
+        if let Some(listing) = &mut self.listing {
+            for problem in problems {
+                if !listing.problems.contains(&problem) {
+                    listing.problems.push(problem);
+                }
+            }
+        }
+        self.after_new_runs();
     }
 
     /// The same file stays selected when it is still there.
     fn take(&mut self, listing: Listing) {
-        let file = self.row().map(|row| row.file.clone());
-        self.is_reading = false;
+        self.before_new_runs();
+        let was_early = self
+            .listing
+            .as_ref()
+            .is_some_and(|listing| listing.is_early);
+        // The first list is by name. The weakest file is where to start, not the first by name.
+        let stays = !was_early || self.files.row > 0;
+        let file = self.row().filter(|_| stays).map(|row| row.file.clone());
         self.listing = Some(listing);
         // The code and what is ignored can have changed, not only the runs.
-        self.details.clear();
+        self.forget_details();
         if !self
             .folders()
             .iter()
@@ -573,11 +812,8 @@ impl State {
         {
             self.files.folder = None;
         }
-        let rows = self.rows();
-        let same = file.and_then(|file| rows.iter().position(|row| row.file == file));
-        self.files.row = same
-            .unwrap_or(self.files.row)
-            .min(rows.len().saturating_sub(1));
+        self.select(file.as_deref());
+        self.after_new_runs();
     }
 
     fn key(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -649,6 +885,8 @@ impl State {
             KeyCode::Char('t') => self.look = self.look.other_mode(),
             KeyCode::Char('r') => {
                 self.say("Reading the files and their runs again.");
+                // The code or the tests can be others since those checks.
+                self.checked.clear();
                 return self.read_again();
             }
             _ if self.shows_job && self.job_key(key.code) => {}
@@ -681,12 +919,27 @@ impl State {
                     }
                     vec![asking.send(Some(reason))]
                 }
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                    asking.scroll(key.code);
+                    Vec::new()
+                }
                 _ => {
                     asking.error = None;
                     asking.reason.key(key);
                     Vec::new()
                 }
             },
+            Dialog::BringBack(asking) if moved(key.code).is_some() => {
+                asking.scroll(key.code);
+                Vec::new()
+            }
+            Dialog::Notes(_, lines, scrolled) => {
+                match moved(key.code) {
+                    Some(by) => *scrolled = stepped(*scrolled, by, lines.len()),
+                    None => self.dialog = None,
+                }
+                Vec::new()
+            }
             Dialog::Options(_, options) => match key.code {
                 KeyCode::Esc => {
                     self.dialog = None;
@@ -820,7 +1073,7 @@ impl State {
             .filter(|(_, p)| is_wanted(p.kind))
         {
             for (index, change) in place.changes.iter().enumerate() {
-                let is_one = index == open.change || open.panel != FilePanel::Changes;
+                let is_one = index == open.change || self.panel() != FilePanel::Changes;
                 let is_here = at == open.place && is_one;
                 let is_chosen = match open.picked.is_empty() {
                     true => is_here,
@@ -841,15 +1094,30 @@ impl State {
             reasons,
             error: None,
             is_sent: false,
+            scrolled: 0,
         })
     }
 
+    /// The part of an open file that the keys are for. A small terminal has no list of changes.
+    pub fn panel(&self) -> FilePanel {
+        let panel = self
+            .open
+            .as_ref()
+            .map_or(FilePanel::Places, |open| open.panel);
+        match panel == FilePanel::Changes && !super::view::has_changes_list(self.size) {
+            true => FilePanel::Places,
+            false => panel,
+        }
+    }
+
     fn pick(&mut self) {
+        let panel = self.panel();
+        let run = self.open_run();
         let numbers: Vec<u32> = match (self.place(), &self.open) {
             (Some(place), Some(open)) if place.kind <= Kind::Ignored => {
                 let changes = place.changes.iter().enumerate();
-                let here = changes
-                    .filter(|(at, _)| open.panel != FilePanel::Changes || *at == open.change);
+                let here =
+                    changes.filter(|(at, _)| panel != FilePanel::Changes || *at == open.change);
                 here.map(|(_, change)| change.number).collect()
             }
             _ => return self.say("This cannot be chosen: there is no change here."),
@@ -857,6 +1125,7 @@ impl State {
         let Some(open) = &mut self.open else {
             return;
         };
+        open.run = run;
         if numbers.iter().all(|number| open.picked.contains(number)) {
             open.picked.retain(|number| !numbers.contains(number));
         } else {
@@ -872,18 +1141,29 @@ impl State {
         self.say(super::text::shown(text));
     }
 
-    fn ignored(&mut self, result: Result<Shown, Shown>) -> Vec<Action> {
+    fn ignored(&mut self, result: Result<(Shown, Vec<Shown>), Shown>) -> Vec<Action> {
         match result {
-            Ok(says) => {
-                self.dialog = None;
-                if let Some(open) = &mut self.open {
-                    open.picked.clear();
-                    open.change = 0;
-                }
+            Ok((says, notes)) => {
+                let asking = match self.dialog.take() {
+                    Some(Dialog::Ignore(asking) | Dialog::BringBack(asking)) => Some(asking),
+                    _ => None,
+                };
+                // The numbers are those of the run it was asked for.
+                let is_same = |asking: &Asking| Some(&asking.run) == self.open_run().as_ref();
+                let next = asking
+                    .filter(is_same)
+                    .and_then(|asking| self.next_after(&asking));
                 self.say(says);
-                // Its counts have changed, also when a list is being read just now.
-                self.is_reading = false;
-                self.read_again()
+                if !notes.is_empty() {
+                    self.dialog = Some(Dialog::Notes("NOTES", notes, 0));
+                }
+                let Some(open) = &mut self.open else {
+                    return Vec::new();
+                };
+                open.picked.clear();
+                open.goal = next;
+                // Its counts have changed.
+                vec![Action::Order(Order::Refresh(vec![open.file.clone()]))]
             }
             Err(error) => {
                 match &mut self.dialog {
@@ -896,6 +1176,25 @@ impl State {
                 Vec::new()
             }
         }
+    }
+
+    /// Where the reader goes on once these have gone to another list: the first change after the
+    /// cursor that stays, or else the last one before it, or any other.
+    fn next_after(&self, asking: &Asking) -> Option<Goal> {
+        let open = self.open.as_ref()?;
+        let places = &self.open_detail()?.places;
+        let goes = |change: &ChangeRow| asking.changes.iter().any(|c| c.number == change.number);
+        let kind = places.get(open.place)?.kind;
+        let stays = |place: &&Place| place.kind == kind && !place.changes.iter().all(goes);
+        let after = places[open.place..].iter().find(stays);
+        let before = || places[..open.place].iter().rev().find(stays);
+        let other = || {
+            let mut places = places.iter();
+            places.find(|place| !place.changes.is_empty() && !place.changes.iter().all(goes))
+        };
+        let place = after.or_else(before).or_else(other)?;
+        let change = place.changes.iter().find(|change| !goes(change))?;
+        Some(Goal::of(place, change))
     }
 
     fn search_key(&mut self, key: KeyEvent) {
@@ -938,6 +1237,15 @@ impl State {
             };
         }
         match key.code {
+            KeyCode::Char('n') => {
+                let listing = self.listing.iter();
+                let notes = listing.flat_map(|l| l.problems.iter().chain(&l.notes));
+                let notes: Vec<Shown> = notes.cloned().collect();
+                match notes.is_empty() {
+                    true => self.say("There are no notes about these files."),
+                    false => self.dialog = Some(Dialog::Notes("NOTES", notes, 0)),
+                }
+            }
             KeyCode::Char('/') => {
                 self.files.is_searching = true;
                 self.files.focus = FilesPanel::Table;
@@ -966,11 +1274,15 @@ impl State {
     fn file_key(&mut self, key: KeyEvent) {
         let places = self.open_detail().map_or(0, |detail| detail.places.len());
         let changes = self.place().map_or(0, |place| place.changes.len());
+        let panel = self.panel();
+        let has_changes_list = super::view::has_changes_list(self.size);
         let Some(open) = &mut self.open else {
             return;
         };
+        // Whatever the reader does now is newer than where the cursor had to go.
         if let Some(by) = moved(key.code) {
-            match open.panel {
+            open.goal = None;
+            match panel {
                 FilePanel::Places => {
                     open.place = stepped(open.place, by, places);
                     open.change = 0;
@@ -1002,14 +1314,16 @@ impl State {
                 None => self.say("This is not ignored, so there is nothing to bring back."),
             },
             KeyCode::Tab | KeyCode::Enter => {
-                open.panel = match open.panel {
+                open.panel = match panel {
+                    FilePanel::Places if !has_changes_list => FilePanel::Code,
                     FilePanel::Places => FilePanel::Changes,
                     FilePanel::Changes => FilePanel::Code,
                     FilePanel::Code => FilePanel::Places,
                 };
             }
             KeyCode::BackTab => {
-                open.panel = match open.panel {
+                open.panel = match panel {
+                    FilePanel::Code if !has_changes_list => FilePanel::Places,
                     FilePanel::Places => FilePanel::Code,
                     FilePanel::Changes => FilePanel::Places,
                     FilePanel::Code => FilePanel::Changes,
@@ -1035,6 +1349,11 @@ impl State {
 }
 
 impl Asking {
+    fn scroll(&mut self, code: KeyCode) {
+        let by = moved(code).unwrap_or(0);
+        self.scrolled = stepped(self.scrolled, by, self.changes.len());
+    }
+
     fn send(&mut self, reason: Option<String>) -> Action {
         self.is_sent = true;
         self.error = None;
@@ -1075,6 +1394,8 @@ fn moved(code: KeyCode) -> Option<isize> {
 }
 
 const FAR: isize = 1 << 40;
+/// How many runs are kept as they were read.
+const KEPT: usize = 16;
 
 #[cfg(test)]
 mod tests;

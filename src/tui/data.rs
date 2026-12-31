@@ -2,25 +2,33 @@
 //! and everything that comes from outside becomes `Shown` here.
 
 use super::text::{Shown, many, shown};
-use crate::audit::{AuditRequest, list};
-use crate::config::UserSettings;
+use crate::audit::has_changes;
+use crate::config::{Settings, UserSettings, load_settings};
+use crate::fingerprint::{of_bytes, of_text};
 use crate::ignored::{Ignored, load_ignored};
 use crate::mutant::Mutant;
+use crate::project::Language;
+use crate::python::instrument::decode_source;
 use crate::reopen::{Count, Reopened, reopen};
 use crate::report::name;
 use crate::runs::{self, Head, RunId, SavedRun, VERSION};
 use crate::triage::{FilesBelow, files_in};
 use crate::verify::not_reached_hint;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
 /// The files of a folder with what their newest runs say.
 #[derive(Debug, Clone, Default)]
 pub struct Listing {
     pub rows: Vec<Row>,
+    /// Why files have no score.
+    pub problems: Vec<Shown>,
     pub notes: Vec<Shown>,
+    /// The runs have not been counted yet, so no row says anything of an audit.
+    pub is_early: bool,
     /// Why there is no list.
     pub error: Option<Shown>,
 }
@@ -49,8 +57,10 @@ pub struct Known {
     pub count: Count,
     /// Only some lines were audited.
     pub is_part: bool,
-    /// The file is newer than the run.
+    /// The file is not what the run was about.
     pub is_edited: bool,
+    /// Why the run cannot be counted.
+    pub problem: Option<Shown>,
 }
 
 impl Row {
@@ -60,13 +70,29 @@ impl Row {
     }
 
     pub fn whole(&self) -> Option<&Known> {
-        self.known.as_ref().filter(|known| !known.is_part)
+        let known = self.known.as_ref();
+        known.filter(|known| !known.is_part && known.problem.is_none())
     }
 }
 
-/// Reads all of it. `earlier` is the last list: a run never changes, so its numbers are only
-/// counted again when what is ignored has changed.
-pub fn read_listing(folder: &Path, user: &UserSettings, stop: &CancellationToken) -> Listing {
+/// What is remembered between two looks at the folder.
+#[derive(Default)]
+pub struct Memory {
+    /// A run never changes, so its first part is read once.
+    heads: HashMap<RunId, Option<Head>>,
+    /// The files of the last list with the project of each, and the run that it showed.
+    told: HashMap<PathBuf, (PathBuf, Option<RunId>)>,
+}
+
+/// Reads the files of the folder and what their runs say. The first time `events` gets the files
+/// before the runs have been counted.
+pub fn read_listing(
+    folder: &Path,
+    user: &UserSettings,
+    stop: &CancellationToken,
+    memory: &mut Memory,
+    early: impl FnOnce(Listing),
+) -> Listing {
     let below = match files_in(folder, user, stop) {
         Ok(below) => below,
         Err(error) => {
@@ -76,102 +102,251 @@ pub fn read_listing(folder: &Path, user: &UserSettings, stop: &CancellationToken
             };
         }
     };
-    let is_bare = |file: &Path| !stop.is_cancelled() && is_bare(file, user);
-    listing_of(
-        folder,
-        below,
-        runs::below(folder),
-        |id| runs::load(id).ok(),
-        is_bare,
-    )
+    if memory.told.is_empty() {
+        early(Listing {
+            is_early: true,
+            ..listing_of(folder, &below, Vec::new(), |_| None)
+        });
+    }
+    let heads = runs::below(folder, &mut memory.heads);
+    let listing = listing_of(folder, &below, heads, |id| runs::load(id).ok());
+    let run_of = |row: &Row| row.known.as_ref().map(|known| known.run.clone());
+    let runs = listing.rows.iter().map(|row| (&row.file, run_of(row)));
+    let mut runs: HashMap<&PathBuf, Option<RunId>> = runs.collect();
+    memory.told = (below.files.into_iter())
+        .map(|(file, root)| {
+            let run = runs.remove(&file).flatten();
+            (file, (root, run))
+        })
+        .collect();
+    listing
 }
 
-/// Whether an audit would find nothing to change, which takes no tests to know. Only small files
-/// are read for it: a list has to come quickly, and larger ones always have something.
-fn is_bare(file: &Path, user: &UserSettings) -> bool {
-    const SMALL: u64 = 4096;
-    if !file.metadata().is_ok_and(|about| about.len() <= SMALL) {
-        return false;
-    }
-    let request = AuditRequest {
-        file: file.to_path_buf(),
-        lines: None,
-        diff_base: None,
-        strings: None,
-        max_survivors: None,
-        time_limit: None,
-        fresh: false,
+/// What is new of some files.
+#[derive(Debug, Clone, Default)]
+pub struct Fresh {
+    pub rows: Vec<(PathBuf, Option<Known>, bool)>,
+    pub problems: Vec<Shown>,
+}
+
+/// Reads what the runs say of these files, or of those that have another run than the last list
+/// showed. Nothing when a run is of a file that was not in the list, which has to be read again.
+pub fn read_fresh(folder: &Path, files: Option<&[PathBuf]>, memory: &mut Memory) -> Option<Fresh> {
+    let before: HashSet<RunId> = memory.heads.keys().cloned().collect();
+    let heads = runs::below(folder, &mut memory.heads);
+    let mut runs = Runs::of(&heads, |id| runs::load(id).ok());
+    let files: Vec<PathBuf> = match files {
+        Some(files) => files.to_vec(),
+        None => {
+            let is_of_no_row = |head: &Head| {
+                !before.contains(&head.id)
+                    && !memory.told.contains_key(&head.file)
+                    && head.file.exists()
+            };
+            if heads.iter().any(is_of_no_row) {
+                return None;
+            }
+            let told = memory.told.iter();
+            told.filter(|(file, (_, run))| runs.newest(file).map(|head| &head.id) != run.as_ref())
+                .map(|(file, _)| file.clone())
+                .collect()
+        }
     };
-    list(&request, user).is_ok_and(|l| l.mutants.is_empty() && l.ignored.is_empty())
+    let mut fresh = Fresh::default();
+    for file in files {
+        let (known, is_older) = runs.known(&file);
+        if let Some((_, run)) = memory.told.get_mut(&file) {
+            *run = known.as_ref().map(|known| known.run.clone());
+        }
+        fresh.rows.push((file, known, is_older));
+    }
+    fresh.problems = runs.problems;
+    Some(fresh)
+}
+
+/// Whether an audit of a file would find nothing to change, which takes no tests to know. It is
+/// remembered for as long as the file stays the same.
+#[derive(Default)]
+pub struct Bare {
+    known: HashMap<PathBuf, (u64, Option<SystemTime>, bool)>,
+}
+
+impl Bare {
+    /// Those of `files` that have nothing to change. Each comes with its project.
+    pub fn among(
+        &mut self,
+        files: impl Iterator<Item = (PathBuf, PathBuf)>,
+        stop: &CancellationToken,
+    ) -> Vec<PathBuf> {
+        let mut settings: HashMap<PathBuf, Option<Settings>> = HashMap::new();
+        let mut bare = Vec::new();
+        for (file, root) in files {
+            if stop.is_cancelled() {
+                break;
+            }
+            if self.is_bare(&file, &root, &mut settings) {
+                bare.push(file);
+            }
+        }
+        bare
+    }
+
+    /// Only small files are read for it: a list has to come quickly, and larger ones always have
+    /// something.
+    fn is_bare(
+        &mut self,
+        file: &Path,
+        root: &Path,
+        settings: &mut HashMap<PathBuf, Option<Settings>>,
+    ) -> bool {
+        const SMALL: u64 = 4096;
+        let Ok(about) = file.metadata() else {
+            return false;
+        };
+        if about.len() > SMALL {
+            return false;
+        }
+        let at = about.modified().ok();
+        if let Some((size, then, is_bare)) = self.known.get(file)
+            && (*size, *then) == (about.len(), at)
+        {
+            return *is_bare;
+        }
+        let settings = settings
+            .entry(root.to_path_buf())
+            .or_insert_with(|| load_settings(root).ok());
+        let (Some(settings), Some(language)) = (settings, Language::of(file)) else {
+            return false;
+        };
+        let is_bare = has_changes(file, language, settings).is_ok_and(|has| !has);
+        let known = (about.len(), at, is_bare);
+        self.known.insert(file.to_path_buf(), known);
+        is_bare
+    }
+
+    /// Other settings can make other changes.
+    pub fn forget(&mut self) {
+        self.known.clear();
+    }
+}
+
+impl Memory {
+    /// The files that no run says anything of, with their projects.
+    pub fn without_a_run(&self) -> Vec<(PathBuf, PathBuf)> {
+        let told = self.told.iter().filter(|(_, (_, run))| run.is_none());
+        told.map(|(file, (root, _))| (file.clone(), root.clone()))
+            .collect()
+    }
+}
+
+/// The runs of a folder by file, and what is ignored in each project.
+struct Runs<'a, Load> {
+    by_file: HashMap<&'a Path, Vec<&'a Head>>,
+    ignored: HashMap<PathBuf, Result<Ignored, Shown>>,
+    load: Load,
+    problems: Vec<Shown>,
+}
+
+impl<'a, Load: Fn(&RunId) -> Option<SavedRun>> Runs<'a, Load> {
+    fn of(heads: &'a [Head], load: Load) -> Runs<'a, Load> {
+        let mut by_file: HashMap<&Path, Vec<&Head>> = HashMap::new();
+        for head in heads {
+            by_file.entry(&head.file).or_default().push(head);
+        }
+        Runs {
+            by_file,
+            ignored: HashMap::new(),
+            load,
+            problems: Vec::new(),
+        }
+    }
+
+    /// The newest of the whole file, or else of a part of it.
+    fn newest(&self, file: &Path) -> Option<&'a Head> {
+        let heads = self.by_file.get(file).into_iter().flatten().copied();
+        let mut of_now = heads.filter(|head| head.version == VERSION);
+        of_now.clone().find(|h| h.is_whole()).or(of_now.next())
+    }
+
+    /// What is known of the file, or whether there is only a run of another version.
+    fn known(&mut self, file: &Path) -> (Option<Known>, bool) {
+        let Some(head) = self.newest(file) else {
+            return (None, self.by_file.contains_key(file));
+        };
+        let Some(run) = (self.load)(&head.id) else {
+            return (None, false);
+        };
+        let ignored = self.ignored.entry(run.root.clone()).or_insert_with(|| {
+            load_ignored(&run.root).map_err(|error| {
+                let error = shown(error.to_string());
+                self.problems.push(error.clone());
+                error
+            })
+        });
+        let name = crate::audit::shown_name(file, &run.root);
+        let (count, problem) = match ignored {
+            Ok(ignored) => (Count::of(&run, &ignored.of_file(&name)), None),
+            Err(error) => (Count::default(), Some(error.clone())),
+        };
+        let known = Known {
+            run: head.id.clone(),
+            saved_at: head.saved_at,
+            count,
+            is_part: !head.is_whole(),
+            is_edited: is_edited(file, head),
+            problem,
+        };
+        (Some(known), false)
+    }
+}
+
+/// Whether the file is not what was audited. A run without a hash only says when it was saved.
+fn is_edited(file: &Path, head: &Head) -> bool {
+    match &head.source {
+        Some(source) => std::fs::read(file).is_ok_and(|now| {
+            let is_same = decode_source(&now).is_ok_and(|now| of_text(&now) == *source);
+            !is_same && of_bytes(&now) != *source
+        }),
+        None => edited_at(file).is_some_and(|at| at > head.saved_at),
+    }
 }
 
 fn listing_of(
     folder: &Path,
-    below: FilesBelow,
+    below: &FilesBelow,
     heads: Vec<Head>,
     load: impl Fn(&RunId) -> Option<SavedRun>,
-    is_bare: impl Fn(&Path) -> bool,
 ) -> Listing {
-    let mut by_file: HashMap<&Path, Vec<&Head>> = HashMap::new();
-    for head in &heads {
-        by_file.entry(&head.file).or_default().push(head);
-    }
-    let mut ignored: HashMap<PathBuf, Ignored> = HashMap::new();
-    let mut notes: Vec<Shown> = below.notes.iter().map(shown).collect();
-    let mut known_of = |file: &Path| {
-        let mut heads = by_file.get(file).into_iter().flatten();
-        let mut of_now = heads.clone().filter(|head| head.version == VERSION);
-        let newest = of_now.clone().find(|h| h.is_whole()).or(of_now.next());
-        let Some(head) = newest else {
-            return (None, heads.next().is_some());
-        };
-        let Some(run) = load(&head.id) else {
-            return (None, false);
-        };
-        let ignored = ignored.entry(run.root.clone()).or_insert_with(|| {
-            load_ignored(&run.root).unwrap_or_else(|error| {
-                notes.push(shown(error.to_string()));
-                Ignored::default()
-            })
-        });
-        let name = crate::audit::shown_name(file, &run.root);
-        let known = Known {
-            run: head.id.clone(),
-            saved_at: head.saved_at,
-            count: Count::of(&run, &ignored.of_file(&name)),
-            is_part: !head.is_whole(),
-            is_edited: edited_at(file).is_some_and(|at| at > head.saved_at),
-        };
-        (Some(known), false)
-    };
-    let files = below.files.into_iter().map(|file| (file, None));
-    let failed = (below.failed.into_iter()).map(|(file, reason)| (file, Some(shown(reason))));
+    let mut runs = Runs::of(&heads, load);
+    let files = below.files.iter().map(|(file, _)| (file, None));
+    let failed = (below.failed.iter()).map(|(file, reason)| (file, Some(shown(reason))));
     let mut rows: Vec<Row> = (files.chain(failed))
         .map(|(file, off)| {
-            let (known, is_older) = known_of(&file);
-            let below = file.strip_prefix(folder).unwrap_or(&file);
+            let (known, is_older) = runs.known(file);
+            let below = file.strip_prefix(folder).unwrap_or(file);
             let parent = below.parent().unwrap_or(Path::new(""));
             Row {
                 name: shown(below.to_string_lossy()),
                 folder: shown(parent.to_string_lossy()),
-                is_bare: known.is_none() && off.is_none() && is_bare(&file),
+                is_bare: false,
                 known,
                 is_older,
                 off,
-                file,
+                file: file.clone(),
             }
         })
         .collect();
     weakest_first(&mut rows);
     Listing {
         rows,
-        notes,
-        error: None,
+        problems: runs.problems,
+        notes: below.notes.iter().map(shown).collect(),
+        ..Listing::default()
     }
 }
 
 /// The order of a triage. Files without a score come last.
-fn weakest_first(rows: &mut [Row]) {
+pub fn weakest_first(rows: &mut [Row]) {
     rows.sort_by_cached_key(|row| {
         let missed = row.whole().map_or(0, |known| known.count.missed());
         (
@@ -196,6 +371,8 @@ pub struct Detail {
     pub score: Option<u8>,
     /// Worst first within each kind, and the kinds in the order of `Kind`.
     pub places: Vec<Place>,
+    /// The code of now, and its lines as they are drawn.
+    pub source: String,
     pub code: Vec<Shown>,
     /// Which lines the run is about, when it is not the whole file.
     pub limit: Option<Shown>,
@@ -206,6 +383,8 @@ pub enum Kind {
     Survived,
     NotReached,
     Ignored,
+    /// Its code is still there, but this change is not made in it any more.
+    Unknown,
     Gone,
     Note,
 }
@@ -239,7 +418,24 @@ pub struct Edit {
     /// The first and the last line that change, from 1.
     pub from: usize,
     pub to: usize,
-    pub after: Vec<Shown>,
+    pub span: Range<usize>,
+    pub replacement: String,
+}
+
+impl Edit {
+    /// The lines as they are with the change. Made when they are drawn: kept for each change
+    /// they would take the square of a long line.
+    pub fn after(&self, source: &str) -> Vec<Shown> {
+        let Range { start, end } = self.span;
+        let line_start = source[..start].rfind('\n').map_or(0, |at| at + 1);
+        let line_end = source[end..].find('\n').map_or(source.len(), |at| end + at);
+        let parts = [
+            &source[line_start..start],
+            &self.replacement,
+            &source[end..line_end],
+        ];
+        parts.concat().lines().map(shown).collect()
+    }
 }
 
 pub fn read_detail(id: &RunId, user: &UserSettings) -> Result<Detail, Shown> {
@@ -316,6 +512,12 @@ pub fn detail_of(again: &Reopened) -> Detail {
             shown(&i.reason),
         );
     }
+    for u in &again.unknown {
+        let row = change(u.change.number, &u.change.original, &u.change.replacement);
+        let words = one_line(&format!("{}.", u.reason));
+        let (line, mutator) = (u.change.line, u.change.mutator);
+        add(Kind::Unknown, line, mutator, &u.change.function, row, words);
+    }
     for g in &again.gone {
         let row = change(g.number, &g.original, &g.replacement);
         let words = "This code is gone or written otherwise since the audit.".into();
@@ -359,6 +561,7 @@ pub fn detail_of(again: &Reopened) -> Detail {
         score: report.score,
         places,
         code: again.source.lines().map(shown).collect(),
+        source: again.source.clone(),
         limit,
     }
 }
@@ -370,19 +573,12 @@ fn one_line(text: &str) -> Shown {
 
 fn edit_of(source: &str, mutant: &Mutant) -> Edit {
     let (start, end) = (mutant.span.start, mutant.span.end);
-    let line_start = source[..start].rfind('\n').map_or(0, |at| at + 1);
-    let line_end = source[end..].find('\n').map_or(source.len(), |at| end + at);
     let first = source[..start].matches('\n').count() + 1;
-    let after = [
-        &source[line_start..start],
-        &mutant.replacement,
-        &source[end..line_end],
-    ]
-    .concat();
     Edit {
         from: first,
         to: first + source[start..end].matches('\n').count(),
-        after: after.lines().map(shown).collect(),
+        span: start..end,
+        replacement: mutant.replacement.clone(),
     }
 }
 
@@ -426,12 +622,11 @@ mod tests {
             Some(whole)
         };
         let below = FilesBelow {
-            files: files.to_vec(),
+            files: files.map(|file| (file, folder.clone())).to_vec(),
             failed: vec![(folder.join("off.php"), "PHP is off".into())],
             notes: vec!["A note.".into()],
         };
-        let bare = |file: &Path| file.ends_with("never.py") || file.ends_with("whole.py");
-        let listing = listing_of(&folder, below, heads, load, bare);
+        let listing = listing_of(&folder, &below, heads, load);
         let row = |name: &str| {
             let mut rows = listing.rows.iter();
             rows.find(|row| row.name.as_str() == name).unwrap()
@@ -445,9 +640,6 @@ mod tests {
         assert_eq!(known("lib/new.py"), Some(("aaaaa6".into(), false, true)));
         assert_eq!((known("older.py"), row("older.py").is_older), (None, true));
         assert_eq!((known("never.py"), row("never.py").is_older), (None, false));
-        // One with a run has something, whatever the file has now.
-        assert!(row("never.py").is_bare && !row("whole.py").is_bare);
-        assert_eq!(listing.rows.last().unwrap().name.as_str(), "never.py");
         assert_eq!(row("lib/new.py").folder.as_str(), "lib");
         assert_eq!(row("off.php").off, Some("PHP is off".into()));
         assert!(row("part.py").score().is_none() && row("whole.py").score().is_some());
@@ -458,16 +650,15 @@ mod tests {
     fn a_file_without_a_change_is_bare() {
         let tmp = tempfile::tempdir().unwrap();
         let folder = tmp.path().canonicalize().unwrap();
-        let is_bare = |text: &str| {
+        // One memory for all: a file with another size or date is read again.
+        let mut bare = Bare::default();
+        let mut is_bare = |text: &str| {
             let file = folder.join("a.py");
             std::fs::write(&file, text).unwrap();
-            let user = UserSettings {
-                allowed_folders: vec![folder.clone()],
-                allow_project_commands: false,
-                languages_off: Vec::new(),
-                host: crate::host::HostCheck::default(),
-            };
-            super::is_bare(&file, &user)
+            let files = vec![(file, folder.clone())];
+            !bare
+                .among(files.into_iter(), &CancellationToken::new())
+                .is_empty()
         };
         assert!(is_bare("") && is_bare("import os\n"));
         assert!(!is_bare("a = 1 + b\n"));
@@ -506,8 +697,29 @@ mod tests {
         };
         let edit = edit_of(source, &mutant("a >\n    2", "a >= 2"));
         assert_eq!((edit.from, edit.to), (2, 3));
-        assert_eq!(edit.after, ["if (a >= 2):".into()]);
+        assert_eq!(edit.after(source), ["if (a >= 2):".into()]);
         let edit = edit_of(source, &mutant("1", "2\n+ 3"));
-        assert_eq!((edit.from, edit.to, edit.after.len()), (1, 1, 2));
+        assert_eq!((edit.from, edit.to, edit.after(source).len()), (1, 1, 2));
+    }
+
+    #[test]
+    fn a_broken_ignore_file_leaves_no_score() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().canonicalize().unwrap();
+        let file = folder.join("whole.py");
+        std::fs::write(&file, "a = 1\n").unwrap();
+        std::fs::create_dir(folder.join(".chaos")).unwrap();
+        std::fs::write(folder.join(".chaos/ignored.json"), "{").unwrap();
+        let below = FilesBelow {
+            files: vec![(file.clone(), folder.clone())],
+            failed: Vec::new(),
+            notes: Vec::new(),
+        };
+        let heads = vec![head("aaaaa1", &file, 9, VERSION, false)];
+        let load = |id: &RunId| Some(crate::reopen::tests::run_of(&folder, id));
+        let listing = listing_of(&folder, &below, heads, load);
+        assert_eq!(listing.rows[0].score(), None);
+        assert_eq!(listing.problems.len(), 1);
+        assert!(listing.problems[0].as_str().contains("ignored.json"));
     }
 }

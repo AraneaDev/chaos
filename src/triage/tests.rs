@@ -107,7 +107,8 @@ fn the_files_of_a_folder_are_told_without_an_audit() {
     let below = files_in(&folder.root, &folder.user(), &stop).unwrap();
     // One that cannot be read as code is found too: only an audit reads it.
     let src = folder.root.join("src");
-    assert_eq!(below.files, [src.join("price.py"), src.join("tax.py")]);
+    let files = ["price.py", "tax.py"].map(|name| (src.join(name), src.clone()));
+    assert_eq!(below.files, files);
     assert_eq!(below.failed, []);
     assert!(
         below.notes[0].contains("Skipped folders: tests"),

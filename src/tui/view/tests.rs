@@ -1,4 +1,4 @@
-use super::super::data::{Detail, Kind, Listing};
+use super::super::data::{Detail, Listing};
 use super::super::job::{Ended, News, Worst};
 use super::super::look::{Depth, Mode};
 use super::super::samples::{
@@ -295,7 +295,6 @@ fn few_colours_and_plain_characters_still_tell_everything() {
     let dark = drawn(&state, SIZES[0]);
     state.look.mode = Mode::Light;
     assert_ne!(dark.content[0].fg, drawn(&state, SIZES[0]).content[0].fg);
-    let _ = Kind::Note;
 }
 
 /// A job in each of its states.
@@ -478,4 +477,49 @@ fn settings_show_what_will_be_written() {
         text.contains("There is no such file yet.") && text.contains("allowed_folders"),
         "{text}"
     );
+}
+
+#[test]
+fn every_chosen_change_can_be_seen_before_it_is_ignored() {
+    let mut state = with_open("src/Cart/Discount.php");
+    for _ in 0..5 {
+        press(&mut state, KeyCode::Char(' '));
+        press(&mut state, KeyCode::Down);
+    }
+    press(&mut state, KeyCode::Char('i'));
+    let mut seen = String::new();
+    for _ in 0..12 {
+        seen += &rows(&drawn(&state, (80, 24))).join("\n");
+        press(&mut state, KeyCode::Down);
+    }
+    for number in [17, 21, 22, 30, 31, 32, 40, 41, 42] {
+        assert!(seen.contains(&format!("#{number}  ")), "{number}: {seen}");
+    }
+}
+
+#[test]
+fn notes_show_beside_the_files() {
+    let mut state = with_files();
+    let mut listing = listing();
+    listing.problems = vec!["/shop/.chaos/ignored.json: not JSON.".into()];
+    state.update(Event::Listed(listing));
+    for size in SIZES {
+        let text = rows(&drawn(&state, size)).join("\n");
+        assert!(text.contains("ignored.json: not JSON"), "{text}");
+    }
+}
+
+#[test]
+fn a_change_far_on_a_long_line_is_on_the_screen() {
+    let mut state = with_open("src/Cart/Discount.php");
+    let run = state.row().unwrap().known.clone().unwrap().run;
+    let line = format!("return some({}a > b, 'x')", "value, ".repeat(60));
+    let mut detail = detail();
+    detail.set_line(23, &line, "a > b", "a >= b");
+    state.update(Event::Opened(run, Ok(detail)));
+    for size in SIZES {
+        let text = rows(&drawn(&state, size));
+        let has = |what: &str| text.iter().any(|row| row.contains(what));
+        assert!(has("a > b, 'x')") && has("a >= b, 'x')"), "{text:#?}");
+    }
 }

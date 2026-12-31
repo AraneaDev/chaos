@@ -68,7 +68,7 @@ pub fn run(folder: Option<&Path>, asked: Asked) -> ExitCode {
     let mut guard = match Guard::new() {
         Ok(guard) => guard,
         Err(error) => {
-            work.finish();
+            drop(work);
             return fail(&format!("cannot use this terminal: {error}"));
         }
     };
@@ -76,9 +76,9 @@ pub fn run(folder: Option<&Path>, asked: Asked) -> ExitCode {
     if code.is_err() {
         // Nobody can see the screen any more, and what runs has to end.
         drop(guard);
-        work.finish();
+        drop(work);
     } else {
-        work.finish();
+        drop(work);
         drop(guard);
     }
     match code {
@@ -108,12 +108,18 @@ fn turn(
         for action in std::mem::take(&mut actions) {
             match action {
                 Action::Leave(code) => return Ok(code),
-                Action::Sleep => guard.sleep()?,
+                Action::Sleep => {
+                    if !guard.sleep()? {
+                        state.say("Nothing here could wake the app again. Press q to leave it.");
+                    }
+                }
                 Action::Order(order) => work.send(order),
             }
             is_old = true;
         }
         if is_old {
+            let size = guard.screen.size()?;
+            state.size = (size.width, size.height);
             guard.screen.draw(|frame| view::draw(state, frame))?;
             is_old = false;
         }
@@ -136,10 +142,17 @@ fn turn(
         }
         is_old |= state.tick(now());
         #[cfg(debug_assertions)]
-        if std::env::var_os("CHAOS_TEST_TUI_PANIC").is_some() {
+        if std::env::var("CHAOS_TEST_TUI_PANIC")
+            .is_ok_and(|when| when != "testing" || state.is_testing())
+        {
             panic!("a panic on purpose");
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn detail_for_tests(again: &crate::reopen::Reopened) -> data::Detail {
+    data::detail_of(again)
 }
 
 fn now() -> u64 {

@@ -14,8 +14,8 @@
             ▌  s          settings
             ▌  p          progress of the audit
             ▌  r          read the results again
+            ▌  n          notes about the files
             ▌  t          dark or light
-            ▌  ?          this help
             ▌
             ▌  With an audit running, q asks first. ctrl+c stops
             ▌  it, cleans up and quits.

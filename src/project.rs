@@ -10,6 +10,7 @@ use crate::php;
 use crate::rust::cargo::{self, RUST_OLDEST_TEXT, RUSTUP_OLDEST_TEXT};
 use crate::sandbox::{Choice, Packages, Rules, cache_folder, own_places};
 use crate::typescript::workspace;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
@@ -590,6 +591,77 @@ pub fn locate(file: &Path, user: &UserSettings) -> Result<Location, SetupError> 
     locate_with(file, user, &WideFolders::of_this_process())
 }
 
+/// As `locate`, for many files at once. What git says of a folder or a repository is remembered,
+/// because a process for each file takes far longer than all the rest.
+pub(crate) struct Locator {
+    wide: WideFolders,
+    git: Asked,
+}
+
+impl Locator {
+    pub fn new() -> Locator {
+        Locator {
+            wide: WideFolders::of_this_process(),
+            git: Asked {
+                keeps: true,
+                ..Asked::default()
+            },
+        }
+    }
+
+    pub fn locate(&mut self, file: &Path, user: &UserSettings) -> Result<Location, SetupError> {
+        locate_asked(file, user, &self.wide, &mut self.git)
+    }
+}
+
+/// What git has said, when it is kept.
+#[derive(Default)]
+struct Asked {
+    keeps: bool,
+    /// By folder and ceiling.
+    roots: HashMap<(PathBuf, Option<PathBuf>), Option<PathBuf>>,
+    /// The files that each repository tracks.
+    tracked: HashMap<PathBuf, Result<HashSet<PathBuf>, git::GitFailed>>,
+}
+
+impl Asked {
+    fn root(&mut self, folder: &Path, ceiling: Option<&Path>) -> Option<PathBuf> {
+        if !self.keeps {
+            return git_root(folder, ceiling);
+        }
+        let key = (folder.to_path_buf(), ceiling.map(Path::to_path_buf));
+        if let Some(root) = self.roots.get(&key) {
+            return root.clone();
+        }
+        // Without a `.git`, and without the parts of a bare repository, git looks in the folder
+        // above, and so do we. Not in the ceiling itself.
+        let is_there = |name: &str| fs::symlink_metadata(folder.join(name)).is_ok();
+        let above = folder.parent().filter(|above| {
+            let is_below =
+                ceiling.is_none_or(|ceiling| above.starts_with(ceiling) && *above != ceiling);
+            is_below && !is_there(".git") && !is_there("HEAD")
+        });
+        let root = match above {
+            Some(above) => self.root(above, ceiling),
+            None => git_root(folder, ceiling),
+        };
+        self.roots.insert(key, root.clone());
+        root
+    }
+
+    fn tracks(&mut self, top: &Path, files: &[PathBuf]) -> Result<bool, git::GitFailed> {
+        if !self.keeps {
+            return git::tracks(top, files);
+        }
+        let tracked = (self.tracked)
+            .entry(top.to_path_buf())
+            .or_insert_with(|| git::tracked(top));
+        let tracked = tracked.as_ref().map_err(Clone::clone)?;
+        let mut files = files.iter().filter_map(|file| file.strip_prefix(top).ok());
+        Ok(files.any(|file| tracked.contains(file)))
+    }
+}
+
 /// The widest allowed folder around `real`, or why there is none.
 fn boundary_of<'a>(
     allowed: &'a [PathBuf],
@@ -662,6 +734,15 @@ pub(crate) fn locate_with(
     user: &UserSettings,
     wide: &WideFolders,
 ) -> Result<Location, SetupError> {
+    locate_asked(file, user, wide, &mut Asked::default())
+}
+
+fn locate_asked(
+    file: &Path,
+    user: &UserSettings,
+    wide: &WideFolders,
+    asked: &mut Asked,
+) -> Result<Location, SetupError> {
     let (real, language) = real_source_file(file)?;
     let allowed = allowed_folders(user);
     let boundary = boundary_of(&allowed, user, &real)?;
@@ -676,8 +757,9 @@ pub(crate) fn locate_with(
     }
     let file_dir = real.parent().unwrap_or(&real);
     let mut notes = vec![];
-    let git =
-        git_root(file_dir, boundary.parent()).filter(|g| allowed.iter().any(|a| g.starts_with(a)));
+    let git = asked
+        .root(file_dir, boundary.parent())
+        .filter(|g| allowed.iter().any(|a| g.starts_with(a)));
     let git_usable = git.clone().filter(|g| match wide.why(g) {
         None => true,
         Some(why) => {
@@ -702,12 +784,12 @@ pub(crate) fn locate_with(
         if project_dir == g.as_path() {
             return true;
         }
-        let mut asked = vec![real.clone()];
+        let mut files = vec![real.clone()];
         if let Some(found) = &found {
             let names = language.project_files().iter();
-            asked.extend(names.map(|n| found.join(n)).filter(|f| f.is_file()));
+            files.extend(names.map(|n| found.join(n)).filter(|f| f.is_file()));
         }
-        let why = match git::tracks(g, &asked) {
+        let why = match asked.tracks(g, &files) {
             Ok(true) => return true,
             Ok(false) => "it does not track this project".to_string(),
             Err(git::GitFailed(why)) => why,

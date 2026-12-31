@@ -9,7 +9,6 @@
 
 
 
-
                                                       ▌
                                                       ▌  KEYS                                                          the same on every screen
                                                       ▌
@@ -26,9 +25,10 @@
                                                       ▌  s          settings                        space      choose more than one
                                                       ▌  p          progress of the audit
                                                       ▌  r          read the results again          SETTINGS
-                                                      ▌  t          dark or light                   d          back to the default
-                                                      ▌  ?          this help                       w          write the file
-                                                      ▌  q          quit                            z          undo what is not written
+                                                      ▌  n          notes about the files           d          back to the default
+                                                      ▌  t          dark or light                   w          write the file
+                                                      ▌  ?          this help                       z          undo what is not written
+                                                      ▌  q          quit
                                                       ▌  ctrl+c     quit at once
                                                       ▌  ctrl+z     back to the shell for now
                                                       ▌

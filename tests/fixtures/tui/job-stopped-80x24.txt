@@ -21,4 +21,4 @@
 
 
 
-esc back   a audit again                                         ? help   q quit
+esc back   ↑↓ move   a audit again                               ? help   q quit

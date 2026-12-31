@@ -13,8 +13,8 @@ use ratatui::layout::Rect;
 
 const NAMES: [&str; 2] = ["This project", "Yours"];
 const ABOUT: [&str; 2] = [
-    "This project goes with the code, so others get it too.",
-    "Yours is only for you, on this machine. It says which folders may run.",
+    "Those of this project go with the code, so others get them too.",
+    "Yours are only for you, on this machine. They say which folders may run.",
 ];
 
 pub fn draw(state: &State, c: &mut Canvas) -> &'static [Hint] {

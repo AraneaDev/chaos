@@ -5,6 +5,7 @@ use crate::audit::{
     AuditError, Job, Reuse, STILL_LOOKING, Tested, blocking, remove_builds, shown_name,
 };
 use crate::config::{UserSettings, load_settings};
+use crate::find::Found;
 use crate::identity::{MutantKey, Subset, by_key, keys};
 use crate::ignored::load_ignored;
 use crate::limits::Machine;
@@ -19,8 +20,9 @@ use crate::rust::build::BuildFolders;
 use crate::schedule::{Failure, Progress, Results};
 use schemars::JsonSchema;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -87,6 +89,42 @@ pub struct UnknownChange {
     #[serde(flatten)]
     pub change: Change,
     pub reason: String,
+}
+
+/// Why each of these is not made from the code of now, or nothing when its code is gone.
+pub(crate) fn why_not_made(
+    absent: &[&MutantKey],
+    source: &str,
+    file: &Path,
+    language: Language,
+    found: &Found,
+    made: &HashMap<MutantKey, &Mutant>,
+) -> Result<Vec<Option<String>>, AuditError> {
+    if absent.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A key without the count of equal ones.
+    let uncounted = |key: &MutantKey| MutantKey {
+        occurrence: 0,
+        of: 0,
+        ..key.clone()
+    };
+    let made_uncounted: HashSet<MutantKey> = made.keys().map(uncounted).collect();
+    let skipped = skipped_places(source, &found.skipped);
+    let places = keys(source, file, language, &skipped)?;
+    let why = |key: &&MutantKey| {
+        if made_uncounted.contains(&uncounted(key)) {
+            return Some(OTHER_COUNT.to_string());
+        }
+        let place = (places.iter().zip(&found.skipped)).find(|(place, _)| {
+            // Nobody knows the rest of the key of what was not made.
+            place.statement == key.statement
+                && place.mutator == key.mutator
+                && place.original == key.original
+        });
+        place.map(|(_, skipped)| format!("{SWITCH}: {}", skipped.reason))
+    };
+    Ok(absent.iter().map(why).collect())
 }
 
 /// What has become of a change that the run had missed.
@@ -264,13 +302,6 @@ impl VerifyReport {
             .map(|results| results_of(&tested.read.chosen, results, &tested.left_out))
             .unwrap_or_default();
 
-        // A key without the count of equal ones.
-        let uncounted = |key: &MutantKey| MutantKey {
-            occurrence: 0,
-            of: 0,
-            ..key.clone()
-        };
-        let made_uncounted: HashSet<MutantKey> = made.keys().map(uncounted).collect();
         let mut absent = Vec::new();
         for saved in missed {
             match made.get(&saved.key) {
@@ -281,25 +312,10 @@ impl VerifyReport {
                 None => absent.push(saved),
             }
         }
-        if !absent.is_empty() {
-            let skipped = skipped_places(source, &found.skipped);
-            let places = keys(source, file, language, &skipped)?;
-            for saved in absent {
-                let place = (places.iter().zip(&found.skipped)).find(|(place, _)| {
-                    // Nobody knows the rest of the key of what was not made.
-                    place.statement == saved.key.statement
-                        && place.mutator == saved.key.mutator
-                        && place.original == saved.key.original
-                });
-                let now = if made_uncounted.contains(&uncounted(&saved.key)) {
-                    Now::NotMade(OTHER_COUNT.to_string())
-                } else if let Some((_, skipped)) = place {
-                    Now::NotMade(format!("{SWITCH}: {}", skipped.reason))
-                } else {
-                    Now::Gone
-                };
-                self.add(saved, now, language);
-            }
+        let keys: Vec<&MutantKey> = absent.iter().map(|saved| &saved.key).collect();
+        let reasons = why_not_made(&keys, source, file, language, found, &made)?;
+        for (saved, reason) in absent.into_iter().zip(reasons) {
+            self.add(saved, reason.map_or(Now::Gone, Now::NotMade), language);
         }
         for list in [&mut self.now_caught, &mut self.gone] {
             list.sort_by_key(|change| change.number);
@@ -546,6 +562,7 @@ mod tests {
         });
         let run = SavedRun {
             version: runs::VERSION,
+            source: None,
             id: "7f3a2c".parse().unwrap(),
             saved_at: 0,
             root: "/p".into(),

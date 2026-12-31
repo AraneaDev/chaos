@@ -1,7 +1,7 @@
 //! The work beside the screen. One thread with one runtime for as long as the app lives, because
 //! on Linux the tests end with the thread that started them.
 
-use super::data::{Listing, read_detail, read_listing};
+use super::data::{Bare, Listing, Memory, read_detail, read_fresh, read_listing};
 use super::job::{Ended, News, Wishes, Worst};
 use super::state::Event;
 use super::text::{Shown, many, shown};
@@ -19,8 +19,8 @@ use crate::triage::{
 };
 use crate::verify::verify;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
@@ -32,6 +32,8 @@ use tokio_util::sync::CancellationToken;
 pub enum Order {
     /// The files of the folder with their newest runs.
     Read,
+    /// What the runs say of these files, after something was done with them.
+    Refresh(Vec<PathBuf>),
     Open(RunId),
     Audit(PathBuf, Wishes),
     AuditAll(Vec<PathBuf>),
@@ -51,8 +53,9 @@ pub enum Order {
 }
 
 pub struct Work {
-    orders: UnboundedSender<Order>,
-    thread: JoinHandle<()>,
+    /// Both are there until the end.
+    orders: Option<UnboundedSender<Order>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 /// How often to look whether something else, such as an agent, has saved a run.
@@ -65,6 +68,14 @@ struct Shop {
     events: Sender<Event>,
     /// Ends the reading that is still going on when the app ends.
     end: CancellationToken,
+    /// Held while the list is read and told, so that what is told last was read last.
+    memory: Arc<Mutex<Memory>>,
+    bare: Arc<Mutex<Bare>>,
+}
+
+/// What a panic leaves is only read again.
+fn hold<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 type OnProgress = Box<dyn Fn(Progress) + Send + Sync>;
@@ -100,6 +111,10 @@ fn audited(report: &Report) -> Ended {
     if report.stopped_at_time_limit {
         says += " The time was up before all were tested.";
     }
+    let has_run = report.run.is_some();
+    if !has_run && report.mutants > 0 {
+        says += " It is not saved, so the list keeps what it had.";
+    }
     if let Some(folder) = &report.sandbox_left_behind {
         says =
             format!("The copy could not be deleted and is still at {folder}. Delete it by hand.");
@@ -107,6 +122,11 @@ fn audited(report: &Report) -> Ended {
     Ended::Audited {
         run: report.run.as_ref().and_then(|run| run.parse().ok()),
         says: shown(says),
+        // The run has them too, and shows them with its places.
+        notes: match has_run {
+            true => Vec::new(),
+            false => report.notes.iter().map(shown).collect(),
+        },
     }
 }
 
@@ -157,13 +177,13 @@ fn triaged(report: &TriageReport) -> Shown {
     shown(says)
 }
 
-fn ignored(report: &IgnoreReport) -> Shown {
+fn ignored(report: &IgnoreReport) -> (Shown, Vec<Shown>) {
     let changes = many(report.changes.len(), "change");
     let what = match report.removed {
         true => format!("Brought back {changes}. .chaos/ignored.json is written."),
         false => format!("Ignored {changes}, in .chaos/ignored.json."),
     };
-    shown(what + " " + &report.notes.join(" "))
+    (shown(what), report.notes.iter().map(shown).collect())
 }
 
 impl Work {
@@ -182,6 +202,8 @@ impl Work {
             user: Arc::new(user),
             events,
             end: CancellationToken::new(),
+            memory: Arc::default(),
+            bare: Arc::default(),
         };
         let (ready, is_ready) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -194,18 +216,25 @@ impl Work {
             .map_err(|error| format!("cannot start the work: {error}"))?;
         // From here on a signal ends the app in order, so only now it can take the terminal.
         let _ = is_ready.recv();
-        Ok(Work { orders, thread })
+        Ok(Work {
+            orders: Some(orders),
+            thread: Some(thread),
+        })
     }
 
     pub fn send(&self, order: Order) {
         // Only without the thread, and then the app is about to end.
-        let _ = self.orders.send(order);
+        let _ = self.orders.as_ref().map(|orders| orders.send(order));
     }
+}
 
-    /// Waits until everything has ended.
-    pub fn finish(self) {
-        drop(self.orders);
-        let _ = self.thread.join();
+/// Waits until everything has ended, also when the screen panics.
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.orders = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -232,7 +261,7 @@ impl Shop {
                     was_gone = is_gone;
                     let now = runs::changed_at();
                     if now != std::mem::replace(&mut seen, now) {
-                        let _ = self.events.send(Event::NewRuns);
+                        self.refresh(None);
                     }
                     continue;
                 }
@@ -263,10 +292,12 @@ impl Shop {
                     });
                 }
                 Some(Order::Write(mut draft)) => {
+                    let bare = Arc::clone(&self.bare);
                     let scope = draft.scope;
                     let lost = Err("Writing this file stopped unexpectedly.".into());
                     self.read(Event::Written(scope, lost), move |_| {
                         let result = draft.write().map_err(shown);
+                        hold(&bare).forget();
                         Event::Written(scope, result.map(|copy| (draft, copy)))
                     });
                 }
@@ -332,6 +363,7 @@ impl Shop {
                     })
                 }
                 Some(Order::Read) => self.list(),
+                Some(Order::Refresh(files)) => self.refresh(Some(files)),
                 Some(Order::Open(run)) => {
                     let lost = Err("Reading this run stopped unexpectedly.".into());
                     self.read(Event::Opened(run.clone(), lost), move |user| {
@@ -389,14 +421,38 @@ impl Shop {
         *job = Some(Running { stop, end });
     }
 
+    /// The files first, then what their runs say, and at last which have nothing to change.
     fn list(&self) {
         let (folder, end) = (self.folder.clone(), self.end.clone());
+        let (memory, events) = (Arc::clone(&self.memory), self.events.clone());
+        let bare = Arc::clone(&self.bare);
         let lost = Listing {
             error: Some("Reading this folder stopped unexpectedly.".into()),
             ..Listing::default()
         };
         self.read(Event::Listed(lost), move |user| {
-            Event::Listed(read_listing(&folder, user, &end))
+            let mut memory = hold(&memory);
+            let early = |listing| _ = events.send(Event::Listed(listing));
+            let listing = read_listing(&folder, user, &end, &mut memory, early);
+            let _ = events.send(Event::Listed(listing));
+            let files = memory.without_a_run();
+            drop(memory);
+            Event::Bare(hold(&bare).among(files.into_iter(), &end))
+        });
+    }
+
+    /// Reads the runs of these files again, or without files those of every file that has a new one.
+    fn refresh(&self, files: Option<Vec<PathBuf>>) {
+        let folder = self.folder.clone();
+        let (memory, events) = (Arc::clone(&self.memory), self.events.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut memory = hold(&memory);
+            let event = match read_fresh(&folder, files.as_deref(), &mut memory) {
+                Some(fresh) if fresh.rows.is_empty() => return,
+                Some(fresh) => Event::Fresh(fresh),
+                None => Event::NewRuns,
+            };
+            let _ = events.send(event);
         });
     }
 

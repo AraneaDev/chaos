@@ -41,6 +41,7 @@ pub fn draw(state: &State, c: &mut Canvas) {
             " · last audit {}",
             ago(state.now.saturating_sub(at))
         )),
+        None if listing.is_early => " · reading the runs".into(),
         None => " · no audit yet".into(),
     };
     search(state, c, &[(files, QUIET), (last, QUIET)]);
@@ -161,6 +162,30 @@ fn search(state: &State, c: &mut Canvas, facts: &[(Shown, Ink)]) {
     top(c, &left, &right);
 }
 
+/// What there is to know about the list, on the row above the keys.
+pub fn notes(state: &State, c: &mut Canvas) {
+    let Some(listing) = &state.listing else {
+        return;
+    };
+    if listing.rows.is_empty() {
+        return;
+    }
+    let (y, end) = (c.area().height - 2, c.area().width - 2);
+    let mut notes = listing.problems.iter().chain(&listing.notes);
+    let Some(first) = notes.next() else {
+        return;
+    };
+    let ink = match listing.problems.is_empty() {
+        true => QUIET,
+        false => LOOK,
+    };
+    let count = 1 + notes.count();
+    let more = shown(format!("n shows {}", many(count, "note")));
+    let from = end - more.width();
+    c.put(2, y, from - 2, first.cut(from - 4), ink);
+    c.put(from, y, end, more, QUIET);
+}
+
 /// All files together.
 struct Sum {
     count: Count,
@@ -177,7 +202,7 @@ fn sum(state: &State) -> Sum {
                 count.add(&known.count);
                 with += 1;
             }
-            None if row.is_bare => {}
+            None if row.is_bare || row.off.is_some() => {}
             None => without += 1,
         }
     }
@@ -197,6 +222,7 @@ fn tiles(state: &State, c: &mut Canvas) {
     let width = c.area().width;
     let score = count.score();
     let none = with == 0;
+    let is_early = state.listing.as_ref().is_some_and(|l| l.is_early);
     let dash = |number: usize| {
         if none {
             "-".to_string()
@@ -225,6 +251,7 @@ fn tiles(state: &State, c: &mut Canvas) {
             score.map_or("-".into(), |score| score.to_string()),
             GOOD,
             match none {
+                true if is_early => "reading the runs".into(),
                 true => "comes with the first audit".into(),
                 false => shown(format!(
                     "{} in {}",
@@ -244,9 +271,13 @@ fn tiles(state: &State, c: &mut Canvas) {
         ),
         (
             "WITHOUT AN AUDIT",
-            without.to_string(),
+            match is_early {
+                true => "-".into(),
+                false => without.to_string(),
+            },
             LOOK,
             match without {
+                _ if is_early => "reading the runs".into(),
                 0 => "none is left to audit".into(),
                 _ => "press A for all of them".into(),
             },
@@ -415,8 +446,12 @@ fn table(state: &State, c: &mut Canvas, rows: &[&Row], area: Rect, gap: u16) {
             let what = match row {
                 Row { off: Some(_), .. } => "off",
                 Row { is_bare: true, .. } => "nothing to test",
+                Row {
+                    known: Some(known), ..
+                } if known.problem.is_some() => "no score",
                 Row { known: Some(_), .. } => "only a part",
                 Row { is_older: true, .. } => "older run",
+                _ if state.listing.as_ref().is_some_and(|l| l.is_early) => "",
                 _ => "no audit yet",
             };
             c.right(at.name, y, at.survived, what, quiet(is_selected));
@@ -471,7 +506,8 @@ fn age_ink(row: &Row, is_selected: bool) -> Ink {
 
 /// The worst place of the selected file, and what its run counted.
 fn selected(state: &State, c: &mut Canvas, row: &Row, all: Rect, pad: u16) {
-    let is_wide = all.width >= 90 && row.known.is_some();
+    let has_numbers = (row.known.as_ref()).is_some_and(|known| known.problem.is_none());
+    let is_wide = all.width >= 90 && has_numbers;
     let facts = Rect::new(all.right() - 34, all.y, 34, all.height);
     let first = Rect::new(
         all.x,
@@ -501,6 +537,9 @@ fn selected(state: &State, c: &mut Canvas, row: &Row, all: Rect, pad: u16) {
                         .into(),
                 ],
             ),
+            None if state.listing.as_ref().is_some_and(|l| l.is_early) => {
+                ("THIS FILE", vec!["Reading its runs.".into()])
+            }
             None => (
                 "NO AUDIT YET",
                 vec![
@@ -516,6 +555,13 @@ fn selected(state: &State, c: &mut Canvas, row: &Row, all: Rect, pad: u16) {
         }
         return;
     };
+    if let Some(problem) = &known.problem {
+        c.put(x, area.y, end, "NO SCORE", TITLE);
+        for (y, line) in (area.y + gap..area.bottom()).zip(problem.wrap(end - x)) {
+            c.put(x, y, end, line, TEXT);
+        }
+        return;
+    }
     match state.detail(&known.run) {
         None => _ = c.put(x, area.y, end, "Reading the run.", QUIET),
         Some(Err(error)) => {

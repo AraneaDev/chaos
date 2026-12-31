@@ -1044,3 +1044,34 @@ fn a_missing_node_refuses_a_typescript_project_before_anything_runs() {
     assert!(text.contains("Node 22 or newer"), "{text}");
     assert!(text.contains("`node`"), "{text}");
 }
+
+#[test]
+fn many_files_at_once_are_located_as_each_alone() {
+    let f = Fixture::new();
+    let files = [
+        f.write("top/pyproject.toml", "").with_file_name("a.py"),
+        f.write("top/src/deep/b.py", ""),
+        f.write("top/src/new.py", ""),
+        f.write("top/inner/lib/c.py", ""),
+        f.write("stray/package/d.py", ""),
+        f.write("none/e/f.py", ""),
+    ];
+    f.write("top/a.py", "");
+    for top in ["top", "top/inner", "stray"] {
+        git::test_git(&f.base.join(top), &["init", "-q"]);
+    }
+    git::test_git(
+        &f.base.join("top"),
+        &["add", "a.py", "pyproject.toml", "src/deep"],
+    );
+    git::test_git(&f.base.join("top/inner"), &["add", "."]);
+    for allowed in ["", "top/src", "top/inner"] {
+        let user = f.allow(allowed);
+        let mut locator = Locator::new();
+        // Twice, so that everything has been asked before.
+        for file in files.iter().chain(&files) {
+            let alone = format!("{:?}", locate(file, &user));
+            assert_eq!(format!("{:?}", locator.locate(file, &user)), alone);
+        }
+    }
+}

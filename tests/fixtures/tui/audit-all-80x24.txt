@@ -1,5 +1,5 @@
 乱 chaos   ▸ / to search                                         shop · 15 files
-  77 score of all files   79 survived   27 not reached   4 without an audit
+  77 score of all files   79 survived   27 not reached   3 without an audit
 
   FILE                               SCORE      SURVIVED  NOT REACHED      AGE
 ▌ src/Cart/Coupon.php           ✕   0 ━━━━━━━━         0           14       2h

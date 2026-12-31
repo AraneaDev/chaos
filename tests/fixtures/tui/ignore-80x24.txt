@@ -8,13 +8,13 @@
   ▌  IGNORE CHANGE #17
   ▌
   ▌  #17  $age > 65  ->  $age >= 65
-  ▌
   ▌  Why does no test need to notice this?
   ▌  Nobody is exactly 65▌
   ▌
   ▌  This goes into .chaos/ignored.json of the project.
   ▌
-  23 -         if ($age > 65) {
+  ▌
+  ▌
      +         if ($age >= 65) {
   24               return $sum * 0.9;
   25           }

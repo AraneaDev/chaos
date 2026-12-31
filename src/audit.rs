@@ -216,6 +216,45 @@ pub struct Listing {
     pub covered: Vec<(Mutant, Mutant)>,
 }
 
+/// The changes that an audit would leave out because they cannot be switched.
+fn without_switch(
+    source: &str,
+    file: &Path,
+    language: Language,
+    found: &Found,
+) -> Result<Vec<LeftOut>, AuditError> {
+    // Whether a mutant can be switched depends on the source alone, so writing the switches
+    // in memory tells which ones an audit would leave out, without running anything.
+    Ok(match language {
+        Language::Python => instrument(source, &found.mutants, "list", Path::new("/"))?.left_out,
+        Language::TypeScript => switch_in(source, file, found, "list").left_out,
+        Language::Php => {
+            php::instrument::instrument(source, found, "list", Path::new("/")).left_out
+        }
+        // Which ones it leaves out is the same for every edition.
+        Language::Rust => {
+            let without = rust::instrument::Without::default();
+            let edition = rust::cargo::Edition::E2024;
+            rust::instrument::instrument(source, found, &without, 1, edition).left_out
+        }
+    })
+}
+
+/// Whether an audit of the file would have something to test, whatever is ignored.
+pub(crate) fn has_changes(
+    file: &Path,
+    language: Language,
+    settings: &Settings,
+) -> Result<bool, AuditError> {
+    let Read { source, found, .. } =
+        read_and_find(file, language, settings, &Subset::default(), &|| false)?;
+    if found.mutants.is_empty() {
+        return Ok(false);
+    }
+    let left_out = without_switch(&source, file, language, &found)?;
+    Ok(left_out.len() < found.mutants.len())
+}
+
 /// What `chaos audit --list` shows. Settings come from `chaos.toml` like for an audit, but
 /// no interpreter is looked for, because nothing runs.
 pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, AuditError> {
@@ -252,21 +291,7 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     let ignored = (ignored.into_iter())
         .map(|(mutant, key)| (mutant, of_file[&key].reason.clone()))
         .collect();
-    // Whether a mutant can be switched depends on the source alone, so writing the switches
-    // in memory tells which ones an audit would leave out, without running anything.
-    let left_out = match language {
-        Language::Python => instrument(&source, &found.mutants, "list", Path::new("/"))?.left_out,
-        Language::TypeScript => switch_in(&source, &location.file, &found, "list").left_out,
-        Language::Php => {
-            php::instrument::instrument(&source, &found, "list", Path::new("/")).left_out
-        }
-        // Which ones it leaves out is the same for every edition.
-        Language::Rust => {
-            let without = rust::instrument::Without::default();
-            let edition = rust::cargo::Edition::E2024;
-            rust::instrument::instrument(&source, &found, &without, 1, edition).left_out
-        }
-    };
+    let left_out = without_switch(&source, &location.file, language, &found)?;
     let reasons: HashMap<u32, &'static str> = left_out.iter().map(|l| (l.id, l.reason)).collect();
     let (mut mutants, mut left_out) = (Vec::new(), Vec::new());
     for mutant in chosen {
@@ -1127,6 +1152,7 @@ impl NewRun {
         let run = SavedRun {
             version: runs::VERSION,
             id: runs::free_id()?,
+            source: Some(crate::fingerprint::of_text(source)),
             saved_at: runs::now(),
             mutants: mutants.collect(),
             root: self.root,
@@ -1619,6 +1645,7 @@ mod tests {
     fn the_notes_of_a_run_that_results_come_from_are_said_again_as_its_own() {
         let run = |id: &str, notes: &[&str], left_out, not_tried| SavedRun {
             version: runs::VERSION,
+            source: None,
             id: id.parse().unwrap(),
             saved_at: 0,
             root: "/p".into(),

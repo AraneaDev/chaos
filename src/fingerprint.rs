@@ -857,5 +857,15 @@ impl Walk<'_> {
     }
 }
 
+/// The hash of one text.
+pub(crate) fn of_text(text: &str) -> String {
+    of_bytes(text.as_bytes())
+}
+
+pub(crate) fn of_bytes(bytes: &[u8]) -> String {
+    let bytes = Sha256::digest(bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 #[cfg(test)]
 mod tests;

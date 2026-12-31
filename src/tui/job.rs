@@ -98,8 +98,10 @@ pub struct Job {
     pub phase: Phase,
     /// With several files each of them, in the order they are audited.
     pub parts: Vec<FilePart>,
-    /// The part the reader is at.
+    /// The part the reader is at, or the first line that shows of a long text.
     pub row: usize,
+    /// What there is to know besides the result.
+    pub notes: Vec<Shown>,
 }
 
 /// Too few changes or too little time say nothing about the speed.
@@ -119,6 +121,7 @@ impl Job {
             phase: Phase::Starting,
             parts: Vec::new(),
             row: 0,
+            notes: Vec::new(),
         }
     }
 
@@ -195,6 +198,9 @@ impl Job {
     }
 
     pub fn end(&mut self, phase: Phase, now: u64) {
+        if self.parts.is_empty() {
+            self.row = 0;
+        }
         self.phase = phase;
         self.ended = Some(now);
     }
@@ -219,6 +225,7 @@ pub enum Ended {
     Audited {
         run: Option<RunId>,
         says: Shown,
+        notes: Vec<Shown>,
     },
     Verified(Box<VerifyReport>),
     Triaged(Shown),
@@ -264,7 +271,11 @@ pub fn verified(report: &VerifyReport) -> Shown {
     let parts: Vec<String> = parts
         .map(|(_, (count, what))| format!("{count} {what}"))
         .collect();
-    shown(format!("Verified: {}.", parts.join(", ")))
+    let mut says = format!("Verified: {}.", parts.join(", "));
+    if report.partial {
+        says += " It stopped before every result was in.";
+    }
+    shown(says)
 }
 
 #[cfg(test)]

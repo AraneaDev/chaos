@@ -46,7 +46,10 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) {
         Some(Some(Err(error))) => return say(c, "THIS RUN CANNOT BE SHOWN", error.clone()),
         Some(Some(Ok(detail))) => detail,
     };
-    let is_big = area.width >= 100 && area.height >= 28;
+    if let Some(problem) = known.and_then(|known| known.problem.as_ref()) {
+        return say(c, "NO SCORE", problem.clone());
+    }
+    let is_big = super::has_changes_list((area.width, area.height));
     let y = if is_big { 2 } else { 1 };
     summary(c, detail, y, is_big);
     if detail.places.is_empty() {
@@ -74,7 +77,7 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) {
             2,
         );
         let code_area = Rect::new(split, y, area.width - split, bottom - y - panel - 1);
-        code_part(view, c, detail, place, change, code_area, 2);
+        code_part(state, c, detail, place, change, code_area, 2);
         let at = Rect::new(split, bottom - panel, area.width - split, panel);
         about(state, view, c, place, change, at);
     } else {
@@ -86,7 +89,7 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) {
         places(state, view, c, detail, Rect::new(0, y, area.width, list), 1);
         let y = y + list + 1;
         let code_area = Rect::new(0, y, area.width, words_y - 1 - y);
-        code_part(view, c, detail, place, change, code_area, 1);
+        code_part(state, c, detail, place, change, code_area, 1);
         for (y, line) in (words_y..).zip(words) {
             c.put(2, y, area.width - 2, line, LOOK);
         }
@@ -186,6 +189,7 @@ fn lines(places: &[Place], gap: u16) -> Vec<Line> {
                 Kind::Survived => "SURVIVED",
                 Kind::NotReached => "NOT REACHED BY ANY TEST",
                 Kind::Ignored => "IGNORED",
+                Kind::Unknown => "UNKNOWN SINCE THE AUDIT",
                 Kind::Gone => "GONE SINCE THE AUDIT",
                 Kind::Note => "NOTES",
             };
@@ -212,7 +216,7 @@ fn places(state: &State, view: &FileView, c: &mut Canvas, detail: &Detail, area:
         .position(|l| matches!(l, Line::Place(at) if *at == selected));
     let selected_line = selected_line.unwrap_or(0);
     // The title of the first kind stays, with its blank row.
-    let has_focus = view.panel == FilePanel::Places;
+    let has_focus = state.panel() == FilePanel::Places;
     c.panel(area, Ground::Panel, None);
     let area = inside(area, gap);
     let y = area.y + gap;
@@ -304,7 +308,7 @@ fn place(
 }
 
 fn code_part(
-    view: &FileView,
+    state: &State,
     c: &mut Canvas,
     detail: &Detail,
     place: &Place,
@@ -312,7 +316,7 @@ fn code_part(
     area: Rect,
     gap: u16,
 ) {
-    let edge = (view.panel == FilePanel::Code).then_some(super::ACCENT);
+    let edge = (state.panel() == FilePanel::Code).then_some(super::ACCENT);
     c.panel(area, Ground::Panel, edge);
     let area = inside(area, gap);
     let (x, end) = (area.x + 2, area.right() - 2);
@@ -327,7 +331,8 @@ fn code_part(
     let after = c.put(x, area.y, end, "CODE", TITLE) + 2;
     c.right(after, area.y, end, code::where_is(place), QUIET);
     let lines = Rect::new(x, area.y + gap, end - x, area.height.saturating_sub(gap));
-    code::draw(c, detail, place, change, view.scrolled, lines);
+    let scrolled = state.open.as_ref().map_or(0, |open| open.scrolled);
+    code::draw(c, detail, place, change, scrolled, lines);
 }
 
 /// The rows of a panel for its text: with a blank row below the title it also has one above it
@@ -355,7 +360,7 @@ fn about(state: &State, view: &FileView, c: &mut Canvas, place: &Place, change: 
     if place.kind == Kind::Note {
         return;
     }
-    let has_focus = view.panel == FilePanel::Changes;
+    let has_focus = state.panel() == FilePanel::Changes;
     let left = Rect::new(area.x, area.y, area.width / 2, area.height);
     let right = Rect::new(
         left.right() + 1,
@@ -369,6 +374,7 @@ fn about(state: &State, view: &FileView, c: &mut Canvas, place: &Place, change: 
     let half = left.right() - 2;
     let title = match place.kind {
         Kind::Ignored => "WHY IT IS IGNORED",
+        Kind::Unknown => "UNKNOWN",
         Kind::Gone => "GONE",
         _ => "WHAT THE TESTS MISS",
     };
@@ -383,7 +389,7 @@ fn about(state: &State, view: &FileView, c: &mut Canvas, place: &Place, change: 
     });
     let next: Shown = match place.kind {
         Kind::Ignored => "Press u to bring it back.".into(),
-        Kind::Gone => Shown::default(),
+        Kind::Unknown | Kind::Gone => Shown::default(),
         _ if said == Some(&Checked::Caught) => "Press a to audit again, for the new score.".into(),
         _ => "Add a test, then press v to verify.".into(),
     };

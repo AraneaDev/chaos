@@ -2,7 +2,7 @@
 
 ▌                             ▌                             ▌                             ▌
 ▌ SCORE OF ALL FILES          ▌ SURVIVED                    ▌ WITHOUT AN AUDIT            ▌ IGNORED
-▌ -                           ▌ -                           ▌ 15                          ▌ -
+▌ -                           ▌ -                           ▌ 14                          ▌ -
 ▌ comes with the first audit  ▌ nothing is known yet        ▌ press A for all of them     ▌ changes, each with a reason
 ▌                             ▌                             ▌                             ▌
 

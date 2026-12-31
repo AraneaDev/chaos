@@ -27,6 +27,11 @@ pub fn draw(state: &State, frame: &mut Frame) {
     screen(state, &mut canvas);
 }
 
+/// Whether an open file has its changes in a panel of their own.
+pub fn has_changes_list((width, height): (u16, u16)) -> bool {
+    width >= 100 && height >= 28
+}
+
 fn screen(state: &State, c: &mut Canvas) {
     let area = c.area();
     if area.width < SMALLEST.0 || area.height < SMALLEST.1 {
@@ -73,6 +78,8 @@ fn screen(state: &State, c: &mut Canvas) {
             said.text.clone(),
             wrong_if(said.is_wrong),
         );
+    } else if state.open.is_none() && !state.shows_job && state.settings.is_none() {
+        files::notes(state, c);
     }
     if let Some(dialog) = &state.dialog {
         let hints = dialogs::draw(dialog, c);

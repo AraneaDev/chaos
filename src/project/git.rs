@@ -6,7 +6,7 @@
 //! is switched off on the command line, which wins over every configuration file.
 
 use crate::limits::stop_tree;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -23,7 +23,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const OUTPUT_CAP: usize = 256 * 1024 * 1024;
 
 /// Why git could not say which files it keeps.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GitFailed(pub String);
 
 /// Untracked folders below the top of a repository that are repositories of their own, as
@@ -54,6 +54,15 @@ pub fn toplevel(dir: &Path, ceiling: Option<&Path>) -> Option<PathBuf> {
     // The folder git names must hold the `.git` itself.
     std::fs::symlink_metadata(top.join(".git")).ok()?;
     Some(top)
+}
+
+/// Every file that the repository at `top` tracks, relative to it.
+pub fn tracked(top: &Path) -> Result<HashSet<PathBuf>, GitFailed> {
+    let names = run_git(top, &["ls-files", "-z", "--cached"], None)?;
+    let names = names
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty());
+    Ok(names.map(|name| OsStr::from_bytes(name).into()).collect())
 }
 
 /// Whether the repository at `top` tracks any of `files` (real paths below it).

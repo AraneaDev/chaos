@@ -6,7 +6,7 @@ use super::super::canvas::{
 use super::super::job::{Job, Part, Phase, Task, Worst};
 use super::super::look::{Ground, Role};
 use super::super::state::State;
-use super::super::text::{Shown, shown, took};
+use super::super::text::{Shown, many, shown, took};
 use super::{Hint, files, scroll, top};
 use ratatui::layout::Rect;
 
@@ -35,7 +35,7 @@ pub fn draw(state: &State, c: &mut Canvas) -> &'static [Hint] {
         true if state.leaving.is_some() => &[],
         true => &[("esc", "back, it goes on"), ("x", "stop")],
         false if !job.parts.is_empty() => &[("↑↓", "move"), ("enter", "open"), ("esc", "back")],
-        false => &[("esc", "back"), ("a", "audit again")],
+        false => &[("esc", "back"), ("↑↓", "move"), ("a", "audit again")],
     }
 }
 
@@ -120,6 +120,7 @@ fn below(state: &State, job: &Job, c: &mut Canvas) {
         Phase::Stopping if state.leaving.is_some() => {
             ("LEAVING", vec!["The app closes as soon as this is done.".into()])
         }
+        Phase::Done(_) if !job.notes.is_empty() => ("NOTES", job.notes.clone()),
         Phase::Done(_) | Phase::Stopping => return,
         Phase::Starting | Phase::Testing(_) => (
             "YOU CAN GO ON",
@@ -129,11 +130,17 @@ fn below(state: &State, job: &Job, c: &mut Canvas) {
             ],
         ),
     };
-    text(c, Rect::new(0, 10, end + 2, bottom - 10), title, &lines);
+    text(
+        c,
+        Rect::new(0, 10, end + 2, bottom - 10),
+        title,
+        &lines,
+        job.row,
+    );
 }
 
 /// A panel with a title and lines, at most as high as `area`.
-fn text(c: &mut Canvas, area: Rect, title: &'static str, lines: &[Shown]) {
+fn text(c: &mut Canvas, area: Rect, title: &'static str, lines: &[Shown], moved: usize) {
     let (x, end) = (area.x + 2, area.right() - 2);
     let lines = lines.iter().flat_map(|line| line.wrap((end - x).min(100)));
     let lines: Vec<Shown> = lines.collect();
@@ -141,6 +148,18 @@ fn text(c: &mut Canvas, area: Rect, title: &'static str, lines: &[Shown]) {
     let area = Rect::new(area.x, area.y, area.width, height);
     c.panel(area, Ground::Panel, None);
     c.put(x, area.y + 1, end, title, TITLE);
+    let room = usize::from(area.height.saturating_sub(4));
+    let from = moved.min(lines.len().saturating_sub(room));
+    if lines.len() > room {
+        let part = format!(
+            "{} to {} of {}   ↑↓",
+            from + 1,
+            from + room,
+            many(lines.len(), "line")
+        );
+        c.right(x + 20, area.y + 1, end, shown(part), QUIET);
+    }
+    let lines = lines.into_iter().skip(from);
     for (y, line) in (area.y + 3..area.bottom().saturating_sub(1)).zip(lines) {
         c.put(x, y, end, line, TEXT);
     }
@@ -220,7 +239,7 @@ fn parts(state: &State, job: &Job, c: &mut Canvas) {
         let right = Rect::new(left, below.y, width - left, height);
         // As high as the one beside it.
         c.panel(right, Ground::Panel, None);
-        text(c, right, title, &about);
+        text(c, right, title, &about, 0);
         below.y - 1
     } else {
         let has_news = !matches!(title, "YOU CAN GO ON" | "GO ON");

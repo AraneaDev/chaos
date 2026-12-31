@@ -51,6 +51,11 @@ fn mode(terminal: &OwnedFd) -> libc::termios {
 
 impl App {
     fn start(project: &Project, vars: &[(&str, &str)]) -> App {
+        App::start_by(project, vars, None)
+    }
+
+    /// With a script, a shell with job control runs that, and `$0` in it is the binary.
+    fn start_by(project: &Project, vars: &[(&str, &str)], script: Option<&str>) -> App {
         let one_at_a_time = STARTS.lock().unwrap_or_else(|lock| lock.into_inner());
         let (mut ours, mut theirs) = (0, 0);
         let size = libc::winsize {
@@ -76,9 +81,14 @@ impl App {
         };
         let before = mode(&terminal);
         let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
+        if let Some(script) = script {
+            command = Command::new("sh");
+            command.args(["-m", "-c", script, env!("CARGO_BIN_EXE_chaos")]);
+        } else {
+            command.arg("tui");
+        }
         project.env(&mut command);
         command
-            .arg("tui")
             .env("TERM", "xterm-256color")
             .env("LANG", "C.UTF-8")
             .env_remove("LC_ALL")
@@ -259,22 +269,60 @@ fn a_signal_ends_it_as_the_keys_do() {
 #[test]
 fn the_shell_has_the_terminal_while_the_app_sleeps() {
     let project = Project::new();
+    let script = "\"$0\" tui; echo AWAY; sleep 1; echo AGAIN; fg";
+    let mut app = App::start_by(&project, &[], Some(script));
+    app.wait_for(0, "quit");
+    app.press("\x1a");
+    app.wait_for(0, "AWAY");
+    app.is_given_back();
+    app.wait_for(0, "AGAIN");
+    let seen = app.output().find("AGAIN").unwrap();
+    // All of it is drawn again.
+    app.wait_for(seen, "quit");
+    app.press("q");
+    assert_eq!(app.end().0.code(), Some(0));
+}
+
+/// Without a shell nothing could wake it, as when a terminal window starts it itself.
+#[test]
+fn it_does_not_sleep_when_nothing_can_wake_it() {
+    let project = Project::new();
     let mut app = App::start(&project, &[]);
     app.wait_for(0, "quit");
     app.press("\x1a");
-    let (mut status, until) = (0, Instant::now() + PATIENCE);
-    let options = libc::WUNTRACED | libc::WNOHANG;
-    // SAFETY: waits for our own child, and only to see it stop.
-    while unsafe { libc::waitpid(app.child.id() as i32, &raw mut status, options) } == 0 {
-        assert!(Instant::now() < until, "it does not stop");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(libc::WIFSTOPPED(status), "{status}");
-    app.is_given_back();
-    let seen = app.output().len();
-    app.signal(libc::SIGCONT);
-    // All of it is drawn again.
-    app.wait_for(seen, "quit");
+    app.wait_for(0, "wake");
+    app.press("q");
+    assert_eq!(app.end().0.code(), Some(0));
+}
+
+#[test]
+fn a_file_that_changes_during_its_audit_is_edited() {
+    let project = Project::priced();
+    project.write("tests/test_price.py", SLOW);
+    let mut app = App::start(&project, &[]);
+    app.wait_for(0, "no audit yet");
+    app.press("a");
+    app.wait_for(0, "TESTING CHANGES");
+    let code = std::fs::read_to_string(project.repo.join("price.py")).unwrap();
+    project.write("price.py", &format!("{code}\n# More.\n"));
+    app.wait_for(0, "Audited: score");
+    app.wait_for(0, "edited since");
+    app.press("q");
+    assert_eq!(app.end().0.code(), Some(0));
+}
+
+#[test]
+fn an_audit_that_cannot_be_saved_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::priced();
+    let runs = project.base().join(".cache/chaos/runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut app = App::start(&project, &[]);
+    app.wait_for(0, "no audit yet");
+    app.press("a");
+    app.wait_for(0, "not saved");
+    app.wait_for(0, "cannot write");
     app.press("q");
     assert_eq!(app.end().0.code(), Some(0));
 }
@@ -405,6 +453,20 @@ fn a_panic_gives_the_terminal_back_before_it_prints() {
     assert_eq!(status.code(), Some(101), "{status}");
     let printed = output.find("a panic on purpose").expect("no message");
     assert!(output.find(LEAVES).unwrap() < printed, "{output:?}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_panic_during_an_audit_deletes_the_copy() {
+    let project = Project::priced();
+    project.write("tests/test_price.py", SLOW);
+    let mut app = App::start(&project, &[("CHAOS_TEST_TUI_PANIC", "testing")]);
+    app.wait_for(0, "no audit yet");
+    app.press("a");
+    let (status, output) = app.end();
+    assert!(output.contains("a panic on purpose"), "{output:?}");
+    assert_eq!(status.code(), Some(101), "{status}");
+    assert_eq!(project.sandboxes(), 0);
 }
 
 #[test]

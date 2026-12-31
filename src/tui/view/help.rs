@@ -23,6 +23,7 @@ const LEFT: &[(&str, &[Hint])] = &[
             ("s", "settings"),
             ("p", "progress of the audit"),
             ("r", "read the results again"),
+            ("n", "notes about the files"),
             ("t", "dark or light"),
             ("?", "this help"),
             ("q", "quit"),
