@@ -46,9 +46,7 @@ pub fn draw(state: &State, c: &mut Canvas) -> Hints {
     let what = match &view.typing {
         Some(_) => "Type the new value and press enter. Nothing is written yet.",
         None if changed > 0 => "Press w to write what you changed, or z to undo it.",
-        None => {
-            "Choose a setting and press enter to change it. Nothing is written before you say so."
-        }
+        None => "Press enter to change a setting. Nothing is written before you say so.",
     };
     c.put(
         x + 3,

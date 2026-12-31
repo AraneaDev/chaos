@@ -5,7 +5,7 @@
          357 caught    79 missed    27 in code that no test runs    1 ignored
 
    ▌  NEXT  src/Cart/Coupon.php
-   ▌        is the weakest file: only 0 of 14 mistakes are caught.
+   ▌        is the weakest file: none of its 14 mistakes is caught.
         ▌
       W ▌  AUDIT 14 FILES?                                               N
    ▌  s ▌                                                                4

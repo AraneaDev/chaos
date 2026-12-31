@@ -70,9 +70,14 @@ pub fn draw(
     let last = lines.len().saturating_sub(room);
     // A few lines before it tell what it is in.
     let from = first.saturating_sub((room / 3).min(8)).min(last);
-    let from = from.saturating_add_signed(moved).min(last);
+    let mut from = from.saturating_add_signed(moved).min(last);
+    // Empty lines at the end of it say less than what is above.
+    let is_empty = |at: usize| lines[at].1 == ' ' && lines[at].2.is_blank();
+    while moved == 0 && from > 0 && is_empty((from + room).min(lines.len()) - 1) {
+        from -= 1;
+    }
     let digits = detail.code.len().max(1).ilog10() as u16 + 1;
-    let wide = area.width.saturating_sub(digits + 3);
+    let wide = area.width.saturating_sub(digits + 4);
     // Where a changed line starts, so that a change far on it can be seen.
     let skipped = edit.map_or(0, |edit| {
         let was = detail.code.get(edit.from - 1);
@@ -99,7 +104,7 @@ pub fn draw(
         }
         if sign != ' ' {
             let sign = shown(sign.to_string());
-            c.put(area.x + digits + 1, y, area.right(), sign, of_sign);
+            c.put(area.x + digits + 2, y, area.right(), sign, of_sign);
         }
         let text = match sign {
             ' ' => text.clone(),
@@ -118,7 +123,7 @@ pub fn draw(
             (text.clone(), Ink(role, false))
         });
         let parts: Vec<_> = parts.collect();
-        let after = c.parts(area.x + digits + 3, y, area.right(), &parts);
+        let after = c.parts(area.x + digits + 4, y, area.right(), &parts);
         used += 1;
         // Said once for each side, and only where the code leaves room.
         let (says, is_said) = match sign {

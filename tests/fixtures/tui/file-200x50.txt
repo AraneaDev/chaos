@@ -9,24 +9,24 @@
 
                        WHAT THE TESTS MISS                                             THE MISTAKE                                                line 23, in Discount.discount()
 
-                       Discount.discount()                                    3        17           private Prices $prices,
-                    ▌  ×   23  exactly 65 is not tested                                18       ) {}
+                       Discount.discount()                                    3        17            private Prices $prices,
+                    ▌  ×   23  exactly 65 is not tested                                18        ) {}
                        ×   24  0.9 can be another number                               19
-                                                                                       20       /** Lower price for older customers. */
-                       Discount.isMember()                                    2        21       public function discount(int $age, float $sum): float
-                       ×   38  && can be ||                                            22       {
-                       ×   38  && $user->active() can be left out                      23 -         if ($age > 65) {                                                    your code
-                                                                                          +         if ($age >= 65) {                                                 the mistake
-                       Discount.refund()                                      3        24               return $sum * 0.9;
-                       ○   43  no test calls this function                             25           }
+                                                                                       20        /** Lower price for older customers. */
+                       Discount.isMember()                                    2        21        public function discount(int $age, float $sum): float
+                       ×   38  && can be ||                                            22        {
+                       ×   38  && $user->active() can be left out                      23  -         if ($age > 65) {                                                   your code
+                                                                                           +         if ($age >= 65) {                                                the mistake
+                       Discount.refund()                                      3        24                return $sum * 0.9;
+                       ○   43  no test calls this function                             25            }
                                                                                        26
-                       IGNORED                                                1        27           return $sum;
-                       ·   33  100 can be another number                               28       }
+                       IGNORED                                                1        27            return $sum;
+                       ·   33  100 can be another number                               28        }
                                                                                        29
-                       GONE SINCE THE AUDIT                                   1        30       /** Steps of ten, for the price list. */
-                       ·   12  12 can be 13                                            31       public function steps(): array
-                                                                                       32       {
-                       NOTES                                                  1        33           return range(0, 100, 10);
+                       GONE SINCE THE AUDIT                                   1        30        /** Steps of ten, for the price list. */
+                       ·   12  12 can be 13                                            31        public function steps(): array
+                                                                                       32        {
+                       NOTES                                                  1        33            return range(0, 100, 10);
                        The folder `var` is not copied, because git ignores it.
                                                                                        With this mistake, 4 tests ran here and still passed.
 

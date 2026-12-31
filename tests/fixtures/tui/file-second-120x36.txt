@@ -9,13 +9,13 @@
 
       WHAT THE TESTS MISS                              THE MISTAKE                 line 24, in Discount.discount()
 
-      Discount.discount()                     3        22       {
-      ×   23  exactly 65 is not tested                 23           if ($age > 65) {
-   ▌  ×   24  0.9 can be another number                24 -             return $sum * 0.9;               your code
-                                                          +             return $sum * 0;               the mistake
-      Discount.isMember()                     2        25           }
-      ×   38  && can be ||                             26
-      ×   38  && $user->active() can be left o…
+      Discount.discount()                     3        21        public function discount(int $age, float $sum): …
+      ×   23  exactly 65 is not tested                 22        {
+   ▌  ×   24  0.9 can be another number                23            if ($age > 65) {
+                                                       24  -             return $sum * 0.9;              your code
+      Discount.isMember()                     2            +             return $sum * 0;              the mistake
+      ×   38  && can be ||                             25            }
+      ×   38  && $user->active… can be left out
                                                        Mistake 2 of 2 here. ← → shows the others.
       Discount.refund()                       3        With this mistake, 4 tests ran here and still passed.
       ○   43  no test calls this function

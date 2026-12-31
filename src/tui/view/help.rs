@@ -11,6 +11,7 @@ const LEFT: &[(&str, &[Hint])] = &[
             ("↑ ↓  j k", "one row"),
             ("pgup pgdn", "one page"),
             ("home end", "first and last"),
+            ("← →", "each mistake of a row"),
             ("tab", "next part, or next folder"),
             ("enter", "open, or change"),
             ("esc", "back, or close"),

@@ -183,6 +183,10 @@ impl Line {
         self.0.iter().flat_map(|(text, _)| text.as_str().chars())
     }
 
+    pub fn is_blank(&self) -> bool {
+        self.chars().all(char::is_whitespace)
+    }
+
     /// How many cells are the same at the start of both.
     pub fn same_start(&self, other: &Line) -> u16 {
         let both = self.chars().zip(other.chars());

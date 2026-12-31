@@ -9,7 +9,7 @@ use super::super::look::Ground;
 use super::super::state::{FilePanel, FileView, State};
 use super::super::text::{Shown, ago, many, shown};
 use super::score::{self, MISSED, NOT_RUN};
-use super::{Hints, code, is_big, scroll, top};
+use super::{Hints, code, is_big, scroll, short_says, top};
 use ratatui::layout::Rect;
 
 const VERIFY: (&str, &str) = ("v", "verify with a new test");
@@ -331,7 +331,7 @@ fn place(
     } else {
         quiet(is_selected)
     };
-    c.put(x + 8, y, end, place.says.clone(), ink);
+    c.put(x + 8, y, end, short_says(&place.says, end - x - 8), ink);
 }
 
 /// Draws the ground of a panel and returns the room for its text.

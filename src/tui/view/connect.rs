@@ -133,7 +133,9 @@ fn steps(view: &ConnectView, c: &mut Canvas, area: Rect) {
             Step::Passed => QUIET,
             _ => bold_if(is_now),
         };
-        c.put(x + 2, y, end - 15, name, name_ink);
+        // The words beside it are at most 14 cells.
+        let room = if says.is_empty() { end } else { end - 15 };
+        c.put(x + 2, y, room, name, name_ink);
         c.right(end - 15, y, end, says, quiet(is_now));
     }
 }

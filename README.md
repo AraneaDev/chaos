@@ -131,12 +131,12 @@ chaos tui [<folder>] [--light] [--ascii]
 
 ### `chaos tui`
 
-`chaos tui` does all of this in one screen, in a terminal of at least 60 by 16. It opens on the files of the project, those whose tests miss the most first.
+`chaos tui` does all of this in one screen, in a terminal of at least 60 by 16. It opens on the score of the project, the file that needs a test most, and all files, the weakest first.
 
 ![The files of a project in chaos tui](docs/tui.png)
 
-- `enter` opens a file: the changes its tests miss, each with the code around it. `i` ignores one with a reason, and `v` checks a run again after you added a test.
-- `a` audits the file you are at, `o` does it with options, and `A` audits all files in the list, one after another. You can go on in the app while it runs. `x` stops it, and nothing of a stopped file is saved.
+- `enter` opens a file: what its tests miss, in plain words and by function, with the code around it and the test that would catch it. `i` ignores one with a reason, and `v` tries what was missed again after you added a test.
+- `a` audits the file you are at, `o` does it with options, and `A` audits all files in the list, one after another. What it finds shows while it runs, and you can go on in the app meanwhile. `x` stops it, and nothing of a stopped file is saved.
 - `s` shows the settings of the project and your own. A change is written only after you have seen the lines that change and pressed `y`. Your comments and the order of the file stay as they are, and a file that changed in the meantime is not overwritten.
 - `m` shows what this machine can run and starts `chaos setup`, which shows each file and what it adds before it asks.
 - `n` shows the notes about the files, `?` lists all keys, and `q` quits.

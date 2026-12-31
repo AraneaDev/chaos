@@ -22,7 +22,7 @@
       ● Claude Code      nothing to ask
       - Claude Desktop        not asked
    ▌  ▸ Cursor              your answer
-      · Folder with you…
+      · Folder with your code
 
 
                                            ▌
