@@ -6,6 +6,7 @@ mod patterns;
 mod rust;
 
 use crate::audit::Listing;
+use crate::by_hand::{self, Edit};
 use crate::ignored::{Entry, FILE, IgnoredChange};
 use crate::mutant::{
     FIRST_SIDE, LAST_SIDE, Mutant, Mutator, Outcome, Place, RAISES, Skipped, Span,
@@ -1204,6 +1205,7 @@ pub fn list_text(listing: &Listing) -> String {
         left_out,
         ignored,
         covered,
+        ..
     } = listing;
     let word = if mutants.len() == 1 {
         "mutant"
@@ -1282,15 +1284,15 @@ pub fn list_text(listing: &Listing) -> String {
 struct Listed<'a> {
     line: u32,
     column: u32,
-    /// The bytes of the file that the replacement takes the place of, the end not included.
+    /// The bytes of the file that `written` takes the place of, the end not included.
     start: usize,
     end: usize,
     function: &'a str,
     mutator: Mutator,
     original: &'a str,
     replacement: &'a str,
-    /// What an audit puts into its copy of the file for it.
-    written: &'a str,
+    /// The change as it can stand in the file.
+    written: String,
     /// Why an audit would not test it.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'a str>,
@@ -1316,17 +1318,18 @@ struct ListedSkip {
 
 /// The same list for a program, with the place of each mutant in the file.
 pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
-    fn listed<'a>(m: &'a Mutant, reason: Option<&'a str>) -> Listed<'a> {
+    fn listed<'a>(of: &Listing, m: &'a Mutant, reason: Option<&'a str>) -> Listed<'a> {
+        let Edit { span, text } = by_hand::edit(&of.source, of.language, m);
         Listed {
             line: m.line,
             column: m.column,
-            start: m.span.start,
-            end: m.span.end,
+            start: span.start,
+            end: span.end,
             function: &m.function,
             mutator: m.mutator,
             original: &m.original,
             replacement: &m.replacement,
-            written: m.code(),
+            written: text,
             reason,
         }
     }
@@ -1339,16 +1342,16 @@ pub fn list_json(listing: &Listing) -> serde_json::Result<String> {
     };
     serde_json::to_string_pretty(&in_order(serde_json::json!({
         "file": listing.file,
-        "mutants": listing.mutants.iter().map(|m| listed(m, None)).collect::<Vec<_>>(),
+        "mutants": listing.mutants.iter().map(|m| listed(listing, m, None)).collect::<Vec<_>>(),
         "left_out": (listing.left_out.iter())
-            .map(|(m, reason)| listed(m, Some(reason)))
+            .map(|(m, reason)| listed(listing, m, Some(reason)))
             .collect::<Vec<_>>(),
         "skipped": listing.skipped.iter().map(skipped).collect::<Vec<_>>(),
         "ignored": (listing.ignored.iter())
-            .map(|(m, reason)| listed(m, Some(reason)))
+            .map(|(m, reason)| listed(listing, m, Some(reason)))
             .collect::<Vec<_>>(),
         "covered": (listing.covered.iter())
-            .map(|(m, by)| ListedCovered { change: listed(m, None), covered_by: listed(by, None) })
+            .map(|(m, by)| ListedCovered { change: listed(listing, m, None), covered_by: listed(listing, by, None) })
             .collect::<Vec<_>>(),
     })))
 }
@@ -1575,6 +1578,8 @@ pub(crate) mod tests {
         assert!(!text.contains("nested too deeply"), "{text}");
         let listing = |reason| Listing {
             file: "a.py".into(),
+            language: Language::Python,
+            source: String::new(),
             mutants: Vec::new(),
             skipped: Vec::new(),
             left_out: vec![(mutants[0].clone(), reason)],
@@ -2304,6 +2309,8 @@ Survived, worst first (10 of 10 places):
         };
         let listing = Listing {
             file: "a.ts".into(),
+            language: Language::TypeScript,
+            source: " ".repeat(100),
             mutants: vec![changed(1, "true")],
             skipped: Vec::new(),
             left_out: Vec::new(),
@@ -2358,6 +2365,8 @@ Survived, worst first (10 of 10 places):
         let found = find_mutants(source, &FindOptions::default()).unwrap();
         let listing = Listing {
             file: "a.py".into(),
+            language: Language::Python,
+            source: source.into(),
             mutants: found.mutants,
             skipped: found.skipped,
             left_out: Vec::new(),
@@ -2370,7 +2379,7 @@ Survived, worst first (10 of 10 places):
             let one = listed.iter().find(|m| m["replacement"] == replacement);
             one.unwrap()["written"].clone()
         };
-        assert_eq!(written("a is 'b'"), "a is _chaos_rt.itself('b')");
+        assert_eq!(written("a is 'b'"), "a is ('b')");
         assert_eq!(written("a != 'b'"), "a != 'b'");
         let skipped = &json["skipped"][0];
         let at = |key: &str| usize::try_from(skipped[key].as_u64().unwrap()).unwrap();

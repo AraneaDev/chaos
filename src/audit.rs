@@ -208,6 +208,9 @@ impl AuditError {
 pub struct Listing {
     /// The file as the report names it, relative to the project.
     pub file: String,
+    pub language: Language,
+    /// The text of the file.
+    pub source: String,
     pub mutants: Vec<Mutant>,
     pub skipped: Vec<Skipped>,
     /// Found but impossible to switch, so an audit would not test them, with the reason.
@@ -304,6 +307,8 @@ pub fn list(request: &AuditRequest, user: &UserSettings) -> Result<Listing, Audi
     }
     Ok(Listing {
         file,
+        language,
+        source,
         mutants,
         skipped: found.skipped,
         left_out,

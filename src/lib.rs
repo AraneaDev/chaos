@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod audit;
+mod by_hand;
 pub mod changed;
 pub mod cli;
 pub mod config;
