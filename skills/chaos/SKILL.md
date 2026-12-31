@@ -93,10 +93,10 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
     out (3 and 7 with `a < 5` and `a > 5`). In an ordinary function any change can, when the test
     calls it several times, or when the code does: from a loop, by name as in `filter(is_six)`, or
     from the function itself;
-  - only expects an error from that line, such as a `ValueError` from `if int(text):`, or only looks
+  - only expects an error from that line, such as a ValueError from `if int(text):`, or only looks
     at an effect of reading a key or a property;
   - uses a type or method of the project itself that has an effect or contradicts itself, such as an
-    `is_empty` that counts its calls, or `a < b` and `a == b` that are both true.
+    `is_empty()` that counts its calls, or `a < b` and `a == b` that are both true.
 
   They come on top of `mutants` and are not in the score, so do not compare a score with one from an
   older Chaos that still counted them.
