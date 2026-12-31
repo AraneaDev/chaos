@@ -248,13 +248,12 @@ async fn try_file(
     }
     tried.reached = targets.intersection(&reached).copied().collect();
     if tried.reached.is_empty() {
-        let tests = results.into_iter().map(|test| (test.id, test.skip));
-        if reached.is_empty() {
-            let text = || std::fs::read_to_string(&path).ok();
-            let audited = &env.ctx.project.file;
-            seen.skips.add_other(tests.collect(), text, audited);
-        } else {
-            tests.for_each(|(test, skip)| seen.skips.add(test, skip));
+        for test in results {
+            if reached.is_empty() {
+                seen.skips.add_other(test.id, test.skip);
+            } else {
+                seen.skips.add(test.id, test.skip);
+            }
         }
         return Ok(Ok(tried));
     }

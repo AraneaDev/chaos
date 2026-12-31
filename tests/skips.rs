@@ -153,22 +153,26 @@ fn a_test_that_only_starts_the_file_is_told_with_words_of_its_own() {
         note_of(&project, "price.py"),
         format!("{OTHERS}tests/test_cli.py::test_net (needs not-a-tool).")
     );
-    // Another test of that file runs, and the file names the audited one.
-    let ran = "\n# Asks for the price.\ndef test_other():\n    pass\n";
+    // Another test of that file runs, as one that asks for the version does.
+    let ran = "\ndef test_other():\n    pass\n";
     project.write("tests/test_cli.py", &format!("{STARTS_IT}{ran}"));
     assert!(note_of(&project, "price.py").starts_with(OTHERS));
 }
 
 #[test]
-fn a_skipped_test_that_has_nothing_to_do_with_the_file_is_not_told() {
-    let tests = "import pytest\ndef test_one():\n    pass\n\
-                 @pytest.mark.skipif(True, reason='only on Windows')\ndef test_two():\n    pass\n";
-    let project = python_with("tests/test_paths.py", tests);
+fn a_skipped_test_that_does_not_seem_to_load_the_file_is_mostly_silent() {
+    // Everything is reached: `total` by its test, and there is no `net`.
+    let project = python_with("tests/test_cli.py", STARTS_IT);
+    project.write("price.py", "def total(a, b):\n    return a + b\n");
     let text = run(&project, &["audit", "--fresh", "price.py"]);
-    assert!(
-        text.contains(" not reached") && !text.contains("score 100"),
-        "{text}"
-    );
+    assert!(text.contains(" 0 not reached"), "{text}");
+    assert!(!text.contains("skipped"), "{text}");
+
+    // It is off on every machine.
+    let off = STARTS_IT.replace("skipif(True, ", "skip(");
+    let project = python_with("tests/test_cli.py", &off);
+    let text = run(&project, &["audit", "--fresh", "price.py"]);
+    assert!(text.contains(" 14 not reached"), "{text}");
     assert!(!text.contains("skipped"), "{text}");
 }
 
@@ -408,10 +412,14 @@ fn a_phpunit_test_of_which_nothing_shows_the_file_is_told() {
             ("tests/BTest.php", &b),
         ],
     );
-    assert_eq!(
-        note_of(&project, "src/Price.php"),
-        format!("{OTHERS}Tests\\BTest::testNet (needs a tool).")
-    );
+    let note = format!("{OTHERS}Tests\\BTest::testNet (needs a tool).");
+    assert_eq!(note_of(&project, "src/Price.php"), note);
+    // Another test of that class runs.
+    let ran =
+        "public function testOther(): void { self::assertTrue(true); }\npublic function testNet";
+    let b = b.replace("public function testNet", ran);
+    project.write("tests/BTest.php", &b);
+    assert_eq!(note_of(&project, "src/Price.php"), note);
 }
 
 #[test]

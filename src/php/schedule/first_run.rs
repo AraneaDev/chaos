@@ -540,13 +540,10 @@ fn take_rest(
     let reaching = end.tests.iter().filter(|test| !test.reached.is_empty());
     let reaching: BTreeSet<&PathBuf> = reaching.map(|test| &test.file).collect();
     seen.note_skips((end.tests.iter()).filter(|test| reaching.contains(&test.file)));
-    let is_of_other = |file: &&PathBuf| !reaching.contains(file) && !bad.contains(file);
-    for file in files.iter().filter(is_of_other) {
-        let tests = end.tests.iter().filter(|test| test.file == *file);
-        let tests = tests.map(|test| (test.id.clone(), skip_of(test))).collect();
-        let place = work.ctx.sandbox.path_of(&work.ctx.project.root.join(file));
-        let text = || std::fs::read_to_string(place).ok();
-        (seen.skips).add_other(tests, text, &work.ctx.project.file);
+    let is_of_other =
+        |test: &&TestResult| !reaching.contains(&test.file) && !bad.contains(&test.file);
+    for test in end.tests.iter().filter(is_of_other) {
+        seen.skips.add_other(test.id.clone(), skip_of(test));
     }
     for class in &end.skipped_classes {
         seen.skips.add_other_group(class.clone());

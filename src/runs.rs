@@ -122,7 +122,11 @@ pub struct SavedRun {
     pub mutants: Vec<SavedMutant>,
     /// The tests that were skipped, when the report told of them. After the mutants: what stands
     /// before them is read of every run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::skips::if_readable",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub skipped: Option<SkippedTests>,
 }
 
@@ -826,6 +830,21 @@ mod tests {
         let left = names(&cache.join("chaos/runs"));
         assert_eq!(left.len(), KEPT);
         assert!(left.iter().all(|name| name.ends_with(".json")), "{left:?}");
+    }
+
+    #[test]
+    fn a_run_stays_readable_when_what_it_says_of_skipped_tests_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = save_in(tmp.path(), run("aaaaaa")).unwrap();
+        let path = path_in(&folder_in(tmp.path()).unwrap(), &id);
+        let text = fs::read_to_string(&path).unwrap();
+        let saved = load_in(tmp.path(), &id).unwrap();
+        let (before, _) = text.rsplit_once('}').unwrap();
+        for skipped in ["{}", "[1]", "7", r#"{"note":"a","total":-1}"#, "null"] {
+            fs::write(&path, format!("{before},\"skipped\":{skipped}}}")).unwrap();
+            let read = load_in(tmp.path(), &id);
+            assert_eq!(read.as_ref().ok(), Some(&saved), "{skipped}: {read:?}");
+        }
     }
 
     #[test]

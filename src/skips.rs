@@ -6,9 +6,8 @@
 use crate::audit::FROM_RUN;
 use crate::mutant::Outcome;
 use crate::tui::{HIDDEN, is_hidden};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 /// How many tests a note names.
 const NAMED: usize = 3;
@@ -76,30 +75,17 @@ impl Skips {
         self.groups.insert(group.name.clone(), group);
     }
 
-    /// The tests of a file that does not seem to load the audited file and reached nothing in it.
-    ///
-    /// When some of them ran, that says that the file has nothing to do with it, unless its `text`
-    /// names the audited file. One that is always off is left out: nothing says that it matters.
-    pub fn add_other(
-        &mut self,
-        tests: Vec<(String, Option<Skip>)>,
-        text: impl FnOnce() -> Option<String>,
-        audited: &Path,
-    ) {
-        let is_skipped = |(_, skip): &(String, Option<Skip>)| skip.is_some();
-        if !tests.iter().any(is_skipped)
-            || !(tests.iter().all(is_skipped) || text().is_some_and(|text| names(&text, audited)))
-        {
-            return;
-        }
-        for (name, skip) in tests {
-            if let Some(Skip { why, always: false }) = skip {
-                self.add_other_group(SkippedGroup {
-                    name,
-                    tests: Some(1),
-                    why,
-                });
-            }
+    /// A test of a file that does not seem to load the audited file and reached nothing in it. That
+    /// others of the file ran says little: a program that is asked for its version does not come to
+    /// what the skipped ones would start it for. One that is always off is left out: nothing says
+    /// that it matters.
+    pub fn add_other(&mut self, name: String, skip: Option<Skip>) {
+        if let Some(Skip { why, always: false }) = skip {
+            self.add_other_group(SkippedGroup {
+                name,
+                tests: Some(1),
+                why,
+            });
         }
     }
 
@@ -110,11 +96,11 @@ impl Skips {
 
     pub fn skipped(&self) -> SkippedTests {
         let tests = self.tests.iter();
-        let of_groups = self.groups.values().filter_map(|group| group.tests);
         SkippedTests {
             note: String::new(),
             run: None,
-            total: self.tests.len() + of_groups.sum::<usize>(),
+            total: sum(self.groups.values().filter_map(|group| group.tests))
+                .saturating_add(self.tests.len()),
             tests: tests
                 .filter_map(|(name, skip)| Some((name.clone(), skip.clone()?)))
                 .collect(),
@@ -122,22 +108,6 @@ impl Skips {
             others: self.others.clone(),
         }
     }
-}
-
-/// Whether a text has the name of this file as a word, or for a file such as `__init__.py` that of
-/// its folder.
-fn names(text: &str, file: &Path) -> bool {
-    let stem = |path: &Path| Some(path.file_stem()?.to_str()?.to_string());
-    let name = match stem(file) {
-        Some(name) if name.starts_with("__") => file.parent().and_then(stem),
-        name => name,
-    };
-    let is_of_word = |c: char| c.is_alphanumeric() || c == '_';
-    name.is_some_and(|name| {
-        text.match_indices(&name).any(|(at, _)| {
-            !text[..at].ends_with(is_of_word) && !text[at + name.len()..].starts_with(is_of_word)
-        })
-    })
 }
 
 impl SkippedTests {
@@ -215,7 +185,7 @@ impl SkippedTests {
     }
 
     fn text_of_main(&self, main: Vec<Part>, is_unreached: bool, scored: bool) -> String {
-        let count = main.iter().filter_map(|part| part.tests).sum::<usize>();
+        let count = sum(main.iter().filter_map(|part| part.tests));
         let files = main.iter().filter(|part| part.tests.is_none()).count();
         let total = self.total.max(count);
         let mut what = Vec::new();
@@ -225,7 +195,7 @@ impl SkippedTests {
         if files > 0 {
             what.push(many(files, "whole test file"));
         }
-        let (was, they, s) = match count + files {
+        let (was, they, s) = match count.saturating_add(files) {
             1 => ("was", "it", "s"),
             _ => ("were", "they", ""),
         };
@@ -243,7 +213,7 @@ impl SkippedTests {
 
     fn text_of_others(&self, scored: bool, is_second: bool) -> String {
         let parts: Vec<Part> = self.others.values().map(Part::of_group).collect();
-        let count = parts.iter().filter_map(|part| part.tests).sum::<usize>();
+        let count = sum(parts.iter().filter_map(|part| part.tests));
         let files = parts.iter().filter(|part| part.tests.is_none()).count();
         let mut what = Vec::new();
         if count > 0 {
@@ -252,7 +222,7 @@ impl SkippedTests {
         if files > 0 {
             what.push(many(files, "whole test file"));
         }
-        let (was, they) = match count + files {
+        let (was, they) = match count.saturating_add(files) {
             1 => ("was", "it"),
             _ => ("were", "they"),
         };
@@ -261,7 +231,11 @@ impl SkippedTests {
             "{} that {} not seem to load this file {was} skipped{too}. If {they} would reach it in \
              another way, such as by starting a program, those changes count as not reached{}: {}.",
             what.join(" and "),
-            if count + files == 1 { "does" } else { "do" },
+            if count.saturating_add(files) == 1 {
+                "does"
+            } else {
+                "do"
+            },
             score(scored),
             named(parts)
         )
@@ -345,11 +319,22 @@ fn named(mut parts: Vec<Part>) -> String {
         })
         .collect();
     let left = ordered.iter().skip(NAMED);
-    let more = match left.map(|(_, part)| part.tests.unwrap_or(1)).sum::<usize>() {
+    let more = match sum(left.map(|(_, part)| part.tests.unwrap_or(1))) {
         0 => String::new(),
         left => format!(" and {left} more"),
     };
     format!("{}{more}", shown.join(", "))
+}
+
+/// The counts can come from a saved run that is damaged.
+fn sum(counts: impl Iterator<Item = usize>) -> usize {
+    counts.fold(0, usize::saturating_add)
+}
+
+/// `None` for what cannot be read: it is only for a note, and not worth the results of a run.
+pub fn if_readable<'de, D: Deserializer<'de>>(from: D) -> Result<Option<SkippedTests>, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 fn many(count: usize, what: &str) -> String {
@@ -453,15 +438,13 @@ mod tests {
 
     #[test]
     fn a_file_that_does_not_seem_to_load_it_has_words_of_its_own() {
-        let one = |name: &str, skip| (name.to_string(), skip);
-        let file = Path::new("shop/price.py");
-        let add = |tests, text: &str| {
+        let add = |name: &str, skip| {
             let mut skips = Skips::default();
-            skips.add_other(tests, || Some(text.to_string()), file);
+            skips.add_other(name.to_string(), skip);
             skips
         };
         let unreached = outcomes(&[Outcome::NotReached]);
-        let all = add(vec![one("a", skip("needs x", false))], "");
+        let all = add("a", skip("needs x", false));
         assert_eq!(
             all.note(&unreached, true).unwrap(),
             "1 test that does not seem to load this file was skipped. If it would reach it in \
@@ -469,16 +452,24 @@ mod tests {
              the score can be too low: a (needs x)."
         );
         assert_eq!(all.note(&outcomes(&[SURVIVED]), true), None);
-        // The others of its file ran and did not come to it.
-        let some = || vec![one("a", skip("needs x", false)), one("b", None)];
-        assert_eq!(add(some(), "prices, my_price").note(&unreached, true), None);
-        assert!(
-            add(some(), "run('shop.price')")
-                .note(&unreached, true)
-                .is_some()
-        );
-        let off = add(vec![one("a", skip("slow", true))], "price");
+        assert_eq!(add("a", None).note(&unreached, true), None);
+        let off = add("a", skip("slow", true));
         assert_eq!(off.note(&unreached, true), None);
+    }
+
+    #[test]
+    fn a_damaged_count_does_not_stop_an_audit() {
+        let most = usize::MAX;
+        let group = |name: &str| format!(r#""{name}":{{"name":"{name}","tests":{most},"why":""}}"#);
+        let groups = ["a", "b", "c", "d", "e"].map(group).join(",");
+        let saved = format!(
+            r#"{{"note":"","total":{most},"tests":{{}},"groups":{{{groups},"f":{{"name":"f","why":""}}}},
+                "others":{{{groups2}}}}}"#,
+            groups2 = groups.replace("\"a\"", "\"o\"")
+        );
+        let saved: SkippedTests = serde_json::from_str(&saved).unwrap();
+        let told = SkippedTests::told(vec![(saved, vec![&Outcome::NotReached])], true);
+        assert!(told.is_some());
     }
 
     #[test]
