@@ -102,7 +102,9 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
   older Chaos that still counted them.
 - **`notes`**: what you should know about the project and its tests, such as tests that fail
   without any change, or which config of a workspace was used. Read every note. A note can mean
-  the score is not what it seems.
+  the score is not what it seems. When it says that tests were skipped, look at the reasons before
+  you write a test for what is not reached: the test can be there and miss a program or a package.
+  Tell the user what is missing, and use `fresh` once it is installed.
 - **`reused`**: results taken from an earlier audit of the same code, tests and settings, listed
   in `reused_from`. They are valid. Use `fresh` only when you suspect something outside the code
   and tests changed, such as a database or a cache the tests use.
