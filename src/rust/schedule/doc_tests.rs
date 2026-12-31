@@ -94,6 +94,18 @@ pub async fn look_for_doc_tests(work: &Work<'_>, built: &Instrumented) -> Result
     })
 }
 
+/// Who listens to the audit hears which change the doc tests run with. Their outcomes come later,
+/// with what the other tests said.
+struct Tries<'a, P>(&'a Mutex<Tally<P>>);
+
+impl<P: Listen> Listen for Tries<'_, P> {
+    fn progress(&self, _: Progress) {}
+
+    fn trying(&self, id: u32) {
+        self.0.lock().unwrap().trying(id);
+    }
+}
+
 /// By package and name, as the build knows them.
 type Names = BTreeSet<(String, String)>;
 
@@ -231,7 +243,7 @@ pub async fn try_doc_tests<P: Listen>(
     let sees: Names = sees.cloned().collect();
     seen.tests = tests;
 
-    let own = Mutex::new(Tally::new(open.len(), |_: Progress| ()));
+    let own = Mutex::new(Tally::new(open.len(), Tries(tally)));
     let reached = seen.reached();
     for &id in open.difference(&reached) {
         let has_survived = matches!(
