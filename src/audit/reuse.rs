@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::rust::build::is_of_build;
+use crate::skips::SkippedTests;
 
 /// The fingerprint of the project, when the file is still the one that was read: else the
 /// mutants are of another file than the one in the fingerprint. The error is why not, as the end
@@ -72,6 +73,21 @@ pub(super) fn no_test_loads_in(runs: &[SavedRun], carriers: &[RunId]) -> bool {
     theirs.peek().is_some() && theirs.all(|run| run.no_test_loads_file)
 }
 
+/// What was skipped in each run that results were read from, with those results. The newest first.
+pub(super) fn skipped_in<'a>(
+    runs: &[SavedRun],
+    earlier: &HashMap<u32, Earlier>,
+    outcomes: &'a BTreeMap<u32, Outcome>,
+) -> Vec<(SkippedTests, Vec<&'a Outcome>)> {
+    let of_run = |run: &SavedRun| {
+        let skipped = run.skipped.clone()?.of_run(&run.id.to_string());
+        let is_theirs = |id: &u32| earlier.get(id).is_some_and(|it| it.carrier == run.id);
+        let outcomes = outcomes.iter().filter(|(id, _)| is_theirs(id));
+        Some((skipped, outcomes.map(|(_, outcome)| outcome).collect()))
+    };
+    runs.iter().filter_map(of_run).collect()
+}
+
 /// How a note begins that another run has said. The id of the run and a colon follow.
 pub(crate) const FROM_RUN: &str = "From run ";
 
@@ -83,7 +99,9 @@ pub(super) fn repeat_notes(runs: &[SavedRun], carriers: &[RunId], notes: &mut Ve
         let id = &run.id;
         let mut theirs: Vec<String> = Vec::new();
         for note in &run.notes {
-            if notes.contains(note) {
+            // The one about skipped tests is made again, from the outcomes that are used.
+            let is_of_skipped = |skipped: &SkippedTests| skipped.note == *note;
+            if notes.contains(note) || run.skipped.as_ref().is_some_and(is_of_skipped) {
                 continue;
             }
             if note.starts_with(FROM_RUN) {

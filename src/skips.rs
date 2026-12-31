@@ -3,17 +3,20 @@
 //! Such a test can be the only one that reaches a change, or the only one that notices it. Then the
 //! score is lower than on a machine where the test does run.
 
+use crate::audit::FROM_RUN;
 use crate::mutant::Outcome;
-use serde::Deserialize;
+use crate::tui::{HIDDEN, is_hidden};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 /// How many tests a note names.
 const NAMED: usize = 3;
-/// And how many characters of a reason.
-const WHY: usize = 120;
+/// And how many characters of a name or a reason.
+const LONGEST: usize = 120;
 
 /// Why a test was skipped.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Skip {
     /// What the runner says about it, empty when it says nothing.
     #[serde(default)]
@@ -24,7 +27,7 @@ pub struct Skip {
 }
 
 /// What was skipped as a whole, before the runner came to its tests.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedGroup {
     /// A test file or a class.
     pub name: String,
@@ -40,6 +43,24 @@ pub struct Skips {
     /// `None` for a test that did run.
     tests: BTreeMap<String, Option<Skip>>,
     groups: BTreeMap<String, SkippedGroup>,
+    /// Those of test files that do not seem to load the audited file. What they would reach is not
+    /// known.
+    others: BTreeMap<String, SkippedGroup>,
+}
+
+/// What was skipped, with what a report says of it. Saved with a run, for an audit that uses its
+/// results again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedTests {
+    pub note: String,
+    /// The run in which they were skipped, when it was an earlier one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run: Option<String>,
+    /// With those that did run.
+    total: usize,
+    tests: BTreeMap<String, Skip>,
+    groups: BTreeMap<String, SkippedGroup>,
+    others: BTreeMap<String, SkippedGroup>,
 }
 
 impl Skips {
@@ -55,100 +76,310 @@ impl Skips {
         self.groups.insert(group.name.clone(), group);
     }
 
-    /// What a report says of them, `None` when they cannot have changed the result. One that the
-    /// project turns off everywhere is no surprise, so that is only told when some change is not
-    /// reached. With `scored` it says what this does to the score.
-    pub fn note(&self, outcomes: &BTreeMap<u32, Outcome>, scored: bool) -> Option<String> {
-        let mut all = self.skipped();
-        let is_here = |wanted: fn(&Outcome) -> bool| outcomes.values().any(wanted);
-        let is_unreached = is_here(|outcome| matches!(outcome, Outcome::NotReached));
-        let has_survivor = is_here(|outcome| matches!(outcome, Outcome::Survived { .. }));
-        let is_told = is_unreached || (has_survivor && all.iter().any(|(_, _, skip)| !skip.always));
-        if all.is_empty() || !is_told {
-            return None;
+    /// The tests of a file that does not seem to load the audited file and reached nothing in it.
+    ///
+    /// When some of them ran, that says that the file has nothing to do with it, unless its `text`
+    /// names the audited file. One that is always off is left out: nothing says that it matters.
+    pub fn add_other(
+        &mut self,
+        tests: Vec<(String, Option<Skip>)>,
+        text: impl FnOnce() -> Option<String>,
+        audited: &Path,
+    ) {
+        let is_skipped = |(_, skip): &(String, Option<Skip>)| skip.is_some();
+        if !tests.iter().any(is_skipped)
+            || !(tests.iter().all(is_skipped) || text().is_some_and(|text| names(&text, audited)))
+        {
+            return;
         }
-        // A reason that was not named yet says more than the next test with the same one.
-        let mut reasons = BTreeSet::new();
-        let mut again = BTreeSet::new();
-        for (name, _, skip) in &all {
-            if !reasons.insert(skip.clone()) {
-                again.insert(name.clone());
+        for (name, skip) in tests {
+            if let Some(Skip { why, always: false }) = skip {
+                self.add_other_group(SkippedGroup {
+                    name,
+                    tests: Some(1),
+                    why,
+                });
             }
         }
-        all.sort_by_key(|(name, _, skip)| (skip.always, again.contains(name)));
+    }
 
-        let count = all.iter().filter_map(|(_, tests, _)| *tests).sum::<usize>();
-        let files = all.iter().filter(|(_, tests, _)| tests.is_none()).count();
+    /// The same for what was skipped as a whole.
+    pub fn add_other_group(&mut self, group: SkippedGroup) {
+        self.others.insert(group.name.clone(), group);
+    }
+
+    pub fn skipped(&self) -> SkippedTests {
+        let tests = self.tests.iter();
         let of_groups = self.groups.values().filter_map(|group| group.tests);
-        let total = self.tests.len() + of_groups.sum::<usize>();
+        SkippedTests {
+            note: String::new(),
+            run: None,
+            total: self.tests.len() + of_groups.sum::<usize>(),
+            tests: tests
+                .filter_map(|(name, skip)| Some((name.clone(), skip.clone()?)))
+                .collect(),
+            groups: self.groups.clone(),
+            others: self.others.clone(),
+        }
+    }
+}
+
+/// Whether a text has the name of this file as a word, or for a file such as `__init__.py` that of
+/// its folder.
+fn names(text: &str, file: &Path) -> bool {
+    let stem = |path: &Path| Some(path.file_stem()?.to_str()?.to_string());
+    let name = match stem(file) {
+        Some(name) if name.starts_with("__") => file.parent().and_then(stem),
+        name => name,
+    };
+    let is_of_word = |c: char| c.is_alphanumeric() || c == '_';
+    name.is_some_and(|name| {
+        text.match_indices(&name).any(|(at, _)| {
+            !text[..at].ends_with(is_of_word) && !text[at + name.len()..].starts_with(is_of_word)
+        })
+    })
+}
+
+impl SkippedTests {
+    /// Marks it as of this earlier run, unless it is of one before that.
+    pub fn of_run(mut self, run: &str) -> SkippedTests {
+        self.run.get_or_insert_with(|| run.to_string());
+        self
+    }
+
+    /// Whether these can have changed one of the outcomes that were measured without them. One that
+    /// the project turns off everywhere is no surprise, so that only counts when some change is not
+    /// reached.
+    fn matters(&self, has: Has) -> bool {
+        let depends = !self.groups.is_empty() || self.tests.values().any(|skip| !skip.always);
+        let is_main = !self.tests.is_empty() || !self.groups.is_empty();
+        match has {
+            Has::NotReached => is_main || !self.others.is_empty(),
+            Has::Survivors => depends,
+            Has::Neither => false,
+        }
+    }
+
+    /// What a report says of the skipped tests, `None` when they cannot have changed the result.
+    /// Each of `sources` is what was skipped in a run, with the outcomes that come from it: this
+    /// audit first, then earlier runs, the newest first. With `scored` it says what this does to
+    /// the score.
+    pub fn told(sources: Vec<(SkippedTests, Vec<&Outcome>)>, scored: bool) -> Option<SkippedTests> {
+        let mut all: Option<SkippedTests> = None;
+        let mut is_unreached = false;
+        for (mut skipped, outcomes) in sources {
+            let has = Has::of(&outcomes);
+            if !skipped.matters(has) {
+                continue;
+            }
+            is_unreached |= has == Has::NotReached;
+            if has != Has::NotReached {
+                skipped.others.clear();
+            }
+            match &mut all {
+                None => all = Some(skipped),
+                Some(all) => {
+                    all.total = all.total.max(skipped.total);
+                    all.tests.extend(skipped.tests);
+                    all.groups.extend(skipped.groups);
+                    all.others.extend(skipped.others);
+                }
+            }
+        }
+        let mut all = all?;
+        let SkippedTests {
+            tests,
+            groups,
+            others,
+            ..
+        } = &mut all;
+        others.retain(|name, _| !tests.contains_key(name) && !groups.contains_key(name));
+        all.note = all.text(is_unreached, scored);
+        Some(all)
+    }
+
+    fn text(&self, is_unreached: bool, scored: bool) -> String {
+        let main = self.main();
+        let mut said = Vec::new();
+        if !main.is_empty() {
+            said.push(self.text_of_main(main, is_unreached, scored));
+        }
+        if !self.others.is_empty() {
+            said.push(self.text_of_others(scored && said.is_empty(), !said.is_empty()));
+        }
+        let from = match &self.run {
+            Some(run) => format!("{FROM_RUN}{run}: "),
+            None => String::new(),
+        };
+        format!("{from}{}", said.join(" "))
+    }
+
+    fn text_of_main(&self, main: Vec<Part>, is_unreached: bool, scored: bool) -> String {
+        let count = main.iter().filter_map(|part| part.tests).sum::<usize>();
+        let files = main.iter().filter(|part| part.tests.is_none()).count();
+        let total = self.total.max(count);
         let mut what = Vec::new();
         if count > 0 {
-            let s = if total == 1 { "" } else { "s" };
-            what.push(format!("{count} of {total} test{s}"));
+            what.push(format!("{count} of {}", many(total, "test")));
         }
         if files > 0 {
-            let s = if files == 1 { "" } else { "s" };
-            what.push(format!("{files} whole test file{s}"));
+            what.push(many(files, "whole test file"));
         }
-        let is_one = count + files == 1;
-        let (was, they) = match is_one {
-            true => ("was", "it"),
-            false => ("were", "they"),
+        let (was, they, s) = match count + files {
+            1 => ("was", "it", "s"),
+            _ => ("were", "they", ""),
         };
-        let s = if is_one { "s" } else { "" };
         let counts = match is_unreached {
             true => format!("changes that only {they} would reach count as not reached"),
             false => format!("changes that only {they} notice{s} count as survived"),
         };
-        let score = match scored {
-            true => ", so the score can be too low",
-            false => "",
-        };
-        let named = all.iter().take(NAMED);
-        let shown = named
-            .clone()
-            .map(|(name, _, skip)| match first_line(&skip.why) {
-                Some(why) => format!("{name} ({why})"),
-                None => name.clone(),
-            });
-        let shown: Vec<String> = shown.collect();
-        let left = count + files - named.map(|(_, tests, _)| tests.unwrap_or(1)).sum::<usize>();
-        let more = match left {
-            0 => String::new(),
-            left => format!(" and {left} more"),
-        };
-        Some(format!(
-            "{} {was} skipped in the run without a change, and {counts}{score}: {}{more}.",
+        format!(
+            "{} {was} skipped in the run without a change, and {counts}{}: {}.",
             what.join(" and "),
-            shown.join(", ")
-        ))
+            score(scored),
+            named(main)
+        )
     }
 
-    /// Everything that was skipped, with how many tests that is.
-    fn skipped(&self) -> Vec<(String, Option<usize>, Skip)> {
-        let groups = self.groups.values().map(|group| {
-            let name = match group.tests {
-                Some(tests) if tests > 1 => format!("all {tests} tests of {}", group.name),
-                _ => group.name.clone(),
-            };
-            let why = group.why.clone();
-            (name, group.tests, Skip { why, always: false })
+    fn text_of_others(&self, scored: bool, is_second: bool) -> String {
+        let parts: Vec<Part> = self.others.values().map(Part::of_group).collect();
+        let count = parts.iter().filter_map(|part| part.tests).sum::<usize>();
+        let files = parts.iter().filter(|part| part.tests.is_none()).count();
+        let mut what = Vec::new();
+        if count > 0 {
+            what.push(many(count, "test"));
+        }
+        if files > 0 {
+            what.push(many(files, "whole test file"));
+        }
+        let (was, they) = match count + files {
+            1 => ("was", "it"),
+            _ => ("were", "they"),
+        };
+        let too = if is_second { " too" } else { "" };
+        format!(
+            "{} that {} not seem to load this file {was} skipped{too}. If {they} would reach it in \
+             another way, such as by starting a program, those changes count as not reached{}: {}.",
+            what.join(" and "),
+            if count + files == 1 { "does" } else { "do" },
+            score(scored),
+            named(parts)
+        )
+    }
+
+    fn main(&self) -> Vec<Part> {
+        let tests = self.tests.iter().map(|(name, skip)| Part {
+            name: line_of(name),
+            tests: Some(1),
+            skip: Skip {
+                why: line_of(&skip.why),
+                always: skip.always,
+            },
         });
-        let tests = self.tests.iter();
-        let tests = tests.filter_map(|(name, skip)| Some((name.clone(), Some(1), skip.clone()?)));
-        groups.chain(tests).collect()
+        self.groups
+            .values()
+            .map(Part::of_group)
+            .chain(tests)
+            .collect()
     }
 }
 
-/// The first line with something on it, not too long and without a dot at its end.
-fn first_line(why: &str) -> Option<String> {
-    let line = why.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let line = line.trim_end_matches('.');
-    if line.chars().count() <= WHY {
-        return Some(line.to_string());
+/// The worst that came of some changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Has {
+    NotReached,
+    Survivors,
+    Neither,
+}
+
+impl Has {
+    fn of(outcomes: &[&Outcome]) -> Has {
+        let has = |wanted: fn(&Outcome) -> bool| outcomes.iter().any(|outcome| wanted(outcome));
+        if has(|outcome| matches!(outcome, Outcome::NotReached)) {
+            Has::NotReached
+        } else if has(|outcome| matches!(outcome, Outcome::Survived { .. })) {
+            Has::Survivors
+        } else {
+            Has::Neither
+        }
     }
-    let start: String = line.chars().take(WHY).collect();
-    Some(format!("{}...", start.trim_end()))
+}
+
+/// One thing that a note can name.
+struct Part {
+    name: String,
+    tests: Option<usize>,
+    skip: Skip,
+}
+
+impl Part {
+    fn of_group(group: &SkippedGroup) -> Part {
+        let name = line_of(&group.name);
+        Part {
+            name: match group.tests {
+                Some(tests) if tests > 1 => format!("all {tests} tests of {name}"),
+                _ => name,
+            },
+            tests: group.tests,
+            skip: Skip {
+                why: line_of(&group.why),
+                always: false,
+            },
+        }
+    }
+}
+
+/// The first ones with their reasons, and how many there are besides.
+fn named(mut parts: Vec<Part>) -> String {
+    // A reason that was not named yet says more than the next test with the same one.
+    let mut reasons = BTreeSet::new();
+    let is_again: Vec<bool> = (parts.iter())
+        .map(|part| !reasons.insert(part.skip.clone()))
+        .collect();
+    let mut ordered: Vec<(bool, Part)> = is_again.into_iter().zip(parts.drain(..)).collect();
+    ordered.sort_by_key(|(is_again, part)| (part.skip.always, *is_again));
+    let shown: Vec<String> = (ordered.iter().take(NAMED))
+        .map(|(_, part)| match part.skip.why.as_str() {
+            "" => part.name.clone(),
+            why => format!("{} ({why})", part.name),
+        })
+        .collect();
+    let left = ordered.iter().skip(NAMED);
+    let more = match left.map(|(_, part)| part.tests.unwrap_or(1)).sum::<usize>() {
+        0 => String::new(),
+        left => format!(" and {left} more"),
+    };
+    format!("{}{more}", shown.join(", "))
+}
+
+fn many(count: usize, what: &str) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    format!("{count} {what}{s}")
+}
+
+fn score(scored: bool) -> &'static str {
+    match scored {
+        true => ", so the score can be too low",
+        false => "",
+    }
+}
+
+/// The first line with something on it, without a dot at its end, not too long and safe for a
+/// terminal.
+fn line_of(text: &str) -> String {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let line = lines.next().unwrap_or("").trim_end_matches('.');
+    let safe = line.chars().map(|c| match c {
+        '\t' => ' ',
+        c if is_hidden(c) => HIDDEN,
+        c => c,
+    });
+    let mut start: String = safe.clone().take(LONGEST).collect();
+    if safe.count() > LONGEST {
+        start.truncate(start.trim_end().len());
+        start.push_str("...");
+    }
+    start
 }
 
 #[cfg(test)]
@@ -173,6 +404,81 @@ mod tests {
             skips.add(name.to_string(), skip.clone());
         }
         skips
+    }
+
+    trait Note {
+        fn note(&self, outcomes: &BTreeMap<u32, Outcome>, scored: bool) -> Option<String>;
+    }
+
+    impl Note for Skips {
+        fn note(&self, outcomes: &BTreeMap<u32, Outcome>, scored: bool) -> Option<String> {
+            let sources = vec![(self.skipped(), outcomes.values().collect())];
+            Some(SkippedTests::told(sources, scored)?.note)
+        }
+    }
+
+    #[test]
+    fn what_reaches_a_terminal_is_one_safe_line() {
+        let name = format!("new\nline {}", "x".repeat(3000));
+        let one = skips(&[("a\u{1b}[2Jb\r\0c", skip("\u{1b}]0;t\u{7}\u{202e}", false))]);
+        let note = one.note(&outcomes(&[Outcome::NotReached]), true).unwrap();
+        assert!(note.ends_with(": a·[2Jb··c (·]0;t··)."), "{note}");
+        let long = skips(&[(&name.replace('\n', " "), None), (&name, skip("", false))]);
+        let note = long.note(&outcomes(&[Outcome::NotReached]), true).unwrap();
+        assert!(note.ends_with(": new."), "{note}");
+        let long = skips(&[(&name.replace('\n', " "), skip("", false))]);
+        let note = long.note(&outcomes(&[Outcome::NotReached]), true).unwrap();
+        assert!(note.len() < 300 && note.ends_with("xxx...."), "{note}");
+    }
+
+    #[test]
+    fn the_note_follows_from_the_outcomes_of_each_run() {
+        let off = |name: &str| skips(&[(name, skip("no db", false)), ("b", None)]).skipped();
+        let (killed, unreached) = (KILLED(), Outcome::NotReached);
+        let told = |sources| SkippedTests::told(sources, true).map(|it| it.note);
+        // Of a run with a missed change, only what was caught is used again.
+        assert_eq!(told(vec![(off("a").of_run("r1"), vec![&killed])]), None);
+        let both = told(vec![
+            (off("a"), vec![&SURVIVED]),
+            (off("a").of_run("r1"), vec![&unreached]),
+        ]);
+        let both = both.unwrap();
+        assert!(both.starts_with("1 of 2 tests was skipped"), "{both}");
+        assert!(both.contains("count as not reached"), "{both}");
+        // It stays of the run that skipped them.
+        let old = off("a").of_run("r1").of_run("r2");
+        let old = told(vec![(old, vec![&unreached])]).unwrap();
+        assert!(old.starts_with("From run r1: 1 of 2"), "{old}");
+    }
+
+    #[test]
+    fn a_file_that_does_not_seem_to_load_it_has_words_of_its_own() {
+        let one = |name: &str, skip| (name.to_string(), skip);
+        let file = Path::new("shop/price.py");
+        let add = |tests, text: &str| {
+            let mut skips = Skips::default();
+            skips.add_other(tests, || Some(text.to_string()), file);
+            skips
+        };
+        let unreached = outcomes(&[Outcome::NotReached]);
+        let all = add(vec![one("a", skip("needs x", false))], "");
+        assert_eq!(
+            all.note(&unreached, true).unwrap(),
+            "1 test that does not seem to load this file was skipped. If it would reach it in \
+             another way, such as by starting a program, those changes count as not reached, so \
+             the score can be too low: a (needs x)."
+        );
+        assert_eq!(all.note(&outcomes(&[SURVIVED]), true), None);
+        // The others of its file ran and did not come to it.
+        let some = || vec![one("a", skip("needs x", false)), one("b", None)];
+        assert_eq!(add(some(), "prices, my_price").note(&unreached, true), None);
+        assert!(
+            add(some(), "run('shop.price')")
+                .note(&unreached, true)
+                .is_some()
+        );
+        let off = add(vec![one("a", skip("slow", true))], "price");
+        assert_eq!(off.note(&unreached, true), None);
     }
 
     #[test]

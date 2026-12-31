@@ -16,6 +16,7 @@ mod settings;
 mod state;
 mod term;
 mod text;
+pub(crate) use text::{HIDDEN, is_hidden};
 mod view;
 mod work;
 

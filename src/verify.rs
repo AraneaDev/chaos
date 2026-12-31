@@ -582,6 +582,7 @@ mod tests {
             unreliable_tests: Vec::new(),
             still_running: None,
             mutants: mutants.collect(),
+            skipped: None,
         };
         VerifyReport::empty(&run, "a.py".into())
     }

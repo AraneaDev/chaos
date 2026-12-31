@@ -86,6 +86,9 @@ pub async fn try_rest<P: Fn(Progress)>(
                 continue;
             }
         }
+        for file in lane.skipped_files() {
+            seen.skips.add_other_group(file.clone());
+        }
         for file in lane.files().to_vec() {
             if rest.unreached.is_empty() || env.left().is_zero() {
                 rest.files_cut_short |= !rest.unreached.is_empty();
@@ -235,7 +238,8 @@ async fn try_file(
         }
         _ => (false, Vec::new()),
     };
-    let by_tests = end.results().into_iter().flat_map(|test| test.reached);
+    let results = end.results();
+    let by_tests = results.iter().flat_map(|test| test.reached.iter().copied());
     let reached: BTreeSet<u32> = by_tests.chain(loading).collect();
     // Whatever happens now, these are not mutants that nothing reaches.
     seen.unreliably_reached.extend(&reached);
@@ -244,6 +248,14 @@ async fn try_file(
     }
     tried.reached = targets.intersection(&reached).copied().collect();
     if tried.reached.is_empty() {
+        let tests = results.into_iter().map(|test| (test.id, test.skip));
+        if reached.is_empty() {
+            let text = || std::fs::read_to_string(&path).ok();
+            let audited = &env.ctx.project.file;
+            seen.skips.add_other(tests.collect(), text, audited);
+        } else {
+            tests.for_each(|(test, skip)| seen.skips.add(test, skip));
+        }
         return Ok(Ok(tried));
     }
     for id in &ids {

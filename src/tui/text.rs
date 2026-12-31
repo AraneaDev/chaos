@@ -4,7 +4,7 @@
 use unicode_width::UnicodeWidthChar;
 
 /// Stands for a character that cannot be shown.
-const HIDDEN: char = '·';
+pub(crate) const HIDDEN: char = '·';
 const TAB: &str = "    ";
 /// Accents after one letter. More of them would draw over the rows around it.
 const MOST_MARKS: usize = 3;
@@ -44,7 +44,7 @@ pub fn shown(text: impl AsRef<str>) -> Shown {
 }
 
 /// Control characters, what turns the direction of the text around, and what takes no room.
-fn is_hidden(c: char) -> bool {
+pub(crate) fn is_hidden(c: char) -> bool {
     c.is_control()
         || matches!(c,
             '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180b}'..='\u{180f}'

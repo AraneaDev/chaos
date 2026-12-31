@@ -140,15 +140,10 @@ impl Seen {
         Ok(())
     }
 
-    /// Notes which of these tests were skipped. PHPUnit calls one incomplete that is not written
-    /// yet, so that one is the same everywhere.
+    /// Notes which of these tests were skipped.
     fn note_skips<'a>(&mut self, tests: impl Iterator<Item = &'a TestResult>) {
         for test in tests {
-            let skip = test.skipped.then(|| Skip {
-                why: test.why.clone(),
-                always: test.issues.iter().any(|issue| issue == "incomplete"),
-            });
-            self.skips.add(test.id.clone(), skip);
+            self.skips.add(test.id.clone(), skip_of(test));
         }
     }
 
@@ -499,6 +494,14 @@ pub async fn try_rest(
     Ok(())
 }
 
+/// PHPUnit calls a test incomplete that is not written yet, so that one is the same everywhere.
+fn skip_of(test: &TestResult) -> Option<Skip> {
+    test.skipped.then(|| Skip {
+        why: test.why.clone(),
+        always: test.issues.iter().any(|issue| issue == "incomplete"),
+    })
+}
+
 /// Why a file gave nothing to use.
 enum WhyNot {
     Fails,
@@ -537,6 +540,17 @@ fn take_rest(
     let reaching = end.tests.iter().filter(|test| !test.reached.is_empty());
     let reaching: BTreeSet<&PathBuf> = reaching.map(|test| &test.file).collect();
     seen.note_skips((end.tests.iter()).filter(|test| reaching.contains(&test.file)));
+    let is_of_other = |file: &&PathBuf| !reaching.contains(file) && !bad.contains(file);
+    for file in files.iter().filter(is_of_other) {
+        let tests = end.tests.iter().filter(|test| test.file == *file);
+        let tests = tests.map(|test| (test.id.clone(), skip_of(test))).collect();
+        let place = work.ctx.sandbox.path_of(&work.ctx.project.root.join(file));
+        let text = || std::fs::read_to_string(place).ok();
+        (seen.skips).add_other(tests, text, &work.ctx.project.file);
+    }
+    for class in &end.skipped_classes {
+        seen.skips.add_other_group(class.clone());
+    }
     seen.take(work, files, end)?;
     let reached = seen.reached();
     Ok(unreached.difference(&reached).copied().collect())

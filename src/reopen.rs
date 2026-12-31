@@ -401,6 +401,7 @@ pub(crate) mod tests {
             no_test_loads_file: false,
             unreliable_tests: Vec::new(),
             still_running: None,
+            skipped: None,
         };
         Sample { tmp, run, report }
     }

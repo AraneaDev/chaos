@@ -118,6 +118,168 @@ fn without_a_missed_change_nothing_is_said() {
     assert!(!text.contains("skipped"), "{text}");
 }
 
+/// `price.py` with a test of `total` alone, and `net` for the tests of `more`.
+fn python_with(file: &str, more: &str) -> Project {
+    let project = Project::new();
+    project.write("price.py", PY);
+    let tests = "from price import total\ndef test_total():\n    assert total(1, 2) == 3\n    \
+                 assert total(3, 3) == 6\n";
+    project.write("tests/test_total.py", tests);
+    project.write(file, more);
+    project
+}
+
+const STARTS_IT: &str = "\
+import subprocess
+import pytest
+
+@pytest.mark.skipif(True, reason='needs not-a-tool')
+def test_net():
+    subprocess.run(['./tool'], check=True)
+";
+
+const OTHERS: &str = "1 test that does not seem to load this file was skipped. If it would reach it \
+                      in another way, such as by starting a program, those changes count as not \
+                      reached, so the score can be too low: ";
+
+#[test]
+fn a_test_that_only_starts_the_file_is_told_with_words_of_its_own() {
+    let project = python_with("tests/test_cli.py", STARTS_IT);
+    project.write(
+        "tool",
+        "#!/usr/bin/env python3\nimport price\nassert price.net(3) == 2\n",
+    );
+    assert_eq!(
+        note_of(&project, "price.py"),
+        format!("{OTHERS}tests/test_cli.py::test_net (needs not-a-tool).")
+    );
+    // Another test of that file runs, and the file names the audited one.
+    let ran = "\n# Asks for the price.\ndef test_other():\n    pass\n";
+    project.write("tests/test_cli.py", &format!("{STARTS_IT}{ran}"));
+    assert!(note_of(&project, "price.py").starts_with(OTHERS));
+}
+
+#[test]
+fn a_skipped_test_that_has_nothing_to_do_with_the_file_is_not_told() {
+    let tests = "import pytest\ndef test_one():\n    pass\n\
+                 @pytest.mark.skipif(True, reason='only on Windows')\ndef test_two():\n    pass\n";
+    let project = python_with("tests/test_paths.py", tests);
+    let text = run(&project, &["audit", "--fresh", "price.py"]);
+    assert!(
+        text.contains(" not reached") && !text.contains("score 100"),
+        "{text}"
+    );
+    assert!(!text.contains("skipped"), "{text}");
+}
+
+#[test]
+fn a_reused_result_only_brings_the_note_that_belongs_to_it() {
+    let of_net = "import pytest\nfrom price import net\n\
+                  @pytest.mark.skipif(True, reason='no db')\ndef test_net():\n    \
+                  assert net(3) == 2\n";
+    let project = python_with("tests/test_net.py", of_net);
+    let whole = run(&project, &["audit", "price.py"]);
+    assert!(whole.contains("1 of 2 tests was skipped"), "{whole}");
+    let part = run(&project, &["audit", "--lines", "1-2", "price.py"]);
+    assert!(
+        part.contains("score 100") && part.contains("earlier audit"),
+        "{part}"
+    );
+    assert!(!part.contains("skipped"), "{part}");
+
+    let project = python_with("tests/test_net.py", of_net);
+    project.write(
+        "price.py",
+        &PY.replace("a - 1", "a - 1 if a else total(a, 0)"),
+    );
+    run(&project, &["audit", "--lines", "1-2", "price.py"]);
+    run(&project, &["audit", "--lines", "5-6", "price.py"]);
+    let whole = run(&project, &["audit", "price.py"]);
+    assert_eq!(whole.matches("skipped").count(), 1, "{whole}");
+    assert!(
+        whole.contains("From run ") && whole.contains("count as not reached"),
+        "{whole}"
+    );
+    // And once more, from the run that only used the others.
+    let again = run(&project, &["audit", "price.py"]);
+    assert_eq!(again.matches("skipped").count(), 1, "{again}");
+}
+
+/// A test that reaches everything and asks nothing, and one that would notice.
+const WEAK: &str = "\
+import pytest
+import price
+
+def test_weak():
+    price.total(1, 2)
+    price.net(3)
+
+{}def test_good():
+    assert price.net(3) == 2
+";
+
+#[test]
+fn a_mark_that_a_hook_adds_can_depend_on_the_machine() {
+    let project = python_with("tests/test_weak.py", &WEAK.replace("{}", ""));
+    project.write("tests/test_total.py", "");
+    let hook = "import pytest\ndef pytest_collection_modifyitems(items):\n    for item in items:\n        \
+                if item.name == 'test_good':\n            \
+                item.add_marker(pytest.mark.skip(reason='no tool'))\n";
+    project.write("tests/conftest.py", hook);
+    let note = note_of(&project, "price.py");
+    assert!(note.contains("only it notices count as survived"), "{note}");
+    assert!(
+        note.ends_with("tests/test_weak.py::test_good (no tool)."),
+        "{note}"
+    );
+
+    // In the file itself it is off everywhere, in each of the ways to write it.
+    project.write("tests/conftest.py", "");
+    let off = "pytest.mark.skip(reason='slow')";
+    for tests in [
+        WEAK.replace("{}", &format!("@{off}\n")),
+        WEAK.replace(
+            "def test_good():",
+            "class TestGood:\n  def test_good(self):",
+        )
+        .replace("{}", &format!("@{off}\n")),
+        WEAK.replace("test_good():", "test_good(one):").replace(
+            "{}",
+            &format!("@pytest.mark.parametrize('one', [pytest.param(1, marks={off})])\n"),
+        ),
+    ] {
+        project.write("tests/test_weak.py", &tests);
+        let text = run(&project, &["audit", "--fresh", "price.py"]);
+        assert!(text.contains(" 0 not reached"), "{text}");
+        assert!(!text.contains("skipped"), "{text}");
+    }
+}
+
+#[test]
+fn a_test_that_ran_and_skips_while_it_is_cleaned_up_is_not_skipped() {
+    let tests = "import pytest\nfrom price import net\n@pytest.fixture\ndef late():\n    yield\n    \
+                 pytest.skip('late')\ndef test_net(late):\n    net(3)\n";
+    let project = python_with("tests/test_net.py", tests);
+    let text = run(&project, &["audit", "--fresh", "price.py"]);
+    assert!(
+        text.contains(" survived") && !text.contains("skipped"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_reason_and_a_name_cannot_write_to_the_terminal() {
+    let tests = "import pytest\nfrom price import net\n\
+                 def test_a():\n    pytest.skip('\\x1b[2J\\x07 no\\rover')\n\
+                 def test_b():\n    pytest.skip()\n";
+    let project = python_with("tests/test_net.py", tests);
+    let note = note_of(&project, "price.py");
+    assert!(
+        note.ends_with("::test_a (·[2J· no·over), tests/test_net.py::test_b."),
+        "{note:?}"
+    );
+}
+
 const TS: &str = "export function total(a: number, b: number) {\n  return a + b;\n}\n\
                   export function net(a: number) {\n  return a - 1;\n}\n";
 const TS_TESTS: &str = "\
@@ -170,12 +332,13 @@ fn jest_gives_no_reason() {
     );
 }
 
+const PRICE_PHP: &str = "<?php\nnamespace App;\nfinal class Price\n{\n\
+                          public static function total(int $a, int $b): int { return $a + $b; }\n\
+                          public static function net(int $a): int { return $a - 1; }\n}\n";
+
 #[test]
 fn phpunit_tells_the_reason() {
     let project = Project::new();
-    let source = "<?php\nnamespace App;\nfinal class Price\n{\n\
-                  public static function total(int $a, int $b): int { return $a + $b; }\n\
-                  public static function net(int $a): int { return $a - 1; }\n}\n";
     let tests = |name: &str, body: &str| {
         format!(
             "<?php\nnamespace Tests;\nuse App\\Price;\nuse PHPUnit\\Framework\\Attributes\\RequiresPhpExtension;\n\
@@ -201,7 +364,7 @@ fn phpunit_tells_the_reason() {
         &[
             ("phpunit.xml", &php::config("", "")),
             ("bootstrap.php", php::BOOTSTRAP),
-            ("src/Price.php", source),
+            ("src/Price.php", PRICE_PHP),
             ("tests/ATest.php", &a),
             ("tests/BTest.php", &b),
         ],
@@ -215,6 +378,39 @@ fn phpunit_tells_the_reason() {
              Tests\\ATest::testInside (No network here), \
              Tests\\ATest::testNet (PHP extension not_there is required) and 1 more."
         )
+    );
+}
+
+#[test]
+fn a_phpunit_test_of_which_nothing_shows_the_file_is_told() {
+    let project = Project::new();
+    let class = |name: &str, body: &str| {
+        format!(
+            "<?php\nnamespace Tests;\nuse PHPUnit\\Framework\\TestCase;\n\
+             final class {name} extends TestCase\n{{\n{body}\n}}\n"
+        )
+    };
+    let a = class(
+        "ATest",
+        "public function testTotal(): void { self::assertSame(3, \\App\\Price::total(1, 2)); }",
+    );
+    let b = class(
+        "BTest",
+        "public function testNet(): void { self::markTestSkipped('needs a tool'); }",
+    );
+    php::write(
+        &project.repo,
+        &[
+            ("phpunit.xml", &php::config("", "")),
+            ("bootstrap.php", php::BOOTSTRAP),
+            ("src/Price.php", PRICE_PHP),
+            ("tests/ATest.php", &a),
+            ("tests/BTest.php", &b),
+        ],
+    );
+    assert_eq!(
+        note_of(&project, "src/Price.php"),
+        format!("{OTHERS}Tests\\BTest::testNet (needs a tool).")
     );
 }
 

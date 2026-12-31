@@ -62,6 +62,7 @@ fn run(id: &str, results: Vec<SavedResult>) -> SavedRun {
         unreliable_tests: Vec::new(),
         still_running: None,
         mutants: mutants.collect(),
+        skipped: None,
     }
 }
 

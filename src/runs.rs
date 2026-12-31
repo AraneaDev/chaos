@@ -10,6 +10,7 @@ use crate::mutant::{Mutant, Mutator, Outcome};
 use crate::report::LineRange;
 use crate::sandbox::{RUNS_DIR, cache_folder, own_folder, random_u32};
 use crate::schedule::Results;
+use crate::skips::SkippedTests;
 use crate::switches::LeftOut;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -119,6 +120,10 @@ pub struct SavedRun {
     pub still_running: Option<String>,
     /// Those that the audit was to test, also when it could not.
     pub mutants: Vec<SavedMutant>,
+    /// The tests that were skipped, when the report told of them. After the mutants: what stands
+    /// before them is read of every run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<SkippedTests>,
 }
 
 /// The limits of an audit, as its report gives them. All absent for the whole file.
@@ -598,6 +603,7 @@ mod tests {
             unreliable_tests: vec!["t".into()],
             still_running: Some("s".into()),
             mutants: mutants.collect(),
+            skipped: None,
         }
     }
 

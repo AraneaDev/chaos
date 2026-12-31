@@ -26,6 +26,7 @@ use crate::rust::lock::Lock;
 use crate::rust::scripts;
 use crate::sandbox::Sandbox;
 use crate::schedule::{Context, Failure, OfRust, Progress, Results, test_mutants};
+use crate::skips::SkippedTests;
 use crate::switches::LeftOut;
 use crate::typescript::runner::{Runner, find_runner};
 use crate::{php, python, rust, typescript};
@@ -39,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 mod reuse;
 
 pub(crate) use reuse::FROM_RUN;
-use reuse::{Carried, earlier_results, fingerprint_of, no_test_loads_in, repeat_notes};
+use reuse::{Carried, earlier_results, fingerprint_of, no_test_loads_in, repeat_notes, skipped_in};
 
 /// Whether a number that is the default value of a parameter is marked as one, for its own
 /// hint in the report. The number is mutated either way. Not a setting.
@@ -667,6 +668,7 @@ async fn audit_located(
         fingerprint,
         reused,
         mut notes_of_file,
+        skipped,
     } = job.run(location, stop, any(&progress), notes).await?;
     if let Some(results) = &mut results {
         read.put_back(&mut results.outcomes);
@@ -767,6 +769,7 @@ async fn audit_located(
         fingerprint,
         measured_in: reused.into_iter().collect(),
         results: saved,
+        skipped,
         read,
         language,
         root: project.root,
@@ -844,6 +847,8 @@ pub(crate) struct Tested {
     pub reused: Vec<(u32, RunId)>,
     /// Those of the notes that are about the file and not about the project.
     pub notes_of_file: Vec<String>,
+    /// The tests that were skipped, when that is in the notes.
+    pub skipped: Option<SkippedTests>,
 }
 
 impl Job<'_> {
@@ -906,6 +911,7 @@ impl Job<'_> {
                 fingerprint: None,
                 reused: Vec::new(),
                 notes_of_file: Vec::new(),
+                skipped: None,
             });
         }
 
@@ -971,6 +977,9 @@ impl Job<'_> {
             // All is known, so there is nothing to copy or run.
             progress(Progress { done: 0, total: 0 });
             let before = notes.len();
+            let skipped =
+                SkippedTests::told(skipped_in(&earlier_runs, &earlier, &carried.outcomes), true);
+            notes.extend(skipped.iter().map(|skipped| skipped.note.clone()));
             repeat_notes(&earlier_runs, &carriers, notes);
             // With no test run, what those runs found out about the tests is all there is.
             let results = Results {
@@ -992,6 +1001,7 @@ impl Job<'_> {
                 fingerprint: print,
                 reused: carried.reused,
                 notes_of_file: notes[before..].to_vec(),
+                skipped,
             });
         }
         let sandbox = blocking({
@@ -1036,9 +1046,12 @@ impl Job<'_> {
                 left_out.retain(|l| ids.contains(&l.id));
                 left_out.extend(carried.left_out);
                 let mut notes_of_file = std::mem::take(&mut results.notes_of_file);
+                let mut sources = skipped_in(&earlier_runs, &earlier, &carried.outcomes);
+                let fresh = results.outcomes.values().collect();
+                sources.insert(0, (results.skips.skipped(), fresh));
                 // A check of a run gives no score.
-                let is_scored = reuse != Reuse::Never;
-                notes_of_file.extend(results.skips.note(&results.outcomes, is_scored));
+                let skipped = SkippedTests::told(sources, reuse != Reuse::Never);
+                notes_of_file.extend(skipped.iter().map(|skipped| skipped.note.clone()));
                 notes.extend(notes_of_file.iter().cloned());
                 results.outcomes.extend(carried.outcomes);
                 let before = notes.len();
@@ -1083,6 +1096,7 @@ impl Job<'_> {
                     fingerprint: print,
                     reused: carried.reused,
                     notes_of_file,
+                    skipped,
                 })
             }
             (Err(error), Some(folder)) => Err(AuditError::CopyLeft {
@@ -1133,6 +1147,7 @@ struct NewRun {
     measured_in: HashMap<u32, RunId>,
     read: Read,
     results: HashMap<u32, SavedResult>,
+    skipped: Option<SkippedTests>,
     language: Language,
     root: PathBuf,
     file: PathBuf,
@@ -1174,6 +1189,7 @@ impl NewRun {
             no_test_loads_file: self.no_test_loads_file,
             unreliable_tests: self.unreliable_tests,
             still_running: self.still_running,
+            skipped: self.skipped,
         };
         runs::save(run)
     }
@@ -1680,6 +1696,7 @@ mod tests {
             },
             still_running: (id == "bbbbbb").then(|| "slow".to_string()),
             mutants: Vec::new(),
+            skipped: None,
         };
         let runs = [
             run(
