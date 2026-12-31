@@ -535,7 +535,7 @@ Chaos audits a `.php` file with PHP 8.3 to 8.6 and the PHPUnit 12 or 13 that Com
 chaos audit src/Price.php
 ```
 
-A larger audit is faster when your PHP has opcache. Chaos then keeps the compiled code of the project in its own temporary folder until the audit is over, but only when your tests do the same with it as without. Your own opcache and its settings are not used, and you set nothing for this.
+A larger audit is often faster when your PHP has opcache. Chaos then keeps the compiled code of the project in its own temporary folder until the audit is over, but only when your tests do the same with it as without. Your own opcache and its settings are not used, and you set nothing for this.
 
 A project with Pest or Codeception installed is refused, also when all of its own tests are plain PHPUnit, because PHPUnit alone would pass over the tests of the other two without a word. When your tests do not need the package, the message says how to remove it.
 
@@ -737,7 +737,7 @@ This is about Infection 0.35.8 with its default settings, as its code has it.
 | Time for one change | 3 times the usual time and 2 seconds | 10 seconds |
 | Switching changes off | By kind, with `mutations_off`, or one at a time with `chaos ignore` | Also with an `@infection-ignore-all` comment |
 
-I ran both tools on five files of another project of mine, once with all their tests and once with half of them. Chaos took 2 to 5 times as long as Infection. It also made about 2.4 times as many changes. That was before Chaos left out changes that another one covers. Changes of visibility aside, every line where a change of Infection went unnoticed also had one of Chaos that did. `bench/compare_php.py` makes this comparison for a file of yours.
+I ran both tools on five files of another project of mine, once with all their tests and once with half of them. Chaos made about 2.4 times as many changes. That was before Chaos left out changes that another one covers. Changes of visibility aside, every line where a change of Infection went unnoticed also had one of Chaos that did. On four of these files, with all their tests and with opcache, Chaos took 3 to 5 times as long as Infection. Chaos had one worker there, and Infection two threads. `bench/compare_php.py` makes this comparison for a file of yours.
 
 ### Compared with Stryker
 
