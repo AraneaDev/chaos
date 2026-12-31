@@ -16,6 +16,12 @@ pub struct Told<F> {
     last: Cell<Option<u32>>,
     /// Those that got an answer while another one was told to be tried.
     behind: RefCell<Vec<u32>>,
+    /// Those that were told to be tried and have no answer since.
+    waiting: RefCell<BTreeSet<u32>>,
+    /// Those that got an answer when no test ran any more, as after the doc tests of Rust: each
+    /// was told when it was tried, and their answers are joined with the others at the end.
+    at_the_end: RefCell<Vec<u32>>,
+    has_doc_tests: bool,
     on_progress: F,
 }
 
@@ -27,7 +33,18 @@ impl<F: Fn(Progress)> Told<F> {
             early: RefCell::default(),
             last: Cell::default(),
             behind: RefCell::default(),
+            waiting: RefCell::default(),
+            at_the_end: RefCell::default(),
+            has_doc_tests: false,
             on_progress,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn with_doc_tests(on_progress: F) -> Told<F> {
+        Told {
+            has_doc_tests: true,
+            ..Told::new(on_progress)
         }
     }
 
@@ -65,6 +82,8 @@ impl<F: Fn(Progress)> Listen for &Told<F> {
         self.early.borrow_mut().clear();
         self.last.set(None);
         self.behind.borrow_mut().clear();
+        self.waiting.borrow_mut().clear();
+        self.at_the_end.borrow_mut().clear();
     }
 
     fn outcome(&self, id: u32, outcome: &Outcome) {
@@ -75,8 +94,13 @@ impl<F: Fn(Progress)> Listen for &Told<F> {
             Outcome::Survived { .. } => before.is_none(),
             _ => false,
         };
+        let was_waiting = self.waiting.borrow_mut().remove(&id);
         if is_answer && self.last.get() != Some(id) {
-            self.behind.borrow_mut().push(id);
+            let place = match self.has_doc_tests && was_waiting {
+                true => &self.at_the_end,
+                false => &self.behind,
+            };
+            place.borrow_mut().push(id);
         }
         if *outcome == Outcome::NotReached {
             self.unreached(&[id]);
@@ -91,6 +115,10 @@ impl<F: Fn(Progress)> Listen for &Told<F> {
 
     fn trying(&self, id: u32) {
         self.last.set(Some(id));
+        self.waiting.borrow_mut().insert(id);
+        // So that was not the end.
+        let mut early = self.at_the_end.borrow_mut();
+        self.behind.borrow_mut().append(&mut early);
         *self.tries.borrow_mut().entry(id).or_default() += 1;
     }
 }

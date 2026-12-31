@@ -127,7 +127,7 @@ impl World {
             token: 7,
             folder: &folder,
         };
-        let told = Told::new(|_| ());
+        let told = Told::with_doc_tests(|_| ());
         let results = test_mutants(&context, stop, &told, &mut self.notes).await;
         told.check(&results);
         if let Ok(results) = &results {
