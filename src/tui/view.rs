@@ -1,5 +1,8 @@
 //! Draws the state. The same state and size always give the same cells.
 
+mod code;
+mod file;
+mod files;
 mod help;
 
 use super::canvas::{ACCENT, BOLD, Canvas, Ink, KEY, QUIET, TEXT, TITLE, WRONG};
@@ -26,8 +29,40 @@ fn screen(state: &State, c: &mut Canvas) {
     if area.width < SMALLEST.0 || area.height < SMALLEST.1 {
         return too_small(c);
     }
-    top(state, c, &[(state.place.clone(), BOLD)], &[]);
-    keys(c, &[("?", "help"), ("q", "quit")], &[]);
+    let hints: &[Hint] = match &state.open {
+        Some(view) => {
+            file::draw(state, view, c);
+            &[
+                ("↑↓", "move"),
+                ("esc", "back"),
+                ("tab", "next panel"),
+                ("r", "read again"),
+            ]
+        }
+        None => {
+            files::draw(state, c);
+            match state.files.is_searching {
+                true => &[("enter", "to the list"), ("esc", "clear")],
+                false => &[
+                    ("↑↓", "move"),
+                    ("enter", "open"),
+                    ("/", "search"),
+                    ("tab", "folders"),
+                ],
+            }
+        }
+    };
+    keys(c, &[("?", "help"), ("q", "quit")], hints);
+    if let Some(said) = &state.said {
+        let area = c.area();
+        c.put(
+            2,
+            area.height - 2,
+            area.width - 2,
+            said.text.clone(),
+            wrong_if(said.is_wrong),
+        );
+    }
     if let Some(scrolled) = state.help {
         help::draw(c, scrolled);
         keys(c, &[], &[("↑↓", "move"), ("esc", "close")]);
@@ -46,7 +81,7 @@ fn too_small(c: &mut Canvas) {
 }
 
 /// The first row: the name of the app and where you are, and at the right what is true for all.
-fn top(state: &State, c: &mut Canvas, left: &[(Shown, Ink)], right: &[(Shown, Ink)]) {
+fn top(c: &mut Canvas, left: &[(Shown, Ink)], right: &[(Shown, Ink)]) {
     let end = c.area().width;
     let mut x = 0;
     if !c.look.ascii {
@@ -64,7 +99,6 @@ fn top(state: &State, c: &mut Canvas, left: &[(Shown, Ink)], right: &[(Shown, In
     } else {
         c.parts(x, 0, end, left);
     }
-    let _ = state;
 }
 
 /// The last row. `right` always shows, and of `left` what there is room for.
@@ -127,3 +161,6 @@ fn scroll(selected: usize, rows: usize, room: usize) -> usize {
 fn wrong_if(is_wrong: bool) -> Ink {
     if is_wrong { WRONG } else { TEXT }
 }
+
+#[cfg(test)]
+mod tests;

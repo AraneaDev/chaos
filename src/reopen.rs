@@ -265,12 +265,12 @@ impl Count {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::audit::find_in;
     use crate::identity::keys;
     use crate::project::Language;
-    use crate::runs::{Limit, SavedMutant, VERSION};
+    use crate::runs::{Limit, RunId, SavedMutant, VERSION};
     use std::fs;
     use std::path::Path;
 
@@ -385,6 +385,15 @@ mod tests {
             still_running: None,
         };
         Sample { tmp, run, report }
+    }
+
+    /// A run with this id, for a test that needs no more than its counts.
+    pub(crate) fn run_of(root: &Path, id: &RunId) -> SavedRun {
+        SavedRun {
+            id: id.clone(),
+            root: root.to_path_buf(),
+            ..python().run
+        }
     }
 
     fn python() -> Sample {

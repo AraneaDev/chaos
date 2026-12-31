@@ -1,0 +1,24 @@
+乱 chaos    ▌                                                               shop
+            ▌  KEYS                      the same on every screen
+            ▌
+  Looking f ▌  MOVE
+            ▌  ↑ ↓  j k   one row
+            ▌  pgup pgdn  one page
+            ▌  home end   first and last
+            ▌  tab        next part of the screen
+            ▌  enter      open, or change
+            ▌  esc        back, or close
+            ▌  /          search
+            ▌
+            ▌  APP
+            ▌  s          settings
+            ▌  m          connect to Claude and others
+            ▌  p          progress of the audit
+            ▌  r          read the results again
+            ▌  t          dark or light
+            ▌
+            ▌  With an audit running, q asks first. ctrl+c stops
+            ▌  it, cleans up and quits.
+            ▌
+
+↑↓ move   esc close

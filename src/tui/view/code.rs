@@ -1,0 +1,103 @@
+//! The code of a file with one change in it.
+
+use super::super::canvas::{Canvas, Ink, QUIET, TEXT};
+use super::super::data::{Detail, Kind, Place};
+use super::super::look::{Ground, Role};
+use super::super::text::{Shown, shown};
+use ratatui::layout::Rect;
+
+/// `line 25 · boundary · discount()`
+pub fn where_is(place: &Place) -> Shown {
+    if place.kind == Kind::Note {
+        return Shown::default();
+    }
+    let (mutator, function) = (place.mutator.as_str(), place.function.as_str());
+    shown(format!(
+        "line {} · {mutator} · {}",
+        place.line,
+        called(function)
+    ))
+}
+
+/// A function as `name()`. The top of a file is `<module>` and stays as it is.
+pub fn called(function: &str) -> String {
+    match function.starts_with('<') {
+        true => function.to_string(),
+        false => format!("{function}()"),
+    }
+}
+
+/// What there is to say about this change.
+pub fn words(place: &Place, change: usize) -> Vec<Shown> {
+    // One hint for each change, or one for all of them.
+    match place.words.len() == place.changes.len() {
+        true => place.words.get(change).cloned().into_iter().collect(),
+        false => place.words.clone(),
+    }
+}
+
+/// The lines around the place, with the change in it. `moved` is how far the reader has scrolled.
+pub fn draw(
+    c: &mut Canvas,
+    detail: &Detail,
+    place: &Place,
+    change: usize,
+    moved: isize,
+    area: Rect,
+) {
+    let edit = place
+        .changes
+        .get(change)
+        .and_then(|change| change.edit.as_ref());
+    // By how a line is made: the number of the file, a sign, and the text.
+    let mut lines: Vec<(usize, char, &Shown)> = Vec::new();
+    let mut first = usize::try_from(place.line).unwrap_or(1).saturating_sub(1);
+    for (at, line) in (1..).zip(&detail.code) {
+        match edit {
+            Some(edit) if (edit.from..=edit.to).contains(&at) => {
+                if at == edit.from {
+                    first = lines.len();
+                }
+                lines.push((at, '-', line));
+                if at == edit.to {
+                    lines.extend(edit.after.iter().map(|line| (0, '+', line)));
+                }
+            }
+            _ => lines.push((at, ' ', line)),
+        }
+    }
+    let room = usize::from(area.height);
+    let last = lines.len().saturating_sub(room);
+    // A few lines before it tell what it is in.
+    let from = first.saturating_sub((room / 3).min(8)).min(last);
+    let from = from.saturating_add_signed(moved).min(last);
+    let digits = detail.code.len().max(1).ilog10() as u16 + 1;
+    for (y, (number, sign, text)) in (area.top()..area.bottom()).zip(lines.into_iter().skip(from)) {
+        let (ground, ink) = match sign {
+            '-' => (Some(Ground::Removed), Ink(Role::RemovedText, false)),
+            '+' => (Some(Ground::Added), Ink(Role::AddedText, false)),
+            _ => (None, TEXT),
+        };
+        if let Some(ground) = ground {
+            c.fill(Rect::new(area.x, y, area.width, 1), ground);
+        }
+        if number > 0 {
+            c.number(
+                y,
+                area.x + digits,
+                number,
+                if sign == ' ' { QUIET } else { ink },
+            );
+        }
+        if sign != ' ' {
+            c.put(
+                area.x + digits + 1,
+                y,
+                area.right(),
+                shown(sign.to_string()),
+                ink,
+            );
+        }
+        c.put(area.x + digits + 3, y, area.right(), text.clone(), ink);
+    }
+}

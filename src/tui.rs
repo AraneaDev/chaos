@@ -3,8 +3,12 @@
 //! thread of its own.
 
 mod canvas;
+mod data;
+mod input;
 mod kit;
 mod look;
+#[cfg(test)]
+mod samples;
 mod state;
 mod term;
 mod text;

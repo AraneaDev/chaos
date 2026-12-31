@@ -1,28 +1,42 @@
 //! The work beside the screen. One thread with one runtime for as long as the app lives, because
 //! on Linux the tests end with the thread that started them.
 
+use super::data::{Listing, read_detail, read_listing};
 use super::state::Event;
 use crate::config::UserSettings;
+use crate::runs::{self, RunId};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
+use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio_util::sync::CancellationToken;
 
 /// What the screen asks for.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Order {}
+pub enum Order {
+    /// The files of the folder with their newest runs.
+    Read,
+    Open(RunId),
+}
 
 pub struct Work {
     orders: UnboundedSender<Order>,
     thread: JoinHandle<()>,
 }
 
+/// How often to look whether something else, such as an agent, has saved a run.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+
 /// What every order needs.
 struct Shop {
     folder: PathBuf,
-    user: UserSettings,
+    user: Arc<UserSettings>,
     events: Sender<Event>,
+    /// Ends the reading that is still going on when the app ends.
+    end: CancellationToken,
 }
 
 impl Work {
@@ -38,8 +52,9 @@ impl Work {
             .map_err(|error| format!("cannot start the runtime: {error}"))?;
         let shop = Shop {
             folder,
-            user,
+            user: Arc::new(user),
             events,
+            end: CancellationToken::new(),
         };
         let thread = std::thread::Builder::new()
             .name("work".into())
@@ -68,10 +83,51 @@ impl Shop {
     /// Until the screen drops its end.
     async fn run(self, mut inbox: UnboundedReceiver<Order>) {
         self.listen();
-        while let Some(order) = inbox.recv().await {
-            match order {}
+        let mut look = tokio::time::interval(LOOK_EVERY);
+        let mut seen = runs::changed_at();
+        loop {
+            let order = tokio::select! {
+                order = inbox.recv() => order,
+                _ = look.tick() => {
+                    let now = runs::changed_at();
+                    if now != std::mem::replace(&mut seen, now) {
+                        let _ = self.events.send(Event::NewRuns);
+                    }
+                    continue;
+                }
+            };
+            match order {
+                None => break,
+                Some(Order::Read) => {
+                    let (folder, end) = (self.folder.clone(), self.end.clone());
+                    let lost = Listing {
+                        error: Some("Reading this folder stopped unexpectedly.".into()),
+                        ..Listing::default()
+                    };
+                    self.read(Event::Listed(lost), move |user| {
+                        Event::Listed(read_listing(&folder, user, &end))
+                    });
+                }
+                Some(Order::Open(run)) => {
+                    let lost = Err("Reading this run stopped unexpectedly.".into());
+                    self.read(Event::Opened(run.clone(), lost), move |user| {
+                        let detail = read_detail(&run, user);
+                        Event::Opened(run, detail)
+                    });
+                }
+            }
         }
-        let _ = (&self.folder, &self.user);
+        self.end.cancel();
+    }
+
+    /// Reads beside everything else, and always gives an answer: `lost` after a panic.
+    fn read(&self, lost: Event, work: impl FnOnce(&UserSettings) -> Event + Send + 'static) {
+        let (user, events) = (Arc::clone(&self.user), self.events.clone());
+        let reading = tokio::task::spawn_blocking(move || work(&user));
+        tokio::spawn(async move {
+            // Without the screen nobody waits for it.
+            let _ = events.send(reading.await.unwrap_or(lost));
+        });
     }
 
     /// Signals end or stop the app the same way as the keys do. A listener that cannot be made

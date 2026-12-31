@@ -1,0 +1,262 @@
+use super::super::data::{Detail, Kind, Listing};
+use super::super::look::{Depth, Mode};
+use super::super::samples::{LOOK, detail, listing, press, state, with_files, with_open};
+use super::super::state::Event;
+use super::super::text::shown;
+use super::*;
+use crossterm::event::KeyCode;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
+
+fn drawn(state: &State, (width, height): (u16, u16)) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| draw(state, frame)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn rows(buffer: &Buffer) -> Vec<String> {
+    let mut rows = Vec::new();
+    for y in 0..buffer.area.height {
+        let mut row = String::new();
+        let mut x = 0;
+        while x < buffer.area.width {
+            let symbol = buffer[(x, y)].symbol();
+            row += symbol;
+            // The second cell of a wide character has nothing of its own.
+            x += Shown::width(&shown(symbol)).max(1);
+        }
+        rows.push(row.trim_end().to_string());
+    }
+    rows
+}
+
+/// Compares with the saved drawing. `CHAOS_DRAW=1` saves the new one, for the diff to show.
+fn same_as_saved(name: &str, state: &State, size: (u16, u16)) {
+    let text = rows(&drawn(state, size)).join("\n") + "\n";
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tui");
+    let file = format!("{folder}/{name}-{}x{}.txt", size.0, size.1);
+    if std::env::var_os("CHAOS_DRAW").is_some() {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(&file, &text).unwrap();
+    }
+    let saved = std::fs::read_to_string(&file).unwrap_or_default();
+    assert!(text == saved, "{file} is now:\n{text}");
+}
+
+const SIZES: [(u16, u16); 3] = [(120, 36), (80, 24), (200, 50)];
+
+#[test]
+fn the_help_shows_every_key() {
+    let mut state = state();
+    state.help = Some(0);
+    for size in SIZES {
+        same_as_saved("help", &state, size);
+    }
+    // At the end of the longest list, however far it was scrolled.
+    state.help = Some(usize::MAX);
+    let last = rows(&drawn(&state, (60, 16)));
+    assert!(
+        last.iter().any(|row| row.contains("undo what is not")),
+        "{last:#?}"
+    );
+}
+
+#[test]
+fn a_small_terminal_says_what_it_needs() {
+    for size in [(59, 40), (200, 15), (20, 3), (3, 3)] {
+        let text = rows(&drawn(&state(), size)).join(" ");
+        assert!(text.starts_with("T"), "{text}");
+    }
+    assert_eq!(
+        rows(&drawn(&state(), (59, 15)))[0],
+        "Too small: 59x15. It needs 60x16."
+    );
+}
+
+#[test]
+fn the_files_are_listed_with_the_worst_place_of_one() {
+    let mut state = with_files();
+    press(&mut state, KeyCode::Down);
+    press(&mut state, KeyCode::Down);
+    for size in SIZES {
+        same_as_saved("files", &state, size);
+    }
+}
+
+#[test]
+fn a_file_shows_its_places_and_the_code() {
+    let mut state = with_open("src/Cart/Discount.php");
+    for size in SIZES {
+        same_as_saved("file", &state, size);
+    }
+    for _ in 0..2 {
+        press(&mut state, KeyCode::Down);
+    }
+    press(&mut state, KeyCode::Tab);
+    press(&mut state, KeyCode::Down);
+    same_as_saved("changes", &state, SIZES[0]);
+}
+
+#[test]
+fn every_state_without_a_result_says_what_to_do() {
+    let mut state = state();
+    state.start();
+    same_as_saved("reading", &state, SIZES[1]);
+    let mut none = listing();
+    for row in &mut none.rows {
+        row.known = None;
+        row.is_older = false;
+    }
+    state.update(Event::Listed(none));
+    same_as_saved("no-audit-yet", &state, SIZES[0]);
+    let empty = Listing {
+        notes: vec!["Skipped folders: tests, vendor.".into()],
+        ..Listing::default()
+    };
+    state.update(Event::Listed(empty));
+    same_as_saved("no-files", &state, SIZES[1]);
+    let broken = Listing {
+        error: Some("/shop is not in `allowed_folders` of your settings.".into()),
+        ..Listing::default()
+    };
+    state.update(Event::Listed(broken));
+    let text = rows(&drawn(&state, SIZES[1])).join(" ");
+    assert!(text.contains("is not in `allowed_folders`"), "{text}");
+}
+
+/// Everything that is on the screen at a size, for what has to hold everywhere.
+fn states() -> Vec<State> {
+    let mut all = vec![state(), with_files()];
+    let mut searching = with_files();
+    press(&mut searching, KeyCode::Char('/'));
+    super::super::samples::type_in(
+        &mut searching,
+        "a search that is quite long for this row, and that nothing has",
+    );
+    all.push(searching);
+    let mut last = with_files();
+    press(&mut last, KeyCode::End);
+    all.push(last);
+    for place in 0..detail().places.len() {
+        let mut state = with_open("src/Cart/Discount.php");
+        for _ in 0..place {
+            press(&mut state, KeyCode::Down);
+        }
+        all.push(state);
+    }
+    for name in ["src/index.php", "src/Mail/Send.php"] {
+        all.push(with_open(name));
+    }
+    // Names and code that are long, wide, empty or dangerous.
+    let mut odd = with_files();
+    let mut other = listing();
+    let long = "乱".repeat(90) + "\u{1b}[31m\u{202e}/" + &"a".repeat(200);
+    for row in &mut other.rows {
+        row.name = shown(&long);
+        row.folder = shown(&long);
+        if let Some(known) = &mut row.known {
+            known.count.survived = 123_456;
+            known.count.not_reached = 99_999;
+            known.count.caught = 1_000_000;
+        }
+    }
+    let run = other.rows[0].known.clone().unwrap().run;
+    odd.update(Event::Listed(other));
+    let mut strange = detail();
+    for place in &mut strange.places {
+        place.function = shown(&long);
+        place.words = vec![shown(&long), shown("word ".repeat(300))];
+        for change in &mut place.changes {
+            change.number = 1_234_567;
+            change.original = shown(&long);
+            change.replacement = shown(&long);
+        }
+    }
+    strange.code = vec![shown(&long); 12_000];
+    odd.update(Event::Opened(run, Ok(strange)));
+    all.push(odd);
+    all
+}
+
+#[test]
+fn nothing_leaves_its_place_at_any_size() {
+    let mut states = states();
+    let mut empty = with_files();
+    let run = listing().rows[0].known.clone().unwrap().run;
+    empty.update(Event::Listed(listing()));
+    empty.update(Event::Opened(run, Ok(Detail::default())));
+    states.push(empty);
+    for state in &mut states {
+        for is_open in [false, true] {
+            if is_open && state.open.is_none() {
+                state.files.is_searching = false;
+                press(state, KeyCode::Enter);
+            }
+            for width in [60, 61, 75, 76, 80, 99, 100, 109, 110, 120, 173, 250] {
+                for height in [16, 19, 20, 24, 27, 28, 31, 32, 36, 50, 70] {
+                    // The canvas itself stops when a text runs over another one.
+                    let buffer = drawn(state, (width, height));
+                    for cell in &buffer.content {
+                        assert!(!cell.symbol().chars().any(char::is_control));
+                    }
+                    let last = &rows(&buffer)[usize::from(height) - 1];
+                    assert!(
+                        last.ends_with("? help   q quit"),
+                        "{width}x{height}: {last}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn numbers_end_on_the_same_cell() {
+    for width in [76, 80, 110, 120, 200] {
+        let text = rows(&drawn(&with_files(), (width, 36)));
+        let head = text
+            .iter()
+            .position(|row| row.contains("SURVIVED") && row.contains("AGE"));
+        let head = head.unwrap();
+        let cells = |row: &str, what: &str| {
+            let at = row.find(what).unwrap() + what.len();
+            shown(&row[..at]).width()
+        };
+        let end = cells(&text[head], "SURVIVED");
+        let row = text.iter().find(|row| row.contains("Round.php")).unwrap();
+        let cut: String = row
+            .chars()
+            .scan(0, |at, c| {
+                *at += shown(c.to_string()).width();
+                (*at <= end).then_some(c)
+            })
+            .collect();
+        assert!(cut.ends_with(" 17"), "{width}: {cut:?}");
+    }
+}
+
+#[test]
+fn few_colours_and_plain_characters_still_tell_everything() {
+    let mut state = with_open("src/Cart/Discount.php");
+    state.look.depth = Depth::None;
+    state.look.ascii = true;
+    let buffer = drawn(&state, SIZES[0]);
+    let text = rows(&buffer);
+    assert!(text.iter().all(|row| row.is_ascii()), "{text:#?}");
+    assert!(text[0].starts_with("chaos"), "{}", text[0]);
+    let has = |sign: &str| text.iter().any(|row| row.contains(&format!("23 {sign} ")));
+    assert!(has("-"), "{text:#?}");
+    let colours = buffer.content.iter().flat_map(|cell| [cell.fg, cell.bg]);
+    assert!(
+        colours
+            .into_iter()
+            .all(|c| c == ratatui::style::Color::Reset)
+    );
+    // A light terminal with all colours has its own set.
+    state.look = LOOK;
+    let dark = drawn(&state, SIZES[0]);
+    state.look.mode = Mode::Light;
+    assert_ne!(dark.content[0].fg, drawn(&state, SIZES[0]).content[0].fg);
+    let _ = Kind::Note;
+}

@@ -1,0 +1,50 @@
+乱 chaos   ▸ src/Cart/Discount.php                                                                                                                                                   run 4f2a02 · 2h ago
+
+▲ score 79  ━━━━━━━━━━━━━━━━━━━━   43 scored   34 caught   6 survived   3 not reached   1 ignored
+
+
+  SURVIVED                                                  6     CODE                                                                                        line 23 · boundary · Discount.discount()
+
+▌   23  boundary    discount()                              1     15       public function __construct(
+    24  arithmetic  discount()                              2     16           private Clock $clock,
+    38  logic       isMember()                              3     17           private Prices $prices,
+                                                                  18       ) {}
+  NOT REACHED BY ANY TEST                                   3     19
+    43  arithmetic  refund()                                2     20       /** Lower price for older customers. */
+    43  number      refund()                                1     21       public function discount(int $age, float $sum): float
+                                                                  22       {
+  IGNORED                                                   1     23 -         if ($age > 65) {
+    33  number      steps()                                 1        +         if ($age >= 65) {
+                                                                  24               return $sum * 0.9;
+  GONE SINCE THE AUDIT                                      1     25           }
+    12  number      old()                                   1     26
+                                                                  27           return $sum;
+  NOTES                                                     1     28       }
+  The folder `var` is not copied, because git ignores it.         29
+                                                                  30       /** Steps of ten, for the price list. */
+                                                                  31       public function steps(): array
+                                                                  32       {
+                                                                  33           return range(0, 100, 10);
+                                                                  34       }
+                                                                  35
+                                                                  36       public function isMember(User $user): bool
+                                                                  37       {
+                                                                  38           return $user->since() && $user->active();
+
+
+                                                                ▌
+                                                                ▌ WHAT THE TESTS MISS                                           CHANGES HERE                                                         1
+                                                                ▌
+                                                                ▌ No test notices what happens exactly on this limit.           #17  $age > 65  ->  $age >= 65
+                                                                ▌
+                                                                ▌ Add a test, then press v to verify.
+                                                                ▌
+                                                                ▌
+                                                                ▌
+                                                                ▌
+                                                                ▌
+                                                                ▌                                                               4 tests ran with this change, and all passed.
+                                                                ▌
+                                                                ▌
+
+↑↓ move   esc back   tab next panel   r read again                                                                                                                                       ? help   q quit

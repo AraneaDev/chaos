@@ -1,0 +1,36 @@
+乱 chaos   ▸ src/Cart/Discount.php                                                                   run 4f2a02 · 2h ago
+
+▲ score 79  ━━━━━━━━━━━━━━━━━━━━   43 scored   34 caught   6 survived   3 not reached   1 ignored
+
+
+  SURVIVED                          6     CODE                                line 23 · boundary · Discount.discount()
+
+▌   23  boundary    discount()      1     18       ) {}
+    24  arithmetic  discount()      2     19
+    38  logic       isMember()      3     20       /** Lower price for older customers. */
+                                          21       public function discount(int $age, float $sum): float
+  NOT REACHED BY ANY TEST           3     22       {
+    43  arithmetic  refund()        2     23 -         if ($age > 65) {
+    43  number      refund()        1        +         if ($age >= 65) {
+                                          24               return $sum * 0.9;
+  IGNORED                           1     25           }
+    33  number      steps()         1     26
+                                          27           return $sum;
+  GONE SINCE THE AUDIT              1     28       }
+    12  number      old()           1     29
+                                          30       /** Steps of ten, for the price list. */
+  NOTES                             1     31       public function steps(): array
+  The folder `var` is not copied, be…     32       {
+
+
+                                        ▌
+                                        ▌ WHAT THE TESTS MISS                  CHANGES HERE                          1
+                                        ▌
+                                        ▌ No test notices what happens         #17  $age > 65  ->  $age >= 65
+                                        ▌ exactly on this limit.
+                                        ▌
+                                        ▌ Add a test, then press v to          4 tests ran with this change, and all
+                                        ▌ verify.                              passed.
+                                        ▌
+
+↑↓ move   esc back   tab next panel   r read again                                                       ? help   q quit

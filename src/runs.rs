@@ -267,6 +267,12 @@ impl Head {
     }
 }
 
+/// When a run was last saved or removed. Nothing when there is none.
+pub fn changed_at() -> Option<SystemTime> {
+    let folder = cache().ok()?.join("chaos").join(RUNS_DIR);
+    folder.metadata().ok()?.modified().ok()
+}
+
 /// The saved runs of files below `folder`, the newest first. One that cannot be read is left out.
 pub fn below(folder: &Path) -> Vec<Head> {
     cache().map_or_else(|_| Vec::new(), |cache| below_in(&cache, folder))

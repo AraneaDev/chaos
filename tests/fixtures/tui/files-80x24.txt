@@ -1,0 +1,24 @@
+乱 chaos   ▸ / to search                                         shop · 15 files
+  77 score of all files   79 survived   27 not reached   4 without an audit
+
+  FILE                               SCORE      SURVIVED  NOT REACHED      AGE
+  src/Cart/Coupon.php           ✕   0 ━━━━━━━━         0           14       2h
+  src/Invoice/Round.php         ✕  44 ━━━━━━━━        17            4       2h
+▌ src/Cart/Discount.php         ▲  79 ━━━━━━━━         6            3       2h
+  src/Stock/Reserve.php         ▲  72 ━━━━━━━━        14            3       2h
+  web/table/sort.ts             ▲  78 ━━━━━━━━        12            0       1d
+  src/Invoice/Total.php         ●  80 ━━━━━━━━         9            1   edited
+  web/forms/address.ts          ●  81 ━━━━━━━━         6            2       1d
+  src/Tax/Rates.php             ●  85 ━━━━━━━━         4            0       3d
+  src/Cart/Basket.php           ●  89 ━━━━━━━━         8            0       3d
+
+  WORST PLACE                         line 23 · boundary · Discount.discount()
+  22       {
+  23 -         if ($age > 65) {
+     +         if ($age >= 65) {
+  24               return $sum * 0.9;
+  25           }
+
+  No test notices what happens exactly on this limit.
+
+↑↓ move   enter open   / search   tab folders                    ? help   q quit

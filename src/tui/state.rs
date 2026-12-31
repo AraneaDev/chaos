@@ -1,10 +1,15 @@
 //! What the app knows, and what a key or a message changes. Nothing here touches the terminal or a
 //! file: what has to happen outside comes back as an `Action`.
 
+use super::data::{Detail, Listing, Place, Row};
+use super::input::Field;
 use super::look::Look;
 use super::text::Shown;
 use super::work::Order;
+use crate::runs::RunId;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 pub enum Event {
@@ -16,6 +21,12 @@ pub enum Event {
     Leave,
     /// A signal asks to stop for a while, as ctrl+z does.
     Sleep,
+    /// The files of the folder have been read.
+    Listed(Listing),
+    /// A run has been read.
+    Opened(RunId, Result<Detail, Shown>),
+    /// Something has saved a run since the last look.
+    NewRuns,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +44,43 @@ pub struct Said {
     pub is_wrong: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesPanel {
+    Folders,
+    Table,
+}
+
+/// Where the reader is in the list of files.
+#[derive(Debug)]
+pub struct FilesView {
+    /// Only the files in this one.
+    pub folder: Option<Shown>,
+    /// In the rows that show.
+    pub row: usize,
+    pub focus: FilesPanel,
+    pub search: Field,
+    pub is_searching: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilePanel {
+    Places,
+    Changes,
+    Code,
+}
+
+/// An open file, and where the reader is in it.
+#[derive(Debug)]
+pub struct FileView {
+    pub file: PathBuf,
+    pub place: usize,
+    /// In the changes of that place.
+    pub change: usize,
+    pub panel: FilePanel,
+    /// How many lines the code is moved from where the place is.
+    pub scrolled: isize,
+}
+
 #[derive(Debug)]
 pub struct State {
     pub look: Look,
@@ -43,6 +91,16 @@ pub struct State {
     pub said: Option<Said>,
     /// How far the help is scrolled, when it is open.
     pub help: Option<usize>,
+    /// Nothing until it has been read.
+    pub listing: Option<Listing>,
+    pub files: FilesView,
+    pub open: Option<FileView>,
+    /// The runs that have been read, by id.
+    details: BTreeMap<String, Result<Detail, Shown>>,
+    /// The run that is being read. One at a time, so that moving fast skips the ones between.
+    asked: Option<RunId>,
+    /// Whether to select the first row that shows, and not the same file, in the next list.
+    is_reading: bool,
 }
 
 impl State {
@@ -53,12 +111,100 @@ impl State {
             now,
             said: None,
             help: None,
+            listing: None,
+            files: FilesView {
+                folder: None,
+                row: 0,
+                focus: FilesPanel::Table,
+                search: Field::default(),
+                is_searching: false,
+            },
+            open: None,
+            details: BTreeMap::new(),
+            asked: None,
+            is_reading: false,
         }
+    }
+
+    /// The files that show: those of the chosen folder with the searched text in their name.
+    pub fn rows(&self) -> Vec<&Row> {
+        let search = self.files.search.text().to_lowercase();
+        let rows = self.listing.iter().flat_map(|listing| &listing.rows);
+        rows.filter(|row| {
+            let is_here = (self.files.folder.as_ref()).is_none_or(|folder| *folder == row.folder);
+            is_here && row.name.as_str().to_lowercase().contains(&search)
+        })
+        .collect()
+    }
+
+    /// The selected file.
+    pub fn row(&self) -> Option<&Row> {
+        self.rows().get(self.files.row).copied()
+    }
+
+    pub fn row_of(&self, file: &Path) -> Option<&Row> {
+        let mut rows = self.listing.iter().flat_map(|listing| &listing.rows);
+        rows.find(|row| row.file == file)
+    }
+
+    /// All files, and then each folder that has some, with how many.
+    pub fn folders(&self) -> Vec<(Option<Shown>, usize)> {
+        let mut folders: BTreeMap<&str, (&Shown, usize)> = BTreeMap::new();
+        let rows = self.listing.iter().flat_map(|listing| &listing.rows);
+        let mut all = 0;
+        for row in rows {
+            folders
+                .entry(row.folder.as_str())
+                .or_insert((&row.folder, 0))
+                .1 += 1;
+            all += 1;
+        }
+        let each = folders
+            .into_values()
+            .map(|(name, count)| (Some(name.clone()), count));
+        std::iter::once((None, all)).chain(each).collect()
+    }
+
+    pub fn detail(&self, run: &RunId) -> Option<&Result<Detail, Shown>> {
+        self.details.get(&run.to_string())
+    }
+
+    /// The run of the open file as it was read.
+    fn open_detail(&self) -> Option<&Detail> {
+        let known = self.row_of(&self.open.as_ref()?.file)?.known.as_ref()?;
+        self.detail(&known.run)?.as_ref().ok()
+    }
+
+    /// The chosen place in the open file.
+    fn place(&self) -> Option<&Place> {
+        self.open_detail()?.places.get(self.open.as_ref()?.place)
     }
 
     /// What to do before the first key.
     pub fn start(&mut self) -> Vec<Action> {
-        Vec::new()
+        self.read_again()
+    }
+
+    fn read_again(&mut self) -> Vec<Action> {
+        if self.is_reading {
+            return Vec::new();
+        }
+        self.is_reading = true;
+        vec![Action::Order(Order::Read)]
+    }
+
+    /// The run that the screen is about and that has not been read.
+    fn missing(&mut self) -> Option<Action> {
+        let row = match &self.open {
+            Some(open) => self.row_of(&open.file),
+            None => self.row(),
+        };
+        let run = row?.known.as_ref()?.run.clone();
+        if self.asked.is_some() || self.detail(&run).is_some() {
+            return None;
+        }
+        self.asked = Some(run.clone());
+        Some(Action::Order(Order::Open(run.clone())))
     }
 
     /// Whether the time changes something that is on the screen.
@@ -69,15 +215,59 @@ impl State {
     }
 
     pub fn update(&mut self, event: Event) -> Vec<Action> {
+        let mut actions = self.changed_by(event);
+        actions.extend(self.missing());
+        actions
+    }
+
+    fn changed_by(&mut self, event: Event) -> Vec<Action> {
         match event {
             Event::Key(key) => {
                 self.said = None;
                 self.key(key)
             }
-            Event::Paste(_) | Event::Redraw => Vec::new(),
+            Event::Paste(text) => {
+                if self.files.is_searching && self.open.is_none() && self.help.is_none() {
+                    self.files.search.insert(&text);
+                    self.files.row = 0;
+                }
+                Vec::new()
+            }
+            Event::Redraw => Vec::new(),
+            Event::NewRuns => self.read_again(),
+            Event::Listed(listing) => {
+                self.take(listing);
+                Vec::new()
+            }
+            Event::Opened(run, detail) => {
+                self.asked = None;
+                self.details.insert(run.to_string(), detail);
+                Vec::new()
+            }
             Event::Leave => vec![Action::Leave(1)],
             Event::Sleep => vec![Action::Sleep],
         }
+    }
+
+    /// The same file stays selected when it is still there.
+    fn take(&mut self, listing: Listing) {
+        let file = self.row().map(|row| row.file.clone());
+        self.is_reading = false;
+        self.listing = Some(listing);
+        // The code and what is ignored can have changed, not only the runs.
+        self.details.clear();
+        if !self
+            .folders()
+            .iter()
+            .any(|(folder, _)| *folder == self.files.folder)
+        {
+            self.files.folder = None;
+        }
+        let rows = self.rows();
+        let same = file.and_then(|file| rows.iter().position(|row| row.file == file));
+        self.files.row = same
+            .unwrap_or(self.files.row)
+            .min(rows.len().saturating_sub(1));
     }
 
     fn key(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -95,13 +285,143 @@ impl State {
             }
             return Vec::new();
         }
+        if self.open.is_none() && self.files.is_searching {
+            self.search_key(key);
+            return Vec::new();
+        }
         match key.code {
             KeyCode::Char('q') => return vec![Action::Leave(0)],
             KeyCode::Char('?') => self.help = Some(0),
             KeyCode::Char('t') => self.look = self.look.other_mode(),
-            _ => {}
+            KeyCode::Char('r') => {
+                self.say("Reading the files and their runs again.");
+                return self.read_again();
+            }
+            _ if self.open.is_some() => self.file_key(key),
+            _ => self.files_key(key),
         }
         Vec::new()
+    }
+
+    fn search_key(&mut self, key: KeyEvent) {
+        let files = &mut self.files;
+        match key.code {
+            KeyCode::Esc => {
+                files.search = Field::default();
+                files.is_searching = false;
+            }
+            KeyCode::Enter | KeyCode::Tab => files.is_searching = false,
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                return self.move_file(moved(key.code).unwrap_or(0));
+            }
+            _ => _ = files.search.key(key),
+        }
+        self.files.row = 0;
+    }
+
+    fn move_file(&mut self, by: isize) {
+        self.files.row = stepped(self.files.row, by, self.rows().len());
+    }
+
+    fn move_folder(&mut self, by: isize) {
+        let folders = self.folders();
+        let at = folders
+            .iter()
+            .position(|(folder, _)| *folder == self.files.folder);
+        let to = stepped(at.unwrap_or(0), by, folders.len());
+        if let Some((folder, _)) = folders.into_iter().nth(to) {
+            self.files.folder = folder;
+            self.files.row = 0;
+        }
+    }
+
+    fn files_key(&mut self, key: KeyEvent) {
+        if let Some(by) = moved(key.code) {
+            return match self.files.focus {
+                FilesPanel::Folders => self.move_folder(by),
+                FilesPanel::Table => self.move_file(by),
+            };
+        }
+        match key.code {
+            KeyCode::Char('/') => {
+                self.files.is_searching = true;
+                self.files.focus = FilesPanel::Table;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.files.focus = match self.files.focus {
+                    FilesPanel::Folders => FilesPanel::Table,
+                    FilesPanel::Table => FilesPanel::Folders,
+                };
+            }
+            KeyCode::Esc => {
+                self.files.search = Field::default();
+                self.files.folder = None;
+                self.files.row = 0;
+            }
+            KeyCode::Enter if self.files.focus == FilesPanel::Folders => {
+                self.files.focus = FilesPanel::Table;
+            }
+            KeyCode::Enter => {
+                self.open = self.row().map(|row| FileView {
+                    file: row.file.clone(),
+                    place: 0,
+                    change: 0,
+                    panel: FilePanel::Places,
+                    scrolled: 0,
+                });
+            }
+            _ => self.say_nothing_here(key),
+        }
+    }
+
+    fn file_key(&mut self, key: KeyEvent) {
+        let places = self.open_detail().map_or(0, |detail| detail.places.len());
+        let changes = self.place().map_or(0, |place| place.changes.len());
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if let Some(by) = moved(key.code) {
+            match open.panel {
+                FilePanel::Places => {
+                    open.place = stepped(open.place, by, places);
+                    open.change = 0;
+                    open.scrolled = 0;
+                }
+                FilePanel::Changes => {
+                    open.change = stepped(open.change, by, changes);
+                    open.scrolled = 0;
+                }
+                FilePanel::Code => {
+                    open.scrolled = open.scrolled.saturating_add(by).clamp(-FAR, FAR)
+                }
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.open = None,
+            KeyCode::Tab | KeyCode::Enter => {
+                open.panel = match open.panel {
+                    FilePanel::Places => FilePanel::Changes,
+                    FilePanel::Changes => FilePanel::Code,
+                    FilePanel::Code => FilePanel::Places,
+                };
+            }
+            KeyCode::BackTab => {
+                open.panel = match open.panel {
+                    FilePanel::Places => FilePanel::Code,
+                    FilePanel::Changes => FilePanel::Places,
+                    FilePanel::Code => FilePanel::Changes,
+                };
+            }
+            _ => self.say_nothing_here(key),
+        }
+    }
+
+    fn say_nothing_here(&mut self, key: KeyEvent) {
+        if let KeyCode::Char(c) = key.code {
+            let text = format!("{c} does nothing here. Press ? to see all keys.");
+            self.say(super::text::shown(text));
+        }
     }
 
     pub fn say(&mut self, text: impl Into<Shown>) {
@@ -110,6 +430,11 @@ impl State {
             is_wrong: false,
         });
     }
+}
+
+/// `at` moved in a list of this length, without leaving it.
+fn stepped(at: usize, by: isize, length: usize) -> usize {
+    at.saturating_add_signed(by).min(length.saturating_sub(1))
 }
 
 /// A key that moves, as a number of rows. The first and the last row are further than any list.

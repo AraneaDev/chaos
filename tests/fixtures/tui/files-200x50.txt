@@ -1,0 +1,50 @@
+乱 chaos   ▸ / to search                                                                                                                                             shop · 15 files · last audit 2h ago
+
+▌                                                 ▌                                                 ▌                                                 ▌
+▌ SCORE OF ALL FILES                              ▌ SURVIVED                                        ▌ WITHOUT AN AUDIT                                ▌ IGNORED
+▌ 77  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━   ▌ 79                                              ▌ 4                                               ▌ 1
+▌ 463 changes in 11 files                         ▌ and 27 not reached                              ▌ press a to audit a file                         ▌ changes, each with a reason
+▌                                                 ▌                                                 ▌                                                 ▌
+
+
+  FOLDERS                          FILE                                                                                                    SCORE                SURVIVED  NOT REACHED  SCORED      AGE
+
+▌ all                       15     src/Cart/Coupon.php                                                                                ✕   0 ━━━━━━━━━━━━━━━━━━         0           14      14       2h
+  src                        1     src/Invoice/Round.php                                                                              ✕  44 ━━━━━━━━━━━━━━━━━━        17            4      38       2h
+  src/Cart                   3   ▌ src/Cart/Discount.php                                                                              ▲  79 ━━━━━━━━━━━━━━━━━━         6            3      43       2h
+  src/Invoice                2     src/Stock/Reserve.php                                                                              ▲  72 ━━━━━━━━━━━━━━━━━━        14            3      61       2h
+  src/Mail                   1     web/table/sort.ts                                                                                  ▲  78 ━━━━━━━━━━━━━━━━━━        12            0      57       1d
+  src/Stock                  2     src/Invoice/Total.php                                                                              ●  80 ━━━━━━━━━━━━━━━━━━         9            1      52   edited
+  src/Tax                    1     web/forms/address.ts                                                                               ●  81 ━━━━━━━━━━━━━━━━━━         6            2      44       1d
+  tools                      1     src/Tax/Rates.php                                                                                  ●  85 ━━━━━━━━━━━━━━━━━━         4            0      27       3d
+  web/forms                  2     src/Cart/Basket.php                                                                                ●  89 ━━━━━━━━━━━━━━━━━━         8            0      73       3d
+  web/table                  1     src/Stock/Level.php                                                                                ●  90 ━━━━━━━━━━━━━━━━━━         3            0      33       3d
+  web/table/very/long/pa…/on 1     web/forms/check.ts                                                                                 ● 100 ━━━━━━━━━━━━━━━━━━         0            0      21       3d
+                                   src/Mail/Send.php                                                                                                           older run                             -
+                                   src/index.php                                                                                                            no audit yet                             -
+                                   web/table/very/long/path/to/a/folder/that/goes/on/columns.ts                                                             no audit yet                             -
+                                   tools/label.py                                                                                                                    off                             -
+
+
+                                   WORST PLACE                                                                              line 23 · boundary · Discount.discount()    THIS FILE           run 4f2a02
+
+                                   18       ) {}                                                                                                                        caught                      34
+                                   19                                                                                                                                   survived                     6
+                                   20       /** Lower price for older customers. */                                                                                     not reached by any test      3
+                                   21       public function discount(int $age, float $sum): float                                                                       ignored                      1
+                                   22       {
+                                   23 -         if ($age > 65) {                                                                                                        Add a test, then press v to
+                                      +         if ($age >= 65) {                                                                                                       verify only what was missed.
+                                   24               return $sum * 0.9;
+                                   25           }
+                                   26
+                                   27           return $sum;
+                                   28       }
+                                   29
+                                   30       /** Steps of ten, for the price list. */
+                                   31       public function steps(): array
+                                   32       {
+
+                                   No test notices what happens exactly on this limit.
+
+↑↓ move   enter open   / search   tab folders                                                                                                                                            ? help   q quit
